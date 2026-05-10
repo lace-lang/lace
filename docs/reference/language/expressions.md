@@ -1,0 +1,763 @@
+Expressions
+===========
+
+Expressions are syntactic forms that are evaluated to compute values.
+This chapter describes the forms of expression syntax in Lace.
+
+Literals
+--------
+
+Each literal form in Lace is associated with an `interface` that defines how the literal value is produced.
+Any type that conforms to the corresponding interface can be expressed using that literal syntax.
+For example, a user-defined `BigInt` type could conform to the integer-literal interface and then be initialized directly from an integer literal like `99999999999999999999`.
+
+When the type of a literal cannot be inferred from context, a *default type* is used.
+The default types are noted in the subsections below.
+
+Lace does not support literal suffixes.
+There is no equivalent of C-style notation like `32u`, `1.0f`, or `42ull`; the type of a literal is always determined by type context or by the default.
+
+> Note:
+>
+> The names of the literal-expressibility interfaces have not yet been finalized.
+> Swift's naming convention (e.g., `ExpressibleByIntegerLiteral`, `ExpressibleByStringLiteral`) provides a useful reference point, but the Lace names will be chosen to fit Lace's own naming conventions and style.
+
+### Integer Literals
+
+Integer literals produce values of an integer type.
+The default type for an integer literal is `Int`.
+
+```
+42
+0xFF
+0b1010
+1_000_000
+```
+
+See the [Lexical Syntax](./lexical-syntax.md) chapter for the full lexical rules.
+
+### Floating-Point Literals
+
+Floating-point literals produce values of a floating-point type.
+The default type for a floating-point literal is `Float`.
+
+```
+3.14
+1.0e10
+2.5E-3
+```
+
+### String Literals
+
+String literals produce values of a string type.
+The default type for a string literal is `String`.
+
+```
+"hello, world"
+"tab:\there"
+```
+
+### String Interpolation
+
+String literals may contain interpolated expressions, written as `\(`*expression*`)`:
+
+```
+"Hello, \(name)! You have \(count) messages."
+```
+
+### Character Literals
+
+Character literals produce values of a character type.
+The default type for a character literal is `Character` (a Unicode extended grapheme cluster).
+
+```
+'A'
+'\n'
+'\u{1F600}'
+```
+
+### Collection Literals
+
+Array literals are written with square brackets:
+
+```
+[1, 2, 3]
+["alpha", "beta", "gamma"]
+```
+
+Dictionary literals use colon-separated key-value pairs:
+
+```
+["name": "Alice", "role": "Engineer"]
+```
+
+An empty collection literal is written as `[]` for arrays or `[:]` for dictionaries; type context determines the element type.
+The default type for an array literal is `Array<N, T>` (where `N` is the element count of the literal and `T` is inferred from the contents) and for a dictionary literal is `Dictionary<K, V>`, where the key and value types are inferred from the literal contents.
+
+### Tuple Expressions
+
+Parenthesized, comma-separated expressions form tuple values:
+
+```
+(1, 2)
+("hello", 42, true)
+(origin, direction, speed)
+```
+
+The rules for parenthesized expressions and tuples are:
+
+* An empty pair of parentheses `()` is a zero-element tuple. The zero-element tuple is the *unit value* in Lace; the built-in type `Unit` is an alias for the zero-element tuple type.
+* A single expression inside parentheses is a parenthesized expression, not a tuple. `(x + y)` is equivalent to `x + y`.
+* Two or more comma-separated expressions inside parentheses form an N-element tuple (N >= 2).
+
+When a tuple expression appears in a context where a type is expected, it represents a tuple type.
+For example, in `let pair: (Int, String) = (42, "hello")`, the `(Int, String)` resolves to a tuple type equivalent to `Tuple<Int, String>`.
+
+Tuple elements are accessed by index using dot syntax; see [Tuple Element Access](#tuple-element-access) under Member Access Expressions.
+
+Tuple syntax does not support labels on elements.
+Tuple elements always have numeric indices, not names.
+
+If a single-element tuple is needed, it must be constructed explicitly using the built-in `Tuple` type name: `Tuple(some_value)`.
+The Python-style trailing-comma syntax `(a,)` is not supported and will be diagnosed as an error, because it is ambiguous whether the author intended a single-element tuple (per Python conventions) or was relying on general trailing-comma support (which Lace provides elsewhere, but not here where confusion is too likely).
+
+Built-In Literals
+-----------------
+
+Lace provides built-in literal syntax for a few commonly used values.
+These are literal tokens (like numeric literals), not named constants and not subject to naming conventions.
+
+### Boolean Literals
+
+The literals `true` and `false` produce values of type `Bool`.
+
+### Null
+
+The literal `null` represents the absence of a value for optional types.
+It is the unique value of type `Null`.
+See [Types and Values](./types.md) for the relationship between `null`, `Null`, and optional types.
+
+Identifier Expressions
+----------------------
+
+An identifier expression names a binding and evaluates to its value.
+This includes variables, constants, parameters, functions, types, interfaces, and any other named declaration:
+
+```
+count
+user_name
+Int
+Array
+Printable
+```
+
+In Lace, the expression grammar and the type-expression grammar are largely unified.
+An expression that names a type (such as `Int` or `Array`) is an ordinary expression, not a distinct syntactic category.
+This unification is necessary for a language with flexible support for generic value parameters, where the boundary between "type arguments" and "value arguments" is not always clear-cut.
+
+As a consequence, expressions like `Array<_, Int>` or `Optional<String>` are parsed and resolved using the same rules as any other expression involving generic arguments.
+
+Operator Expressions
+--------------------
+
+### Prefix Operator Expressions
+
+A prefix operator precedes its operand:
+
+```
+-x
+!condition
+```
+
+The prefix `-` performs arithmetic negation.
+The prefix `!` (or equivalently, the keyword `not`) performs logical negation.
+
+### Infix Operator Expressions
+
+An infix operator appears between two operands:
+
+```
+a + b
+x * y
+left == right
+```
+
+The logical operators `and` and `or` are built-in with short-circuit evaluation: the right operand is not evaluated if the left operand determines the result.
+Unlike symbolic operators, `and` and `or` are not user-definable---they are hardcoded syntax with their own precedence rules.
+
+### Operator Precedence
+
+Operator precedence in Lace is defined using named *precedence groups* with a partial ordering, rather than numeric precedence levels.
+When the relative precedence of two operators is not defined by the partial order, parentheses are required to disambiguate; omitting them is a compile error.
+
+Operators and precedence groups are declared in the standard library using the `operator` and `precedence` declaration syntax described in the [Declarations](./declarations.md#operator-declarations) chapter.
+
+### Standard Operators and Precedence Groups
+
+The standard library defines the following precedence groups, listed from highest to lowest binding strength:
+
+| Group | Associativity | Operators |
+|-------|---------------|-----------|
+| `ShiftPrecedence` | none | `<<`, `>>` |
+| `MultiplicationPrecedence` | left | `*`, `/`, `%`, `&` |
+| `AdditionPrecedence` | left | `+`, `-`, `\|`, `^` |
+| `RangeFormingPrecedence` | none | `..=`, `..<` |
+| `ComparisonPrecedence` | none | `==`, `!=`, `<`, `>`, `<=`, `>=` |
+| `LogicalAndPrecedence` | left | `and` (built-in) |
+| `LogicalOrPrecedence` | left | `or` (built-in) |
+| `AssignmentPrecedence` | right | `=`, `+=`, `-=`, ... |
+
+> Note:
+>
+> The exact set of standard precedence groups and their relationships is still being refined.
+> The table above is representative of the intended design, not a final specification.
+
+Function Call Expressions
+------------------------
+
+A function call applies a function to a list of arguments enclosed in parentheses:
+
+```
+greeting(for: "World")
+move(from: origin, to: destination)
+add(1, 2)
+```
+
+### Argument Labels
+
+When a parameter has an external label, the corresponding argument at the call site *must* use that label.
+When a parameter has no external label, the argument is positional and must not use a label.
+
+There are two exceptions where labeled parameters do not require labels at the call site:
+
+* **Operator expressions**: arguments to prefix, infix, and postfix operators are always positional, regardless of the parameter labels declared on the operator function.
+* **The `this` argument in dot-call syntax**: when a function is called in the `x.f(...)` form, the receiver `x` is matched to the `this` parameter implicitly; no label is written for it.
+
+### Argument Ordering
+
+Arguments must appear in the same order as the corresponding parameters on the callee.
+Parameters with default values may be omitted, but the relative ordering of all non-omitted arguments must match the parameter order:
+
+```
+func connect(to host: String, port: Int = 443, using protocol: String = "https")
+
+connect(to: "example.com")
+connect(to: "example.com", port: 8080)
+connect(to: "example.com", using: "http")
+```
+
+### Parameter-Passing Modes
+
+When a parameter uses a non-default passing mode (such as `inout`, `out`, or `ref`), the argument expression must be preceded by the corresponding keyword:
+
+```
+sort(inout my_array)
+read(into: out buffer)
+swap(inout a, inout b)
+```
+
+This makes the passing mode visible at the call site, so that a reader can see which arguments may be mutated or borrowed without consulting the function signature.
+
+### Constructor Calls
+
+When the callee of a function-call expression resolves to a type, the call is treated as a *constructor call*.
+The type name is used as the callee, and the arguments are matched against the parameters of the selected constructor:
+
+```
+let origin = Point(x: 0.0, y: 0.0)
+let name = String(repeating: "ha", count: 3)
+```
+
+A constructor call considers two kinds of candidates:
+
+* Any `constructor` declaration that is visible at the call site and whose declared return type matches the type being constructed.
+* Any `constructor` declaration that is defined in the scope (namespace) of the type being constructed, regardless of its declared return type.
+
+The implicitly defined memberwise constructor for a `struct` or non-`abstract` `record` type is considered to be of the second form---it is defined in the type's own scope.
+
+> Note:
+>
+> The `constructor` declaration form has not yet been fully specified.
+> The details of how constructors are declared, how they interact with inheritance and record subtypes, and how implicit memberwise constructors are generated will be covered in a future revision of the [Declarations](./declarations.md) chapter.
+
+Member Access Expressions
+------------------------
+
+The dot operator (`.`) accesses a member of a value:
+
+```
+point.x
+name.length
+```
+
+### Tuple Element Access
+
+Tuple elements are accessed by their zero-based index using dot syntax:
+
+```
+let pair = (10, "hello")
+let first = pair.0
+let second = pair.1
+```
+
+Tuple element indices are integer literals, not identifiers.
+They are not subject to member lookup rules---the compiler resolves them directly from the tuple type.
+
+### Property Access
+
+When `x.p` does not resolve to a field of the static type of `x`, the compiler also considers `property` declarations with the name `p` that have a `this` parameter accepting `x`.
+In that case, `x.p` behaves like a call to the property's getter, as if written `p(x)`, but lookup is restricted to `property` declarations only---ordinary `func` declarations are not considered.
+
+See [Properties](./declarations.md#properties) in the Declarations chapter for how properties are declared.
+
+### Borrowing and Context Sensitivity
+
+The context in which a member-access expression appears influences overload resolution.
+In a read context such as `let v = a.p`, the compiler selects a getter.
+In a mutation context such as `f(inout a.p)`, the compiler requires an overload that yields a mutable borrow.
+
+When a property returns a borrow (read-only or mutable), the base expression `a` remains borrowed for the duration that the result is live.
+For example, in `f(inout a.p)`, the mutable borrow of `a` extends until `f` returns.
+
+The ability to return borrows---and in particular mutable borrows---is exclusive to `property` and `subscript` declarations.
+Ordinary `func` declarations cannot return mutable references, because doing so would violate a programmer's intuition about what can be lurking behind ordinary function-call syntax.
+
+Implicit Member Expressions
+---------------------------
+
+When an expression appears in a context where the expected type is known, a leading dot may be used to access a member of that type without naming it explicitly:
+
+```
+let dir: Direction = .North
+```
+
+Here `.North` is equivalent to `Direction.North`, with the type `Direction` inferred from the context of the assignment.
+
+This syntax is not specific to enums.
+In any context where an expression is expected to have type `X`, the expression `.y` is treated as equivalent to `X.y`.
+The only requirement is that the expected type can be determined from the surrounding context---for example, from a type annotation, a parameter type, or the return type of a function.
+
+### Chained Implicit Member Expressions
+
+An implicit member expression may appear as the innermost expression in a chain of postfix operations (member access, function calls, subscripting, etc.):
+
+```
+let color: Color = .from_hex("FF8000").with_alpha(0.5)
+```
+
+In this case, the expected type `Color` is inferred from the context where the *entire chain* appears, not from the first element of the chain.
+The compiler uses `Color` to resolve `.from_hex`, but `Color.from_hex("FF8000")` does not itself need to return a `Color`---it only matters that the final result of the full chain has the expected type.
+
+Member Call Expressions
+-----------------------
+
+When the callee of a function call is syntactically a member-access expression---that is, the call has the form `x.f(...)`---special rules apply that go beyond the combination of member-access and function-call semantics.
+
+### Lookup
+
+Lookup for `f` in `x.f(...)` considers:
+
+* All declarations that would be found if `x.f` appeared on its own (for example, a field of a `struct` that holds a callable value).
+* Any `func` declaration with the name `f` that has a `this` parameter whose type could accept `x` as an argument. This includes declarations in `implement` blocks as well as declarations at module scope or in imported modules.
+
+This broader search is what makes dot-call syntax work uniformly: a function does not need to be nested inside a type to be callable with dot syntax, as long as it has a suitable `this` parameter.
+
+### Evaluation Order
+
+The receiver expression `x` is evaluated before the remaining arguments.
+Order of evaluation is generally left-to-right within expressions, and the receiver is always evaluated first, even if the `this` parameter is not the first parameter in the callee's declaration.
+
+### Argument Matching
+
+The receiver `x` is matched to the `this` parameter regardless of where `this` appears in the parameter list.
+The usual checks for external labels and parameter-passing mode keywords are waived for the receiver---no label or mode keyword is written for `x` at the call site.
+
+For the purpose of matching the remaining arguments (the `(...)` portion), the `this` parameter is treated as if it were defaulted: its position is skipped, and the remaining arguments are matched against the remaining parameters in order, following the normal rules for [argument labels](#argument-labels), [argument ordering](#argument-ordering), and [parameter-passing modes](#parameter-passing-modes).
+
+```
+func distance(from this: Point, to other: Point) -> Float
+{
+    // ...
+}
+
+let d = p.distance(to: q)
+```
+
+In this example, `p` is matched to the `this` parameter (labeled `from`), and `q` is matched to the `other` parameter (labeled `to`).
+The `from` label is not written at the call site for `p`.
+
+Subscript Access Expressions
+----------------------------
+
+A subscript expression `a[x, y, z]` accesses an element of a value by index or key:
+
+```
+items[0]
+dictionary["key"]
+matrix[row, col]
+```
+
+A subscript expression is checked much like a function-call expression to a function named `[]` with arguments `(a, x, y, z)`.
+The base expression `a` is matched to the `this` parameter of the subscript declaration, and the bracket arguments are matched to the remaining parameters following the normal rules for [argument labels](#argument-labels) and [argument ordering](#argument-ordering).
+
+See [Subscripts](./declarations.md#subscripts) in the Declarations chapter for how subscripts are declared.
+
+### Borrowing and Context Sensitivity
+
+As with [property access](#borrowing-and-context-sensitivity), the context in which a subscript expression appears influences overload resolution.
+In `let e = a[i]`, the compiler selects a getter.
+In `f(inout a[i])`, the compiler requires an overload that yields a mutable borrow.
+
+When a subscript returns a borrow, the base expression `a` remains borrowed for the duration that the result is live.
+For example, in `f(inout a[i])`, the mutable borrow of `a` extends until `f` returns.
+
+As noted under [property access](#borrowing-and-context-sensitivity), the ability to return borrows---particularly mutable borrows---is exclusive to `property` and `subscript` declarations.
+
+Type Check and Conversion Expressions
+-------------------------------------
+
+### Is Expressions
+
+An `is` expression tests a value against a *predicate*, producing a `Bool`:
+
+```
+<expression> is <predicate>
+```
+
+Predicates are a syntactic category specific to the right-hand side of `is`.
+They describe a condition that a value might satisfy, and they can optionally introduce variable bindings when used in a conditional context (such as the condition of an `if` or `while` statement).
+
+When an `is` expression appears as a condition, the compiler uses the predicate to derive *propositions*---facts about the tested value that are known to hold on the true path and the false path of the condition.
+These propositions enable [type narrowing](./statements.md#type-narrowing) and other downstream refinements.
+
+The subsections below describe the predicate forms that Lace supports.
+
+#### Value Predicates
+
+A value used as a predicate tests for identity (for reference types) or equality (for value types):
+
+```
+if x is null { ... }
+if token is EOF { ... }
+```
+
+The most common value predicate is `null`, used to test whether an optional value is null.
+
+#### Negated Predicates
+
+A predicate can be negated with prefix `not`:
+
+```
+if x is not null { ... }
+if token is not EOF { ... }
+```
+
+When a negated predicate appears in a condition, the propositions for the true and false paths are swapped relative to the inner predicate.
+For example, `if x is not null` narrows `x` to its non-null type on the true path and to `Null` on the false path.
+
+#### Type Predicates
+
+The keywords `a` and `an` introduce a type predicate, testing whether the value is an instance of the given type:
+
+```
+if expr is an AddExpr { ... }
+if shape is a Circle { ... }
+```
+
+`a` and `an` are interchangeable; the choice between them is purely cosmetic and is not enforced by the compiler.
+
+A type predicate produces a proposition that narrows the tested value to the specified type on the true path.
+
+#### Membership Predicates
+
+The keyword `in` introduces a membership predicate, testing whether the value is contained in a collection:
+
+```
+if c is in vowels { ... }
+if status_code is in 200 ..< 300 { ... }
+```
+
+The expression after `in` must evaluate to a type that supports a membership test (the precise interface will be defined later).
+
+#### Pattern Predicates
+
+A [matching pattern](./patterns.md) can be used directly as a predicate.
+When the pattern matches, the predicate succeeds and any bindings introduced by the pattern become available:
+
+```
+if expr is AddExpr(left: let l, right: let r) { ... }
+if point is (0, let y) { ... }
+```
+
+This subsumes the type-predicate case: `expr is AddExpr()` tests that `expr` is an `AddExpr` via pattern matching, which achieves the same effect as `expr is an AddExpr`.
+The `a`/`an` form may be preferred when no destructuring is needed, for readability; the pattern form is necessary when bindings are desired.
+
+A pattern predicate produces propositions based on what the pattern implies about the value's type and structure.
+Any bindings introduced by the pattern are available on the true path of the enclosing condition.
+
+> Note:
+>
+> The exact subset of patterns allowed as predicates has not been finalized.
+> At minimum, enum case patterns, record subtype patterns, tuple patterns, and literal patterns will be supported.
+> The interaction between pattern predicates and exhaustiveness checking in `match` statements (via `case is <predicate>`) is discussed in [Statements](./statements.md#match-statements).
+
+#### Compound Predicates
+
+Predicates can be combined with `and` and `or`:
+
+```
+if x is not null and not 0 { ... }
+if x is a Circle or a Rectangle { ... }
+```
+
+For `and`, both sub-predicates must hold; the resulting propositions are the conjunction of those from each sub-predicate.
+For `or`, at least one sub-predicate must hold; the resulting propositions are limited to those that hold under *both* alternatives.
+
+> Note:
+>
+> Compound predicates introduce a parsing consideration: `and`/`or` within a predicate must be distinguished from `and`/`or` at the expression level.
+> The predicate extends as far to the right as the predicate grammar allows.
+> When combining separate `is` expressions, use expression-level `and`/`or` with explicit grouping:
+>
+> ```
+> if (x is not null) and (y is not null) { ... }
+> ```
+>
+> The precise scoping and precedence rules for compound predicates will be refined as the design matures.
+> If compound predicates prove to create too much ambiguity in practice, they may be restricted or removed in favor of expression-level combinators.
+
+#### Predicates in Match Arms
+
+The `case is` form allows a predicate to be used in a `match` arm:
+
+```
+match value
+{
+case is a Circle:
+    // ...
+case is a Rectangle:
+    // ...
+case is null:
+    // ...
+}
+```
+
+When a `match` arm uses `case is <predicate>`, the exhaustiveness checker treats the arm according to the propositions the predicate implies.
+Arms that use predicates the compiler cannot reason about for exhaustiveness (such as membership predicates or compound predicates with `or`) may require a `default` arm to be present.
+
+> Note:
+>
+> The design of `is` expressions and predicates is an area of active refinement.
+> The predicate grammar is intentionally conservative in this initial version; additional predicate forms (such as comparison predicates like `>= 0`) may be added later if the need is clear.
+> The goal is for conditions involving `is` to read as natural English predicates, reducing reliance on less intuitive idioms like `if case` or `if let`.
+
+### As Expressions (Type Ascription)
+
+The `as` operator is a *type ascription*: the expression `x as T` checks `x` against the type `T`, and the resulting expression has type `T`.
+
+```
+let value = 42 as Int64
+let base = my_circle as Shape
+```
+
+A type ascription can serve several purposes:
+
+* **Clarifying the expected type** for the benefit of the type checker or readers of the code (e.g., selecting a specific numeric type for a literal).
+* **Widening to a supertype**: when `x` would otherwise have a more specific type, `x as T` explicitly gives it the supertype `T`.
+* **Triggering implicit conversions**: in cases where the language would assign `x` the type `U`, but an implicit conversion from `U` to `T` is available.
+
+The expression `some_expr as T` is comparable in meaning to `let tmp: T = some_expr` followed by using `tmp`.
+An `as` expression may be preferred over a temporary when naming the intermediate value wouldn't add clarity.
+
+If `T` is not a valid type for `x`---that is, if `x` cannot be typed as `T` through the above mechanisms---the compiler reports an error.
+
+### As? Expressions (Conditional Dynamic Cast)
+
+The `as?` operator performs a dynamic cast, returning a value of type `Optional<T>`:
+
+```
+let add = expr as? AddExpr
+```
+
+If the runtime value of `expr` can be treated as type `T`, the result is the value wrapped in an optional.
+If the cast fails, the result is `null`.
+
+> Note:
+>
+> In the initial version of Lace, `as?` applies only when `T` is a `record` type and the type of `x` is either `R` or `Optional<R>`, where `R` is a supertype of `T`.
+> Whether `as?` will be extended to other type relationships is still being considered.
+
+### As! Expressions (Forced Dynamic Cast)
+
+The `as!` operator performs a dynamic cast that panics if the cast fails at runtime:
+
+```
+let add = expr as! AddExpr
+```
+
+If the runtime value of `expr` can be treated as type `T`, the result is the value of type `T`.
+If the cast fails, the program panics.
+
+> Note:
+>
+> The `as!` form is included speculatively.
+> Forced dynamic casts are a known source of fragile code, and this syntax is likely to be removed or restricted if there is any sign that it is encouraging unsafe patterns.
+> Developers are strongly encouraged to prefer `as?` with explicit error handling over `as!`.
+
+Parenthesized Expressions
+-------------------------
+
+A single expression enclosed in parentheses is a parenthesized expression, which overrides precedence or clarifies grouping:
+
+```
+(a + b) * c
+```
+
+A parenthesized expression is not a tuple; `(x)` has exactly the same type and value as `x`.
+For tuple expressions (two or more comma-separated elements, or zero elements), see [Tuple Expressions](#tuple-expressions) under Literals.
+
+If-Else Expressions
+-------------------
+
+An `if`-`else` construct may be used in expression context, where each branch produces a value:
+
+```
+let label = if count == 1 { "item" } else { "items" }
+```
+
+When the `then` keyword is used after the condition, the braces around the branches may be elided:
+
+```
+let label = if count == 1 then "item" else "items"
+```
+
+Both branches must be present and produce values of the same type.
+
+Match Expressions
+------------------
+
+Similarly, a `match` may be used as an expression:
+
+```
+let name = match direction
+{
+case .North: "North"
+case .South: "South"
+case .East: "East"
+case .West: "West"
+}
+```
+
+Each arm must produce a value, and the `match` must be exhaustive.
+
+Try Expressions
+----------------
+
+A `try` expression marks a sub-expression that may raise an error:
+
+```
+let data = try read_file(path)
+let parsed = try parse(try read_file(path))
+```
+
+If the expression raises an error, the error propagates to the nearest enclosing `catch` clause (see [Statements](./statements.md#error-handling)).
+The `try` keyword makes it visible at the call site which operations may raise, in contrast to a `try` *statement* block where the raising operations are not individually marked.
+
+> Note:
+>
+> The error-handling model (checked vs. unchecked exceptions, error types, etc.) is still being refined.
+> The relationship between `try` expressions, `try` statement blocks, and any future error-handling mechanisms (such as `try?` for converting to optionals) will be specified as the design solidifies.
+
+Closure Expressions
+-------------------
+
+A closure expression creates an anonymous function value.
+Closures use the `func` keyword in expression position, with the same parameter and result syntax as a function declaration but without a name:
+
+```
+let increment = func (x: Int) -> Int { return x + 1 }
+```
+
+The type of `increment` in this example is `Func (Int) -> Int`.
+
+### Parameter Type Inference
+
+When the expected type of a closure is known from context, the types of its parameters may be elided:
+
+```
+let numbers = [3, 1, 4, 1, 5]
+let sorted = numbers.sorted(by: func (a, b) -> Bool { return a < b })
+```
+
+Here, the parameter types are inferred from the expected type of the `by` argument.
+
+### Result Type Inference
+
+The result-type clause (`-> T`) may also be elided when the result type can be inferred from the surrounding context or from the type of the value returned in the body:
+
+```
+let sorted = numbers.sorted(by: func (a, b) { return a < b })
+```
+
+### Expression-Body Closures
+
+When a closure's body is a single expression, the `=>` form may be used instead of a braced body with an explicit `return`:
+
+```
+let increment = func (x: Int) => x + 1
+let sorted = numbers.sorted(by: func (a, b) => a < b)
+```
+
+The expression after `=>` is implicitly the return value.
+This form combines naturally with parameter and result type inference to yield compact closures in common cases.
+
+> Note:
+>
+> The `=>` syntax for expression-body closures is adopted as a clear, readable shorthand.
+> Alternative forms (such as `func (x) { x + 1 }` or `func (x) -> { x + 1 }`) were considered but risk visual ambiguity between statement bodies and expression bodies.
+> If experience shows that even shorter closure syntax is desirable, additional forms may be explored in a future revision.
+
+### Closures and Captures
+
+A closure may reference bindings from its enclosing scope.
+These *captured* bindings remain accessible for the lifetime of the closure value:
+
+```
+let offset = 10
+let add_offset = func (x: Int) => x + offset
+add_offset(5)  // 15
+```
+
+> **TODO:**
+>
+> The precise capture semantics (capture by value vs. by reference, explicit capture lists, and the interaction with mutable bindings) are still being designed.
+
+### Restrictions
+
+Closures do not support generic parameters or `where` clauses.
+A closure that needs to be generic should be factored out into a named `func` declaration.
+
+Scrap Reference Expressions
+----------------------------
+
+In limited contexts, a scrap reference may appear where a single expression is expected:
+
+```
+let config = <<default configuration>>
+```
+
+This usage is constrained; see the [Scraps](../literate/scraps.md) chapter for details.
+
+> Note:
+>
+> Developers should carefully scrutinize any use of a scrap reference in expression position.
+> In many cases, a named function, variable, or constant is a better choice.
+>
+> For example, `let config = <<default configuration>>` is just as readable as `let config = DEFAULT_CONFIGURATION`, and the latter requires less cognitive effort for most developers.
+> A case like `let entity = <<deserialize the entity from the json_data>>` is practically calling for a helper function, so that one can write `let entity = deserialize_entity(from: json_data)` instead.
+>
+> A function or constant has a clear advantage over a scrap reference/definition pair: the reader does not need to remember which variable names are in scope (and what they mean) across distant reference and definition sites.
+> The function's signature makes its inputs and outputs explicit.
+>
+> Whenever practical, developers using Lace should consider solving problems *without* scraps, and only leverage scraps when they are truly the best tool for the job.
+> This guidance may eventually be expanded in the [Scraps](../literate/scraps.md) chapter or in a user's guide.

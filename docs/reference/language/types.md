@@ -1,0 +1,765 @@
+Types and Values
+================
+
+Lace is a statically typed language.
+Every expression in Lace has a type that is determined at compile time, and the compiler guarantees that the value produced by evaluating that expression at runtime is an instance of that type.
+
+Values also have types---a value's type is an intrinsic property of the value itself---but the work of the type system is primarily about reasoning over expressions, declarations, and other compile-time constructs, so that the types of values at runtime are known before the program ever executes.
+
+This chapter describes what constitutes a value in Lace, the taxonomy of types, and the key properties of the type system.
+
+Guiding Principles
+------------------
+
+* **Value semantics by default.** All types in Lace have value semantics unless explicitly indicated otherwise. Assigning a value to a new variable, passing it to a function, or returning it from a function produces a logically independent copy. This eliminates a large class of aliasing bugs.
+
+* **No implicit conversions.** Lace does not perform implicit type conversions. All conversions between types must be explicit.
+
+* **Type inference.** Lace infers types in many contexts (local variable bindings, closure parameters, generic arguments) but requires explicit type annotations on function signatures, struct fields, and other public interfaces.
+
+Values
+------
+
+Values in Lace are abstract concepts or quantities.
+They can be described and compared, but they are neither created nor destroyed by a program's execution---they simply *are*.
+A value has no intrinsic notion of identity or location; two descriptions of the same value are interchangeable.
+
+Examples of values, in a purely mathematical sense:
+
+* The number 5
+* The string "hello, world"
+* The set of all pairs of integers
+
+In the semantics of Lace, every value has a *type*.
+Some Lace values corresponding to the abstract examples above:
+
+* The `Int` value `5`
+* The `String` value `"hello, world"`
+* The `Type` value `(Int, Int)`
+
+Note that the last example is itself a type---the tuple type of pairs of integers.
+This is because types are values in Lace.
+
+Types
+-----
+
+Through a mathematical lens, a type can be thought of as a set of values: a value is an *instance* of a type if it is a member of the corresponding set.
+
+Types are themselves values, which means they also have types.
+In order for this self-referential structure to remain logically sound, Lace divides values into a tower of *universes* at distinct *levels*:
+
+* **Level 0** contains ordinary values---the `Int` value `5`, the `String` value `"hello"`, the `Bool` value `true`, and so on.
+* **Level 1** contains the types of ordinary values---what one would normally think of as "types," including `Int`, `String`, `Bool`, `Array<3, Int>`, and user-defined types.
+* **Level 2** contains `Type`, which is the type of ordinary types.
+
+In general, if a value belongs to universe level *N*, its type belongs to universe level *N + 1*.
+
+### Terminology
+
+Throughout this reference, the following conventions apply:
+
+* **value** --- on its own, may refer to a value at any universe level.
+* **ordinary value** --- a level-0 value (e.g., the `Int` `5`, the `String` `"hello"`).
+* **type** --- on its own, may refer to any type (level 1 or above).
+* **ordinary type** --- a level-1 value whose type is `Type` (e.g., `Int`, `String`, `Array<3, Float>`).
+* **kind** --- a level-2 type, including `Type` itself.
+
+Where the meaning is clear from context, the unqualified terms "value" and "type" may be used informally to mean "ordinary value" and "ordinary type," respectively.
+
+> Note:
+>
+> For the vast majority of Lace programs, the universe-level machinery is invisible.
+> Programmers work with ordinary values (level 0) and ordinary types (level 1) without needing to think about levels.
+> The tower of universes matters primarily at the boundaries of the type system's expressiveness---for example, when writing highly generic code that needs to abstract over types themselves.
+
+Fundamental Types
+-----------------
+
+Lace provides a set of built-in types for common data:
+
+### Scalar Numeric Types
+
+#### Scalar Integer Types
+
+Lace provides fixed-width signed and unsigned integer types:
+
+| Signed | Unsigned | Width |
+|--------|----------|-------|
+| `Int8` | `UInt8` | 8 bits |
+| `Int16` | `UInt16` | 16 bits |
+| `Int32` | `UInt32` | 32 bits |
+| `Int64` | `UInt64` | 64 bits |
+| `Int128` | `UInt128` | 128 bits |
+
+In addition, two pairs of platform-dependent integer types are provided:
+
+| Signed | Unsigned | Semantics |
+|--------|----------|-----------|
+| `Int` | `UInt` | The platform's default integer type (typically determined by its C ABI) |
+| `Size` | `USize` | A pointer-sized integer type |
+
+`Int`, `UInt`, `Size`, and `USize` are distinct types, not platform-dependent aliases for a fixed-width type.
+The following containment relationships are guaranteed:
+
+* `Int` can hold all values of `Int32`.
+* `Size` can hold all values of `Int`.
+* `Int64` can hold all values of `Size`.
+
+Containment in the other direction is not guaranteed for the platform-dependent types.
+
+The default type for integer literals is `Int`.
+
+Operations on integer values panic on overflow or underflow.
+
+> Note:
+>
+> Wrapping variants of the arithmetic operators (that silently wrap on overflow rather than panicking) will be provided in a future revision.
+
+#### Arbitrary-Precision Integer Types
+
+Lace defines two arbitrary-precision integer types:
+
+* `BigInt` --- an arbitrary-precision signed integer, corresponding to the mathematical integers (Z).
+* `BigUInt` --- an arbitrary-precision unsigned integer, corresponding to the natural numbers including zero (N).
+
+> Note:
+>
+> `BigInt` and `BigUInt` may not be available in early implementations of Lace.
+> They are included in the type system design to make clear that arbitrary-precision arithmetic is a first-class goal, not an afterthought.
+
+#### Scalar Floating-Point Types
+
+Lace provides three scalar floating-point types corresponding to IEEE 754 formats:
+
+| Type | Alias | IEEE 754 format |
+|------|-------|-----------------|
+| `Float16` | `Half` | `binary16` |
+| `Float32` | `Float` | `binary32` |
+| `Float64` | `Double` | `binary64` |
+
+The aliases `Half`, `Float`, and `Double` are the conventional names.
+`Float` (i.e., `Float32`) is the general-purpose floating-point type.
+Programmers are encouraged to use `Float` unless they have a specific reason to choose a different precision.
+
+The default type for floating-point literals is `Float`.
+
+There is no notion of a platform's "default" floating-point type; the default is always `Float` regardless of target.
+
+`Float16` may not be fully supported in hardware on all targets.
+On platforms without native `Float16` support, operations may be emulated in software.
+It is also possible that operations on a given floating-point type may be carried out internally at a higher intermediate precision and then rounded to the result type.
+
+> Note:
+>
+> Lace will eventually need mechanisms to control floating-point optimization behavior---such as permitting reassociation, forming fused multiply-adds, controlling intermediate precision, and handling denormalized values.
+> These controls are deferred until a numerical computing expert can inform the design.
+
+### Bool
+
+The type `Bool` has exactly two values: `true` and `false`.
+
+### Character and Code-Point Types
+
+Lace provides a family of types for working with individual characters and code points at varying levels of abstraction:
+
+| Type | Represents |
+|------|------------|
+| `Character` | A single Unicode extended grapheme cluster---what a person would typically identify as one visible symbol. A `Character` may be composed of multiple Unicode scalar values. |
+| `Unicode.CodePoint` | Any Unicode code point (U+0000 through U+10FFFF). |
+| `Unicode.Scalar` | A Unicode scalar value---any code point that is *not* a surrogate code point (i.e., excluding U+D800 through U+DFFF). |
+| `ASCII.Character` | Any ASCII code point (U+0000 through U+007F). |
+
+All four types can be used as the type of a character literal expression.
+The compiler verifies at compile time that the text within the literal satisfies the constraints of the target type (e.g., a character literal assigned to `ASCII.Character` must contain only an ASCII code point).
+
+The following implicit conversions are available, reflecting that each narrower representation is a strict subset of the wider ones:
+
+* `ASCII.Character` is convertible without loss to `Unicode.Scalar`, `Unicode.CodePoint`, or `Character`.
+* `Unicode.Scalar` is convertible without loss to `Unicode.CodePoint` or `Character`.
+
+No implicit conversion exists in the other direction; narrowing conversions must be explicit.
+
+Lace also provides code-unit types for working with text at the level of specific binary encodings:
+
+| Type | Represents |
+|------|------------|
+| `UTF8.CodeUnit` | A single UTF-8 code unit (an octet). |
+| `UTF16.CodeUnit` | A single UTF-16 code unit. |
+| `UTF32.CodeUnit` | A single UTF-32 code unit. |
+
+Code-unit types are intended for low-level encoding and decoding operations.
+They should not be confused with code points or characters: a single code point or character may require multiple code units in a given encoding, and a raw code unit does not necessarily correspond to a meaningful textual element on its own.
+
+### The `String` Type
+
+The type `String` represents a sequence of `Character` values (Unicode extended grapheme clusters).
+Strings are value types: mutating a copy of a string does not affect the original.
+
+Because `String` is defined in terms of grapheme clusters, it does not always obey the properties one might expect of a simple sequence type.
+In particular, concatenating a string of *N* characters with a string of *M* characters may produce a string of fewer than *N + M* characters, because Unicode scalar values at the boundary of the two strings may merge into a single extended grapheme cluster in the result.
+
+Equality comparison on `String` values (and on `Character` values) is performed as if both operands are first converted to a Unicode normal form, so that precomposed characters and equivalent combining sequences compare as equal.
+
+> **TODO:**
+>
+> The exact Unicode normalization form used for comparison (NFC, NFD, etc.) needs to be specified.
+
+> Note:
+>
+> `String` will need to provide APIs for accessing its content as a sequence of `Unicode.Scalar` values and as the underlying `UTF8.CodeUnit` storage (and potentially other encoding views).
+> The detailed design of these APIs is beyond the scope of the first version of Lace.
+
+Tuple Types
+-----------
+
+A tuple type groups a fixed number of values of potentially different types into a single compound value.
+The parenthesized syntax `(A, B, C)` is sugar for the named generic type `Tuple<A, B, C>` in the standard library; the two notations are fully interchangeable.
+
+```
+let pair: (Int, String) = (42, "answer")
+let same: Tuple<Int, String> = pair        // equivalent type
+```
+
+Tuple elements are accessed by positional index using dot syntax:
+
+```
+let x = pair.0    // 42
+let y = pair.1    // "answer"
+```
+
+Tuples do not support named labels on their elements.
+All elements are identified by index alone.
+
+A two-or-more-element comma-separated list inside parentheses forms a tuple.
+A single expression in parentheses is a parenthesized expression, not a one-element tuple.
+If a one-element tuple is needed, the explicit `Tuple` constructor can be used: `Tuple(value)`.
+
+> Note:
+>
+> The Python-style trailing-comma syntax for one-element tuples (e.g., `(a,)`) is not supported and will be diagnosed as an error, because it is ambiguous with Lace's general support for trailing commas in argument and element lists.
+
+### Unit
+
+The `Unit` type is an alias for the empty tuple type `()` (equivalently, `Tuple<>`).
+It has exactly one value, also written `()`.
+
+`Unit` is the implicit return type of functions that do not declare a result type, and it is the type of expressions evaluated purely for their side effects.
+
+Collection Types
+----------------
+
+### Array
+
+`Array<N, T>` is an ordered collection of `N` elements of type `T`, where `N` is a non-negative integer and `T` is the element type.
+Arrays are value types.
+
+```
+let rgb: Array<3, Float> = [0.2, 0.5, 0.8]
+let matrix: Array<3, Array<3, Float>> = [[1,0,0], [0,1,0], [0,0,1]]
+```
+
+The element count `N` is part of the type: `Array<3, Float>` and `Array<4, Float>` are distinct types.
+
+When the element count is not statically known, the wildcard `_` can be used in place of `N`:
+
+```
+let numbers: Array<_, Int> = [1, 2, 3]
+var items: Array<_, String> = ["hello", "world"]
+items.append("!")
+```
+
+`Array<_, T>` is syntactic sugar for an existentially quantified type: it is equivalent to writing `exists N: Int . Array<N, T>`.
+Under this interpretation, the specific element count is part of the *value* rather than part of the type of the variable, so operations that change the element count (such as appending) are permitted.
+
+When an array literal appears in a context without a specific element-count constraint, the element count is inferred from the literal:
+
+```
+let pair = [10, 20]           // Array<2, Int>
+let empty: Array<_, Int> = [] // Array<_, Int>
+```
+
+> Note:
+>
+> The generic arguments are ordered `<N, T>` rather than `<T, N>` for two reasons: consistency with `Dictionary<K, V>` and function types (domain before codomain), and improved readability for nested arrays (`Array<3, Array<5, Float>>` reads more naturally than the alternative ordering).
+
+### Bracket Syntax for Arrays
+
+In addition to the generic spelling `Array<N, T>`, Lace provides a bracket syntax that is more compact and scales naturally to multi-dimensional arrays:
+
+| Syntax | Meaning |
+|--------|---------|
+| `Array [N] T` | Fixed-length array of `N` elements of type `T`. Equivalent to `Array<N, T>`. |
+| `Array [N][M] T` | 2D fixed-length array. Sugar for `Array [N] (Array [M] T)` (equivalently, `Array<N, Array<M, T>>`). Dimension order matches indexing order: `a[i][j]` indexes with `i` along `N` and `j` along `M`. |
+| `Array [] T` | Unknown-length array. Sugar for `Array<_, T>`. |
+| `Array [][] T` | 2D unknown-length, **non-ragged**: the implied existentials for unknown dimension lengths are floated all the way out, i.e., `exists N, M . Array [N][M] T`. For a ragged array, use explicit nesting: `Array [] (Array [] T)`. |
+
+```
+let rgb: Array [3] Float = [0.2, 0.5, 0.8]
+let identity: Array [3][3] Float = [[1,0,0], [0,1,0], [0,0,1]]
+var items: Array [] String = ["hello", "world"]
+```
+
+`Array` acts as a semi-keyword (like `Func`), triggering special parsing behavior.
+Even `Array[...]` (without a space) triggers the type syntax parser, not subscript.
+The space between `Array` and `[` is a formatting convention enforced by the auto-formatter, not a semantic requirement.
+If a user writes `Array[Int]` (Python-style), the compiler produces a tailored diagnostic.
+
+The `ContainerType [dims] ElementType` pattern is reserved for future array-like types (tensors, matrices, vectors), motivated by the longer-term goal of making Lace a strong language for GPU and tensor computations.
+
+> Note:
+>
+> Lace intentionally provides a single array type rather than separate types for fixed-count arrays, dynamic arrays, slices, vectors, matrices, or tensors.
+> Whether this unified approach proves tractable for all use cases---particularly for numerical and tensor computing---remains to be seen.
+> The bracket syntax is designed to scale to multi-dimensional use cases, and future array-like types may adopt the same `ContainerType [dims] ElementType` pattern.
+
+**Terminology.** When referring to the number of elements in an array (or any other collection), Lace documentation and APIs use the term *element count* or simply *count*.
+The term *length* is acceptable where it reads more naturally.
+The term *size* is reserved for measurements in bytes or other explicitly stated units, and is never used to mean element count.
+
+### Dictionary
+
+`Dictionary<K, V>` is a collection of key-value pairs, where keys are of type `K` and values are of type `V`.
+`K` must conform to the `Hashable` interface.
+Dictionaries are value types.
+
+```
+let scores: Dictionary<String, Int> = ["Alice": 95, "Bob": 87]
+```
+
+Two dictionaries are equal if they contain the same set of key-value pairs, regardless of insertion order.
+However, iteration over a particular `Dictionary` variable is guaranteed to enumerate its entries in a deterministic order that reflects the order in which keys were inserted.
+
+> Note:
+>
+> If a use case demands the extra performance that nondeterministic iteration order can provide, a dedicated type (e.g., `UnorderedDictionary`) may be added in the future.
+
+### Set
+
+`Set<T>` is a collection of unique elements of type `T`.
+`T` must conform to the `Hashable` interface.
+Sets are value types.
+
+```
+let tags: Set<String> = ["urgent", "bug", "frontend"]
+```
+
+Sets support the following operators for combining sets:
+
+| Operator | Meaning |
+|----------|---------|
+| `a & b` | Intersection --- elements present in both `a` and `b` |
+| `a \| b` | Union --- elements present in `a`, `b`, or both |
+| `a - b` | Difference --- elements present in `a` but not in `b` |
+
+Two sets are equal if they contain the same elements, regardless of insertion order.
+However, iteration over a particular `Set` variable is guaranteed to enumerate its elements in a deterministic order that reflects the order in which elements were inserted.
+
+> Note:
+>
+> If a use case demands the extra performance that nondeterministic iteration order can provide, a dedicated type (e.g., `UnorderedSet`) may be added in the future.
+
+> Note:
+>
+> The literal syntax for sets (if it differs from arrays) is still being determined.
+
+> **TODO:**
+>
+> The rules for hashing of the standard floating-point types require careful design, because IEEE 754 not-a-number (NaN) values violate the reflexivity property of equality (`NaN != NaN`), which most `Hashable` contracts assume.
+> In an initial implementation of Lace, floating-point types will likely *not* conform to `Hashable`, so that the best approach can be determined without committing to a potentially unsound default.
+> Options include a wrapper type that defines a specific NaN-handling policy, a separate `HashableFloat` interface, or canonicalizing NaN values during hashing.
+
+Optional Types
+--------------
+
+An optional type `T?` represents a value that is either present (of type `T`) or absent (`null`).
+
+```
+var name: String? = "Alice"
+name = null
+```
+
+Optionals are the standard way to represent the absence of a value in Lace.
+Conceptually, `Optional<T>` is an untagged union equivalent to `T | Null`---a value is either of type `T` or it is the unique value `null` of type `Null`.
+This is a deliberate design choice: because optionals are not a tagged algebraic data type, the compiler can refine type information through conditions like `if x is not null`, narrowing the type of `x` in subsequent code.
+
+> Note:
+>
+> Lace does not support arbitrary untagged union types.
+> The `T | Null` model is a specific, built-in case that applies only to optional types.
+> The `T?` syntax remains the standard shorthand for `Optional<T>`.
+
+Unwrapping an optional can be done with `if let`, `guard let`, pattern matching in a `match`, or a condition such as `x is not null`.
+
+Uninhabited Types
+-----------------
+
+An *uninhabited type* is a type with no instances---it corresponds to the empty set.
+A type is uninhabited if there is no way to construct a value of that type.
+
+Examples of uninhabited types:
+
+* An `enum` type with no `case`s.
+* A `struct` or `record` type where the type of any field is uninhabited.
+
+Lace provides a canonical uninhabited type called `Never`.
+The name reflects its primary use case: a function with return type `Never` is one that never returns.
+Such a function must diverge---by panicking, looping indefinitely, or raising an error that is always propagated.
+
+`Never` is the type of a `raise` expression and of a call to any function that returns `Never`.
+An expression of type `Never` is implicitly convertible to any other type, because the conversion can never actually occur at runtime.
+This allows diverging expressions to appear in any context without a type mismatch:
+
+```
+let value: Int = if condition then compute() else raise Error("unreachable")
+```
+
+Function Types
+--------------
+
+A function type describes the signature of a callable value.
+The general form is:
+
+```
+Func (parameters) effects -> ResultType
+```
+
+where `Func` is a required keyword, *parameters* is a comma-separated list, *effects* is zero or more effect clauses, and *ResultType* is the type of the value the function returns.
+
+The `Func` keyword makes function types immediately distinguishable from parenthesized or tuple types.
+Without it, an expression like `(Int, Int)` would be ambiguous between a tuple type and the parameter list of a function type.
+The space between `Func` and the parameter list is required, to avoid visually grouping `Func(...)` as if it were a constructor call.
+
+### Parameters in Function Types
+
+Each parameter in a function type may include:
+
+* An optional **external label**, written before the type (e.g., `to: String`).
+* An optional **passing mode**, using the same keywords as function declarations (`borrow`, `inout`, `out`, `consume`, `ref`, etc.).
+
+```
+Func (Int, Int) -> Int
+Func (from: String, to: String) -> Bool
+Func (a: inout Int, b: inout Int) -> Unit
+```
+
+A function type with labeled parameters is distinct from one without: `Func (x: Int, y: Int) -> Int` and `Func (Int, Int) -> Int` are different types.
+
+### Result Types
+
+The result type appears after `->`.
+The `-> ResultType` clause is required; it cannot be omitted even when the result type is `Unit`.
+
+The result type may be a reference or borrow type when the function yields a reference to storage rather than returning a value by copy.
+This arises most commonly with `property` and `subscript` accessor functions:
+
+```
+Func (this: Array<_, Int>, index: Int) -> borrow Int
+```
+
+### Effect Clauses
+
+Between the parameter list and `->`, a function type may include zero or more *effect clauses* that describe the type-system-relevant effects the function may have:
+
+| Clause | Meaning |
+|--------|---------|
+| `raises X` | The function may raise errors of type `X`. A function type with `raises Never` is equivalent to one without a `raises` clause. |
+| `async` | The function may suspend execution (i.e., it may `await` internally). |
+| `accessor` | The function is a coroutine that `yield`s exactly once, as used by `property` and `subscript` accessors. |
+
+```
+Func (String) raises IOError -> Data
+Func (URL) async raises NetworkError -> Response
+Func () async -> Unit
+```
+
+A function type without any effect clauses describes a function that is synchronous and cannot raise.
+
+> **TODO:**
+>
+> The `accessor` effect is documented as a modifier *before* `func` in function declarations (`accessor func`), but consistency argues for all effects to appear in a single position in both declarations and types.
+> The exact resolution of this syntactic tension is still being worked out.
+
+> See also:
+>
+> [Automatic Differentiation](./autodiff.md) describes a planned differentiability annotation that may eventually appear as an effect clause or type-level property on function types.
+
+### Examples
+
+```
+Func (Int, Int) -> Int                                // simple pure function
+Func (from: String, to: String) -> Bool               // labeled parameters
+Func (a: inout Int, b: inout Int) -> Unit             // mutable-borrow parameters
+Func (String) raises IOError -> Data                  // may raise
+Func (URL) async raises NetworkError -> Response      // async, may raise
+```
+
+Functions may be assigned to variables, passed as arguments, and returned from other functions.
+
+User-Defined Types
+------------------
+
+### Struct Types
+
+A `struct` declaration introduces a nominal value type with named fields.
+Struct types support member access but do not support subtyping or inheritance.
+A struct body contains only field declarations; functions and other declarations associated with the type are placed in `implement` blocks, which populate the type's namespace.
+See [Declarations](./declarations.md#struct-declarations).
+
+### Enum Types
+
+An `enum` declaration introduces a nominal type with a closed set of cases, optionally carrying associated values.
+Enum types support pattern matching via `match`.
+An enum body contains only `case` declarations; functions and other declarations associated with the type are placed in `implement` blocks.
+See [Declarations](./declarations.md#enum-declarations).
+
+### Record Types
+
+A `record` declaration introduces a nominal value type that supports hierarchical subtyping.
+Records may be `abstract` (serving as base types that cannot be instantiated directly) or concrete.
+Unlike class-based inheritance in other languages, record hierarchies preserve value semantics and do not involve virtual dispatch.
+A record body contains only field declarations; functions and other declarations associated with the type are placed in `implement` blocks.
+See [Declarations](./declarations.md#record-declarations).
+
+For details on how type namespaces work---including lookup rules and `implement` blocks---see [Types as Namespaces](./declarations.md#types-as-namespaces).
+
+Interfaces
+----------
+
+An `interface` declaration defines a set of requirements (function signatures, associated types, etc.) that types may conform to.
+A type conforms to an interface through an explicit `implement` declaration.
+All declarations inside an `implement` block---whether a plain implementation or a conformance implementation---are visible for lookup on the type (see [Implementation Declarations](./declarations.md#implementation-declarations)).
+
+An interface is a value at universe level 1---the same level as ordinary types---but it is *not* itself an ordinary type.
+Rather than being a set of ordinary values, an interface describes a set of *requirements* that ordinary types may satisfy.
+The meaningful relationship is *conformance*: the proposition that an ordinary type satisfies an interface's requirements.
+When such a proposition holds, it is backed by a *conformance witness*---an ordinary value (level 0) that provides concrete implementations of the interface's requirements for that type.
+Operationally, a conformance witness can be thought of as a struct of function pointers.
+
+The constraint syntax `T : Printable` in a generic parameter list is shorthand for requiring that a conformance witness exists for `T` with respect to `Printable`.
+
+Because an interface is not an ordinary type, using an interface name in a position where an ordinary type is expected (e.g., as a parameter type) is an error:
+
+```
+func print(value: Printable) // ERROR: `Printable` is an interface, not a type.
+                             // Did you mean `any Printable` or `some Printable`?
+```
+
+To use an interface to describe the type of a value, a programmer must choose between an *existential* (`any`) or a *constrained opaque* (`some`) type, described below.
+
+Interfaces can also be used as constraints on generic parameters, allowing functions and types to be generic over any conforming type:
+
+```
+func print<T: Printable>(value: T)
+{
+    let text = value.description()
+    // ...
+}
+```
+
+### `any` Types
+
+An `any` type is an existential type that can hold a value of *any* ordinary type conforming to the named interface.
+For example, `any Printable` can hold a `String`, an `Int`, or a value of any other type that implements `Printable`.
+
+```
+var items: Array<_, any Printable> = []
+items.append(42)
+items.append("hello")
+```
+
+Semantically, `any Printable` is equivalent to the existential quantification `exists T: Printable . T`.
+At runtime, a value of type `any Printable` carries both the underlying value and a *conformance witness* that provides access to the interface's requirements for the value's concrete type.
+
+Because the concrete type is erased, only the operations declared by the interface (and its inherited interfaces) are available on a value of `any` type.
+
+### `some` Types
+
+A `some` type represents a single, specific ordinary type that conforms to the named interface, but whose identity is not revealed to the caller or the surrounding context.
+
+When used as a **parameter type**, `some` is shorthand for universal quantification---the function accepts any conforming type, and each call site may provide a different concrete type:
+
+```
+func print(value: some Printable)
+{
+    let text = value.description()
+    // ...
+}
+```
+
+This is equivalent to the generic form `func print<T: Printable>(value: T)`, and the compiler may use either form interchangeably.
+
+When used as a **result type**, `some` indicates that the function returns a value of a fixed concrete type that the caller cannot name, but can rely on conforming to the stated interface:
+
+```
+func make_greeting() -> some Printable
+{
+    return "hello, world"
+}
+```
+
+The caller of `make_greeting` knows the result conforms to `Printable`, and the compiler tracks the concrete type for optimization purposes, but the type is not exposed in the function's public interface.
+
+> Note:
+>
+> The detailed design of interfaces---including associated types, conditional conformances, and the interaction between `any` and `some` types---is still being developed.
+> The syntax for constraints and `where` clauses is described in [Generic Declarations](./declarations.md#generic-declarations).
+>
+> `Differentiable` is a planned standard-library interface central to Lace's automatic differentiation support; see [Automatic Differentiation](./autodiff.md).
+
+Type Aliases
+------------
+
+A type alias introduces a new name for an existing type.
+The alias and the original type are fully interchangeable:
+
+```
+alias Name = String
+alias Matrix3x3 = Array<3, Array<3, Float>>
+```
+
+See [Declarations](./declarations.md#alias-declarations).
+
+Generics
+--------
+
+Many types and functions in Lace can be parameterized with generic parameters.
+When a generic parameter is used as a type, the set of operations available on values of that type is determined by the constraints placed on the parameter.
+
+```
+func max<T: Comparable>(a: T, b: T) -> T
+{
+    if a >= b { return a } else { return b }
+}
+```
+
+Here `T` is a generic parameter constrained to conform to the `Comparable` interface, so the `>=` operator is available.
+
+Internally, the compiler represents the type of a generic declaration as a *generic type*---a form of dependent function type where the parameters are given inside `<>` rather than `()`, and where the types of later parameters (and the result) may reference earlier generic parameters.
+For example, the type of `max` above could be written in pseudo-notation as:
+
+```
+<T: Type, _: T is Comparable> -> (a: T, b: T) -> T
+```
+
+This notation is not part of Lace's surface syntax.
+At present, Lace provides no way for users to write generic types directly; generic parameters can only be introduced as part of a declaration (a `func`, `struct`, `interface`, etc.).
+This restriction is a deliberate design choice to limit the complexity exposed to programmers, and is expected to remain in place unless a strongly compelling use case for user-facing generic types is identified.
+
+> Note:
+>
+> The dependent structure of generic types---where later parameter types can reference earlier parameters---hints at a deeper generalization.
+> Ordinary function types may eventually need a similar ability to express dependencies between parameters, but that extension is not currently planned.
+
+The syntax for declaring generic parameters, `where` clauses, and constraints is described in [Generic Declarations](./declarations.md#generic-declarations).
+
+Subtyping
+---------
+
+Lace's subtyping relationships are intentionally limited:
+
+* A concrete record type is a subtype of any abstract record type it (transitively) extends.
+* An optional type `T?` is a supertype of `T` (a non-optional value can be used where an optional is expected).
+
+There is no general structural subtyping. Lace does not have class-based inheritance, and interfaces do not introduce subtyping relationships (they constrain generics).
+
+> Note:
+>
+> The subtyping rules, particularly around records and optionals, will be specified more precisely as the type system is finalized.
+
+Reference Types
+---------------
+
+Lace is designed around value semantics, and the types that most programmers work with day-to-day are *data types*---ordinary types like `Int`, `String`, `Array<3, Float>`, user-defined `struct`s, and so on.
+Data types describe the values that can be stored in a storage location such as a variable, passed by value, or used as generic type arguments.
+
+However, the Lace type system also understands a broader family of types that capture how a value is *accessed* rather than what the value *is*.
+These *reference types* arise in specific, limited contexts:
+
+* **Parameter and result types** of functions, where modifiers like `inout`, `borrow`, or `ref` describe how the callee accesses an argument's storage.
+* **Expression types during type-checking**, where the compiler tracks reference information to enforce borrowing rules, diagnose access errors, and resolve overloads.
+
+Reference types do *not* appear as the types of local variables, fields, or generic type arguments.
+When a reference-typed expression is used to initialize a variable (e.g., `var x = p` where `p` is an `inout Int` parameter), the inferred type of the variable is the underlying data type (`Int`), not the reference type.
+
+### Data Types
+
+A *data type* is any ordinary type that describes storable data.
+All of the types described earlier in this chapter---scalar types, strings, tuples, collections, optionals, user-defined types, and so on---are data types.
+
+Data types are the types given to storage locations (including memory locations), because they describe the values that can be stored in such a location.
+The types of local variables (`let` and `var`), fields of `struct`s and `record`s, payload values of `enum` `case`s, and the generic type arguments of types like `Array`, `Tuple`, `Dictionary`, etc. must all be data types.
+
+### Borrow Types
+
+A *borrow type* represents a temporary, scoped reference to an existing storage location, with guarantees about exclusivity that eliminate concerns about aliasing and concurrent mutation.
+
+Lace distinguishes two borrow types:
+
+| Type | Meaning |
+|------|---------|
+| `borrow T` | An immutable borrow: the callee may read from the location but not write to it. Other immutable borrows of the same location may coexist. |
+| `inout T` | A mutable borrow: the callee may read from and write to the location. The borrow is *exclusive*---no other access to the location is permitted for the duration of the borrow. |
+
+Within a function body, a parameter declared as `borrow T` or `inout T` has the corresponding borrow type when used as an expression.
+The type checker uses this information to enforce that, for example, an `inout` parameter can appear on the left-hand side of an assignment, while a `borrow` parameter cannot.
+
+### Memory Reference Types
+
+A *memory reference type* represents a reference to a memory location without the exclusivity guarantees of a borrow.
+Code operating through a memory reference must account for the possibility of aliased or concurrent access.
+
+A memory reference type is written `ref <access> T`, where the access mode qualifier may be:
+
+| Access | Meaning |
+|--------|---------|
+| *(omitted)* | Read-write access (the default). |
+| `readonly` | Read-only access. |
+| `writeonly` | Write-only access. |
+
+Memory reference types are primarily relevant to low-level and systems programming (e.g., GPU programming, interop with C APIs).
+For most Lace code, borrow types are the appropriate mechanism for passing values by reference.
+
+> Note:
+>
+> Memory reference types may eventually support an *address-space* qualifier (e.g., `ref readonly groupshared Float`) for GPU and other heterogeneous-memory targets.
+> Address-space qualifiers are deferred until the relevant use cases are better understood.
+
+> Note:
+>
+> If and when Lace introduces an unsafe pointer type, it is expected to take the form `Ptr<T>` where the type argument `T` may include access-mode (and eventually address-space) qualifiers, e.g., `Ptr<readonly Int>`.
+
+### Parameter-Passing Modes
+
+The reference types described above surface most visibly as *parameter-passing modes* on function parameters.
+The full set of modes is:
+
+| Syntax | Meaning |
+|--------|---------|
+| `T` (or equivalently `in T`) | Call by value. The callee receives an independent copy. This is the default for copyable types. |
+| `borrow T` | Immutable borrow. The callee receives a read-only reference to the caller's storage. This is the default for non-copyable types. |
+| `inout T` | Mutable borrow. The callee receives an exclusive read-write reference. The caller's value may be modified when the callee returns. |
+| `out T` | Output parameter. The argument location must be uninitialized on entry; the callee must fully initialize it before returning normally. Semantically equivalent to an additional return value. |
+| `consume T` | Ownership transfer into the callee. The callee takes ownership of the argument; the caller's binding becomes uninitialized after the call. This is the dual of `out`. |
+| `ref T` | Explicit memory reference (read-write by default). Unlike `inout`, no exclusivity is guaranteed. |
+| `ref readonly T` | Read-only memory reference, without exclusivity. |
+| `ref writeonly T` | Write-only memory reference, without exclusivity. |
+
+At a call site, arguments for parameters using a non-default mode must be preceded by the corresponding keyword:
+
+```
+func swap(a: inout Int, b: inout Int) { ... }
+
+var x = 1
+var y = 2
+swap(a: inout x, b: inout y)
+```
+
+> Note:
+>
+> The `in` keyword for the default call-by-value mode is implicit and cannot be written explicitly.
+> It is listed here for completeness; in practice, parameters are simply declared with their data type.
+
+> **TODO:**
+>
+> The precise rules for how borrow and reference types interact with expression typing, overload resolution, and diagnostics are still being worked out.
+> The descriptions above capture the intended design direction; the details will be refined during implementation.

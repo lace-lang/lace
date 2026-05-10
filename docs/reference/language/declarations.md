@@ -1,0 +1,1110 @@
+Declarations
+============
+
+Declarations introduce named entities---functions, types, constants, and other constructs---into a Lace program.
+Declarations may appear at the top level of a module (inside top-level chunks and scrap definitions in a Lace document) or inside `implement` blocks.
+Type bodies (`struct`, `enum`, `record`) contain only data declarations---fields and cases---not functions or other constructs.
+To associate functions, properties, or other declarations with a type, use `implement` blocks (see [Implementation Declarations](#implementation-declarations) and [Types as Namespaces](#types-as-namespaces)).
+
+This chapter describes each form of declaration syntax.
+
+Function Declarations
+---------------------
+
+A function declaration introduces a named subroutine.
+
+```
+func function_name(external_label internal_name: ParamType, ...) -> ReturnType
+{
+    // body
+}
+```
+
+### Parameters
+
+Each parameter in a function declaration has:
+
+* An **internal name**, which is used to refer to the parameter within the function body
+* A **type annotation**
+* An optional **external label**, which callers must use at the call site
+* An optional **default value**
+
+If a parameter is declared with a single name, it has no external label and is passed positionally at the call site.
+If a parameter is declared with two names, the first is the external label and the second is the internal name.
+
+```
+func add(left: Int, right: Int) -> Int
+{
+    return left + right
+}
+
+func move(from source: Point, to destination: Point) { ... }
+```
+
+In the first function, `left` and `right` are positional parameters with no external labels: the call site reads `add(1, 2)`.
+In the second, `from` and `to` are external labels that appear at the call site: `move(from: a, to: b)`.
+
+### Default Values
+
+A parameter may specify a default value with `=`:
+
+```
+func connect(to host: String, port: Int = 80) { ... }
+```
+
+Parameters with default values may be omitted at the call site.
+
+### Parameter-Passing Modes
+
+By default, a parameter receives a copy of the argument's value (call by value).
+A parameter may specify a *passing mode* that changes how the argument is received:
+
+```
+func swap(a: inout Int, b: inout Int)
+{
+    let tmp = a
+    a = b
+    b = tmp
+}
+```
+
+The available modes are:
+
+| Mode | Declaration syntax | Meaning |
+|------|--------------------|---------|
+| *(default)* | `name: T` | Call by value. The callee receives an independent copy. This is the default for copyable types. |
+| `borrow` | `name: borrow T` | Immutable borrow. The callee receives a read-only reference to the caller's storage. This is the default for non-copyable types. |
+| `inout` | `name: inout T` | Mutable borrow. The callee receives an exclusive read-write reference. Changes are visible to the caller when the callee returns. |
+| `out` | `name: out T` | Output parameter. The argument must be uninitialized on entry; the callee must initialize it before returning normally. |
+| `consume` | `name: consume T` | Ownership transfer. The callee takes ownership of the argument; the caller's binding becomes uninitialized after the call. |
+| `ref` | `name: ref T` | Explicit memory reference (read-write). Unlike `inout`, no exclusivity is guaranteed. |
+| `ref readonly` | `name: ref readonly T` | Read-only memory reference, without exclusivity. |
+| `ref writeonly` | `name: ref writeonly T` | Write-only memory reference, without exclusivity. |
+
+At a call site, arguments for parameters using a non-default mode must be preceded by the corresponding keyword:
+
+```
+var x = 1
+var y = 2
+swap(a: inout x, b: inout y)
+```
+
+This requirement makes it visible at the call site that a variable may be mutated or consumed by the call.
+
+For a detailed discussion of the underlying type-system concepts---including the distinction between borrow types and memory reference types---see [Reference Types](./types.md#reference-types).
+
+### Return Type
+
+The return type is specified after `->`.
+If the `-> ReturnType` clause is omitted, the function has an implicit return type of `Unit`.
+
+### Generic Parameters
+
+A function may declare generic parameters in angle brackets after the function name.
+See [Generic Declarations](#generic-declarations) for details on generic parameter clauses and constraints.
+
+```
+func identity<T>(value: T) -> T
+{
+    return value
+}
+```
+
+### The `this` Parameter
+
+Any parameter of a function may be named `this`.
+A `this` parameter is not syntactically special---it may appear at any position in the parameter list and may have an external label, a type annotation, and a default value like any other parameter.
+Its significance is that it enables *dot-call syntax* at the call site.
+
+When the compiler encounters a call of the form `x.foo(...)`, it considers all functions named `foo` that have a `this` parameter, and checks whether the expression `x` can be matched to that parameter.
+If the `this` parameter has an external label, the dot-call syntax implicitly satisfies it---the caller does not spell out the label.
+
+For example, given this function:
+
+```
+func append<T>(value: T, to this: List<T>) { ... }
+```
+
+Both of the following calls are valid:
+
+```
+append(y, to: x)
+x.append(y)
+```
+
+In the second form, `x` is matched to the `this` parameter, and the external label `to` is implicitly satisfied by the dot-call notation.
+
+This mechanism is the sole basis for "method-like" call syntax in Lace.
+There is no special `method` declaration form; any function with a `this` parameter can be called with dot syntax, and any function without one cannot.
+
+### Inferring the Type of `this`
+
+In certain declaration contexts, a `this` parameter may elide its type annotation, and the type is inferred from the surrounding context:
+
+* Inside an `interface` body, `this` has the implicit type `This` (the conforming type).
+* Inside an `implement` body, `this` has the implicit type of the concrete type named in the `implement` declaration. If the type is generic, the implicit type includes the generic parameters of the `implement` block (e.g., inside `implement<A, B> Pair<A, B> { ... }`, an unadorned `this` has type `Pair<A, B>`).
+
+In all cases, explicit type annotations on `this` are permitted and override the inferred type.
+
+### Operator Functions
+
+A function may implement an operator by using the operator symbol as its name.
+All operator functions require a fixity modifier---`infix`, `prefix`, or `postfix`---before the `func` keyword.
+
+An infix operator function takes two parameters:
+
+```
+infix func +(left: Int, right: Int) -> Int { ... }
+infix func +<T: Addable>(left: T, right: T) -> T { ... }
+```
+
+For generic operator functions, the generic parameter clause follows the operator symbol, just as it would follow an alphabetic function name.
+
+A prefix or postfix operator function takes one parameter:
+
+```
+prefix func -(n: Int) -> Int { ... }
+postfix func ++(n: inout Int) -> Int { ... }
+```
+
+The modifier must match the fixity declared for the operator (see [Operator Declarations](#operator-declarations)).
+
+Lace does not support user-defined named infix functions (using ordinary identifiers as infix operators).
+The logical operators `and` and `or` are built-in syntax with hardcoded short-circuit semantics (see [Expressions](./expressions.md#infix-operator-expressions)), not user-defined operators.
+
+> See also:
+>
+> Function declarations may eventually carry a *differentiability annotation* indicating that the function is suitable for automatic differentiation.
+> The syntax and semantics for this are still being designed; see [Automatic Differentiation](./autodiff.md).
+
+Struct Declarations
+-------------------
+
+A `struct` declaration introduces a named value type with a fixed set of fields.
+
+```
+struct Point
+{
+    var x: Float
+    var y: Float
+}
+```
+
+Struct types have value semantics: assigning a struct value to a new variable, passing it to a function, or returning it from a function produces an independent copy.
+
+### Fields
+
+Fields are declared with `var` (mutable) or `let` (immutable):
+
+```
+struct Point
+{
+    var x: Float
+    var y: Float
+}
+```
+
+A field declared with `let` cannot be modified after initialization.
+
+Fields may have default values:
+
+```
+struct Config
+{
+    var timeout: Int = 30
+    var retries: Int = 3
+    var verbose: Bool = false
+}
+```
+
+> Note:
+>
+> The precise semantics of `let` fields---including how they interact with initialization and memberwise constructors---are still being refined.
+
+A struct body contains only field declarations.
+Functions and other declarations associated with a struct type are placed in `implement` blocks.
+See [Types as Namespaces](#types-as-namespaces) for how namespace membership works.
+
+### Interface Conformance
+
+A struct may declare conformance to one or more interfaces in its header:
+
+```
+struct Point: Printable
+{
+    var x: Float
+    var y: Float
+}
+```
+
+This is equivalent to writing a separate `implement Printable for Point {}` declaration.
+The conformance's requirements are satisfied by whatever visible functions match---whether declared at module scope or inside an `implement` block.
+
+### Generic Structs
+
+A struct may declare generic parameters.
+See [Generic Declarations](#generic-declarations) for details.
+
+```
+struct Pair<A, B>
+{
+    var first: A
+    var second: B
+}
+```
+
+Enum Declarations
+-----------------
+
+An `enum` declaration introduces a named algebraic data type whose values are drawn from a fixed set of *cases*.
+
+```
+enum Direction
+{
+    case North
+    case South
+    case East
+    case West
+}
+```
+
+### Associated Values
+
+Each case of an enum may carry associated values:
+
+```
+enum Shape
+{
+    case Circle(radius: Float)
+    case Rectangle(width: Float, height: Float)
+}
+```
+
+Enum types, like structs, have value semantics.
+The set of cases is closed: all cases must be listed in the enum declaration, and exhaustiveness checking in `match` statements takes all cases into account.
+
+An enum body contains only `case` declarations.
+Functions and other declarations associated with an enum type are placed in `implement` blocks.
+See [Types as Namespaces](#types-as-namespaces) for how namespace membership works.
+
+### Interface Conformance
+
+An enum may declare conformance to one or more interfaces in its header:
+
+```
+enum Direction: Printable
+{
+    case North
+    case South
+    case East
+    case West
+}
+```
+
+This is equivalent to writing a separate `implement Printable for Direction {}` declaration.
+The conformance's requirements are satisfied by whatever visible functions match---whether declared at module scope or inside an `implement` block.
+
+### Generic Enums
+
+An enum may declare generic parameters.
+See [Generic Declarations](#generic-declarations) for details.
+
+```
+enum Optional<T>
+{
+    case Some(T)
+    case None
+}
+```
+
+Record Declarations
+-------------------
+
+A `record` declaration introduces a value type that supports hierarchical subtyping.
+At the most basic level, a record is similar to a struct:
+
+```
+record MyThing
+{
+    var x: Int
+    var y: Int
+}
+```
+
+As with structs, fields are declared with `var` (mutable) or `let` (immutable), and may have default values.
+
+### Abstract Records
+
+A record may be declared `abstract`, in which case it cannot be instantiated directly but may be *extended* by other record declarations:
+
+```
+abstract record Expr
+{
+    var type: Type
+}
+
+record AddExpr extends Expr
+{
+    var left: Expr
+    var right: Expr
+}
+
+record LiteralExpr extends Expr
+{
+    var value: Int
+}
+```
+
+A concrete record that extends an abstract record inherits all of the base record's fields and is considered a *subtype* of the base.
+
+Key properties of record hierarchies:
+
+* Only `abstract` records may be extended.
+* A record may only extend records declared in the same module or a parent module.
+* Record types have value semantics, regardless of the complexity of their hierarchy. The implementation may use indirection internally, but this is not observable to the programmer.
+* A `match` on an abstract record type may have cases that match on any subtype of that type, whether concrete or abstract. A case matching an abstract subtype covers the entire subtree of the hierarchy rooted at that subtype. Exhaustiveness checking considers all concrete records that transitively extend the abstract base.
+* Records do not support virtual functions, method overriding, or any other OOP-style dispatch.
+
+### Grouping with Intermediate Abstract Records
+
+Hierarchies of records can be used to group related cases:
+
+```
+abstract record BinExpr extends Expr
+{
+    var left: Expr
+    var right: Expr
+}
+
+record AddExpr extends BinExpr { }
+record MulExpr extends BinExpr { }
+```
+
+A `match` on an `Expr` value may include a case for `BinExpr`, which will match any concrete subtype of `BinExpr` (`AddExpr`, `MulExpr`, etc.) and handle them uniformly:
+
+```
+match expr
+{
+    case let bin as BinExpr:
+        // handles AddExpr, MulExpr, and any other subtypes of BinExpr
+        evaluate(bin.left) + evaluate(bin.right)
+    case let lit as LiteralExpr:
+        lit.value
+}
+```
+
+> Note:
+>
+> The Lace compiler is expected to assign integer tags to concrete record subtypes such that the subtypes of any given abstract record always occupy a contiguous range.
+> This allows subtype checks to be compiled into a small number of comparison instructions rather than a chain of individual type tests.
+
+A record body contains only field declarations.
+Functions and other declarations associated with a record type are placed in `implement` blocks.
+See [Types as Namespaces](#types-as-namespaces) for how namespace membership works.
+
+### Interface Conformance
+
+A record may declare conformance to one or more interfaces in its header, alongside any `extends` clause:
+
+```
+record LiteralExpr extends Expr : Printable
+{
+    var value: Int
+}
+```
+
+This is equivalent to writing a separate `implement Printable for LiteralExpr {}` declaration.
+
+Interface Declarations
+----------------------
+
+An `interface` declaration defines a set of requirements that types may conform to.
+Interfaces serve a role similar to Swift's `protocol`s or Rust's `trait`s.
+
+```
+interface Printable
+{
+    func description(this) -> String
+}
+```
+
+Functions declared inside an `interface` use an explicit `this` parameter to refer to the conforming type.
+When the `this` parameter appears without a type annotation, it implicitly has the type `This`---a placeholder for whatever type conforms to the interface.
+
+### When Interface Functions Are Callable
+
+The function signatures declared inside an `interface` body serve as *requirements* that conforming types must satisfy.
+They are used for overload resolution whenever the type of a value is constrained by the interface---whether through a generic parameter (`T: Printable`) or an existential type (`any Printable`).
+
+```
+func print_it<T: Printable>(value: T)
+{
+    let text = value.description()
+    // ...
+}
+```
+
+When a concrete type conforms to an interface via an `implement` block, the functions declared in that `implement` block are visible for lookup on the concrete type (see [Implementation Declarations](#implementation-declarations)).
+The interface's function *signatures* define the contract; the `implement` block's function *definitions* provide the concrete implementations, and those definitions are always callable on the type.
+
+> Note:
+>
+> The details of interface declarations---including associated types, default implementations, and constraint syntax---are still being refined.
+
+### Generic Interfaces
+
+An interface may declare generic parameters.
+See [Generic Declarations](#generic-declarations) for details.
+
+```
+interface Collection<Element>
+{
+    func count(this) -> Int
+    func contains(this, Element) -> Bool
+}
+```
+
+Implementation Declarations
+---------------------------
+
+An `implement` declaration associates declarations with a type's namespace.
+There are two forms: *conformance implementations* that provide an interface conformance for a type, and *plain implementations* that inject declarations into a type's namespace without establishing a conformance.
+
+### Interface Conformance
+
+An `implement Interface for Type` declaration provides the implementation of an interface for a specific type:
+
+```
+implement Printable for Point
+{
+    func description(this) -> String
+    {
+        return "(\(this.x), \(this.y))"
+    }
+}
+```
+
+As in `interface` declarations, a `this` parameter inside an `implement` block may elide its type annotation.
+The implicit type is the concrete type named in the `implement` declaration (here, `Point`).
+
+### Plain Implementations
+
+An `implement Type` declaration (without an interface name) injects declarations into a type's namespace:
+
+```
+implement Point
+{
+    func distance_to(this, other: Point) -> Float
+    {
+        let dx = this.x - other.x
+        let dy = this.y - other.y
+        return sqrt(dx * dx + dy * dy)
+    }
+
+    func origin() -> Point
+    {
+        return Point(x: 0.0, y: 0.0)
+    }
+}
+```
+
+The function `distance_to` has a `this` parameter, so it is callable via both `p.distance_to(q)` and `distance_to(p, q)`.
+The function `origin` has no `this` parameter, so it is an *associated function* callable only via `Point.origin()`.
+
+Plain `implement` blocks serve the same organizational role as `impl` blocks in Rust or `extension` declarations in Swift: they group declarations that are conceptually associated with a type, without requiring those declarations to appear inside the type body.
+
+### Satisfying Requirements
+
+An `implement Interface for Type` declaration must provide a satisfying definition for every requirement of the interface that does not have a default.
+However, if a function that already exists at the enclosing scope satisfies a requirement, the `implement` body need not redefine it.
+
+For example, if a module-scope function already provides the right signature:
+
+```
+func description(this: Point) -> String
+{
+    return "(\(this.x), \(this.y))"
+}
+```
+
+then the `implement` body can be empty, because the existing function satisfies the `Printable` requirement:
+
+```
+implement Printable for Point {}
+```
+
+### Visibility of Declarations Inside `implement`
+
+All declarations inside any `implement` block---whether a plain implementation or a conformance implementation---are visible for lookup on the type.
+There is no distinction between "interface method" and "regular method" for dispatch or lookup purposes.
+
+A function declared inside `implement Printable for Point { ... }` is callable via dot syntax on `Point` values, via qualified lookup as `Point.description(p)`, and via unqualified lookup as `description(p)`, following the same [lookup rules](#lookup-rules) as any other declaration in the type's namespace.
+
+This design avoids a known source of confusion in languages like Swift, where methods declared in a protocol extension may dispatch statically while methods declared directly on a type dispatch dynamically.
+In Lace, all declarations in `implement` blocks are treated uniformly.
+
+If two `implement` blocks (or an `implement` block and a module-scope function) introduce declarations with the same name and overlapping signatures, the compiler reports an ambiguity error at the call site.
+The developer resolves it by consolidating, renaming, or using the literate model's `(private)` parts to control visibility.
+
+### Generic Implementations
+
+An `implement` declaration may introduce generic parameters immediately after the `implement` keyword, allowing a single implementation to cover a family of types:
+
+```
+implement<N, T> Printable for Array<N, T>
+    where T: Printable
+{
+    func description(this) -> String { ... }
+}
+```
+
+A plain `implement` may also be generic:
+
+```
+implement<N, T> Array<N, T>
+    where T: Comparable
+{
+    func sorted(this) -> Array<N, T> { ... }
+}
+```
+
+The applicability of a generic `implement` block is resolved at the **call site** by solving for the generic parameters, `where` constraints, and callee signature together, rather than by pre-computing which extensions apply to a given type instantiation.
+
+See [Generic Declarations](#generic-declarations) for details on generic parameter clauses and constraints.
+
+Constant Declarations
+---------------------
+
+A `constant` declaration introduces a named compile-time constant:
+
+```
+constant MAX_RETRIES: Int = 3
+constant PI: Float = 3.14159265358979
+```
+
+The value of a constant must be determinable at compile time.
+
+A `constant` may be generic:
+
+```
+constant<T: Numeric> zero: T = T.zero
+```
+
+See [Generic Declarations](#generic-declarations) for details on generic parameter clauses and constraints.
+
+Alias Declarations
+------------------
+
+An `alias` declaration introduces an alternative name for a type:
+
+```
+alias StringList = Array<_, String>
+```
+
+Aliases are transparent: the alias and its underlying type are interchangeable in all contexts.
+
+An `alias` declaration may include a type annotation, though it is typically elided:
+
+```
+alias StringList: Type = Array<_, String>
+```
+
+An `alias` may be generic:
+
+```
+alias Pair<T> = (T, T)
+```
+
+Conceptually, `alias` and `constant` are closely related: both bind a name to a compile-time-known value.
+The distinction is that `constant` is for constants at the *value level* (integers, floats, strings, etc.), while `alias` is for constants at the *type level*.
+The two could in principle be unified under a single syntax, but having distinct keywords helps clarify the author's intent and makes code easier to understand for both humans and AI agents.
+
+Import Declarations
+-------------------
+
+An `import` declaration makes the declarations of another module available in the current scope:
+
+```
+import collections
+```
+
+A `from ... import` form may be used for selective imports:
+
+```
+from collections import SortedMap, PriorityQueue
+```
+
+The precise semantics of imports---including how they interact with the literate programming model's module structure---are still being defined.
+
+Subscript Declarations
+----------------------
+
+Subscript operations are declared using `func []`, following the same pattern as other operator functions.
+The `this` parameter identifies the value being subscripted; the remaining parameters correspond to the indices inside the brackets at the call site.
+
+There are several flavors of subscript declaration, representing progressive levels of complexity and flexibility.
+
+### Value Getters
+
+The simplest form is a pure getter that returns an element by value:
+
+```
+func [](this: MyCollection, index: Int) -> Element
+{
+    return this.storage[index]
+}
+```
+
+At the call site, `my_collection[i]` calls this function, passing `my_collection` as `this` and `i` as `index`.
+The result is a copy of the element.
+
+This form is straightforward and sufficient when the caller only needs to read a value and the element type is cheaply copyable.
+It does not support writing back through the subscript (`my_collection[i] = new_value` would not compile).
+
+### By-Reference Getters
+
+A subscript may return a *borrow* rather than a value, allowing the caller to access the element in place without copying.
+This is analogous to returning a `ref` in C# or a reference in C++.
+
+A read-only borrow allows the caller to read the element without copying, but not to modify it:
+
+```
+func [](this: MyCollection, index: Int) -> ref Element
+{
+    return ref this.storage[index]
+}
+```
+
+A mutable borrow additionally allows the caller to modify the element through the subscript:
+
+```
+func [](this: inout MyCollection, index: Int) -> inout Element
+{
+    return ref this.storage[index]
+}
+```
+
+With the mutable form, `my_collection[i] = new_value` and `modify(inout my_collection[i])` are both valid.
+
+By-reference getters are limited to returning borrows of storage that outlives the call frame---they cannot return references to temporaries or locally computed values.
+The lifetime of the returned borrow is tied to the lifetime of the `this` argument at the call site: as long as the borrow of the element is live, the borrow of the collection is extended to cover it.
+
+> Note:
+>
+> The exact syntax for borrow types (`ref`, `inout`, etc.) is still being refined.
+> The examples above use `ref` for an immutable borrow and `inout` for a mutable borrow as placeholders.
+
+### Accessor Coroutines
+
+The most flexible form of subscript is an *accessor*---a special-purpose coroutine that `yield`s a borrow to the caller, and resumes after the caller is done with it.
+This allows the subscript implementation to perform setup before yielding and cleanup (including write-back) after.
+
+A read-only accessor yields an immutable borrow:
+
+```
+accessor func [](this: MyCleverArray, index: Int)
+    yields Element
+{
+    var tmp: Float = decompress(this.compressed_storage[index])
+    yield tmp
+}
+```
+
+A read-write accessor yields a mutable borrow and can perform write-back when control returns:
+
+```
+accessor func [](this: inout MyCleverArray, index: Int)
+    yields inout Float
+{
+    var tmp: Float = decompress(this.compressed_storage[index])
+    yield tmp
+    this.compressed_storage[index] = compress(tmp)
+}
+```
+
+In the read-write case, the caller may modify the yielded value (here, `tmp`).
+When the caller's use of the borrow ends, control returns to the accessor, which can observe any modifications and write the value back to the underlying storage in whatever form is appropriate.
+
+This mechanism solves the problem that plagues C++ `operator[]` implementations: a type that stores data in a different internal representation (compressed, packed, reduced precision, etc.) can expose clean read-write access to elements *as if* they were of the exposed type, with automatic conversion in both directions.
+
+### Choosing a Flavor
+
+The compiler uses bidirectional type checking to select among the available subscript declarations based on how the result is used at the call site.
+If a subscript result is only read, a read-only form (value getter, immutable borrow, or read-only accessor) is preferred.
+If the result is written to or passed as a mutable borrow, a mutable form is required.
+
+This means a type may provide multiple subscript declarations---for example, both a simple value getter for the common read case and an accessor coroutine for the mutation case---and the compiler will select the appropriate one at each call site.
+
+For copyable types, the distinction between returning a value and returning an immutable borrow is primarily an optimization choice, and the compiler may treat them interchangeably.
+For non-copyable types, borrow semantics become the default and the distinction is meaningful.
+
+### Subscripts with Multiple Indices
+
+Subscripts may take multiple index parameters, which correspond to comma-separated arguments inside the brackets:
+
+```
+func [](this: Matrix, row: Int, col: Int) -> Float
+{
+    return this.data[row * this.cols + col]
+}
+```
+
+At the call site: `my_matrix[r, c]`.
+
+### Generic Subscripts
+
+Subscripts may be generic, with the generic parameter clause following `[]`:
+
+```
+func []<V>(this: JSONObject, key: String) -> V
+    where V: Decodable
+{
+    ...
+}
+```
+
+> Note:
+>
+> The precise syntax and semantics of accessor coroutines---including the `accessor` modifier, `yield`/`yields` keywords, lifetime rules, and interaction with the borrow system---are still being refined.
+> The descriptions above represent the intended design direction, not a final specification.
+> The simpler forms (value getters and by-reference getters) are expected to be stable earlier than the accessor coroutine mechanism.
+
+### Relationship to Properties
+
+The accessor mechanism described above---value getters, by-reference getters, and accessor coroutines---applies equally to property declarations.
+See [Property Declarations](#property-declarations) for details.
+
+Property Declarations
+---------------------
+
+A *property* is a named attribute that provides computed or mediated access to state.
+A property declaration is an ordinary `func` declaration with the `property` modifier.
+A property function must have exactly one parameter, which must be a `this` parameter:
+
+```
+property func height(this: Rectangle) -> Float
+{
+    return this.max.y - this.min.y
+}
+```
+
+A property function remains callable as a regular function (`height(r)`), but when accessed via dot syntax on the `this` value, the call parentheses are omitted:
+
+```
+let h = r.height
+```
+
+This means that `r.height` and `height(r)` are equivalent.
+
+### Property Flavors
+
+Properties support the same progression of flavors as subscripts, allowing increasingly flexible access patterns.
+
+**Value getter.**
+The simplest form, shown above, returns a value by copy.
+It is read-only: `r.height = 10.0` would not compile.
+
+**By-reference getter (read-only).**
+A property may return an immutable borrow, allowing the caller to access the value in place:
+
+```
+property func name(this: User) -> ref String
+{
+    return ref this.stored_name
+}
+```
+
+**By-reference getter (mutable).**
+A property may return a mutable borrow, enabling both reading and assignment through the property:
+
+```
+property func name(this: inout User) -> inout String
+{
+    return ref this.stored_name
+}
+```
+
+With this declaration, `user.name = "Alice"` compiles and modifies `stored_name` in place.
+
+**Read-only accessor coroutine.**
+A `property accessor func` may yield an immutable borrow, performing setup or conversion before yielding:
+
+```
+property accessor func display_name(this: User)
+    yields String
+{
+    var result = format_name(this.first_name, this.last_name)
+    yield result
+}
+```
+
+**Read-write accessor coroutine.**
+A `property accessor func` may yield a mutable borrow and perform write-back when control returns:
+
+```
+property accessor func temperature_fahrenheit(this: inout Sensor)
+    yields inout Float
+{
+    var fahrenheit = this.celsius * 9.0 / 5.0 + 32.0
+    yield fahrenheit
+    this.celsius = (fahrenheit - 32.0) * 5.0 / 9.0
+}
+```
+
+Here, reading `sensor.temperature_fahrenheit` converts from the internal Celsius representation, and assigning to it converts back.
+
+### Choosing Among Flavors
+
+As with subscripts, the compiler uses bidirectional type checking to select among available property declarations based on how the result is used at the call site.
+A type may provide both a value getter for the common read case and an accessor coroutine for mutation, and the compiler will select the appropriate one.
+
+### Generic Properties
+
+A property may be generic:
+
+```
+property func parsed_value<T>(this: JSONField) -> T
+    where T: Decodable
+{
+    return T.decode(from: this.raw_text)
+}
+```
+
+> Note:
+>
+> The property modifier, its interaction with accessor coroutines, and the precise rules for when parentheses may be omitted are still being refined.
+> The examples above represent the intended design direction.
+
+Operator Declarations
+---------------------
+
+An `operator` declaration introduces a new operator symbol and specifies its fixity and precedence group.
+This design follows Swift's model of separating operator *declaration* (which establishes the symbol, fixity, and precedence) from operator *implementation* (which is an ordinary `func` declaration using the operator symbol as its name; see [Operator Functions](#operator-functions)).
+
+An infix operator is declared with the `infix` modifier and a precedence group:
+
+```
+infix operator ** : ExponentiationPrecedence
+```
+
+Prefix and postfix operators are declared with the corresponding modifier:
+
+```
+prefix operator √
+postfix operator °
+```
+
+Prefix and postfix operators do not belong to a precedence group, since precedence only governs the relative binding of infix operators.
+
+Once an operator is declared, it can be implemented by writing a function with the matching symbol and fixity:
+
+```
+infix func **(base: Float, exponent: Float) -> Float { ... }
+prefix func √(n: Float) -> Float { ... }
+postfix func °(degrees: Float) -> Float { ... }
+```
+
+The standard library declares the common arithmetic, comparison, logical, and bitwise operators.
+User-defined operators follow the same mechanism: declare the operator, then implement it with one or more `func` declarations (potentially generic).
+
+Precedence Group Declarations
+-----------------------------
+
+A *precedence group* declaration defines the relative precedence and associativity of a group of infix operators.
+This follows the Swift model, where precedence is defined by named groups rather than numeric levels.
+
+```
+precedence ExponentiationPrecedence
+{
+    higher_than: MultiplicationPrecedence
+    associativity: right
+}
+```
+
+A precedence group may specify:
+
+* **`higher_than`** and/or **`lower_than`**: one or more other precedence groups that this group binds more tightly or more loosely than. These define a partial order on precedence.
+* **`associativity`**: one of `left`, `right`, or `none`. Determines how a chain of operators from the same group is parenthesized. An associativity of `none` means the operators cannot be chained without explicit parentheses.
+
+The standard library defines precedence groups for the common arithmetic, comparison, logical, and bitwise operators.
+The complete listing of standard precedence groups and their member operators is in the [Expressions](./expressions.md#standard-operators-and-precedence-groups) chapter.
+
+Generic Declarations
+--------------------
+
+Many kinds of declarations---including functions, structs, enums, and interfaces---may be parameterized with *generic parameters*.
+This section describes the shared syntax for declaring and constraining generic parameters, which applies uniformly across all declaration forms that support them.
+
+### Generic Parameter Clauses
+
+A *generic parameter clause* is a comma-separated list of parameter declarations enclosed in angle brackets (`<` ... `>`), placed after the name of the declaration:
+
+```
+func first<T>(items: Array<_, T>) -> T { ... }
+
+struct Pair<A, B>
+{
+    first: A
+    second: B
+}
+```
+
+Each generic parameter introduces a name that may be used as a type within the scope of the declaration.
+
+> Note:
+>
+> Generic parameters are not limited to type parameters.
+> Lace may support value parameters and other kinds of generic parameters in the future, though the details are still being refined.
+
+### Where Clauses
+
+A `where` clause may follow a generic parameter clause to impose additional constraints on generic parameters:
+
+```
+func sort<N, T>(items: Array<N, T>) -> Array<N, T>
+    where T: Comparable
+{
+    ...
+}
+```
+
+A `where` clause consists of the keyword `where` followed by a comma-separated list of constraints.
+
+### Constraints
+
+A *constraint* restricts the types that may be substituted for a generic parameter.
+The following forms of constraint are anticipated:
+
+* **Conformance constraints** require that a parameter conform to an interface: `T: Comparable`.
+* **Same-type constraints** require that two types be identical: `T == U` or `T.Element == Int`.
+
+The full set of supported constraint forms is still being refined.
+
+Types as Namespaces
+-------------------
+
+Every type declaration (`struct`, `enum`, `record`) defines a *namespace*.
+Declarations are placed in a type's namespace in three ways:
+
+1. **Auto-generated members**: memberwise constructors (for `struct` and `record`) and enum cases are automatically part of the type's namespace.
+2. **`implement` blocks**: declarations inside an `implement Type { ... }` or `implement Interface for Type { ... }` block are placed in the type's namespace.
+3. **Interface conformance in the type header**: listing interfaces in a type declaration header (e.g., `struct Point: Printable`) is sugar for an `implement` block.
+
+Type bodies themselves contain only data: fields for `struct` and `record`, cases for `enum`.
+Functions, properties, constants, and other declarations that should be associated with a type are placed in `implement` blocks.
+
+Namespace membership is orthogonal to dot-call syntax.
+The `this` parameter determines whether a function can be called with dot syntax (`p.f(...)`), regardless of which namespace the function lives in.
+Namespace membership determines whether a function can be found via qualified lookup (`Point.f`).
+Both, neither, or either may apply to a given function.
+
+### Lookup Rules
+
+Lace defines three modes of name lookup, reflecting the different ways a declaration may be referenced:
+
+**Qualified lookup** (`Point.f`): searches the namespace of `Point` only.
+This is how you reach associated functions, constructors, and any other declarations that live in the type's namespace.
+
+**Dot-call lookup** (`p.f(...)`): searches broadly.
+When the compiler encounters `p.f(...)`, it considers all functions named `f` that have a `this` parameter whose type matches `p`---whether those functions live in the namespace of `p`'s type, at module scope, or in the namespace of some other type.
+This is the mechanism that keeps dot-call syntax universal: a function with `this: Point` is callable via `p.f(...)` regardless of where it was declared.
+
+**Unqualified lookup** (`f(...)`): searches module scope and, for functions that have a `this` parameter, also searches type namespaces.
+A function in a type's namespace is a viable candidate for unqualified lookup only if it has a `this` parameter and a corresponding argument at the call site matches that parameter's type.
+Functions in type namespaces that have no `this` parameter are *not* found by unqualified lookup---they must be reached via qualified lookup (`Point.origin()`).
+
+This rule keeps `f(x)` and `x.f()` as close to equivalent as possible.
+A function declared inside `implement Point { ... }` with a `this` parameter can be called as `p.distance_to(q)`, `Point.distance_to(p, q)`, or simply `distance_to(p, q)`.
+
+### Associated Functions
+
+A function in a type's namespace that has no `this` parameter is an *associated function*.
+It is callable only via qualified lookup:
+
+```
+implement Point
+{
+    func origin() -> Point
+    {
+        return Point(x: 0.0, y: 0.0)
+    }
+}
+
+let p = Point.origin()
+```
+
+No `static` keyword is needed.
+The absence of a `this` parameter is sufficient to distinguish associated functions from functions that operate on a value of the type.
+
+### Constructors
+
+Types that have fields (`struct` and `record`) have an auto-generated *memberwise constructor* that lives in the type's namespace.
+The constructor is invoked by using the type name as a function call:
+
+```
+let p = Point(x: 1.0, y: 2.0)
+```
+
+For a struct with default field values, the constructor allows those fields to be omitted:
+
+```
+let config = Config(timeout: 60)
+```
+
+User-defined constructors would be declared inside `implement` blocks.
+
+> Note:
+>
+> The full details of constructor declarations---including user-defined constructors, initialization safety, definite assignment, and how constructors interact with record hierarchies---are deferred to a future discussion.
+> The examples above illustrate the intended call-site syntax and the basic auto-generated behavior.
+
+### Interface Conformance in Type Headers
+
+A type declaration may list one or more interfaces after a colon in its header:
+
+```
+struct Point: Printable, Hashable
+{
+    var x: Float
+    var y: Float
+}
+```
+
+This is syntactic sugar for writing separate `implement` declarations:
+
+```
+implement Printable for Point {}
+implement Hashable for Point {}
+```
+
+The conformance's requirements are satisfied by whatever visible functions match---whether declared at module scope or inside an `implement` block.
+The header syntax is purely a convenience for declaring intent; it does not change lookup rules or visibility.
+
+For record types that extend a base type, interface conformances appear after the `extends` clause:
+
+```
+record LiteralExpr extends Expr : Printable
+{
+    var value: Int
+}
+```
+
+Visibility
+----------
+
+The Lace code language does not provide any dedicated syntax for controlling the visibility of declarations.
+There are no `public`, `private`, `internal`, or similar modifiers.
+
+Instead, visibility is governed entirely by the literate programming model, at the granularity of entire *documents*.
+If a document is visible to some body of code, then all declarations in that document are also visible to that code.
+If the document is not visible, none of its declarations are visible.
+
+This means that the author controls visibility by choosing *where* a declaration is written, not by annotating it with a keyword.
+A declaration that belongs to the public API of a module is placed in one of the module's public-facing documents (e.g., those under an `api/` directory).
+A declaration that is an internal implementation detail is placed in a document that is not visible beyond the module.
+
+Note that Lace deliberately models *visibility* rather than *accessibility*.
+An invisible declaration is not merely inaccessible---it is as if it does not exist from the perspective of code that cannot see its document.
+This avoids a class of subtle issues that arise in languages (such as C++) where a declaration can be visible but not accessible, potentially affecting overload resolution or name lookup even though the programmer cannot use it directly.
+
+See the [Packages](../literate/packages.md) chapter for details on how document organization and package structure determine which documents are visible to which code.

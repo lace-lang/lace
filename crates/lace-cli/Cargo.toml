@@ -1,0 +1,12 @@
+[package]
+name = "lace-cli"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+description = "Command-line frontend for the Lace programming system."
+publish = false
+build = "build.rs"
+
+[[bin]]
+name = "lace"
+path = "src/main.rs"

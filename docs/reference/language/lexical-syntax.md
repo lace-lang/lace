@@ -1,0 +1,282 @@
+Lexical Syntax
+==============
+
+This chapter describes how source text inside a Lace code block is decomposed into a sequence of non-overlapping *lexemes*.
+
+The Lace lexer classifies every code point of source text into exactly one lexeme.
+No code points are silently discarded.
+Each lexeme falls into one of two categories:
+
+* **Tokens** are the meaningful units of syntax---identifiers, keywords, literals, operators, and punctuation.
+* **Trivia** are elements that do not directly affect the meaning of a program but are necessary for formatting and readability---whitespace, line breaks, and comments.
+
+Encoding
+--------
+
+Lace source text is UTF-8 encoded.
+A Lace implementation should diagnose an error if source text contains byte sequences that are not valid UTF-8.
+
+After decoding, source text is treated as a sequence of Unicode *scalar values* (that is, Unicode code points that are not surrogate code points).
+For simplicity, the remainder of this chapter uses the term "code point" to mean Unicode scalar value.
+
+Line Structure
+--------------
+
+Source text is divided into lines by *line breaks*.
+A line break is one of:
+
+* A newline (U+000A)
+* A carriage return (U+000D) not followed by a newline
+* A carriage-return--newline pair (U+000D U+000A), treated as a single line break
+
+Trivia
+------
+
+### Whitespace
+
+*Horizontal whitespace* consists of sequences of spaces (U+0020) and horizontal tabs (U+0009).
+Horizontal whitespace is significant in Lace for classifying operators (see below), but is otherwise not semantically meaningful.
+
+### Line Breaks
+
+Line breaks are trivia.
+They do not affect the meaning of a program; Lace uses explicit delimiters and semicolons rather than line breaks to determine program structure.
+
+### Comments
+
+Lace supports two forms of comments:
+
+* **Line comments** begin with `//` and extend to the end of the line. The `//` and all subsequent code points up to (but not including) the next line break are treated as a single trivia element.
+
+* **Block comments** begin with `/*` and end with the matching `*/`. Block comments nest: a `/*` inside a block comment must be matched by a corresponding `*/` before the outer comment is closed. An unterminated block comment is an error.
+
+Identifiers and Keywords
+------------------------
+
+An *identifier* is a sequence of code points that begins with a Unicode letter or underscore (`_`), followed by zero or more Unicode letters, Unicode digits, or underscores.
+
+The identifier consisting of a single underscore (`_`) is reserved as a wildcard or placeholder.
+It may not be used as a user-defined name.
+
+### Keywords
+
+Certain identifiers serve as *keywords* when they appear in specific syntactic positions.
+Many keywords in Lace are *contextual*: they have special meaning only in the grammatical contexts where they introduce or modify a construct, and may be used as ordinary identifiers elsewhere.
+
+This reference documents keywords as they arise in the chapters on [declarations](./declarations.md), [statements](./statements.md), and [expressions](./expressions.md), rather than enumerating them in a single list here.
+
+### Built-In Literal Tokens
+
+The identifiers `true`, `false`, and `null` are reserved as built-in literal tokens.
+They produce values of type `Bool` (`true`, `false`) and `Null` (`null`), respectively.
+These are literal tokens, not named constants, and may not be used as user-defined names.
+See [Built-In Literals](./expressions.md#built-in-literals).
+
+### Built-In Operator Keywords
+
+The identifiers `and` and `or` are reserved as built-in infix operators with short-circuit evaluation semantics.
+They are not user-definable.
+The identifier `not` is reserved as a built-in prefix operator (equivalent to `!`).
+See [Infix Operator Expressions](./expressions.md#infix-operator-expressions).
+
+### Semi-Keywords
+
+The identifiers `Func` and `Array` are *semi-keywords*: they trigger special parsing behavior when followed by specific tokens (a parenthesized parameter list for `Func`, or a square bracket for `Array`), but may otherwise appear as ordinary identifiers in contexts where the special syntax is not triggered.
+
+`Array` followed by `[` triggers the bracket type syntax (`Array [N] T`, `Array [] T`, etc.) rather than subscript expressions.
+See [Bracket Syntax for Arrays](./types.md#bracket-syntax-for-arrays).
+
+> Note:
+>
+> The compiler detects common keywords from other languages (such as `throw`, `switch`, `fn`, `nil`, `let mut`, etc.) and produces clear diagnostics directing the user to the Lace equivalent, rather than silently accepting foreign syntax.
+
+Literals
+--------
+
+### Numeric Literals
+
+#### Integer Literals
+
+An integer literal is a sequence of digits, optionally prefixed to indicate a non-decimal radix:
+
+* **Decimal** (radix 10): one or more decimal digits (`0`--`9`), e.g. `42`, `1000`
+* **Hexadecimal** (radix 16): the prefix `0x` or `0X` followed by one or more hexadecimal digits (`0`--`9`, `a`--`f`, `A`--`F`), e.g. `0xFF`, `0x1A3`
+* **Binary** (radix 2): the prefix `0b` or `0B` followed by one or more binary digits (`0` or `1`), e.g. `0b1010`
+
+Octal literals are not supported.
+The Lace compiler will diagnose an error when a token starts with `0o` or `0O`.
+
+Underscores (`_`) may be used as visual separators between digits for readability (e.g. `1_000_000`, `0xFF_FF`).
+An underscore may not appear at the very beginning or end of the digit sequence, and consecutive underscores are not allowed.
+
+#### Floating-Point Literals
+
+A floating-point literal consists of a decimal digit sequence, a decimal point (`.`), and a fractional digit sequence.
+An optional exponent part (`e` or `E`, optionally followed by `+` or `-`, followed by one or more decimal digits) may follow.
+
+Examples: `3.14`, `1.0e10`, `2.5E-3`
+
+As with integer literals, underscores may be used as visual separators within digit sequences.
+
+### Textual Literals
+
+#### String Literals
+
+A string literal is delimited by double quotation marks (`"`).
+The content of a string literal may include:
+
+* Ordinary code points (any code point except `\`, `"`, and unescaped line breaks)
+* Escape sequences, introduced by a backslash (`\`):
+  * `\\` --- backslash
+  * `\"` --- double quote
+  * `\'` --- single quote
+  * `\n` --- newline
+  * `\r` --- carriage return
+  * `\t` --- horizontal tab
+  * `\0` --- null (U+0000)
+  * `\u{`*hex digits*`}` --- Unicode scalar value
+* String interpolations, written as `\(`*expression*`)`, where the expression is evaluated and its string representation is inserted into the string
+
+A string literal must be closed on the same line it was opened.
+For multi-line strings, see below.
+
+#### Multi-Line String Literals
+
+A multi-line string literal is delimited by triple double quotation marks (`"""`).
+The opening `"""` must be followed by a line break; content begins on the next line.
+The closing `"""` must appear on its own line, and its indentation determines the baseline indentation that is stripped from all content lines.
+
+Multi-line string literals support the same escape sequences and interpolations as single-line string literals.
+
+#### Character Literals
+
+A character literal is delimited by single quotation marks (`'`) and must contain exactly one extended grapheme cluster or a single escape sequence.
+
+> Note:
+>
+> In Lace, the term "character" always refers to a Unicode extended grapheme cluster, which is what the built-in `Character` type represents.
+> For working with individual ASCII code points, the type `ASCII.Character` is available.
+
+Punctuation
+-----------
+
+Lace recognizes the following punctuation tokens:
+
+| Token | Spelling |
+|-------|----------|
+| Left parenthesis | `(` |
+| Right parenthesis | `)` |
+| Left curly brace | `{` |
+| Right curly brace | `}` |
+| Left square bracket | `[` |
+| Right square bracket | `]` |
+| Comma | `,` |
+| Colon | `:` |
+| Semicolon | `;` |
+| Dot | `.` |
+| Arrow | `->` |
+| At sign | `@` |
+
+Some of these spellings overlap with sequences that would otherwise be recognized as operators.
+For example, `->` is punctuation rather than an operator, even though `-` and `>` are both valid operator code points.
+In such cases, punctuation takes priority.
+
+### Angle Brackets
+
+The code points `<` and `>` serve dual roles as both operators and as delimiters for generic parameter lists and generic argument lists.
+The lexer does not distinguish these roles; disambiguation is performed during parsing based on context.
+
+When parsing determines that a `<` opens a generic parameter or argument list, a corresponding closing delimiter is found by looking for a `>` that balances the nesting.
+An operator token that merely *starts with* `>` (such as `>=`) may be split so that its leading `>` is treated as the closing angle bracket, with the remainder forming a separate token.
+
+Operators
+---------
+
+An *operator* is a token formed from a sequence of operator code points, analogous to how an identifier is formed from a sequence of identifier code points.
+
+An operator begins with a *starting operator code point*, followed by zero or more *continuation operator code points*.
+The set of starting and continuation code points need not be the same, but both include at least the usual ASCII operator code points such as `+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `~`, `!`, `?`, `<`, and `>`.
+
+The precise sets of starting and continuation code points will be specified as the language design is finalized.
+
+### Special Cases
+
+Certain sequences of operator code points are recognized as punctuation rather than operators, as described in the Punctuation section above.
+In addition, the following special rules apply:
+
+* A single `=` is punctuation, not an operator. An operator that starts with `=` must consist entirely of `=` code points (e.g., `==` is a valid operator, but `=+` is not).
+
+* A single `.` is punctuation. However, an operator may start with *two or more* `.` code points (e.g., `..=` and `..<` are valid operators). The `.` code point is not otherwise allowed in operators.
+
+### Operator Classification
+
+Lace classifies each operator token as prefix, postfix, or infix based on the lexemes immediately surrounding it, following a model similar to Swift.
+
+The classification works by examining the lexeme directly to the left and right of the operator and determining whether each side is *space-like* or *token-like*:
+
+* All trivia (whitespace, line breaks, comments) is space-like.
+* The beginning and end of the source text are space-like.
+* Certain punctuation tokens are space-like when they appear on the side of the operator that faces them. Opening delimiters (`(`, `[`, `{`) and separators (`,`, `;`, `:`) are space-like on the right side of an operator (i.e., when they precede it). Closing delimiters (`)`, `]`, `}`) and separators are space-like on the left side (i.e., when they follow it).
+* All other tokens are token-like.
+
+Given this, the classification is:
+
+* **Prefix operator**: space-like on the left, token-like on the right.
+* **Postfix operator**: token-like on the left, space-like on the right.
+* **Spaced infix operator**: space-like on both sides.
+* **Unspaced infix operator**: token-like on both sides.
+
+Some examples:
+
+```
+a + b       // + is a spaced infix operator
+a+b         // + is an unspaced infix operator
+(+a)        // + is a prefix operator (( is space-like on its right)
+(a*)        // * is a postfix operator () is space-like on its left)
+-x          // - is a prefix operator (beginning of text is space-like)
+```
+
+The intent of these rules is that an operator's classification always matches how a reader would naturally interpret it from the surrounding context.
+
+> Note:
+>
+> The precise details of which punctuation tokens count as space-like in which positions are still being refined during implementation.
+> The rules above describe the intended behavior; edge cases will be resolved as they arise.
+
+> Note:
+>
+> The valid operator tokens include typical C-family operators like `+`, `==`, `&&`, and `+=`, but also allow for additional operators, including user-defined ones.
+> The specific set of operators with built-in meaning is largely a matter of the Lace standard library rather than the core language definition, and will be documented separately.
+
+Scrap Tokens
+------------
+
+Within code blocks, the lexer recognizes two additional token forms related to the literate programming model.
+
+A *scrap name* is the text `<<`*name*`>>`, where:
+
+* The opening `<<` must either be preceded by whitespace (or other trivia) or appear at the start of a line.
+* The *name* must begin with a Unicode letter code point (not whitespace, a digit, punctuation, or any other kind of code point).
+* The *name* must not contain the sequence `>>` or any line breaks.
+
+The content of *name* is treated as Markdown.
+It may include inline Markdown formatting such as emphasis, code spans, and links.
+
+Using these rules, the lexer recognizes two kinds of scrap tokens:
+
+* **Scrap reference**: a scrap name not immediately followed by `=` or `+=`.
+
+* **Scrap definition introduction**: a scrap name immediately followed by `=` or `+=` (that is, `<<`*name*`>>=` or `<<`*name*`>>+=`).
+
+> Note:
+>
+> The requirement that `<<` be preceded by whitespace (or appear at line start) and that the name begin with a letter ensures that uses of `<<` as an infix left-shift operator are never ambiguous with scrap tokens.
+> An infix operator must have whitespace on both sides (spaced) or neither side (unspaced).
+> In the spaced case, the space after `<<` means the next code point cannot be a letter (it would be whitespace).
+> In the unspaced case, there is no whitespace before `<<`, but the preceding token is not whitespace or start-of-line either, so the scrap-token rule does not apply.
+
+> Note:
+>
+> Lace tooling treats the content of comments and scrap names as Markdown, and will format them accordingly for display.
+
+The purpose and usage of scraps---how scrap references and definitions work together as part of the literate programming model---is described in the [Scraps](../literate/scraps.md) chapter.
