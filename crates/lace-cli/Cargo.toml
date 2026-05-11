@@ -9,6 +9,7 @@ build = "build.rs"
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
+lace-driver = { path = "../lace-driver" }
 
 [dev-dependencies]
 assert_cmd = "2.0"

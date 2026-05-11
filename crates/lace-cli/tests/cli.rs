@@ -1,5 +1,8 @@
 use assert_cmd::Command;
 use predicates::prelude::*;
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn lace() -> Command {
     Command::cargo_bin("lace").expect("lace binary should be built")
@@ -38,7 +41,7 @@ fn compile_help_lists_initial_options() {
         .assert()
         .success()
         .stdout(
-            predicate::str::contains("Compile a Lace package or source file")
+            predicate::str::contains("Compile one or more Lace source files")
                 .and(predicate::str::contains("--emit <KIND>"))
                 .and(predicate::str::contains("--output <PATH>"))
                 .and(predicate::str::contains("--diagnostic-format <FORMAT>")),
@@ -70,4 +73,48 @@ fn invalid_diagnostic_format_is_rejected() {
                 .and(predicate::str::contains("human"))
                 .and(predicate::str::contains("json")),
         );
+}
+
+#[test]
+fn compile_check_loads_plain_lace_source() {
+    let path = temporary_path("lace");
+    fs::write(&path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
+
+    lace()
+        .args(["compile", path.to_str().unwrap(), "--emit", "check"])
+        .assert()
+        .success()
+        .stdout("")
+        .stderr("");
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn compile_check_rejects_markdown_until_ingestion_exists() {
+    let path = temporary_path("lace.md");
+    fs::write(&path, "# Hello\n\n```lace\nreturn 0\n```\n").unwrap();
+
+    lace()
+        .args(["compile", path.to_str().unwrap(), "--emit", "check"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unsupported Lace input"));
+
+    fs::remove_file(path).unwrap();
+}
+
+fn temporary_path(extension: &str) -> PathBuf {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+
+    let file_name = if extension.contains('.') {
+        format!("lace-cli-{}-{unique}-{extension}", std::process::id())
+    } else {
+        format!("lace-cli-{}-{unique}.{extension}", std::process::id())
+    };
+
+    std::env::temp_dir().join(file_name)
 }

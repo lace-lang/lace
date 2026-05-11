@@ -63,15 +63,15 @@ impl LaceCommand {
 
 #[derive(Debug, Subcommand)]
 enum LaceSubcommand {
-    /// Compile a Lace package or source file.
+    /// Compile one or more Lace source files.
     Compile(CompileCommand),
 }
 
 #[derive(Debug, Args)]
 struct CompileCommand {
-    /// Package directory, `.lace.md` document, or `.lace` source file to compile.
-    #[arg(value_name = "INPUT")]
-    input: PathBuf,
+    /// Lace source file to compile.
+    #[arg(value_name = "INPUT", num_args = 1..)]
+    inputs: Vec<PathBuf>,
 
     /// Compiler stage or artifact to emit.
     #[arg(long, value_enum, default_value = "check", value_name = "KIND")]
@@ -89,18 +89,20 @@ struct CompileCommand {
 impl CompileCommand {
     fn execute(self) -> ExitCode {
         let CompileCommand {
-            input,
+            inputs,
             emit,
             output,
             diagnostic_format,
         } = self;
-        let _parsed_options = (emit, output, diagnostic_format);
+        let _reserved_options = (output, diagnostic_format);
 
-        eprintln!(
-            "lace: compile pipeline is not implemented yet for {}",
-            input.display()
-        );
-        ExitCode::FAILURE
+        match lace_driver::compile_source_files(inputs, emit.into()) {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("lace: {error}");
+                ExitCode::FAILURE
+            }
+        }
     }
 }
 
@@ -136,6 +138,19 @@ enum DiagnosticFormat {
     JSON,
 }
 
+impl From<EmitKind> for lace_driver::EmitKind {
+    fn from(emit: EmitKind) -> Self {
+        match emit {
+            EmitKind::Check => lace_driver::EmitKind::Check,
+            EmitKind::HIR => lace_driver::EmitKind::HIR,
+            EmitKind::LIR => lace_driver::EmitKind::LIR,
+            EmitKind::LLVMIR => lace_driver::EmitKind::LLVMIR,
+            EmitKind::Object => lace_driver::EmitKind::Object,
+            EmitKind::Executable => lace_driver::EmitKind::Executable,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,7 +161,7 @@ mod tests {
             .expect("compile command should parse");
         let LaceSubcommand::Compile(command) = command.command;
 
-        assert_eq!(command.input, PathBuf::from("input.lace"));
+        assert_eq!(command.inputs, vec![PathBuf::from("input.lace")]);
         assert_eq!(command.emit, EmitKind::Check);
         assert_eq!(command.output, None);
         assert_eq!(command.diagnostic_format, DiagnosticFormat::Human);
@@ -168,9 +183,26 @@ mod tests {
         .expect("compile command should parse");
         let LaceSubcommand::Compile(command) = command.command;
 
-        assert_eq!(command.input, PathBuf::from("examples/hello"));
+        assert_eq!(command.inputs, vec![PathBuf::from("examples/hello")]);
         assert_eq!(command.emit, EmitKind::LLVMIR);
         assert_eq!(command.output, Some(PathBuf::from("hello.ll")));
         assert_eq!(command.diagnostic_format, DiagnosticFormat::JSON);
+    }
+
+    #[test]
+    fn compile_accepts_multiple_source_file_inputs() {
+        let command =
+            LaceCommand::try_parse_from(["lace", "compile", "a.lace", "b.lace", "c.lace"])
+                .expect("compile command should parse multiple inputs");
+        let LaceSubcommand::Compile(command) = command.command;
+
+        assert_eq!(
+            command.inputs,
+            vec![
+                PathBuf::from("a.lace"),
+                PathBuf::from("b.lace"),
+                PathBuf::from("c.lace")
+            ]
+        );
     }
 }
