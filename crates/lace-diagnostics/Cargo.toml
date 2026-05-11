@@ -1,0 +1,10 @@
+[package]
+name = "lace-diagnostics"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+description = "Diagnostic data model and human rendering for the Lace compiler."
+publish = false
+
+[dependencies]
+lace-source = { path = "../lace-source" }
