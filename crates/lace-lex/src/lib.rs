@@ -15,6 +15,8 @@ pub struct LexedCodeBlock {
     span: Span,
     lexeme_pool: LexemePool,
     raw_lexemes: Vec<RawLexeme>,
+    tokens: Vec<Token>,
+    final_trivia: Vec<RawLexeme>,
 }
 
 impl LexedCodeBlock {
@@ -38,11 +40,53 @@ impl LexedCodeBlock {
         &self.raw_lexemes
     }
 
+    /// Returns parser-ready tokens with attached trivia.
+    pub fn tokens(&self) -> &[Token] {
+        &self.tokens
+    }
+
+    /// Returns leading-style trivia left over after the final token.
+    ///
+    /// Same-line trivia after the final token remains trailing trivia on that
+    /// token. This accessor returns trivia that follows a line break or, for a
+    /// trivia-only input, all trivia in the code block.
+    pub fn final_trivia(&self) -> &[RawLexeme] {
+        &self.final_trivia
+    }
+
     /// Returns information for a raw lexeme in this code block.
     pub fn lexeme_info(&self, lexeme: RawLexeme) -> &LexemeInfo {
         self.lexeme_pool
             .info(lexeme.info_id())
             .expect("raw lexeme should refer to this code block's pool")
+    }
+}
+
+/// A parser-facing token with nearby trivia attached.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Token {
+    leading_trivia: Vec<RawLexeme>,
+    raw_token: RawLexeme,
+    trailing_trivia: Vec<RawLexeme>,
+}
+
+impl Token {
+    /// Returns trivia that logically precedes this token.
+    ///
+    /// This includes trivia at the start of the code block and trivia after a
+    /// previous line break or line-breaking block comment.
+    pub fn leading_trivia(&self) -> &[RawLexeme] {
+        &self.leading_trivia
+    }
+
+    /// Returns the raw token lexeme.
+    pub fn raw_token(&self) -> RawLexeme {
+        self.raw_token
+    }
+
+    /// Returns same-line trivia that follows this token.
+    pub fn trailing_trivia(&self) -> &[RawLexeme] {
+        &self.trailing_trivia
     }
 }
 
@@ -343,9 +387,13 @@ impl<'source> Lexer<'source> {
             self.lex_one()?;
         }
 
+        let attached_tokens = attach_trivia(&self.lexeme_pool, &self.raw_lexemes);
+
         Ok(LexedCodeBlock {
             source_id: self.source.id(),
             span: self.code_span,
+            tokens: attached_tokens.tokens,
+            final_trivia: attached_tokens.final_trivia,
             lexeme_pool: self.lexeme_pool,
             raw_lexemes: self.raw_lexemes,
         })
@@ -749,6 +797,86 @@ impl From<TriviaKind> for LexemeKind {
     }
 }
 
+#[derive(Debug)]
+struct AttachedTokens {
+    tokens: Vec<Token>,
+    final_trivia: Vec<RawLexeme>,
+}
+
+fn attach_trivia(lexeme_pool: &LexemePool, raw_lexemes: &[RawLexeme]) -> AttachedTokens {
+    let mut tokens = Vec::new();
+    let mut pending_leading_trivia = Vec::new();
+    let mut index = 0usize;
+
+    while index < raw_lexemes.len() {
+        let raw_lexeme = raw_lexemes[index];
+        let info = lexeme_pool
+            .info(raw_lexeme.info_id())
+            .expect("raw lexeme should refer to the local pool");
+
+        if matches!(info.kind(), LexemeKind::Trivia(_)) {
+            pending_leading_trivia.push(raw_lexeme);
+            index += 1;
+            continue;
+        }
+
+        let leading_trivia = std::mem::take(&mut pending_leading_trivia);
+        let raw_token = raw_lexeme;
+        let mut trailing_trivia = Vec::new();
+        index += 1;
+
+        while index < raw_lexemes.len() {
+            let trivia = raw_lexemes[index];
+            let info = lexeme_pool
+                .info(trivia.info_id())
+                .expect("raw lexeme should refer to the local pool");
+            let LexemeKind::Trivia(trivia_kind) = info.kind() else {
+                break;
+            };
+
+            if trivia_starts_new_line(lexeme_pool, trivia, trivia_kind)
+                || !pending_leading_trivia.is_empty()
+            {
+                pending_leading_trivia.push(trivia);
+            } else {
+                trailing_trivia.push(trivia);
+            }
+
+            index += 1;
+        }
+
+        tokens.push(Token {
+            leading_trivia,
+            raw_token,
+            trailing_trivia,
+        });
+    }
+
+    AttachedTokens {
+        tokens,
+        final_trivia: pending_leading_trivia,
+    }
+}
+
+fn trivia_starts_new_line(
+    lexeme_pool: &LexemePool,
+    trivia: RawLexeme,
+    trivia_kind: &TriviaKind,
+) -> bool {
+    if matches!(trivia_kind, TriviaKind::LineBreak) {
+        return true;
+    }
+    if !matches!(trivia_kind, TriviaKind::BlockComment) {
+        return false;
+    }
+
+    let info = lexeme_pool
+        .info(trivia.info_id())
+        .expect("raw lexeme should refer to the local pool");
+
+    info.text().contains('\n') || info.text().contains('\r')
+}
+
 fn is_line_break_start(character: char) -> bool {
     matches!(character, '\n' | '\r')
 }
@@ -921,6 +1049,76 @@ mod tests {
     }
 
     #[test]
+    fn attaches_same_line_trivia_to_previous_token_and_line_trivia_to_next_token() {
+        let lexed = lex_source("  a + b // note\n  c");
+        let tokens = lexed.tokens();
+
+        assert_eq!(token_stream_texts(&lexed), vec!["a", "+", "b", "c"]);
+        assert_eq!(trivia_texts(&lexed, tokens[0].leading_trivia()), vec!["  "]);
+        assert_eq!(trivia_texts(&lexed, tokens[0].trailing_trivia()), vec![" "]);
+        assert!(tokens[1].leading_trivia().is_empty());
+        assert_eq!(trivia_texts(&lexed, tokens[1].trailing_trivia()), vec![" "]);
+        assert!(tokens[2].leading_trivia().is_empty());
+        assert_eq!(
+            trivia_texts(&lexed, tokens[2].trailing_trivia()),
+            vec![" ", "// note"]
+        );
+        assert_eq!(
+            trivia_texts(&lexed, tokens[3].leading_trivia()),
+            vec!["\n", "  "]
+        );
+        assert!(tokens[3].trailing_trivia().is_empty());
+        assert!(lexed.final_trivia().is_empty());
+    }
+
+    #[test]
+    fn exposes_line_leading_final_trivia_without_a_following_token() {
+        let lexed = lex_source("a\n  ");
+        let tokens = lexed.tokens();
+
+        assert_eq!(token_stream_texts(&lexed), vec!["a"]);
+        assert!(tokens[0].trailing_trivia().is_empty());
+        assert_eq!(trivia_texts(&lexed, lexed.final_trivia()), vec!["\n", "  "]);
+    }
+
+    #[test]
+    fn keeps_same_line_trivia_after_the_last_token_trailing() {
+        let lexed = lex_source("a   ");
+        let tokens = lexed.tokens();
+
+        assert_eq!(token_stream_texts(&lexed), vec!["a"]);
+        assert_eq!(
+            trivia_texts(&lexed, tokens[0].trailing_trivia()),
+            vec!["   "]
+        );
+        assert!(lexed.final_trivia().is_empty());
+    }
+
+    #[test]
+    fn treats_line_breaking_block_comments_as_leading_trivia_for_the_next_token() {
+        let lexed = lex_source("a /* first\nsecond */ b");
+        let tokens = lexed.tokens();
+
+        assert_eq!(token_stream_texts(&lexed), vec!["a", "b"]);
+        assert_eq!(trivia_texts(&lexed, tokens[0].trailing_trivia()), vec![" "]);
+        assert_eq!(
+            trivia_texts(&lexed, tokens[1].leading_trivia()),
+            vec!["/* first\nsecond */", " "]
+        );
+    }
+
+    #[test]
+    fn trivia_only_input_has_final_trivia_but_no_tokens() {
+        let lexed = lex_source(" \n\t");
+
+        assert!(lexed.tokens().is_empty());
+        assert_eq!(
+            trivia_texts(&lexed, lexed.final_trivia()),
+            vec![" ", "\n", "\t"]
+        );
+    }
+
+    #[test]
     fn reports_unterminated_block_comments() {
         let (source_manager, source_id) = source_file("a /* unfinished");
         let source = source_manager.source(source_id).unwrap();
@@ -1049,6 +1247,24 @@ mod tests {
                     lexeme.span().end().offset(),
                 )
             })
+            .collect()
+    }
+
+    fn token_stream_texts(lexed: &LexedCodeBlock) -> Vec<&str> {
+        lexed
+            .tokens()
+            .iter()
+            .map(|token| lexed.lexeme_info(token.raw_token()).text())
+            .collect()
+    }
+
+    fn trivia_texts<'lexed>(
+        lexed: &'lexed LexedCodeBlock,
+        trivia: &[RawLexeme],
+    ) -> Vec<&'lexed str> {
+        trivia
+            .iter()
+            .map(|raw_lexeme| lexed.lexeme_info(*raw_lexeme).text())
             .collect()
     }
 }
