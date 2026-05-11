@@ -1,0 +1,10 @@
+[package]
+name = "lace-lex"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+description = "Lexemes, tokens, and trivia for Lace code blocks."
+publish = false
+
+[dependencies]
+lace-source = { path = "../lace-source" }

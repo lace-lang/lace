@@ -198,6 +198,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lace-lex"
+version = "0.1.0"
+dependencies = [
+ "lace-source",
+]
+
+[[package]]
 name = "lace-markdown"
 version = "0.1.0"
 dependencies = [
