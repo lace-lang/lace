@@ -17,6 +17,28 @@ impl SourceID {
     }
 }
 
+/// Stable handle for a source document.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct DocumentID(usize);
+
+impl DocumentID {
+    /// Returns the zero-based storage index for this document handle.
+    pub fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// Stable handle for a code chunk inside a source document.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct CodeChunkID(usize);
+
+impl CodeChunkID {
+    /// Returns the zero-based storage index for this code chunk handle.
+    pub fn index(self) -> usize {
+        self.0
+    }
+}
+
 /// Zero-based byte offset into a source file.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct BytePosition(usize);
@@ -167,6 +189,107 @@ impl fmt::Display for SourceSpanError {
 }
 
 impl Error for SourceSpanError {}
+
+/// A contiguous Lace code chunk rooted in source text.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CodeChunk {
+    id: CodeChunkID,
+    source_id: SourceID,
+    span: Span,
+}
+
+impl CodeChunk {
+    /// Returns this code chunk's stable handle.
+    pub fn id(&self) -> CodeChunkID {
+        self.id
+    }
+
+    /// Returns the source file that contains this code chunk.
+    pub fn source_id(&self) -> SourceID {
+        self.source_id
+    }
+
+    /// Returns the source span covered by this code chunk.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+}
+
+/// The root shape of a source document.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SourceDocumentKind {
+    /// A plain `.lace` file represented as one root code chunk.
+    PlainCode { code_chunk_id: CodeChunkID },
+}
+
+/// Source document metadata that connects source text to code chunks.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceDocument {
+    id: DocumentID,
+    source_id: SourceID,
+    kind: SourceDocumentKind,
+}
+
+impl SourceDocument {
+    /// Returns this source document's stable handle.
+    pub fn id(&self) -> DocumentID {
+        self.id
+    }
+
+    /// Returns the source file that contains this document.
+    pub fn source_id(&self) -> SourceID {
+        self.source_id
+    }
+
+    /// Returns the document's root shape.
+    pub fn kind(&self) -> SourceDocumentKind {
+        self.kind
+    }
+}
+
+/// Owns source documents and code chunks.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SourceDocumentManager {
+    documents: Vec<SourceDocument>,
+    code_chunks: Vec<CodeChunk>,
+}
+
+impl SourceDocumentManager {
+    /// Creates an empty source document manager.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a plain `.lace` document rooted at one code chunk.
+    pub fn add_plain_code_document(&mut self, span: Span) -> DocumentID {
+        let document_id = DocumentID(self.documents.len());
+        let code_chunk_id = CodeChunkID(self.code_chunks.len());
+        let source_id = span.source_id();
+
+        self.code_chunks.push(CodeChunk {
+            id: code_chunk_id,
+            source_id,
+            span,
+        });
+        self.documents.push(SourceDocument {
+            id: document_id,
+            source_id,
+            kind: SourceDocumentKind::PlainCode { code_chunk_id },
+        });
+
+        document_id
+    }
+
+    /// Returns a source document by handle.
+    pub fn document(&self, document_id: DocumentID) -> Option<&SourceDocument> {
+        self.documents.get(document_id.index())
+    }
+
+    /// Returns a code chunk by handle.
+    pub fn code_chunk(&self, code_chunk_id: CodeChunkID) -> Option<&CodeChunk> {
+        self.code_chunks.get(code_chunk_id.index())
+    }
+}
 
 /// UTF-8 source text with a line-start table.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -476,5 +599,29 @@ mod tests {
             sources.format_span_start(span),
             Some("hello.lace:2:1".to_owned())
         );
+    }
+
+    #[test]
+    fn plain_code_documents_have_one_root_code_chunk() {
+        let mut sources = SourceManager::new();
+        let source_id = sources.add_source("hello.lace", "func main() -> Int32\n{\n}\n");
+        let source = sources.source(source_id).unwrap();
+        let whole_file = source
+            .span(BytePosition::new(0), source.text().end_position())
+            .unwrap();
+
+        let mut documents = SourceDocumentManager::new();
+        let document_id = documents.add_plain_code_document(whole_file);
+        let document = documents.document(document_id).unwrap();
+
+        assert_eq!(document.id(), document_id);
+        assert_eq!(document.source_id(), source_id);
+
+        let SourceDocumentKind::PlainCode { code_chunk_id } = document.kind();
+        let code_chunk = documents.code_chunk(code_chunk_id).unwrap();
+
+        assert_eq!(code_chunk.id(), code_chunk_id);
+        assert_eq!(code_chunk.source_id(), source_id);
+        assert_eq!(code_chunk.span(), whole_file);
     }
 }
