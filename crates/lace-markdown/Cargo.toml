@@ -1,0 +1,11 @@
+[package]
+name = "lace-markdown"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+description = "Markdown ingestion for Lace literate source documents."
+publish = false
+
+[dependencies]
+lace-source = { path = "../lace-source" }
+pulldown-cmark = { version = "0.13.3", default-features = false }
