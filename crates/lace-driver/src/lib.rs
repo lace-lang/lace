@@ -4,7 +4,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use lace_source::{BytePosition, DocumentID, SourceDocumentManager, SourceManager};
+use lace_source::{BytePosition, SourceID, SourceManager, Span};
 
 /// Compiler output stage requested by `lace compile`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27,12 +27,11 @@ pub enum EmitKind {
     Executable,
 }
 
-/// Source and document state accepted by the requested compile stage.
+/// Source state and higher-level input records accepted by the requested stage.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CompileResult {
     source_manager: SourceManager,
-    document_manager: SourceDocumentManager,
-    document_ids: Vec<DocumentID>,
+    inputs: Vec<CompileInput>,
 }
 
 impl CompileResult {
@@ -41,14 +40,54 @@ impl CompileResult {
         &self.source_manager
     }
 
-    /// Returns the source document manager for all loaded inputs.
-    pub fn document_manager(&self) -> &SourceDocumentManager {
-        &self.document_manager
+    /// Returns the loaded source-file inputs requested by the command.
+    pub fn inputs(&self) -> &[CompileInput] {
+        &self.inputs
+    }
+}
+
+/// One explicit source-file input prepared for the compile pipeline.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompileInput {
+    source_id: SourceID,
+    kind: CompileInputKind,
+}
+
+impl CompileInput {
+    /// Returns the source file loaded for this input.
+    pub fn source_id(&self) -> SourceID {
+        self.source_id
     }
 
-    /// Returns the root documents loaded from the explicit source-file inputs.
-    pub fn document_ids(&self) -> &[DocumentID] {
-        &self.document_ids
+    /// Returns the interpretation of this input for the compile pipeline.
+    pub fn kind(&self) -> &CompileInputKind {
+        &self.kind
+    }
+}
+
+/// Format-specific compile pipeline interpretation of a source-file input.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CompileInputKind {
+    /// A plain `.lace` file treated as one whole-file Lace code chunk.
+    PlainCode { code_chunk: CodeChunk },
+}
+
+/// A contiguous Lace code chunk rooted in original source text.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CodeChunk {
+    source_id: SourceID,
+    span: Span,
+}
+
+impl CodeChunk {
+    /// Returns the source file that contains this code chunk.
+    pub fn source_id(&self) -> SourceID {
+        self.source_id
+    }
+
+    /// Returns the source span covered by this code chunk.
+    pub fn span(&self) -> Span {
+        self.span
     }
 }
 
@@ -145,12 +184,11 @@ impl ModuleConfiguration {
     }
 }
 
-/// Source and document state loaded from a plain `.lace` file.
+/// Source state and compile input loaded from a plain `.lace` file.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LoadedPlainSource {
     source_manager: SourceManager,
-    document_manager: SourceDocumentManager,
-    document_id: DocumentID,
+    input: CompileInput,
 }
 
 impl LoadedPlainSource {
@@ -159,14 +197,9 @@ impl LoadedPlainSource {
         &self.source_manager
     }
 
-    /// Returns the source document manager that owns document and chunk state.
-    pub fn document_manager(&self) -> &SourceDocumentManager {
-        &self.document_manager
-    }
-
-    /// Returns the root document loaded from the input file.
-    pub fn document_id(&self) -> DocumentID {
-        self.document_id
+    /// Returns the prepared compile input for the loaded source file.
+    pub fn input(&self) -> &CompileInput {
+        &self.input
     }
 }
 
@@ -329,14 +362,11 @@ pub fn load_plain_source_file(
     path: impl AsRef<Path>,
 ) -> Result<LoadedPlainSource, LoadSourceError> {
     let mut source_manager = SourceManager::new();
-    let mut document_manager = SourceDocumentManager::new();
-    let document_id =
-        load_plain_source_file_into(path.as_ref(), &mut source_manager, &mut document_manager)?;
+    let input = load_plain_source_file_into(path.as_ref(), &mut source_manager)?;
 
     Ok(LoadedPlainSource {
         source_manager,
-        document_manager,
-        document_id,
+        input,
     })
 }
 
@@ -363,21 +393,18 @@ where
     }
 
     let mut source_manager = SourceManager::new();
-    let mut document_manager = SourceDocumentManager::new();
-    let mut document_ids = Vec::with_capacity(input_paths.len());
+    let mut inputs = Vec::with_capacity(input_paths.len());
 
     for path in input_paths {
-        let document_id =
-            load_plain_source_file_into(&path, &mut source_manager, &mut document_manager)
-                .map_err(|source| CompileError::LoadSource { source })?;
+        let input = load_plain_source_file_into(&path, &mut source_manager)
+            .map_err(|source| CompileError::LoadSource { source })?;
 
-        document_ids.push(document_id);
+        inputs.push(input);
     }
 
     let compile_result = CompileResult {
         source_manager,
-        document_manager,
-        document_ids,
+        inputs,
     };
 
     run_trivial_semantic_check(&compile_result);
@@ -410,8 +437,7 @@ pub fn discover_package_configuration(
 fn load_plain_source_file_into(
     path: &Path,
     source_manager: &mut SourceManager,
-    document_manager: &mut SourceDocumentManager,
-) -> Result<DocumentID, LoadSourceError> {
+) -> Result<CompileInput, LoadSourceError> {
     if path.extension().and_then(|extension| extension.to_str()) != Some("lace") {
         return Err(LoadSourceError::UnsupportedInput {
             path: path.to_path_buf(),
@@ -431,9 +457,15 @@ fn load_plain_source_file_into(
         .span(BytePosition::new(0), source_file.text().end_position())
         .expect("whole-file span should fit the inserted source");
 
-    let document_id = document_manager.add_plain_code_document(whole_file_span);
+    let code_chunk = CodeChunk {
+        source_id,
+        span: whole_file_span,
+    };
 
-    Ok(document_id)
+    Ok(CompileInput {
+        source_id,
+        kind: CompileInputKind::PlainCode { code_chunk },
+    })
 }
 
 fn run_trivial_semantic_check(_compile_result: &CompileResult) {
@@ -606,39 +638,30 @@ fn is_lace_markdown_file(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lace_source::{SourceDocumentKind, Span};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn loads_plain_lace_file_as_one_source_document() {
+    fn loads_plain_lace_file_as_one_compile_input() {
         let path = temporary_path("lace");
         fs::write(&path, "return 0\n").unwrap();
 
         let loaded = load_plain_source_file(&path).unwrap();
         fs::remove_file(&path).unwrap();
 
-        let document = loaded
-            .document_manager()
-            .document(loaded.document_id())
-            .unwrap();
         let source = loaded
             .source_manager()
-            .source(document.source_id())
+            .source(loaded.input().source_id())
             .unwrap();
 
         assert_eq!(source.name(), path.display().to_string());
         assert_eq!(source.text().as_str(), "return 0\n");
 
-        let SourceDocumentKind::PlainCode { code_chunk_id } = document.kind();
-        let code_chunk = loaded.document_manager().code_chunk(code_chunk_id).unwrap();
-        let expected_span = Span::new(
-            document.source_id(),
-            BytePosition::new(0),
-            source.text().end_position(),
-        )
-        .unwrap();
+        let CompileInputKind::PlainCode { code_chunk } = loaded.input().kind();
+        let expected_span = source
+            .span(BytePosition::new(0), source.text().end_position())
+            .unwrap();
 
-        assert_eq!(code_chunk.source_id(), document.source_id());
+        assert_eq!(code_chunk.source_id(), source.id());
         assert_eq!(code_chunk.span(), expected_span);
     }
 
@@ -673,29 +696,36 @@ mod tests {
         fs::remove_file(&first_path).unwrap();
         fs::remove_file(&second_path).unwrap();
 
-        assert_eq!(compiled.document_ids().len(), 2);
+        assert_eq!(compiled.inputs().len(), 2);
 
-        let first_document = compiled
-            .document_manager()
-            .document(compiled.document_ids()[0])
-            .unwrap();
-        let second_document = compiled
-            .document_manager()
-            .document(compiled.document_ids()[1])
-            .unwrap();
         let first_source = compiled
             .source_manager()
-            .source(first_document.source_id())
+            .source(compiled.inputs()[0].source_id())
             .unwrap();
         let second_source = compiled
             .source_manager()
-            .source(second_document.source_id())
+            .source(compiled.inputs()[1].source_id())
             .unwrap();
 
         assert_eq!(first_source.name(), first_path.display().to_string());
         assert_eq!(second_source.name(), second_path.display().to_string());
         assert!(first_source.text().as_str().contains("func first"));
         assert!(second_source.text().as_str().contains("func second"));
+
+        let CompileInputKind::PlainCode {
+            code_chunk: first_chunk,
+        } = compiled.inputs()[0].kind();
+        let CompileInputKind::PlainCode {
+            code_chunk: second_chunk,
+        } = compiled.inputs()[1].kind();
+
+        assert_eq!(first_chunk.source_id(), first_source.id());
+        assert_eq!(second_chunk.source_id(), second_source.id());
+        assert_eq!(first_chunk.span().end(), first_source.text().end_position());
+        assert_eq!(
+            second_chunk.span().end(),
+            second_source.text().end_position()
+        );
     }
 
     #[test]
