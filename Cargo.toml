@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/lace-cli"]
+members = ["crates/lace-cli", "crates/lace-source"]
 resolver = "2"
 
 [workspace.package]
