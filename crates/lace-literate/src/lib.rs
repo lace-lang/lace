@@ -268,10 +268,23 @@ impl ScrapResolutionError {
 
 impl fmt::Display for ScrapResolutionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(first_diagnostic) = self.diagnostics.first() else {
+            return formatter.write_str("scrap resolution produced no diagnostics");
+        };
+
+        if self.diagnostics.len() == 1 {
+            return write!(
+                formatter,
+                "scrap resolution diagnostic: {}",
+                first_diagnostic.message()
+            );
+        }
+
         write!(
             formatter,
-            "scrap resolution produced {} diagnostic(s)",
-            self.diagnostics.len()
+            "scrap resolution produced {} diagnostics; first: {}",
+            self.diagnostics.len(),
+            first_diagnostic.message()
         )
     }
 }

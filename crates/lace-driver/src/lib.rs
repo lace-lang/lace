@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use lace_lex::{LexError, LexedCodeBlock};
-use lace_literate::CodeBlockChunks;
+use lace_literate::{CodeBlockChunks, DocumentCodeBlock, ResolvedScrapGraph, ScrapResolutionError};
 use lace_markdown::MarkdownParseError;
 use lace_source::{BytePosition, SourceID, SourceManager, Span};
 
@@ -37,6 +37,7 @@ pub struct CompileResult {
     inputs: Vec<CompileInput>,
     lexed_code_blocks: Vec<LexedCodeBlock>,
     chunked_code_blocks: Vec<CodeBlockChunks>,
+    resolved_scrap_graphs: Vec<ResolvedScrapGraph>,
 }
 
 impl CompileResult {
@@ -60,6 +61,11 @@ impl CompileResult {
     /// Entries are in the same order as `lexed_code_blocks`.
     pub fn chunked_code_blocks(&self) -> &[CodeBlockChunks] {
         &self.chunked_code_blocks
+    }
+
+    /// Returns one resolved scrap graph per compile input.
+    pub fn resolved_scrap_graphs(&self) -> &[ResolvedScrapGraph] {
+        &self.resolved_scrap_graphs
     }
 }
 
@@ -354,6 +360,11 @@ pub enum CompileError {
         source_name: String,
         source: LexError,
     },
+    /// A loaded source file contains invalid scrap references or definitions.
+    ResolveScraps {
+        source_name: String,
+        source: ScrapResolutionError,
+    },
 }
 
 impl fmt::Display for CompileError {
@@ -374,6 +385,15 @@ impl fmt::Display for CompileError {
             } => {
                 write!(formatter, "failed to lex {source_name}: {source}")
             }
+            CompileError::ResolveScraps {
+                source_name,
+                source,
+            } => {
+                write!(
+                    formatter,
+                    "failed to resolve scraps in {source_name}: {source}"
+                )
+            }
         }
     }
 }
@@ -383,6 +403,7 @@ impl Error for CompileError {
         match self {
             CompileError::LoadSource { source } => Some(source),
             CompileError::LexSource { source, .. } => Some(source),
+            CompileError::ResolveScraps { source, .. } => Some(source),
             CompileError::NoInputs | CompileError::UnsupportedEmit { .. } => None,
         }
     }
@@ -448,11 +469,18 @@ where
 
     let lexed_code_blocks = lex_compile_inputs(&source_manager, &inputs)?;
     let chunked_code_blocks = chunk_lexed_code_blocks(&lexed_code_blocks);
+    let resolved_scrap_graphs = resolve_compile_inputs(
+        &source_manager,
+        &inputs,
+        &lexed_code_blocks,
+        &chunked_code_blocks,
+    )?;
     let compile_result = CompileResult {
         source_manager,
         inputs,
         lexed_code_blocks,
         chunked_code_blocks,
+        resolved_scrap_graphs,
     };
 
     run_trivial_semantic_check(&compile_result);
@@ -616,6 +644,56 @@ fn chunk_lexed_code_blocks(lexed_code_blocks: &[LexedCodeBlock]) -> Vec<CodeBloc
         .iter()
         .map(lace_literate::chunk_code_block)
         .collect()
+}
+
+fn resolve_compile_inputs(
+    source_manager: &SourceManager,
+    inputs: &[CompileInput],
+    lexed_code_blocks: &[LexedCodeBlock],
+    chunked_code_blocks: &[CodeBlockChunks],
+) -> Result<Vec<ResolvedScrapGraph>, CompileError> {
+    let mut resolved_scrap_graphs = Vec::with_capacity(inputs.len());
+    let mut code_block_start = 0usize;
+
+    for input in inputs {
+        let code_block_count = compile_input_code_block_count(input);
+        let code_block_end = code_block_start + code_block_count;
+        let document_code_blocks = lexed_code_blocks[code_block_start..code_block_end]
+            .iter()
+            .zip(chunked_code_blocks[code_block_start..code_block_end].iter())
+            .map(|(lexed_code_block, chunks)| DocumentCodeBlock::new(lexed_code_block, chunks))
+            .collect::<Vec<_>>();
+        let graph =
+            lace_literate::resolve_scraps_in_document(document_code_blocks).map_err(|source| {
+                CompileError::ResolveScraps {
+                    source_name: source_name(source_manager, input.source_id()),
+                    source,
+                }
+            })?;
+
+        resolved_scrap_graphs.push(graph);
+        code_block_start = code_block_end;
+    }
+
+    debug_assert_eq!(code_block_start, lexed_code_blocks.len());
+    debug_assert_eq!(lexed_code_blocks.len(), chunked_code_blocks.len());
+
+    Ok(resolved_scrap_graphs)
+}
+
+fn compile_input_code_block_count(input: &CompileInput) -> usize {
+    match input.kind() {
+        CompileInputKind::PlainCode { .. } => 1,
+        CompileInputKind::Markdown { code_chunks } => code_chunks.len(),
+    }
+}
+
+fn source_name(source_manager: &SourceManager, source_id: SourceID) -> String {
+    source_manager
+        .source(source_id)
+        .expect("compile input should refer to a loaded source file")
+        .name()
+        .to_owned()
 }
 
 fn convention_source_root(package_root: &Path) -> Result<PathBuf, DiscoverPackageError> {
@@ -887,6 +965,7 @@ mod tests {
         );
         assert_eq!(compiled.lexed_code_blocks().len(), 2);
         assert_eq!(compiled.chunked_code_blocks().len(), 2);
+        assert_eq!(compiled.resolved_scrap_graphs().len(), 2);
         assert_eq!(
             lexed_token_texts(&compiled.lexed_code_blocks()[0]),
             vec!["func", "first", "(", ")", "->", "Int32", "{", "return", "0", "}"]
@@ -902,6 +981,7 @@ mod tests {
         assert!(compiled.chunked_code_blocks()[0]
             .scrap_definitions()
             .is_empty());
+        assert!(compiled.resolved_scrap_graphs()[0].references().is_empty());
         assert_eq!(
             compiled.chunked_code_blocks()[1].module_chunk(),
             Some(TokenRange::new(0, 10))
@@ -909,6 +989,7 @@ mod tests {
         assert!(compiled.chunked_code_blocks()[1]
             .scrap_definitions()
             .is_empty());
+        assert!(compiled.resolved_scrap_graphs()[1].references().is_empty());
     }
 
     #[test]
@@ -955,6 +1036,8 @@ mod tests {
         assert!(compiled.chunked_code_blocks()[0]
             .scrap_definitions()
             .is_empty());
+        assert_eq!(compiled.resolved_scrap_graphs().len(), 1);
+        assert!(compiled.resolved_scrap_graphs()[0].references().is_empty());
     }
 
     #[test]
@@ -975,6 +1058,8 @@ mod tests {
         assert!(code_chunks.is_empty());
         assert!(compiled.lexed_code_blocks().is_empty());
         assert!(compiled.chunked_code_blocks().is_empty());
+        assert_eq!(compiled.resolved_scrap_graphs().len(), 1);
+        assert!(compiled.resolved_scrap_graphs()[0].references().is_empty());
     }
 
     #[test]
@@ -1028,6 +1113,63 @@ mod tests {
     }
 
     #[test]
+    fn compile_check_reports_scrap_resolution_errors() {
+        let path = temporary_path("lace");
+        fs::write(&path, "<<missing>>\n").unwrap();
+
+        let error = compile_source_files(vec![path.clone()], EmitKind::Check).unwrap_err();
+
+        fs::remove_file(&path).unwrap();
+
+        let CompileError::ResolveScraps {
+            source_name,
+            source,
+        } = error
+        else {
+            panic!("compile check should report scrap resolution errors")
+        };
+
+        assert_eq!(source_name, path.display().to_string());
+        assert_eq!(source.diagnostics().len(), 1);
+        assert_eq!(
+            source.diagnostics()[0].message(),
+            "missing scrap definition `missing`"
+        );
+    }
+
+    #[test]
+    fn compile_check_resolves_explicit_inputs_independently() {
+        let defining_path = temporary_path("defining.lace");
+        let missing_path = temporary_path("missing.lace");
+        fs::write(&defining_path, "<<shared>>\n<<shared>>=\n    first\n").unwrap();
+        fs::write(&missing_path, "<<shared>>\n").unwrap();
+
+        let error = compile_source_files(
+            vec![defining_path.clone(), missing_path.clone()],
+            EmitKind::Check,
+        )
+        .unwrap_err();
+
+        fs::remove_file(&defining_path).unwrap();
+        fs::remove_file(&missing_path).unwrap();
+
+        let CompileError::ResolveScraps {
+            source_name,
+            source,
+        } = error
+        else {
+            panic!("compile check should resolve each input independently")
+        };
+
+        assert_eq!(source_name, missing_path.display().to_string());
+        assert_eq!(source.diagnostics().len(), 1);
+        assert_eq!(
+            source.diagnostics()[0].message(),
+            "missing scrap definition `shared`"
+        );
+    }
+
+    #[test]
     fn compile_check_lexes_examples_hello_fixture_scraps() {
         let source_path = workspace_path("examples/hello/src/hello/hello.lace.md");
 
@@ -1036,6 +1178,7 @@ mod tests {
         assert_eq!(compiled.inputs().len(), 1);
         assert_eq!(compiled.lexed_code_blocks().len(), 2);
         assert_eq!(compiled.chunked_code_blocks().len(), 2);
+        assert_eq!(compiled.resolved_scrap_graphs().len(), 1);
         assert_eq!(
             lexed_token_texts(&compiled.lexed_code_blocks()[0]),
             vec![
@@ -1091,6 +1234,19 @@ mod tests {
         assert_eq!(program_body.raw_name(), "program body");
         assert!(!program_body.append());
         assert_eq!(program_body.body(), TokenRange::new(1, 3));
+
+        let resolved_graph = &compiled.resolved_scrap_graphs()[0];
+
+        assert_eq!(resolved_graph.references().len(), 1);
+        assert_eq!(
+            resolved_graph.references()[0].reference().raw_name(),
+            "program body"
+        );
+        assert_eq!(resolved_graph.references()[0].definitions().len(), 1);
+        assert_eq!(
+            resolved_graph.references()[0].definitions()[0].raw_name(),
+            "program body"
+        );
     }
 
     #[test]

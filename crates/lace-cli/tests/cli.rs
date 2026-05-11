@@ -105,6 +105,23 @@ fn compile_check_loads_literate_markdown_source() {
     fs::remove_file(path).unwrap();
 }
 
+#[test]
+fn compile_check_reports_unresolved_scraps() {
+    let path = temporary_path("lace");
+    fs::write(&path, "<<missing>>\n").unwrap();
+
+    lace()
+        .args(["compile", path.to_str().unwrap(), "--emit", "check"])
+        .assert()
+        .failure()
+        .stderr(
+            predicate::str::contains("failed to resolve scraps")
+                .and(predicate::str::contains("missing")),
+        );
+
+    fs::remove_file(path).unwrap();
+}
+
 fn temporary_path(extension: &str) -> PathBuf {
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
