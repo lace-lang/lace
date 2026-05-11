@@ -1,7 +1,13 @@
+mod cli;
+
+pub use cli::run;
+
+/// Returns the Lace version string generated for this build.
 pub fn version() -> &'static str {
     env!("LACE_VERSION")
 }
 
+/// Returns the complete line printed by `lace --version`.
 pub fn version_line() -> String {
     format!("lace {}", version())
 }

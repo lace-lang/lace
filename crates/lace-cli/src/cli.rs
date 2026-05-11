@@ -1,0 +1,176 @@
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+/// Parses command-line arguments, dispatches the selected command, and returns
+/// the process exit code for the Lace executable.
+pub fn run<I, T>(arguments: I) -> ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    let arguments = arguments.into_iter().map(Into::into).collect::<Vec<_>>();
+
+    if arguments.len() == 1 {
+        println!("{}", crate::version_line());
+        return ExitCode::SUCCESS;
+    }
+
+    match LaceCommand::try_parse_from(arguments) {
+        Ok(command) => command.execute(),
+        Err(error) => {
+            let exit_code = error.exit_code();
+
+            if let Err(print_error) = error.print() {
+                eprintln!("failed to write command-line diagnostic: {print_error}");
+                return ExitCode::FAILURE;
+            }
+
+            exit_code_from_i32(exit_code)
+        }
+    }
+}
+
+fn exit_code_from_i32(exit_code: i32) -> ExitCode {
+    let Ok(exit_code) = u8::try_from(exit_code) else {
+        return ExitCode::FAILURE;
+    };
+
+    ExitCode::from(exit_code)
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "lace",
+    version = crate::version(),
+    about = "Command-line frontend for the Lace programming system.",
+    arg_required_else_help = true
+)]
+struct LaceCommand {
+    #[command(subcommand)]
+    command: LaceSubcommand,
+}
+
+impl LaceCommand {
+    fn execute(self) -> ExitCode {
+        match self.command {
+            LaceSubcommand::Compile(command) => command.execute(),
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum LaceSubcommand {
+    /// Compile a Lace package or source file.
+    Compile(CompileCommand),
+}
+
+#[derive(Debug, Args)]
+struct CompileCommand {
+    /// Package directory, `.lace.md` document, or `.lace` source file to compile.
+    #[arg(value_name = "INPUT")]
+    input: PathBuf,
+
+    /// Compiler stage or artifact to emit.
+    #[arg(long, value_enum, default_value = "check", value_name = "KIND")]
+    emit: EmitKind,
+
+    /// Write output to the given path.
+    #[arg(short = 'o', long, value_name = "PATH")]
+    output: Option<PathBuf>,
+
+    /// Diagnostic output format.
+    #[arg(long, value_enum, default_value = "human", value_name = "FORMAT")]
+    diagnostic_format: DiagnosticFormat,
+}
+
+impl CompileCommand {
+    fn execute(self) -> ExitCode {
+        let CompileCommand {
+            input,
+            emit,
+            output,
+            diagnostic_format,
+        } = self;
+        let _parsed_options = (emit, output, diagnostic_format);
+
+        eprintln!(
+            "lace: compile pipeline is not implemented yet for {}",
+            input.display()
+        );
+        ExitCode::FAILURE
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+#[allow(
+    clippy::upper_case_acronyms,
+    reason = "HIR, LIR, and LLVM are established compiler acronyms."
+)]
+enum EmitKind {
+    #[value(name = "check")]
+    Check,
+    #[value(name = "hir")]
+    HIR,
+    #[value(name = "lir")]
+    LIR,
+    #[value(name = "llvm-ir")]
+    LLVMIR,
+    #[value(name = "object")]
+    Object,
+    #[value(name = "executable")]
+    Executable,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+#[allow(
+    clippy::upper_case_acronyms,
+    reason = "JSON is the established name of the diagnostic format."
+)]
+enum DiagnosticFormat {
+    #[value(name = "human")]
+    Human,
+    #[value(name = "json")]
+    JSON,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compile_defaults_to_check_and_human_diagnostics() {
+        let command = LaceCommand::try_parse_from(["lace", "compile", "input.lace"])
+            .expect("compile command should parse");
+        let LaceSubcommand::Compile(command) = command.command;
+
+        assert_eq!(command.input, PathBuf::from("input.lace"));
+        assert_eq!(command.emit, EmitKind::Check);
+        assert_eq!(command.output, None);
+        assert_eq!(command.diagnostic_format, DiagnosticFormat::Human);
+    }
+
+    #[test]
+    fn compile_accepts_output_emit_and_diagnostic_options() {
+        let command = LaceCommand::try_parse_from([
+            "lace",
+            "compile",
+            "examples/hello",
+            "--emit",
+            "llvm-ir",
+            "-o",
+            "hello.ll",
+            "--diagnostic-format",
+            "json",
+        ])
+        .expect("compile command should parse");
+        let LaceSubcommand::Compile(command) = command.command;
+
+        assert_eq!(command.input, PathBuf::from("examples/hello"));
+        assert_eq!(command.emit, EmitKind::LLVMIR);
+        assert_eq!(command.output, Some(PathBuf::from("hello.ll")));
+        assert_eq!(command.diagnostic_format, DiagnosticFormat::JSON);
+    }
+}
