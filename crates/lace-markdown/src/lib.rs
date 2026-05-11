@@ -61,7 +61,7 @@ impl MarkdownCodeBlock {
         self.metadata.as_deref()
     }
 
-    /// Returns the code body text exactly as reported by the Markdown parser.
+    /// Returns the code body text after eliding the default trailing line ending.
     pub fn body_text(&self) -> &str {
         &self.body_text
     }
@@ -108,7 +108,7 @@ pub fn parse_markdown_document(
                 let (language, metadata) = split_code_block_info(&kind);
                 let is_lace_code = language
                     .as_deref()
-                    .map(|language| language == "lace")
+                    .map(|language| language.eq_ignore_ascii_case("lace"))
                     .unwrap_or(true);
 
                 open_code_block = Some(OpenCodeBlock {
@@ -117,11 +117,10 @@ pub fn parse_markdown_document(
                     body_end: None,
                     language,
                     metadata,
-                    body_text: String::new(),
                     is_lace_code,
                 });
             }
-            Event::Text(text) => {
+            Event::Text(_) => {
                 let Some(code_block) = open_code_block.as_mut() else {
                     continue;
                 };
@@ -132,7 +131,6 @@ pub fn parse_markdown_document(
 
                 code_block.body_start.get_or_insert(range.start);
                 code_block.body_end = Some(range.end);
-                code_block.body_text.push_str(text.as_ref());
             }
             Event::End(TagEnd::CodeBlock) => {
                 let Some(code_block) = open_code_block.take() else {
@@ -162,7 +160,6 @@ struct OpenCodeBlock {
     body_end: Option<usize>,
     language: Option<String>,
     metadata: Option<String>,
-    body_text: String,
     is_lace_code: bool,
 }
 
@@ -170,6 +167,12 @@ impl OpenCodeBlock {
     fn finish(self, source: &SourceFile) -> Result<MarkdownCodeBlock, MarkdownParseError> {
         let body_start = self.body_start.unwrap_or(self.block_range.end);
         let body_end = self.body_end.unwrap_or(body_start);
+        let body_end = body_end_after_eliding_trailing_line_ending(
+            source.text().as_str(),
+            body_start,
+            body_end,
+        );
+        let body_text = source.text().as_str()[body_start..body_end].to_owned();
         let block_span = span_for_range(source, self.block_range)?;
         let body_span = span_for_range(source, body_start..body_end)?;
 
@@ -179,9 +182,27 @@ impl OpenCodeBlock {
             body_span,
             language: self.language,
             metadata: self.metadata,
-            body_text: self.body_text,
+            body_text,
         })
     }
+}
+
+fn body_end_after_eliding_trailing_line_ending(
+    source_text: &str,
+    body_start: usize,
+    body_end: usize,
+) -> usize {
+    let body_text = &source_text[body_start..body_end];
+
+    if body_text.ends_with("\r\n") {
+        return body_end - 2;
+    }
+
+    if body_text.ends_with('\n') || body_text.ends_with('\r') {
+        return body_end - 1;
+    }
+
+    body_end
 }
 
 fn split_code_block_info(kind: &CodeBlockKind<'_>) -> (Option<String>, Option<String>) {
@@ -243,12 +264,12 @@ mod tests {
         assert_eq!(code_block.source_id(), source.id());
         assert_eq!(code_block.language(), Some("lace"));
         assert_eq!(code_block.metadata(), Some("scrap"));
-        assert_eq!(code_block.body_text(), "return 0\n");
+        assert_eq!(code_block.body_text(), "return 0");
         assert_eq!(
             code_block.block_span(),
             span_for_text(source, "```lace scrap\nreturn 0\n```")
         );
-        assert_eq!(code_block.body_span(), span_for_text(source, "return 0\n"));
+        assert_eq!(code_block.body_span(), span_for_text(source, "return 0"));
     }
 
     #[test]
@@ -261,17 +282,17 @@ mod tests {
         assert_eq!(document.code_blocks().len(), 2);
         assert_eq!(document.code_blocks()[0].language(), None);
         assert_eq!(document.code_blocks()[0].metadata(), None);
-        assert_eq!(document.code_blocks()[0].body_text(), "return 1\n");
+        assert_eq!(document.code_blocks()[0].body_text(), "return 1");
         assert_eq!(
             document.code_blocks()[0].body_span(),
-            span_for_text(source, "return 1\n")
+            span_for_text(source, "return 1")
         );
         assert_eq!(document.code_blocks()[1].language(), None);
         assert_eq!(document.code_blocks()[1].metadata(), None);
-        assert_eq!(document.code_blocks()[1].body_text(), "return 2\n");
+        assert_eq!(document.code_blocks()[1].body_text(), "return 2");
         assert_eq!(
             document.code_blocks()[1].body_span(),
-            span_for_text(source, "return 2\n")
+            span_for_text(source, "return 2")
         );
     }
 
@@ -285,7 +306,53 @@ mod tests {
 
         assert_eq!(document.code_blocks().len(), 1);
         assert_eq!(document.code_blocks()[0].language(), Some("lace"));
+        assert_eq!(document.code_blocks()[0].body_text(), "return 0");
+    }
+
+    #[test]
+    fn treats_lace_fence_language_case_insensitively() {
+        let (source_manager, source_id) = source_file("```LACE\nreturn 0\n```\n");
+        let source = source_manager.source(source_id).unwrap();
+
+        let document = parse_markdown_document(source).unwrap();
+
+        assert_eq!(document.code_blocks().len(), 1);
+        assert_eq!(document.code_blocks()[0].language(), Some("LACE"));
+        assert_eq!(document.code_blocks()[0].body_text(), "return 0");
+    }
+
+    #[test]
+    fn preserves_intentional_blank_line_at_end_of_code_body() {
+        let (source_manager, source_id) = source_file("```lace\nreturn 0\n\n```\n");
+        let source = source_manager.source(source_id).unwrap();
+
+        let document = parse_markdown_document(source).unwrap();
+
+        assert_eq!(document.code_blocks().len(), 1);
         assert_eq!(document.code_blocks()[0].body_text(), "return 0\n");
+        assert_eq!(
+            document.code_blocks()[0].body_span(),
+            span_for_text(source, "return 0\n")
+        );
+    }
+
+    #[test]
+    fn body_text_and_span_preserve_crlf_source_text_after_elision() {
+        let (source_manager, source_id) =
+            source_file("```lace\r\nfirst line\r\nsecond line\r\n```\r\n");
+        let source = source_manager.source(source_id).unwrap();
+
+        let document = parse_markdown_document(source).unwrap();
+
+        assert_eq!(document.code_blocks().len(), 1);
+        assert_eq!(
+            document.code_blocks()[0].body_text(),
+            "first line\r\nsecond line"
+        );
+        assert_eq!(
+            document.code_blocks()[0].body_span(),
+            span_for_text(source, "first line\r\nsecond line")
+        );
     }
 
     fn source_file(text: &str) -> (SourceManager, SourceID) {
