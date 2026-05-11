@@ -4,6 +4,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use lace_markdown::MarkdownParseError;
 use lace_source::{BytePosition, SourceID, SourceManager, Span};
 
 /// Compiler output stage requested by `lace compile`.
@@ -70,6 +71,8 @@ impl CompileInput {
 pub enum CompileInputKind {
     /// A plain `.lace` file treated as one whole-file Lace code chunk.
     PlainCode { code_chunk: CodeChunk },
+    /// A literate `.lace.md` file whose Lace code blocks are compiler chunks.
+    Markdown { code_chunks: Vec<CodeChunk> },
 }
 
 /// A contiguous Lace code chunk rooted in original source text.
@@ -210,6 +213,11 @@ pub enum LoadSourceError {
     UnsupportedInput { path: PathBuf },
     /// The input could not be read as UTF-8 text.
     ReadFailed { path: PathBuf, source: io::Error },
+    /// A Markdown source file could not be converted into Lace source spans.
+    ParseMarkdown {
+        path: PathBuf,
+        source: MarkdownParseError,
+    },
 }
 
 impl fmt::Display for LoadSourceError {
@@ -221,6 +229,13 @@ impl fmt::Display for LoadSourceError {
             LoadSourceError::ReadFailed { path, source } => {
                 write!(formatter, "failed to read {}: {source}", path.display())
             }
+            LoadSourceError::ParseMarkdown { path, source } => {
+                write!(
+                    formatter,
+                    "failed to parse Markdown source {}: {source}",
+                    path.display()
+                )
+            }
         }
     }
 }
@@ -229,6 +244,7 @@ impl Error for LoadSourceError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             LoadSourceError::ReadFailed { source, .. } => Some(source),
+            LoadSourceError::ParseMarkdown { source, .. } => Some(source),
             LoadSourceError::UnsupportedInput { .. } => None,
         }
     }
@@ -357,7 +373,7 @@ impl EmitKind {
     }
 }
 
-/// Loads a plain `.lace` file into source and document managers.
+/// Loads a plain `.lace` file into source and compile input state.
 pub fn load_plain_source_file(
     path: impl AsRef<Path>,
 ) -> Result<LoadedPlainSource, LoadSourceError> {
@@ -396,7 +412,7 @@ where
     let mut inputs = Vec::with_capacity(input_paths.len());
 
     for path in input_paths {
-        let input = load_plain_source_file_into(&path, &mut source_manager)
+        let input = load_source_file_into(&path, &mut source_manager)
             .map_err(|source| CompileError::LoadSource { source })?;
 
         inputs.push(input);
@@ -465,6 +481,58 @@ fn load_plain_source_file_into(
     Ok(CompileInput {
         source_id,
         kind: CompileInputKind::PlainCode { code_chunk },
+    })
+}
+
+fn load_source_file_into(
+    path: &Path,
+    source_manager: &mut SourceManager,
+) -> Result<CompileInput, LoadSourceError> {
+    if path.extension().and_then(|extension| extension.to_str()) == Some("lace") {
+        return load_plain_source_file_into(path, source_manager);
+    }
+
+    if is_lace_markdown_file(path) {
+        return load_markdown_source_file_into(path, source_manager);
+    }
+
+    Err(LoadSourceError::UnsupportedInput {
+        path: path.to_path_buf(),
+    })
+}
+
+fn load_markdown_source_file_into(
+    path: &Path,
+    source_manager: &mut SourceManager,
+) -> Result<CompileInput, LoadSourceError> {
+    let text = fs::read_to_string(path).map_err(|source| LoadSourceError::ReadFailed {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    let source_id = source_manager.add_source(path.display().to_string(), text);
+    let source_file = source_manager
+        .source(source_id)
+        .expect("source was just inserted");
+    let markdown_document =
+        lace_markdown::parse_markdown_document(source_file).map_err(|source| {
+            LoadSourceError::ParseMarkdown {
+                path: path.to_path_buf(),
+                source,
+            }
+        })?;
+    let code_chunks = markdown_document
+        .code_blocks()
+        .iter()
+        .map(|code_block| CodeChunk {
+            source_id: code_block.source_id(),
+            span: code_block.body_span(),
+        })
+        .collect();
+
+    Ok(CompileInput {
+        source_id,
+        kind: CompileInputKind::Markdown { code_chunks },
     })
 }
 
@@ -638,6 +706,7 @@ fn is_lace_markdown_file(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lace_source::SourceFile;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -656,7 +725,9 @@ mod tests {
         assert_eq!(source.name(), path.display().to_string());
         assert_eq!(source.text().as_str(), "return 0\n");
 
-        let CompileInputKind::PlainCode { code_chunk } = loaded.input().kind();
+        let CompileInputKind::PlainCode { code_chunk } = loaded.input().kind() else {
+            panic!("plain source should load as one plain code chunk")
+        };
         let expected_span = source
             .span(BytePosition::new(0), source.text().end_position())
             .unwrap();
@@ -676,6 +747,9 @@ mod tests {
             }
             LoadSourceError::ReadFailed { .. } => {
                 panic!("non-.lace inputs should be rejected before reading")
+            }
+            LoadSourceError::ParseMarkdown { .. } => {
+                panic!("plain source loader should not parse Markdown")
             }
         }
     }
@@ -714,10 +788,16 @@ mod tests {
 
         let CompileInputKind::PlainCode {
             code_chunk: first_chunk,
-        } = compiled.inputs()[0].kind();
+        } = compiled.inputs()[0].kind()
+        else {
+            panic!("first input should load as plain code")
+        };
         let CompileInputKind::PlainCode {
             code_chunk: second_chunk,
-        } = compiled.inputs()[1].kind();
+        } = compiled.inputs()[1].kind()
+        else {
+            panic!("second input should load as plain code")
+        };
 
         assert_eq!(first_chunk.source_id(), first_source.id());
         assert_eq!(second_chunk.source_id(), second_source.id());
@@ -726,6 +806,53 @@ mod tests {
             second_chunk.span().end(),
             second_source.text().end_position()
         );
+    }
+
+    #[test]
+    fn compile_check_loads_markdown_source_file_code_blocks() {
+        let path = temporary_path(".lace.md");
+        fs::write(
+            &path,
+            "# Hello\n\n```lace\nreturn 0\n```\n\n```rust\nignored();\n```\n",
+        )
+        .unwrap();
+
+        let compiled = compile_source_files(vec![path.clone()], EmitKind::Check).unwrap();
+
+        fs::remove_file(&path).unwrap();
+
+        assert_eq!(compiled.inputs().len(), 1);
+
+        let source = compiled
+            .source_manager()
+            .source(compiled.inputs()[0].source_id())
+            .unwrap();
+        let CompileInputKind::Markdown { code_chunks } = compiled.inputs()[0].kind() else {
+            panic!("Markdown source should load as Markdown compile input")
+        };
+
+        assert_eq!(source.name(), path.display().to_string());
+        assert_eq!(code_chunks.len(), 1);
+        assert_eq!(code_chunks[0].source_id(), source.id());
+        assert_eq!(code_chunks[0].span(), span_for_text(source, "return 0"));
+    }
+
+    #[test]
+    fn compile_check_loads_markdown_source_file_without_code_blocks() {
+        let path = temporary_path(".lace.md");
+        fs::write(&path, "# Notes\n\nThis document has no Lace code.\n").unwrap();
+
+        let compiled = compile_source_files(vec![path.clone()], EmitKind::Check).unwrap();
+
+        fs::remove_file(&path).unwrap();
+
+        assert_eq!(compiled.inputs().len(), 1);
+
+        let CompileInputKind::Markdown { code_chunks } = compiled.inputs()[0].kind() else {
+            panic!("Markdown source should load as Markdown compile input")
+        };
+
+        assert!(code_chunks.is_empty());
     }
 
     #[test]
@@ -883,6 +1010,19 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .join(relative_path)
+    }
+
+    fn span_for_text(source: &SourceFile, text: &str) -> Span {
+        let start = source
+            .text()
+            .as_str()
+            .find(text)
+            .expect("test text should appear in source");
+        let end = start + text.len();
+
+        source
+            .span(BytePosition::new(start), BytePosition::new(end))
+            .unwrap()
     }
 
     fn write_file(path: &Path, text: &str) {

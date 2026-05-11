@@ -193,6 +193,7 @@ dependencies = [
 name = "lace-driver"
 version = "0.1.0"
 dependencies = [
+ "lace-markdown",
  "lace-source",
 ]
 

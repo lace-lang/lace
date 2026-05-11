@@ -91,15 +91,16 @@ fn compile_check_loads_plain_lace_source() {
 }
 
 #[test]
-fn compile_check_rejects_markdown_until_ingestion_exists() {
-    let path = temporary_path("lace.md");
+fn compile_check_loads_literate_markdown_source() {
+    let path = temporary_path(".lace.md");
     fs::write(&path, "# Hello\n\n```lace\nreturn 0\n```\n").unwrap();
 
     lace()
         .args(["compile", path.to_str().unwrap(), "--emit", "check"])
         .assert()
-        .failure()
-        .stderr(predicate::str::contains("unsupported Lace input"));
+        .success()
+        .stdout("")
+        .stderr("");
 
     fs::remove_file(path).unwrap();
 }
