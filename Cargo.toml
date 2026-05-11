@@ -4,6 +4,7 @@ members = [
     "crates/lace-diagnostics",
     "crates/lace-driver",
     "crates/lace-lex",
+    "crates/lace-literate",
     "crates/lace-markdown",
     "crates/lace-source",
 ]

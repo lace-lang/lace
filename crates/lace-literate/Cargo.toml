@@ -1,0 +1,13 @@
+[package]
+name = "lace-literate"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+description = "Literate code chunking and scrap resolution for Lace."
+publish = false
+
+[dependencies]
+lace-lex = { path = "../lace-lex" }
+
+[dev-dependencies]
+lace-source = { path = "../lace-source" }

@@ -5,6 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use lace_lex::{LexError, LexedCodeBlock};
+use lace_literate::CodeBlockChunks;
 use lace_markdown::MarkdownParseError;
 use lace_source::{BytePosition, SourceID, SourceManager, Span};
 
@@ -35,6 +36,7 @@ pub struct CompileResult {
     source_manager: SourceManager,
     inputs: Vec<CompileInput>,
     lexed_code_blocks: Vec<LexedCodeBlock>,
+    chunked_code_blocks: Vec<CodeBlockChunks>,
 }
 
 impl CompileResult {
@@ -51,6 +53,13 @@ impl CompileResult {
     /// Returns code blocks lexed during the compile check pipeline.
     pub fn lexed_code_blocks(&self) -> &[LexedCodeBlock] {
         &self.lexed_code_blocks
+    }
+
+    /// Returns literate chunking results for each lexed code block.
+    ///
+    /// Entries are in the same order as `lexed_code_blocks`.
+    pub fn chunked_code_blocks(&self) -> &[CodeBlockChunks] {
+        &self.chunked_code_blocks
     }
 }
 
@@ -438,10 +447,12 @@ where
     }
 
     let lexed_code_blocks = lex_compile_inputs(&source_manager, &inputs)?;
+    let chunked_code_blocks = chunk_lexed_code_blocks(&lexed_code_blocks);
     let compile_result = CompileResult {
         source_manager,
         inputs,
         lexed_code_blocks,
+        chunked_code_blocks,
     };
 
     run_trivial_semantic_check(&compile_result);
@@ -598,6 +609,13 @@ fn lex_code_chunk(
             source: lex_error,
         }
     })
+}
+
+fn chunk_lexed_code_blocks(lexed_code_blocks: &[LexedCodeBlock]) -> Vec<CodeBlockChunks> {
+    lexed_code_blocks
+        .iter()
+        .map(lace_literate::chunk_code_block)
+        .collect()
 }
 
 fn convention_source_root(package_root: &Path) -> Result<PathBuf, DiscoverPackageError> {
@@ -766,6 +784,7 @@ fn is_lace_markdown_file(path: &Path) -> bool {
 mod tests {
     use super::*;
     use lace_lex::{LexError, LexemeKind, TokenKind};
+    use lace_literate::TokenRange;
     use lace_source::SourceFile;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -867,6 +886,7 @@ mod tests {
             second_source.text().end_position()
         );
         assert_eq!(compiled.lexed_code_blocks().len(), 2);
+        assert_eq!(compiled.chunked_code_blocks().len(), 2);
         assert_eq!(
             lexed_token_texts(&compiled.lexed_code_blocks()[0]),
             vec!["func", "first", "(", ")", "->", "Int32", "{", "return", "0", "}"]
@@ -875,6 +895,20 @@ mod tests {
             lexed_token_texts(&compiled.lexed_code_blocks()[1]),
             vec!["func", "second", "(", ")", "->", "Int32", "{", "return", "0", "}"]
         );
+        assert_eq!(
+            compiled.chunked_code_blocks()[0].module_chunk(),
+            Some(TokenRange::new(0, 10))
+        );
+        assert!(compiled.chunked_code_blocks()[0]
+            .scrap_definitions()
+            .is_empty());
+        assert_eq!(
+            compiled.chunked_code_blocks()[1].module_chunk(),
+            Some(TokenRange::new(0, 10))
+        );
+        assert!(compiled.chunked_code_blocks()[1]
+            .scrap_definitions()
+            .is_empty());
     }
 
     #[test]
@@ -913,6 +947,14 @@ mod tests {
             lexed_token_texts(&compiled.lexed_code_blocks()[0]),
             vec!["return", "0"]
         );
+        assert_eq!(compiled.chunked_code_blocks().len(), 1);
+        assert_eq!(
+            compiled.chunked_code_blocks()[0].module_chunk(),
+            Some(TokenRange::new(0, 2))
+        );
+        assert!(compiled.chunked_code_blocks()[0]
+            .scrap_definitions()
+            .is_empty());
     }
 
     #[test]
@@ -932,6 +974,7 @@ mod tests {
 
         assert!(code_chunks.is_empty());
         assert!(compiled.lexed_code_blocks().is_empty());
+        assert!(compiled.chunked_code_blocks().is_empty());
     }
 
     #[test]
@@ -992,6 +1035,7 @@ mod tests {
 
         assert_eq!(compiled.inputs().len(), 1);
         assert_eq!(compiled.lexed_code_blocks().len(), 2);
+        assert_eq!(compiled.chunked_code_blocks().len(), 2);
         assert_eq!(
             lexed_token_texts(&compiled.lexed_code_blocks()[0]),
             vec![
@@ -1032,6 +1076,21 @@ mod tests {
                 TokenKind::IntegerLiteral,
             ]
         );
+
+        let module_chunks = &compiled.chunked_code_blocks()[0];
+        let definition_chunks = &compiled.chunked_code_blocks()[1];
+
+        assert_eq!(module_chunks.module_chunk(), Some(TokenRange::new(0, 9)));
+        assert!(module_chunks.scrap_definitions().is_empty());
+        assert_eq!(definition_chunks.module_chunk(), None);
+        assert_eq!(definition_chunks.scrap_definitions().len(), 1);
+
+        let program_body = &definition_chunks.scrap_definitions()[0];
+
+        assert_eq!(program_body.introduction_token_index(), 0);
+        assert_eq!(program_body.raw_name(), "program body");
+        assert!(!program_body.append());
+        assert_eq!(program_body.body(), TokenRange::new(1, 3));
     }
 
     #[test]

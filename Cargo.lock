@@ -194,6 +194,7 @@ name = "lace-driver"
 version = "0.1.0"
 dependencies = [
  "lace-lex",
+ "lace-literate",
  "lace-markdown",
  "lace-source",
 ]
@@ -202,6 +203,14 @@ dependencies = [
 name = "lace-lex"
 version = "0.1.0"
 dependencies = [
+ "lace-source",
+]
+
+[[package]]
+name = "lace-literate"
+version = "0.1.0"
+dependencies = [
+ "lace-lex",
  "lace-source",
 ]
 
