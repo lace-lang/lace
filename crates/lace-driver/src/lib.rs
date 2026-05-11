@@ -765,7 +765,7 @@ fn is_lace_markdown_file(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lace_lex::LexError;
+    use lace_lex::{LexError, LexemeKind, TokenKind};
     use lace_source::SourceFile;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -985,6 +985,56 @@ mod tests {
     }
 
     #[test]
+    fn compile_check_lexes_examples_hello_fixture_scraps() {
+        let source_path = workspace_path("examples/hello/src/hello/hello.lace.md");
+
+        let compiled = compile_source_files(vec![source_path], EmitKind::Check).unwrap();
+
+        assert_eq!(compiled.inputs().len(), 1);
+        assert_eq!(compiled.lexed_code_blocks().len(), 2);
+        assert_eq!(
+            lexed_token_texts(&compiled.lexed_code_blocks()[0]),
+            vec![
+                "func",
+                "main",
+                "(",
+                ")",
+                "->",
+                "Int32",
+                "{",
+                "<<program body>>",
+                "}"
+            ]
+        );
+        assert_eq!(
+            lexed_token_kinds(&compiled.lexed_code_blocks()[0]),
+            vec![
+                TokenKind::Identifier,
+                TokenKind::Identifier,
+                TokenKind::LeftParenthesis,
+                TokenKind::RightParenthesis,
+                TokenKind::Arrow,
+                TokenKind::Identifier,
+                TokenKind::LeftBrace,
+                TokenKind::ScrapReference,
+                TokenKind::RightBrace,
+            ]
+        );
+        assert_eq!(
+            lexed_token_texts(&compiled.lexed_code_blocks()[1]),
+            vec!["<<program body>>=", "return", "0"]
+        );
+        assert_eq!(
+            lexed_token_kinds(&compiled.lexed_code_blocks()[1]),
+            vec![
+                TokenKind::ScrapDefinition { append: false },
+                TokenKind::Identifier,
+                TokenKind::IntegerLiteral,
+            ]
+        );
+    }
+
+    #[test]
     fn discovers_examples_hello_package_by_convention() {
         let package_root = workspace_path("examples/hello");
 
@@ -1142,6 +1192,21 @@ mod tests {
             .tokens()
             .iter()
             .map(|token| lexed_code_block.lexeme_info(token.raw_token()).text())
+            .collect()
+    }
+
+    fn lexed_token_kinds(lexed_code_block: &LexedCodeBlock) -> Vec<TokenKind> {
+        lexed_code_block
+            .tokens()
+            .iter()
+            .map(|token| {
+                let info = lexed_code_block.lexeme_info(token.raw_token());
+                let LexemeKind::Token(kind) = info.kind() else {
+                    panic!("attached token should point to a raw token")
+                };
+
+                kind.clone()
+            })
             .collect()
     }
 }
