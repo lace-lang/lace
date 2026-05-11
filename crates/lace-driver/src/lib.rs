@@ -52,6 +52,99 @@ impl CompileResult {
     }
 }
 
+/// Convention-derived configuration for a Lace package.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackageConfiguration {
+    package_root: PathBuf,
+    package_document: PathBuf,
+    source_root: PathBuf,
+    artifacts: Vec<ArtifactConfiguration>,
+}
+
+impl PackageConfiguration {
+    /// Returns the package directory that owns this configuration.
+    pub fn package_root(&self) -> &Path {
+        &self.package_root
+    }
+
+    /// Returns the package configuration document path.
+    pub fn package_document(&self) -> &Path {
+        &self.package_document
+    }
+
+    /// Returns the source root selected by convention.
+    pub fn source_root(&self) -> &Path {
+        &self.source_root
+    }
+
+    /// Returns the discovered build artifact configurations.
+    pub fn artifacts(&self) -> &[ArtifactConfiguration] {
+        &self.artifacts
+    }
+}
+
+/// Convention-derived configuration for one build artifact.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArtifactConfiguration {
+    name: String,
+    root: PathBuf,
+    root_module: ModuleConfiguration,
+}
+
+impl ArtifactConfiguration {
+    /// Returns the artifact name derived from the source-root child directory.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns the artifact root directory.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Returns the artifact's root module configuration.
+    pub fn root_module(&self) -> &ModuleConfiguration {
+        &self.root_module
+    }
+}
+
+/// Convention-derived configuration for one module.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModuleConfiguration {
+    name: String,
+    qualified_name: String,
+    root: PathBuf,
+    primary_document: PathBuf,
+    child_modules: Vec<ModuleConfiguration>,
+}
+
+impl ModuleConfiguration {
+    /// Returns the module name derived from its directory.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns the dot-separated module name from the artifact root.
+    pub fn qualified_name(&self) -> &str {
+        &self.qualified_name
+    }
+
+    /// Returns the module directory.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Returns the primary document named after this module's directory.
+    pub fn primary_document(&self) -> &Path {
+        &self.primary_document
+    }
+
+    /// Returns child modules discovered below this module.
+    pub fn child_modules(&self) -> &[ModuleConfiguration] {
+        &self.child_modules
+    }
+}
+
 /// Source and document state loaded from a plain `.lace` file.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LoadedPlainSource {
@@ -104,6 +197,80 @@ impl Error for LoadSourceError {
         match self {
             LoadSourceError::ReadFailed { source, .. } => Some(source),
             LoadSourceError::UnsupportedInput { .. } => None,
+        }
+    }
+}
+
+/// Error returned when convention-based package discovery fails.
+#[derive(Debug)]
+pub enum DiscoverPackageError {
+    /// The package root does not contain `package.lace.md`.
+    MissingPackageDocument { package_root: PathBuf },
+    /// Neither `src/` nor `source/` exists under the package root.
+    MissingSourceRoot { package_root: PathBuf },
+    /// Both `src/` and `source/` exist and no metadata has disambiguated them.
+    AmbiguousSourceRoot { package_root: PathBuf },
+    /// A filesystem directory could not be read during discovery.
+    ReadDirectoryFailed { path: PathBuf, source: io::Error },
+    /// A path needed for package naming was not valid Unicode.
+    NonUnicodePath { path: PathBuf },
+    /// A discovered artifact or module directory was missing its primary document.
+    MissingPrimaryDocument {
+        module_root: PathBuf,
+        expected_document: PathBuf,
+    },
+}
+
+impl fmt::Display for DiscoverPackageError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DiscoverPackageError::MissingPackageDocument { package_root } => write!(
+                formatter,
+                "missing package configuration document: {}",
+                package_root.join("package.lace.md").display()
+            ),
+            DiscoverPackageError::MissingSourceRoot { package_root } => write!(
+                formatter,
+                "missing source root under {}; expected src/ or source/",
+                package_root.display()
+            ),
+            DiscoverPackageError::AmbiguousSourceRoot { package_root } => write!(
+                formatter,
+                "ambiguous source root under {}; both src/ and source/ exist",
+                package_root.display()
+            ),
+            DiscoverPackageError::ReadDirectoryFailed { path, source } => {
+                write!(
+                    formatter,
+                    "failed to read directory {}: {source}",
+                    path.display()
+                )
+            }
+            DiscoverPackageError::NonUnicodePath { path } => {
+                write!(formatter, "path is not valid Unicode: {}", path.display())
+            }
+            DiscoverPackageError::MissingPrimaryDocument {
+                module_root,
+                expected_document,
+            } => write!(
+                formatter,
+                "missing primary document for {}: expected {}",
+                module_root.display(),
+                expected_document.display()
+            ),
+        }
+    }
+}
+
+impl Error for DiscoverPackageError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            DiscoverPackageError::ReadDirectoryFailed { source, .. } => Some(source),
+            DiscoverPackageError::MissingPackageDocument { .. }
+            | DiscoverPackageError::MissingSourceRoot { .. }
+            | DiscoverPackageError::AmbiguousSourceRoot { .. }
+            | DiscoverPackageError::NonUnicodePath { .. }
+            | DiscoverPackageError::MissingPrimaryDocument { .. } => None,
         }
     }
 }
@@ -218,6 +385,28 @@ where
     Ok(compile_result)
 }
 
+/// Discovers package, artifact, and module configuration from filesystem conventions.
+pub fn discover_package_configuration(
+    package_root: impl AsRef<Path>,
+) -> Result<PackageConfiguration, DiscoverPackageError> {
+    let package_root = package_root.as_ref().to_path_buf();
+    let package_document = package_root.join("package.lace.md");
+
+    if !package_document.is_file() {
+        return Err(DiscoverPackageError::MissingPackageDocument { package_root });
+    }
+
+    let source_root = convention_source_root(&package_root)?;
+    let artifacts = discover_artifacts(&source_root)?;
+
+    Ok(PackageConfiguration {
+        package_root,
+        package_document,
+        source_root,
+        artifacts,
+    })
+}
+
 fn load_plain_source_file_into(
     path: &Path,
     source_manager: &mut SourceManager,
@@ -250,6 +439,168 @@ fn load_plain_source_file_into(
 fn run_trivial_semantic_check(_compile_result: &CompileResult) {
     // This is the temporary semantic-analysis boundary recorded in the
     // Real semantic checks will replace this temporary placeholder.
+}
+
+fn convention_source_root(package_root: &Path) -> Result<PathBuf, DiscoverPackageError> {
+    let src_root = package_root.join("src");
+    let source_root = package_root.join("source");
+    let has_src_root = src_root.is_dir();
+    let has_source_root = source_root.is_dir();
+
+    match (has_src_root, has_source_root) {
+        (true, false) => Ok(src_root),
+        (false, true) => Ok(source_root),
+        (true, true) => Err(DiscoverPackageError::AmbiguousSourceRoot {
+            package_root: package_root.to_path_buf(),
+        }),
+        (false, false) => Err(DiscoverPackageError::MissingSourceRoot {
+            package_root: package_root.to_path_buf(),
+        }),
+    }
+}
+
+fn discover_artifacts(
+    source_root: &Path,
+) -> Result<Vec<ArtifactConfiguration>, DiscoverPackageError> {
+    let mut artifact_roots = Vec::new();
+
+    for path in read_directory_paths(source_root)? {
+        if path_name_is_hidden(&path) || !path.is_dir() {
+            continue;
+        }
+
+        if contains_lace_markdown_file(&path)? {
+            artifact_roots.push(path);
+        }
+    }
+
+    artifact_roots.sort();
+    artifact_roots
+        .iter()
+        .map(|artifact_root| discover_artifact(artifact_root))
+        .collect()
+}
+
+fn discover_artifact(artifact_root: &Path) -> Result<ArtifactConfiguration, DiscoverPackageError> {
+    let name = path_file_name_string(artifact_root)?;
+    let root_module = discover_module(artifact_root, None)?;
+
+    Ok(ArtifactConfiguration {
+        name,
+        root: artifact_root.to_path_buf(),
+        root_module,
+    })
+}
+
+fn discover_module(
+    module_root: &Path,
+    parent_qualified_name: Option<&str>,
+) -> Result<ModuleConfiguration, DiscoverPackageError> {
+    let name = path_file_name_string(module_root)?;
+    let qualified_name = match parent_qualified_name {
+        Some(parent) => format!("{parent}.{name}"),
+        None => name.clone(),
+    };
+    let primary_document = module_root.join(format!("{name}.lace.md"));
+
+    if !primary_document.is_file() {
+        return Err(DiscoverPackageError::MissingPrimaryDocument {
+            module_root: module_root.to_path_buf(),
+            expected_document: primary_document,
+        });
+    }
+
+    let mut child_module_roots = Vec::new();
+
+    for path in read_directory_paths(module_root)? {
+        if path_name_is_hidden(&path) || !path.is_dir() {
+            continue;
+        }
+
+        if contains_lace_markdown_file(&path)? {
+            child_module_roots.push(path);
+        }
+    }
+
+    child_module_roots.sort();
+
+    let child_modules = child_module_roots
+        .iter()
+        .map(|child_module_root| discover_module(child_module_root, Some(&qualified_name)))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(ModuleConfiguration {
+        name,
+        qualified_name,
+        root: module_root.to_path_buf(),
+        primary_document,
+        child_modules,
+    })
+}
+
+fn contains_lace_markdown_file(path: &Path) -> Result<bool, DiscoverPackageError> {
+    for child_path in read_directory_paths(path)? {
+        if path_name_is_hidden(&child_path) {
+            continue;
+        }
+
+        if child_path.is_dir() {
+            if contains_lace_markdown_file(&child_path)? {
+                return Ok(true);
+            }
+
+            continue;
+        }
+
+        if is_lace_markdown_file(&child_path) {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+fn read_directory_paths(path: &Path) -> Result<Vec<PathBuf>, DiscoverPackageError> {
+    let entries =
+        fs::read_dir(path).map_err(|source| DiscoverPackageError::ReadDirectoryFailed {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mut paths = Vec::new();
+
+    for entry in entries {
+        let entry = entry.map_err(|source| DiscoverPackageError::ReadDirectoryFailed {
+            path: path.to_path_buf(),
+            source,
+        })?;
+
+        paths.push(entry.path());
+    }
+
+    paths.sort();
+
+    Ok(paths)
+}
+
+fn path_file_name_string(path: &Path) -> Result<String, DiscoverPackageError> {
+    path.file_name()
+        .and_then(|file_name| file_name.to_str())
+        .map(str::to_owned)
+        .ok_or_else(|| DiscoverPackageError::NonUnicodePath {
+            path: path.to_path_buf(),
+        })
+}
+
+fn path_name_is_hidden(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|file_name| file_name.to_str())
+        .is_some_and(|file_name| file_name.starts_with('.'))
+}
+
+fn is_lace_markdown_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|file_name| file_name.to_str())
+        .is_some_and(|file_name| file_name.ends_with(".lace.md"))
 }
 
 #[cfg(test)]
@@ -372,6 +723,105 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn discovers_examples_hello_package_by_convention() {
+        let package_root = workspace_path("examples/hello");
+
+        let configuration = discover_package_configuration(&package_root).unwrap();
+
+        assert_eq!(configuration.package_root(), package_root);
+        assert_eq!(
+            configuration.package_document(),
+            package_root.join("package.lace.md")
+        );
+        assert_eq!(configuration.source_root(), package_root.join("src"));
+        assert_eq!(configuration.artifacts().len(), 1);
+
+        let artifact = &configuration.artifacts()[0];
+        assert_eq!(artifact.name(), "hello");
+        assert_eq!(artifact.root(), package_root.join("src/hello"));
+
+        let root_module = artifact.root_module();
+        assert_eq!(root_module.name(), "hello");
+        assert_eq!(root_module.qualified_name(), "hello");
+        assert_eq!(
+            root_module.primary_document(),
+            package_root.join("src/hello/hello.lace.md")
+        );
+        assert!(root_module.child_modules().is_empty());
+    }
+
+    #[test]
+    fn discovers_nested_modules_by_primary_document_convention() {
+        let package_root = temporary_directory("package");
+        write_file(&package_root.join("package.lace.md"), "# Package\n");
+        write_file(&package_root.join("src/app/app.lace.md"), "# App\n");
+        write_file(
+            &package_root.join("src/app/parser/parser.lace.md"),
+            "# Parser\n",
+        );
+        write_file(
+            &package_root.join("src/app/overview.lace.md"),
+            "# Overview\n",
+        );
+
+        let configuration = discover_package_configuration(&package_root).unwrap();
+
+        fs::remove_dir_all(&package_root).unwrap();
+
+        let artifact = &configuration.artifacts()[0];
+        let root_module = artifact.root_module();
+        let child_module = &root_module.child_modules()[0];
+
+        assert_eq!(artifact.name(), "app");
+        assert_eq!(root_module.qualified_name(), "app");
+        assert_eq!(child_module.name(), "parser");
+        assert_eq!(child_module.qualified_name(), "app.parser");
+        assert_eq!(
+            child_module.primary_document(),
+            package_root.join("src/app/parser/parser.lace.md")
+        );
+    }
+
+    #[test]
+    fn reports_ambiguous_convention_source_roots() {
+        let package_root = temporary_directory("ambiguous");
+        write_file(&package_root.join("package.lace.md"), "# Package\n");
+        fs::create_dir_all(package_root.join("src")).unwrap();
+        fs::create_dir_all(package_root.join("source")).unwrap();
+
+        let error = discover_package_configuration(&package_root).unwrap_err();
+
+        fs::remove_dir_all(&package_root).unwrap();
+
+        assert!(matches!(
+            error,
+            DiscoverPackageError::AmbiguousSourceRoot { .. }
+        ));
+    }
+
+    #[test]
+    fn reports_missing_primary_document_for_discovered_artifact() {
+        let package_root = temporary_directory("missing-primary");
+        write_file(&package_root.join("package.lace.md"), "# Package\n");
+        write_file(&package_root.join("src/app/notes.lace.md"), "# Notes\n");
+
+        let error = discover_package_configuration(&package_root).unwrap_err();
+
+        fs::remove_dir_all(&package_root).unwrap();
+
+        let DiscoverPackageError::MissingPrimaryDocument {
+            module_root,
+            expected_document,
+        } = error
+        else {
+            panic!("artifact with Lace Markdown files should require a primary document");
+        };
+
+        assert_eq!(module_root, package_root.join("src/app"));
+        assert_eq!(expected_document, package_root.join("src/app/app.lace.md"));
+    }
+
     fn temporary_path(extension: &str) -> PathBuf {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -385,5 +835,31 @@ mod tests {
         };
 
         std::env::temp_dir().join(file_name)
+    }
+
+    fn temporary_directory(label: &str) -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+
+        std::env::temp_dir().join(format!(
+            "lace-driver-{}-{unique}-{label}",
+            std::process::id()
+        ))
+    }
+
+    fn workspace_path(relative_path: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(relative_path)
+    }
+
+    fn write_file(path: &Path, text: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+
+        fs::write(path, text).unwrap();
     }
 }
