@@ -17,6 +17,8 @@ var <binding-pattern> = <expression>
 Both forms allocate storage.
 A `let` binding produces a storage location that is read-only (immutable) after initialization.
 A `var` binding produces a storage location that is mutable---it may be read and written for the remainder of its scope.
+Inside a function body, `let` and `var` are statement forms rather than declaration forms.
+Most declaration forms are intentionally not allowed in statement contexts, so Lace code keeps helper functions, helper types, and other named declarations at module scope or in another explicit declaration context.
 
 ### Simple Bindings
 

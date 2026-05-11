@@ -5,6 +5,9 @@ Declarations introduce named entities---functions, types, constants, and other c
 Declarations may appear at the top level of a module (inside top-level chunks and scrap definitions in a Lace document) or inside `implement` blocks.
 Type bodies (`struct`, `enum`, `record`) contain only data declarations---fields and cases---not functions or other constructs.
 To associate functions, properties, or other declarations with a type, use `implement` blocks (see [Implementation Declarations](#implementation-declarations) and [Types as Namespaces](#types-as-namespaces)).
+Declarations are not statements, and ordinary function bodies are not declaration contexts.
+Lace intentionally keeps declaration structure flat: helper functions, helper types, and other named declarations should be written at module scope or in an appropriate declaration context, not nested inside the function that uses them.
+The `let` and `var` forms used inside function bodies are [statement syntax](./statements.md#variable-bindings), not declaration syntax.
 
 This chapter describes each form of declaration syntax.
 
