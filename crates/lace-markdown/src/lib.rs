@@ -14,6 +14,7 @@ use pulldown_cmark::{
 pub struct MarkdownDocument {
     source_id: SourceID,
     nodes: Vec<MarkdownNode>,
+    root_section: MarkdownSection,
     code_blocks: Vec<MarkdownCodeBlock>,
 }
 
@@ -28,9 +29,64 @@ impl MarkdownDocument {
         &self.nodes
     }
 
+    /// Returns the document-level section hierarchy.
+    pub fn root_section(&self) -> &MarkdownSection {
+        &self.root_section
+    }
+
     /// Returns Lace code blocks extracted from the Markdown document.
     pub fn code_blocks(&self) -> &[MarkdownCodeBlock] {
         &self.code_blocks
+    }
+}
+
+/// A section in a Lace Markdown document hierarchy.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MarkdownSection {
+    heading: Option<MarkdownElement>,
+    blocks: Vec<MarkdownNode>,
+    child_sections: Vec<MarkdownSection>,
+}
+
+impl MarkdownSection {
+    /// Returns this section's heading element, if this is not the document root.
+    pub fn heading(&self) -> Option<&MarkdownElement> {
+        self.heading.as_ref()
+    }
+
+    /// Returns non-heading blocks owned directly by this section.
+    pub fn blocks(&self) -> &[MarkdownNode] {
+        &self.blocks
+    }
+
+    /// Returns subsections nested under this section.
+    pub fn child_sections(&self) -> &[MarkdownSection] {
+        &self.child_sections
+    }
+
+    fn document() -> Self {
+        Self {
+            heading: None,
+            blocks: Vec::new(),
+            child_sections: Vec::new(),
+        }
+    }
+
+    fn with_heading(heading: MarkdownElement) -> Self {
+        Self {
+            heading: Some(heading),
+            blocks: Vec::new(),
+            child_sections: Vec::new(),
+        }
+    }
+
+    fn heading_level(&self) -> Option<MarkdownHeadingLevel> {
+        let heading = self.heading.as_ref()?;
+        let MarkdownElementKind::Heading { level, .. } = heading.kind() else {
+            return None;
+        };
+
+        Some(*level)
     }
 }
 
@@ -183,7 +239,7 @@ pub enum MarkdownElementKind {
 }
 
 /// A Markdown heading level.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum MarkdownHeadingLevel {
     H1,
     H2,
@@ -507,9 +563,12 @@ pub fn parse_markdown_document(
         }
     }
 
+    let root_section = build_section_hierarchy(&nodes);
+
     Ok(MarkdownDocument {
         source_id: source.id(),
         nodes,
+        root_section,
         code_blocks,
     })
 }
@@ -602,6 +661,84 @@ fn push_text_node(
     push_markdown_node(nodes, open_elements, MarkdownNode::Text(text));
 
     Ok(())
+}
+
+fn build_section_hierarchy(nodes: &[MarkdownNode]) -> MarkdownSection {
+    let mut root_section = MarkdownSection::document();
+
+    for node in nodes {
+        let Some(heading) = heading_element_for_node(node) else {
+            innermost_open_section(&mut root_section)
+                .blocks
+                .push(node.clone());
+            continue;
+        };
+        let Some(level) = heading_level_for_element(heading) else {
+            innermost_open_section(&mut root_section)
+                .blocks
+                .push(node.clone());
+            continue;
+        };
+
+        insert_section(
+            &mut root_section,
+            MarkdownSection::with_heading(heading.clone()),
+            level,
+        );
+    }
+
+    root_section
+}
+
+fn heading_element_for_node(node: &MarkdownNode) -> Option<&MarkdownElement> {
+    let MarkdownNode::Element(element) = node else {
+        return None;
+    };
+    let MarkdownElementKind::Heading { .. } = element.kind() else {
+        return None;
+    };
+
+    Some(element)
+}
+
+fn heading_level_for_element(element: &MarkdownElement) -> Option<MarkdownHeadingLevel> {
+    let MarkdownElementKind::Heading { level, .. } = element.kind() else {
+        return None;
+    };
+
+    Some(*level)
+}
+
+fn insert_section(
+    parent: &mut MarkdownSection,
+    section: MarkdownSection,
+    section_level: MarkdownHeadingLevel,
+) {
+    let Some(last_child) = parent.child_sections.last_mut() else {
+        parent.child_sections.push(section);
+        return;
+    };
+    let Some(last_child_level) = last_child.heading_level() else {
+        parent.child_sections.push(section);
+        return;
+    };
+
+    if last_child_level < section_level {
+        insert_section(last_child, section, section_level);
+        return;
+    }
+
+    parent.child_sections.push(section);
+}
+
+fn innermost_open_section(section: &mut MarkdownSection) -> &mut MarkdownSection {
+    if section.child_sections.is_empty() {
+        return section;
+    }
+
+    let last_child_index = section.child_sections.len() - 1;
+
+    innermost_open_section(&mut section.child_sections[last_child_index])
 }
 
 fn markdown_element_kind_for_tag(tag: &Tag<'_>) -> MarkdownElementKind {
@@ -1080,6 +1217,62 @@ mod tests {
         }));
     }
 
+    #[test]
+    fn builds_section_hierarchy_from_top_level_headings() {
+        let (source_manager, source_id) = source_file(
+            "Document lede.\n\n\
+             # Package\n\n\
+             Package lede.\n\n\
+             ### Skipped Level\n\n\
+             Skipped details.\n\n\
+             ## Artifact\n\n\
+             Artifact details.\n\n\
+             ### Module\n\n\
+             Module details.\n\n\
+             ## Tests\n\n\
+             Test details.\n\n\
+             # Appendix\n\n\
+             Appendix details.\n",
+        );
+        let source = source_manager.source(source_id).unwrap();
+
+        let document = parse_markdown_document(source).unwrap();
+        let root_section = document.root_section();
+
+        assert!(root_section.heading().is_none());
+        assert_eq!(root_section.blocks().len(), 1);
+        assert_eq!(
+            text_node_text(&element_node(&root_section.blocks()[0]).children()[0]),
+            "Document lede."
+        );
+        assert_eq!(root_section.child_sections().len(), 2);
+
+        let package = &root_section.child_sections()[0];
+        assert_eq!(section_heading_text(package), "Package");
+        assert_eq!(package.blocks().len(), 1);
+        assert_eq!(package.child_sections().len(), 3);
+
+        let skipped_level = &package.child_sections()[0];
+        assert_eq!(section_heading_text(skipped_level), "Skipped Level");
+        assert_eq!(skipped_level.blocks().len(), 1);
+
+        let artifact = &package.child_sections()[1];
+        assert_eq!(section_heading_text(artifact), "Artifact");
+        assert_eq!(artifact.child_sections().len(), 1);
+
+        let module = &artifact.child_sections()[0];
+        assert_eq!(section_heading_text(module), "Module");
+        assert_eq!(module.blocks().len(), 1);
+
+        let tests = &package.child_sections()[2];
+        assert_eq!(section_heading_text(tests), "Tests");
+        assert_eq!(tests.blocks().len(), 1);
+
+        let appendix = &root_section.child_sections()[1];
+        assert_eq!(section_heading_text(appendix), "Appendix");
+        assert_eq!(appendix.blocks().len(), 1);
+    }
+
     fn source_file(text: &str) -> (SourceManager, SourceID) {
         let mut source_manager = SourceManager::new();
         let source_id = source_manager.add_source("test.lace.md", text);
@@ -1117,6 +1310,12 @@ mod tests {
         };
 
         text
+    }
+
+    fn section_heading_text(section: &MarkdownSection) -> &str {
+        let heading = section.heading().expect("section should have a heading");
+
+        text_node_text(&heading.children()[0])
     }
 
     fn contains_element_kind(
