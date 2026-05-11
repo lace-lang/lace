@@ -183,6 +183,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lace-driver"
+version = "0.1.0"
+dependencies = [
+ "lace-source",
+]
+
+[[package]]
 name = "lace-source"
 version = "0.1.0"
 

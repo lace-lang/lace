@@ -2,6 +2,7 @@
 members = [
     "crates/lace-cli",
     "crates/lace-diagnostics",
+    "crates/lace-driver",
     "crates/lace-source",
 ]
 resolver = "2"

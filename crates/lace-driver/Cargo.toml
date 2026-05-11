@@ -1,0 +1,10 @@
+[package]
+name = "lace-driver"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+description = "Compile pipeline orchestration for the Lace toolchain."
+publish = false
+
+[dependencies]
+lace-source = { path = "../lace-source" }
