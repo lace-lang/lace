@@ -4,6 +4,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use lace_lex::{LexError, LexedCodeBlock};
 use lace_markdown::MarkdownParseError;
 use lace_source::{BytePosition, SourceID, SourceManager, Span};
 
@@ -33,6 +34,7 @@ pub enum EmitKind {
 pub struct CompileResult {
     source_manager: SourceManager,
     inputs: Vec<CompileInput>,
+    lexed_code_blocks: Vec<LexedCodeBlock>,
 }
 
 impl CompileResult {
@@ -44,6 +46,11 @@ impl CompileResult {
     /// Returns the loaded source-file inputs requested by the command.
     pub fn inputs(&self) -> &[CompileInput] {
         &self.inputs
+    }
+
+    /// Returns code blocks lexed during the compile check pipeline.
+    pub fn lexed_code_blocks(&self) -> &[LexedCodeBlock] {
+        &self.lexed_code_blocks
     }
 }
 
@@ -333,6 +340,11 @@ pub enum CompileError {
     UnsupportedEmit { emit: EmitKind },
     /// An input source file could not be loaded.
     LoadSource { source: LoadSourceError },
+    /// A loaded code chunk could not be lexed.
+    LexSource {
+        source_name: String,
+        source: LexError,
+    },
 }
 
 impl fmt::Display for CompileError {
@@ -347,6 +359,12 @@ impl fmt::Display for CompileError {
                 )
             }
             CompileError::LoadSource { source } => write!(formatter, "{source}"),
+            CompileError::LexSource {
+                source_name,
+                source,
+            } => {
+                write!(formatter, "failed to lex {source_name}: {source}")
+            }
         }
     }
 }
@@ -355,6 +373,7 @@ impl Error for CompileError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             CompileError::LoadSource { source } => Some(source),
+            CompileError::LexSource { source, .. } => Some(source),
             CompileError::NoInputs | CompileError::UnsupportedEmit { .. } => None,
         }
     }
@@ -418,9 +437,11 @@ where
         inputs.push(input);
     }
 
+    let lexed_code_blocks = lex_compile_inputs(&source_manager, &inputs)?;
     let compile_result = CompileResult {
         source_manager,
         inputs,
+        lexed_code_blocks,
     };
 
     run_trivial_semantic_check(&compile_result);
@@ -539,6 +560,44 @@ fn load_markdown_source_file_into(
 fn run_trivial_semantic_check(_compile_result: &CompileResult) {
     // This is the temporary semantic-analysis boundary recorded in the
     // Real semantic checks will replace this temporary placeholder.
+}
+
+fn lex_compile_inputs(
+    source_manager: &SourceManager,
+    inputs: &[CompileInput],
+) -> Result<Vec<LexedCodeBlock>, CompileError> {
+    let mut lexed_code_blocks = Vec::new();
+
+    for input in inputs {
+        match input.kind() {
+            CompileInputKind::PlainCode { code_chunk } => {
+                lexed_code_blocks.push(lex_code_chunk(source_manager, code_chunk)?);
+            }
+            CompileInputKind::Markdown { code_chunks } => {
+                for code_chunk in code_chunks {
+                    lexed_code_blocks.push(lex_code_chunk(source_manager, code_chunk)?);
+                }
+            }
+        }
+    }
+
+    Ok(lexed_code_blocks)
+}
+
+fn lex_code_chunk(
+    source_manager: &SourceManager,
+    code_chunk: &CodeChunk,
+) -> Result<LexedCodeBlock, CompileError> {
+    let source = source_manager
+        .source(code_chunk.source_id())
+        .expect("code chunk should refer to a loaded source file");
+
+    lace_lex::lex_code_block(source, code_chunk.span()).map_err(|lex_error| {
+        CompileError::LexSource {
+            source_name: source.name().to_owned(),
+            source: lex_error,
+        }
+    })
 }
 
 fn convention_source_root(package_root: &Path) -> Result<PathBuf, DiscoverPackageError> {
@@ -706,6 +765,7 @@ fn is_lace_markdown_file(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lace_lex::LexError;
     use lace_source::SourceFile;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -806,6 +866,15 @@ mod tests {
             second_chunk.span().end(),
             second_source.text().end_position()
         );
+        assert_eq!(compiled.lexed_code_blocks().len(), 2);
+        assert_eq!(
+            lexed_token_texts(&compiled.lexed_code_blocks()[0]),
+            vec!["func", "first", "(", ")", "->", "Int32", "{", "return", "0", "}"]
+        );
+        assert_eq!(
+            lexed_token_texts(&compiled.lexed_code_blocks()[1]),
+            vec!["func", "second", "(", ")", "->", "Int32", "{", "return", "0", "}"]
+        );
     }
 
     #[test]
@@ -835,6 +904,15 @@ mod tests {
         assert_eq!(code_chunks.len(), 1);
         assert_eq!(code_chunks[0].source_id(), source.id());
         assert_eq!(code_chunks[0].span(), span_for_text(source, "return 0"));
+        assert_eq!(compiled.lexed_code_blocks().len(), 1);
+        assert_eq!(
+            compiled.lexed_code_blocks()[0].span(),
+            code_chunks[0].span()
+        );
+        assert_eq!(
+            lexed_token_texts(&compiled.lexed_code_blocks()[0]),
+            vec!["return", "0"]
+        );
     }
 
     #[test]
@@ -853,6 +931,7 @@ mod tests {
         };
 
         assert!(code_chunks.is_empty());
+        assert!(compiled.lexed_code_blocks().is_empty());
     }
 
     #[test]
@@ -878,6 +957,31 @@ mod tests {
                 emit: EmitKind::HIR
             }
         ));
+    }
+
+    #[test]
+    fn compile_check_reports_lexer_errors() {
+        let path = temporary_path("lace");
+        fs::write(
+            &path,
+            "func broken() -> Int32\n{\n    return \"unterminated\n}\n",
+        )
+        .unwrap();
+
+        let error = compile_source_files(vec![path.clone()], EmitKind::Check).unwrap_err();
+
+        fs::remove_file(&path).unwrap();
+
+        let CompileError::LexSource {
+            source_name,
+            source,
+        } = error
+        else {
+            panic!("compile check should report lexer errors")
+        };
+
+        assert_eq!(source_name, path.display().to_string());
+        assert!(matches!(source, LexError::UnterminatedStringLiteral { .. }));
     }
 
     #[test]
@@ -1031,5 +1135,13 @@ mod tests {
         }
 
         fs::write(path, text).unwrap();
+    }
+
+    fn lexed_token_texts(lexed_code_block: &LexedCodeBlock) -> Vec<&str> {
+        lexed_code_block
+            .tokens()
+            .iter()
+            .map(|token| lexed_code_block.lexeme_info(token.raw_token()).text())
+            .collect()
     }
 }

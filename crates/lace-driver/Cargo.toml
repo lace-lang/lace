@@ -7,5 +7,6 @@ description = "Compile pipeline orchestration for the Lace toolchain."
 publish = false
 
 [dependencies]
+lace-lex = { path = "../lace-lex" }
 lace-markdown = { path = "../lace-markdown" }
 lace-source = { path = "../lace-source" }
