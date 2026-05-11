@@ -210,6 +210,7 @@ dependencies = [
 name = "lace-literate"
 version = "0.1.0"
 dependencies = [
+ "lace-diagnostics",
  "lace-lex",
  "lace-source",
 ]
