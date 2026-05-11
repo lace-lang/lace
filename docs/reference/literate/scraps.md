@@ -8,6 +8,16 @@ Scraps are not macros or a metaprogramming facility.
 They do not support parameterization, conditional inclusion, or code reuse.
 Their purpose is strictly to give authors control over how they *present* their code, while the language's own abstraction facilities (functions, types, modules) remain the correct tools for *reusing* code.
 
+The Lace model takes inspiration from the fragment system used by the Mjolnir
+BETA implementation, and differs deliberately from traditional Knuth-inspired
+systems that treat scraps as textual fragments.
+Lace scraps are not pasted into a source stream as text or tokens.
+Each scrap definition must correspond to a complete sentential form in the
+underlying Lace grammar, and the parser chooses the grammar rule for a
+definition from the syntactic context of the matching reference.
+This lets a document move code around for presentation without allowing
+arbitrary preprocessing tricks.
+
 A Minimal Example
 -----------------
 
@@ -80,6 +90,21 @@ When the parser encounters a scrap reference, it already knows the syntactic con
 The parser uses that context to parse all of the scrap definitions associated with the reference, applying the same grammar rule.
 The parsed content of each definition replaces the reference in the AST.
 
+Resolution therefore produces a graph linking references to definitions; it
+does not produce an expanded source string or an expanded token stream.
+Token-level pasting would give the wrong semantics.
+For example, if `<<thing>>` appears in `<<thing>> * 5` and is defined as
+`a + b`, the definition is parsed as a complete expression and the resulting
+tree is used as the referenced subexpression.
+The result behaves like `(a + b) * 5`, not like `a + b * 5`.
+
+Likewise, a pair of definitions such as `<<foo>>=(do` and
+`<<bar>>=things)` cannot be combined to form `(do things)`.
+Neither definition is a valid sentential form of the underlying grammar by
+itself, so neither can be a valid Lace scrap definition.
+This restriction is intentional: scraps control presentation order, not the
+grammar of the language.
+
 This process repeats transitively: if a scrap definition itself contains scrap references, those are resolved and parsed in turn.
 The result is a complete AST in which all scraps have been folded in, as if the programmer had written all the code in a single file in the order the language requires.
 
@@ -89,6 +114,11 @@ The result is a complete AST in which all scraps have been folded in, as if the 
 > A definition that fills a reference inside a function body is automatically parsed as statements; one that fills a reference inside a type body is parsed as declarations; and so on.
 >
 > This is a key difference from some other systems that integrate fragments or scraps into a language, where the programmer must manually label each fragment with its syntactic role.
+
+Because the reference site supplies the grammar context for parsing, every
+scrap definition must have a matching reference.
+An unreferenced definition is not merely dead text; the compiler has no
+well-defined grammar rule with which to parse or validate its body.
 
 To illustrate concretely, consider the following code block:
 
