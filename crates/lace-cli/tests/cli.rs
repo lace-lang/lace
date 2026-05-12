@@ -93,7 +93,11 @@ fn compile_check_loads_plain_lace_source() {
 #[test]
 fn compile_check_loads_literate_markdown_source() {
     let path = temporary_path(".lace.md");
-    fs::write(&path, "# Hello\n\n```lace\nreturn 0\n```\n").unwrap();
+    fs::write(
+        &path,
+        "# Hello\n\n```lace\nfunc main() -> Int32\n{\n    return 0\n}\n```\n",
+    )
+    .unwrap();
 
     lace()
         .args(["compile", path.to_str().unwrap(), "--emit", "check"])

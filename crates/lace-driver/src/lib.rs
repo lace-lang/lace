@@ -8,6 +8,7 @@ use lace_lex::{LexError, LexedCodeBlock};
 use lace_literate::{CodeBlockChunks, DocumentCodeBlock, ResolvedScrapGraph, ScrapResolutionError};
 use lace_markdown::MarkdownParseError;
 use lace_source::{BytePosition, SourceID, SourceManager, Span};
+use lace_syntax::{ModuleSyntax, ParseError};
 
 /// Compiler output stage requested by `lace compile`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,6 +39,7 @@ pub struct CompileResult {
     lexed_code_blocks: Vec<LexedCodeBlock>,
     chunked_code_blocks: Vec<CodeBlockChunks>,
     resolved_scrap_graphs: Vec<ResolvedScrapGraph>,
+    parsed_module_chunks: Vec<ParsedModuleChunk>,
 }
 
 impl CompileResult {
@@ -66,6 +68,11 @@ impl CompileResult {
     /// Returns one resolved scrap graph per compile input.
     pub fn resolved_scrap_graphs(&self) -> &[ResolvedScrapGraph] {
         &self.resolved_scrap_graphs
+    }
+
+    /// Returns module chunks parsed during the compile check pipeline.
+    pub fn parsed_module_chunks(&self) -> &[ParsedModuleChunk] {
+        &self.parsed_module_chunks
     }
 }
 
@@ -113,6 +120,25 @@ impl CodeChunk {
     /// Returns the source span covered by this code chunk.
     pub fn span(&self) -> Span {
         self.span
+    }
+}
+
+/// Parsed syntax for one module chunk from a lexed code block.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParsedModuleChunk {
+    code_block_index: usize,
+    module: ModuleSyntax,
+}
+
+impl ParsedModuleChunk {
+    /// Returns the zero-based lexed code-block index that produced this module.
+    pub fn code_block_index(&self) -> usize {
+        self.code_block_index
+    }
+
+    /// Returns the parsed module syntax.
+    pub fn module(&self) -> &ModuleSyntax {
+        &self.module
     }
 }
 
@@ -365,6 +391,11 @@ pub enum CompileError {
         source_name: String,
         source: ScrapResolutionError,
     },
+    /// A loaded module chunk could not be parsed.
+    ParseSource {
+        source_name: String,
+        source: ParseError,
+    },
 }
 
 impl fmt::Display for CompileError {
@@ -394,6 +425,12 @@ impl fmt::Display for CompileError {
                     "failed to resolve scraps in {source_name}: {source}"
                 )
             }
+            CompileError::ParseSource {
+                source_name,
+                source,
+            } => {
+                write!(formatter, "failed to parse {source_name}: {source}")
+            }
         }
     }
 }
@@ -404,6 +441,7 @@ impl Error for CompileError {
             CompileError::LoadSource { source } => Some(source),
             CompileError::LexSource { source, .. } => Some(source),
             CompileError::ResolveScraps { source, .. } => Some(source),
+            CompileError::ParseSource { source, .. } => Some(source),
             CompileError::NoInputs | CompileError::UnsupportedEmit { .. } => None,
         }
     }
@@ -475,12 +513,15 @@ where
         &lexed_code_blocks,
         &chunked_code_blocks,
     )?;
+    let parsed_module_chunks =
+        parse_module_chunks(&source_manager, &lexed_code_blocks, &chunked_code_blocks)?;
     let compile_result = CompileResult {
         source_manager,
         inputs,
         lexed_code_blocks,
         chunked_code_blocks,
         resolved_scrap_graphs,
+        parsed_module_chunks,
     };
 
     run_trivial_semantic_check(&compile_result);
@@ -681,6 +722,40 @@ fn resolve_compile_inputs(
     Ok(resolved_scrap_graphs)
 }
 
+fn parse_module_chunks(
+    source_manager: &SourceManager,
+    lexed_code_blocks: &[LexedCodeBlock],
+    chunked_code_blocks: &[CodeBlockChunks],
+) -> Result<Vec<ParsedModuleChunk>, CompileError> {
+    debug_assert_eq!(lexed_code_blocks.len(), chunked_code_blocks.len());
+
+    let mut parsed_module_chunks = Vec::new();
+
+    for (code_block_index, (lexed_code_block, chunks)) in lexed_code_blocks
+        .iter()
+        .zip(chunked_code_blocks.iter())
+        .enumerate()
+    {
+        let Some(module_chunk) = chunks.module_chunk() else {
+            continue;
+        };
+        let module =
+            lace_syntax::parse_module_chunk(lexed_code_block, module_chunk).map_err(|source| {
+                CompileError::ParseSource {
+                    source_name: source_name(source_manager, lexed_code_block.source_id()),
+                    source,
+                }
+            })?;
+
+        parsed_module_chunks.push(ParsedModuleChunk {
+            code_block_index,
+            module,
+        });
+    }
+
+    Ok(parsed_module_chunks)
+}
+
 fn compile_input_code_block_count(input: &CompileInput) -> usize {
     match input.kind() {
         CompileInputKind::PlainCode { .. } => 1,
@@ -864,6 +939,7 @@ mod tests {
     use lace_lex::{LexError, LexemeKind, TokenKind};
     use lace_literate::TokenRange;
     use lace_source::SourceFile;
+    use lace_syntax::{DeclarationSyntax, StatementSyntax};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -966,6 +1042,7 @@ mod tests {
         assert_eq!(compiled.lexed_code_blocks().len(), 2);
         assert_eq!(compiled.chunked_code_blocks().len(), 2);
         assert_eq!(compiled.resolved_scrap_graphs().len(), 2);
+        assert_eq!(compiled.parsed_module_chunks().len(), 2);
         assert_eq!(
             lexed_token_texts(&compiled.lexed_code_blocks()[0]),
             vec!["func", "first", "(", ")", "->", "Int32", "{", "return", "0", "}"]
@@ -990,6 +1067,17 @@ mod tests {
             .scrap_definitions()
             .is_empty());
         assert!(compiled.resolved_scrap_graphs()[1].references().is_empty());
+
+        assert_eq!(compiled.parsed_module_chunks()[0].code_block_index(), 0);
+        assert_eq!(compiled.parsed_module_chunks()[1].code_block_index(), 1);
+        assert_eq!(
+            parsed_function_name(compiled.parsed_module_chunks()[0].module()),
+            "first"
+        );
+        assert_eq!(
+            parsed_function_name(compiled.parsed_module_chunks()[1].module()),
+            "second"
+        );
     }
 
     #[test]
@@ -997,7 +1085,7 @@ mod tests {
         let path = temporary_path(".lace.md");
         fs::write(
             &path,
-            "# Hello\n\n```lace\nreturn 0\n```\n\n```rust\nignored();\n```\n",
+            "# Hello\n\n```lace\nfunc main() -> Int32\n{\n    return 0\n}\n```\n\n```rust\nignored();\n```\n",
         )
         .unwrap();
 
@@ -1018,7 +1106,10 @@ mod tests {
         assert_eq!(source.name(), path.display().to_string());
         assert_eq!(code_chunks.len(), 1);
         assert_eq!(code_chunks[0].source_id(), source.id());
-        assert_eq!(code_chunks[0].span(), span_for_text(source, "return 0"));
+        assert_eq!(
+            code_chunks[0].span(),
+            span_for_text(source, "func main() -> Int32\n{\n    return 0\n}")
+        );
         assert_eq!(compiled.lexed_code_blocks().len(), 1);
         assert_eq!(
             compiled.lexed_code_blocks()[0].span(),
@@ -1026,18 +1117,24 @@ mod tests {
         );
         assert_eq!(
             lexed_token_texts(&compiled.lexed_code_blocks()[0]),
-            vec!["return", "0"]
+            vec!["func", "main", "(", ")", "->", "Int32", "{", "return", "0", "}"]
         );
         assert_eq!(compiled.chunked_code_blocks().len(), 1);
         assert_eq!(
             compiled.chunked_code_blocks()[0].module_chunk(),
-            Some(TokenRange::new(0, 2))
+            Some(TokenRange::new(0, 10))
         );
         assert!(compiled.chunked_code_blocks()[0]
             .scrap_definitions()
             .is_empty());
         assert_eq!(compiled.resolved_scrap_graphs().len(), 1);
         assert!(compiled.resolved_scrap_graphs()[0].references().is_empty());
+        assert_eq!(compiled.parsed_module_chunks().len(), 1);
+        assert_eq!(compiled.parsed_module_chunks()[0].code_block_index(), 0);
+        assert_eq!(
+            parsed_function_name(compiled.parsed_module_chunks()[0].module()),
+            "main"
+        );
     }
 
     #[test]
@@ -1060,6 +1157,7 @@ mod tests {
         assert!(compiled.chunked_code_blocks().is_empty());
         assert_eq!(compiled.resolved_scrap_graphs().len(), 1);
         assert!(compiled.resolved_scrap_graphs()[0].references().is_empty());
+        assert!(compiled.parsed_module_chunks().is_empty());
     }
 
     #[test]
@@ -1110,6 +1208,27 @@ mod tests {
 
         assert_eq!(source_name, path.display().to_string());
         assert!(matches!(source, LexError::UnterminatedStringLiteral { .. }));
+    }
+
+    #[test]
+    fn compile_check_reports_parse_errors() {
+        let path = temporary_path("lace");
+        fs::write(&path, "return 0\n").unwrap();
+
+        let error = compile_source_files(vec![path.clone()], EmitKind::Check).unwrap_err();
+
+        fs::remove_file(&path).unwrap();
+
+        let CompileError::ParseSource {
+            source_name,
+            source,
+        } = error
+        else {
+            panic!("compile check should report parse errors")
+        };
+
+        assert_eq!(source_name, path.display().to_string());
+        assert_eq!(source.diagnostic().message(), "expected a declaration");
     }
 
     #[test]
@@ -1179,6 +1298,7 @@ mod tests {
         assert_eq!(compiled.lexed_code_blocks().len(), 2);
         assert_eq!(compiled.chunked_code_blocks().len(), 2);
         assert_eq!(compiled.resolved_scrap_graphs().len(), 1);
+        assert_eq!(compiled.parsed_module_chunks().len(), 1);
         assert_eq!(
             lexed_token_texts(&compiled.lexed_code_blocks()[0]),
             vec![
@@ -1247,6 +1367,21 @@ mod tests {
             resolved_graph.references()[0].definitions()[0].raw_name(),
             "program body"
         );
+
+        let parsed_module = &compiled.parsed_module_chunks()[0];
+
+        assert_eq!(parsed_module.code_block_index(), 0);
+        assert_eq!(parsed_function_name(parsed_module.module()), "main");
+
+        let DeclarationSyntax::Function(function) = &parsed_module.module().declarations()[0]
+        else {
+            panic!("hello module should parse as a function declaration");
+        };
+        let StatementSyntax::ScrapReference(statement) = &function.body().statements()[0] else {
+            panic!("hello function body should parse as a scrap reference statement");
+        };
+
+        assert_eq!(statement.reference().raw_name(), "program body");
     }
 
     #[test]
@@ -1392,6 +1527,16 @@ mod tests {
         source
             .span(BytePosition::new(start), BytePosition::new(end))
             .unwrap()
+    }
+
+    fn parsed_function_name(module: &ModuleSyntax) -> &str {
+        assert_eq!(module.declarations().len(), 1);
+
+        let DeclarationSyntax::Function(function) = &module.declarations()[0] else {
+            panic!("parsed module should contain one function declaration");
+        };
+
+        function.name().text()
     }
 
     fn write_file(path: &Path, text: &str) {
