@@ -6,6 +6,7 @@ members = [
     "crates/lace-lex",
     "crates/lace-literate",
     "crates/lace-markdown",
+    "crates/lace-sema",
     "crates/lace-source",
     "crates/lace-syntax",
 ]

@@ -225,6 +225,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lace-sema"
+version = "0.1.0"
+dependencies = [
+ "lace-diagnostics",
+ "lace-lex",
+ "lace-literate",
+ "lace-source",
+ "lace-syntax",
+]
+
+[[package]]
 name = "lace-source"
 version = "0.1.0"
 
