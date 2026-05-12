@@ -218,6 +218,25 @@ impl BlockSyntax {
     }
 }
 
+/// Concrete syntax for a sequence of statements without enclosing braces.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StatementSequenceSyntax {
+    span: Span,
+    statements: Vec<StatementSyntax>,
+}
+
+impl StatementSequenceSyntax {
+    /// Returns the source span covered by this statement sequence.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns statements in source order.
+    pub fn statements(&self) -> &[StatementSyntax] {
+        &self.statements
+    }
+}
+
 /// A statement syntax node.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StatementSyntax {
@@ -473,6 +492,18 @@ pub fn parse_module_chunk(
     Parser::new(lexed_code_block, range).parse_module()
 }
 
+/// Parses a statement-sequence token range from one lexed code block.
+pub fn parse_statement_sequence(
+    lexed_code_block: &LexedCodeBlock,
+    range: TokenRange,
+) -> Result<StatementSequenceSyntax, ParseError> {
+    if range.end() > lexed_code_block.tokens().len() {
+        return Err(range_out_of_bounds_error(lexed_code_block, range));
+    }
+
+    Parser::new(lexed_code_block, range).parse_statement_sequence()
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum SyntaxCategory {
     Declaration,
@@ -561,6 +592,24 @@ impl<'code> Parser<'code> {
         Ok(ModuleSyntax {
             span: range_span(self.lexed_code_block, self.range),
             declarations,
+        })
+    }
+
+    fn parse_statement_sequence(mut self) -> Result<StatementSequenceSyntax, ParseError> {
+        self.context_stack
+            .push("while parsing a statement sequence");
+
+        let mut statements = Vec::new();
+
+        while !self.is_at_end() {
+            statements.push(self.parse_statement()?);
+        }
+
+        self.context_stack.pop();
+
+        Ok(StatementSequenceSyntax {
+            span: range_span(self.lexed_code_block, self.range),
+            statements,
         })
     }
 
@@ -1190,6 +1239,83 @@ mod tests {
         ));
         assert_eq!(statement.reference().raw_name(), "program body");
         assert_eq!(statement.reference().token().text(), "<<program body>>");
+    }
+
+    #[test]
+    fn parses_statement_sequence_for_scrap_definition_body() {
+        let (source_manager, source_id) = source_file(
+            "<<program body>>=\n\
+                 return 0\n",
+        );
+        let source = source_manager.source(source_id).unwrap();
+        let lexed = lex_code_block(source, whole_file_span(source)).unwrap();
+        let chunks = chunk_code_block(&lexed);
+        let body = chunks.scrap_definitions()[0].body();
+        let sequence = parse_statement_sequence(&lexed, body).unwrap();
+
+        assert_eq!(sequence.statements().len(), 1);
+
+        let StatementSyntax::Return(statement) = &sequence.statements()[0] else {
+            panic!("scrap definition body should parse as a return statement");
+        };
+        let Some(ExpressionSyntax::IntegerLiteral(expression)) = statement.expression() else {
+            panic!("return statement should contain an integer literal expression");
+        };
+
+        assert_eq!(expression.token().text(), "0");
+    }
+
+    #[test]
+    fn parses_statement_sequence_scrap_references() {
+        let (source_manager, source_id) = source_file(
+            "return 0\n\
+             <<after return>>\n",
+        );
+        let source = source_manager.source(source_id).unwrap();
+        let lexed = lex_code_block(source, whole_file_span(source)).unwrap();
+        let sequence =
+            parse_statement_sequence(&lexed, TokenRange::new(0, lexed.tokens().len())).unwrap();
+
+        assert_eq!(sequence.statements().len(), 2);
+        assert!(matches!(
+            sequence.statements()[0],
+            StatementSyntax::Return(_)
+        ));
+
+        let StatementSyntax::ScrapReference(statement) = &sequence.statements()[1] else {
+            panic!("second statement should parse as a scrap reference");
+        };
+
+        assert_eq!(statement.reference().raw_name(), "after return");
+    }
+
+    #[test]
+    fn empty_statement_sequence_span_uses_the_empty_range_position() {
+        let (source_manager, source_id) = source_file("return 0\n");
+        let source = source_manager.source(source_id).unwrap();
+        let lexed = lex_code_block(source, whole_file_span(source)).unwrap();
+        let sequence = parse_statement_sequence(&lexed, TokenRange::new(1, 1)).unwrap();
+        let expected_position = lexed.tokens()[1].raw_token().span().start();
+
+        assert!(sequence.statements().is_empty());
+        assert_eq!(sequence.span().start(), expected_position);
+        assert_eq!(sequence.span().end(), expected_position);
+    }
+
+    #[test]
+    fn rejects_declarations_in_statement_sequences() {
+        let (source_manager, source_id) = source_file("func nested() {}\n");
+        let source = source_manager.source(source_id).unwrap();
+        let lexed = lex_code_block(source, whole_file_span(source)).unwrap();
+        let error =
+            parse_statement_sequence(&lexed, TokenRange::new(0, lexed.tokens().len())).unwrap_err();
+        let diagnostic = error.diagnostic();
+
+        assert_eq!(diagnostic.message(), "expected a statement");
+        assert_eq!(
+            diagnostic.primary().message(),
+            "this token cannot start a statement"
+        );
     }
 
     #[test]
