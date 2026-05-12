@@ -9,7 +9,8 @@ use lace_literate::{CodeBlockChunks, DocumentCodeBlock, ResolvedScrapGraph, Scra
 use lace_markdown::MarkdownParseError;
 use lace_source::{BytePosition, SourceID, SourceManager, Span};
 use lace_syntax::{
-    DeclarationSyntax, ModuleSyntax, ParseError, ParsedStatementScrapReference, StatementSyntax,
+    DeclarationSyntax, ModuleSyntax, ParseError, ParsedDeclarationScrapReference,
+    ParsedStatementScrapReference, StatementSyntax,
 };
 
 /// Compiler output stage requested by `lace compile`.
@@ -42,6 +43,7 @@ pub struct CompileResult {
     chunked_code_blocks: Vec<CodeBlockChunks>,
     resolved_scrap_graphs: Vec<ResolvedScrapGraph>,
     parsed_module_chunks: Vec<ParsedModuleChunk>,
+    parsed_declaration_scrap_references: Vec<ParsedInputDeclarationScrapReferences>,
     parsed_statement_scrap_references: Vec<ParsedInputStatementScrapReferences>,
 }
 
@@ -76,6 +78,11 @@ impl CompileResult {
     /// Returns module chunks parsed during the compile check pipeline.
     pub fn parsed_module_chunks(&self) -> &[ParsedModuleChunk] {
         &self.parsed_module_chunks
+    }
+
+    /// Returns declaration-position scrap definitions parsed for each compile input.
+    pub fn parsed_declaration_scrap_references(&self) -> &[ParsedInputDeclarationScrapReferences] {
+        &self.parsed_declaration_scrap_references
     }
 
     /// Returns statement-position scrap definitions parsed for each compile input.
@@ -147,6 +154,28 @@ impl ParsedModuleChunk {
     /// Returns the parsed module syntax.
     pub fn module(&self) -> &ModuleSyntax {
         &self.module
+    }
+}
+
+/// Declaration-position scrap references parsed for one explicit compile input.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParsedInputDeclarationScrapReferences {
+    input_index: usize,
+    references: Vec<ParsedDeclarationScrapReference>,
+}
+
+impl ParsedInputDeclarationScrapReferences {
+    /// Returns the zero-based compile input index.
+    pub fn input_index(&self) -> usize {
+        self.input_index
+    }
+
+    /// Returns parsed declaration-position scrap references in module source order.
+    ///
+    /// Code-block indexes inside these references are local to this compile
+    /// input, matching the corresponding resolved scrap graph.
+    pub fn references(&self) -> &[ParsedDeclarationScrapReference] {
+        &self.references
     }
 }
 
@@ -545,6 +574,13 @@ where
     )?;
     let parsed_module_chunks =
         parse_module_chunks(&source_manager, &lexed_code_blocks, &chunked_code_blocks)?;
+    let parsed_declaration_scrap_references = parse_declaration_scrap_references(
+        &source_manager,
+        &inputs,
+        &lexed_code_blocks,
+        &resolved_scrap_graphs,
+        &parsed_module_chunks,
+    )?;
     let parsed_statement_scrap_references = parse_statement_scrap_references(
         &source_manager,
         &inputs,
@@ -559,6 +595,7 @@ where
         chunked_code_blocks,
         resolved_scrap_graphs,
         parsed_module_chunks,
+        parsed_declaration_scrap_references,
         parsed_statement_scrap_references,
     };
 
@@ -792,6 +829,87 @@ fn parse_module_chunks(
     }
 
     Ok(parsed_module_chunks)
+}
+
+fn parse_declaration_scrap_references(
+    source_manager: &SourceManager,
+    inputs: &[CompileInput],
+    lexed_code_blocks: &[LexedCodeBlock],
+    resolved_scrap_graphs: &[ResolvedScrapGraph],
+    parsed_module_chunks: &[ParsedModuleChunk],
+) -> Result<Vec<ParsedInputDeclarationScrapReferences>, CompileError> {
+    debug_assert_eq!(inputs.len(), resolved_scrap_graphs.len());
+
+    let mut parsed_inputs = Vec::with_capacity(inputs.len());
+    let mut code_block_start = 0usize;
+
+    for (input_index, input) in inputs.iter().enumerate() {
+        let code_block_count = compile_input_code_block_count(input);
+        let code_block_end = code_block_start + code_block_count;
+        let mut references = Vec::new();
+
+        for parsed_module in parsed_module_chunks {
+            if !(code_block_start..code_block_end).contains(&parsed_module.code_block_index()) {
+                continue;
+            }
+
+            let local_code_block_index = parsed_module.code_block_index() - code_block_start;
+            references.extend(parse_declaration_scrap_references_in_module(
+                source_manager,
+                &lexed_code_blocks[code_block_start..code_block_end],
+                &resolved_scrap_graphs[input_index],
+                local_code_block_index,
+                parsed_module.module(),
+            )?);
+        }
+
+        parsed_inputs.push(ParsedInputDeclarationScrapReferences {
+            input_index,
+            references,
+        });
+        code_block_start = code_block_end;
+    }
+
+    debug_assert_eq!(code_block_start, lexed_code_blocks.len());
+
+    Ok(parsed_inputs)
+}
+
+fn parse_declaration_scrap_references_in_module(
+    source_manager: &SourceManager,
+    lexed_code_blocks: &[LexedCodeBlock],
+    resolved_scrap_graph: &ResolvedScrapGraph,
+    local_code_block_index: usize,
+    module: &ModuleSyntax,
+) -> Result<Vec<ParsedDeclarationScrapReference>, CompileError> {
+    let mut references = Vec::new();
+
+    for declaration in module.declarations() {
+        let DeclarationSyntax::ScrapReference(reference) = declaration else {
+            continue;
+        };
+        let parsed_reference = lace_syntax::parse_resolved_declaration_scrap_reference(
+            lexed_code_blocks,
+            resolved_scrap_graph,
+            local_code_block_index,
+            reference,
+        )
+        .map_err(|source| {
+            let source_name = source_name(
+                source_manager,
+                source.diagnostic().primary().span().source_id(),
+            );
+
+            CompileError::ParseSource {
+                source_name,
+                source,
+            }
+        })?;
+
+        references.push(parsed_reference);
+    }
+
+    Ok(references)
 }
 
 fn parse_statement_scrap_references(
@@ -1168,6 +1286,7 @@ mod tests {
         assert_eq!(compiled.chunked_code_blocks().len(), 2);
         assert_eq!(compiled.resolved_scrap_graphs().len(), 2);
         assert_eq!(compiled.parsed_module_chunks().len(), 2);
+        assert_eq!(compiled.parsed_declaration_scrap_references().len(), 2);
         assert_eq!(compiled.parsed_statement_scrap_references().len(), 2);
         assert_eq!(
             lexed_token_texts(&compiled.lexed_code_blocks()[0]),
@@ -1208,6 +1327,13 @@ mod tests {
             compiled.parsed_statement_scrap_references()[0].input_index(),
             0
         );
+        assert_eq!(
+            compiled.parsed_declaration_scrap_references()[0].input_index(),
+            0
+        );
+        assert!(compiled.parsed_declaration_scrap_references()[0]
+            .references()
+            .is_empty());
         assert!(compiled.parsed_statement_scrap_references()[0]
             .references()
             .is_empty());
@@ -1215,6 +1341,13 @@ mod tests {
             compiled.parsed_statement_scrap_references()[1].input_index(),
             1
         );
+        assert_eq!(
+            compiled.parsed_declaration_scrap_references()[1].input_index(),
+            1
+        );
+        assert!(compiled.parsed_declaration_scrap_references()[1]
+            .references()
+            .is_empty());
         assert!(compiled.parsed_statement_scrap_references()[1]
             .references()
             .is_empty());
@@ -1275,6 +1408,10 @@ mod tests {
             parsed_function_name(compiled.parsed_module_chunks()[0].module()),
             "main"
         );
+        assert_eq!(compiled.parsed_declaration_scrap_references().len(), 1);
+        assert!(compiled.parsed_declaration_scrap_references()[0]
+            .references()
+            .is_empty());
         assert_eq!(compiled.parsed_statement_scrap_references().len(), 1);
         assert!(compiled.parsed_statement_scrap_references()[0]
             .references()
@@ -1302,6 +1439,10 @@ mod tests {
         assert_eq!(compiled.resolved_scrap_graphs().len(), 1);
         assert!(compiled.resolved_scrap_graphs()[0].references().is_empty());
         assert!(compiled.parsed_module_chunks().is_empty());
+        assert_eq!(compiled.parsed_declaration_scrap_references().len(), 1);
+        assert!(compiled.parsed_declaration_scrap_references()[0]
+            .references()
+            .is_empty());
         assert_eq!(compiled.parsed_statement_scrap_references().len(), 1);
         assert!(compiled.parsed_statement_scrap_references()[0]
             .references()
@@ -1439,6 +1580,83 @@ mod tests {
     }
 
     #[test]
+    fn compile_check_parses_declaration_scrap_definitions() {
+        let path = temporary_path("lace");
+        fs::write(
+            &path,
+            "<<module declarations>>\n\
+             <<module declarations>>=\n\
+             func helper() -> Int32\n\
+             {\n\
+                 return 0\n\
+             }\n",
+        )
+        .unwrap();
+
+        let compiled = compile_source_files(vec![path.clone()], EmitKind::Check).unwrap();
+
+        fs::remove_file(&path).unwrap();
+
+        assert_eq!(compiled.parsed_module_chunks().len(), 1);
+
+        let DeclarationSyntax::ScrapReference(reference) =
+            &compiled.parsed_module_chunks()[0].module().declarations()[0]
+        else {
+            panic!("module chunk should preserve the declaration scrap reference");
+        };
+
+        assert_eq!(reference.raw_name(), "module declarations");
+        assert_eq!(compiled.parsed_declaration_scrap_references().len(), 1);
+
+        let parsed_declaration_scraps = &compiled.parsed_declaration_scrap_references()[0];
+
+        assert_eq!(parsed_declaration_scraps.input_index(), 0);
+        assert_eq!(parsed_declaration_scraps.references().len(), 1);
+
+        let parsed_scrap = &parsed_declaration_scraps.references()[0];
+
+        assert_eq!(parsed_scrap.reference_code_block_index(), 0);
+        assert_eq!(parsed_scrap.reference().raw_name(), "module declarations");
+        assert_eq!(parsed_scrap.definition_modules().len(), 1);
+        assert_eq!(parsed_scrap.definition_modules()[0].code_block_index(), 0);
+        assert_eq!(
+            parsed_function_name(parsed_scrap.definition_modules()[0].body()),
+            "helper"
+        );
+    }
+
+    #[test]
+    fn compile_check_reports_declaration_scrap_definition_parse_errors() {
+        let path = temporary_path("lace");
+        fs::write(
+            &path,
+            "<<module declarations>>\n\
+             <<module declarations>>=\n\
+                 return 0\n",
+        )
+        .unwrap();
+
+        let error = compile_source_files(vec![path.clone()], EmitKind::Check).unwrap_err();
+
+        fs::remove_file(&path).unwrap();
+
+        let CompileError::ParseSource {
+            source_name,
+            source,
+        } = error
+        else {
+            panic!("compile check should report malformed declaration scrap bodies as parse errors")
+        };
+
+        assert_eq!(source_name, path.display().to_string());
+        assert_eq!(source.diagnostic().message(), "expected a declaration");
+        assert_eq!(
+            source.diagnostic().primary().message(),
+            "this token cannot start a declaration"
+        );
+    }
+
+    #[test]
     fn compile_check_resolves_explicit_inputs_independently() {
         let defining_path = temporary_path("defining.lace");
         let missing_path = temporary_path("missing.lace");
@@ -1481,6 +1699,7 @@ mod tests {
         assert_eq!(compiled.chunked_code_blocks().len(), 2);
         assert_eq!(compiled.resolved_scrap_graphs().len(), 1);
         assert_eq!(compiled.parsed_module_chunks().len(), 1);
+        assert_eq!(compiled.parsed_declaration_scrap_references().len(), 1);
         assert_eq!(compiled.parsed_statement_scrap_references().len(), 1);
         assert_eq!(
             lexed_token_texts(&compiled.lexed_code_blocks()[0]),
@@ -1565,6 +1784,9 @@ mod tests {
         };
 
         assert_eq!(statement.reference().raw_name(), "program body");
+        assert!(compiled.parsed_declaration_scrap_references()[0]
+            .references()
+            .is_empty());
 
         let parsed_statement_scraps = &compiled.parsed_statement_scrap_references()[0];
 

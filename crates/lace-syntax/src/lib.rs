@@ -237,6 +237,62 @@ impl StatementSequenceSyntax {
     }
 }
 
+/// Declaration-position scrap definitions parsed through their resolved reference.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParsedDeclarationScrapReference {
+    reference_code_block_index: usize,
+    reference: ScrapReferenceSyntax,
+    definition_modules: Vec<ParsedScrapDefinitionModule>,
+}
+
+impl ParsedDeclarationScrapReference {
+    /// Returns the document-local code-block index that contains the reference.
+    pub fn reference_code_block_index(&self) -> usize {
+        self.reference_code_block_index
+    }
+
+    /// Returns the preserved declaration-position reference syntax.
+    pub fn reference(&self) -> &ScrapReferenceSyntax {
+        &self.reference
+    }
+
+    /// Returns matching scrap definition bodies parsed as module chunks.
+    pub fn definition_modules(&self) -> &[ParsedScrapDefinitionModule] {
+        &self.definition_modules
+    }
+}
+
+/// One scrap definition body parsed under module grammar.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParsedScrapDefinitionModule {
+    code_block_index: usize,
+    introduction_token_index: usize,
+    raw_name: String,
+    body: ModuleSyntax,
+}
+
+impl ParsedScrapDefinitionModule {
+    /// Returns the document-local code-block index that contains the definition.
+    pub fn code_block_index(&self) -> usize {
+        self.code_block_index
+    }
+
+    /// Returns the token index of the scrap definition introduction.
+    pub fn introduction_token_index(&self) -> usize {
+        self.introduction_token_index
+    }
+
+    /// Returns the exact scrap name text between `<<` and `>>`.
+    pub fn raw_name(&self) -> &str {
+        &self.raw_name
+    }
+
+    /// Returns the definition body parsed as a module chunk.
+    pub fn body(&self) -> &ModuleSyntax {
+        &self.body
+    }
+}
+
 /// Statement-position scrap definitions parsed through their resolved reference.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ParsedStatementScrapReference {
@@ -558,6 +614,59 @@ pub fn parse_statement_sequence(
     }
 
     Parser::new(lexed_code_block, range).parse_statement_sequence()
+}
+
+/// Parses definition bodies resolved for one declaration-position scrap reference.
+///
+/// The code-block indexes are local to the document represented by `graph` and
+/// `lexed_code_blocks`. The returned syntax is associated with the preserved
+/// reference node; it does not replace the reference with expanded tokens.
+pub fn parse_resolved_declaration_scrap_reference(
+    lexed_code_blocks: &[LexedCodeBlock],
+    graph: &ResolvedScrapGraph,
+    reference_code_block_index: usize,
+    reference: &ScrapReferenceSyntax,
+) -> Result<ParsedDeclarationScrapReference, ParseError> {
+    let resolved_reference = graph
+        .references()
+        .iter()
+        .find(|resolved_reference| {
+            resolved_reference.reference().code_block_index() == reference_code_block_index
+                && resolved_reference.reference().token_index() == reference.token().token_index()
+        })
+        .ok_or_else(|| {
+            resolved_declaration_scrap_reference_not_found_error(
+                reference_code_block_index,
+                reference,
+            )
+        })?;
+    let mut definition_modules = Vec::with_capacity(resolved_reference.definitions().len());
+
+    for definition in resolved_reference.definitions() {
+        let lexed_code_block = lexed_code_blocks
+            .get(definition.code_block_index())
+            .ok_or_else(|| {
+                resolved_scrap_definition_code_block_out_of_bounds_error(
+                    definition.code_block_index(),
+                    lexed_code_blocks.len(),
+                    definition.span(),
+                )
+            })?;
+        let body = parse_module_chunk(lexed_code_block, definition.body())?;
+
+        definition_modules.push(ParsedScrapDefinitionModule {
+            code_block_index: definition.code_block_index(),
+            introduction_token_index: definition.introduction_token_index(),
+            raw_name: definition.raw_name().to_owned(),
+            body,
+        });
+    }
+
+    Ok(ParsedDeclarationScrapReference {
+        reference_code_block_index,
+        reference: reference.clone(),
+        definition_modules,
+    })
 }
 
 /// Parses definition bodies resolved for one statement-position scrap reference.
@@ -1244,6 +1353,28 @@ fn resolved_statement_scrap_reference_not_found_error(
     }
 }
 
+fn resolved_declaration_scrap_reference_not_found_error(
+    reference_code_block_index: usize,
+    reference: &ScrapReferenceSyntax,
+) -> ParseError {
+    let diagnostic = Diagnostic::new(
+        Severity::Error,
+        "resolved scrap graph does not contain this declaration reference",
+        Label::new(
+            reference.span(),
+            format!(
+                "reference token {} in code block {} was not resolved",
+                reference.token().token_index(),
+                reference_code_block_index
+            ),
+        ),
+    );
+
+    ParseError {
+        diagnostic: Box::new(diagnostic),
+    }
+}
+
 fn resolved_scrap_definition_code_block_out_of_bounds_error(
     code_block_index: usize,
     code_block_count: usize,
@@ -1549,6 +1680,67 @@ mod tests {
     }
 
     #[test]
+    fn parses_resolved_declaration_scrap_reference_definition_bodies() {
+        let lexed_code_blocks = lex_sources(&[
+            "<<module declarations>>\n",
+            "<<module declarations>>=\n\
+             func helper() -> Int32\n\
+             {\n\
+                 return 0\n\
+             }\n",
+            "<<module declarations>>+=\n\
+             func other() -> Int32\n\
+             {\n\
+                 return 1\n\
+             }\n",
+        ]);
+        let graph = resolve_lexed_code_blocks(&lexed_code_blocks).unwrap();
+        let module = parse_first_module_chunk(&lexed_code_blocks[0]);
+        let reference = first_declaration_scrap_reference(&module);
+
+        let parsed =
+            parse_resolved_declaration_scrap_reference(&lexed_code_blocks, &graph, 0, reference)
+                .unwrap();
+
+        assert_eq!(parsed.reference_code_block_index(), 0);
+        assert_eq!(parsed.reference().raw_name(), "module declarations");
+        assert_eq!(parsed.definition_modules().len(), 2);
+        assert_eq!(parsed.definition_modules()[0].code_block_index(), 1);
+        assert_eq!(
+            first_function_name(parsed.definition_modules()[0].body()),
+            "helper"
+        );
+        assert_eq!(parsed.definition_modules()[1].code_block_index(), 2);
+        assert_eq!(
+            first_function_name(parsed.definition_modules()[1].body()),
+            "other"
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_resolved_declaration_scrap_definition_body() {
+        let lexed_code_blocks = lex_sources(&[
+            "<<module declarations>>\n",
+            "<<module declarations>>=\n\
+                 return 0\n",
+        ]);
+        let graph = resolve_lexed_code_blocks(&lexed_code_blocks).unwrap();
+        let module = parse_first_module_chunk(&lexed_code_blocks[0]);
+        let reference = first_declaration_scrap_reference(&module);
+
+        let error =
+            parse_resolved_declaration_scrap_reference(&lexed_code_blocks, &graph, 0, reference)
+                .unwrap_err();
+        let diagnostic = error.diagnostic();
+
+        assert_eq!(diagnostic.message(), "expected a declaration");
+        assert_eq!(
+            diagnostic.primary().message(),
+            "this token cannot start a declaration"
+        );
+    }
+
+    #[test]
     fn rejects_expression_position_scrap_references() {
         let error = parse_source(
             "func main() -> Int32\n\
@@ -1641,6 +1833,22 @@ mod tests {
         };
 
         reference
+    }
+
+    fn first_declaration_scrap_reference(module: &ModuleSyntax) -> &ScrapReferenceSyntax {
+        let DeclarationSyntax::ScrapReference(reference) = &module.declarations()[0] else {
+            panic!("first declaration should be a scrap reference");
+        };
+
+        reference
+    }
+
+    fn first_function_name(module: &ModuleSyntax) -> &str {
+        let DeclarationSyntax::Function(function) = &module.declarations()[0] else {
+            panic!("first declaration should be a function");
+        };
+
+        function.name().text()
     }
 
     fn lex_sources(texts: &[&str]) -> Vec<LexedCodeBlock> {
