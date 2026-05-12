@@ -108,7 +108,13 @@ impl CompileCommand {
                             .lir_dump()
                             .expect("LIR emit should produce lowered modules"),
                     ),
-                    EmitKind::LLVMIR | EmitKind::Object | EmitKind::Executable => None,
+                    EmitKind::LLVMIR => Some(
+                        result
+                            .llvm_ir()
+                            .expect("LLVM IR emit should produce textual output")
+                            .to_owned(),
+                    ),
+                    EmitKind::Object | EmitKind::Executable => None,
                 };
 
                 if let Some(text_output) = text_output {

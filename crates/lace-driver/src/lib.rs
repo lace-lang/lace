@@ -4,6 +4,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use lace_codegen_llvm::LLVMCodegenError;
 use lace_ir::{LIRModule, LoweringError};
 use lace_lex::{LexError, LexedCodeBlock};
 use lace_literate::{CodeBlockChunks, DocumentCodeBlock, ResolvedScrapGraph, ScrapResolutionError};
@@ -47,6 +48,7 @@ pub struct CompileResult {
     parsed_statement_scrap_references: Vec<ParsedInputStatementScrapReferences>,
     checked_modules: Vec<HIRModule>,
     lowered_modules: Option<Vec<LIRModule>>,
+    llvm_ir: Option<String>,
 }
 
 impl CompileResult {
@@ -114,6 +116,11 @@ impl CompileResult {
         self.lowered_modules
             .as_deref()
             .map(lace_ir::dump_lir_modules)
+    }
+
+    /// Returns generated LLVM IR when the requested emit stage produced it.
+    pub fn llvm_ir(&self) -> Option<&str> {
+        self.llvm_ir.as_deref()
     }
 }
 
@@ -462,6 +469,10 @@ impl Error for DiscoverPackageError {
 pub enum CompileError {
     /// No source files were provided to the compile driver.
     NoInputs,
+    /// The requested backend is not enabled in this build.
+    BackendUnavailable { emit: EmitKind },
+    /// The requested emit stage only supports one source-file input for now.
+    UnsupportedMultipleInputs { emit: EmitKind, input_count: usize },
     /// The requested emit stage has not been implemented yet.
     UnsupportedEmit { emit: EmitKind },
     /// An input source file could not be loaded.
@@ -491,12 +502,31 @@ pub enum CompileError {
         source_name: String,
         source: LoweringError,
     },
+    /// Lowered IR could not be emitted as LLVM IR.
+    GenerateLLVM {
+        source_name: String,
+        source: LLVMCodegenError,
+    },
 }
 
 impl fmt::Display for CompileError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CompileError::NoInputs => write!(formatter, "no source files were provided"),
+            CompileError::BackendUnavailable { emit } => {
+                write!(
+                    formatter,
+                    "emit kind `{}` requires an LLVM-enabled Lace build; rebuild with the `llvm` Cargo feature",
+                    emit.name()
+                )
+            }
+            CompileError::UnsupportedMultipleInputs { emit, input_count } => {
+                write!(
+                    formatter,
+                    "emit kind `{}` currently supports exactly one input source file, but {input_count} were provided",
+                    emit.name()
+                )
+            }
             CompileError::UnsupportedEmit { emit } => {
                 write!(
                     formatter,
@@ -538,6 +568,15 @@ impl fmt::Display for CompileError {
             } => {
                 write!(formatter, "failed to lower {source_name}: {source}")
             }
+            CompileError::GenerateLLVM {
+                source_name,
+                source,
+            } => {
+                write!(
+                    formatter,
+                    "failed to generate LLVM IR for {source_name}: {source}"
+                )
+            }
         }
     }
 }
@@ -551,7 +590,11 @@ impl Error for CompileError {
             CompileError::ParseSource { source, .. } => Some(source),
             CompileError::CheckSource { source, .. } => Some(source),
             CompileError::LowerSource { source, .. } => Some(source),
-            CompileError::NoInputs | CompileError::UnsupportedEmit { .. } => None,
+            CompileError::GenerateLLVM { source, .. } => Some(source),
+            CompileError::NoInputs
+            | CompileError::BackendUnavailable { .. }
+            | CompileError::UnsupportedMultipleInputs { .. }
+            | CompileError::UnsupportedEmit { .. } => None,
         }
     }
 }
@@ -599,9 +642,7 @@ where
         return Err(CompileError::NoInputs);
     }
 
-    if !matches!(emit, EmitKind::HIR | EmitKind::LIR) {
-        return Err(CompileError::UnsupportedEmit { emit });
-    }
+    validate_emit_request(input_paths.len(), emit)?;
 
     let mut source_manager = SourceManager::new();
     let mut inputs = Vec::with_capacity(input_paths.len());
@@ -637,6 +678,7 @@ where
         &parsed_scrap_references,
     )?;
     let lowered_modules = lower_checked_modules(&source_manager, &inputs, emit, &checked_modules)?;
+    let llvm_ir = generate_llvm_ir(&source_manager, &inputs, emit, lowered_modules.as_deref())?;
     let compile_result = CompileResult {
         source_manager,
         inputs,
@@ -648,9 +690,34 @@ where
         parsed_statement_scrap_references: parsed_scrap_references.statements,
         checked_modules,
         lowered_modules,
+        llvm_ir,
     };
 
     Ok(compile_result)
+}
+
+fn validate_emit_request(input_count: usize, emit: EmitKind) -> Result<(), CompileError> {
+    match emit {
+        EmitKind::HIR | EmitKind::LIR => Ok(()),
+        EmitKind::LLVMIR => {
+            if !lace_codegen_llvm::llvm_backend_available() {
+                return Err(CompileError::BackendUnavailable { emit });
+            }
+
+            if input_count > 1 {
+                return Err(CompileError::UnsupportedMultipleInputs { emit, input_count });
+            }
+
+            Ok(())
+        }
+        EmitKind::Object | EmitKind::Executable => {
+            if !lace_codegen_llvm::llvm_backend_available() {
+                return Err(CompileError::BackendUnavailable { emit });
+            }
+
+            Err(CompileError::UnsupportedEmit { emit })
+        }
+    }
 }
 
 /// Discovers package, artifact, and module configuration from filesystem conventions.
@@ -1132,7 +1199,7 @@ fn lower_checked_modules(
     emit: EmitKind,
     checked_modules: &[HIRModule],
 ) -> Result<Option<Vec<LIRModule>>, CompileError> {
-    if emit != EmitKind::LIR {
+    if !matches!(emit, EmitKind::LIR | EmitKind::LLVMIR) {
         return Ok(None);
     }
 
@@ -1140,6 +1207,23 @@ fn lower_checked_modules(
         .map_err(|source| lowering_compile_error(source_manager, inputs, source))?;
 
     Ok(Some(lowered_modules))
+}
+
+fn generate_llvm_ir(
+    source_manager: &SourceManager,
+    inputs: &[CompileInput],
+    emit: EmitKind,
+    lowered_modules: Option<&[LIRModule]>,
+) -> Result<Option<String>, CompileError> {
+    if emit != EmitKind::LLVMIR {
+        return Ok(None);
+    }
+
+    let lowered_modules = lowered_modules.expect("LLVM IR emit should lower modules first");
+    let llvm_ir = lace_codegen_llvm::emit_llvm_ir_modules(lowered_modules)
+        .map_err(|source| llvm_compile_error(source_manager, inputs, source))?;
+
+    Ok(Some(llvm_ir))
 }
 
 fn semantic_compile_error(
@@ -1171,6 +1255,23 @@ fn lowering_compile_error(
         .unwrap_or_else(|| source_name(source_manager, inputs[0].source_id()));
 
     CompileError::LowerSource {
+        source_name,
+        source,
+    }
+}
+
+fn llvm_compile_error(
+    source_manager: &SourceManager,
+    inputs: &[CompileInput],
+    source: LLVMCodegenError,
+) -> CompileError {
+    let source_name = source
+        .diagnostics()
+        .first()
+        .map(|diagnostic| source_name(source_manager, diagnostic.primary().span().source_id()))
+        .unwrap_or_else(|| source_name(source_manager, inputs[0].source_id()));
+
+    CompileError::GenerateLLVM {
         source_name,
         source,
     }
@@ -1583,6 +1684,57 @@ mod tests {
             "module\n  function first -> Int32\n    block entry\n      %0 = integer 0 : Int32\n      return %0\n\
              module\n  function second -> Int32\n    block entry\n      %0 = integer 0 : Int32\n      return %0\n"
         );
+        assert_eq!(compiled.llvm_ir(), None);
+    }
+
+    #[cfg(feature = "llvm")]
+    #[test]
+    fn compile_llvm_ir_generates_text_for_one_source_file() {
+        let path = temporary_path("lace");
+        fs::write(&path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
+
+        let compiled = compile_source_files(vec![path.clone()], EmitKind::LLVMIR).unwrap();
+
+        fs::remove_file(&path).unwrap();
+
+        let llvm_ir = compiled
+            .llvm_ir()
+            .expect("LLVM IR emit should produce textual output");
+
+        assert_eq!(compiled.inputs().len(), 1);
+        assert!(compiled.lowered_modules().is_some());
+        assert!(llvm_ir.contains("define i32 @main()"));
+        assert!(llvm_ir.contains("ret i32 0"));
+    }
+
+    #[cfg(feature = "llvm")]
+    #[test]
+    fn compile_llvm_ir_rejects_multiple_source_files() {
+        let first_path = temporary_path("first.lace");
+        let second_path = temporary_path("second.lace");
+        fs::write(&first_path, "func first() -> Int32\n{\n    return 0\n}\n").unwrap();
+        fs::write(&second_path, "func second() -> Int32\n{\n    return 0\n}\n").unwrap();
+
+        let error = compile_source_files(
+            vec![first_path.clone(), second_path.clone()],
+            EmitKind::LLVMIR,
+        )
+        .unwrap_err();
+
+        fs::remove_file(&first_path).unwrap();
+        fs::remove_file(&second_path).unwrap();
+
+        assert_eq!(
+            error.to_string(),
+            "emit kind `llvm-ir` currently supports exactly one input source file, but 2 were provided"
+        );
+        assert!(matches!(
+            error,
+            CompileError::UnsupportedMultipleInputs {
+                emit: EmitKind::LLVMIR,
+                input_count: 2
+            }
+        ));
     }
 
     #[test]
@@ -1691,10 +1843,11 @@ mod tests {
         assert!(matches!(error, CompileError::NoInputs));
     }
 
+    #[cfg(not(feature = "llvm"))]
     #[test]
-    fn compile_reports_unimplemented_emit_kind() {
+    fn compile_reports_unavailable_llvm_backend() {
         let path = temporary_path("lace");
-        fs::write(&path, "return 0\n").unwrap();
+        fs::write(&path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
 
         let error = compile_source_files(vec![path.clone()], EmitKind::LLVMIR).unwrap_err();
 
@@ -1702,12 +1855,34 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "emit kind `llvm-ir` is not implemented yet"
+            "emit kind `llvm-ir` requires an LLVM-enabled Lace build; rebuild with the `llvm` Cargo feature"
+        );
+        assert!(matches!(
+            error,
+            CompileError::BackendUnavailable {
+                emit: EmitKind::LLVMIR
+            }
+        ));
+    }
+
+    #[cfg(feature = "llvm")]
+    #[test]
+    fn compile_reports_unimplemented_object_emit_kind() {
+        let path = temporary_path("lace");
+        fs::write(&path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
+
+        let error = compile_source_files(vec![path.clone()], EmitKind::Object).unwrap_err();
+
+        fs::remove_file(&path).unwrap();
+
+        assert_eq!(
+            error.to_string(),
+            "emit kind `object` is not implemented yet"
         );
         assert!(matches!(
             error,
             CompileError::UnsupportedEmit {
-                emit: EmitKind::LLVMIR
+                emit: EmitKind::Object
             }
         ));
     }

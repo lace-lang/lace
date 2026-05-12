@@ -6,7 +6,12 @@ repository.workspace = true
 description = "Compile pipeline orchestration for the Lace toolchain."
 publish = false
 
+[features]
+default = []
+llvm = ["lace-codegen-llvm/llvm"]
+
 [dependencies]
+lace-codegen-llvm = { path = "../lace-codegen-llvm", default-features = false }
 lace-ir = { path = "../lace-ir" }
 lace-lex = { path = "../lace-lex" }
 lace-literate = { path = "../lace-literate" }
