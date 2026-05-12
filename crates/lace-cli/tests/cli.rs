@@ -62,6 +62,19 @@ fn invalid_emit_kind_is_rejected() {
 }
 
 #[test]
+fn check_emit_kind_is_retired() {
+    lace()
+        .args(["compile", "input.lace", "--emit", "check"])
+        .assert()
+        .failure()
+        .stderr(
+            predicate::str::contains("invalid value")
+                .and(predicate::str::contains("check"))
+                .and(predicate::str::contains("hir")),
+        );
+}
+
+#[test]
 fn invalid_diagnostic_format_is_rejected() {
     lace()
         .args(["compile", "input.lace", "--diagnostic-format", "xml"])
@@ -76,22 +89,66 @@ fn invalid_diagnostic_format_is_rejected() {
 }
 
 #[test]
-fn compile_check_loads_plain_lace_source() {
+fn compile_hir_loads_plain_lace_source() {
     let path = temporary_path("lace");
     fs::write(&path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
 
     lace()
-        .args(["compile", path.to_str().unwrap(), "--emit", "check"])
+        .args(["compile", path.to_str().unwrap(), "--emit", "hir"])
         .assert()
         .success()
-        .stdout("")
+        .stdout("module\n  function main -> Int32\n    block\n      return\n        integer 0 : Int32\n")
         .stderr("");
 
     fs::remove_file(path).unwrap();
 }
 
 #[test]
-fn compile_check_loads_literate_markdown_source() {
+fn compile_defaults_to_hir_output() {
+    let path = temporary_path("lace");
+    fs::write(&path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
+
+    lace()
+        .args(["compile", path.to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout("module\n  function main -> Int32\n    block\n      return\n        integer 0 : Int32\n")
+        .stderr("");
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn compile_hir_writes_output_path() {
+    let input_path = temporary_path("lace");
+    let output_path = temporary_path("hir");
+    fs::write(&input_path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
+
+    lace()
+        .args([
+            "compile",
+            input_path.to_str().unwrap(),
+            "--emit",
+            "hir",
+            "-o",
+            output_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout("")
+        .stderr("");
+
+    assert_eq!(
+        fs::read_to_string(&output_path).unwrap(),
+        "module\n  function main -> Int32\n    block\n      return\n        integer 0 : Int32\n"
+    );
+
+    fs::remove_file(input_path).unwrap();
+    fs::remove_file(output_path).unwrap();
+}
+
+#[test]
+fn compile_hir_loads_literate_markdown_source() {
     let path = temporary_path(".lace.md");
     fs::write(
         &path,
@@ -100,22 +157,22 @@ fn compile_check_loads_literate_markdown_source() {
     .unwrap();
 
     lace()
-        .args(["compile", path.to_str().unwrap(), "--emit", "check"])
+        .args(["compile", path.to_str().unwrap(), "--emit", "hir"])
         .assert()
         .success()
-        .stdout("")
+        .stdout("module\n  function main -> Int32\n    block\n      return\n        integer 0 : Int32\n")
         .stderr("");
 
     fs::remove_file(path).unwrap();
 }
 
 #[test]
-fn compile_check_reports_unresolved_scraps() {
+fn compile_hir_reports_unresolved_scraps() {
     let path = temporary_path("lace");
     fs::write(&path, "<<missing>>\n").unwrap();
 
     lace()
-        .args(["compile", path.to_str().unwrap(), "--emit", "check"])
+        .args(["compile", path.to_str().unwrap(), "--emit", "hir"])
         .assert()
         .failure()
         .stderr(

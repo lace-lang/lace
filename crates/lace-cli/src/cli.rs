@@ -1,4 +1,7 @@
 use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Write};
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -74,7 +77,7 @@ struct CompileCommand {
     inputs: Vec<PathBuf>,
 
     /// Compiler stage or artifact to emit.
-    #[arg(long, value_enum, default_value = "check", value_name = "KIND")]
+    #[arg(long, value_enum, default_value = "hir", value_name = "KIND")]
     emit: EmitKind,
 
     /// Write output to the given path.
@@ -94,15 +97,40 @@ impl CompileCommand {
             output,
             diagnostic_format,
         } = self;
-        let _reserved_options = (output, diagnostic_format);
+        let _reserved_options = diagnostic_format;
 
         match lace_driver::compile_source_files(inputs, emit.into()) {
-            Ok(_) => ExitCode::SUCCESS,
+            Ok(result) => {
+                if emit == EmitKind::HIR {
+                    let hir_dump = result.hir_dump();
+
+                    if let Err(error) = write_text_output(output.as_deref(), &hir_dump) {
+                        report_output_error(output.as_deref(), error);
+                        return ExitCode::FAILURE;
+                    }
+                }
+
+                ExitCode::SUCCESS
+            }
             Err(error) => {
                 eprintln!("lace: {error}");
                 ExitCode::FAILURE
             }
         }
+    }
+}
+
+fn write_text_output(output_path: Option<&Path>, text: &str) -> io::Result<()> {
+    match output_path {
+        Some(path) => fs::write(path, text),
+        None => io::stdout().lock().write_all(text.as_bytes()),
+    }
+}
+
+fn report_output_error(output_path: Option<&Path>, error: io::Error) {
+    match output_path {
+        Some(path) => eprintln!("lace: failed to write {}: {error}", path.display()),
+        None => eprintln!("lace: failed to write standard output: {error}"),
     }
 }
 
@@ -112,8 +140,6 @@ impl CompileCommand {
     reason = "HIR, LIR, and LLVM are established compiler acronyms."
 )]
 enum EmitKind {
-    #[value(name = "check")]
-    Check,
     #[value(name = "hir")]
     HIR,
     #[value(name = "lir")]
@@ -141,7 +167,6 @@ enum DiagnosticFormat {
 impl From<EmitKind> for lace_driver::EmitKind {
     fn from(emit: EmitKind) -> Self {
         match emit {
-            EmitKind::Check => lace_driver::EmitKind::Check,
             EmitKind::HIR => lace_driver::EmitKind::HIR,
             EmitKind::LIR => lace_driver::EmitKind::LIR,
             EmitKind::LLVMIR => lace_driver::EmitKind::LLVMIR,
@@ -156,13 +181,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compile_defaults_to_check_and_human_diagnostics() {
+    fn compile_defaults_to_hir_and_human_diagnostics() {
         let command = LaceCommand::try_parse_from(["lace", "compile", "input.lace"])
             .expect("compile command should parse");
         let LaceSubcommand::Compile(command) = command.command;
 
         assert_eq!(command.inputs, vec![PathBuf::from("input.lace")]);
-        assert_eq!(command.emit, EmitKind::Check);
+        assert_eq!(command.emit, EmitKind::HIR);
         assert_eq!(command.output, None);
         assert_eq!(command.diagnostic_format, DiagnosticFormat::Human);
     }

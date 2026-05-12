@@ -21,8 +21,6 @@ use lace_syntax::{
     reason = "HIR, LIR, and LLVM are established compiler acronyms."
 )]
 pub enum EmitKind {
-    /// Validate through semantic analysis without producing an artifact.
-    Check,
     /// Emit a debug dump of the typed high-level representation.
     HIR,
     /// Emit a debug dump of the lowered intermediate representation.
@@ -60,7 +58,7 @@ impl CompileResult {
         &self.inputs
     }
 
-    /// Returns code blocks lexed during the compile check pipeline.
+    /// Returns code blocks lexed during the compile pipeline.
     pub fn lexed_code_blocks(&self) -> &[LexedCodeBlock] {
         &self.lexed_code_blocks
     }
@@ -77,7 +75,7 @@ impl CompileResult {
         &self.resolved_scrap_graphs
     }
 
-    /// Returns module chunks parsed during the compile check pipeline.
+    /// Returns module chunks parsed during the compile pipeline.
     pub fn parsed_module_chunks(&self) -> &[ParsedModuleChunk] {
         &self.parsed_module_chunks
     }
@@ -92,9 +90,16 @@ impl CompileResult {
         &self.parsed_statement_scrap_references
     }
 
-    /// Returns HIR modules checked during the compile check pipeline.
+    /// Returns HIR modules checked during the compile pipeline.
     pub fn checked_modules(&self) -> &[HIRModule] {
         &self.checked_modules
+    }
+
+    /// Formats checked HIR modules as the textual `--emit hir` dump.
+    ///
+    /// Modules are dumped in the compile-input order preserved by this result.
+    pub fn hir_dump(&self) -> String {
+        lace_sema::dump_hir_modules(&self.checked_modules)
     }
 }
 
@@ -528,7 +533,6 @@ impl Error for CompileError {
 impl EmitKind {
     fn name(self) -> &'static str {
         match self {
-            EmitKind::Check => "check",
             EmitKind::HIR => "hir",
             EmitKind::LIR => "lir",
             EmitKind::LLVMIR => "llvm-ir",
@@ -569,7 +573,7 @@ where
         return Err(CompileError::NoInputs);
     }
 
-    if emit != EmitKind::Check {
+    if emit != EmitKind::HIR {
         return Err(CompileError::UnsupportedEmit { emit });
     }
 
@@ -1344,17 +1348,15 @@ mod tests {
     }
 
     #[test]
-    fn compile_check_loads_multiple_plain_source_files() {
+    fn compile_hir_loads_multiple_plain_source_files() {
         let first_path = temporary_path("first.lace");
         let second_path = temporary_path("second.lace");
         fs::write(&first_path, "func first() -> Int32\n{\n    return 0\n}\n").unwrap();
         fs::write(&second_path, "func second() -> Int32\n{\n    return 0\n}\n").unwrap();
 
-        let compiled = compile_source_files(
-            vec![first_path.clone(), second_path.clone()],
-            EmitKind::Check,
-        )
-        .unwrap();
+        let compiled =
+            compile_source_files(vec![first_path.clone(), second_path.clone()], EmitKind::HIR)
+                .unwrap();
 
         fs::remove_file(&first_path).unwrap();
         fs::remove_file(&second_path).unwrap();
@@ -1473,7 +1475,28 @@ mod tests {
     }
 
     #[test]
-    fn compile_check_loads_markdown_source_file_code_blocks() {
+    fn compile_hir_dump_concatenates_modules_in_input_order() {
+        let first_path = temporary_path("first.lace");
+        let second_path = temporary_path("second.lace");
+        fs::write(&first_path, "func first() -> Int32\n{\n    return 0\n}\n").unwrap();
+        fs::write(&second_path, "func second() -> Int32\n{\n    return 0\n}\n").unwrap();
+
+        let compiled =
+            compile_source_files(vec![first_path.clone(), second_path.clone()], EmitKind::HIR)
+                .unwrap();
+
+        fs::remove_file(&first_path).unwrap();
+        fs::remove_file(&second_path).unwrap();
+
+        assert_eq!(
+            compiled.hir_dump(),
+            "module\n  function first -> Int32\n    block\n      return\n        integer 0 : Int32\n\
+             module\n  function second -> Int32\n    block\n      return\n        integer 0 : Int32\n"
+        );
+    }
+
+    #[test]
+    fn compile_hir_loads_markdown_source_file_code_blocks() {
         let path = temporary_path(".lace.md");
         fs::write(
             &path,
@@ -1481,7 +1504,7 @@ mod tests {
         )
         .unwrap();
 
-        let compiled = compile_source_files(vec![path.clone()], EmitKind::Check).unwrap();
+        let compiled = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -1540,11 +1563,11 @@ mod tests {
     }
 
     #[test]
-    fn compile_check_loads_markdown_source_file_without_code_blocks() {
+    fn compile_hir_loads_markdown_source_file_without_code_blocks() {
         let path = temporary_path(".lace.md");
         fs::write(&path, "# Notes\n\nThis document has no Lace code.\n").unwrap();
 
-        let compiled = compile_source_files(vec![path.clone()], EmitKind::Check).unwrap();
+        let compiled = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -1573,7 +1596,7 @@ mod tests {
 
     #[test]
     fn compile_requires_at_least_one_source_file() {
-        let error = compile_source_files(Vec::<PathBuf>::new(), EmitKind::Check).unwrap_err();
+        let error = compile_source_files(Vec::<PathBuf>::new(), EmitKind::HIR).unwrap_err();
 
         assert!(matches!(error, CompileError::NoInputs));
     }
@@ -1583,21 +1606,21 @@ mod tests {
         let path = temporary_path("lace");
         fs::write(&path, "return 0\n").unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
+        let error = compile_source_files(vec![path.clone()], EmitKind::LIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
-        assert_eq!(error.to_string(), "emit kind `hir` is not implemented yet");
+        assert_eq!(error.to_string(), "emit kind `lir` is not implemented yet");
         assert!(matches!(
             error,
             CompileError::UnsupportedEmit {
-                emit: EmitKind::HIR
+                emit: EmitKind::LIR
             }
         ));
     }
 
     #[test]
-    fn compile_check_reports_lexer_errors() {
+    fn compile_hir_reports_lexer_errors() {
         let path = temporary_path("lace");
         fs::write(
             &path,
@@ -1605,7 +1628,7 @@ mod tests {
         )
         .unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::Check).unwrap_err();
+        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -1614,7 +1637,7 @@ mod tests {
             source,
         } = error
         else {
-            panic!("compile check should report lexer errors")
+            panic!("compile HIR should report lexer errors")
         };
 
         assert_eq!(source_name, path.display().to_string());
@@ -1622,11 +1645,11 @@ mod tests {
     }
 
     #[test]
-    fn compile_check_reports_parse_errors() {
+    fn compile_hir_reports_parse_errors() {
         let path = temporary_path("lace");
         fs::write(&path, "return 0\n").unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::Check).unwrap_err();
+        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -1635,7 +1658,7 @@ mod tests {
             source,
         } = error
         else {
-            panic!("compile check should report parse errors")
+            panic!("compile HIR should report parse errors")
         };
 
         assert_eq!(source_name, path.display().to_string());
@@ -1643,11 +1666,11 @@ mod tests {
     }
 
     #[test]
-    fn compile_check_reports_scrap_resolution_errors() {
+    fn compile_hir_reports_scrap_resolution_errors() {
         let path = temporary_path("lace");
         fs::write(&path, "<<missing>>\n").unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::Check).unwrap_err();
+        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -1656,7 +1679,7 @@ mod tests {
             source,
         } = error
         else {
-            panic!("compile check should report scrap resolution errors")
+            panic!("compile HIR should report scrap resolution errors")
         };
 
         assert_eq!(source_name, path.display().to_string());
@@ -1668,11 +1691,11 @@ mod tests {
     }
 
     #[test]
-    fn compile_check_reports_semantic_errors() {
+    fn compile_hir_reports_semantic_errors() {
         let path = temporary_path("lace");
         fs::write(&path, "func main() -> Number\n{\n    return 0\n}\n").unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::Check).unwrap_err();
+        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -1681,7 +1704,7 @@ mod tests {
             source,
         } = error
         else {
-            panic!("compile check should report semantic errors")
+            panic!("compile HIR should report semantic errors")
         };
 
         assert_eq!(source_name, path.display().to_string());
@@ -1690,7 +1713,7 @@ mod tests {
     }
 
     #[test]
-    fn compile_check_reports_duplicate_functions_across_markdown_code_blocks() {
+    fn compile_hir_reports_duplicate_functions_across_markdown_code_blocks() {
         let path = temporary_path(".lace.md");
         fs::write(
             &path,
@@ -1710,12 +1733,12 @@ mod tests {
         )
         .unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::Check).unwrap_err();
+        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
         let CompileError::CheckSource { source, .. } = error else {
-            panic!("compile check should reject duplicate functions across code blocks")
+            panic!("compile HIR should reject duplicate functions across code blocks")
         };
 
         assert_eq!(source.diagnostics().len(), 1);
@@ -1730,7 +1753,7 @@ mod tests {
     }
 
     #[test]
-    fn compile_check_reports_statement_scrap_definition_parse_errors() {
+    fn compile_hir_reports_statement_scrap_definition_parse_errors() {
         let path = temporary_path("lace");
         fs::write(
             &path,
@@ -1743,7 +1766,7 @@ mod tests {
         )
         .unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::Check).unwrap_err();
+        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -1752,7 +1775,7 @@ mod tests {
             source,
         } = error
         else {
-            panic!("compile check should report malformed statement scrap bodies as parse errors")
+            panic!("compile HIR should report malformed statement scrap bodies as parse errors")
         };
 
         assert_eq!(source_name, path.display().to_string());
@@ -1764,7 +1787,7 @@ mod tests {
     }
 
     #[test]
-    fn compile_check_parses_declaration_scrap_definitions() {
+    fn compile_hir_parses_declaration_scrap_definitions() {
         let path = temporary_path("lace");
         fs::write(
             &path,
@@ -1777,7 +1800,7 @@ mod tests {
         )
         .unwrap();
 
-        let compiled = compile_source_files(vec![path.clone()], EmitKind::Check).unwrap();
+        let compiled = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -1815,7 +1838,7 @@ mod tests {
     }
 
     #[test]
-    fn compile_check_reports_declaration_scrap_definition_parse_errors() {
+    fn compile_hir_reports_declaration_scrap_definition_parse_errors() {
         let path = temporary_path("lace");
         fs::write(
             &path,
@@ -1825,7 +1848,7 @@ mod tests {
         )
         .unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::Check).unwrap_err();
+        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -1834,7 +1857,7 @@ mod tests {
             source,
         } = error
         else {
-            panic!("compile check should report malformed declaration scrap bodies as parse errors")
+            panic!("compile HIR should report malformed declaration scrap bodies as parse errors")
         };
 
         assert_eq!(source_name, path.display().to_string());
@@ -1846,7 +1869,7 @@ mod tests {
     }
 
     #[test]
-    fn compile_check_recursively_parses_nested_statement_scraps() {
+    fn compile_hir_recursively_parses_nested_statement_scraps() {
         let path = temporary_path("lace");
         fs::write(
             &path,
@@ -1861,7 +1884,7 @@ mod tests {
         )
         .unwrap();
 
-        let compiled = compile_source_files(vec![path.clone()], EmitKind::Check).unwrap();
+        let compiled = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -1893,7 +1916,7 @@ mod tests {
     }
 
     #[test]
-    fn compile_check_recursively_parses_nested_declaration_scraps() {
+    fn compile_hir_recursively_parses_nested_declaration_scraps() {
         let path = temporary_path("lace");
         fs::write(
             &path,
@@ -1908,7 +1931,7 @@ mod tests {
         )
         .unwrap();
 
-        let compiled = compile_source_files(vec![path.clone()], EmitKind::Check).unwrap();
+        let compiled = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -1936,7 +1959,7 @@ mod tests {
     }
 
     #[test]
-    fn compile_check_reports_nested_statement_scrap_definition_parse_errors() {
+    fn compile_hir_reports_nested_statement_scrap_definition_parse_errors() {
         let path = temporary_path("lace");
         fs::write(
             &path,
@@ -1951,7 +1974,7 @@ mod tests {
         )
         .unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::Check).unwrap_err();
+        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -1960,7 +1983,7 @@ mod tests {
             source,
         } = error
         else {
-            panic!("compile check should report malformed nested statement scrap bodies")
+            panic!("compile HIR should report malformed nested statement scrap bodies")
         };
 
         assert_eq!(source_name, path.display().to_string());
@@ -1972,7 +1995,7 @@ mod tests {
     }
 
     #[test]
-    fn compile_check_reports_statement_scrap_definition_semantic_errors() {
+    fn compile_hir_reports_statement_scrap_definition_semantic_errors() {
         let path = temporary_path("lace");
         fs::write(
             &path,
@@ -1985,7 +2008,7 @@ mod tests {
         )
         .unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::Check).unwrap_err();
+        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -1994,7 +2017,7 @@ mod tests {
             source,
         } = error
         else {
-            panic!("compile check should report semantic errors in statement scrap bodies")
+            panic!("compile HIR should report semantic errors in statement scrap bodies")
         };
 
         assert_eq!(source_name, path.display().to_string());
@@ -2003,7 +2026,7 @@ mod tests {
     }
 
     #[test]
-    fn compile_check_resolves_explicit_inputs_independently() {
+    fn compile_hir_resolves_explicit_inputs_independently() {
         let defining_path = temporary_path("defining.lace");
         let missing_path = temporary_path("missing.lace");
         fs::write(&defining_path, "<<shared>>\n<<shared>>=\n    first\n").unwrap();
@@ -2011,7 +2034,7 @@ mod tests {
 
         let error = compile_source_files(
             vec![defining_path.clone(), missing_path.clone()],
-            EmitKind::Check,
+            EmitKind::HIR,
         )
         .unwrap_err();
 
@@ -2023,7 +2046,7 @@ mod tests {
             source,
         } = error
         else {
-            panic!("compile check should resolve each input independently")
+            panic!("compile HIR should resolve each input independently")
         };
 
         assert_eq!(source_name, missing_path.display().to_string());
@@ -2035,10 +2058,10 @@ mod tests {
     }
 
     #[test]
-    fn compile_check_lexes_examples_hello_fixture_scraps() {
+    fn compile_hir_lexes_examples_hello_fixture_scraps() {
         let source_path = workspace_path("examples/hello/src/hello/hello.lace.md");
 
-        let compiled = compile_source_files(vec![source_path], EmitKind::Check).unwrap();
+        let compiled = compile_source_files(vec![source_path], EmitKind::HIR).unwrap();
 
         assert_eq!(compiled.inputs().len(), 1);
         assert_eq!(compiled.lexed_code_blocks().len(), 2);
