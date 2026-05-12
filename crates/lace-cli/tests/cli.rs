@@ -148,6 +148,50 @@ fn compile_hir_writes_output_path() {
 }
 
 #[test]
+fn compile_lir_loads_plain_lace_source() {
+    let path = temporary_path("lace");
+    fs::write(&path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
+
+    lace()
+        .args(["compile", path.to_str().unwrap(), "--emit", "lir"])
+        .assert()
+        .success()
+        .stdout("module\n  function main -> Int32\n    block entry\n      %0 = integer 0 : Int32\n      return %0\n")
+        .stderr("");
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn compile_lir_writes_output_path() {
+    let input_path = temporary_path("lace");
+    let output_path = temporary_path("lir");
+    fs::write(&input_path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
+
+    lace()
+        .args([
+            "compile",
+            input_path.to_str().unwrap(),
+            "--emit",
+            "lir",
+            "-o",
+            output_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout("")
+        .stderr("");
+
+    assert_eq!(
+        fs::read_to_string(&output_path).unwrap(),
+        "module\n  function main -> Int32\n    block entry\n      %0 = integer 0 : Int32\n      return %0\n"
+    );
+
+    fs::remove_file(input_path).unwrap();
+    fs::remove_file(output_path).unwrap();
+}
+
+#[test]
 fn compile_hir_loads_literate_markdown_source() {
     let path = temporary_path(".lace.md");
     fs::write(

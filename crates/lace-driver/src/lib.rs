@@ -4,6 +4,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use lace_ir::{LIRModule, LoweringError};
 use lace_lex::{LexError, LexedCodeBlock};
 use lace_literate::{CodeBlockChunks, DocumentCodeBlock, ResolvedScrapGraph, ScrapResolutionError};
 use lace_markdown::MarkdownParseError;
@@ -45,6 +46,7 @@ pub struct CompileResult {
     parsed_declaration_scrap_references: Vec<ParsedInputDeclarationScrapReferences>,
     parsed_statement_scrap_references: Vec<ParsedInputStatementScrapReferences>,
     checked_modules: Vec<HIRModule>,
+    lowered_modules: Option<Vec<LIRModule>>,
 }
 
 impl CompileResult {
@@ -95,11 +97,23 @@ impl CompileResult {
         &self.checked_modules
     }
 
+    /// Returns lowered LIR modules when the requested emit stage required lowering.
+    pub fn lowered_modules(&self) -> Option<&[LIRModule]> {
+        self.lowered_modules.as_deref()
+    }
+
     /// Formats checked HIR modules as the textual `--emit hir` dump.
     ///
     /// Modules are dumped in the compile-input order preserved by this result.
     pub fn hir_dump(&self) -> String {
         lace_sema::dump_hir_modules(&self.checked_modules)
+    }
+
+    /// Formats lowered LIR modules as the textual `--emit lir` dump, when present.
+    pub fn lir_dump(&self) -> Option<String> {
+        self.lowered_modules
+            .as_deref()
+            .map(lace_ir::dump_lir_modules)
     }
 }
 
@@ -472,6 +486,11 @@ pub enum CompileError {
         source_name: String,
         source: SemanticError,
     },
+    /// Checked HIR could not be lowered to LIR.
+    LowerSource {
+        source_name: String,
+        source: LoweringError,
+    },
 }
 
 impl fmt::Display for CompileError {
@@ -513,6 +532,12 @@ impl fmt::Display for CompileError {
             } => {
                 write!(formatter, "failed to check {source_name}: {source}")
             }
+            CompileError::LowerSource {
+                source_name,
+                source,
+            } => {
+                write!(formatter, "failed to lower {source_name}: {source}")
+            }
         }
     }
 }
@@ -525,6 +550,7 @@ impl Error for CompileError {
             CompileError::ResolveScraps { source, .. } => Some(source),
             CompileError::ParseSource { source, .. } => Some(source),
             CompileError::CheckSource { source, .. } => Some(source),
+            CompileError::LowerSource { source, .. } => Some(source),
             CompileError::NoInputs | CompileError::UnsupportedEmit { .. } => None,
         }
     }
@@ -573,7 +599,7 @@ where
         return Err(CompileError::NoInputs);
     }
 
-    if emit != EmitKind::HIR {
+    if !matches!(emit, EmitKind::HIR | EmitKind::LIR) {
         return Err(CompileError::UnsupportedEmit { emit });
     }
 
@@ -610,6 +636,7 @@ where
         &parsed_module_chunks,
         &parsed_scrap_references,
     )?;
+    let lowered_modules = lower_checked_modules(&source_manager, &inputs, emit, &checked_modules)?;
     let compile_result = CompileResult {
         source_manager,
         inputs,
@@ -620,6 +647,7 @@ where
         parsed_declaration_scrap_references: parsed_scrap_references.declarations,
         parsed_statement_scrap_references: parsed_scrap_references.statements,
         checked_modules,
+        lowered_modules,
     };
 
     Ok(compile_result)
@@ -1098,6 +1126,22 @@ fn check_parsed_modules(
     Ok(checked_modules)
 }
 
+fn lower_checked_modules(
+    source_manager: &SourceManager,
+    inputs: &[CompileInput],
+    emit: EmitKind,
+    checked_modules: &[HIRModule],
+) -> Result<Option<Vec<LIRModule>>, CompileError> {
+    if emit != EmitKind::LIR {
+        return Ok(None);
+    }
+
+    let lowered_modules = lace_ir::lower_hir_modules(checked_modules)
+        .map_err(|source| lowering_compile_error(source_manager, inputs, source))?;
+
+    Ok(Some(lowered_modules))
+}
+
 fn semantic_compile_error(
     source_manager: &SourceManager,
     input: &CompileInput,
@@ -1110,6 +1154,23 @@ fn semantic_compile_error(
         .unwrap_or_else(|| source_name(source_manager, input.source_id()));
 
     CompileError::CheckSource {
+        source_name,
+        source,
+    }
+}
+
+fn lowering_compile_error(
+    source_manager: &SourceManager,
+    inputs: &[CompileInput],
+    source: LoweringError,
+) -> CompileError {
+    let source_name = source
+        .diagnostics()
+        .first()
+        .map(|diagnostic| source_name(source_manager, diagnostic.primary().span().source_id()))
+        .unwrap_or_else(|| source_name(source_manager, inputs[0].source_id()));
+
+    CompileError::LowerSource {
         source_name,
         source,
     }
@@ -1472,6 +1533,7 @@ mod tests {
             compiled.checked_modules()[1].functions()[0].name(),
             "second"
         );
+        assert_eq!(compiled.lowered_modules(), None);
     }
 
     #[test]
@@ -1492,6 +1554,34 @@ mod tests {
             compiled.hir_dump(),
             "module\n  function first -> Int32\n    block\n      return\n        integer 0 : Int32\n\
              module\n  function second -> Int32\n    block\n      return\n        integer 0 : Int32\n"
+        );
+    }
+
+    #[test]
+    fn compile_lir_lowers_modules_and_dumps_in_input_order() {
+        let first_path = temporary_path("first.lace");
+        let second_path = temporary_path("second.lace");
+        fs::write(&first_path, "func first() -> Int32\n{\n    return 0\n}\n").unwrap();
+        fs::write(&second_path, "func second() -> Int32\n{\n    return 0\n}\n").unwrap();
+
+        let compiled =
+            compile_source_files(vec![first_path.clone(), second_path.clone()], EmitKind::LIR)
+                .unwrap();
+
+        fs::remove_file(&first_path).unwrap();
+        fs::remove_file(&second_path).unwrap();
+
+        let lowered_modules = compiled
+            .lowered_modules()
+            .expect("LIR emit should lower modules");
+
+        assert_eq!(lowered_modules.len(), 2);
+        assert_eq!(lowered_modules[0].functions()[0].name(), "first");
+        assert_eq!(lowered_modules[1].functions()[0].name(), "second");
+        assert_eq!(
+            compiled.lir_dump().expect("LIR dump should be available"),
+            "module\n  function first -> Int32\n    block entry\n      %0 = integer 0 : Int32\n      return %0\n\
+             module\n  function second -> Int32\n    block entry\n      %0 = integer 0 : Int32\n      return %0\n"
         );
     }
 
@@ -1606,15 +1696,18 @@ mod tests {
         let path = temporary_path("lace");
         fs::write(&path, "return 0\n").unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::LIR).unwrap_err();
+        let error = compile_source_files(vec![path.clone()], EmitKind::LLVMIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
-        assert_eq!(error.to_string(), "emit kind `lir` is not implemented yet");
+        assert_eq!(
+            error.to_string(),
+            "emit kind `llvm-ir` is not implemented yet"
+        );
         assert!(matches!(
             error,
             CompileError::UnsupportedEmit {
-                emit: EmitKind::LIR
+                emit: EmitKind::LLVMIR
             }
         ));
     }
@@ -1710,6 +1803,44 @@ mod tests {
         assert_eq!(source_name, path.display().to_string());
         assert_eq!(source.diagnostics().len(), 1);
         assert_eq!(source.diagnostics()[0].message(), "unknown type `Number`");
+    }
+
+    #[test]
+    fn compile_hir_does_not_require_lir_terminators() {
+        let path = temporary_path("lace");
+        fs::write(&path, "func main() -> Int32\n{\n}\n").unwrap();
+
+        let compiled = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap();
+
+        fs::remove_file(&path).unwrap();
+
+        assert_eq!(compiled.checked_modules().len(), 1);
+        assert_eq!(compiled.lowered_modules(), None);
+    }
+
+    #[test]
+    fn compile_lir_reports_lowering_errors() {
+        let path = temporary_path("lace");
+        fs::write(&path, "func main() -> Int32\n{\n}\n").unwrap();
+
+        let error = compile_source_files(vec![path.clone()], EmitKind::LIR).unwrap_err();
+
+        fs::remove_file(&path).unwrap();
+
+        let CompileError::LowerSource {
+            source_name,
+            source,
+        } = error
+        else {
+            panic!("LIR emit should report lowering errors")
+        };
+
+        assert_eq!(source_name, path.display().to_string());
+        assert_eq!(source.diagnostics().len(), 1);
+        assert_eq!(
+            source.diagnostics()[0].message(),
+            "function body did not produce an LIR terminator"
+        );
     }
 
     #[test]

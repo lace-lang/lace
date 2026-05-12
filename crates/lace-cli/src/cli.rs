@@ -101,10 +101,18 @@ impl CompileCommand {
 
         match lace_driver::compile_source_files(inputs, emit.into()) {
             Ok(result) => {
-                if emit == EmitKind::HIR {
-                    let hir_dump = result.hir_dump();
+                let text_output = match emit {
+                    EmitKind::HIR => Some(result.hir_dump()),
+                    EmitKind::LIR => Some(
+                        result
+                            .lir_dump()
+                            .expect("LIR emit should produce lowered modules"),
+                    ),
+                    EmitKind::LLVMIR | EmitKind::Object | EmitKind::Executable => None,
+                };
 
-                    if let Err(error) = write_text_output(output.as_deref(), &hir_dump) {
+                if let Some(text_output) = text_output {
+                    if let Err(error) = write_text_output(output.as_deref(), &text_output) {
                         report_output_error(output.as_deref(), error);
                         return ExitCode::FAILURE;
                     }
