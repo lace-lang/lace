@@ -228,6 +228,16 @@ name = "lace-source"
 version = "0.1.0"
 
 [[package]]
+name = "lace-syntax"
+version = "0.1.0"
+dependencies = [
+ "lace-diagnostics",
+ "lace-lex",
+ "lace-literate",
+ "lace-source",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.186"
 source = "registry+https://github.com/rust-lang/crates.io-index"

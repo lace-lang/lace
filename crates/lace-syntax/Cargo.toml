@@ -1,0 +1,11 @@
+[package]
+name = "lace-syntax"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+
+[dependencies]
+lace-diagnostics = { path = "../lace-diagnostics" }
+lace-lex = { path = "../lace-lex" }
+lace-literate = { path = "../lace-literate" }
+lace-source = { path = "../lace-source" }

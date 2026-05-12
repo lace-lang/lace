@@ -1,0 +1,1118 @@
+use std::collections::HashMap;
+use std::error::Error;
+use std::fmt;
+
+use lace_diagnostics::{Diagnostic, Label, Severity};
+use lace_lex::{LexedCodeBlock, LexemeKind, TokenKind, TriviaKind};
+use lace_literate::TokenRange;
+use lace_source::{BytePosition, Span};
+
+/// A token preserved in parser output with its source identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SyntaxToken {
+    token_index: usize,
+    kind: TokenKind,
+    text: String,
+    span: Span,
+}
+
+impl SyntaxToken {
+    /// Returns the token's zero-based index in the parsed code block.
+    pub fn token_index(&self) -> usize {
+        self.token_index
+    }
+
+    /// Returns the lexical token kind.
+    pub fn kind(&self) -> &TokenKind {
+        &self.kind
+    }
+
+    /// Returns the exact token spelling.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Returns the source span covered by this token.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+}
+
+/// Concrete syntax for a module chunk.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModuleSyntax {
+    span: Span,
+    declarations: Vec<DeclarationSyntax>,
+}
+
+impl ModuleSyntax {
+    /// Returns the source span covered by the parsed module chunk.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns top-level declarations in source order.
+    pub fn declarations(&self) -> &[DeclarationSyntax] {
+        &self.declarations
+    }
+}
+
+/// A top-level declaration syntax node.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DeclarationSyntax {
+    /// A `func` declaration.
+    Function(FunctionDeclarationSyntax),
+}
+
+impl DeclarationSyntax {
+    /// Returns the source span covered by this declaration.
+    pub fn span(&self) -> Span {
+        match self {
+            DeclarationSyntax::Function(function) => function.span(),
+        }
+    }
+}
+
+/// Concrete syntax for a function declaration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FunctionDeclarationSyntax {
+    span: Span,
+    func_token: SyntaxToken,
+    name: SyntaxToken,
+    parameters: ParameterListSyntax,
+    return_type: Option<ReturnTypeClauseSyntax>,
+    body: BlockSyntax,
+}
+
+impl FunctionDeclarationSyntax {
+    /// Returns the source span covered by this function declaration.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the `func` introducer token.
+    pub fn func_token(&self) -> &SyntaxToken {
+        &self.func_token
+    }
+
+    /// Returns the declared function name.
+    pub fn name(&self) -> &SyntaxToken {
+        &self.name
+    }
+
+    /// Returns the parameter list syntax.
+    pub fn parameters(&self) -> &ParameterListSyntax {
+        &self.parameters
+    }
+
+    /// Returns the explicit return type clause, if one was written.
+    pub fn return_type(&self) -> Option<&ReturnTypeClauseSyntax> {
+        self.return_type.as_ref()
+    }
+
+    /// Returns the function body block.
+    pub fn body(&self) -> &BlockSyntax {
+        &self.body
+    }
+}
+
+/// Concrete syntax for a parameter list.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParameterListSyntax {
+    span: Span,
+    left_parenthesis: SyntaxToken,
+    right_parenthesis: SyntaxToken,
+}
+
+impl ParameterListSyntax {
+    /// Returns the source span covered by this parameter list.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the opening parenthesis.
+    pub fn left_parenthesis(&self) -> &SyntaxToken {
+        &self.left_parenthesis
+    }
+
+    /// Returns the closing parenthesis.
+    pub fn right_parenthesis(&self) -> &SyntaxToken {
+        &self.right_parenthesis
+    }
+}
+
+/// Concrete syntax for a `-> Type` return type clause.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReturnTypeClauseSyntax {
+    span: Span,
+    arrow: SyntaxToken,
+    type_name: NamedTypeSyntax,
+}
+
+impl ReturnTypeClauseSyntax {
+    /// Returns the source span covered by this return type clause.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the `->` token.
+    pub fn arrow(&self) -> &SyntaxToken {
+        &self.arrow
+    }
+
+    /// Returns the named return type.
+    pub fn type_name(&self) -> &NamedTypeSyntax {
+        &self.type_name
+    }
+}
+
+/// Concrete syntax for a named type.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NamedTypeSyntax {
+    name: SyntaxToken,
+}
+
+impl NamedTypeSyntax {
+    /// Returns the type name token.
+    pub fn name(&self) -> &SyntaxToken {
+        &self.name
+    }
+
+    /// Returns the source span covered by this type syntax.
+    pub fn span(&self) -> Span {
+        self.name.span()
+    }
+}
+
+/// Concrete syntax for a statement block.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlockSyntax {
+    span: Span,
+    left_brace: SyntaxToken,
+    statements: Vec<StatementSyntax>,
+    right_brace: SyntaxToken,
+}
+
+impl BlockSyntax {
+    /// Returns the source span covered by this block.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the opening brace.
+    pub fn left_brace(&self) -> &SyntaxToken {
+        &self.left_brace
+    }
+
+    /// Returns statements in source order.
+    pub fn statements(&self) -> &[StatementSyntax] {
+        &self.statements
+    }
+
+    /// Returns the closing brace.
+    pub fn right_brace(&self) -> &SyntaxToken {
+        &self.right_brace
+    }
+}
+
+/// A statement syntax node.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum StatementSyntax {
+    /// A `return` statement.
+    Return(ReturnStatementSyntax),
+}
+
+impl StatementSyntax {
+    /// Returns the source span covered by this statement.
+    pub fn span(&self) -> Span {
+        match self {
+            StatementSyntax::Return(statement) => statement.span(),
+        }
+    }
+}
+
+/// Concrete syntax for a `return` statement.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReturnStatementSyntax {
+    span: Span,
+    return_token: SyntaxToken,
+    expression: Option<ExpressionSyntax>,
+    terminator: StatementTerminatorSyntax,
+}
+
+impl ReturnStatementSyntax {
+    /// Returns the source span covered by this return statement.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the `return` introducer token.
+    pub fn return_token(&self) -> &SyntaxToken {
+        &self.return_token
+    }
+
+    /// Returns the returned expression, if one was written.
+    pub fn expression(&self) -> Option<&ExpressionSyntax> {
+        self.expression.as_ref()
+    }
+
+    /// Returns how the statement was terminated.
+    pub fn terminator(&self) -> &StatementTerminatorSyntax {
+        &self.terminator
+    }
+}
+
+/// Syntax that terminates a statement.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum StatementTerminatorSyntax {
+    /// An explicit semicolon token.
+    Semicolon(SyntaxToken),
+    /// An implicit terminator: a line break, closing delimiter, or end of input.
+    Implicit,
+}
+
+impl StatementTerminatorSyntax {
+    /// Returns the explicit semicolon token, if present.
+    pub fn semicolon(&self) -> Option<&SyntaxToken> {
+        match self {
+            StatementTerminatorSyntax::Semicolon(token) => Some(token),
+            StatementTerminatorSyntax::Implicit => None,
+        }
+    }
+}
+
+/// An expression syntax node.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExpressionSyntax {
+    /// An integer literal expression.
+    IntegerLiteral(LiteralExpressionSyntax),
+    /// A string literal expression.
+    StringLiteral(LiteralExpressionSyntax),
+    /// An identifier expression.
+    Identifier(IdentifierExpressionSyntax),
+    /// A function-call expression.
+    Call(Box<CallExpressionSyntax>),
+}
+
+impl ExpressionSyntax {
+    /// Returns the source span covered by this expression.
+    pub fn span(&self) -> Span {
+        match self {
+            ExpressionSyntax::IntegerLiteral(expression)
+            | ExpressionSyntax::StringLiteral(expression) => expression.span(),
+            ExpressionSyntax::Identifier(expression) => expression.span(),
+            ExpressionSyntax::Call(expression) => expression.span(),
+        }
+    }
+}
+
+/// Concrete syntax for a literal expression.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiteralExpressionSyntax {
+    token: SyntaxToken,
+}
+
+impl LiteralExpressionSyntax {
+    /// Returns the literal token.
+    pub fn token(&self) -> &SyntaxToken {
+        &self.token
+    }
+
+    /// Returns the source span covered by this literal expression.
+    pub fn span(&self) -> Span {
+        self.token.span()
+    }
+}
+
+/// Concrete syntax for an identifier expression.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IdentifierExpressionSyntax {
+    name: SyntaxToken,
+}
+
+impl IdentifierExpressionSyntax {
+    /// Returns the identifier token.
+    pub fn name(&self) -> &SyntaxToken {
+        &self.name
+    }
+
+    /// Returns the source span covered by this identifier expression.
+    pub fn span(&self) -> Span {
+        self.name.span()
+    }
+}
+
+/// Concrete syntax for a function-call expression.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CallExpressionSyntax {
+    span: Span,
+    callee: ExpressionSyntax,
+    left_parenthesis: SyntaxToken,
+    arguments: Vec<ExpressionSyntax>,
+    comma_tokens: Vec<SyntaxToken>,
+    right_parenthesis: SyntaxToken,
+}
+
+impl CallExpressionSyntax {
+    /// Returns the source span covered by this call expression.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the expression being called.
+    pub fn callee(&self) -> &ExpressionSyntax {
+        &self.callee
+    }
+
+    /// Returns the opening parenthesis.
+    pub fn left_parenthesis(&self) -> &SyntaxToken {
+        &self.left_parenthesis
+    }
+
+    /// Returns call arguments in source order.
+    pub fn arguments(&self) -> &[ExpressionSyntax] {
+        &self.arguments
+    }
+
+    /// Returns comma separators between arguments in source order.
+    pub fn comma_tokens(&self) -> &[SyntaxToken] {
+        &self.comma_tokens
+    }
+
+    /// Returns the closing parenthesis.
+    pub fn right_parenthesis(&self) -> &SyntaxToken {
+        &self.right_parenthesis
+    }
+}
+
+/// Error returned when a token stream cannot be parsed as the requested syntax.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParseError {
+    diagnostic: Box<Diagnostic>,
+}
+
+impl ParseError {
+    /// Returns the structured parse diagnostic.
+    pub fn diagnostic(&self) -> &Diagnostic {
+        &self.diagnostic
+    }
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.diagnostic.message())
+    }
+}
+
+impl Error for ParseError {}
+
+/// Parses a module-level token range from one lexed code block.
+pub fn parse_module_chunk(
+    lexed_code_block: &LexedCodeBlock,
+    range: TokenRange,
+) -> Result<ModuleSyntax, ParseError> {
+    if range.end() > lexed_code_block.tokens().len() {
+        return Err(range_out_of_bounds_error(lexed_code_block, range));
+    }
+
+    Parser::new(lexed_code_block, range).parse_module()
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum SyntaxCategory {
+    Declaration,
+    Statement,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SyntaxConstruct {
+    FunctionDeclaration,
+    ReturnStatement,
+}
+
+impl SyntaxConstruct {
+    fn category(self) -> SyntaxCategory {
+        match self {
+            SyntaxConstruct::FunctionDeclaration => SyntaxCategory::Declaration,
+            SyntaxConstruct::ReturnStatement => SyntaxCategory::Statement,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SyntaxRegistry {
+    by_introducer: HashMap<&'static str, Vec<SyntaxConstruct>>,
+}
+
+impl SyntaxRegistry {
+    fn standard() -> Self {
+        let mut registry = Self {
+            by_introducer: HashMap::new(),
+        };
+
+        registry.register("func", SyntaxConstruct::FunctionDeclaration);
+        registry.register("return", SyntaxConstruct::ReturnStatement);
+
+        registry
+    }
+
+    fn register(&mut self, introducer: &'static str, construct: SyntaxConstruct) {
+        self.by_introducer
+            .entry(introducer)
+            .or_default()
+            .push(construct);
+    }
+
+    fn construct_for(&self, introducer: &str, category: SyntaxCategory) -> Option<SyntaxConstruct> {
+        self.by_introducer
+            .get(introducer)?
+            .iter()
+            .copied()
+            .find(|construct| construct.category() == category)
+    }
+}
+
+#[derive(Debug)]
+struct Parser<'code> {
+    lexed_code_block: &'code LexedCodeBlock,
+    range: TokenRange,
+    cursor: usize,
+    registry: SyntaxRegistry,
+    context_stack: Vec<&'static str>,
+}
+
+impl<'code> Parser<'code> {
+    fn new(lexed_code_block: &'code LexedCodeBlock, range: TokenRange) -> Self {
+        Self {
+            lexed_code_block,
+            cursor: range.start(),
+            range,
+            registry: SyntaxRegistry::standard(),
+            context_stack: Vec::new(),
+        }
+    }
+
+    fn parse_module(mut self) -> Result<ModuleSyntax, ParseError> {
+        self.context_stack.push("while parsing a module chunk");
+
+        let mut declarations = Vec::new();
+
+        while !self.is_at_end() {
+            declarations.push(self.parse_declaration()?);
+        }
+
+        self.context_stack.pop();
+
+        Ok(ModuleSyntax {
+            span: range_span(self.lexed_code_block, self.range),
+            declarations,
+        })
+    }
+
+    fn parse_declaration(&mut self) -> Result<DeclarationSyntax, ParseError> {
+        let Some(construct) = self.construct_for_lookahead(SyntaxCategory::Declaration) else {
+            return Err(self.error_at_current(
+                "expected a declaration",
+                "this token cannot start a declaration",
+            ));
+        };
+
+        match construct {
+            SyntaxConstruct::FunctionDeclaration => self
+                .parse_function_declaration()
+                .map(DeclarationSyntax::Function),
+            SyntaxConstruct::ReturnStatement => unreachable!("return is not a declaration"),
+        }
+    }
+
+    fn parse_function_declaration(&mut self) -> Result<FunctionDeclarationSyntax, ParseError> {
+        self.context_stack
+            .push("while parsing a function declaration");
+
+        let result = (|| {
+            let func_token = self.expect_token_kind(TokenKind::Identifier, "`func`")?;
+            let name = self.expect_token_kind(TokenKind::Identifier, "function name")?;
+            let parameters = self.parse_parameter_list()?;
+            let return_type = if self.current_token_kind() == Some(&TokenKind::Arrow) {
+                Some(self.parse_return_type_clause()?)
+            } else {
+                None
+            };
+            let body = self.parse_block()?;
+            let span = span_between(func_token.span(), body.span());
+
+            Ok(FunctionDeclarationSyntax {
+                span,
+                func_token,
+                name,
+                parameters,
+                return_type,
+                body,
+            })
+        })();
+
+        self.context_stack.pop();
+
+        result
+    }
+
+    fn parse_parameter_list(&mut self) -> Result<ParameterListSyntax, ParseError> {
+        let left_parenthesis =
+            self.expect_token_kind(TokenKind::LeftParenthesis, "opening parameter parenthesis")?;
+
+        if self.current_token_kind() != Some(&TokenKind::RightParenthesis) {
+            return Err(self.error_at_current(
+                "function parameters are not implemented yet",
+                "expected `)` for an empty parameter list",
+            ));
+        }
+
+        let right_parenthesis =
+            self.expect_token_kind(TokenKind::RightParenthesis, "closing parameter parenthesis")?;
+        let span = span_between(left_parenthesis.span(), right_parenthesis.span());
+
+        Ok(ParameterListSyntax {
+            span,
+            left_parenthesis,
+            right_parenthesis,
+        })
+    }
+
+    fn parse_return_type_clause(&mut self) -> Result<ReturnTypeClauseSyntax, ParseError> {
+        let arrow = self.expect_token_kind(TokenKind::Arrow, "`->`")?;
+        let type_name = self.parse_named_type()?;
+        let span = span_between(arrow.span(), type_name.span());
+
+        Ok(ReturnTypeClauseSyntax {
+            span,
+            arrow,
+            type_name,
+        })
+    }
+
+    fn parse_named_type(&mut self) -> Result<NamedTypeSyntax, ParseError> {
+        let name = self.expect_token_kind(TokenKind::Identifier, "type name")?;
+
+        Ok(NamedTypeSyntax { name })
+    }
+
+    fn parse_block(&mut self) -> Result<BlockSyntax, ParseError> {
+        self.context_stack.push("while parsing a statement block");
+
+        let result = (|| {
+            let left_brace = self.expect_token_kind(TokenKind::LeftBrace, "`{`")?;
+            let mut statements = Vec::new();
+
+            while !self.is_at_end() && self.current_token_kind() != Some(&TokenKind::RightBrace) {
+                statements.push(self.parse_statement()?);
+            }
+
+            let right_brace = self.expect_token_kind(TokenKind::RightBrace, "`}`")?;
+            let span = span_between(left_brace.span(), right_brace.span());
+
+            Ok(BlockSyntax {
+                span,
+                left_brace,
+                statements,
+                right_brace,
+            })
+        })();
+
+        self.context_stack.pop();
+
+        result
+    }
+
+    fn parse_statement(&mut self) -> Result<StatementSyntax, ParseError> {
+        let Some(construct) = self.construct_for_lookahead(SyntaxCategory::Statement) else {
+            return Err(self.error_at_current(
+                "expected a statement",
+                "this token cannot start a statement",
+            ));
+        };
+
+        match construct {
+            SyntaxConstruct::ReturnStatement => {
+                self.parse_return_statement().map(StatementSyntax::Return)
+            }
+            SyntaxConstruct::FunctionDeclaration => unreachable!("func is not a statement"),
+        }
+    }
+
+    fn parse_return_statement(&mut self) -> Result<ReturnStatementSyntax, ParseError> {
+        let return_token = self.expect_token_kind(TokenKind::Identifier, "`return`")?;
+        let expression = if self.next_token_can_end_statement() {
+            None
+        } else {
+            Some(self.parse_expression()?)
+        };
+        let terminator = self.parse_statement_terminator()?;
+        let span = match (&expression, &terminator) {
+            (_, StatementTerminatorSyntax::Semicolon(semicolon)) => {
+                span_between(return_token.span(), semicolon.span())
+            }
+            (Some(expression), StatementTerminatorSyntax::Implicit) => {
+                span_between(return_token.span(), expression.span())
+            }
+            (None, StatementTerminatorSyntax::Implicit) => return_token.span(),
+        };
+
+        Ok(ReturnStatementSyntax {
+            span,
+            return_token,
+            expression,
+            terminator,
+        })
+    }
+
+    fn parse_expression(&mut self) -> Result<ExpressionSyntax, ParseError> {
+        let mut expression = self.parse_primary_expression()?;
+
+        while self.current_token_kind() == Some(&TokenKind::LeftParenthesis) {
+            expression = ExpressionSyntax::Call(Box::new(self.parse_call_expression(expression)?));
+        }
+
+        Ok(expression)
+    }
+
+    fn parse_primary_expression(&mut self) -> Result<ExpressionSyntax, ParseError> {
+        match self.current_token_kind() {
+            Some(TokenKind::IntegerLiteral) => {
+                let token = self.consume_current_token()?;
+                Ok(ExpressionSyntax::IntegerLiteral(LiteralExpressionSyntax {
+                    token,
+                }))
+            }
+            Some(TokenKind::StringLiteral) => {
+                let token = self.consume_current_token()?;
+                Ok(ExpressionSyntax::StringLiteral(LiteralExpressionSyntax {
+                    token,
+                }))
+            }
+            Some(TokenKind::Identifier) => {
+                let name = self.consume_current_token()?;
+                Ok(ExpressionSyntax::Identifier(IdentifierExpressionSyntax {
+                    name,
+                }))
+            }
+            _ => Err(self.error_at_current(
+                "expected an expression",
+                "this token cannot start an expression",
+            )),
+        }
+    }
+
+    fn parse_call_expression(
+        &mut self,
+        callee: ExpressionSyntax,
+    ) -> Result<CallExpressionSyntax, ParseError> {
+        let left_parenthesis =
+            self.expect_token_kind(TokenKind::LeftParenthesis, "opening call parenthesis")?;
+        let mut arguments = Vec::new();
+        let mut comma_tokens = Vec::new();
+
+        if self.current_token_kind() != Some(&TokenKind::RightParenthesis) {
+            loop {
+                arguments.push(self.parse_expression()?);
+
+                if self.current_token_kind() != Some(&TokenKind::Comma) {
+                    break;
+                }
+
+                comma_tokens.push(self.consume_current_token()?);
+            }
+        }
+
+        let right_parenthesis =
+            self.expect_token_kind(TokenKind::RightParenthesis, "closing call parenthesis")?;
+        let span = span_between(callee.span(), right_parenthesis.span());
+
+        Ok(CallExpressionSyntax {
+            span,
+            callee,
+            left_parenthesis,
+            arguments,
+            comma_tokens,
+            right_parenthesis,
+        })
+    }
+
+    fn parse_statement_terminator(&mut self) -> Result<StatementTerminatorSyntax, ParseError> {
+        if self.current_token_kind() == Some(&TokenKind::Semicolon) {
+            let semicolon = self.consume_current_token()?;
+            return Ok(StatementTerminatorSyntax::Semicolon(semicolon));
+        }
+
+        if self.next_token_can_end_statement() {
+            return Ok(StatementTerminatorSyntax::Implicit);
+        }
+
+        Err(self.error_at_current(
+            "expected statement terminator",
+            "expected `;`, a line break, a closing delimiter, or end of input",
+        ))
+    }
+
+    fn next_token_can_end_statement(&self) -> bool {
+        if self.is_at_end() {
+            return true;
+        }
+
+        if matches!(
+            self.current_token_kind(),
+            Some(TokenKind::RightBrace | TokenKind::RightBracket | TokenKind::RightParenthesis)
+        ) {
+            return true;
+        }
+
+        self.current_token_starts_line()
+    }
+
+    fn construct_for_lookahead(&self, category: SyntaxCategory) -> Option<SyntaxConstruct> {
+        if self.current_token_kind() != Some(&TokenKind::Identifier) {
+            return None;
+        }
+
+        self.registry
+            .construct_for(self.current_token_text()?, category)
+    }
+
+    fn expect_token_kind(
+        &mut self,
+        expected_kind: TokenKind,
+        expected_description: &'static str,
+    ) -> Result<SyntaxToken, ParseError> {
+        if self.current_token_kind() == Some(&expected_kind) {
+            return self.consume_current_token();
+        }
+
+        Err(self.error_at_current(
+            format!("expected {expected_description}"),
+            format!("expected {expected_description} here"),
+        ))
+    }
+
+    fn consume_current_token(&mut self) -> Result<SyntaxToken, ParseError> {
+        if self.is_at_end() {
+            return Err(self.error_at_current("unexpected end of input", "expected a token here"));
+        }
+
+        let token = syntax_token_at(self.lexed_code_block, self.cursor);
+
+        self.cursor += 1;
+
+        Ok(token)
+    }
+
+    fn current_token_kind(&self) -> Option<&TokenKind> {
+        self.current_token_info().map(|info| match info.kind() {
+            LexemeKind::Token(kind) => kind,
+            LexemeKind::Trivia(_) => unreachable!("attached parser tokens are not trivia"),
+        })
+    }
+
+    fn current_token_text(&self) -> Option<&str> {
+        self.current_token_info().map(|info| info.text())
+    }
+
+    fn current_token_info(&self) -> Option<&lace_lex::LexemeInfo> {
+        if self.is_at_end() {
+            return None;
+        }
+
+        let token = &self.lexed_code_block.tokens()[self.cursor];
+
+        Some(self.lexed_code_block.lexeme_info(token.raw_token()))
+    }
+
+    fn current_token_starts_line(&self) -> bool {
+        if self.is_at_end() || self.cursor == self.range.start() {
+            return false;
+        }
+
+        self.lexed_code_block.tokens()[self.cursor]
+            .leading_trivia()
+            .iter()
+            .any(|trivia| trivia_starts_line(self.lexed_code_block, *trivia))
+    }
+
+    fn is_at_end(&self) -> bool {
+        self.cursor >= self.range.end()
+    }
+
+    fn error_at_current(&self, message: impl Into<String>, label: impl Into<String>) -> ParseError {
+        self.error_at_span(self.current_span(), message, label)
+    }
+
+    fn error_at_span(
+        &self,
+        span: Span,
+        message: impl Into<String>,
+        label: impl Into<String>,
+    ) -> ParseError {
+        let mut diagnostic =
+            Diagnostic::new(Severity::Error, message, Label::new(span, label.into()));
+
+        for context in self.context_stack.iter().rev() {
+            diagnostic = diagnostic.with_note(*context);
+        }
+
+        ParseError {
+            diagnostic: Box::new(diagnostic),
+        }
+    }
+
+    fn current_span(&self) -> Span {
+        if !self.is_at_end() {
+            return self.lexed_code_block.tokens()[self.cursor]
+                .raw_token()
+                .span();
+        }
+
+        empty_span_at(
+            self.lexed_code_block.span().source_id(),
+            empty_position_at_cursor(self.lexed_code_block, self.cursor),
+        )
+    }
+}
+
+fn syntax_token_at(lexed_code_block: &LexedCodeBlock, token_index: usize) -> SyntaxToken {
+    let token = &lexed_code_block.tokens()[token_index];
+    let info = lexed_code_block.lexeme_info(token.raw_token());
+    let LexemeKind::Token(kind) = info.kind() else {
+        unreachable!("attached parser tokens are not trivia");
+    };
+
+    SyntaxToken {
+        token_index,
+        kind: kind.clone(),
+        text: info.text().to_owned(),
+        span: token.raw_token().span(),
+    }
+}
+
+fn range_span(lexed_code_block: &LexedCodeBlock, range: TokenRange) -> Span {
+    if range.is_empty() {
+        return empty_span_at(
+            lexed_code_block.span().source_id(),
+            empty_position_at_cursor(lexed_code_block, range.start()),
+        );
+    }
+
+    let first_span = lexed_code_block.tokens()[range.start()].raw_token().span();
+    let last_span = lexed_code_block.tokens()[range.end() - 1]
+        .raw_token()
+        .span();
+
+    span_between(first_span, last_span)
+}
+
+fn span_between(start_span: Span, end_span: Span) -> Span {
+    Span::new(start_span.source_id(), start_span.start(), end_span.end())
+        .expect("parser spans should stay within one source file")
+}
+
+fn empty_span_at(source_id: lace_source::SourceID, position: BytePosition) -> Span {
+    Span::new(source_id, position, position).expect("empty parser span should be valid")
+}
+
+fn empty_position_at_cursor(lexed_code_block: &LexedCodeBlock, cursor: usize) -> BytePosition {
+    if let Some(token) = lexed_code_block.tokens().get(cursor) {
+        return token.raw_token().span().start();
+    }
+
+    if cursor > 0 {
+        return lexed_code_block.tokens()[cursor - 1]
+            .raw_token()
+            .span()
+            .end();
+    }
+
+    lexed_code_block.span().start()
+}
+
+fn trivia_starts_line(lexed_code_block: &LexedCodeBlock, trivia: lace_lex::RawLexeme) -> bool {
+    let trivia_info = lexed_code_block.lexeme_info(trivia);
+
+    match trivia_info.kind() {
+        LexemeKind::Trivia(TriviaKind::LineBreak) => true,
+        LexemeKind::Trivia(TriviaKind::BlockComment) => {
+            trivia_info.text().contains('\n') || trivia_info.text().contains('\r')
+        }
+        LexemeKind::Trivia(TriviaKind::HorizontalWhitespace | TriviaKind::LineComment)
+        | LexemeKind::Token(_) => false,
+    }
+}
+
+fn range_out_of_bounds_error(lexed_code_block: &LexedCodeBlock, range: TokenRange) -> ParseError {
+    let diagnostic = Diagnostic::new(
+        Severity::Error,
+        "token range extends past lexed code block",
+        Label::new(
+            lexed_code_block.span(),
+            format!(
+                "range ends at token {}, but the code block has {} tokens",
+                range.end(),
+                lexed_code_block.tokens().len()
+            ),
+        ),
+    );
+
+    ParseError {
+        diagnostic: Box::new(diagnostic),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lace_lex::lex_code_block;
+    use lace_literate::chunk_code_block;
+    use lace_source::{BytePosition, SourceFile, SourceID, SourceManager};
+
+    #[test]
+    fn parses_minimal_function_declaration() {
+        let module = parse_source(
+            "func main() -> Int32\n\
+             {\n\
+                 return 0\n\
+             }\n",
+        )
+        .unwrap();
+
+        assert_eq!(module.declarations().len(), 1);
+
+        let DeclarationSyntax::Function(function) = &module.declarations()[0];
+
+        assert_eq!(function.func_token().text(), "func");
+        assert_eq!(function.name().text(), "main");
+        assert_eq!(function.parameters().left_parenthesis().text(), "(");
+        assert_eq!(function.parameters().right_parenthesis().text(), ")");
+        assert_eq!(
+            function.return_type().unwrap().type_name().name().text(),
+            "Int32"
+        );
+        assert_eq!(function.body().statements().len(), 1);
+
+        let StatementSyntax::Return(statement) = &function.body().statements()[0];
+
+        assert!(matches!(
+            statement.terminator(),
+            StatementTerminatorSyntax::Implicit
+        ));
+
+        let Some(ExpressionSyntax::IntegerLiteral(expression)) = statement.expression() else {
+            panic!("return statement should contain an integer literal expression");
+        };
+
+        assert_eq!(expression.token().text(), "0");
+    }
+
+    #[test]
+    fn parses_semicolon_terminated_call_expression() {
+        let module = parse_source(
+            "func main()\n\
+             {\n\
+                 return print(\"hello\", 0);\n\
+             }\n",
+        )
+        .unwrap();
+        let DeclarationSyntax::Function(function) = &module.declarations()[0];
+        let StatementSyntax::Return(statement) = &function.body().statements()[0];
+
+        assert!(matches!(
+            statement.terminator(),
+            StatementTerminatorSyntax::Semicolon(_)
+        ));
+
+        let Some(ExpressionSyntax::Call(call)) = statement.expression() else {
+            panic!("return statement should contain a call expression");
+        };
+        let ExpressionSyntax::Identifier(callee) = call.callee() else {
+            panic!("call callee should be an identifier expression");
+        };
+
+        assert_eq!(callee.name().text(), "print");
+        assert_eq!(call.arguments().len(), 2);
+        assert_eq!(call.comma_tokens().len(), 1);
+        assert_eq!(call.comma_tokens()[0].text(), ",");
+        assert!(matches!(
+            call.arguments()[0],
+            ExpressionSyntax::StringLiteral(_)
+        ));
+        assert!(matches!(
+            call.arguments()[1],
+            ExpressionSyntax::IntegerLiteral(_)
+        ));
+    }
+
+    #[test]
+    fn rejects_top_level_statements() {
+        let error = parse_source("return 0\n").unwrap_err();
+        let diagnostic = error.diagnostic();
+
+        assert_eq!(diagnostic.message(), "expected a declaration");
+        assert_eq!(
+            diagnostic.primary().message(),
+            "this token cannot start a declaration"
+        );
+        assert_eq!(diagnostic.notes().len(), 1);
+        assert_eq!(
+            diagnostic.notes()[0].message(),
+            "while parsing a module chunk"
+        );
+    }
+
+    #[test]
+    fn rejects_nonempty_parameter_lists_until_parameter_syntax_lands() {
+        let error = parse_source("func main(value: Int32) {}\n").unwrap_err();
+        let diagnostic = error.diagnostic();
+
+        assert_eq!(
+            diagnostic.message(),
+            "function parameters are not implemented yet"
+        );
+        assert_eq!(
+            diagnostic.primary().message(),
+            "expected `)` for an empty parameter list"
+        );
+    }
+
+    #[test]
+    fn empty_module_chunk_span_uses_the_empty_range_position() {
+        let (source_manager, source_id) = source_file("func main() {}\n");
+        let source = source_manager.source(source_id).unwrap();
+        let lexed = lex_code_block(source, whole_file_span(source)).unwrap();
+        let module = parse_module_chunk(&lexed, TokenRange::new(1, 1)).unwrap();
+        let expected_position = lexed.tokens()[1].raw_token().span().start();
+
+        assert!(module.declarations().is_empty());
+        assert_eq!(module.span().start(), expected_position);
+        assert_eq!(module.span().end(), expected_position);
+    }
+
+    fn parse_source(text: &str) -> Result<ModuleSyntax, ParseError> {
+        let (source_manager, source_id) = source_file(text);
+        let source = source_manager.source(source_id).unwrap();
+        let lexed = lex_code_block(source, whole_file_span(source)).unwrap();
+        let chunks = chunk_code_block(&lexed);
+        let module_chunk = chunks
+            .module_chunk()
+            .unwrap_or_else(|| TokenRange::new(0, 0));
+
+        parse_module_chunk(&lexed, module_chunk)
+    }
+
+    fn source_file(text: &str) -> (SourceManager, SourceID) {
+        let mut source_manager = SourceManager::new();
+        let source_id = source_manager.add_source("test.lace", text);
+
+        (source_manager, source_id)
+    }
+
+    fn whole_file_span(source: &SourceFile) -> Span {
+        source
+            .span(BytePosition::new(0), source.text().end_position())
+            .unwrap()
+    }
+}

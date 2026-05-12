@@ -7,6 +7,7 @@ members = [
     "crates/lace-literate",
     "crates/lace-markdown",
     "crates/lace-source",
+    "crates/lace-syntax",
 ]
 resolver = "2"
 
