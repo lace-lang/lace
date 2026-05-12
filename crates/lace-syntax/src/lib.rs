@@ -61,7 +61,9 @@ impl ModuleSyntax {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DeclarationSyntax {
     /// A `func` declaration.
-    Function(FunctionDeclarationSyntax),
+    Function(Box<FunctionDeclarationSyntax>),
+    /// A declaration-position literate scrap reference.
+    ScrapReference(ScrapReferenceSyntax),
 }
 
 impl DeclarationSyntax {
@@ -69,6 +71,7 @@ impl DeclarationSyntax {
     pub fn span(&self) -> Span {
         match self {
             DeclarationSyntax::Function(function) => function.span(),
+            DeclarationSyntax::ScrapReference(reference) => reference.span(),
         }
     }
 }
@@ -220,6 +223,8 @@ impl BlockSyntax {
 pub enum StatementSyntax {
     /// A `return` statement.
     Return(ReturnStatementSyntax),
+    /// A statement-position literate scrap reference.
+    ScrapReference(ScrapReferenceStatementSyntax),
 }
 
 impl StatementSyntax {
@@ -227,7 +232,32 @@ impl StatementSyntax {
     pub fn span(&self) -> Span {
         match self {
             StatementSyntax::Return(statement) => statement.span(),
+            StatementSyntax::ScrapReference(statement) => statement.span(),
         }
+    }
+}
+
+/// Concrete syntax for a literate scrap reference token.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScrapReferenceSyntax {
+    token: SyntaxToken,
+    raw_name: String,
+}
+
+impl ScrapReferenceSyntax {
+    /// Returns the scrap reference token.
+    pub fn token(&self) -> &SyntaxToken {
+        &self.token
+    }
+
+    /// Returns the exact scrap name text between `<<` and `>>`.
+    pub fn raw_name(&self) -> &str {
+        &self.raw_name
+    }
+
+    /// Returns the source span covered by this scrap reference.
+    pub fn span(&self) -> Span {
+        self.token.span()
     }
 }
 
@@ -254,6 +284,31 @@ impl ReturnStatementSyntax {
     /// Returns the returned expression, if one was written.
     pub fn expression(&self) -> Option<&ExpressionSyntax> {
         self.expression.as_ref()
+    }
+
+    /// Returns how the statement was terminated.
+    pub fn terminator(&self) -> &StatementTerminatorSyntax {
+        &self.terminator
+    }
+}
+
+/// Concrete syntax for a statement-position literate scrap reference.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScrapReferenceStatementSyntax {
+    span: Span,
+    reference: ScrapReferenceSyntax,
+    terminator: StatementTerminatorSyntax,
+}
+
+impl ScrapReferenceStatementSyntax {
+    /// Returns the source span covered by this scrap reference statement.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the scrap reference site.
+    pub fn reference(&self) -> &ScrapReferenceSyntax {
+        &self.reference
     }
 
     /// Returns how the statement was terminated.
@@ -510,6 +565,12 @@ impl<'code> Parser<'code> {
     }
 
     fn parse_declaration(&mut self) -> Result<DeclarationSyntax, ParseError> {
+        if self.current_token_kind() == Some(&TokenKind::ScrapReference) {
+            return self
+                .parse_scrap_reference()
+                .map(DeclarationSyntax::ScrapReference);
+        }
+
         let Some(construct) = self.construct_for_lookahead(SyntaxCategory::Declaration) else {
             return Err(self.error_at_current(
                 "expected a declaration",
@@ -520,6 +581,7 @@ impl<'code> Parser<'code> {
         match construct {
             SyntaxConstruct::FunctionDeclaration => self
                 .parse_function_declaration()
+                .map(Box::new)
                 .map(DeclarationSyntax::Function),
             SyntaxConstruct::ReturnStatement => unreachable!("return is not a declaration"),
         }
@@ -624,6 +686,12 @@ impl<'code> Parser<'code> {
     }
 
     fn parse_statement(&mut self) -> Result<StatementSyntax, ParseError> {
+        if self.current_token_kind() == Some(&TokenKind::ScrapReference) {
+            return self
+                .parse_scrap_reference_statement()
+                .map(StatementSyntax::ScrapReference);
+        }
+
         let Some(construct) = self.construct_for_lookahead(SyntaxCategory::Statement) else {
             return Err(self.error_at_current(
                 "expected a statement",
@@ -637,6 +705,25 @@ impl<'code> Parser<'code> {
             }
             SyntaxConstruct::FunctionDeclaration => unreachable!("func is not a statement"),
         }
+    }
+
+    fn parse_scrap_reference_statement(
+        &mut self,
+    ) -> Result<ScrapReferenceStatementSyntax, ParseError> {
+        let reference = self.parse_scrap_reference()?;
+        let terminator = self.parse_statement_terminator()?;
+        let span = match &terminator {
+            StatementTerminatorSyntax::Semicolon(semicolon) => {
+                span_between(reference.span(), semicolon.span())
+            }
+            StatementTerminatorSyntax::Implicit => reference.span(),
+        };
+
+        Ok(ScrapReferenceStatementSyntax {
+            span,
+            reference,
+            terminator,
+        })
     }
 
     fn parse_return_statement(&mut self) -> Result<ReturnStatementSyntax, ParseError> {
@@ -735,6 +822,13 @@ impl<'code> Parser<'code> {
             comma_tokens,
             right_parenthesis,
         })
+    }
+
+    fn parse_scrap_reference(&mut self) -> Result<ScrapReferenceSyntax, ParseError> {
+        let token = self.expect_token_kind(TokenKind::ScrapReference, "scrap reference")?;
+        let raw_name = raw_scrap_reference_name(token.text()).to_owned();
+
+        Ok(ScrapReferenceSyntax { token, raw_name })
     }
 
     fn parse_statement_terminator(&mut self) -> Result<StatementTerminatorSyntax, ParseError> {
@@ -944,6 +1038,12 @@ fn trivia_starts_line(lexed_code_block: &LexedCodeBlock, trivia: lace_lex::RawLe
     }
 }
 
+fn raw_scrap_reference_name(text: &str) -> &str {
+    text.strip_prefix("<<")
+        .and_then(|text_after_opener| text_after_opener.strip_suffix(">>"))
+        .expect("scrap reference token should be enclosed in << and >>")
+}
+
 fn range_out_of_bounds_error(lexed_code_block: &LexedCodeBlock, range: TokenRange) -> ParseError {
     let diagnostic = Diagnostic::new(
         Severity::Error,
@@ -982,7 +1082,9 @@ mod tests {
 
         assert_eq!(module.declarations().len(), 1);
 
-        let DeclarationSyntax::Function(function) = &module.declarations()[0];
+        let DeclarationSyntax::Function(function) = &module.declarations()[0] else {
+            panic!("module declaration should be a function");
+        };
 
         assert_eq!(function.func_token().text(), "func");
         assert_eq!(function.name().text(), "main");
@@ -994,7 +1096,9 @@ mod tests {
         );
         assert_eq!(function.body().statements().len(), 1);
 
-        let StatementSyntax::Return(statement) = &function.body().statements()[0];
+        let StatementSyntax::Return(statement) = &function.body().statements()[0] else {
+            panic!("function body statement should be a return statement");
+        };
 
         assert!(matches!(
             statement.terminator(),
@@ -1017,8 +1121,12 @@ mod tests {
              }\n",
         )
         .unwrap();
-        let DeclarationSyntax::Function(function) = &module.declarations()[0];
-        let StatementSyntax::Return(statement) = &function.body().statements()[0];
+        let DeclarationSyntax::Function(function) = &module.declarations()[0] else {
+            panic!("module declaration should be a function");
+        };
+        let StatementSyntax::Return(statement) = &function.body().statements()[0] else {
+            panic!("function body statement should be a return statement");
+        };
 
         assert!(matches!(
             statement.terminator(),
@@ -1044,6 +1152,62 @@ mod tests {
             call.arguments()[1],
             ExpressionSyntax::IntegerLiteral(_)
         ));
+    }
+
+    #[test]
+    fn parses_declaration_position_scrap_reference() {
+        let module = parse_source("<<module declarations>>\n").unwrap();
+
+        assert_eq!(module.declarations().len(), 1);
+
+        let DeclarationSyntax::ScrapReference(reference) = &module.declarations()[0] else {
+            panic!("module declaration should be a scrap reference");
+        };
+
+        assert_eq!(reference.token().text(), "<<module declarations>>");
+        assert_eq!(reference.raw_name(), "module declarations");
+    }
+
+    #[test]
+    fn parses_statement_position_scrap_reference() {
+        let module = parse_source(
+            "func main() -> Int32\n\
+             {\n\
+                 <<program body>>\n\
+             }\n",
+        )
+        .unwrap();
+        let DeclarationSyntax::Function(function) = &module.declarations()[0] else {
+            panic!("module declaration should be a function");
+        };
+        let StatementSyntax::ScrapReference(statement) = &function.body().statements()[0] else {
+            panic!("function body statement should be a scrap reference");
+        };
+
+        assert!(matches!(
+            statement.terminator(),
+            StatementTerminatorSyntax::Implicit
+        ));
+        assert_eq!(statement.reference().raw_name(), "program body");
+        assert_eq!(statement.reference().token().text(), "<<program body>>");
+    }
+
+    #[test]
+    fn rejects_expression_position_scrap_references() {
+        let error = parse_source(
+            "func main() -> Int32\n\
+             {\n\
+                 return <<value>>\n\
+             }\n",
+        )
+        .unwrap_err();
+        let diagnostic = error.diagnostic();
+
+        assert_eq!(diagnostic.message(), "expected an expression");
+        assert_eq!(
+            diagnostic.primary().message(),
+            "this token cannot start an expression"
+        );
     }
 
     #[test]
