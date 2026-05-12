@@ -13,8 +13,9 @@ use lace_diagnostics::{
 use lace_source::Span;
 use lace_syntax::{
     BlockSyntax, DeclarationSyntax, ExpressionSyntax, FunctionDeclarationSyntax,
-    IdentifierExpressionSyntax, ModuleSyntax, NamedTypeSyntax, ReturnStatementSyntax,
-    StatementSyntax,
+    IdentifierExpressionSyntax, ModuleSyntax, NamedTypeSyntax, ParsedDeclarationScrapReference,
+    ParsedStatementScrapReference, ReturnStatementSyntax, ScrapReferenceStatementSyntax,
+    ScrapReferenceSyntax, StatementSequenceSyntax, StatementSyntax,
 };
 
 /// Converts a parsed module into HIR after the first semantic checks.
@@ -24,7 +25,77 @@ use lace_syntax::{
 /// references should be resolved and parsed by a higher layer before this API is
 /// asked to check their contents.
 pub fn check_module(module: &ModuleSyntax) -> Result<HIRModule, SemanticError> {
-    SemanticChecker::new().check_module(module)
+    let input = ModuleSyntaxInput::new(0, module);
+    let mut modules = check_modules_with_scraps(&[input], &[], &[])?;
+
+    Ok(modules
+        .pop()
+        .expect("checking one module should produce one HIR module"))
+}
+
+/// Converts a parsed module into HIR using already-parsed literate scrap bodies.
+///
+/// `module_code_block_index` and the code-block indexes inside the parsed scrap
+/// references are local to one source document. This mirrors the resolver's
+/// first-slice scope while keeping driver-owned input grouping out of semantic
+/// analysis.
+pub fn check_module_with_scraps(
+    module_code_block_index: usize,
+    module: &ModuleSyntax,
+    declaration_scrap_references: &[ParsedDeclarationScrapReference],
+    statement_scrap_references: &[ParsedStatementScrapReference],
+) -> Result<HIRModule, SemanticError> {
+    let input = ModuleSyntaxInput::new(module_code_block_index, module);
+    let mut modules = check_modules_with_scraps(
+        &[input],
+        declaration_scrap_references,
+        statement_scrap_references,
+    )?;
+
+    Ok(modules
+        .pop()
+        .expect("checking one module should produce one HIR module"))
+}
+
+/// Converts parsed modules from one source-document scope into HIR.
+///
+/// Function names are bound across all supplied module chunks and declaration
+/// scrap definitions, matching the first-slice module-scope duplicate-name
+/// rule.
+pub fn check_modules_with_scraps(
+    modules: &[ModuleSyntaxInput<'_>],
+    declaration_scrap_references: &[ParsedDeclarationScrapReference],
+    statement_scrap_references: &[ParsedStatementScrapReference],
+) -> Result<Vec<HIRModule>, SemanticError> {
+    SemanticChecker::new(declaration_scrap_references, statement_scrap_references)
+        .check_modules(modules)
+}
+
+/// A parsed module chunk with its document-local code-block index.
+#[derive(Clone, Copy, Debug)]
+pub struct ModuleSyntaxInput<'syntax> {
+    code_block_index: usize,
+    module: &'syntax ModuleSyntax,
+}
+
+impl<'syntax> ModuleSyntaxInput<'syntax> {
+    /// Creates a semantic checker input for one parsed module chunk.
+    pub fn new(code_block_index: usize, module: &'syntax ModuleSyntax) -> Self {
+        Self {
+            code_block_index,
+            module,
+        }
+    }
+
+    /// Returns the document-local code-block index for this module chunk.
+    pub fn code_block_index(self) -> usize {
+        self.code_block_index
+    }
+
+    /// Returns the parsed module syntax.
+    pub fn module(self) -> &'syntax ModuleSyntax {
+        self.module
+    }
 }
 
 /// Stable handle for a semantic type known to HIR.
@@ -130,6 +201,8 @@ impl HIRBlock {
 pub enum HIRStatement {
     /// A return statement checked against the surrounding function result type.
     Return(HIRReturnStatement),
+    /// A statement-position scrap reference with checked definition bodies.
+    ScrapReference(HIRStatementScrapReference),
 }
 
 impl HIRStatement {
@@ -137,6 +210,7 @@ impl HIRStatement {
     pub fn span(&self) -> Span {
         match self {
             HIRStatement::Return(statement) => statement.span(),
+            HIRStatement::ScrapReference(statement) => statement.span(),
         }
     }
 }
@@ -157,6 +231,31 @@ impl HIRReturnStatement {
     /// Returns the checked expression being returned.
     pub fn expression(&self) -> &HIRExpression {
         &self.expression
+    }
+}
+
+/// HIR for a statement-position literate scrap reference.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HIRStatementScrapReference {
+    span: Span,
+    raw_name: String,
+    definition_bodies: Vec<HIRBlock>,
+}
+
+impl HIRStatementScrapReference {
+    /// Returns the source span covered by the scrap reference site.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the exact scrap name text from the reference site.
+    pub fn raw_name(&self) -> &str {
+        &self.raw_name
+    }
+
+    /// Returns checked statement bodies matched to this reference.
+    pub fn definition_bodies(&self) -> &[HIRBlock] {
+        &self.definition_bodies
     }
 }
 
@@ -241,27 +340,60 @@ impl fmt::Display for SemanticError {
 
 impl Error for SemanticError {}
 
-struct SemanticChecker {
+struct SemanticChecker<'scraps> {
     function_names: HashMap<String, Span>,
     diagnostics: Vec<Diagnostic>,
+    declaration_scrap_references: &'scraps [ParsedDeclarationScrapReference],
+    statement_scrap_references: &'scraps [ParsedStatementScrapReference],
 }
 
-impl SemanticChecker {
-    fn new() -> Self {
+impl<'scraps> SemanticChecker<'scraps> {
+    fn new(
+        declaration_scrap_references: &'scraps [ParsedDeclarationScrapReference],
+        statement_scrap_references: &'scraps [ParsedStatementScrapReference],
+    ) -> Self {
         Self {
             function_names: HashMap::new(),
             diagnostics: Vec::new(),
+            declaration_scrap_references,
+            statement_scrap_references,
         }
     }
 
-    fn check_module(mut self, module: &ModuleSyntax) -> Result<HIRModule, SemanticError> {
-        let mut functions = Vec::new();
+    fn check_modules(
+        mut self,
+        modules: &[ModuleSyntaxInput<'_>],
+    ) -> Result<Vec<HIRModule>, SemanticError> {
+        let mut hir_modules = Vec::with_capacity(modules.len());
 
-        for declaration in module.declarations() {
+        for module in modules {
+            let mut functions = Vec::new();
+
+            self.check_declarations(
+                module.code_block_index(),
+                module.module().declarations(),
+                &mut functions,
+            );
+            hir_modules.push(HIRModule {
+                span: module.module().span(),
+                functions,
+            });
+        }
+
+        self.finish(hir_modules)
+    }
+
+    fn check_declarations(
+        &mut self,
+        code_block_index: usize,
+        declarations: &[DeclarationSyntax],
+        functions: &mut Vec<HIRFunction>,
+    ) {
+        for declaration in declarations {
             match declaration {
                 DeclarationSyntax::Function(function) => {
                     let is_duplicate = self.record_function_name(function);
-                    let checked_function = self.check_function(function);
+                    let checked_function = self.check_function(code_block_index, function);
 
                     if !is_duplicate {
                         if let Some(checked_function) = checked_function {
@@ -270,27 +402,10 @@ impl SemanticChecker {
                     }
                 }
                 DeclarationSyntax::ScrapReference(reference) => {
-                    self.diagnostics.push(Diagnostic::new(
-                        Severity::Error,
-                        format!(
-                            "unresolved declaration scrap reference `{}`",
-                            reference.raw_name()
-                        ),
-                        Label::new(
-                            reference.span(),
-                            "semantic analysis needs parsed declaration definitions",
-                        ),
-                    ));
+                    self.check_declaration_scrap_reference(code_block_index, reference, functions);
                 }
             }
         }
-
-        let hir_module = HIRModule {
-            span: module.span(),
-            functions,
-        };
-
-        self.finish(hir_module)
     }
 
     fn finish<T>(self, value: T) -> Result<T, SemanticError> {
@@ -325,7 +440,11 @@ impl SemanticChecker {
         }
     }
 
-    fn check_function(&mut self, function: &FunctionDeclarationSyntax) -> Option<HIRFunction> {
+    fn check_function(
+        &mut self,
+        code_block_index: usize,
+        function: &FunctionDeclarationSyntax,
+    ) -> Option<HIRFunction> {
         let Some(return_type_clause) = function.return_type() else {
             self.diagnostics.push(Diagnostic::new(
                 Severity::Error,
@@ -340,7 +459,7 @@ impl SemanticChecker {
         };
 
         let return_type = self.resolve_named_type(return_type_clause.type_name())?;
-        let body = self.check_block(function.body(), return_type)?;
+        let body = self.check_block(code_block_index, function.body(), return_type)?;
 
         Some(HIRFunction {
             span: function.span(),
@@ -367,21 +486,53 @@ impl SemanticChecker {
         None
     }
 
-    fn check_block(&mut self, block: &BlockSyntax, return_type: TypeID) -> Option<HIRBlock> {
+    fn check_block(
+        &mut self,
+        code_block_index: usize,
+        block: &BlockSyntax,
+        return_type: TypeID,
+    ) -> Option<HIRBlock> {
+        self.check_statement_slice(
+            code_block_index,
+            block.span(),
+            block.statements(),
+            return_type,
+        )
+    }
+
+    fn check_statement_sequence(
+        &mut self,
+        code_block_index: usize,
+        sequence: &StatementSequenceSyntax,
+        return_type: TypeID,
+    ) -> Option<HIRBlock> {
+        self.check_statement_slice(
+            code_block_index,
+            sequence.span(),
+            sequence.statements(),
+            return_type,
+        )
+    }
+
+    fn check_statement_slice(
+        &mut self,
+        code_block_index: usize,
+        span: Span,
+        statement_syntax: &[StatementSyntax],
+        return_type: TypeID,
+    ) -> Option<HIRBlock> {
         let diagnostics_before = self.diagnostics.len();
         let mut statements = Vec::new();
 
-        for statement in block.statements() {
-            if let Some(statement) = self.check_statement(statement, return_type) {
+        for statement in statement_syntax {
+            if let Some(statement) = self.check_statement(code_block_index, statement, return_type)
+            {
                 statements.push(statement);
             }
         }
 
         if self.diagnostics.len() == diagnostics_before {
-            Some(HIRBlock {
-                span: block.span(),
-                statements,
-            })
+            Some(HIRBlock { span, statements })
         } else {
             None
         }
@@ -389,6 +540,7 @@ impl SemanticChecker {
 
     fn check_statement(
         &mut self,
+        code_block_index: usize,
         statement: &StatementSyntax,
         return_type: TypeID,
     ) -> Option<HIRStatement> {
@@ -396,22 +548,125 @@ impl SemanticChecker {
             StatementSyntax::Return(statement) => self
                 .check_return_statement(statement, return_type)
                 .map(HIRStatement::Return),
-            StatementSyntax::ScrapReference(reference) => {
-                self.diagnostics.push(Diagnostic::new(
-                    Severity::Error,
-                    format!(
-                        "unresolved statement scrap reference `{}`",
-                        reference.reference().raw_name()
-                    ),
-                    Label::new(
-                        reference.span(),
-                        "semantic analysis needs parsed statement definitions",
-                    ),
-                ));
+            StatementSyntax::ScrapReference(reference) => self
+                .check_statement_scrap_reference(code_block_index, reference, return_type)
+                .map(HIRStatement::ScrapReference),
+        }
+    }
 
-                None
+    fn check_declaration_scrap_reference(
+        &mut self,
+        code_block_index: usize,
+        reference: &ScrapReferenceSyntax,
+        functions: &mut Vec<HIRFunction>,
+    ) {
+        let Some(parsed_reference) =
+            self.parsed_declaration_scrap_reference(code_block_index, reference)
+        else {
+            self.diagnostics.push(Diagnostic::new(
+                Severity::Error,
+                format!(
+                    "unresolved declaration scrap reference `{}`",
+                    reference.raw_name()
+                ),
+                Label::new(
+                    reference.span(),
+                    "semantic analysis needs parsed declaration definitions",
+                ),
+            ));
+
+            return;
+        };
+
+        let definition_modules = parsed_reference.definition_modules().to_vec();
+
+        for definition in definition_modules {
+            self.check_declarations(
+                definition.code_block_index(),
+                definition.body().declarations(),
+                functions,
+            );
+        }
+    }
+
+    fn check_statement_scrap_reference(
+        &mut self,
+        code_block_index: usize,
+        reference: &ScrapReferenceStatementSyntax,
+        return_type: TypeID,
+    ) -> Option<HIRStatementScrapReference> {
+        let Some(parsed_reference) =
+            self.parsed_statement_scrap_reference(code_block_index, reference)
+        else {
+            self.diagnostics.push(Diagnostic::new(
+                Severity::Error,
+                format!(
+                    "unresolved statement scrap reference `{}`",
+                    reference.reference().raw_name()
+                ),
+                Label::new(
+                    reference.span(),
+                    "semantic analysis needs parsed statement definitions",
+                ),
+            ));
+
+            return None;
+        };
+        let diagnostics_before = self.diagnostics.len();
+        let definition_bodies = parsed_reference.definition_bodies().to_vec();
+        let mut checked_bodies = Vec::with_capacity(definition_bodies.len());
+
+        for definition in definition_bodies {
+            if let Some(body) = self.check_statement_sequence(
+                definition.code_block_index(),
+                definition.body(),
+                return_type,
+            ) {
+                checked_bodies.push(body);
             }
         }
+
+        if self.diagnostics.len() == diagnostics_before {
+            Some(HIRStatementScrapReference {
+                span: reference.span(),
+                raw_name: reference.reference().raw_name().to_owned(),
+                definition_bodies: checked_bodies,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn parsed_declaration_scrap_reference(
+        &self,
+        code_block_index: usize,
+        reference: &ScrapReferenceSyntax,
+    ) -> Option<&ParsedDeclarationScrapReference> {
+        self.declaration_scrap_references
+            .iter()
+            .find(|parsed_reference| {
+                parsed_reference.reference_code_block_index() == code_block_index
+                    && parsed_reference.reference().token().token_index()
+                        == reference.token().token_index()
+            })
+    }
+
+    fn parsed_statement_scrap_reference(
+        &self,
+        code_block_index: usize,
+        reference: &ScrapReferenceStatementSyntax,
+    ) -> Option<&ParsedStatementScrapReference> {
+        self.statement_scrap_references
+            .iter()
+            .find(|parsed_reference| {
+                parsed_reference.reference_code_block_index() == code_block_index
+                    && parsed_reference
+                        .reference()
+                        .reference()
+                        .token()
+                        .token_index()
+                        == reference.reference().token().token_index()
+            })
     }
 
     fn check_return_statement(
@@ -526,7 +781,7 @@ enum IntermediateExpression {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lace_literate::TokenRange;
+    use lace_literate::{DocumentCodeBlock, TokenRange};
     use lace_source::{BytePosition, SourceManager};
 
     #[test]
@@ -543,7 +798,9 @@ mod tests {
         assert_eq!(function.return_type(), TypeID::INT32);
         assert_eq!(function.body().statements().len(), 1);
 
-        let HIRStatement::Return(statement) = &function.body().statements()[0];
+        let HIRStatement::Return(statement) = &function.body().statements()[0] else {
+            panic!("function body should contain a checked return");
+        };
         let HIRExpression::IntegerLiteral(expression) = statement.expression();
 
         assert_eq!(expression.text(), "0");
@@ -630,6 +887,69 @@ mod tests {
         assert_eq!(format_diagnostic_display(&TypeID::INT32), "Int32");
     }
 
+    #[test]
+    fn declaration_scraps_contribute_checked_functions() {
+        let parsed = parse_source_with_scraps(
+            "<<module declarations>>\n\
+             <<module declarations>>=\n\
+             func helper() -> Int32\n\
+             {\n\
+                 return 0\n\
+             }\n",
+        );
+
+        let hir_module = check_module_with_scraps(
+            0,
+            &parsed.module,
+            &parsed.declaration_scraps,
+            &parsed.statement_scraps,
+        )
+        .expect("declaration scrap definitions should pass semantic analysis");
+
+        assert_eq!(hir_module.functions().len(), 1);
+        assert_eq!(hir_module.functions()[0].name(), "helper");
+    }
+
+    #[test]
+    fn statement_scraps_preserve_checked_definition_bodies() {
+        let parsed = parse_source_with_scraps(
+            "func main() -> Int32\n\
+             {\n\
+                 <<program body>>\n\
+             }\n\
+             <<program body>>=\n\
+                 return 0\n",
+        );
+
+        let hir_module = check_module_with_scraps(
+            0,
+            &parsed.module,
+            &parsed.declaration_scraps,
+            &parsed.statement_scraps,
+        )
+        .expect("statement scrap definitions should pass semantic analysis");
+        let function = &hir_module.functions()[0];
+
+        assert_eq!(function.body().statements().len(), 1);
+
+        let HIRStatement::ScrapReference(reference) = &function.body().statements()[0] else {
+            panic!("function body should preserve the statement scrap reference");
+        };
+
+        assert_eq!(reference.raw_name(), "program body");
+        assert_eq!(reference.definition_bodies().len(), 1);
+        assert_eq!(reference.definition_bodies()[0].statements().len(), 1);
+
+        let HIRStatement::Return(statement) = &reference.definition_bodies()[0].statements()[0]
+        else {
+            panic!("scrap definition body should contain a checked return");
+        };
+        let HIRExpression::IntegerLiteral(expression) = statement.expression();
+
+        assert_eq!(expression.text(), "0");
+        assert_eq!(expression.type_id(), TypeID::INT32);
+    }
+
     fn parse_module(text: &str) -> ModuleSyntax {
         let mut sources = SourceManager::new();
         let source_id = sources.add_source("test.lace", text);
@@ -644,5 +964,71 @@ mod tests {
             .unwrap_or(TokenRange::new(0, lexed_code_block.tokens().len()));
 
         lace_syntax::parse_module_chunk(&lexed_code_block, module_chunk).unwrap()
+    }
+
+    struct ParsedSourceWithScraps {
+        module: ModuleSyntax,
+        declaration_scraps: Vec<ParsedDeclarationScrapReference>,
+        statement_scraps: Vec<ParsedStatementScrapReference>,
+    }
+
+    fn parse_source_with_scraps(text: &str) -> ParsedSourceWithScraps {
+        let mut sources = SourceManager::new();
+        let source_id = sources.add_source("test.lace", text);
+        let source = sources.source(source_id).unwrap();
+        let whole_file_span = source
+            .span(BytePosition::new(0), source.text().end_position())
+            .unwrap();
+        let lexed_code_block = lace_lex::lex_code_block(source, whole_file_span).unwrap();
+        let chunks = lace_literate::chunk_code_block(&lexed_code_block);
+        let module_chunk = chunks.module_chunk().unwrap();
+        let graph = lace_literate::resolve_scraps_in_document([DocumentCodeBlock::new(
+            &lexed_code_block,
+            &chunks,
+        )])
+        .unwrap();
+        let module = lace_syntax::parse_module_chunk(&lexed_code_block, module_chunk).unwrap();
+        let mut declaration_scraps = Vec::new();
+        let mut statement_scraps = Vec::new();
+        let lexed_code_blocks = vec![lexed_code_block];
+
+        for declaration in module.declarations() {
+            match declaration {
+                DeclarationSyntax::Function(function) => {
+                    for statement in function.body().statements() {
+                        let StatementSyntax::ScrapReference(reference) = statement else {
+                            continue;
+                        };
+                        let parsed_reference =
+                            lace_syntax::parse_resolved_statement_scrap_reference(
+                                &lexed_code_blocks,
+                                &graph,
+                                0,
+                                reference,
+                            )
+                            .unwrap();
+
+                        statement_scraps.push(parsed_reference);
+                    }
+                }
+                DeclarationSyntax::ScrapReference(reference) => {
+                    let parsed_reference = lace_syntax::parse_resolved_declaration_scrap_reference(
+                        &lexed_code_blocks,
+                        &graph,
+                        0,
+                        reference,
+                    )
+                    .unwrap();
+
+                    declaration_scraps.push(parsed_reference);
+                }
+            }
+        }
+
+        ParsedSourceWithScraps {
+            module,
+            declaration_scraps,
+            statement_scraps,
+        }
     }
 }

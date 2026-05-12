@@ -10,5 +10,6 @@ publish = false
 lace-lex = { path = "../lace-lex" }
 lace-literate = { path = "../lace-literate" }
 lace-markdown = { path = "../lace-markdown" }
+lace-sema = { path = "../lace-sema" }
 lace-source = { path = "../lace-source" }
 lace-syntax = { path = "../lace-syntax" }

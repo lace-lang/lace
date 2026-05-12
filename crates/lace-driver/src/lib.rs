@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use lace_lex::{LexError, LexedCodeBlock};
 use lace_literate::{CodeBlockChunks, DocumentCodeBlock, ResolvedScrapGraph, ScrapResolutionError};
 use lace_markdown::MarkdownParseError;
+use lace_sema::{HIRModule, ModuleSyntaxInput, SemanticError};
 use lace_source::{BytePosition, SourceID, SourceManager, Span};
 use lace_syntax::{
     DeclarationSyntax, ModuleSyntax, ParseError, ParsedDeclarationScrapReference,
@@ -45,6 +46,7 @@ pub struct CompileResult {
     parsed_module_chunks: Vec<ParsedModuleChunk>,
     parsed_declaration_scrap_references: Vec<ParsedInputDeclarationScrapReferences>,
     parsed_statement_scrap_references: Vec<ParsedInputStatementScrapReferences>,
+    checked_modules: Vec<HIRModule>,
 }
 
 impl CompileResult {
@@ -88,6 +90,11 @@ impl CompileResult {
     /// Returns statement-position scrap definitions parsed for each compile input.
     pub fn parsed_statement_scrap_references(&self) -> &[ParsedInputStatementScrapReferences] {
         &self.parsed_statement_scrap_references
+    }
+
+    /// Returns HIR modules checked during the compile check pipeline.
+    pub fn checked_modules(&self) -> &[HIRModule] {
+        &self.checked_modules
     }
 }
 
@@ -455,6 +462,11 @@ pub enum CompileError {
         source_name: String,
         source: ParseError,
     },
+    /// Parsed syntax failed semantic checking.
+    CheckSource {
+        source_name: String,
+        source: SemanticError,
+    },
 }
 
 impl fmt::Display for CompileError {
@@ -490,6 +502,12 @@ impl fmt::Display for CompileError {
             } => {
                 write!(formatter, "failed to parse {source_name}: {source}")
             }
+            CompileError::CheckSource {
+                source_name,
+                source,
+            } => {
+                write!(formatter, "failed to check {source_name}: {source}")
+            }
         }
     }
 }
@@ -501,6 +519,7 @@ impl Error for CompileError {
             CompileError::LexSource { source, .. } => Some(source),
             CompileError::ResolveScraps { source, .. } => Some(source),
             CompileError::ParseSource { source, .. } => Some(source),
+            CompileError::CheckSource { source, .. } => Some(source),
             CompileError::NoInputs | CompileError::UnsupportedEmit { .. } => None,
         }
     }
@@ -581,6 +600,12 @@ where
         &resolved_scrap_graphs,
         &parsed_module_chunks,
     )?;
+    let checked_modules = check_parsed_modules(
+        &source_manager,
+        &inputs,
+        &parsed_module_chunks,
+        &parsed_scrap_references,
+    )?;
     let compile_result = CompileResult {
         source_manager,
         inputs,
@@ -590,9 +615,8 @@ where
         parsed_module_chunks,
         parsed_declaration_scrap_references: parsed_scrap_references.declarations,
         parsed_statement_scrap_references: parsed_scrap_references.statements,
+        checked_modules,
     };
-
-    run_trivial_semantic_check(&compile_result);
 
     Ok(compile_result)
 }
@@ -703,11 +727,6 @@ fn load_markdown_source_file_into(
         source_id,
         kind: CompileInputKind::Markdown { code_chunks },
     })
-}
-
-fn run_trivial_semantic_check(_compile_result: &CompileResult) {
-    // This is the temporary semantic-analysis boundary recorded in the
-    // Real semantic checks will replace this temporary placeholder.
 }
 
 fn lex_compile_inputs(
@@ -1025,6 +1044,73 @@ fn parse_statement_scrap_reference(
     })
 }
 
+fn check_parsed_modules(
+    source_manager: &SourceManager,
+    inputs: &[CompileInput],
+    parsed_module_chunks: &[ParsedModuleChunk],
+    parsed_scrap_references: &ParsedScrapReferenceGroups,
+) -> Result<Vec<HIRModule>, CompileError> {
+    debug_assert_eq!(
+        inputs.len(),
+        parsed_scrap_references.declarations.len(),
+        "parsed declaration scrap groups should match inputs"
+    );
+    debug_assert_eq!(
+        inputs.len(),
+        parsed_scrap_references.statements.len(),
+        "parsed statement scrap groups should match inputs"
+    );
+
+    let mut checked_modules = Vec::new();
+    let mut code_block_start = 0usize;
+
+    for (input_index, input) in inputs.iter().enumerate() {
+        let code_block_count = compile_input_code_block_count(input);
+        let code_block_end = code_block_start + code_block_count;
+        let module_inputs = parsed_module_chunks
+            .iter()
+            .filter(|parsed_module| {
+                (code_block_start..code_block_end).contains(&parsed_module.code_block_index())
+            })
+            .map(|parsed_module| {
+                ModuleSyntaxInput::new(
+                    parsed_module.code_block_index() - code_block_start,
+                    parsed_module.module(),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        let mut input_modules = lace_sema::check_modules_with_scraps(
+            &module_inputs,
+            parsed_scrap_references.declarations[input_index].references(),
+            parsed_scrap_references.statements[input_index].references(),
+        )
+        .map_err(|source| semantic_compile_error(source_manager, input, source))?;
+
+        checked_modules.append(&mut input_modules);
+        code_block_start = code_block_end;
+    }
+
+    Ok(checked_modules)
+}
+
+fn semantic_compile_error(
+    source_manager: &SourceManager,
+    input: &CompileInput,
+    source: SemanticError,
+) -> CompileError {
+    let source_name = source
+        .diagnostics()
+        .first()
+        .map(|diagnostic| source_name(source_manager, diagnostic.primary().span().source_id()))
+        .unwrap_or_else(|| source_name(source_manager, input.source_id()));
+
+    CompileError::CheckSource {
+        source_name,
+        source,
+    }
+}
+
 fn compile_input_code_block_count(input: &CompileInput) -> usize {
     match input.kind() {
         CompileInputKind::PlainCode { .. } => 1,
@@ -1207,6 +1293,7 @@ mod tests {
     use super::*;
     use lace_lex::{LexError, LexemeKind, TokenKind};
     use lace_literate::TokenRange;
+    use lace_sema::HIRStatement;
     use lace_source::SourceFile;
     use lace_syntax::{DeclarationSyntax, StatementSyntax};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1314,6 +1401,7 @@ mod tests {
         assert_eq!(compiled.parsed_module_chunks().len(), 2);
         assert_eq!(compiled.parsed_declaration_scrap_references().len(), 2);
         assert_eq!(compiled.parsed_statement_scrap_references().len(), 2);
+        assert_eq!(compiled.checked_modules().len(), 2);
         assert_eq!(
             lexed_token_texts(&compiled.lexed_code_blocks()[0]),
             vec!["func", "first", "(", ")", "->", "Int32", "{", "return", "0", "}"]
@@ -1377,6 +1465,11 @@ mod tests {
         assert!(compiled.parsed_statement_scrap_references()[1]
             .references()
             .is_empty());
+        assert_eq!(compiled.checked_modules()[0].functions()[0].name(), "first");
+        assert_eq!(
+            compiled.checked_modules()[1].functions()[0].name(),
+            "second"
+        );
     }
 
     #[test]
@@ -1442,6 +1535,8 @@ mod tests {
         assert!(compiled.parsed_statement_scrap_references()[0]
             .references()
             .is_empty());
+        assert_eq!(compiled.checked_modules().len(), 1);
+        assert_eq!(compiled.checked_modules()[0].functions()[0].name(), "main");
     }
 
     #[test]
@@ -1473,6 +1568,7 @@ mod tests {
         assert!(compiled.parsed_statement_scrap_references()[0]
             .references()
             .is_empty());
+        assert!(compiled.checked_modules().is_empty());
     }
 
     #[test]
@@ -1572,6 +1668,68 @@ mod tests {
     }
 
     #[test]
+    fn compile_check_reports_semantic_errors() {
+        let path = temporary_path("lace");
+        fs::write(&path, "func main() -> Number\n{\n    return 0\n}\n").unwrap();
+
+        let error = compile_source_files(vec![path.clone()], EmitKind::Check).unwrap_err();
+
+        fs::remove_file(&path).unwrap();
+
+        let CompileError::CheckSource {
+            source_name,
+            source,
+        } = error
+        else {
+            panic!("compile check should report semantic errors")
+        };
+
+        assert_eq!(source_name, path.display().to_string());
+        assert_eq!(source.diagnostics().len(), 1);
+        assert_eq!(source.diagnostics()[0].message(), "unknown type `Number`");
+    }
+
+    #[test]
+    fn compile_check_reports_duplicate_functions_across_markdown_code_blocks() {
+        let path = temporary_path(".lace.md");
+        fs::write(
+            &path,
+            "# Duplicate\n\n\
+             ```lace\n\
+             func main() -> Int32\n\
+             {\n\
+                 return 0\n\
+             }\n\
+             ```\n\n\
+             ```lace\n\
+             func main() -> Int32\n\
+             {\n\
+                 return 0\n\
+             }\n\
+             ```\n",
+        )
+        .unwrap();
+
+        let error = compile_source_files(vec![path.clone()], EmitKind::Check).unwrap_err();
+
+        fs::remove_file(&path).unwrap();
+
+        let CompileError::CheckSource { source, .. } = error else {
+            panic!("compile check should reject duplicate functions across code blocks")
+        };
+
+        assert_eq!(source.diagnostics().len(), 1);
+        assert_eq!(
+            source.diagnostics()[0].message(),
+            "duplicate function `main`"
+        );
+        assert_eq!(
+            source.diagnostics()[0].secondary_labels()[0].message(),
+            "first declared here"
+        );
+    }
+
+    #[test]
     fn compile_check_reports_statement_scrap_definition_parse_errors() {
         let path = temporary_path("lace");
         fs::write(
@@ -1647,6 +1805,11 @@ mod tests {
         assert_eq!(parsed_scrap.definition_modules()[0].code_block_index(), 0);
         assert_eq!(
             parsed_function_name(parsed_scrap.definition_modules()[0].body()),
+            "helper"
+        );
+        assert_eq!(compiled.checked_modules().len(), 1);
+        assert_eq!(
+            compiled.checked_modules()[0].functions()[0].name(),
             "helper"
         );
     }
@@ -1809,6 +1972,37 @@ mod tests {
     }
 
     #[test]
+    fn compile_check_reports_statement_scrap_definition_semantic_errors() {
+        let path = temporary_path("lace");
+        fs::write(
+            &path,
+            "func main() -> Int32\n\
+             {\n\
+                 <<program body>>\n\
+             }\n\
+             <<program body>>=\n\
+                 return answer\n",
+        )
+        .unwrap();
+
+        let error = compile_source_files(vec![path.clone()], EmitKind::Check).unwrap_err();
+
+        fs::remove_file(&path).unwrap();
+
+        let CompileError::CheckSource {
+            source_name,
+            source,
+        } = error
+        else {
+            panic!("compile check should report semantic errors in statement scrap bodies")
+        };
+
+        assert_eq!(source_name, path.display().to_string());
+        assert_eq!(source.diagnostics().len(), 1);
+        assert_eq!(source.diagnostics()[0].message(), "unknown name `answer`");
+    }
+
+    #[test]
     fn compile_check_resolves_explicit_inputs_independently() {
         let defining_path = temporary_path("defining.lace");
         let missing_path = temporary_path("missing.lace");
@@ -1962,6 +2156,20 @@ mod tests {
         };
 
         assert!(return_statement.expression().is_some());
+        assert_eq!(compiled.checked_modules().len(), 1);
+        assert_eq!(compiled.checked_modules()[0].functions()[0].name(), "main");
+
+        let function = &compiled.checked_modules()[0].functions()[0];
+        let HIRStatement::ScrapReference(reference) = &function.body().statements()[0] else {
+            panic!("checked hello function body should preserve the statement scrap reference");
+        };
+
+        assert_eq!(reference.raw_name(), "program body");
+        assert_eq!(reference.definition_bodies().len(), 1);
+        assert!(matches!(
+            reference.definition_bodies()[0].statements()[0],
+            HIRStatement::Return(_)
+        ));
     }
 
     #[test]

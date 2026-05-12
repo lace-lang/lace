@@ -196,6 +196,7 @@ dependencies = [
  "lace-lex",
  "lace-literate",
  "lace-markdown",
+ "lace-sema",
  "lace-source",
  "lace-syntax",
 ]
