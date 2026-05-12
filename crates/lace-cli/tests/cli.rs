@@ -221,6 +221,33 @@ fn compile_llvm_ir_writes_output_path() {
     fs::remove_file(output_path).unwrap();
 }
 
+#[cfg(feature = "llvm")]
+#[test]
+fn compile_object_writes_output_path() {
+    let input_path = temporary_path("lace");
+    let output_path = temporary_path("o");
+    fs::write(&input_path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
+
+    lace()
+        .args([
+            "compile",
+            input_path.to_str().unwrap(),
+            "--emit",
+            "object",
+            "-o",
+            output_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout("")
+        .stderr("");
+
+    assert!(fs::metadata(&output_path).unwrap().len() > 0);
+
+    fs::remove_file(input_path).unwrap();
+    fs::remove_file(output_path).unwrap();
+}
+
 #[cfg(not(feature = "llvm"))]
 #[test]
 fn compile_llvm_ir_reports_unavailable_backend() {
@@ -234,6 +261,15 @@ fn compile_llvm_ir_reports_unavailable_backend() {
         .stderr(
             predicate::str::contains("requires an LLVM-enabled Lace build")
                 .and(predicate::str::contains("llvm")),
+        );
+
+    lace()
+        .args(["compile", path.to_str().unwrap(), "--emit", "object"])
+        .assert()
+        .failure()
+        .stderr(
+            predicate::str::contains("requires an LLVM-enabled Lace build")
+                .and(predicate::str::contains("object")),
         );
 
     fs::remove_file(path).unwrap();

@@ -34,7 +34,17 @@ pub fn emit_llvm_ir_module(module: &LIRModule) -> Result<String, LLVMCodegenErro
     emit_llvm_ir_modules(std::slice::from_ref(module))
 }
 
-/// Error returned when LLVM IR generation fails.
+/// Emits lowered modules as one native object file for the host target.
+pub fn emit_object_modules(modules: &[LIRModule]) -> Result<Vec<u8>, LLVMCodegenError> {
+    emit_object_modules_impl(modules)
+}
+
+/// Emits one lowered module as a native object file for the host target.
+pub fn emit_object_module(module: &LIRModule) -> Result<Vec<u8>, LLVMCodegenError> {
+    emit_object_modules(std::slice::from_ref(module))
+}
+
+/// Error returned when LLVM code generation fails.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LLVMCodegenError {
     message: String,
@@ -109,6 +119,16 @@ fn emit_llvm_ir_modules_impl(modules: &[LIRModule]) -> Result<String, LLVMCodege
     real_llvm::emit_llvm_ir_modules(modules)
 }
 
+#[cfg(not(feature = "llvm"))]
+fn emit_object_modules_impl(_modules: &[LIRModule]) -> Result<Vec<u8>, LLVMCodegenError> {
+    Err(LLVMCodegenError::backend_unavailable())
+}
+
+#[cfg(feature = "llvm")]
+fn emit_object_modules_impl(modules: &[LIRModule]) -> Result<Vec<u8>, LLVMCodegenError> {
+    real_llvm::emit_object_modules(modules)
+}
+
 #[cfg(feature = "llvm")]
 mod real_llvm {
     use std::collections::HashMap;
@@ -116,7 +136,11 @@ mod real_llvm {
     use inkwell::builder::Builder;
     use inkwell::context::Context;
     use inkwell::module::Module;
+    use inkwell::targets::{
+        CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine,
+    };
     use inkwell::values::{BasicValue, BasicValueEnum, FunctionValue};
+    use inkwell::OptimizationLevel;
 
     use super::*;
     use lace_ir::{
@@ -125,6 +149,38 @@ mod real_llvm {
     };
 
     pub(super) fn emit_llvm_ir_modules(modules: &[LIRModule]) -> Result<String, LLVMCodegenError> {
+        with_generated_module(modules, |llvm_module| {
+            verify_module(llvm_module)?;
+
+            Ok(llvm_module.print_to_string().to_string())
+        })
+    }
+
+    pub(super) fn emit_object_modules(modules: &[LIRModule]) -> Result<Vec<u8>, LLVMCodegenError> {
+        with_generated_module(modules, |llvm_module| {
+            let target_machine = host_target_machine()?;
+
+            llvm_module.set_triple(&target_machine.get_triple());
+            llvm_module.set_data_layout(&target_machine.get_target_data().get_data_layout());
+            verify_module(llvm_module)?;
+
+            let object = target_machine
+                .write_to_memory_buffer(llvm_module, FileType::Object)
+                .map_err(|message| {
+                    LLVMCodegenError::message(format!(
+                        "LLVM object emission failed: {}",
+                        message.to_string()
+                    ))
+                })?;
+
+            Ok(object.as_slice().to_vec())
+        })
+    }
+
+    fn with_generated_module<T>(
+        modules: &[LIRModule],
+        finish: impl FnOnce(&Module<'_>) -> Result<T, LLVMCodegenError>,
+    ) -> Result<T, LLVMCodegenError> {
         let context = Context::create();
         let llvm_module = context.create_module("lace");
         let builder = context.create_builder();
@@ -134,7 +190,48 @@ mod real_llvm {
             generator.emit_module(module);
         }
 
-        generator.finish()
+        generator.finish_generation()?;
+        finish(&llvm_module)
+    }
+
+    fn verify_module(module: &Module<'_>) -> Result<(), LLVMCodegenError> {
+        module.verify().map_err(|message| {
+            LLVMCodegenError::message(format!(
+                "LLVM module verification failed: {}",
+                message.to_string()
+            ))
+        })
+    }
+
+    fn host_target_machine() -> Result<TargetMachine, LLVMCodegenError> {
+        Target::initialize_native(&InitializationConfig::default()).map_err(|message| {
+            LLVMCodegenError::message(format!(
+                "failed to initialize native LLVM target: {message}"
+            ))
+        })?;
+
+        let target_triple = TargetMachine::get_default_triple();
+        let target = Target::from_triple(&target_triple).map_err(|message| {
+            LLVMCodegenError::message(format!(
+                "failed to find LLVM target for host triple: {}",
+                message.to_string()
+            ))
+        })?;
+        let cpu = TargetMachine::get_host_cpu_name().to_string();
+        let features = TargetMachine::get_host_cpu_features().to_string();
+
+        target
+            .create_target_machine(
+                &target_triple,
+                &cpu,
+                &features,
+                OptimizationLevel::None,
+                RelocMode::PIC,
+                CodeModel::Default,
+            )
+            .ok_or_else(|| {
+                LLVMCodegenError::message("failed to create LLVM target machine for host target")
+            })
     }
 
     struct LLVMIRGenerator<'ctx, 'backend> {
@@ -307,19 +404,12 @@ mod real_llvm {
             }
         }
 
-        fn finish(self) -> Result<String, LLVMCodegenError> {
+        fn finish_generation(self) -> Result<(), LLVMCodegenError> {
             if !self.diagnostics.is_empty() {
                 return Err(LLVMCodegenError::from_diagnostics(self.diagnostics));
             }
 
-            self.module.verify().map_err(|message| {
-                LLVMCodegenError::message(format!(
-                    "LLVM module verification failed: {}",
-                    message.to_string()
-                ))
-            })?;
-
-            Ok(self.module.print_to_string().to_string())
+            Ok(())
         }
     }
 }
@@ -338,6 +428,13 @@ mod tests {
             "LLVM backend is not available; rebuild with the `llvm` Cargo feature"
         );
         assert!(error.diagnostics().is_empty());
+
+        let error = emit_object_modules(&[]).expect_err("backend should be unavailable");
+
+        assert_eq!(
+            error.to_string(),
+            "LLVM backend is not available; rebuild with the `llvm` Cargo feature"
+        );
     }
 
     #[cfg(feature = "llvm")]
@@ -346,5 +443,13 @@ mod tests {
         let llvm_ir = emit_llvm_ir_modules(&[]).expect("empty module should emit");
 
         assert!(llvm_ir.contains("ModuleID = 'lace'"));
+    }
+
+    #[cfg(feature = "llvm")]
+    #[test]
+    fn llvm_feature_can_emit_an_empty_object_file() {
+        let object = emit_object_modules(&[]).expect("empty object should emit");
+
+        assert!(!object.is_empty());
     }
 }

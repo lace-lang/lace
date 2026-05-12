@@ -101,27 +101,40 @@ impl CompileCommand {
 
         match lace_driver::compile_source_files(inputs, emit.into()) {
             Ok(result) => {
-                let text_output = match emit {
-                    EmitKind::HIR => Some(result.hir_dump()),
-                    EmitKind::LIR => Some(
-                        result
-                            .lir_dump()
-                            .expect("LIR emit should produce lowered modules"),
-                    ),
-                    EmitKind::LLVMIR => Some(
-                        result
-                            .llvm_ir()
-                            .expect("LLVM IR emit should produce textual output")
-                            .to_owned(),
-                    ),
-                    EmitKind::Object | EmitKind::Executable => None,
-                };
+                match emit {
+                    EmitKind::HIR | EmitKind::LIR | EmitKind::LLVMIR => {
+                        let text_output = match emit {
+                            EmitKind::HIR => result.hir_dump(),
+                            EmitKind::LIR => result
+                                .lir_dump()
+                                .expect("LIR emit should produce lowered modules"),
+                            EmitKind::LLVMIR => result
+                                .llvm_ir()
+                                .expect("LLVM IR emit should produce textual output")
+                                .to_owned(),
+                            EmitKind::Object | EmitKind::Executable => unreachable!(),
+                        };
 
-                if let Some(text_output) = text_output {
-                    if let Err(error) = write_text_output(output.as_deref(), &text_output) {
-                        report_output_error(output.as_deref(), error);
-                        return ExitCode::FAILURE;
+                        if let Err(error) = write_text_output(output.as_deref(), &text_output) {
+                            report_output_error(output.as_deref(), error);
+                            return ExitCode::FAILURE;
+                        }
                     }
+                    EmitKind::Object => {
+                        let Some(output_path) = output.as_deref() else {
+                            eprintln!(
+                                "lace: --emit object requires -o <PATH> until default object paths are implemented"
+                            );
+                            return ExitCode::FAILURE;
+                        };
+                        let object = result.object().expect("object emit should produce bytes");
+
+                        if let Err(error) = fs::write(output_path, object) {
+                            report_output_error(Some(output_path), error);
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    EmitKind::Executable => unreachable!("driver rejects executable emit for now"),
                 }
 
                 ExitCode::SUCCESS

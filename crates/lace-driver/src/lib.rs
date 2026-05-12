@@ -49,6 +49,7 @@ pub struct CompileResult {
     checked_modules: Vec<HIRModule>,
     lowered_modules: Option<Vec<LIRModule>>,
     llvm_ir: Option<String>,
+    object: Option<Vec<u8>>,
 }
 
 impl CompileResult {
@@ -121,6 +122,11 @@ impl CompileResult {
     /// Returns generated LLVM IR when the requested emit stage produced it.
     pub fn llvm_ir(&self) -> Option<&str> {
         self.llvm_ir.as_deref()
+    }
+
+    /// Returns generated object-file bytes when the requested emit stage produced them.
+    pub fn object(&self) -> Option<&[u8]> {
+        self.object.as_deref()
     }
 }
 
@@ -679,6 +685,7 @@ where
     )?;
     let lowered_modules = lower_checked_modules(&source_manager, &inputs, emit, &checked_modules)?;
     let llvm_ir = generate_llvm_ir(&source_manager, &inputs, emit, lowered_modules.as_deref())?;
+    let object = generate_object(&source_manager, &inputs, emit, lowered_modules.as_deref())?;
     let compile_result = CompileResult {
         source_manager,
         inputs,
@@ -691,6 +698,7 @@ where
         checked_modules,
         lowered_modules,
         llvm_ir,
+        object,
     };
 
     Ok(compile_result)
@@ -699,7 +707,7 @@ where
 fn validate_emit_request(input_count: usize, emit: EmitKind) -> Result<(), CompileError> {
     match emit {
         EmitKind::HIR | EmitKind::LIR => Ok(()),
-        EmitKind::LLVMIR => {
+        EmitKind::LLVMIR | EmitKind::Object => {
             if !lace_codegen_llvm::llvm_backend_available() {
                 return Err(CompileError::BackendUnavailable { emit });
             }
@@ -710,7 +718,7 @@ fn validate_emit_request(input_count: usize, emit: EmitKind) -> Result<(), Compi
 
             Ok(())
         }
-        EmitKind::Object | EmitKind::Executable => {
+        EmitKind::Executable => {
             if !lace_codegen_llvm::llvm_backend_available() {
                 return Err(CompileError::BackendUnavailable { emit });
             }
@@ -1199,7 +1207,7 @@ fn lower_checked_modules(
     emit: EmitKind,
     checked_modules: &[HIRModule],
 ) -> Result<Option<Vec<LIRModule>>, CompileError> {
-    if !matches!(emit, EmitKind::LIR | EmitKind::LLVMIR) {
+    if !matches!(emit, EmitKind::LIR | EmitKind::LLVMIR | EmitKind::Object) {
         return Ok(None);
     }
 
@@ -1224,6 +1232,23 @@ fn generate_llvm_ir(
         .map_err(|source| llvm_compile_error(source_manager, inputs, source))?;
 
     Ok(Some(llvm_ir))
+}
+
+fn generate_object(
+    source_manager: &SourceManager,
+    inputs: &[CompileInput],
+    emit: EmitKind,
+    lowered_modules: Option<&[LIRModule]>,
+) -> Result<Option<Vec<u8>>, CompileError> {
+    if emit != EmitKind::Object {
+        return Ok(None);
+    }
+
+    let lowered_modules = lowered_modules.expect("object emit should lower modules first");
+    let object = lace_codegen_llvm::emit_object_modules(lowered_modules)
+        .map_err(|source| llvm_compile_error(source_manager, inputs, source))?;
+
+    Ok(Some(object))
 }
 
 fn semantic_compile_error(
@@ -1737,6 +1762,54 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "llvm")]
+    #[test]
+    fn compile_object_generates_bytes_for_one_source_file() {
+        let path = temporary_path("lace");
+        fs::write(&path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
+
+        let compiled = compile_source_files(vec![path.clone()], EmitKind::Object).unwrap();
+
+        fs::remove_file(&path).unwrap();
+
+        let object = compiled.object().expect("object emit should produce bytes");
+
+        assert_eq!(compiled.inputs().len(), 1);
+        assert!(compiled.lowered_modules().is_some());
+        assert!(!object.is_empty());
+        assert_eq!(compiled.llvm_ir(), None);
+    }
+
+    #[cfg(feature = "llvm")]
+    #[test]
+    fn compile_object_rejects_multiple_source_files() {
+        let first_path = temporary_path("first.lace");
+        let second_path = temporary_path("second.lace");
+        fs::write(&first_path, "func first() -> Int32\n{\n    return 0\n}\n").unwrap();
+        fs::write(&second_path, "func second() -> Int32\n{\n    return 0\n}\n").unwrap();
+
+        let error = compile_source_files(
+            vec![first_path.clone(), second_path.clone()],
+            EmitKind::Object,
+        )
+        .unwrap_err();
+
+        fs::remove_file(&first_path).unwrap();
+        fs::remove_file(&second_path).unwrap();
+
+        assert_eq!(
+            error.to_string(),
+            "emit kind `object` currently supports exactly one input source file, but 2 were provided"
+        );
+        assert!(matches!(
+            error,
+            CompileError::UnsupportedMultipleInputs {
+                emit: EmitKind::Object,
+                input_count: 2
+            }
+        ));
+    }
+
     #[test]
     fn compile_hir_loads_markdown_source_file_code_blocks() {
         let path = temporary_path(".lace.md");
@@ -1851,8 +1924,6 @@ mod tests {
 
         let error = compile_source_files(vec![path.clone()], EmitKind::LLVMIR).unwrap_err();
 
-        fs::remove_file(&path).unwrap();
-
         assert_eq!(
             error.to_string(),
             "emit kind `llvm-ir` requires an LLVM-enabled Lace build; rebuild with the `llvm` Cargo feature"
@@ -1863,28 +1934,21 @@ mod tests {
                 emit: EmitKind::LLVMIR
             }
         ));
-    }
-
-    #[cfg(feature = "llvm")]
-    #[test]
-    fn compile_reports_unimplemented_object_emit_kind() {
-        let path = temporary_path("lace");
-        fs::write(&path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
 
         let error = compile_source_files(vec![path.clone()], EmitKind::Object).unwrap_err();
 
-        fs::remove_file(&path).unwrap();
-
         assert_eq!(
             error.to_string(),
-            "emit kind `object` is not implemented yet"
+            "emit kind `object` requires an LLVM-enabled Lace build; rebuild with the `llvm` Cargo feature"
         );
         assert!(matches!(
             error,
-            CompileError::UnsupportedEmit {
+            CompileError::BackendUnavailable {
                 emit: EmitKind::Object
             }
         ));
+
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]
