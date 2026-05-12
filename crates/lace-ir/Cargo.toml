@@ -1,0 +1,17 @@
+[package]
+name = "lace-ir"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+description = "Lowered intermediate representation for the Lace compiler."
+publish = false
+
+[dependencies]
+lace-diagnostics = { path = "../lace-diagnostics" }
+lace-sema = { path = "../lace-sema" }
+lace-source = { path = "../lace-source" }
+
+[dev-dependencies]
+lace-lex = { path = "../lace-lex" }
+lace-literate = { path = "../lace-literate" }
+lace-syntax = { path = "../lace-syntax" }

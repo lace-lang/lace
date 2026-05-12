@@ -3,6 +3,7 @@ members = [
     "crates/lace-cli",
     "crates/lace-diagnostics",
     "crates/lace-driver",
+    "crates/lace-ir",
     "crates/lace-lex",
     "crates/lace-literate",
     "crates/lace-markdown",
