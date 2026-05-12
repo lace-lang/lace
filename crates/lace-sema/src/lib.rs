@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::error::Error;
-use std::fmt;
+use std::fmt::{self, Write};
 
 use lace_diagnostics::{
     format_diagnostic_display, Diagnostic, DiagnosticDisplay, DiagnosticFormatter, Label, Severity,
@@ -69,6 +69,28 @@ pub fn check_modules_with_scraps(
 ) -> Result<Vec<HIRModule>, SemanticError> {
     SemanticChecker::new(declaration_scrap_references, statement_scrap_references)
         .check_modules(modules)
+}
+
+/// Formats one HIR module as a simple debug tree.
+///
+/// The dump is intended for tests and early compiler debugging, not as a stable
+/// interchange format.
+pub fn dump_hir_module(module: &HIRModule) -> String {
+    dump_hir_modules(std::slice::from_ref(module))
+}
+
+/// Formats HIR modules as a simple debug tree.
+///
+/// The dump is intentionally compact and follows HIR structure rather than
+/// concrete syntax.
+pub fn dump_hir_modules(modules: &[HIRModule]) -> String {
+    let mut dumper = HIRTreeDumper::new();
+
+    for module in modules {
+        dumper.dump_module(module);
+    }
+
+    dumper.finish()
 }
 
 /// A parsed module chunk with its document-local code-block index.
@@ -778,6 +800,97 @@ enum IntermediateExpression {
     StringLiteral { span: Span },
 }
 
+struct HIRTreeDumper {
+    output: String,
+    indent: usize,
+}
+
+impl HIRTreeDumper {
+    fn new() -> Self {
+        Self {
+            output: String::new(),
+            indent: 0,
+        }
+    }
+
+    fn finish(self) -> String {
+        self.output
+    }
+
+    fn dump_module(&mut self, module: &HIRModule) {
+        self.line("module");
+        self.indented(|dumper| {
+            for function in module.functions() {
+                dumper.dump_function(function);
+            }
+        });
+    }
+
+    fn dump_function(&mut self, function: &HIRFunction) {
+        self.line(format_args!(
+            "function {} -> {}",
+            function.name(),
+            format_diagnostic_display(&function.return_type())
+        ));
+        self.indented(|dumper| dumper.dump_block(function.body()));
+    }
+
+    fn dump_block(&mut self, block: &HIRBlock) {
+        self.line("block");
+        self.indented(|dumper| {
+            for statement in block.statements() {
+                dumper.dump_statement(statement);
+            }
+        });
+    }
+
+    fn dump_statement(&mut self, statement: &HIRStatement) {
+        match statement {
+            HIRStatement::Return(statement) => self.dump_return_statement(statement),
+            HIRStatement::ScrapReference(statement) => self.dump_scrap_reference(statement),
+        }
+    }
+
+    fn dump_return_statement(&mut self, statement: &HIRReturnStatement) {
+        self.line("return");
+        self.indented(|dumper| dumper.dump_expression(statement.expression()));
+    }
+
+    fn dump_scrap_reference(&mut self, statement: &HIRStatementScrapReference) {
+        self.line(format_args!("statement scrap `{}`", statement.raw_name()));
+        self.indented(|dumper| {
+            for body in statement.definition_bodies() {
+                dumper.line("definition body");
+                dumper.indented(|dumper| dumper.dump_block(body));
+            }
+        });
+    }
+
+    fn dump_expression(&mut self, expression: &HIRExpression) {
+        match expression {
+            HIRExpression::IntegerLiteral(expression) => self.line(format_args!(
+                "integer {} : {}",
+                expression.text(),
+                format_diagnostic_display(&expression.type_id())
+            )),
+        }
+    }
+
+    fn indented(&mut self, write_nested: impl FnOnce(&mut Self)) {
+        self.indent += 1;
+        write_nested(self);
+        self.indent -= 1;
+    }
+
+    fn line(&mut self, line: impl fmt::Display) {
+        for _ in 0..self.indent {
+            self.output.push_str("  ");
+        }
+
+        writeln!(&mut self.output, "{line}").expect("writing to a string should not fail");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -888,6 +1001,17 @@ mod tests {
     }
 
     #[test]
+    fn dumps_direct_return_hir_tree() {
+        let module = parse_module("func main() -> Int32\n{\n    return 0\n}\n");
+        let hir_module = check_module(&module).expect("module should pass semantic analysis");
+
+        assert_eq!(
+            dump_hir_module(&hir_module),
+            "module\n  function main -> Int32\n    block\n      return\n        integer 0 : Int32\n"
+        );
+    }
+
+    #[test]
     fn declaration_scraps_contribute_checked_functions() {
         let parsed = parse_source_with_scraps(
             "<<module declarations>>\n\
@@ -948,6 +1072,30 @@ mod tests {
 
         assert_eq!(expression.text(), "0");
         assert_eq!(expression.type_id(), TypeID::INT32);
+    }
+
+    #[test]
+    fn dumps_statement_scrap_definition_bodies() {
+        let parsed = parse_source_with_scraps(
+            "func main() -> Int32\n\
+             {\n\
+                 <<program body>>\n\
+             }\n\
+             <<program body>>=\n\
+                 return 0\n",
+        );
+        let hir_module = check_module_with_scraps(
+            0,
+            &parsed.module,
+            &parsed.declaration_scraps,
+            &parsed.statement_scraps,
+        )
+        .expect("statement scrap definitions should pass semantic analysis");
+
+        assert_eq!(
+            dump_hir_module(&hir_module),
+            "module\n  function main -> Int32\n    block\n      statement scrap `program body`\n        definition body\n          block\n            return\n              integer 0 : Int32\n"
+        );
     }
 
     fn parse_module(text: &str) -> ModuleSyntax {
