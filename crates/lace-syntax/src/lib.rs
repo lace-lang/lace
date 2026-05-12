@@ -582,6 +582,22 @@ impl ParseError {
     pub fn diagnostic(&self) -> &Diagnostic {
         &self.diagnostic
     }
+
+    fn with_secondary_label(self, label: Label) -> Self {
+        let diagnostic = *self.diagnostic;
+
+        Self {
+            diagnostic: Box::new(diagnostic.with_secondary_label(label)),
+        }
+    }
+
+    fn with_note(self, note: impl Into<String>) -> Self {
+        let diagnostic = *self.diagnostic;
+
+        Self {
+            diagnostic: Box::new(diagnostic.with_note(note)),
+        }
+    }
 }
 
 impl fmt::Display for ParseError {
@@ -652,7 +668,20 @@ pub fn parse_resolved_declaration_scrap_reference(
                     definition.span(),
                 )
             })?;
-        let body = parse_module_chunk(lexed_code_block, definition.body())?;
+        let body = parse_module_chunk(lexed_code_block, definition.body()).map_err(|source| {
+            source
+                .with_secondary_label(Label::new(
+                    reference.span(),
+                    format!(
+                        "scrap reference `{}` is parsed as declarations here",
+                        reference.raw_name()
+                    ),
+                ))
+                .with_note(format!(
+                    "while parsing definition of declaration scrap `{}`",
+                    definition.raw_name()
+                ))
+        })?;
 
         definition_modules.push(ParsedScrapDefinitionModule {
             code_block_index: definition.code_block_index(),
@@ -706,7 +735,21 @@ pub fn parse_resolved_statement_scrap_reference(
                     definition.span(),
                 )
             })?;
-        let body = parse_statement_sequence(lexed_code_block, definition.body())?;
+        let body =
+            parse_statement_sequence(lexed_code_block, definition.body()).map_err(|source| {
+                source
+                    .with_secondary_label(Label::new(
+                        reference.reference().span(),
+                        format!(
+                            "scrap reference `{}` is parsed as statements here",
+                            reference.reference().raw_name()
+                        ),
+                    ))
+                    .with_note(format!(
+                        "while parsing definition of statement scrap `{}`",
+                        definition.raw_name()
+                    ))
+            })?;
 
         definition_bodies.push(ParsedScrapDefinitionBody {
             code_block_index: definition.code_block_index(),
@@ -1677,6 +1720,14 @@ mod tests {
             diagnostic.primary().message(),
             "this token cannot start a statement"
         );
+        assert_eq!(diagnostic.secondary_labels().len(), 1);
+        assert_eq!(
+            diagnostic.secondary_labels()[0].message(),
+            "scrap reference `program body` is parsed as statements here"
+        );
+        assert!(diagnostic.notes().iter().any(|note| {
+            note.message() == "while parsing definition of statement scrap `program body`"
+        }));
     }
 
     #[test]
@@ -1738,6 +1789,14 @@ mod tests {
             diagnostic.primary().message(),
             "this token cannot start a declaration"
         );
+        assert_eq!(diagnostic.secondary_labels().len(), 1);
+        assert_eq!(
+            diagnostic.secondary_labels()[0].message(),
+            "scrap reference `module declarations` is parsed as declarations here"
+        );
+        assert!(diagnostic.notes().iter().any(|note| {
+            note.message() == "while parsing definition of declaration scrap `module declarations`"
+        }));
     }
 
     #[test]
