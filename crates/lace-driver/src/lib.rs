@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 use lace_codegen_llvm::LLVMCodegenError;
 use lace_ir::{LIRModule, LoweringError};
 use lace_lex::{LexError, LexedCodeBlock};
+use lace_link::LinkError;
 use lace_literate::{CodeBlockChunks, DocumentCodeBlock, ResolvedScrapGraph, ScrapResolutionError};
 use lace_markdown::MarkdownParseError;
-use lace_sema::{HIRModule, ModuleSyntaxInput, SemanticError};
+use lace_sema::{HIRModule, ModuleSyntaxInput, SemanticError, TypeID};
 use lace_source::{BytePosition, SourceID, SourceManager, Span};
 use lace_syntax::{
     DeclarationSyntax, ModuleSyntax, ParseError, ParsedDeclarationScrapReference,
@@ -50,6 +51,7 @@ pub struct CompileResult {
     lowered_modules: Option<Vec<LIRModule>>,
     llvm_ir: Option<String>,
     object: Option<Vec<u8>>,
+    executable_path: Option<PathBuf>,
 }
 
 impl CompileResult {
@@ -127,6 +129,48 @@ impl CompileResult {
     /// Returns generated object-file bytes when the requested emit stage produced them.
     pub fn object(&self) -> Option<&[u8]> {
         self.object.as_deref()
+    }
+
+    /// Returns the linked executable path when the requested emit stage produced one.
+    pub fn executable_path(&self) -> Option<&Path> {
+        self.executable_path.as_deref()
+    }
+}
+
+/// Options that shape one `lace compile` driver invocation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompileOptions {
+    emit: EmitKind,
+    output_path: Option<PathBuf>,
+}
+
+impl CompileOptions {
+    /// Creates compile options for the requested output stage.
+    pub fn new(emit: EmitKind) -> Self {
+        Self {
+            emit,
+            output_path: None,
+        }
+    }
+
+    /// Sets the output path for driver-owned build products.
+    ///
+    /// Textual intermediate dumps and object-file writes are currently handled
+    /// by the CLI layer. Executable linking needs the path in the driver
+    /// because the linker must receive it directly.
+    pub fn with_output_path(mut self, output_path: impl Into<PathBuf>) -> Self {
+        self.output_path = Some(output_path.into());
+        self
+    }
+
+    /// Returns the requested compiler output stage.
+    pub fn emit(&self) -> EmitKind {
+        self.emit
+    }
+
+    /// Returns the requested output path, if one was supplied.
+    pub fn output_path(&self) -> Option<&Path> {
+        self.output_path.as_deref()
     }
 }
 
@@ -477,10 +521,12 @@ pub enum CompileError {
     NoInputs,
     /// The requested backend is not enabled in this build.
     BackendUnavailable { emit: EmitKind },
+    /// The requested emit stage requires an output path owned by the driver.
+    MissingOutput { emit: EmitKind },
     /// The requested emit stage only supports one source-file input for now.
     UnsupportedMultipleInputs { emit: EmitKind, input_count: usize },
-    /// The requested emit stage has not been implemented yet.
-    UnsupportedEmit { emit: EmitKind },
+    /// Executable linking requires a supported entry point function.
+    MissingExecutableEntryPoint,
     /// An input source file could not be loaded.
     LoadSource { source: LoadSourceError },
     /// A loaded code chunk could not be lexed.
@@ -508,11 +554,17 @@ pub enum CompileError {
         source_name: String,
         source: LoweringError,
     },
-    /// Lowered IR could not be emitted as LLVM IR.
+    /// Lowered IR could not be emitted by the LLVM backend.
     GenerateLLVM {
         source_name: String,
         source: LLVMCodegenError,
     },
+    /// A temporary directory for linker inputs could not be created.
+    CreateTemporaryObjectDirectory { source: io::Error },
+    /// The temporary object file used for linking could not be written.
+    WriteTemporaryObject { path: PathBuf, source: io::Error },
+    /// The host linker driver failed to produce an executable.
+    LinkExecutable { source: LinkError },
 }
 
 impl fmt::Display for CompileError {
@@ -526,6 +578,13 @@ impl fmt::Display for CompileError {
                     emit.name()
                 )
             }
+            CompileError::MissingOutput { emit } => {
+                write!(
+                    formatter,
+                    "emit kind `{}` requires an output path",
+                    emit.name()
+                )
+            }
             CompileError::UnsupportedMultipleInputs { emit, input_count } => {
                 write!(
                     formatter,
@@ -533,11 +592,10 @@ impl fmt::Display for CompileError {
                     emit.name()
                 )
             }
-            CompileError::UnsupportedEmit { emit } => {
+            CompileError::MissingExecutableEntryPoint => {
                 write!(
                     formatter,
-                    "emit kind `{}` is not implemented yet",
-                    emit.name()
+                    "emit kind `executable` requires entry point `main() -> Int32`"
                 )
             }
             CompileError::LoadSource { source } => write!(formatter, "{source}"),
@@ -580,8 +638,24 @@ impl fmt::Display for CompileError {
             } => {
                 write!(
                     formatter,
-                    "failed to generate LLVM IR for {source_name}: {source}"
+                    "failed to generate LLVM output for {source_name}: {source}"
                 )
+            }
+            CompileError::CreateTemporaryObjectDirectory { source } => {
+                write!(
+                    formatter,
+                    "failed to create temporary object directory: {source}"
+                )
+            }
+            CompileError::WriteTemporaryObject { path, source } => {
+                write!(
+                    formatter,
+                    "failed to write temporary object {}: {source}",
+                    path.display()
+                )
+            }
+            CompileError::LinkExecutable { source } => {
+                write!(formatter, "failed to link executable: {source}")
             }
         }
     }
@@ -597,10 +671,14 @@ impl Error for CompileError {
             CompileError::CheckSource { source, .. } => Some(source),
             CompileError::LowerSource { source, .. } => Some(source),
             CompileError::GenerateLLVM { source, .. } => Some(source),
+            CompileError::CreateTemporaryObjectDirectory { source } => Some(source),
+            CompileError::WriteTemporaryObject { source, .. } => Some(source),
+            CompileError::LinkExecutable { source } => Some(source),
             CompileError::NoInputs
             | CompileError::BackendUnavailable { .. }
+            | CompileError::MissingOutput { .. }
             | CompileError::UnsupportedMultipleInputs { .. }
-            | CompileError::UnsupportedEmit { .. } => None,
+            | CompileError::MissingExecutableEntryPoint => None,
         }
     }
 }
@@ -639,16 +717,29 @@ where
     I: IntoIterator<Item = P>,
     P: AsRef<Path>,
 {
+    compile_source_files_with_options(input_paths, CompileOptions::new(emit))
+}
+
+/// Compiles explicit source-file inputs with the given driver options.
+pub fn compile_source_files_with_options<I, P>(
+    input_paths: I,
+    options: CompileOptions,
+) -> Result<CompileResult, CompileError>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
     let input_paths = input_paths
         .into_iter()
         .map(|path| path.as_ref().to_path_buf())
         .collect::<Vec<_>>();
+    let emit = options.emit();
 
     if input_paths.is_empty() {
         return Err(CompileError::NoInputs);
     }
 
-    validate_emit_request(input_paths.len(), emit)?;
+    validate_emit_request(input_paths.len(), &options)?;
 
     let mut source_manager = SourceManager::new();
     let mut inputs = Vec::with_capacity(input_paths.len());
@@ -683,9 +774,16 @@ where
         &parsed_module_chunks,
         &parsed_scrap_references,
     )?;
+    validate_executable_entry_point(emit, &checked_modules)?;
     let lowered_modules = lower_checked_modules(&source_manager, &inputs, emit, &checked_modules)?;
     let llvm_ir = generate_llvm_ir(&source_manager, &inputs, emit, lowered_modules.as_deref())?;
     let object = generate_object(&source_manager, &inputs, emit, lowered_modules.as_deref())?;
+    let executable_path = link_executable(emit, object.as_deref(), options.output_path())?;
+    let object = if emit == EmitKind::Object {
+        object
+    } else {
+        None
+    };
     let compile_result = CompileResult {
         source_manager,
         inputs,
@@ -699,12 +797,15 @@ where
         lowered_modules,
         llvm_ir,
         object,
+        executable_path,
     };
 
     Ok(compile_result)
 }
 
-fn validate_emit_request(input_count: usize, emit: EmitKind) -> Result<(), CompileError> {
+fn validate_emit_request(input_count: usize, options: &CompileOptions) -> Result<(), CompileError> {
+    let emit = options.emit();
+
     match emit {
         EmitKind::HIR | EmitKind::LIR => Ok(()),
         EmitKind::LLVMIR | EmitKind::Object => {
@@ -719,11 +820,19 @@ fn validate_emit_request(input_count: usize, emit: EmitKind) -> Result<(), Compi
             Ok(())
         }
         EmitKind::Executable => {
+            if options.output_path().is_none() {
+                return Err(CompileError::MissingOutput { emit });
+            }
+
             if !lace_codegen_llvm::llvm_backend_available() {
                 return Err(CompileError::BackendUnavailable { emit });
             }
 
-            Err(CompileError::UnsupportedEmit { emit })
+            if input_count > 1 {
+                return Err(CompileError::UnsupportedMultipleInputs { emit, input_count });
+            }
+
+            Ok(())
         }
     }
 }
@@ -1207,7 +1316,10 @@ fn lower_checked_modules(
     emit: EmitKind,
     checked_modules: &[HIRModule],
 ) -> Result<Option<Vec<LIRModule>>, CompileError> {
-    if !matches!(emit, EmitKind::LIR | EmitKind::LLVMIR | EmitKind::Object) {
+    if !matches!(
+        emit,
+        EmitKind::LIR | EmitKind::LLVMIR | EmitKind::Object | EmitKind::Executable
+    ) {
         return Ok(None);
     }
 
@@ -1240,7 +1352,7 @@ fn generate_object(
     emit: EmitKind,
     lowered_modules: Option<&[LIRModule]>,
 ) -> Result<Option<Vec<u8>>, CompileError> {
-    if emit != EmitKind::Object {
+    if !matches!(emit, EmitKind::Object | EmitKind::Executable) {
         return Ok(None);
     }
 
@@ -1249,6 +1361,54 @@ fn generate_object(
         .map_err(|source| llvm_compile_error(source_manager, inputs, source))?;
 
     Ok(Some(object))
+}
+
+fn validate_executable_entry_point(
+    emit: EmitKind,
+    checked_modules: &[HIRModule],
+) -> Result<(), CompileError> {
+    if emit != EmitKind::Executable {
+        return Ok(());
+    }
+
+    let has_entry_point = checked_modules
+        .iter()
+        .flat_map(HIRModule::functions)
+        .any(|function| function.name() == "main" && function.return_type() == TypeID::INT32);
+
+    if has_entry_point {
+        Ok(())
+    } else {
+        Err(CompileError::MissingExecutableEntryPoint)
+    }
+}
+
+fn link_executable(
+    emit: EmitKind,
+    object: Option<&[u8]>,
+    output_path: Option<&Path>,
+) -> Result<Option<PathBuf>, CompileError> {
+    if emit != EmitKind::Executable {
+        return Ok(None);
+    }
+
+    let object = object.expect("executable emit should generate a temporary object first");
+    let output_path = output_path.expect("executable emit should require an output path");
+    let temporary_directory = tempfile::tempdir()
+        .map_err(|source| CompileError::CreateTemporaryObjectDirectory { source })?;
+    let object_path = temporary_directory.path().join("input.o");
+
+    fs::write(&object_path, object).map_err(|source| CompileError::WriteTemporaryObject {
+        path: object_path.clone(),
+        source,
+    })?;
+
+    let request = lace_link::LinkExecutableRequest::new(output_path).with_object_path(&object_path);
+
+    lace_link::link_executable(&request)
+        .map_err(|source| CompileError::LinkExecutable { source })?;
+
+    Ok(Some(output_path.to_path_buf()))
 }
 
 fn semantic_compile_error(
@@ -1811,6 +1971,104 @@ mod tests {
     }
 
     #[test]
+    fn compile_executable_requires_output_path() {
+        let path = temporary_path("lace");
+        fs::write(&path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
+
+        let error = compile_source_files(vec![path.clone()], EmitKind::Executable).unwrap_err();
+
+        fs::remove_file(&path).unwrap();
+
+        assert_eq!(
+            error.to_string(),
+            "emit kind `executable` requires an output path"
+        );
+        assert!(matches!(
+            error,
+            CompileError::MissingOutput {
+                emit: EmitKind::Executable
+            }
+        ));
+    }
+
+    #[cfg(feature = "llvm")]
+    #[test]
+    fn compile_executable_rejects_multiple_source_files() {
+        let first_path = temporary_path("first.lace");
+        let second_path = temporary_path("second.lace");
+        let output_path = temporary_path("executable");
+        fs::write(&first_path, "func first() -> Int32\n{\n    return 0\n}\n").unwrap();
+        fs::write(&second_path, "func second() -> Int32\n{\n    return 0\n}\n").unwrap();
+
+        let error = compile_source_files_with_options(
+            vec![first_path.clone(), second_path.clone()],
+            CompileOptions::new(EmitKind::Executable).with_output_path(output_path.clone()),
+        )
+        .unwrap_err();
+
+        fs::remove_file(&first_path).unwrap();
+        fs::remove_file(&second_path).unwrap();
+
+        assert_eq!(
+            error.to_string(),
+            "emit kind `executable` currently supports exactly one input source file, but 2 were provided"
+        );
+        assert!(matches!(
+            error,
+            CompileError::UnsupportedMultipleInputs {
+                emit: EmitKind::Executable,
+                input_count: 2
+            }
+        ));
+        assert!(!output_path.exists());
+    }
+
+    #[cfg(feature = "llvm")]
+    #[test]
+    fn compile_executable_requires_main_entry_point() {
+        let path = temporary_path("lace");
+        let output_path = temporary_path("executable");
+        fs::write(&path, "func helper() -> Int32\n{\n    return 0\n}\n").unwrap();
+
+        let error = compile_source_files_with_options(
+            vec![path.clone()],
+            CompileOptions::new(EmitKind::Executable).with_output_path(output_path.clone()),
+        )
+        .unwrap_err();
+
+        fs::remove_file(&path).unwrap();
+
+        assert_eq!(
+            error.to_string(),
+            "emit kind `executable` requires entry point `main() -> Int32`"
+        );
+        assert!(matches!(error, CompileError::MissingExecutableEntryPoint));
+        assert!(!output_path.exists());
+    }
+
+    #[cfg(feature = "llvm")]
+    #[test]
+    fn compile_executable_links_hello_fixture() {
+        let source_path = workspace_path("examples/hello/src/hello/hello.lace.md");
+        let output_path = temporary_path("executable");
+
+        let compiled = compile_source_files_with_options(
+            vec![source_path],
+            CompileOptions::new(EmitKind::Executable).with_output_path(output_path.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(compiled.executable_path(), Some(output_path.as_path()));
+
+        let status = std::process::Command::new(&output_path).status().unwrap();
+
+        fs::remove_file(&output_path).unwrap();
+
+        assert!(status.success());
+        assert_eq!(status.code(), Some(0));
+    }
+
+    #[test]
     fn compile_hir_loads_markdown_source_file_code_blocks() {
         let path = temporary_path(".lace.md");
         fs::write(
@@ -1947,6 +2205,25 @@ mod tests {
                 emit: EmitKind::Object
             }
         ));
+
+        let output_path = temporary_path("executable");
+        let error = compile_source_files_with_options(
+            vec![path.clone()],
+            CompileOptions::new(EmitKind::Executable).with_output_path(output_path.clone()),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "emit kind `executable` requires an LLVM-enabled Lace build; rebuild with the `llvm` Cargo feature"
+        );
+        assert!(matches!(
+            error,
+            CompileError::BackendUnavailable {
+                emit: EmitKind::Executable
+            }
+        ));
+        assert!(!output_path.exists());
 
         fs::remove_file(&path).unwrap();
     }

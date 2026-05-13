@@ -14,8 +14,10 @@ llvm = ["lace-codegen-llvm/llvm"]
 lace-codegen-llvm = { path = "../lace-codegen-llvm", default-features = false }
 lace-ir = { path = "../lace-ir" }
 lace-lex = { path = "../lace-lex" }
+lace-link = { path = "../lace-link" }
 lace-literate = { path = "../lace-literate" }
 lace-markdown = { path = "../lace-markdown" }
 lace-sema = { path = "../lace-sema" }
 lace-source = { path = "../lace-source" }
 lace-syntax = { path = "../lace-syntax" }
+tempfile = "3.10"

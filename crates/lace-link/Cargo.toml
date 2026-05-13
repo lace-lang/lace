@@ -1,0 +1,9 @@
+[package]
+name = "lace-link"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+description = "Host linker-driver invocation for the Lace toolchain."
+publish = false
+
+[dependencies]

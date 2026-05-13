@@ -98,8 +98,18 @@ impl CompileCommand {
             diagnostic_format,
         } = self;
         let _reserved_options = diagnostic_format;
+        let driver_options = match emit {
+            EmitKind::Executable => match output.as_ref() {
+                Some(output_path) => lace_driver::CompileOptions::new(emit.into())
+                    .with_output_path(output_path.clone()),
+                None => lace_driver::CompileOptions::new(emit.into()),
+            },
+            EmitKind::HIR | EmitKind::LIR | EmitKind::LLVMIR | EmitKind::Object => {
+                lace_driver::CompileOptions::new(emit.into())
+            }
+        };
 
-        match lace_driver::compile_source_files(inputs, emit.into()) {
+        match lace_driver::compile_source_files_with_options(inputs, driver_options) {
             Ok(result) => {
                 match emit {
                     EmitKind::HIR | EmitKind::LIR | EmitKind::LLVMIR => {
@@ -134,7 +144,9 @@ impl CompileCommand {
                             return ExitCode::FAILURE;
                         }
                     }
-                    EmitKind::Executable => unreachable!("driver rejects executable emit for now"),
+                    EmitKind::Executable => {
+                        debug_assert!(result.executable_path().is_some());
+                    }
                 }
 
                 ExitCode::SUCCESS

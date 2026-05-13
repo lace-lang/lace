@@ -248,6 +248,45 @@ fn compile_object_writes_output_path() {
     fs::remove_file(output_path).unwrap();
 }
 
+#[test]
+fn compile_executable_requires_output_path() {
+    lace()
+        .args(["compile", "input.lace", "--emit", "executable"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "emit kind `executable` requires an output path",
+        ));
+}
+
+#[cfg(feature = "llvm")]
+#[test]
+fn compile_executable_writes_runnable_binary() {
+    let input_path = workspace_path("examples/hello/src/hello/hello.lace.md");
+    let output_path = temporary_path("executable");
+
+    lace()
+        .args([
+            "compile",
+            input_path.to_str().unwrap(),
+            "--emit",
+            "executable",
+            "-o",
+            output_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout("")
+        .stderr("");
+
+    let status = std::process::Command::new(&output_path).status().unwrap();
+
+    fs::remove_file(output_path).unwrap();
+
+    assert!(status.success());
+    assert_eq!(status.code(), Some(0));
+}
+
 #[cfg(not(feature = "llvm"))]
 #[test]
 fn compile_llvm_ir_reports_unavailable_backend() {
@@ -271,6 +310,26 @@ fn compile_llvm_ir_reports_unavailable_backend() {
             predicate::str::contains("requires an LLVM-enabled Lace build")
                 .and(predicate::str::contains("object")),
         );
+
+    let output_path = temporary_path("executable");
+
+    lace()
+        .args([
+            "compile",
+            path.to_str().unwrap(),
+            "--emit",
+            "executable",
+            "-o",
+            output_path.to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stderr(
+            predicate::str::contains("requires an LLVM-enabled Lace build")
+                .and(predicate::str::contains("executable")),
+        );
+
+    assert!(!output_path.exists());
 
     fs::remove_file(path).unwrap();
 }
@@ -324,4 +383,11 @@ fn temporary_path(extension: &str) -> PathBuf {
     };
 
     std::env::temp_dir().join(file_name)
+}
+
+#[cfg(feature = "llvm")]
+fn workspace_path(relative_path: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(relative_path)
 }
