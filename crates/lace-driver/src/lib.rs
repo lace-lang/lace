@@ -1374,7 +1374,11 @@ fn validate_executable_entry_point(
     let has_entry_point = checked_modules
         .iter()
         .flat_map(HIRModule::functions)
-        .any(|function| function.name() == "main" && function.return_type() == TypeID::INT32);
+        .any(|function| {
+            function.name() == "main"
+                && function.parameters().is_empty()
+                && function.return_type() == TypeID::INT32
+        });
 
     if has_entry_point {
         Ok(())
@@ -1894,6 +1898,28 @@ mod tests {
 
     #[cfg(feature = "llvm")]
     #[test]
+    fn compile_llvm_ir_preserves_function_parameters() {
+        let path = temporary_path("lace");
+        fs::write(
+            &path,
+            "func ignored(value: Int32) -> Int32\n{\n    return 0\n}\n",
+        )
+        .unwrap();
+
+        let compiled = compile_source_files(vec![path.clone()], EmitKind::LLVMIR).unwrap();
+
+        fs::remove_file(&path).unwrap();
+
+        let llvm_ir = compiled
+            .llvm_ir()
+            .expect("LLVM IR emit should produce textual output");
+
+        assert!(llvm_ir.contains("define i32 @ignored(i32 %value)"));
+        assert!(llvm_ir.contains("ret i32 0"));
+    }
+
+    #[cfg(feature = "llvm")]
+    #[test]
     fn compile_llvm_ir_rejects_multiple_source_files() {
         let first_path = temporary_path("first.lace");
         let second_path = temporary_path("second.lace");
@@ -2029,6 +2055,33 @@ mod tests {
         let path = temporary_path("lace");
         let output_path = temporary_path("executable");
         fs::write(&path, "func helper() -> Int32\n{\n    return 0\n}\n").unwrap();
+
+        let error = compile_source_files_with_options(
+            vec![path.clone()],
+            CompileOptions::new(EmitKind::Executable).with_output_path(output_path.clone()),
+        )
+        .unwrap_err();
+
+        fs::remove_file(&path).unwrap();
+
+        assert_eq!(
+            error.to_string(),
+            "emit kind `executable` requires entry point `main() -> Int32`"
+        );
+        assert!(matches!(error, CompileError::MissingExecutableEntryPoint));
+        assert!(!output_path.exists());
+    }
+
+    #[cfg(feature = "llvm")]
+    #[test]
+    fn compile_executable_requires_parameterless_main_entry_point() {
+        let path = temporary_path("lace");
+        let output_path = temporary_path("executable");
+        fs::write(
+            &path,
+            "func main(value: Int32) -> Int32\n{\n    return 0\n}\n",
+        )
+        .unwrap();
 
         let error = compile_source_files_with_options(
             vec![path.clone()],

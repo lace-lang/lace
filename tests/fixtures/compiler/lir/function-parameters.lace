@@ -1,0 +1,12 @@
+// RUN: %{lace} compile %s --emit lir | %{filecheck} %s
+
+func ignored(value: Int32) -> Int32
+{
+    return 0
+}
+
+// CHECK-LABEL: module
+// CHECK-NEXT: function ignored(value: Int32) -> Int32
+// CHECK-NEXT: block entry
+// CHECK-NEXT: %0 = integer 0 : Int32
+// CHECK-NEXT: return %0

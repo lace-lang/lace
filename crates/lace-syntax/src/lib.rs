@@ -124,6 +124,8 @@ impl FunctionDeclarationSyntax {
 pub struct ParameterListSyntax {
     span: Span,
     left_parenthesis: SyntaxToken,
+    parameters: Vec<ParameterSyntax>,
+    comma_tokens: Vec<SyntaxToken>,
     right_parenthesis: SyntaxToken,
 }
 
@@ -138,9 +140,50 @@ impl ParameterListSyntax {
         &self.left_parenthesis
     }
 
+    /// Returns positional parameters in source order.
+    pub fn parameters(&self) -> &[ParameterSyntax] {
+        &self.parameters
+    }
+
+    /// Returns comma separators between parameters in source order.
+    pub fn comma_tokens(&self) -> &[SyntaxToken] {
+        &self.comma_tokens
+    }
+
     /// Returns the closing parenthesis.
     pub fn right_parenthesis(&self) -> &SyntaxToken {
         &self.right_parenthesis
+    }
+}
+
+/// Concrete syntax for a simple positional function parameter.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParameterSyntax {
+    span: Span,
+    name: SyntaxToken,
+    colon: SyntaxToken,
+    type_name: NamedTypeSyntax,
+}
+
+impl ParameterSyntax {
+    /// Returns the source span covered by this parameter.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the internal parameter name.
+    pub fn name(&self) -> &SyntaxToken {
+        &self.name
+    }
+
+    /// Returns the separating colon token.
+    pub fn colon(&self) -> &SyntaxToken {
+        &self.colon
+    }
+
+    /// Returns the written parameter type.
+    pub fn type_name(&self) -> &NamedTypeSyntax {
+        &self.type_name
     }
 }
 
@@ -932,12 +975,19 @@ impl<'code> Parser<'code> {
     fn parse_parameter_list(&mut self) -> Result<ParameterListSyntax, ParseError> {
         let left_parenthesis =
             self.expect_token_kind(TokenKind::LeftParenthesis, "opening parameter parenthesis")?;
+        let mut parameters = Vec::new();
+        let mut comma_tokens = Vec::new();
 
         if self.current_token_kind() != Some(&TokenKind::RightParenthesis) {
-            return Err(self.error_at_current(
-                "function parameters are not implemented yet",
-                "expected `)` for an empty parameter list",
-            ));
+            loop {
+                parameters.push(self.parse_parameter()?);
+
+                if self.current_token_kind() != Some(&TokenKind::Comma) {
+                    break;
+                }
+
+                comma_tokens.push(self.expect_token_kind(TokenKind::Comma, "parameter comma")?);
+            }
         }
 
         let right_parenthesis =
@@ -947,7 +997,23 @@ impl<'code> Parser<'code> {
         Ok(ParameterListSyntax {
             span,
             left_parenthesis,
+            parameters,
+            comma_tokens,
             right_parenthesis,
+        })
+    }
+
+    fn parse_parameter(&mut self) -> Result<ParameterSyntax, ParseError> {
+        let name = self.expect_token_kind(TokenKind::Identifier, "parameter name")?;
+        let colon = self.expect_token_kind(TokenKind::Colon, "`:` after parameter name")?;
+        let type_name = self.parse_named_type()?;
+        let span = span_between(name.span(), type_name.span());
+
+        Ok(ParameterSyntax {
+            span,
+            name,
+            colon,
+            type_name,
         })
     }
 
@@ -1465,6 +1531,8 @@ mod tests {
         assert_eq!(function.func_token().text(), "func");
         assert_eq!(function.name().text(), "main");
         assert_eq!(function.parameters().left_parenthesis().text(), "(");
+        assert!(function.parameters().parameters().is_empty());
+        assert!(function.parameters().comma_tokens().is_empty());
         assert_eq!(function.parameters().right_parenthesis().text(), ")");
         assert_eq!(
             function.return_type().unwrap().type_name().name().text(),
@@ -1835,18 +1903,34 @@ mod tests {
     }
 
     #[test]
-    fn rejects_nonempty_parameter_lists_until_parameter_syntax_lands() {
-        let error = parse_source("func main(value: Int32) {}\n").unwrap_err();
-        let diagnostic = error.diagnostic();
+    fn parses_simple_function_parameters() {
+        let module = parse_source(
+            "func add(left: Int32, right: Int32) -> Int32\n\
+             {\n\
+                 return 0\n\
+             }\n",
+        )
+        .unwrap();
 
-        assert_eq!(
-            diagnostic.message(),
-            "function parameters are not implemented yet"
-        );
-        assert_eq!(
-            diagnostic.primary().message(),
-            "expected `)` for an empty parameter list"
-        );
+        let DeclarationSyntax::Function(function) = &module.declarations()[0] else {
+            panic!("module declaration should be a function");
+        };
+
+        let parameters = function.parameters();
+
+        assert_eq!(parameters.parameters().len(), 2);
+        assert_eq!(parameters.comma_tokens().len(), 1);
+        assert_eq!(parameters.comma_tokens()[0].text(), ",");
+
+        let left = &parameters.parameters()[0];
+        let right = &parameters.parameters()[1];
+
+        assert_eq!(left.name().text(), "left");
+        assert_eq!(left.colon().text(), ":");
+        assert_eq!(left.type_name().name().text(), "Int32");
+        assert_eq!(right.name().text(), "right");
+        assert_eq!(right.colon().text(), ":");
+        assert_eq!(right.type_name().name().text(), "Int32");
     }
 
     #[test]

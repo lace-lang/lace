@@ -10,7 +10,7 @@ use lace_diagnostics::{
     format_diagnostic_display, Diagnostic, DiagnosticDisplay, DiagnosticFormatter, Label, Severity,
 };
 use lace_sema::{
-    HIRBlock, HIRExpression, HIRFunction, HIRIntegerLiteralExpression, HIRModule,
+    HIRBlock, HIRExpression, HIRFunction, HIRIntegerLiteralExpression, HIRModule, HIRParameter,
     HIRReturnStatement, HIRStatement, HIRStatementScrapReference, TypeID,
 };
 use lace_source::Span;
@@ -78,6 +78,7 @@ impl LIRModule {
 pub struct LIRFunction {
     span: Span,
     name: String,
+    parameters: Vec<LIRParameter>,
     return_type: LIRType,
     blocks: Vec<LIRBlock>,
 }
@@ -93,6 +94,11 @@ impl LIRFunction {
         &self.name
     }
 
+    /// Returns lowered positional parameters in declaration order.
+    pub fn parameters(&self) -> &[LIRParameter] {
+        &self.parameters
+    }
+
     /// Returns the lowered function result type.
     pub fn return_type(&self) -> LIRType {
         self.return_type
@@ -103,6 +109,31 @@ impl LIRFunction {
     /// The first lowering slice emits exactly one `entry` block.
     pub fn blocks(&self) -> &[LIRBlock] {
         &self.blocks
+    }
+}
+
+/// LIR for a lowered positional function parameter.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LIRParameter {
+    span: Span,
+    name: String,
+    type_id: LIRType,
+}
+
+impl LIRParameter {
+    /// Returns the source span covered by this parameter.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the parameter name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns the lowered parameter type.
+    pub fn type_id(&self) -> LIRType {
+        self.type_id
     }
 }
 
@@ -305,6 +336,7 @@ impl Lowerer {
 
     fn lower_function(&mut self, function: &HIRFunction) -> Option<LIRFunction> {
         let diagnostics_before = self.diagnostics.len();
+        let parameters = self.lower_parameters(function.parameters());
         let return_type = self.lower_type(function.return_type(), function.name_span())?;
         let mut block_lowerer = BlockLowerer::new(function.body().span());
 
@@ -316,12 +348,30 @@ impl Lowerer {
             Some(LIRFunction {
                 span: function.span(),
                 name: function.name().to_owned(),
+                parameters,
                 return_type,
                 blocks: vec![block],
             })
         } else {
             None
         }
+    }
+
+    fn lower_parameters(&mut self, parameters: &[HIRParameter]) -> Vec<LIRParameter> {
+        parameters
+            .iter()
+            .filter_map(|parameter| self.lower_parameter(parameter))
+            .collect()
+    }
+
+    fn lower_parameter(&mut self, parameter: &HIRParameter) -> Option<LIRParameter> {
+        let type_id = self.lower_type(parameter.type_id(), parameter.name_span())?;
+
+        Some(LIRParameter {
+            span: parameter.span(),
+            name: parameter.name().to_owned(),
+            type_id,
+        })
     }
 
     fn lower_type(&mut self, type_id: TypeID, label_span: Span) -> Option<LIRType> {
@@ -515,11 +565,32 @@ impl LIRTreeDumper {
     }
 
     fn dump_function(&mut self, function: &LIRFunction) {
-        self.line(format_args!(
-            "function {} -> {}",
-            function.name(),
-            format_diagnostic_display(&function.return_type())
-        ));
+        if function.parameters().is_empty() {
+            self.line(format_args!(
+                "function {} -> {}",
+                function.name(),
+                format_diagnostic_display(&function.return_type())
+            ));
+        } else {
+            let parameters = function
+                .parameters()
+                .iter()
+                .map(|parameter| {
+                    format!(
+                        "{}: {}",
+                        parameter.name(),
+                        format_diagnostic_display(&parameter.type_id())
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+
+            self.line(format_args!(
+                "function {}({parameters}) -> {}",
+                function.name(),
+                format_diagnostic_display(&function.return_type())
+            ));
+        }
         self.indented(|dumper| {
             for block in function.blocks() {
                 dumper.dump_block(block);
@@ -599,6 +670,7 @@ mod tests {
         let function = &lir_module.functions()[0];
 
         assert_eq!(function.name(), "main");
+        assert!(function.parameters().is_empty());
         assert_eq!(function.return_type(), LIRType::Int32);
         assert_eq!(function.blocks().len(), 1);
 
@@ -619,6 +691,30 @@ mod tests {
         assert_eq!(
             dump_lir_module(&lir_module),
             "module\n  function main -> Int32\n    block entry\n      %0 = integer 0 : Int32\n      return %0\n"
+        );
+    }
+
+    #[test]
+    fn lowers_function_parameters() {
+        let hir_module = checked_module(
+            "func ignored(value: Int32) -> Int32\n\
+             {\n\
+                 return 0\n\
+             }\n",
+        );
+
+        let lir_module = lower_hir_module(&hir_module).expect("HIR should lower to LIR");
+        let function = &lir_module.functions()[0];
+
+        assert_eq!(function.parameters().len(), 1);
+
+        let parameter = &function.parameters()[0];
+
+        assert_eq!(parameter.name(), "value");
+        assert_eq!(parameter.type_id(), LIRType::Int32);
+        assert_eq!(
+            dump_lir_module(&lir_module),
+            "module\n  function ignored(value: Int32) -> Int32\n    block entry\n      %0 = integer 0 : Int32\n      return %0\n"
         );
     }
 

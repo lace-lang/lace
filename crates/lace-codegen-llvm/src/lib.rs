@@ -139,6 +139,7 @@ mod real_llvm {
     use inkwell::targets::{
         CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine,
     };
+    use inkwell::types::BasicMetadataTypeEnum;
     use inkwell::values::{BasicValue, BasicValueEnum, FunctionValue};
     use inkwell::OptimizationLevel;
 
@@ -291,14 +292,27 @@ mod real_llvm {
                 return None;
             }
 
+            let parameter_types = function
+                .parameters()
+                .iter()
+                .map(|parameter| match parameter.type_id() {
+                    LIRType::Int32 => self.context.i32_type().into(),
+                })
+                .collect::<Vec<BasicMetadataTypeEnum<'ctx>>>();
             let function_type = match function.return_type() {
-                LIRType::Int32 => self.context.i32_type().fn_type(&[], false),
+                LIRType::Int32 => self.context.i32_type().fn_type(&parameter_types, false),
             };
+            let function_value = self
+                .module
+                .add_function(function.name(), function_type, None);
 
-            Some(
-                self.module
-                    .add_function(function.name(), function_type, None),
-            )
+            for (parameter_value, parameter) in
+                function_value.get_param_iter().zip(function.parameters())
+            {
+                parameter_value.set_name(parameter.name());
+            }
+
+            Some(function_value)
         }
 
         fn emit_block(&mut self, function_value: FunctionValue<'ctx>, block: &LIRBlock) {

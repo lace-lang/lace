@@ -13,9 +13,9 @@ use lace_diagnostics::{
 use lace_source::Span;
 use lace_syntax::{
     BlockSyntax, DeclarationSyntax, ExpressionSyntax, FunctionDeclarationSyntax,
-    IdentifierExpressionSyntax, ModuleSyntax, NamedTypeSyntax, ParsedDeclarationScrapReference,
-    ParsedStatementScrapReference, ReturnStatementSyntax, ScrapReferenceStatementSyntax,
-    ScrapReferenceSyntax, StatementSequenceSyntax, StatementSyntax,
+    IdentifierExpressionSyntax, ModuleSyntax, NamedTypeSyntax, ParameterSyntax,
+    ParsedDeclarationScrapReference, ParsedStatementScrapReference, ReturnStatementSyntax,
+    ScrapReferenceStatementSyntax, ScrapReferenceSyntax, StatementSequenceSyntax, StatementSyntax,
 };
 
 /// Converts a parsed module into HIR after the first semantic checks.
@@ -168,6 +168,7 @@ pub struct HIRFunction {
     span: Span,
     name: String,
     name_span: Span,
+    parameters: Vec<HIRParameter>,
     return_type: TypeID,
     body: HIRBlock,
 }
@@ -188,6 +189,11 @@ impl HIRFunction {
         self.name_span
     }
 
+    /// Returns checked positional parameters in declaration order.
+    pub fn parameters(&self) -> &[HIRParameter] {
+        &self.parameters
+    }
+
     /// Returns the checked function result type.
     pub fn return_type(&self) -> TypeID {
         self.return_type
@@ -196,6 +202,37 @@ impl HIRFunction {
     /// Returns the checked function body.
     pub fn body(&self) -> &HIRBlock {
         &self.body
+    }
+}
+
+/// HIR for a checked positional function parameter.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HIRParameter {
+    span: Span,
+    name: String,
+    name_span: Span,
+    type_id: TypeID,
+}
+
+impl HIRParameter {
+    /// Returns the source span covered by this parameter.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the internal parameter name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns the source span covered by the parameter name.
+    pub fn name_span(&self) -> Span {
+        self.name_span
+    }
+
+    /// Returns the checked parameter type.
+    pub fn type_id(&self) -> TypeID {
+        self.type_id
     }
 }
 
@@ -480,6 +517,7 @@ impl<'scraps> SemanticChecker<'scraps> {
             return None;
         };
 
+        let parameters = self.check_parameters(function.parameters().parameters())?;
         let return_type = self.resolve_named_type(return_type_clause.type_name())?;
         let body = self.check_block(code_block_index, function.body(), return_type)?;
 
@@ -487,8 +525,38 @@ impl<'scraps> SemanticChecker<'scraps> {
             span: function.span(),
             name: function.name().text().to_owned(),
             name_span: function.name().span(),
+            parameters,
             return_type,
             body,
+        })
+    }
+
+    fn check_parameters(&mut self, parameters: &[ParameterSyntax]) -> Option<Vec<HIRParameter>> {
+        let mut checked_parameters = Vec::with_capacity(parameters.len());
+
+        for parameter in parameters {
+            let Some(parameter) = self.check_parameter(parameter) else {
+                continue;
+            };
+
+            checked_parameters.push(parameter);
+        }
+
+        if checked_parameters.len() == parameters.len() {
+            Some(checked_parameters)
+        } else {
+            None
+        }
+    }
+
+    fn check_parameter(&mut self, parameter: &ParameterSyntax) -> Option<HIRParameter> {
+        let type_id = self.resolve_named_type(parameter.type_name())?;
+
+        Some(HIRParameter {
+            span: parameter.span(),
+            name: parameter.name().text().to_owned(),
+            name_span: parameter.name().span(),
+            type_id,
         })
     }
 
@@ -827,11 +895,32 @@ impl HIRTreeDumper {
     }
 
     fn dump_function(&mut self, function: &HIRFunction) {
-        self.line(format_args!(
-            "function {} -> {}",
-            function.name(),
-            format_diagnostic_display(&function.return_type())
-        ));
+        if function.parameters().is_empty() {
+            self.line(format_args!(
+                "function {} -> {}",
+                function.name(),
+                format_diagnostic_display(&function.return_type())
+            ));
+        } else {
+            let parameters = function
+                .parameters()
+                .iter()
+                .map(|parameter| {
+                    format!(
+                        "{}: {}",
+                        parameter.name(),
+                        format_diagnostic_display(&parameter.type_id())
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+
+            self.line(format_args!(
+                "function {}({parameters}) -> {}",
+                function.name(),
+                format_diagnostic_display(&function.return_type())
+            ));
+        }
         self.indented(|dumper| dumper.dump_block(function.body()));
     }
 
@@ -908,6 +997,7 @@ mod tests {
         let function = &hir_module.functions()[0];
 
         assert_eq!(function.name(), "main");
+        assert!(function.parameters().is_empty());
         assert_eq!(function.return_type(), TypeID::INT32);
         assert_eq!(function.body().statements().len(), 1);
 
@@ -918,6 +1008,45 @@ mod tests {
 
         assert_eq!(expression.text(), "0");
         assert_eq!(expression.type_id(), TypeID::INT32);
+    }
+
+    #[test]
+    fn check_module_records_function_parameters() {
+        let module = parse_module(
+            "func ignored(value: Int32) -> Int32\n\
+             {\n\
+                 return 0\n\
+             }\n",
+        );
+
+        let hir_module = check_module(&module).expect("module should pass semantic analysis");
+        let function = &hir_module.functions()[0];
+
+        assert_eq!(function.parameters().len(), 1);
+
+        let parameter = &function.parameters()[0];
+
+        assert_eq!(parameter.name(), "value");
+        assert_eq!(parameter.type_id(), TypeID::INT32);
+    }
+
+    #[test]
+    fn rejects_unknown_parameter_type() {
+        let module = parse_module(
+            "func ignored(value: Mystery) -> Int32\n\
+             {\n\
+                 return 0\n\
+             }\n",
+        );
+
+        let error = check_module(&module).expect_err("unknown parameter type should fail");
+
+        assert_eq!(error.diagnostics().len(), 1);
+        assert_eq!(error.diagnostics()[0].message(), "unknown type `Mystery`");
+        assert_eq!(
+            error.diagnostics()[0].primary().message(),
+            "type name is not in the builtin prelude"
+        );
     }
 
     #[test]
