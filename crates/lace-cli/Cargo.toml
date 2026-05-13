@@ -17,6 +17,7 @@ lace-driver = { path = "../lace-driver" }
 
 [dev-dependencies]
 assert_cmd = "2.0"
+litcheck-filecheck = { version = "0.4.3", default-features = false }
 predicates = "3.1"
 
 [[bin]]
