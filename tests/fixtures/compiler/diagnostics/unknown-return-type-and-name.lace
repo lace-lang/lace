@@ -1,0 +1,9 @@
+// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+
+func main() -> Mystery
+{
+    return answer
+}
+
+// CHECK: failed to check
+// CHECK: semantic analysis failed with 2 diagnostics

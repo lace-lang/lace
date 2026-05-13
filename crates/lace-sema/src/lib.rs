@@ -539,21 +539,19 @@ impl<'scraps> SemanticChecker<'scraps> {
         code_block_index: usize,
         function: &FunctionDeclarationSyntax,
     ) -> Option<HIRFunction> {
-        let Some(return_type_clause) = function.return_type() else {
-            self.diagnostics.push(Diagnostic::new(
-                Severity::Error,
-                format!(
-                    "function `{}` must declare `-> Int32`",
-                    function.name().text()
-                ),
-                Label::new(function.name().span(), "missing explicit return type"),
-            ));
+        let return_type_clause = function.return_type();
 
-            return None;
+        if return_type_clause.is_none() {
+            self.diagnose_missing_return_type(function);
+        }
+
+        let parameters = self.check_parameters(function.parameters().parameters());
+        let return_type = if let Some(return_type_clause) = return_type_clause {
+            self.resolve_named_type(return_type_clause.type_name())
+        } else {
+            TypeID::ERROR
         };
 
-        let parameters = self.check_parameters(function.parameters().parameters())?;
-        let return_type = self.resolve_named_type(return_type_clause.type_name())?;
         let body = self.check_block(code_block_index, function.body(), return_type)?;
 
         Some(HIRFunction {
@@ -566,40 +564,32 @@ impl<'scraps> SemanticChecker<'scraps> {
         })
     }
 
-    fn check_parameters(&mut self, parameters: &[ParameterSyntax]) -> Option<Vec<HIRParameter>> {
+    fn check_parameters(&mut self, parameters: &[ParameterSyntax]) -> Vec<HIRParameter> {
         let mut checked_parameters = Vec::with_capacity(parameters.len());
 
         for parameter in parameters {
-            let Some(parameter) = self.check_parameter(parameter) else {
-                continue;
-            };
-
-            checked_parameters.push(parameter);
+            checked_parameters.push(self.check_parameter(parameter));
         }
 
-        if checked_parameters.len() == parameters.len() {
-            Some(checked_parameters)
-        } else {
-            None
-        }
+        checked_parameters
     }
 
-    fn check_parameter(&mut self, parameter: &ParameterSyntax) -> Option<HIRParameter> {
-        let type_id = self.resolve_named_type(parameter.type_name())?;
+    fn check_parameter(&mut self, parameter: &ParameterSyntax) -> HIRParameter {
+        let type_id = self.resolve_named_type(parameter.type_name());
 
-        Some(HIRParameter {
+        HIRParameter {
             span: parameter.span(),
             name: parameter.name().text().to_owned(),
             name_span: parameter.name().span(),
             type_id,
-        })
+        }
     }
 
-    fn resolve_named_type(&mut self, named_type: &NamedTypeSyntax) -> Option<TypeID> {
+    fn resolve_named_type(&mut self, named_type: &NamedTypeSyntax) -> TypeID {
         let type_name = named_type.name().text();
 
         if type_name == "Int32" {
-            return Some(TypeID::INT32);
+            return TypeID::INT32;
         }
 
         self.diagnostics.push(Diagnostic::new(
@@ -608,7 +598,18 @@ impl<'scraps> SemanticChecker<'scraps> {
             Label::new(named_type.span(), "type name is not in the builtin prelude"),
         ));
 
-        None
+        TypeID::ERROR
+    }
+
+    fn diagnose_missing_return_type(&mut self, function: &FunctionDeclarationSyntax) {
+        self.diagnostics.push(Diagnostic::new(
+            Severity::Error,
+            format!(
+                "function `{}` must declare `-> Int32`",
+                function.name().text()
+            ),
+            Label::new(function.name().span(), "missing explicit return type"),
+        ));
     }
 
     fn check_block(
@@ -800,6 +801,16 @@ impl<'scraps> SemanticChecker<'scraps> {
         return_type: TypeID,
     ) -> Option<HIRReturnStatement> {
         let Some(expression) = statement.expression() else {
+            if return_type == TypeID::ERROR {
+                return Some(HIRReturnStatement {
+                    span: statement.span(),
+                    expression: HIRExpression::Error(HIRErrorExpression::new(
+                        statement.return_token().span(),
+                        TypeID::ERROR,
+                    )),
+                });
+            }
+
             self.diagnostics.push(Diagnostic::new(
                 Severity::Error,
                 format!(
@@ -867,6 +878,10 @@ impl<'scraps> SemanticChecker<'scraps> {
         expression: IntermediateExpression,
         expected_type: TypeID,
     ) -> HIRExpression {
+        if expected_type == TypeID::ERROR {
+            return HIRExpression::Error(HIRErrorExpression::new(expression.span(), TypeID::ERROR));
+        }
+
         match expression {
             IntermediateExpression::IntegerLiteral { span, text } => {
                 HIRExpression::IntegerLiteral(HIRIntegerLiteralExpression {
@@ -906,6 +921,16 @@ enum IntermediateExpression {
     Error(HIRErrorExpression),
     IntegerLiteral { span: Span, text: String },
     StringLiteral { span: Span },
+}
+
+impl IntermediateExpression {
+    fn span(&self) -> Span {
+        match self {
+            IntermediateExpression::Error(expression) => expression.span(),
+            IntermediateExpression::IntegerLiteral { span, .. }
+            | IntermediateExpression::StringLiteral { span } => *span,
+        }
+    }
 }
 
 struct HIRTreeDumper {
@@ -1153,6 +1178,54 @@ mod tests {
         assert_eq!(
             error.diagnostics()[0].primary().message(),
             "type name is not in the builtin prelude"
+        );
+    }
+
+    #[test]
+    fn unknown_return_type_does_not_suppress_independent_body_diagnostics() {
+        let module = parse_module("func main() -> Number\n{\n    return answer\n}\n");
+
+        let error = check_module(&module).expect_err("unknown return type and name should fail");
+
+        assert_eq!(error.diagnostics().len(), 2);
+        assert_eq!(error.diagnostics()[0].message(), "unknown type `Number`");
+        assert_eq!(error.diagnostics()[1].message(), "unknown name `answer`");
+    }
+
+    #[test]
+    fn poisoned_return_type_suppresses_expression_mismatch_cascade() {
+        let module = parse_module("func main() -> Number\n{\n    return \"hello\"\n}\n");
+
+        let error = check_module(&module).expect_err("unknown return type should fail");
+
+        assert_eq!(error.diagnostics().len(), 1);
+        assert_eq!(error.diagnostics()[0].message(), "unknown type `Number`");
+    }
+
+    #[test]
+    fn missing_return_type_does_not_suppress_independent_body_diagnostics() {
+        let module = parse_module("func main()\n{\n    return answer\n}\n");
+
+        let error = check_module(&module).expect_err("missing return type and name should fail");
+
+        assert_eq!(error.diagnostics().len(), 2);
+        assert_eq!(
+            error.diagnostics()[0].message(),
+            "function `main` must declare `-> Int32`"
+        );
+        assert_eq!(error.diagnostics()[1].message(), "unknown name `answer`");
+    }
+
+    #[test]
+    fn missing_return_type_suppresses_expression_mismatch_cascade() {
+        let module = parse_module("func main()\n{\n    return \"hello\"\n}\n");
+
+        let error = check_module(&module).expect_err("missing return type should fail");
+
+        assert_eq!(error.diagnostics().len(), 1);
+        assert_eq!(
+            error.diagnostics()[0].message(),
+            "function `main` must declare `-> Int32`"
         );
     }
 
