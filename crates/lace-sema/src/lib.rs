@@ -125,6 +125,9 @@ impl<'syntax> ModuleSyntaxInput<'syntax> {
 pub struct TypeID(usize);
 
 impl TypeID {
+    /// A poisoned type used while semantic analysis recovers from an earlier error.
+    pub const ERROR: Self = Self(usize::MAX);
+
     /// The first builtin primitive type supported by the semantic checker.
     pub const INT32: Self = Self(0);
 
@@ -137,6 +140,7 @@ impl TypeID {
 impl DiagnosticDisplay for TypeID {
     fn fmt_diagnostic(&self, formatter: &mut DiagnosticFormatter<'_>) -> fmt::Result {
         match *self {
+            TypeID::ERROR => formatter.write_str("<error>"),
             TypeID::INT32 => formatter.write_str("Int32"),
             TypeID(index) => formatter.write_fmt(format_args!("<type#{index}>")),
         }
@@ -321,6 +325,8 @@ impl HIRStatementScrapReference {
 /// HIR for a checked expression.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HIRExpression {
+    /// A poisoned expression produced after a recoverable semantic error.
+    Error(HIRErrorExpression),
     /// An integer literal after a concrete type has been selected.
     IntegerLiteral(HIRIntegerLiteralExpression),
 }
@@ -329,6 +335,7 @@ impl HIRExpression {
     /// Returns the source span covered by this expression.
     pub fn span(&self) -> Span {
         match self {
+            HIRExpression::Error(expression) => expression.span(),
             HIRExpression::IntegerLiteral(expression) => expression.span(),
         }
     }
@@ -336,8 +343,36 @@ impl HIRExpression {
     /// Returns the semantic type of this expression.
     pub fn type_id(&self) -> TypeID {
         match self {
+            HIRExpression::Error(expression) => expression.type_id(),
             HIRExpression::IntegerLiteral(expression) => expression.type_id(),
         }
+    }
+}
+
+/// HIR for an expression whose source already produced a semantic diagnostic.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HIRErrorExpression {
+    span: Span,
+    type_id: TypeID,
+}
+
+impl HIRErrorExpression {
+    fn new(span: Span, type_id: TypeID) -> Self {
+        Self { span, type_id }
+    }
+
+    fn with_type_id(self, type_id: TypeID) -> Self {
+        Self { type_id, ..self }
+    }
+
+    /// Returns the source span covered by the poisoned expression.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the recovery type assigned to the poisoned expression.
+    pub fn type_id(&self) -> TypeID {
+        self.type_id
     }
 }
 
@@ -776,7 +811,7 @@ impl<'scraps> SemanticChecker<'scraps> {
 
             return None;
         };
-        let expression = self.check_expression(expression, return_type)?;
+        let expression = self.check_expression(expression, return_type);
 
         Some(HIRReturnStatement {
             span: statement.span(),
@@ -788,31 +823,29 @@ impl<'scraps> SemanticChecker<'scraps> {
         &mut self,
         expression: &ExpressionSyntax,
         expected_type: TypeID,
-    ) -> Option<HIRExpression> {
-        let expression = self.pre_check_expression(expression)?;
+    ) -> HIRExpression {
+        let expression = self.pre_check_expression(expression);
 
         self.coerce_intermediate_expression(expression, expected_type)
     }
 
-    fn pre_check_expression(
-        &mut self,
-        expression: &ExpressionSyntax,
-    ) -> Option<IntermediateExpression> {
+    fn pre_check_expression(&mut self, expression: &ExpressionSyntax) -> IntermediateExpression {
         match expression {
             ExpressionSyntax::IntegerLiteral(expression) => {
-                Some(IntermediateExpression::IntegerLiteral {
+                IntermediateExpression::IntegerLiteral {
                     span: expression.span(),
                     text: expression.token().text().to_owned(),
-                })
+                }
             }
-            ExpressionSyntax::StringLiteral(expression) => {
-                Some(IntermediateExpression::StringLiteral {
-                    span: expression.span(),
-                })
-            }
+            ExpressionSyntax::StringLiteral(expression) => IntermediateExpression::StringLiteral {
+                span: expression.span(),
+            },
             ExpressionSyntax::Identifier(expression) => {
                 self.diagnose_unknown_name(expression);
-                None
+                IntermediateExpression::Error(HIRErrorExpression::new(
+                    expression.span(),
+                    TypeID::ERROR,
+                ))
             }
             ExpressionSyntax::Call(expression) => {
                 self.diagnostics.push(Diagnostic::new(
@@ -821,7 +854,10 @@ impl<'scraps> SemanticChecker<'scraps> {
                     Label::new(expression.span(), "unsupported call expression"),
                 ));
 
-                None
+                IntermediateExpression::Error(HIRErrorExpression::new(
+                    expression.span(),
+                    TypeID::ERROR,
+                ))
             }
         }
     }
@@ -830,14 +866,14 @@ impl<'scraps> SemanticChecker<'scraps> {
         &mut self,
         expression: IntermediateExpression,
         expected_type: TypeID,
-    ) -> Option<HIRExpression> {
+    ) -> HIRExpression {
         match expression {
             IntermediateExpression::IntegerLiteral { span, text } => {
-                Some(HIRExpression::IntegerLiteral(HIRIntegerLiteralExpression {
+                HIRExpression::IntegerLiteral(HIRIntegerLiteralExpression {
                     span,
                     text,
                     type_id: expected_type,
-                }))
+                })
             }
             IntermediateExpression::StringLiteral { span } => {
                 self.diagnostics.push(Diagnostic::new(
@@ -849,7 +885,10 @@ impl<'scraps> SemanticChecker<'scraps> {
                     Label::new(span, "expression has the wrong type"),
                 ));
 
-                None
+                HIRExpression::Error(HIRErrorExpression::new(span, expected_type))
+            }
+            IntermediateExpression::Error(expression) => {
+                HIRExpression::Error(expression.with_type_id(expected_type))
             }
         }
     }
@@ -864,6 +903,7 @@ impl<'scraps> SemanticChecker<'scraps> {
 }
 
 enum IntermediateExpression {
+    Error(HIRErrorExpression),
     IntegerLiteral { span: Span, text: String },
     StringLiteral { span: Span },
 }
@@ -957,6 +997,10 @@ impl HIRTreeDumper {
 
     fn dump_expression(&mut self, expression: &HIRExpression) {
         match expression {
+            HIRExpression::Error(expression) => self.line(format_args!(
+                "error : {}",
+                format_diagnostic_display(&expression.type_id())
+            )),
             HIRExpression::IntegerLiteral(expression) => self.line(format_args!(
                 "integer {} : {}",
                 expression.text(),
@@ -1004,7 +1048,9 @@ mod tests {
         let HIRStatement::Return(statement) = &function.body().statements()[0] else {
             panic!("function body should contain a checked return");
         };
-        let HIRExpression::IntegerLiteral(expression) = statement.expression();
+        let HIRExpression::IntegerLiteral(expression) = statement.expression() else {
+            panic!("return expression should be a checked integer literal");
+        };
 
         assert_eq!(expression.text(), "0");
         assert_eq!(expression.type_id(), TypeID::INT32);
@@ -1125,7 +1171,49 @@ mod tests {
     }
 
     #[test]
+    fn unknown_identifier_expression_recovers_as_expected_type() {
+        let module = parse_module("func main() -> Int32\n{\n    return answer\n}\n");
+        let expression = first_return_expression(&module);
+        let mut checker = SemanticChecker::new(&[], &[]);
+
+        let checked_expression = checker.check_expression(expression, TypeID::INT32);
+
+        assert_eq!(checker.diagnostics.len(), 1);
+        assert_eq!(checker.diagnostics[0].message(), "unknown name `answer`");
+
+        let HIRExpression::Error(error_expression) = checked_expression else {
+            panic!("unknown identifier should recover as a HIR error expression");
+        };
+
+        assert_eq!(error_expression.span(), expression.span());
+        assert_eq!(error_expression.type_id(), TypeID::INT32);
+    }
+
+    #[test]
+    fn mismatched_expression_recovers_as_expected_type() {
+        let module = parse_module("func main() -> Int32\n{\n    return \"hello\"\n}\n");
+        let expression = first_return_expression(&module);
+        let mut checker = SemanticChecker::new(&[], &[]);
+
+        let checked_expression = checker.check_expression(expression, TypeID::INT32);
+
+        assert_eq!(checker.diagnostics.len(), 1);
+        assert_eq!(
+            checker.diagnostics[0].message(),
+            "expected `Int32`, found string literal"
+        );
+
+        let HIRExpression::Error(error_expression) = checked_expression else {
+            panic!("type mismatch should recover as a HIR error expression");
+        };
+
+        assert_eq!(error_expression.span(), expression.span());
+        assert_eq!(error_expression.type_id(), TypeID::INT32);
+    }
+
+    #[test]
     fn type_id_formats_for_diagnostics() {
+        assert_eq!(format_diagnostic_display(&TypeID::ERROR), "<error>");
         assert_eq!(format_diagnostic_display(&TypeID::INT32), "Int32");
     }
 
@@ -1197,7 +1285,9 @@ mod tests {
         else {
             panic!("scrap definition body should contain a checked return");
         };
-        let HIRExpression::IntegerLiteral(expression) = statement.expression();
+        let HIRExpression::IntegerLiteral(expression) = statement.expression() else {
+            panic!("return expression should be a checked integer literal");
+        };
 
         assert_eq!(expression.text(), "0");
         assert_eq!(expression.type_id(), TypeID::INT32);
@@ -1241,6 +1331,19 @@ mod tests {
             .unwrap_or(TokenRange::new(0, lexed_code_block.tokens().len()));
 
         lace_syntax::parse_module_chunk(&lexed_code_block, module_chunk).unwrap()
+    }
+
+    fn first_return_expression(module: &ModuleSyntax) -> &ExpressionSyntax {
+        let DeclarationSyntax::Function(function) = &module.declarations()[0] else {
+            panic!("module should start with a function declaration");
+        };
+        let StatementSyntax::Return(statement) = &function.body().statements()[0] else {
+            panic!("function body should start with a return statement");
+        };
+
+        statement
+            .expression()
+            .expect("return statement should contain an expression")
     }
 
     struct ParsedSourceWithScraps {

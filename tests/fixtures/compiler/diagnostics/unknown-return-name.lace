@@ -1,0 +1,11 @@
+// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+
+func main() -> Int32
+{
+    return answer
+}
+
+// CHECK: failed to check
+// CHECK: semantic analysis failed
+// CHECK: unknown name `answer`
+// CHECK-NOT: expected `Int32`

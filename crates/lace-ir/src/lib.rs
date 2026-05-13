@@ -375,6 +375,12 @@ impl Lowerer {
     }
 
     fn lower_type(&mut self, type_id: TypeID, label_span: Span) -> Option<LIRType> {
+        assert_ne!(
+            type_id,
+            TypeID::ERROR,
+            "HIR error types must not reach LIR lowering"
+        );
+
         if type_id == TypeID::INT32 {
             return Some(LIRType::Int32);
         }
@@ -470,6 +476,9 @@ impl BlockLowerer {
         lowerer: &mut Lowerer,
     ) -> Option<LIRValueID> {
         match expression {
+            HIRExpression::Error(_) => {
+                panic!("HIR error expressions must not reach LIR lowering")
+            }
             HIRExpression::IntegerLiteral(expression) => {
                 self.lower_integer_literal_expression(expression, lowerer)
             }
