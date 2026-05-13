@@ -15,6 +15,7 @@
 //! The current LIR is intentionally small. It is the first backend-facing shape
 //! that can express the initial `return 0` language slice, while leaving obvious
 //! room for later branches, calls, locals, and richer primitive types.
+//!
 
 use std::error::Error;
 use std::fmt::{self, Write};
@@ -60,6 +61,7 @@ use lace_source::Span;
 /// particular, HIR error expressions and `TypeID::ERROR` values are compiler
 /// invariant violations at this point, not recoverable Lace-language errors.
 /// Unsupported-but-well-formed HIR is reported through `LoweringError`.
+///
 pub fn lower_hir_modules(modules: &[HIRModule]) -> Result<Vec<LIRModule>, LoweringError> {
     let mut lowerer = HIRToLIRLowerer::new();
 
@@ -67,6 +69,7 @@ pub fn lower_hir_modules(modules: &[HIRModule]) -> Result<Vec<LIRModule>, Loweri
     // show every backend-facing limitation they hit, while each malformed module
     // or function is omitted from the partial result that will be discarded on
     // error.
+    //
     let modules = modules
         .iter()
         .filter_map(|module| lowerer.lower_module(module))
@@ -79,6 +82,7 @@ pub fn lower_hir_modules(modules: &[HIRModule]) -> Result<Vec<LIRModule>, Loweri
 ///
 /// This is a convenience wrapper for tests and clients that already know they
 /// are working with a single parsed module chunk.
+///
 pub fn lower_hir_module(module: &HIRModule) -> Result<LIRModule, LoweringError> {
     let mut modules = lower_hir_modules(std::slice::from_ref(module))?;
 
@@ -91,6 +95,7 @@ pub fn lower_hir_module(module: &HIRModule) -> Result<LIRModule, LoweringError> 
 ///
 /// The dump is intended for tests and early compiler debugging, not as a stable
 /// interchange format.
+///
 pub fn dump_lir_module(module: &LIRModule) -> String {
     dump_lir_modules(std::slice::from_ref(module))
 }
@@ -100,6 +105,7 @@ pub fn dump_lir_module(module: &LIRModule) -> String {
 /// The textual form follows LIR structure rather than source syntax. It is a
 /// cheap observation point for behavior tests; it is not part of the Lace
 /// language surface.
+///
 pub fn dump_lir_modules(modules: &[LIRModule]) -> String {
     let mut dumper = LIRTreeDumper::new();
 
@@ -123,6 +129,7 @@ pub fn dump_lir_modules(modules: &[LIRModule]) -> String {
 /// A module preserves the source span and function ordering of its HIR input.
 /// It does not own name-resolution context; all semantic information needed by
 /// later phases should be represented directly in the lowered functions.
+///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LIRModule {
     span: Span,
@@ -131,11 +138,13 @@ pub struct LIRModule {
 
 impl LIRModule {
     /// Returns the source span covered by this module.
+    ///
     pub fn span(&self) -> Span {
         self.span
     }
 
     /// Returns lowered functions in source order.
+    ///
     pub fn functions(&self) -> &[LIRFunction] {
         &self.functions
     }
@@ -147,6 +156,7 @@ impl LIRModule {
 /// their executable body as a sequence of basic blocks. Later control-flow
 /// features can add more blocks without changing the backend's basic traversal
 /// model.
+///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LIRFunction {
     span: Span,
@@ -158,21 +168,25 @@ pub struct LIRFunction {
 
 impl LIRFunction {
     /// Returns the source span covered by this function.
+    ///
     pub fn span(&self) -> Span {
         self.span
     }
 
     /// Returns the function name.
+    ///
     pub fn name(&self) -> &str {
         &self.name
     }
 
     /// Returns lowered positional parameters in declaration order.
+    ///
     pub fn parameters(&self) -> &[LIRParameter] {
         &self.parameters
     }
 
     /// Returns the lowered function result type.
+    ///
     pub fn return_type(&self) -> LIRType {
         self.return_type
     }
@@ -180,6 +194,7 @@ impl LIRFunction {
     /// Returns basic blocks in layout order.
     ///
     /// The first lowering slice emits exactly one `entry` block.
+    ///
     pub fn blocks(&self) -> &[LIRBlock] {
         &self.blocks
     }
@@ -190,6 +205,7 @@ impl LIRFunction {
 /// Parameters are part of the backend-facing function signature. The early
 /// language slice has positional, unlabeled parameters, so LIR keeps only the
 /// internal name and concrete lowered type.
+///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LIRParameter {
     span: Span,
@@ -199,16 +215,19 @@ pub struct LIRParameter {
 
 impl LIRParameter {
     /// Returns the source span covered by this parameter.
+    ///
     pub fn span(&self) -> Span {
         self.span
     }
 
     /// Returns the parameter name.
+    ///
     pub fn name(&self) -> &str {
         &self.name
     }
 
     /// Returns the lowered parameter type.
+    ///
     pub fn parameter_type(&self) -> LIRType {
         self.parameter_type
     }
@@ -218,9 +237,11 @@ impl LIRParameter {
 ///
 /// HIR refers to semantic type handles. LIR uses a closed, backend-facing type
 /// enum so later phases can pattern-match on representation choices directly.
+///
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LIRType {
     /// Signed 32-bit integer.
+    ///
     Int32,
 }
 
@@ -237,11 +258,13 @@ impl DiagnosticDisplay for LIRType {
 /// Value IDs are local to a function body. They identify instruction results
 /// and can be used by terminators or later instructions without carrying Rust
 /// references through the IR.
+///
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct LIRValueID(usize);
 
 impl LIRValueID {
     /// Returns the zero-based value index inside its function.
+    ///
     pub fn index(self) -> usize {
         self.0
     }
@@ -252,6 +275,7 @@ impl LIRValueID {
 /// A block's instruction list deliberately excludes its terminator. This mirrors
 /// the standard compiler invariant that control-flow transfer is the final
 /// operation in a block.
+///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LIRBlock {
     span: Span,
@@ -262,21 +286,25 @@ pub struct LIRBlock {
 
 impl LIRBlock {
     /// Returns the source span covered by the HIR block that produced this LIR block.
+    ///
     pub fn span(&self) -> Span {
         self.span
     }
 
     /// Returns the block label.
+    ///
     pub fn name(&self) -> &str {
         &self.name
     }
 
     /// Returns non-terminator instructions in order.
+    ///
     pub fn instructions(&self) -> &[LIRInstruction] {
         &self.instructions
     }
 
     /// Returns the explicit block terminator.
+    ///
     pub fn terminator(&self) -> &LIRTerminator {
         &self.terminator
     }
@@ -287,14 +315,17 @@ impl LIRBlock {
 /// Each instruction currently defines exactly one value. That is enough for the
 /// first expression-lowering slice and keeps value numbering obvious in the
 /// debug dump.
+///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LIRInstruction {
     /// Defines an integer constant value.
+    ///
     IntegerConstant(LIRIntegerConstantInstruction),
 }
 
 impl LIRInstruction {
     /// Returns the value defined by this instruction.
+    ///
     pub fn result(&self) -> LIRValueID {
         match self {
             LIRInstruction::IntegerConstant(instruction) => instruction.result(),
@@ -307,6 +338,7 @@ impl LIRInstruction {
 /// The instruction preserves the literal spelling so later diagnostics, dumps,
 /// or constant-folding work can distinguish source forms if needed. Its value
 /// type records the semantic integer type after lowering.
+///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LIRIntegerConstantInstruction {
     span: Span,
@@ -317,21 +349,25 @@ pub struct LIRIntegerConstantInstruction {
 
 impl LIRIntegerConstantInstruction {
     /// Returns the source span covered by the integer literal.
+    ///
     pub fn span(&self) -> Span {
         self.span
     }
 
     /// Returns the value defined by this constant instruction.
+    ///
     pub fn result(&self) -> LIRValueID {
         self.result
     }
 
     /// Returns the original integer literal spelling.
+    ///
     pub fn text(&self) -> &str {
         &self.text
     }
 
     /// Returns the lowered type of the produced integer value.
+    ///
     pub fn value_type(&self) -> LIRType {
         self.value_type
     }
@@ -342,14 +378,17 @@ impl LIRIntegerConstantInstruction {
 /// Terminators are separate from ordinary instructions because they define the
 /// outgoing control-flow edge of a block. The first slice has only returns; later
 /// conditional and looping constructs will extend this enum.
+///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LIRTerminator {
     /// Returns from the current function.
+    ///
     Return(LIRReturnTerminator),
 }
 
 impl LIRTerminator {
     /// Returns the source span that produced this terminator.
+    ///
     pub fn span(&self) -> Span {
         match self {
             LIRTerminator::Return(terminator) => terminator.span(),
@@ -362,6 +401,7 @@ impl LIRTerminator {
 /// Value-returning functions carry the returned value ID. The optional shape is
 /// reserved for the future `Unit` model, where a function can return without a
 /// value.
+///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LIRReturnTerminator {
     span: Span,
@@ -370,11 +410,13 @@ pub struct LIRReturnTerminator {
 
 impl LIRReturnTerminator {
     /// Returns the source span covered by the HIR return statement.
+    ///
     pub fn span(&self) -> Span {
         self.span
     }
 
     /// Returns the returned value, if this is a value-returning function.
+    ///
     pub fn value(&self) -> Option<LIRValueID> {
         self.value
     }
@@ -386,6 +428,7 @@ impl LIRReturnTerminator {
 /// type that exists semantically but has not yet been assigned an LIR encoding.
 /// Violations of semantic-analysis invariants panic instead of being wrapped in
 /// this error.
+///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LoweringError {
     diagnostics: Vec<Diagnostic>,
@@ -393,6 +436,7 @@ pub struct LoweringError {
 
 impl LoweringError {
     /// Returns structured diagnostics emitted by lowering.
+    ///
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diagnostics
     }
@@ -422,6 +466,7 @@ impl Error for LoweringError {}
 // express. The important design boundary is not algorithmic cleverness; it is
 // keeping malformed HIR out of backend code while still reporting ordinary
 // unsupported-lowering cases as diagnostics.
+//
 
 struct HIRToLIRLowerer {
     diagnostics: Vec<Diagnostic>,
@@ -440,6 +485,7 @@ impl HIRToLIRLowerer {
         // Modules are independent lowering units for diagnostics, but this
         // phase keeps all diagnostics in one sink so a compile request can
         // report every currently unsupported construct it found.
+        //
         let functions = module
             .functions()
             .iter()
@@ -466,6 +512,7 @@ impl HIRToLIRLowerer {
         // every function body lowers into a single entry block. Scrap references
         // are flattened here because they are presentational structure rather
         // than runtime control flow.
+        //
         entry_block.extend_from_hir_block(function.body(), self);
 
         let block = entry_block.finish(self)?;
@@ -584,6 +631,7 @@ impl EntryBlockBuilder {
         // returned expression lowered cleanly. If expression lowering reports a
         // diagnostic, the enclosing function is discarded along with the partial
         // block.
+        //
         let diagnostics_before = lowerer.diagnostics.len();
         let value = self.lower_expression(statement.expression(), lowerer);
 
@@ -608,6 +656,7 @@ impl EntryBlockBuilder {
         // presentational boundary and appends each definition body in resolved
         // order, exactly as if those statements had appeared at the reference
         // site in source order.
+        //
         for body in statement.definition_bodies() {
             self.extend_from_hir_block(body, lowerer);
         }
@@ -664,6 +713,7 @@ impl EntryBlockBuilder {
         // A later CFG-building lowerer will split control-flow paths before
         // reaching this check. In the one-entry-block slice, any statement after
         // a terminator is structurally unreachable.
+        //
         lowerer.diagnostics.push(Diagnostic::new(
             Severity::Error,
             "statement is unreachable after an LIR terminator",
@@ -698,6 +748,7 @@ impl EntryBlockBuilder {
 // The dumper is deliberately boring: it walks the public LIR accessors and
 // prints a compact tree. That keeps tests aimed at observable LIR structure
 // without making the dump itself a stability promise.
+//
 
 struct LIRTreeDumper {
     output: String,
@@ -816,6 +867,7 @@ fn value_name(value: LIRValueID) -> String {
 // observation point for real behavior: parameters survive lowering, statement
 // scraps flatten into the entry block, and malformed control flow reports the
 // diagnostics promised by the lowering boundary.
+//
 
 #[cfg(test)]
 mod tests {
