@@ -671,9 +671,9 @@ impl<'scraps> SemanticChecker<'scraps> {
         return_type: TypeID,
     ) -> Option<HIRStatement> {
         match statement {
-            StatementSyntax::Return(statement) => self
-                .check_return_statement(statement, return_type)
-                .map(HIRStatement::Return),
+            StatementSyntax::Return(statement) => Some(HIRStatement::Return(
+                self.check_return_statement(statement, return_type),
+            )),
             StatementSyntax::ScrapReference(reference) => self
                 .check_statement_scrap_reference(code_block_index, reference, return_type)
                 .map(HIRStatement::ScrapReference),
@@ -799,18 +799,25 @@ impl<'scraps> SemanticChecker<'scraps> {
         &mut self,
         statement: &ReturnStatementSyntax,
         return_type: TypeID,
-    ) -> Option<HIRReturnStatement> {
-        let Some(expression) = statement.expression() else {
-            if return_type == TypeID::ERROR {
-                return Some(HIRReturnStatement {
-                    span: statement.span(),
-                    expression: HIRExpression::Error(HIRErrorExpression::new(
-                        statement.return_token().span(),
-                        TypeID::ERROR,
-                    )),
-                });
-            }
+    ) -> HIRReturnStatement {
+        let expression = if let Some(expression) = statement.expression() {
+            self.check_expression(expression, return_type)
+        } else {
+            self.check_missing_return_expression(statement, return_type)
+        };
 
+        HIRReturnStatement {
+            span: statement.span(),
+            expression,
+        }
+    }
+
+    fn check_missing_return_expression(
+        &mut self,
+        statement: &ReturnStatementSyntax,
+        return_type: TypeID,
+    ) -> HIRExpression {
+        if return_type != TypeID::ERROR {
             self.diagnostics.push(Diagnostic::new(
                 Severity::Error,
                 format!(
@@ -819,15 +826,12 @@ impl<'scraps> SemanticChecker<'scraps> {
                 ),
                 Label::new(statement.return_token().span(), "missing returned value"),
             ));
+        }
 
-            return None;
-        };
-        let expression = self.check_expression(expression, return_type);
-
-        Some(HIRReturnStatement {
-            span: statement.span(),
-            expression,
-        })
+        HIRExpression::Error(HIRErrorExpression::new(
+            statement.return_token().span(),
+            return_type,
+        ))
     }
 
     fn check_expression(
@@ -1230,6 +1234,65 @@ mod tests {
     }
 
     #[test]
+    fn rejects_missing_return_value() {
+        let module = parse_module("func main() -> Int32\n{\n    return\n}\n");
+
+        let error = check_module(&module).expect_err("missing return value should fail");
+
+        assert_eq!(error.diagnostics().len(), 1);
+        assert_eq!(
+            error.diagnostics()[0].message(),
+            "return statement must return `Int32`"
+        );
+        assert_eq!(
+            error.diagnostics()[0].primary().message(),
+            "missing returned value"
+        );
+    }
+
+    #[test]
+    fn missing_return_value_does_not_suppress_later_body_diagnostics() {
+        let module = parse_module(
+            "func main() -> Int32\n\
+             {\n\
+                 return\n\
+                 return answer\n\
+             }\n",
+        );
+
+        let error = check_module(&module).expect_err("missing return and unknown name should fail");
+
+        assert_eq!(error.diagnostics().len(), 2);
+        assert_eq!(
+            error.diagnostics()[0].message(),
+            "return statement must return `Int32`"
+        );
+        assert_eq!(error.diagnostics()[1].message(), "unknown name `answer`");
+    }
+
+    #[test]
+    fn missing_return_value_recovers_as_error_expression() {
+        let module = parse_module("func main() -> Int32\n{\n    return\n}\n");
+        let statement = first_return_statement(&module);
+        let mut checker = SemanticChecker::new(&[], &[]);
+
+        let checked_statement = checker.check_return_statement(statement, TypeID::INT32);
+
+        assert_eq!(checker.diagnostics.len(), 1);
+        assert_eq!(
+            checker.diagnostics[0].message(),
+            "return statement must return `Int32`"
+        );
+
+        let HIRExpression::Error(error_expression) = checked_statement.expression() else {
+            panic!("missing return value should recover as a HIR error expression");
+        };
+
+        assert_eq!(error_expression.span(), statement.return_token().span());
+        assert_eq!(error_expression.type_id(), TypeID::INT32);
+    }
+
+    #[test]
     fn rejects_unknown_identifier_return_expression() {
         let module = parse_module("func main() -> Int32\n{\n    return answer\n}\n");
 
@@ -1407,6 +1470,12 @@ mod tests {
     }
 
     fn first_return_expression(module: &ModuleSyntax) -> &ExpressionSyntax {
+        first_return_statement(module)
+            .expression()
+            .expect("return statement should contain an expression")
+    }
+
+    fn first_return_statement(module: &ModuleSyntax) -> &ReturnStatementSyntax {
         let DeclarationSyntax::Function(function) = &module.declarations()[0] else {
             panic!("module should start with a function declaration");
         };
@@ -1415,8 +1484,6 @@ mod tests {
         };
 
         statement
-            .expression()
-            .expect("return statement should contain an expression")
     }
 
     struct ParsedSourceWithScraps {
