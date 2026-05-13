@@ -65,7 +65,19 @@ fn run_commands(fixture_source: &str) -> Vec<String> {
         .collect()
 }
 
-fn producer_command(run_command: &str) -> Result<&str, String> {
+#[derive(Debug, Clone, Copy)]
+struct ProducerCommand<'a> {
+    command: &'a str,
+    expected_status: ExpectedStatus,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ExpectedStatus {
+    Success,
+    Failure,
+}
+
+fn producer_command(run_command: &str) -> Result<ProducerCommand<'_>, String> {
     let Some((producer, checker)) = run_command.rsplit_once('|') else {
         return Err(format!(
             "RUN directive must pipe to %{{filecheck}}: {run_command}"
@@ -79,15 +91,35 @@ fn producer_command(run_command: &str) -> Result<&str, String> {
         ));
     }
 
-    Ok(producer.trim())
+    let producer = producer.trim();
+    if producer.is_empty() {
+        return Err(format!("RUN directive has no command: {run_command}"));
+    }
+
+    let Some(command) = producer.strip_prefix("not ") else {
+        return Ok(ProducerCommand {
+            command: producer,
+            expected_status: ExpectedStatus::Success,
+        });
+    };
+
+    let command = command.trim();
+    if command.is_empty() {
+        return Err(format!("`not` RUN directive has no command: {run_command}"));
+    }
+
+    Ok(ProducerCommand {
+        command,
+        expected_status: ExpectedStatus::Failure,
+    })
 }
 
 fn run_producer(
     workspace_root: &Path,
     fixture_path: &Path,
-    producer_command: &str,
+    producer_command: ProducerCommand<'_>,
 ) -> Result<String, String> {
-    let command = apply_substitutions(producer_command, fixture_path);
+    let command = apply_substitutions(producer_command.command, fixture_path);
     let output = Command::new("sh")
         .arg("-c")
         .arg(&command)
@@ -95,13 +127,23 @@ fn run_producer(
         .output()
         .map_err(|error| format!("failed to run `{command}`: {error}"))?;
 
-    if !output.status.success() {
-        return Err(format!(
-            "command failed: {command}\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ));
+    match (producer_command.expected_status, output.status.success()) {
+        (ExpectedStatus::Success, true) | (ExpectedStatus::Failure, false) => {}
+        (ExpectedStatus::Success, false) => {
+            return Err(format!(
+                "command failed: {command}\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        (ExpectedStatus::Failure, true) => {
+            return Err(format!(
+                "command succeeded but was expected to fail: {command}\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
     }
 
     String::from_utf8(output.stdout)

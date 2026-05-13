@@ -1,0 +1,10 @@
+// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+
+func main() -> Mystery
+{
+    return 0
+}
+
+// CHECK: failed to check
+// CHECK: semantic analysis failed
+// CHECK: unknown type `Mystery`
