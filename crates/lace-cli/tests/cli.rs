@@ -77,7 +77,14 @@ fn check_emit_kind_is_retired() {
 #[test]
 fn invalid_diagnostic_format_is_rejected() {
     lace()
-        .args(["compile", "input.lace", "--diagnostic-format", "xml"])
+        .args([
+            "compile",
+            "input.lace",
+            "--emit",
+            "hir",
+            "--diagnostic-format",
+            "xml",
+        ])
         .assert()
         .failure()
         .stderr(
@@ -104,18 +111,25 @@ fn compile_hir_loads_plain_lace_source() {
 }
 
 #[test]
-fn compile_defaults_to_hir_output() {
-    let path = temporary_path("lace");
-    fs::write(&path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
-
+fn compile_requires_emit_option() {
     lace()
-        .args(["compile", path.to_str().unwrap()])
+        .args(["compile", "input.lace"])
         .assert()
-        .success()
-        .stdout("module\n  function main -> Int32\n    block\n      return\n        integer 0 : Int32\n")
-        .stderr("");
+        .failure()
+        .stderr(
+            predicate::str::contains("required").and(predicate::str::contains("--emit <KIND>")),
+        );
+}
 
-    fs::remove_file(path).unwrap();
+#[test]
+fn compile_requires_emit_option_with_output_path() {
+    lace()
+        .args(["compile", "input.lace", "-o", "output.hir"])
+        .assert()
+        .failure()
+        .stderr(
+            predicate::str::contains("required").and(predicate::str::contains("--emit <KIND>")),
+        );
 }
 
 #[test]
@@ -249,6 +263,17 @@ fn compile_object_writes_output_path() {
 }
 
 #[test]
+fn compile_object_requires_output_path() {
+    lace()
+        .args(["compile", "input.lace", "--emit", "object"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "lace: --emit object requires -o <PATH>",
+        ));
+}
+
+#[test]
 fn compile_executable_requires_output_path() {
     lace()
         .args(["compile", "input.lace", "--emit", "executable"])
@@ -302,8 +327,17 @@ fn compile_llvm_ir_reports_unavailable_backend() {
                 .and(predicate::str::contains("llvm")),
         );
 
+    let object_path = temporary_path("o");
+
     lace()
-        .args(["compile", path.to_str().unwrap(), "--emit", "object"])
+        .args([
+            "compile",
+            path.to_str().unwrap(),
+            "--emit",
+            "object",
+            "-o",
+            object_path.to_str().unwrap(),
+        ])
         .assert()
         .failure()
         .stderr(
@@ -311,7 +345,7 @@ fn compile_llvm_ir_reports_unavailable_backend() {
                 .and(predicate::str::contains("object")),
         );
 
-    let output_path = temporary_path("executable");
+    let executable_path = temporary_path("executable");
 
     lace()
         .args([
@@ -320,7 +354,7 @@ fn compile_llvm_ir_reports_unavailable_backend() {
             "--emit",
             "executable",
             "-o",
-            output_path.to_str().unwrap(),
+            executable_path.to_str().unwrap(),
         ])
         .assert()
         .failure()
@@ -329,7 +363,8 @@ fn compile_llvm_ir_reports_unavailable_backend() {
                 .and(predicate::str::contains("executable")),
         );
 
-    assert!(!output_path.exists());
+    assert!(!object_path.exists());
+    assert!(!executable_path.exists());
 
     fs::remove_file(path).unwrap();
 }

@@ -77,7 +77,7 @@ struct CompileCommand {
     inputs: Vec<PathBuf>,
 
     /// Compiler stage or artifact to emit.
-    #[arg(long, value_enum, default_value = "hir", value_name = "KIND")]
+    #[arg(long, value_enum, required = true, value_name = "KIND")]
     emit: EmitKind,
 
     /// Write output to the given path.
@@ -98,6 +98,12 @@ impl CompileCommand {
             diagnostic_format,
         } = self;
         let _reserved_options = diagnostic_format;
+
+        if emit == EmitKind::Object && output.is_none() {
+            eprintln!("lace: --emit object requires -o <PATH>");
+            return ExitCode::FAILURE;
+        }
+
         let driver_options = match emit {
             EmitKind::Executable => match output.as_ref() {
                 Some(output_path) => lace_driver::CompileOptions::new(emit.into())
@@ -131,12 +137,9 @@ impl CompileCommand {
                         }
                     }
                     EmitKind::Object => {
-                        let Some(output_path) = output.as_deref() else {
-                            eprintln!(
-                                "lace: --emit object requires -o <PATH> until default object paths are implemented"
-                            );
-                            return ExitCode::FAILURE;
-                        };
+                        let output_path = output
+                            .as_deref()
+                            .expect("object emit output path should be validated before compile");
                         let object = result.object().expect("object emit should produce bytes");
 
                         if let Err(error) = fs::write(output_path, object) {
@@ -220,9 +223,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compile_defaults_to_hir_and_human_diagnostics() {
-        let command = LaceCommand::try_parse_from(["lace", "compile", "input.lace"])
-            .expect("compile command should parse");
+    fn compile_requires_emit_option() {
+        let error = LaceCommand::try_parse_from(["lace", "compile", "input.lace"])
+            .expect_err("compile command should require an explicit emit kind");
+
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        assert!(error.to_string().contains("--emit <KIND>"));
+    }
+
+    #[test]
+    fn compile_accepts_emit_and_defaults_to_human_diagnostics() {
+        let command =
+            LaceCommand::try_parse_from(["lace", "compile", "input.lace", "--emit", "hir"])
+                .expect("compile command should parse");
         let LaceSubcommand::Compile(command) = command.command;
 
         assert_eq!(command.inputs, vec![PathBuf::from("input.lace")]);
@@ -255,9 +271,10 @@ mod tests {
 
     #[test]
     fn compile_accepts_multiple_source_file_inputs() {
-        let command =
-            LaceCommand::try_parse_from(["lace", "compile", "a.lace", "b.lace", "c.lace"])
-                .expect("compile command should parse multiple inputs");
+        let command = LaceCommand::try_parse_from([
+            "lace", "compile", "a.lace", "b.lace", "c.lace", "--emit", "hir",
+        ])
+        .expect("compile command should parse multiple inputs");
         let LaceSubcommand::Compile(command) = command.command;
 
         assert_eq!(
