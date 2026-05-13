@@ -295,7 +295,7 @@ mod real_llvm {
             let parameter_types = function
                 .parameters()
                 .iter()
-                .map(|parameter| match parameter.type_id() {
+                .map(|parameter| match parameter.parameter_type() {
                     LIRType::Int32 => self.context.i32_type().into(),
                 })
                 .collect::<Vec<BasicMetadataTypeEnum<'ctx>>>();
@@ -347,9 +347,9 @@ mod real_llvm {
             instruction: &LIRIntegerConstantInstruction,
             values: &mut HashMap<LIRValueID, BasicValueEnum<'ctx>>,
         ) {
-            if instruction.type_id() != LIRType::Int32 {
+            if instruction.value_type() != LIRType::Int32 {
                 self.diagnostics.push(unsupported_lir_type_diagnostic(
-                    instruction.type_id(),
+                    instruction.value_type(),
                     instruction.span(),
                 ));
                 return;
