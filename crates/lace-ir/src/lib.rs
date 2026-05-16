@@ -12,10 +12,14 @@
 //! instructions define explicit value IDs, and every block ends with a
 //! terminator.
 //!
-//! The current LIR is intentionally small. It is the first backend-facing shape
-//! that can express the initial `return 0` language slice, while leaving obvious
-//! room for later branches, calls, locals, and richer primitive types.
+//! The current LIR is intentionally small. It expresses the initial
+//! value-returning function slice with explicit values and terminators, and it
+//! rejects checked HIR that has no backend-facing encoding yet.
 //!
+
+// Lowering sits between semantic analysis and backend code generation. Its
+// dependencies therefore split three ways: diagnostics for unsupported lowered
+// constructs, checked HIR as input, and source spans for preserving blame.
 
 use std::error::Error;
 use std::fmt::{self, Write};
@@ -29,31 +33,20 @@ use lace_sema::{
 };
 use lace_source::Span;
 
-// # Lowered Intermediate Representation
+// # Lowering HIR to LIR
 //
-// LIR is the first compiler representation that asks downstream phases to think
-// in terms of executable structure rather than source-language syntax. The
-// semantic checker has already decided what the program means well enough for
-// this slice: names and primitive types have been checked, invalid expressions
-// have been kept out of successful HIR, and statement scraps have been resolved
-// into parsed HIR bodies. Lowering is therefore free to be strict about HIR
-// invariants while still issuing ordinary diagnostics for backend limitations
-// that are not user-language errors.
-//
-// The file is organized in the same order as the phase itself:
-//
-// - public entry points for lowering and debug dumps,
-// - the LIR data model that backend crates consume,
-// - the private HIR-to-LIR lowering algorithm,
-// - the debug tree dumper used by tests and early inspection, and
-// - tests that exercise the public API rather than private helper details.
+// **Lowering** consumes checked HIR and produces **LIR**, the first Lace
+// representation shaped for backend code generation. Semantic analysis has
+// already handled user-language errors, so poisoned HIR is a compiler invariant
+// violation here. Missing LIR encodings are different: they are diagnostics
+// about the compiler slice this backend path can currently lower.
 
 // ## Public Phase Boundary
 //
-// Callers hand this crate checked HIR and either receive a complete LIR module
-// list or a collection of lowering diagnostics. The API deliberately accepts a
-// slice of modules because one literate source document can produce multiple
-// parsed module chunks before compilation joins them for a single emit request.
+// Clients interact with lowering at compile-request granularity. A source
+// document may yield several checked module chunks, but the backend path wants
+// either every chunk lowered or the diagnostics for the chunks that cannot cross
+// this phase boundary.
 
 /// Lowers checked HIR modules into backend-facing LIR modules.
 ///
@@ -118,11 +111,10 @@ pub fn dump_lir_modules(modules: &[LIRModule]) -> String {
 
 // ## Representation
 //
-// The representation starts with modules and functions because those are still
-// natural compilation units for the backend. Inside a function, however, LIR
-// switches to control-flow terminology: blocks contain instructions and an
-// explicit terminator. This first slice always emits a single `entry` block, but
-// the public shape already teaches the backend to expect a block list.
+// LIR keeps modules and functions as backend compilation units, then switches
+// function bodies to executable structure. Blocks own ordered value definitions
+// and exactly one terminator, while signatures use concrete lowered types
+// instead of semantic handles.
 
 /// LIR for one checked module chunk after lowering from HIR.
 ///
@@ -153,9 +145,8 @@ impl LIRModule {
 /// LIR for a function with explicit basic blocks.
 ///
 /// Functions keep their source-level name and lowered signature, then present
-/// their executable body as a sequence of basic blocks. Later control-flow
-/// features can add more blocks without changing the backend's basic traversal
-/// model.
+/// their executable body as a sequence of basic blocks. The present lowerer
+/// emits one `entry` block, and consumers still treat the body as a block list.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LIRFunction {
@@ -335,9 +326,9 @@ impl LIRInstruction {
 
 /// LIR instruction that defines an integer constant.
 ///
-/// The instruction preserves the literal spelling so later diagnostics, dumps,
-/// or constant-folding work can distinguish source forms if needed. Its value
-/// type records the semantic integer type after lowering.
+/// The instruction preserves the literal spelling because HIR has not yet
+/// normalized integer constants. Its value type records the concrete integer
+/// encoding selected by lowering.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LIRIntegerConstantInstruction {
@@ -375,9 +366,8 @@ impl LIRIntegerConstantInstruction {
 
 /// Terminator instructions that end LIR basic blocks.
 ///
-/// Terminators are separate from ordinary instructions because they define the
-/// outgoing control-flow edge of a block. The first slice has only returns; later
-/// conditional and looping constructs will extend this enum.
+/// Terminators are separate from ordinary instructions so every block exposes
+/// its control-transfer operation without scanning its value definitions.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LIRTerminator {
@@ -398,14 +388,13 @@ impl LIRTerminator {
 
 /// LIR return terminator.
 ///
-/// Value-returning functions carry the returned value ID. The optional shape is
-/// reserved for the future `Unit` model, where a function can return without a
-/// value.
+/// The present LIR type system has only value-returning functions, so every
+/// return terminator names the value it returns.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LIRReturnTerminator {
     span: Span,
-    value: Option<LIRValueID>,
+    value: LIRValueID,
 }
 
 impl LIRReturnTerminator {
@@ -415,9 +404,9 @@ impl LIRReturnTerminator {
         self.span
     }
 
-    /// Returns the returned value, if this is a value-returning function.
+    /// Returns the value returned from the function.
     ///
-    pub fn value(&self) -> Option<LIRValueID> {
+    pub fn value(&self) -> LIRValueID {
         self.value
     }
 }
@@ -460,12 +449,10 @@ impl Error for LoweringError {}
 
 // ## Lowering HIR Into LIR
 //
-// The lowering algorithm is intentionally direct. It walks modules and
-// functions in source order, translates semantic type handles to concrete LIR
-// types, and builds the one entry block that the current language slice can
-// express. The important design boundary is not algorithmic cleverness; it is
-// keeping malformed HIR out of backend code while still reporting ordinary
-// unsupported-lowering cases as diagnostics.
+// The lowerer walks source order and records diagnostics for the whole request.
+// A module or function is returned only when its own lowering succeeds, so
+// partial LIR cannot escape, but callers still see every unsupported construct
+// discovered during the pass.
 //
 
 struct HIRToLIRLowerer {
@@ -482,10 +469,6 @@ impl HIRToLIRLowerer {
     fn lower_module(&mut self, module: &HIRModule) -> Option<LIRModule> {
         let diagnostics_before = self.diagnostics.len();
 
-        // Modules are independent lowering units for diagnostics, but this
-        // phase keeps all diagnostics in one sink so a compile request can
-        // report every currently unsupported construct it found.
-        //
         let functions = module
             .functions()
             .iter()
@@ -508,10 +491,9 @@ impl HIRToLIRLowerer {
         let return_type = self.lower_semantic_type(function.return_type(), function.name_span())?;
         let mut entry_block = EntryBlockBuilder::new(function.body().span());
 
-        // The current HIR statement subset has no branches or local bindings, so
-        // every function body lowers into a single entry block. Scrap references
-        // are flattened here because they are presentational structure rather
-        // than runtime control flow.
+        // The statement subset has no branches or local bindings, so every
+        // checked body contributes to one `entry` block. Scrap references are
+        // transparent here: they supply checked statements, not runtime edges.
         //
         entry_block.extend_from_hir_block(function.body(), self);
 
@@ -633,7 +615,9 @@ impl EntryBlockBuilder {
         // block.
         //
         let diagnostics_before = lowerer.diagnostics.len();
-        let value = self.lower_expression(statement.expression(), lowerer);
+        let Some(value) = self.lower_expression(statement.expression(), lowerer) else {
+            return;
+        };
 
         if lowerer.diagnostics.len() == diagnostics_before {
             self.terminator = Some(LIRTerminator::Return(LIRReturnTerminator {
@@ -652,10 +636,9 @@ impl EntryBlockBuilder {
             return;
         }
 
-        // Scraps are already resolved and semantically checked. LIR removes the
-        // presentational boundary and appends each definition body in resolved
-        // order, exactly as if those statements had appeared at the reference
-        // site in source order.
+        // Resolved scraps are presentation, not control flow. Lowering appends
+        // each checked definition body at the reference site, preserving the
+        // order semantic analysis already accepted.
         //
         for body in statement.definition_bodies() {
             self.extend_from_hir_block(body, lowerer);
@@ -710,9 +693,9 @@ impl EntryBlockBuilder {
             return true;
         }
 
-        // A later CFG-building lowerer will split control-flow paths before
-        // reaching this check. In the one-entry-block slice, any statement after
-        // a terminator is structurally unreachable.
+        // In this one-block lowering strategy, a terminator closes the only
+        // executable path through the function body. Any later statement is
+        // therefore unreachable in LIR, regardless of how it appeared in HIR.
         //
         lowerer.diagnostics.push(Diagnostic::new(
             Severity::Error,
@@ -745,9 +728,9 @@ impl EntryBlockBuilder {
 
 // ## Debug Tree Dumps
 //
-// The dumper is deliberately boring: it walks the public LIR accessors and
-// prints a compact tree. That keeps tests aimed at observable LIR structure
-// without making the dump itself a stability promise.
+// A **debug dump** renders public LIR structure for tests and inspection. The
+// text is a view over the IR, not a second representation, so the dumper stays
+// close to accessors and avoids exposing private lowering state.
 //
 
 struct LIRTreeDumper {
@@ -834,10 +817,9 @@ impl LIRTreeDumper {
 
     fn dump_terminator(&mut self, terminator: &LIRTerminator) {
         match terminator {
-            LIRTerminator::Return(terminator) => match terminator.value() {
-                Some(value) => self.line(format_args!("return {}", value_name(value))),
-                None => self.line("return"),
-            },
+            LIRTerminator::Return(terminator) => {
+                self.line(format_args!("return {}", value_name(terminator.value())));
+            }
         }
     }
 
@@ -862,11 +844,9 @@ fn value_name(value: LIRValueID) -> String {
 
 // ## Tests
 //
-// These tests exercise the public lowering API from parsed and semantically
-// checked Lace snippets. They intentionally use the debug dump only as a cheap
-// observation point for real behavior: parameters survive lowering, statement
-// scraps flatten into the entry block, and malformed control flow reports the
-// diagnostics promised by the lowering boundary.
+// Tests drive lowering through parsed and checked snippets. They inspect public
+// LIR accessors for behavior and use dump text sparingly, only to keep the
+// inspection view aligned with the structure it claims to render.
 //
 
 #[cfg(test)]
@@ -908,7 +888,7 @@ mod tests {
 
         let LIRTerminator::Return(terminator) = block.terminator();
 
-        assert_eq!(terminator.value(), Some(LIRValueID(0)));
+        assert_eq!(terminator.value(), LIRValueID(0));
         assert_eq!(
             dump_lir_module(&lir_module),
             "module\n  function main -> Int32\n    block entry\n      %0 = integer 0 : Int32\n      return %0\n"
@@ -933,10 +913,6 @@ mod tests {
 
         assert_eq!(parameter.name(), "value");
         assert_eq!(parameter.parameter_type(), LIRType::Int32);
-        assert_eq!(
-            dump_lir_module(&lir_module),
-            "module\n  function ignored(value: Int32) -> Int32\n    block entry\n      %0 = integer 0 : Int32\n      return %0\n"
-        );
     }
 
     #[test]
@@ -951,11 +927,17 @@ mod tests {
         );
 
         let lir_module = lower_hir_module(&hir_module).expect("scrap HIR should lower to LIR");
+        let function = &lir_module.functions()[0];
 
-        assert_eq!(
-            dump_lir_module(&lir_module),
-            "module\n  function main -> Int32\n    block entry\n      %0 = integer 0 : Int32\n      return %0\n"
-        );
+        assert_eq!(function.blocks().len(), 1);
+
+        let block = &function.blocks()[0];
+
+        assert_eq!(block.instructions().len(), 1);
+
+        let LIRTerminator::Return(terminator) = block.terminator();
+
+        assert_eq!(terminator.value(), LIRValueID(0));
     }
 
     #[test]

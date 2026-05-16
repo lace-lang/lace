@@ -16,36 +16,28 @@
 //! conditional compilation.
 //!
 
+// The always-compiled facade depends only on diagnostics and LIR modules. LLVM
+// APIs stay behind the `llvm` feature so callers can use stable Rust signatures
+// even when the backend implementation is absent.
+
 use std::error::Error;
 use std::fmt;
 
 use lace_diagnostics::Diagnostic;
 use lace_ir::LIRModule;
 
-// # LLVM Code Generation
+// # Emitting LLVM Artifacts
 //
-// LLVM is the first concrete backend for Lace. At this stage the backend's job
-// is intentionally narrow: translate the current LIR subset into a single LLVM
-// module and emit one artifact for one explicit source-file input. The driver
-// owns source loading, semantic analysis, lowering, and output-path policy. This
-// crate owns only the final backend boundary: feature availability, LIR-to-LLVM
-// construction, LLVM verification, and target-specific object bytes.
-//
-// The file is arranged in the order a compile request crosses that boundary:
-//
-// - the public facade used by `lace-driver`,
-// - the error type shared by feature-enabled and feature-disabled builds,
-// - the conditional dispatch that keeps LLVM types out of non-LLVM builds,
-// - the inkwell implementation for LLVM-enabled builds, and
-// - tests that exercise the public backend contract.
+// **Artifact emission** consumes LIR and produces an external compiler artifact:
+// textual LLVM IR or host object bytes. This crate does not parse, check, lower,
+// link, or choose output paths. It answers the backend question: can this build
+// translate the requested LIR into LLVM, verify it, and materialize the artifact?
 
 // ## Public Backend Boundary
 //
-// Higher-level crates should be able to ask about backend availability and call
-// the same emission functions regardless of whether this crate was built with
-// LLVM. That keeps feature policy centralized: callers report the same stable
-// diagnostic for `--emit llvm-ir`, `--emit object`, and `--emit executable`
-// instead of duplicating conditional compilation around each use site.
+// The public API is stable across feature sets. Callers may ask for capability
+// or invoke emission directly; either path reports the same backend error when
+// LLVM support is absent.
 
 /// Returns whether this build includes the LLVM backend implementation.
 ///
@@ -98,14 +90,10 @@ pub fn emit_object_module(module: &LIRModule) -> Result<Vec<u8>, LLVMCodegenErro
 
 // ## Error Reporting
 //
-// Backend failures divide into two families. Some failures are environmental:
-// LLVM support may be absent from this build, the native target might not
-// initialize, or object emission can fail after LLVM accepts the module. Other
-// failures are program-structural: the current backend might see well-formed LIR
-// that is outside its implemented subset, or LLVM's builder/verification APIs
-// might reject a construct. `LLVMCodegenError` keeps those structured
-// diagnostics when source spans make the failure useful to present like other
-// compiler diagnostics.
+// Backend failures separate environment from LIR structure. Missing LLVM support
+// and target-machine failures have no source span. Unsupported LIR and LLVM
+// builder failures can point at source-derived spans, so `LLVMCodegenError`
+// carries optional diagnostics alongside its summary.
 
 /// Error returned when LLVM code generation cannot produce the requested artifact.
 ///
@@ -175,11 +163,9 @@ impl Error for LLVMCodegenError {}
 
 // ## Feature Gate
 //
-// The public facade above delegates to a pair of private implementations. The
-// non-LLVM versions intentionally fail late with the same error type; this makes
-// the disabled-backend behavior easy to test and keeps `lace-driver` free from
-// backend-crate internals. The LLVM-enabled versions enter the inkwell module
-// below, where LLVM types are allowed to appear.
+// The feature gate is a dispatch boundary, not a second backend. Non-LLVM builds
+// return the same unavailable error from every emission entry point; LLVM builds
+// delegate into code that is allowed to name inkwell types.
 
 #[cfg(not(feature = "llvm"))]
 fn emit_llvm_ir_modules_impl(_modules: &[LIRModule]) -> Result<String, LLVMCodegenError> {
@@ -203,15 +189,18 @@ fn emit_object_modules_impl(modules: &[LIRModule]) -> Result<Vec<u8>, LLVMCodege
 
 // ## LLVM-Enabled Backend
 //
-// Everything below this point is compiled only when the `llvm` feature is
-// enabled. The private module keeps inkwell's lifetime-rich API away from the
-// always-compiled facade, which is valuable for both build hygiene and reader
-// orientation: outside the module, code talks in terms of Lace LIR and backend
-// artifacts; inside the module, code talks in terms of LLVM contexts, modules,
-// builders, target machines, and values.
+// The enabled backend constructs one LLVM module from all LIR chunks, finishes
+// that module as text or object bytes, and converts backend-local failures into
+// `LLVMCodegenError`. Inkwell lifetimes remain contained here so the facade can
+// keep ordinary Rust signatures.
 
 #[cfg(feature = "llvm")]
 mod llvm_enabled_backend {
+    // Translation needs stateful LLVM builders, target-machine services for
+    // object emission, a per-block value map, and source spans for diagnostics.
+    // Keeping those imports local makes the enabled backend's dependencies
+    // visible at the boundary where they first matter.
+
     use std::collections::HashMap;
     use std::fmt;
 
@@ -262,12 +251,9 @@ mod llvm_enabled_backend {
         })
     }
 
-    // Textual IR and object emission share the same front half: create a fresh
-    // LLVM context/module pair, translate every lowered LIR module into it, and
-    // stop if the translation accumulated source-oriented diagnostics. The
-    // caller-supplied continuation then performs the artifact-specific tail:
-    // verification plus printing for textual IR, or target setup plus object
-    // writing for object output.
+    // Textual IR and object output share the translation front end. The
+    // continuation receives the completed LLVM module and performs only the
+    // artifact-specific tail.
     //
     fn with_llvm_module_from_lir<T>(
         modules: &[LIRModule],
@@ -295,11 +281,9 @@ mod llvm_enabled_backend {
         })
     }
 
-    // Object emission is where LLVM leaves its target-independent IR world.
-    // The backend currently emits for the host, which matches the first CLI
-    // slice: compile one source file into an object file that the host linker
-    // can consume. Cross-compilation will eventually make this a request
-    // parameter rather than a process-global query.
+    // Host object emission configures the module with LLVM's native target
+    // triple and data layout before object writing. Target-dependent state stays
+    // out of LIR-to-LLVM translation.
     //
     fn host_target_machine() -> Result<TargetMachine, LLVMCodegenError> {
         Target::initialize_native(&InitializationConfig::default()).map_err(|message| {
@@ -332,20 +316,10 @@ mod llvm_enabled_backend {
             })
     }
 
-    fn unsupported_lir_type_diagnostic(type_id: LIRType, span: Span) -> Diagnostic {
-        Diagnostic::new(
-            Severity::Error,
-            format!("unsupported LIR type `{type_id:?}`"),
-            Label::new(span, "type cannot be emitted as LLVM IR yet"),
-        )
-    }
-
-    // `LIRToLLVMGenerator` owns the mutable state for translating one group of
-    // LIR modules into one LLVM module. The LLVM context/module/builder are
-    // borrowed from `with_llvm_module_from_lir` so their lifetimes match
-    // inkwell's expectations, while the generator itself owns only the
-    // diagnostics that should be reported after the whole request has been
-    // inspected.
+    // `LIRToLLVMGenerator` translates one backend request into one mutable LLVM
+    // module. It borrows LLVM construction objects and owns diagnostics, so
+    // translation can inspect all functions before deciding whether artifact
+    // emission may continue.
     //
     struct LIRToLLVMGenerator<'ctx, 'backend> {
         context: &'ctx Context,
@@ -375,9 +349,9 @@ mod llvm_enabled_backend {
         }
 
         fn emit_function(&mut self, function: &LIRFunction) {
-            // The current lowering pass emits one `entry` block per function.
-            // Rejecting multi-block LIR here makes that backend limitation
-            // explicit without pretending it is a Lace-language semantic error.
+            // The current LLVM backend accepts one-block functions. Seeing more
+            // blocks is a backend limitation rather than a source-language
+            // error, so the generator records a diagnostic and skips this body.
             //
             if function.blocks().len() != 1 {
                 self.diagnostics.push(Diagnostic::new(
@@ -399,10 +373,9 @@ mod llvm_enabled_backend {
         }
 
         fn declare_function(&mut self, function: &LIRFunction) -> Option<FunctionValue<'ctx>> {
-            // LLVM functions live in a flat symbol table inside the generated
-            // module. LIR currently reaches the backend with source-level names,
-            // so the backend diagnoses duplicate LLVM symbols before emitting a
-            // body that would be hard to relate back to one source function.
+            // LLVM module symbols are flat. The backend diagnoses duplicate
+            // source-level names before adding a body, because LLVM's verifier
+            // would not relate the conflict back to the Lace function span.
             //
             if self.module.get_function(function.name()).is_some() {
                 self.diagnostics.push(Diagnostic::new(
@@ -453,16 +426,21 @@ mod llvm_enabled_backend {
 
             self.builder.position_at_end(llvm_block);
 
-            // Within one LIR block, instruction results are explicit value IDs.
-            // The backend materializes those IDs as LLVM SSA values and keeps a
-            // local map so terminators can find the value they reference without
-            // holding Rust references into the instruction list.
+            // A block-local map connects LIR value IDs to LLVM SSA values.
+            // Instructions populate it in order; the terminator resolves its
+            // returned value through the same map. If instruction emission fails,
+            // the block stops there so derivative missing-value errors do not
+            // hide the original backend diagnostic.
             //
+            let diagnostics_before = self.diagnostics.len();
+
             for instruction in block.instructions() {
                 self.emit_instruction(instruction, &mut values);
             }
 
-            self.emit_terminator(block.terminator(), &values);
+            if self.diagnostics.len() == diagnostics_before {
+                self.emit_terminator(block.terminator(), &values);
+            }
         }
 
         fn emit_instruction(
@@ -482,37 +460,35 @@ mod llvm_enabled_backend {
             instruction: &LIRIntegerConstantInstruction,
             values: &mut HashMap<LIRValueID, BasicValueEnum<'ctx>>,
         ) {
-            // LIR has already selected a concrete integer type. The backend
-            // still parses the preserved literal spelling here because the
-            // current HIR does not yet carry a normalized constant value. That
-            // is a deliberate early-slice shortcut, not a long-term constant
-            // representation.
+            // LIR fixes the integer type, but HIR still stores literal spelling
+            // instead of a normalized value. The backend parses that spelling at
+            // the final boundary where an LLVM constant is required.
             //
-            if instruction.value_type() != LIRType::Int32 {
-                self.diagnostics.push(unsupported_lir_type_diagnostic(
-                    instruction.value_type(),
-                    instruction.span(),
-                ));
-                return;
-            }
+            let llvm_value = match instruction.value_type() {
+                LIRType::Int32 => {
+                    let Ok(value) = instruction.text().parse::<i32>() else {
+                        self.diagnostics.push(Diagnostic::new(
+                            Severity::Error,
+                            format!(
+                                "integer literal `{}` cannot be emitted as LLVM i32",
+                                instruction.text()
+                            ),
+                            Label::new(
+                                instruction.span(),
+                                "literal is outside the Int32 backend subset",
+                            ),
+                        ));
+                        return;
+                    };
 
-            let Ok(value) = instruction.text().parse::<u32>() else {
-                self.diagnostics.push(Diagnostic::new(
-                    Severity::Error,
-                    format!(
-                        "integer literal `{}` cannot be emitted as LLVM i32",
-                        instruction.text()
-                    ),
-                    Label::new(
-                        instruction.span(),
-                        "literal is outside the Int32 backend subset",
-                    ),
-                ));
-                return;
+                    self.context
+                        .i32_type()
+                        .const_int(value as u64, true)
+                        .as_basic_value_enum()
+                }
             };
-            let llvm_value = self.context.i32_type().const_int(u64::from(value), false);
 
-            values.insert(instruction.result(), llvm_value.as_basic_value_enum());
+            values.insert(instruction.result(), llvm_value);
         }
 
         fn emit_terminator(
@@ -522,20 +498,11 @@ mod llvm_enabled_backend {
         ) {
             match terminator {
                 LIRTerminator::Return(terminator) => {
-                    // A value-returning LIR terminator names an instruction
-                    // result from the same block. A missing entry is an
-                    // internal compiler error: lowering or a future LIR
-                    // transformation violated the representation contract, and
-                    // the backend must not present that as a Lace-language
-                    // diagnostic.
+                    // A return terminator names an instruction result from the
+                    // same block. A missing entry violates LIR structure, so the
+                    // backend must not present it as a Lace-language diagnostic.
                     //
-                    let Some(value_id) = terminator.value() else {
-                        self.record_builder_result(
-                            terminator.span(),
-                            self.builder.build_return(None),
-                        );
-                        return;
-                    };
+                    let value_id = terminator.value();
                     let value = values.get(&value_id).unwrap_or_else(|| {
                         panic!(
                             "internal compiler error: LIR return references undefined value `%{}`",
@@ -555,10 +522,9 @@ mod llvm_enabled_backend {
         where
             E: fmt::Debug,
         {
-            // Inkwell's builder can reject malformed LLVM construction even
-            // after LIR has passed the backend's own checks. Keeping these
-            // failures as diagnostics lets the driver print all backend
-            // complaints gathered for the request before returning an error.
+            // Inkwell can reject construction after our local checks. These
+            // failures stay diagnostic so a request reports every backend
+            // complaint it accumulates.
             //
             if let Err(error) = result {
                 self.diagnostics.push(Diagnostic::new(
@@ -581,11 +547,10 @@ mod llvm_enabled_backend {
 
 // ## Tests
 //
-// The codegen crate's own tests stay focused on the public backend contract:
-// disabled builds report a stable unavailable-backend error, and LLVM-enabled
-// builds can emit the smallest legal textual and object artifacts. Richer
-// source-to-backend behavior is exercised through `lace-driver` and CLI tests,
-// where parsing, semantic analysis, lowering, and code generation meet.
+// Tests here protect the backend boundary itself: disabled builds report the
+// stable unavailable error, and LLVM-enabled builds can emit minimal textual
+// and object artifacts. End-to-end source behavior belongs in driver and CLI
+// tests, where the whole compile pipeline meets.
 
 #[cfg(test)]
 mod tests {
@@ -612,17 +577,65 @@ mod tests {
 
     #[cfg(feature = "llvm")]
     #[test]
-    fn llvm_feature_can_emit_an_empty_module() {
-        let llvm_ir = emit_llvm_ir_modules(&[]).expect("empty module should emit");
+    fn llvm_feature_can_emit_a_returning_function_as_textual_ir() {
+        let module = lowered_module("func main() -> Int32\n{\n    return 0\n}\n");
 
-        assert!(llvm_ir.contains("ModuleID = 'lace'"));
+        let llvm_ir = emit_llvm_ir_module(&module).expect("function should emit as LLVM IR");
+
+        assert!(llvm_ir.contains("define i32 @main()"));
+        assert!(llvm_ir.contains("ret i32 0"));
     }
 
     #[cfg(feature = "llvm")]
     #[test]
-    fn llvm_feature_can_emit_an_empty_object_file() {
-        let object = emit_object_modules(&[]).expect("empty object should emit");
+    fn llvm_feature_can_emit_a_returning_function_as_an_object_file() {
+        let module = lowered_module("func main() -> Int32\n{\n    return 0\n}\n");
+
+        let object = emit_object_module(&module).expect("function should emit as an object file");
 
         assert!(!object.is_empty());
+    }
+
+    #[cfg(feature = "llvm")]
+    #[test]
+    fn llvm_feature_rejects_integer_literals_outside_int32_range() {
+        let module = lowered_module("func main() -> Int32\n{\n    return 2147483648\n}\n");
+
+        let error = emit_llvm_ir_module(&module).expect_err("literal should exceed Int32 range");
+
+        assert_eq!(error.diagnostics().len(), 1);
+        assert_eq!(
+            error.diagnostics()[0].message(),
+            "integer literal `2147483648` cannot be emitted as LLVM i32"
+        );
+        assert_eq!(
+            error.diagnostics()[0].primary().message(),
+            "literal is outside the Int32 backend subset"
+        );
+    }
+
+    #[cfg(feature = "llvm")]
+    fn lowered_module(text: &str) -> LIRModule {
+        use lace_ir::lower_hir_module;
+        use lace_literate::TokenRange;
+        use lace_sema::check_module;
+        use lace_source::{BytePosition, SourceManager};
+
+        let mut sources = SourceManager::new();
+        let source_id = sources.add_source("test.lace", text);
+        let source = sources.source(source_id).unwrap();
+        let whole_file_span = source
+            .span(BytePosition::new(0), source.text().end_position())
+            .unwrap();
+        let lexed_code_block = lace_lex::lex_code_block(source, whole_file_span).unwrap();
+        let chunks = lace_literate::chunk_code_block(&lexed_code_block);
+        let module_chunk = chunks
+            .module_chunk()
+            .unwrap_or(TokenRange::new(0, lexed_code_block.tokens().len()));
+        let syntax_module =
+            lace_syntax::parse_module_chunk(&lexed_code_block, module_chunk).unwrap();
+        let hir_module = check_module(&syntax_module).expect("source should check");
+
+        lower_hir_module(&hir_module).expect("checked HIR should lower")
     }
 }
