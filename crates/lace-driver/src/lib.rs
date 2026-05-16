@@ -4,7 +4,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use lace_codegen_llvm::LLVMCodegenError;
+use lace_codegen_llvm::LLVMBackendError;
 use lace_ir::{LIRModule, LoweringError};
 use lace_lex::{LexError, LexedCodeBlock};
 use lace_link::LinkError;
@@ -30,7 +30,7 @@ pub enum EmitKind {
     LIR,
     /// Emit textual LLVM IR.
     LLVMIR,
-    /// Emit a native object file.
+    /// Emit host-target object code.
     Object,
     /// Emit a linked executable.
     Executable,
@@ -554,10 +554,10 @@ pub enum CompileError {
         source_name: String,
         source: LoweringError,
     },
-    /// Lowered IR could not be emitted by the LLVM backend.
-    GenerateLLVM {
+    /// The LLVM backend could not emit the requested artifact from lowered IR.
+    EmitLLVMArtifact {
         source_name: String,
-        source: LLVMCodegenError,
+        source: LLVMBackendError,
     },
     /// A temporary directory for linker inputs could not be created.
     CreateTemporaryObjectDirectory { source: io::Error },
@@ -632,13 +632,13 @@ impl fmt::Display for CompileError {
             } => {
                 write!(formatter, "failed to lower {source_name}: {source}")
             }
-            CompileError::GenerateLLVM {
+            CompileError::EmitLLVMArtifact {
                 source_name,
                 source,
             } => {
                 write!(
                     formatter,
-                    "failed to generate LLVM output for {source_name}: {source}"
+                    "failed to emit LLVM artifact for {source_name}: {source}"
                 )
             }
             CompileError::CreateTemporaryObjectDirectory { source } => {
@@ -670,7 +670,7 @@ impl Error for CompileError {
             CompileError::ParseSource { source, .. } => Some(source),
             CompileError::CheckSource { source, .. } => Some(source),
             CompileError::LowerSource { source, .. } => Some(source),
-            CompileError::GenerateLLVM { source, .. } => Some(source),
+            CompileError::EmitLLVMArtifact { source, .. } => Some(source),
             CompileError::CreateTemporaryObjectDirectory { source } => Some(source),
             CompileError::WriteTemporaryObject { source, .. } => Some(source),
             CompileError::LinkExecutable { source } => Some(source),
@@ -776,8 +776,8 @@ where
     )?;
     validate_executable_entry_point(emit, &checked_modules)?;
     let lowered_modules = lower_checked_modules(&source_manager, &inputs, emit, &checked_modules)?;
-    let llvm_ir = generate_llvm_ir(&source_manager, &inputs, emit, lowered_modules.as_deref())?;
-    let object = generate_object(&source_manager, &inputs, emit, lowered_modules.as_deref())?;
+    let llvm_ir = emit_llvm_ir(&source_manager, &inputs, emit, lowered_modules.as_deref())?;
+    let object = emit_object_code(&source_manager, &inputs, emit, lowered_modules.as_deref())?;
     let executable_path = link_executable(emit, object.as_deref(), options.output_path())?;
     let object = if emit == EmitKind::Object {
         object
@@ -1329,7 +1329,7 @@ fn lower_checked_modules(
     Ok(Some(lowered_modules))
 }
 
-fn generate_llvm_ir(
+fn emit_llvm_ir(
     source_manager: &SourceManager,
     inputs: &[CompileInput],
     emit: EmitKind,
@@ -1341,12 +1341,12 @@ fn generate_llvm_ir(
 
     let lowered_modules = lowered_modules.expect("LLVM IR emit should lower modules first");
     let llvm_ir = lace_codegen_llvm::emit_llvm_ir_modules(lowered_modules)
-        .map_err(|source| llvm_compile_error(source_manager, inputs, source))?;
+        .map_err(|source| llvm_backend_compile_error(source_manager, inputs, source))?;
 
     Ok(Some(llvm_ir))
 }
 
-fn generate_object(
+fn emit_object_code(
     source_manager: &SourceManager,
     inputs: &[CompileInput],
     emit: EmitKind,
@@ -1357,8 +1357,8 @@ fn generate_object(
     }
 
     let lowered_modules = lowered_modules.expect("object emit should lower modules first");
-    let object = lace_codegen_llvm::emit_object_modules(lowered_modules)
-        .map_err(|source| llvm_compile_error(source_manager, inputs, source))?;
+    let object = lace_codegen_llvm::emit_host_object_modules(lowered_modules)
+        .map_err(|source| llvm_backend_compile_error(source_manager, inputs, source))?;
 
     Ok(Some(object))
 }
@@ -1449,10 +1449,10 @@ fn lowering_compile_error(
     }
 }
 
-fn llvm_compile_error(
+fn llvm_backend_compile_error(
     source_manager: &SourceManager,
     inputs: &[CompileInput],
-    source: LLVMCodegenError,
+    source: LLVMBackendError,
 ) -> CompileError {
     let source_name = source
         .diagnostics()
@@ -1460,7 +1460,7 @@ fn llvm_compile_error(
         .map(|diagnostic| source_name(source_manager, diagnostic.primary().span().source_id()))
         .unwrap_or_else(|| source_name(source_manager, inputs[0].source_id()));
 
-    CompileError::GenerateLLVM {
+    CompileError::EmitLLVMArtifact {
         source_name,
         source,
     }
