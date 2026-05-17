@@ -5,36 +5,59 @@
 
 //! LLVM backend for the Lace compiler.
 //!
-//! This crate consumes lowered LIR modules and produces LLVM-backed code
-//! artifacts. The public API remains available in builds without LLVM support
-//! so the compile driver can report a stable backend-unavailable error.
+//! This crate consumes lowered LIR modules and produces textual LLVM IR or
+//! host-target object code. The public API remains available in builds without
+//! LLVM support so the compile driver can report a stable backend-unavailable
+//! error.
 //!
 
-// # LLVM Backend
+// # Generating Code With LLVM
 //
-// **Backend** means the compiler component that consumes LIR and produces code
-// artifacts for one backend technology. This crate is Lace's LLVM backend.
-// **Code generation** means the backend work of turning backend-facing compiler
-// representations into external code artifacts.
+// The process of translating a program into target-specific code is called
+// **code generation**. A compiler **backend** takes a program that has already
+// been semantically validated and generates code for some target machine. Code
+// generation, like lowering, is translation from one program representation to
+// another; the choice of term says where the translation sits in a particular
+// compiler pipeline.
 //
-// The backend decomposes into two compiler steps:
+// This crate implements a backend for the Lace compiler using the
+// [LLVM](https://llvm.org/) library. LLVM provides code generation
+// infrastructure for many target processors, operating systems, and object-file
+// formats. Using LLVM keeps Lace from needing its own machine-code generator for
+// every target and leaves room for later LLVM optimization passes.
 //
-// 1. Translate LIR into **LLVM IR**, LLVM's target-independent intermediate
-//    representation.
-// 2. Perform **emission**, which materializes a requested **artifact** from that
-//    LLVM IR.
+// This backend receives Lace programs that have already been lowered into LIR.
+// It breaks target-specific code generation into two main steps:
 //
-// Textual LLVM IR emission stops after the translation step and prints the
-// generated module. **Object code** emission chooses a **target**, configures the
-// module for that target, and asks LLVM's target machinery for relocatable
-// machine-code bytes. The only target exposed today is the **host**, the machine
-// running this compiler process.
+// - Translate LIR into **LLVM IR**, LLVM's (mostly) target-independent intermediate
+//   representation.
+// - Use LLVM to generate target-specific code from the LLVM IR, producing the
+//   requested **artifact**.
+//
+// An **artifact** is an externally consumable result of code generation.
+// Textual LLVM IR emission stops after the translation step and returns the
+// generated module as text. **Object code** is target-specific relocatable
+// machine code suitable for a linker. A **target** is the machine and ABI
+// environment object code is generated for. The only target exposed today is the
+// **host**, the machine running this compiler process.
 
 // ## Dependencies
 //
-// The always-compiled layer depends only on LIR and backend failure reporting.
-// Inkwell and LLVM target machinery stay behind the `llvm` Cargo feature so
-// non-LLVM builds preserve the same Rust API surface.
+// Integrating LLVM into our Lace compiler implementation in Rust comes with a
+// few complications: LLVM is a large library that can take a long time to build,
+// and its API is primarily exposed through (unsafe) C++.
+// We address the language mismatch by using the [Inkwell] package, which
+// provides a set of safe Rust APIs that wrap the core functionality of LLVM.
+// We address the problem of LLVM being a rather large dependency by making that
+// dependency *optional*.
+//
+// [Inkwell]: https://github.com/TheDan64/inkwell
+//
+// The Lace compiler can be built with or without the LLVM dependency included.
+// This crate's [Cargo configuration](../Cargo.toml) defines a feature named
+// `llvm`, and all of the code in this crate that depends on LLVM is defined in
+// modules which are only included via Rust's `#[cfg(feature = "llvm")]` feature
+// when the `llvm` feature is enabled.
 
 use lace_ir::LIRModule;
 
@@ -49,15 +72,15 @@ mod target;
 
 pub use error::{LLVMBackendError, LLVMBackendErrorKind};
 
-// ## Backend Availability
-//
-// Callers can check whether the LLVM implementation is compiled in before they
-// perform unrelated work. Emission entry points still return the same
-// backend-unavailable error if callers skip this query.
+// The rest of the code in this file is a *facade* API that is always available
+// with or without the `llvm` feature. While the facade API is always available,
+// the operations also always *fail* if built without LLVM enabled. To allow
+// client code to avoid calling into operations that will always fail, we provide
+// a helper routine that tests whether the LLVM backend is *actually* available:
 
-/// Returns whether this build includes the LLVM backend implementation.
+/// Is the LLVM backend available in this build?
 ///
-pub fn llvm_backend_available() -> bool {
+pub fn is_llvm_backend_available() -> bool {
     cfg!(feature = "llvm")
 }
 
@@ -101,7 +124,7 @@ pub enum LLVMArtifact {
     ObjectCode(Vec<u8>),
 }
 
-/// Emits lowered modules as the requested LLVM-backed artifact.
+/// Emits lowered modules as the requested LLVM artifact.
 ///
 pub fn emit_llvm_artifact(
     modules: &[LIRModule],

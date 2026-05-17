@@ -809,7 +809,7 @@ fn validate_emit_request(input_count: usize, options: &CompileOptions) -> Result
     match emit {
         EmitKind::HIR | EmitKind::LIR => Ok(()),
         EmitKind::LLVMIR | EmitKind::Object => {
-            if !lace_codegen_llvm::llvm_backend_available() {
+            if !lace_codegen_llvm::is_llvm_backend_available() {
                 return Err(CompileError::BackendUnavailable { emit });
             }
 
@@ -824,7 +824,7 @@ fn validate_emit_request(input_count: usize, options: &CompileOptions) -> Result
                 return Err(CompileError::MissingOutput { emit });
             }
 
-            if !lace_codegen_llvm::llvm_backend_available() {
+            if !lace_codegen_llvm::is_llvm_backend_available() {
                 return Err(CompileError::BackendUnavailable { emit });
             }
 
