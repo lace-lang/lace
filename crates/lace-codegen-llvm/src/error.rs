@@ -2,10 +2,10 @@
 //
 // Backend failures are not user-language diagnostics. Semantic analysis has
 // already accepted the program before LIR reaches this crate. The errors here
-// classify backend availability, explicit backend limitations, target
-// environment failures, and failures reported by LLVM itself. Broken LIR
-// structure remains an internal compiler bug and is handled by panicking at the
-// point where the violated invariant is observed.
+// classify explicit backend limitations, target environment failures, and
+// failures reported by LLVM itself. Broken LIR structure remains an internal
+// compiler bug and is handled by panicking at the point where the violated
+// invariant is observed.
 
 // ## Dependencies
 //
@@ -22,9 +22,6 @@ use lace_diagnostics::Diagnostic;
 ///
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LLVMBackendErrorKind {
-    /// This build was compiled without the LLVM backend implementation.
-    ///
-    BackendUnavailable,
     /// The input crossed the LIR boundary, but this backend slice cannot emit it yet.
     ///
     UnsupportedBackendCapability,
@@ -61,17 +58,6 @@ impl LLVMBackendError {
         &self.diagnostics
     }
 
-    #[cfg(not(feature = "llvm"))]
-    pub(crate) fn backend_unavailable() -> Self {
-        Self {
-            kind: LLVMBackendErrorKind::BackendUnavailable,
-            message: "LLVM backend is not available; rebuild with the `llvm` Cargo feature"
-                .to_owned(),
-            diagnostics: Vec::new(),
-        }
-    }
-
-    #[cfg(feature = "llvm")]
     pub(crate) fn unsupported_backend_capability(diagnostics: Vec<Diagnostic>) -> Self {
         Self {
             kind: LLVMBackendErrorKind::UnsupportedBackendCapability,
@@ -80,7 +66,6 @@ impl LLVMBackendError {
         }
     }
 
-    #[cfg(feature = "llvm")]
     pub(crate) fn target_unavailable(message: impl Into<String>) -> Self {
         Self {
             kind: LLVMBackendErrorKind::TargetUnavailable,
@@ -89,7 +74,6 @@ impl LLVMBackendError {
         }
     }
 
-    #[cfg(feature = "llvm")]
     pub(crate) fn llvm_failure(message: impl Into<String>) -> Self {
         Self {
             kind: LLVMBackendErrorKind::LLVMFailure,

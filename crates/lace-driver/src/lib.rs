@@ -519,8 +519,6 @@ impl Error for DiscoverPackageError {
 pub enum CompileError {
     /// No source files were provided to the compile driver.
     NoInputs,
-    /// The requested backend is not enabled in this build.
-    BackendUnavailable { emit: EmitKind },
     /// The requested emit stage requires an output path owned by the driver.
     MissingOutput { emit: EmitKind },
     /// The requested emit stage only supports one source-file input for now.
@@ -571,13 +569,6 @@ impl fmt::Display for CompileError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CompileError::NoInputs => write!(formatter, "no source files were provided"),
-            CompileError::BackendUnavailable { emit } => {
-                write!(
-                    formatter,
-                    "emit kind `{}` requires an LLVM-enabled Lace build; rebuild with the `llvm` Cargo feature",
-                    emit.name()
-                )
-            }
             CompileError::MissingOutput { emit } => {
                 write!(
                     formatter,
@@ -675,7 +666,6 @@ impl Error for CompileError {
             CompileError::WriteTemporaryObject { source, .. } => Some(source),
             CompileError::LinkExecutable { source } => Some(source),
             CompileError::NoInputs
-            | CompileError::BackendUnavailable { .. }
             | CompileError::MissingOutput { .. }
             | CompileError::UnsupportedMultipleInputs { .. }
             | CompileError::MissingExecutableEntryPoint => None,
@@ -809,10 +799,6 @@ fn validate_emit_request(input_count: usize, options: &CompileOptions) -> Result
     match emit {
         EmitKind::HIR | EmitKind::LIR => Ok(()),
         EmitKind::LLVMIR | EmitKind::Object => {
-            if !lace_codegen_llvm::is_llvm_backend_available() {
-                return Err(CompileError::BackendUnavailable { emit });
-            }
-
             if input_count > 1 {
                 return Err(CompileError::UnsupportedMultipleInputs { emit, input_count });
             }
@@ -822,10 +808,6 @@ fn validate_emit_request(input_count: usize, options: &CompileOptions) -> Result
         EmitKind::Executable => {
             if options.output_path().is_none() {
                 return Err(CompileError::MissingOutput { emit });
-            }
-
-            if !lace_codegen_llvm::is_llvm_backend_available() {
-                return Err(CompileError::BackendUnavailable { emit });
             }
 
             if input_count > 1 {
@@ -1876,7 +1858,6 @@ mod tests {
         assert_eq!(compiled.llvm_ir(), None);
     }
 
-    #[cfg(feature = "llvm")]
     #[test]
     fn compile_llvm_ir_generates_text_for_one_source_file() {
         let path = temporary_path("lace");
@@ -1896,7 +1877,6 @@ mod tests {
         assert!(llvm_ir.contains("ret i32 0"));
     }
 
-    #[cfg(feature = "llvm")]
     #[test]
     fn compile_llvm_ir_preserves_function_parameters() {
         let path = temporary_path("lace");
@@ -1918,7 +1898,6 @@ mod tests {
         assert!(llvm_ir.contains("ret i32 0"));
     }
 
-    #[cfg(feature = "llvm")]
     #[test]
     fn compile_llvm_ir_rejects_multiple_source_files() {
         let first_path = temporary_path("first.lace");
@@ -1948,7 +1927,6 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "llvm")]
     #[test]
     fn compile_object_generates_bytes_for_one_source_file() {
         let path = temporary_path("lace");
@@ -1966,7 +1944,6 @@ mod tests {
         assert_eq!(compiled.llvm_ir(), None);
     }
 
-    #[cfg(feature = "llvm")]
     #[test]
     fn compile_object_rejects_multiple_source_files() {
         let first_path = temporary_path("first.lace");
@@ -2017,7 +1994,6 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "llvm")]
     #[test]
     fn compile_executable_rejects_multiple_source_files() {
         let first_path = temporary_path("first.lace");
@@ -2049,7 +2025,6 @@ mod tests {
         assert!(!output_path.exists());
     }
 
-    #[cfg(feature = "llvm")]
     #[test]
     fn compile_executable_requires_main_entry_point() {
         let path = temporary_path("lace");
@@ -2072,7 +2047,6 @@ mod tests {
         assert!(!output_path.exists());
     }
 
-    #[cfg(feature = "llvm")]
     #[test]
     fn compile_executable_requires_parameterless_main_entry_point() {
         let path = temporary_path("lace");
@@ -2099,7 +2073,6 @@ mod tests {
         assert!(!output_path.exists());
     }
 
-    #[cfg(feature = "llvm")]
     #[test]
     fn compile_executable_links_hello_fixture() {
         let source_path = workspace_path("examples/hello/src/hello/hello.lace.md");
@@ -2225,60 +2198,6 @@ mod tests {
         let error = compile_source_files(Vec::<PathBuf>::new(), EmitKind::HIR).unwrap_err();
 
         assert!(matches!(error, CompileError::NoInputs));
-    }
-
-    #[cfg(not(feature = "llvm"))]
-    #[test]
-    fn compile_reports_unavailable_llvm_backend() {
-        let path = temporary_path("lace");
-        fs::write(&path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
-
-        let error = compile_source_files(vec![path.clone()], EmitKind::LLVMIR).unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            "emit kind `llvm-ir` requires an LLVM-enabled Lace build; rebuild with the `llvm` Cargo feature"
-        );
-        assert!(matches!(
-            error,
-            CompileError::BackendUnavailable {
-                emit: EmitKind::LLVMIR
-            }
-        ));
-
-        let error = compile_source_files(vec![path.clone()], EmitKind::Object).unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            "emit kind `object` requires an LLVM-enabled Lace build; rebuild with the `llvm` Cargo feature"
-        );
-        assert!(matches!(
-            error,
-            CompileError::BackendUnavailable {
-                emit: EmitKind::Object
-            }
-        ));
-
-        let output_path = temporary_path("executable");
-        let error = compile_source_files_with_options(
-            vec![path.clone()],
-            CompileOptions::new(EmitKind::Executable).with_output_path(output_path.clone()),
-        )
-        .unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            "emit kind `executable` requires an LLVM-enabled Lace build; rebuild with the `llvm` Cargo feature"
-        );
-        assert!(matches!(
-            error,
-            CompileError::BackendUnavailable {
-                emit: EmitKind::Executable
-            }
-        ));
-        assert!(!output_path.exists());
-
-        fs::remove_file(&path).unwrap();
     }
 
     #[test]

@@ -6,16 +6,11 @@ repository.workspace = true
 description = "LLVM backend for the Lace compiler."
 publish = false
 
-[features]
-default = []
-llvm = [
-    "dep:inkwell",
-    "inkwell/llvm18-1-prefer-dynamic",
-    "inkwell/target-x86",
-]
-
 [dependencies]
-inkwell = { version = "0.9.0", optional = true, default-features = false }
+inkwell = { version = "0.9.0", default-features = false, features = [
+    "llvm18-1-prefer-dynamic",
+    "target-x86",
+] }
 lace-diagnostics = { path = "../lace-diagnostics" }
 lace-ir = { path = "../lace-ir" }
 lace-source = { path = "../lace-source" }

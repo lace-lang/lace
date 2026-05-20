@@ -6,40 +6,15 @@
 
 // ## Dependencies
 //
-// Tests depend on the public LLVM backend API. LLVM-enabled tests also parse and
-// lower a tiny Lace program so the backend receives ordinary public LIR.
+// Tests depend on the public LLVM backend API.
+// They parse and lower a tiny Lace program so the backend receives ordinary
+// public LIR.
 
-#[cfg(not(feature = "llvm"))]
-use lace_codegen_llvm::emit_host_object_modules;
-#[cfg(feature = "llvm")]
 use lace_codegen_llvm::{
     emit_host_object_module, emit_llvm_ir_module, emit_llvm_ir_modules, LLVMArtifact, LLVMTarget,
 };
 use lace_codegen_llvm::{emit_llvm_artifact, LLVMArtifactRequest, LLVMBackendErrorKind};
 
-#[cfg(not(feature = "llvm"))]
-#[test]
-fn disabled_build_reports_backend_unavailable_for_every_artifact_request() {
-    let error = emit_llvm_artifact(&[], LLVMArtifactRequest::LLVMIR)
-        .expect_err("backend should be unavailable");
-
-    assert_eq!(error.kind(), LLVMBackendErrorKind::BackendUnavailable);
-    assert_eq!(
-        error.to_string(),
-        "LLVM backend is not available; rebuild with the `llvm` Cargo feature"
-    );
-    assert!(error.diagnostics().is_empty());
-
-    let error = emit_host_object_modules(&[]).expect_err("backend should be unavailable");
-
-    assert_eq!(error.kind(), LLVMBackendErrorKind::BackendUnavailable);
-    assert_eq!(
-        error.to_string(),
-        "LLVM backend is not available; rebuild with the `llvm` Cargo feature"
-    );
-}
-
-#[cfg(feature = "llvm")]
 #[test]
 fn emits_textual_llvm_ir_for_a_returning_function() {
     let module = lowered_module("func main() -> Int32\n{\n    return 0\n}\n");
@@ -55,7 +30,6 @@ fn emits_textual_llvm_ir_for_a_returning_function() {
     assert!(llvm_ir.contains("ret i32 0"));
 }
 
-#[cfg(feature = "llvm")]
 #[test]
 fn emits_host_object_code_for_a_returning_function() {
     let module = lowered_module("func main() -> Int32\n{\n    return 0\n}\n");
@@ -75,7 +49,6 @@ fn emits_host_object_code_for_a_returning_function() {
     assert!(!object_code.is_empty());
 }
 
-#[cfg(feature = "llvm")]
 #[test]
 fn textual_llvm_ir_preserves_lowered_function_parameters() {
     let module = lowered_module("func ignored(value: Int32) -> Int32\n{\n    return 0\n}\n");
@@ -86,7 +59,6 @@ fn textual_llvm_ir_preserves_lowered_function_parameters() {
     assert!(llvm_ir.contains("ret i32 0"));
 }
 
-#[cfg(feature = "llvm")]
 #[test]
 fn convenience_helpers_match_the_artifact_request_contract() {
     let module = lowered_module("func main() -> Int32\n{\n    return 0\n}\n");
@@ -98,7 +70,6 @@ fn convenience_helpers_match_the_artifact_request_contract() {
     assert!(!object_code.is_empty());
 }
 
-#[cfg(feature = "llvm")]
 #[test]
 fn duplicate_llvm_symbols_are_backend_capability_errors() {
     let first_module = lowered_module("func main() -> Int32\n{\n    return 0\n}\n");
@@ -118,7 +89,6 @@ fn duplicate_llvm_symbols_are_backend_capability_errors() {
     );
 }
 
-#[cfg(feature = "llvm")]
 #[test]
 fn unencodable_int32_literals_are_backend_capability_errors() {
     let module = lowered_module("func main() -> Int32\n{\n    return 2147483648\n}\n");
@@ -140,7 +110,6 @@ fn unencodable_int32_literals_are_backend_capability_errors() {
     );
 }
 
-#[cfg(feature = "llvm")]
 fn lowered_module(text: &str) -> lace_ir::LIRModule {
     use lace_ir::lower_hir_module;
     use lace_literate::TokenRange;

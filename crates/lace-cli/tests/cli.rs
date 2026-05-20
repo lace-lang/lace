@@ -205,7 +205,6 @@ fn compile_lir_writes_output_path() {
     fs::remove_file(output_path).unwrap();
 }
 
-#[cfg(feature = "llvm")]
 #[test]
 fn compile_llvm_ir_writes_output_path() {
     let input_path = temporary_path("lace");
@@ -235,7 +234,6 @@ fn compile_llvm_ir_writes_output_path() {
     fs::remove_file(output_path).unwrap();
 }
 
-#[cfg(feature = "llvm")]
 #[test]
 fn compile_object_writes_output_path() {
     let input_path = temporary_path("lace");
@@ -284,7 +282,6 @@ fn compile_executable_requires_output_path() {
         ));
 }
 
-#[cfg(feature = "llvm")]
 #[test]
 fn compile_executable_writes_runnable_binary() {
     let input_path = workspace_path("examples/hello/src/hello/hello.lace.md");
@@ -310,63 +307,6 @@ fn compile_executable_writes_runnable_binary() {
 
     assert!(status.success());
     assert_eq!(status.code(), Some(0));
-}
-
-#[cfg(not(feature = "llvm"))]
-#[test]
-fn compile_llvm_ir_reports_unavailable_backend() {
-    let path = temporary_path("lace");
-    fs::write(&path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
-
-    lace()
-        .args(["compile", path.to_str().unwrap(), "--emit", "llvm-ir"])
-        .assert()
-        .failure()
-        .stderr(
-            predicate::str::contains("requires an LLVM-enabled Lace build")
-                .and(predicate::str::contains("llvm")),
-        );
-
-    let object_path = temporary_path("o");
-
-    lace()
-        .args([
-            "compile",
-            path.to_str().unwrap(),
-            "--emit",
-            "object",
-            "-o",
-            object_path.to_str().unwrap(),
-        ])
-        .assert()
-        .failure()
-        .stderr(
-            predicate::str::contains("requires an LLVM-enabled Lace build")
-                .and(predicate::str::contains("object")),
-        );
-
-    let executable_path = temporary_path("executable");
-
-    lace()
-        .args([
-            "compile",
-            path.to_str().unwrap(),
-            "--emit",
-            "executable",
-            "-o",
-            executable_path.to_str().unwrap(),
-        ])
-        .assert()
-        .failure()
-        .stderr(
-            predicate::str::contains("requires an LLVM-enabled Lace build")
-                .and(predicate::str::contains("executable")),
-        );
-
-    assert!(!object_path.exists());
-    assert!(!executable_path.exists());
-
-    fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -420,7 +360,6 @@ fn temporary_path(extension: &str) -> PathBuf {
     std::env::temp_dir().join(file_name)
 }
 
-#[cfg(feature = "llvm")]
 fn workspace_path(relative_path: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")

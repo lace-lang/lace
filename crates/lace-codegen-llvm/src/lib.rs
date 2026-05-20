@@ -6,9 +6,7 @@
 //! LLVM backend for the Lace compiler.
 //!
 //! This crate consumes lowered LIR modules and produces textual LLVM IR or
-//! host-target object code. The public API remains available in builds without
-//! LLVM support so the compile driver can report a stable backend-unavailable
-//! error.
+//! host-target object code.
 //!
 
 // # Generating Code With LLVM
@@ -48,48 +46,24 @@
 // and its API is primarily exposed through (unsafe) C++.
 // We address the language mismatch by using the [Inkwell] package, which
 // provides a set of safe Rust APIs that wrap the core functionality of LLVM.
-// We address the problem of LLVM being a rather large dependency by making that
-// dependency *optional*.
 //
 // [Inkwell]: https://github.com/TheDan64/inkwell
-//
-// The Lace compiler can be built with or without the LLVM dependency included.
-// This crate's [Cargo configuration](../Cargo.toml) defines a feature named
-// `llvm`, and all of the code in this crate that depends on LLVM is defined in
-// modules which are only included via Rust's `#[cfg(feature = "llvm")]` feature
-// when the `llvm` feature is enabled.
 
 use lace_ir::LIRModule;
 
-mod error;
-
-#[cfg(feature = "llvm")]
 mod emission;
-#[cfg(feature = "llvm")]
+mod error;
 mod llvm_ir;
-#[cfg(feature = "llvm")]
 mod target;
 
 pub use error::{LLVMBackendError, LLVMBackendErrorKind};
 
-// The rest of the code in this file is a *facade* API that is always available
-// with or without the `llvm` feature. While the facade API is always available,
-// the operations also always *fail* if built without LLVM enabled. To allow
-// client code to avoid calling into operations that will always fail, we provide
-// a helper routine that tests whether the LLVM backend is *actually* available:
-
-/// Is the LLVM backend available in this build?
-///
-pub fn is_llvm_backend_available() -> bool {
-    cfg!(feature = "llvm")
-}
-
-// ## Artifact Requests
+// ## Requesting Generated Artifacts
 //
-// The public request shape names the artifact being produced and, for
-// target-specific artifacts, the target selected by the caller. Convenience
-// functions keep common call sites direct while preserving that central
-// contract.
+// Clients of this crate do not need to know how Inkwell represents LLVM modules,
+// target machines, or object buffers.
+// They describe the artifact they want in Lace backend terms, and this crate
+// translates that request through LLVM.
 
 /// Compilation target accepted by the LLVM backend.
 ///
@@ -130,7 +104,7 @@ pub fn emit_llvm_artifact(
     modules: &[LIRModule],
     artifact_request: LLVMArtifactRequest,
 ) -> Result<LLVMArtifact, LLVMBackendError> {
-    emit_llvm_artifact_with_available_backend(modules, artifact_request)
+    emission::emit_llvm_artifact(modules, artifact_request)
 }
 
 /// Emits lowered modules as one textual LLVM IR artifact.
@@ -170,26 +144,4 @@ pub fn emit_host_object_modules(modules: &[LIRModule]) -> Result<Vec<u8>, LLVMBa
 ///
 pub fn emit_host_object_module(module: &LIRModule) -> Result<Vec<u8>, LLVMBackendError> {
     emit_host_object_modules(std::slice::from_ref(module))
-}
-
-// ## Dispatching to the LLVM Implementation
-//
-// The dispatch point is deliberately small. Builds without LLVM produce the
-// stable unavailable error for every artifact request; LLVM-enabled builds pass
-// the already-named request to the implementation modules.
-
-#[cfg(not(feature = "llvm"))]
-fn emit_llvm_artifact_with_available_backend(
-    _modules: &[LIRModule],
-    _artifact_request: LLVMArtifactRequest,
-) -> Result<LLVMArtifact, LLVMBackendError> {
-    Err(LLVMBackendError::backend_unavailable())
-}
-
-#[cfg(feature = "llvm")]
-fn emit_llvm_artifact_with_available_backend(
-    modules: &[LIRModule],
-    artifact_request: LLVMArtifactRequest,
-) -> Result<LLVMArtifact, LLVMBackendError> {
-    emission::emit_llvm_artifact(modules, artifact_request)
 }
