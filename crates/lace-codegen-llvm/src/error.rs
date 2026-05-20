@@ -1,74 +1,75 @@
-// # Backend Failure Reporting
+// # Reporting LLVM Code Generation Failures
 //
-// Backend failures are not user-language diagnostics. Semantic analysis has
-// already accepted the program before LIR reaches this crate. The errors here
-// classify explicit backend limitations, target environment failures, and
-// failures reported by LLVM itself. Broken LIR structure remains an internal
-// compiler bug and is handled by panicking at the point where the violated
-// invariant is observed.
+// LLVM code generation starts after semantic analysis and LIR lowering have
+// accepted the program. User-language diagnostics should already have been
+// reported before LIR reaches this crate. The errors here classify explicit
+// code-generation limitations, target environment failures, and failures
+// reported by LLVM itself. Broken LIR structure remains an internal compiler bug
+// and is handled by panicking at the point where the violated invariant is
+// observed.
 
 // ## Dependencies
 //
 // The error type uses standard Rust error traits for propagation and Lace
-// diagnostics only when a backend limitation can still point at source-derived
-// spans.
+// diagnostics only when a code-generation limitation can still point at
+// source-derived spans.
 
 use std::error::Error;
 use std::fmt;
 
 use lace_diagnostics::Diagnostic;
 
-/// Category of failure reported by the LLVM backend.
+/// Category of failure reported by LLVM code generation.
 ///
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LLVMBackendErrorKind {
-    /// The input crossed the LIR boundary, but this backend slice cannot emit it yet.
+pub enum LLVMCodeGenerationErrorKind {
+    /// The input crossed the LIR boundary, but this code generator cannot generate it yet.
     ///
-    UnsupportedBackendCapability,
+    UnsupportedCodeGenerationCapability,
     /// LLVM could not provide the requested target environment.
     ///
     TargetUnavailable,
-    /// LLVM failed while materializing the requested artifact.
+    /// LLVM failed while materializing the requested target artifact.
     ///
     LLVMFailure,
 }
 
-/// Error returned when the LLVM backend cannot produce the requested artifact.
+/// Error returned when LLVM cannot produce the requested target artifact.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct LLVMBackendError {
-    kind: LLVMBackendErrorKind,
+pub struct LLVMCodeGenerationError {
+    kind: LLVMCodeGenerationErrorKind,
     message: String,
     diagnostics: Vec<Diagnostic>,
 }
 
-impl LLVMBackendError {
-    /// Returns the backend-failure category.
+impl LLVMCodeGenerationError {
+    /// Returns the code-generation failure category.
     ///
-    pub fn kind(&self) -> LLVMBackendErrorKind {
+    pub fn kind(&self) -> LLVMCodeGenerationErrorKind {
         self.kind
     }
 
-    /// Returns backend diagnostics with source-derived spans.
+    /// Returns code-generation diagnostics with source-derived spans.
     ///
-    /// These diagnostics describe explicit backend limitations. They are not
-    /// Lace-language diagnostics from semantic checking.
+    /// These diagnostics describe explicit code-generation limitations. They are
+    /// not Lace-language diagnostics from semantic checking.
     ///
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diagnostics
     }
 
-    pub(crate) fn unsupported_backend_capability(diagnostics: Vec<Diagnostic>) -> Self {
+    pub(crate) fn unsupported_code_generation_capability(diagnostics: Vec<Diagnostic>) -> Self {
         Self {
-            kind: LLVMBackendErrorKind::UnsupportedBackendCapability,
-            message: "LLVM backend does not support the requested LIR yet".to_owned(),
+            kind: LLVMCodeGenerationErrorKind::UnsupportedCodeGenerationCapability,
+            message: "LLVM code generator does not support the requested LIR yet".to_owned(),
             diagnostics,
         }
     }
 
     pub(crate) fn target_unavailable(message: impl Into<String>) -> Self {
         Self {
-            kind: LLVMBackendErrorKind::TargetUnavailable,
+            kind: LLVMCodeGenerationErrorKind::TargetUnavailable,
             message: message.into(),
             diagnostics: Vec::new(),
         }
@@ -76,14 +77,14 @@ impl LLVMBackendError {
 
     pub(crate) fn llvm_failure(message: impl Into<String>) -> Self {
         Self {
-            kind: LLVMBackendErrorKind::LLVMFailure,
+            kind: LLVMCodeGenerationErrorKind::LLVMFailure,
             message: message.into(),
             diagnostics: Vec::new(),
         }
     }
 }
 
-impl fmt::Display for LLVMBackendError {
+impl fmt::Display for LLVMCodeGenerationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.diagnostics.as_slice() {
             [] => formatter.write_str(&self.message),
@@ -98,4 +99,4 @@ impl fmt::Display for LLVMBackendError {
     }
 }
 
-impl Error for LLVMBackendError {}
+impl Error for LLVMCodeGenerationError {}

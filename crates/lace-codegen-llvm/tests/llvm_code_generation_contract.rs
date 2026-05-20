@@ -1,28 +1,31 @@
-// # LLVM Backend Contract Tests
+// # LLVM Code Generation Contract Tests
 //
 // These tests exercise the crate as a backend client sees it: LIR modules go in,
-// requested artifacts or classified backend errors come out. The assertions use
-// public artifacts and error kinds instead of private translator structure.
+// one target-artifact request goes in, and either the requested artifact or a
+// classified code-generation error comes out. The assertions use public
+// artifacts and error kinds instead of private lowering structure.
 
 // ## Dependencies
 //
-// Tests depend on the public LLVM backend API.
-// They parse and lower a tiny Lace program so the backend receives ordinary
-// public LIR.
+// Tests depend on the public LLVM code-generation API. They parse and lower a
+// tiny Lace program so the backend receives ordinary public LIR.
 
 use lace_codegen_llvm::{
-    emit_host_object_module, emit_llvm_ir_module, emit_llvm_ir_modules, LLVMArtifact, LLVMTarget,
+    generate_target_artifact_with_llvm, LLVMCodeGenerationError, LLVMCodeGenerationErrorKind,
+    Target, TargetArtifact, TargetArtifactRequest,
 };
-use lace_codegen_llvm::{emit_llvm_artifact, LLVMArtifactRequest, LLVMBackendErrorKind};
 
 #[test]
-fn emits_textual_llvm_ir_for_a_returning_function() {
+fn generates_textual_llvm_ir_for_a_returning_function() {
     let module = lowered_module("func main() -> Int32\n{\n    return 0\n}\n");
 
-    let artifact = emit_llvm_artifact(std::slice::from_ref(&module), LLVMArtifactRequest::LLVMIR)
-        .expect("function should emit as LLVM IR");
+    let artifact = generate_target_artifact_with_llvm(
+        std::slice::from_ref(&module),
+        TargetArtifactRequest::LLVMIR,
+    )
+    .expect("function should generate LLVM IR");
 
-    let LLVMArtifact::LLVMIR(llvm_ir) = artifact else {
+    let TargetArtifact::LLVMIR(llvm_ir) = artifact else {
         panic!("LLVM IR request should return textual LLVM IR");
     };
 
@@ -31,19 +34,19 @@ fn emits_textual_llvm_ir_for_a_returning_function() {
 }
 
 #[test]
-fn emits_host_object_code_for_a_returning_function() {
+fn generates_host_object_code_for_a_returning_function() {
     let module = lowered_module("func main() -> Int32\n{\n    return 0\n}\n");
 
-    let artifact = emit_llvm_artifact(
+    let artifact = generate_target_artifact_with_llvm(
         std::slice::from_ref(&module),
-        LLVMArtifactRequest::ObjectCode {
-            target: LLVMTarget::Host,
+        TargetArtifactRequest::ObjectCode {
+            target: Target::Host,
         },
     )
-    .expect("function should emit as host object code");
+    .expect("function should generate host object code");
 
-    let LLVMArtifact::ObjectCode(object_code) = artifact else {
-        panic!("object request should return object code bytes");
+    let TargetArtifact::ObjectCode(object_code) = artifact else {
+        panic!("host object request should return object code bytes");
     };
 
     assert!(!object_code.is_empty());
@@ -53,61 +56,60 @@ fn emits_host_object_code_for_a_returning_function() {
 fn textual_llvm_ir_preserves_lowered_function_parameters() {
     let module = lowered_module("func ignored(value: Int32) -> Int32\n{\n    return 0\n}\n");
 
-    let llvm_ir = emit_llvm_ir_module(&module).expect("parameterized function should emit");
+    let llvm_ir = generate_llvm_ir(&[module]).expect("parameterized function should generate");
 
     assert!(llvm_ir.contains("define i32 @ignored(i32 %value)"));
     assert!(llvm_ir.contains("ret i32 0"));
 }
 
 #[test]
-fn convenience_helpers_match_the_artifact_request_contract() {
-    let module = lowered_module("func main() -> Int32\n{\n    return 0\n}\n");
-
-    let llvm_ir = emit_llvm_ir_module(&module).expect("helper should emit LLVM IR");
-    let object_code = emit_host_object_module(&module).expect("helper should emit object code");
-
-    assert!(llvm_ir.contains("define i32 @main()"));
-    assert!(!object_code.is_empty());
-}
-
-#[test]
-fn duplicate_llvm_symbols_are_backend_capability_errors() {
+fn duplicate_llvm_symbols_are_code_generation_capability_errors() {
     let first_module = lowered_module("func main() -> Int32\n{\n    return 0\n}\n");
     let second_module = lowered_module("func main() -> Int32\n{\n    return 0\n}\n");
 
-    let error = emit_llvm_ir_modules(&[first_module, second_module])
-        .expect_err("duplicate LLVM symbols should be rejected by the backend");
+    let error = generate_llvm_ir(&[first_module, second_module])
+        .expect_err("duplicate LLVM symbols should be rejected by code generation");
 
     assert_eq!(
         error.kind(),
-        LLVMBackendErrorKind::UnsupportedBackendCapability
+        LLVMCodeGenerationErrorKind::UnsupportedCodeGenerationCapability
     );
     assert_eq!(error.diagnostics().len(), 1);
     assert_eq!(
         error.diagnostics()[0].message(),
-        "LLVM backend cannot emit duplicate LLVM symbol `main`"
+        "LLVM code generator cannot create duplicate LLVM symbol `main`"
     );
 }
 
 #[test]
-fn unencodable_int32_literals_are_backend_capability_errors() {
+fn unencodable_int32_literals_are_code_generation_capability_errors() {
     let module = lowered_module("func main() -> Int32\n{\n    return 2147483648\n}\n");
 
-    let error = emit_llvm_ir_module(&module).expect_err("literal should exceed Int32 range");
+    let error = generate_llvm_ir(&[module]).expect_err("literal should exceed Int32 range");
 
     assert_eq!(
         error.kind(),
-        LLVMBackendErrorKind::UnsupportedBackendCapability
+        LLVMCodeGenerationErrorKind::UnsupportedCodeGenerationCapability
     );
     assert_eq!(error.diagnostics().len(), 1);
     assert_eq!(
         error.diagnostics()[0].message(),
-        "LLVM backend cannot encode integer literal `2147483648` as i32"
+        "LLVM code generator cannot encode integer literal `2147483648` as i32"
     );
     assert_eq!(
         error.diagnostics()[0].primary().message(),
         "LIR integer constant is not a signed Int32 value"
     );
+}
+
+fn generate_llvm_ir(modules: &[lace_ir::LIRModule]) -> Result<String, LLVMCodeGenerationError> {
+    let artifact = generate_target_artifact_with_llvm(modules, TargetArtifactRequest::LLVMIR)?;
+
+    let TargetArtifact::LLVMIR(llvm_ir) = artifact else {
+        unreachable!("LLVM IR target artifact request returned object code")
+    };
+
+    Ok(llvm_ir)
 }
 
 fn lowered_module(text: &str) -> lace_ir::LIRModule {

@@ -3,13 +3,13 @@
     reason = "LLVM, LIR, and IR are repository-wide spellings for compiler acronyms."
 )]
 
-//! LLVM backend for the Lace compiler.
+//! LLVM code generation for the Lace compiler.
 //!
-//! This crate consumes lowered LIR modules and produces textual LLVM IR or
-//! host-target object code.
+//! This crate consumes lowered LIR modules and produces target artifacts through
+//! LLVM.
 //!
 
-// # Generating Code With LLVM
+// # Generating Target Artifacts With LLVM
 //
 // The process of translating a program into target-specific code is called
 // **code generation**. A compiler **backend** takes a program that has already
@@ -24,124 +24,48 @@
 // formats. Using LLVM keeps Lace from needing its own machine-code generator for
 // every target and leaves room for later LLVM optimization passes.
 //
-// This backend receives Lace programs that have already been lowered into LIR.
-// It breaks target-specific code generation into two main steps:
-//
-// - Translate LIR into **LLVM IR**, LLVM's (mostly) target-independent intermediate
-//   representation.
-// - Use LLVM to generate target-specific code from the LLVM IR, producing the
-//   requested **artifact**.
-//
-// An **artifact** is an externally consumable result of code generation.
-// Textual LLVM IR emission stops after the translation step and returns the
-// generated module as text. **Object code** is target-specific relocatable
-// machine code suitable for a linker. A **target** is the machine and ABI
-// environment object code is generated for. The only target exposed today is the
-// **host**, the machine running this compiler process.
+// The core operation of this create is encapsulated in the `generate_target_artifact_with_llvm` function:
 
-// ## Dependencies
-//
-// Integrating LLVM into our Lace compiler implementation in Rust comes with a
-// few complications: LLVM is a large library that can take a long time to build,
-// and its API is primarily exposed through (unsafe) C++.
-// We address the language mismatch by using the [Inkwell] package, which
-// provides a set of safe Rust APIs that wrap the core functionality of LLVM.
-//
-// [Inkwell]: https://github.com/TheDan64/inkwell
+/// Generates the requested target artifact from lowered LIR modules using LLVM.
+///
+pub fn generate_target_artifact_with_llvm(
+    lir_modules: &[LIRModule],
+    target_artifact_request: TargetArtifactRequest,
+) -> Result<TargetArtifact, LLVMCodeGenerationError> {
+    // We receive as input a collection of LIR modules, along with a representation
+    // of a request to materialize a particular target artifact.
 
+    // We can decompose the process of generating the requested artifact into two steps:
+    //
+    // - Generating a module of LLVM IR from the LIR modules, using LLVM via the Inkwell library:
+
+    let context = Context::create();
+    let llvm_module = lower_lir_to_llvm::lower_lir_to_llvm(&context, lir_modules)?;
+
+    // - Materializing the requested target artifact from the generated LLVM module:
+
+    target_artifact::materialize_target_artifact(target_artifact_request, &llvm_module)
+}
+
+// The two steps - `lower_lir_to_llvm` and `materialize_target_artifact` - are implemented as
+// sub-modules:
+
+mod lower_lir_to_llvm;
+mod target_artifact;
+pub use target_artifact::{Target, TargetArtifact, TargetArtifactRequest};
+
+// The `generate_target_artifact_with_llvm` depends on the LIR representation in its signature,
+// and relies on an Inkwell code-generation context in its implementation:
+
+use inkwell::context::Context;
 use lace_ir::LIRModule;
 
-mod emission;
-mod error;
-mod llvm_ir;
-mod target;
-
-pub use error::{LLVMBackendError, LLVMBackendErrorKind};
-
-// ## Requesting Generated Artifacts
+// ## Error Handling
 //
-// Clients of this crate do not need to know how Inkwell represents LLVM modules,
-// target machines, or object buffers.
-// They describe the artifact they want in Lace backend terms, and this crate
-// translates that request through LLVM.
+// The errors that can arise during code generation are defined in their own module,
+// to factor away the logic for creation, classification, and formatting of these
+// errors from the core logic for the task itself:
+//
 
-/// Compilation target accepted by the LLVM backend.
-///
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LLVMTarget {
-    /// The machine and ABI environment running this compiler process.
-    ///
-    Host,
-}
-
-/// Request for a code artifact from the LLVM backend.
-///
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LLVMArtifactRequest {
-    /// Textual LLVM IR for the translated LIR modules.
-    ///
-    LLVMIR,
-    /// Target-specific relocatable object code.
-    ///
-    ObjectCode { target: LLVMTarget },
-}
-
-/// Code artifact produced by the LLVM backend.
-///
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum LLVMArtifact {
-    /// Textual LLVM IR.
-    ///
-    LLVMIR(String),
-    /// Relocatable object-code bytes.
-    ///
-    ObjectCode(Vec<u8>),
-}
-
-/// Emits lowered modules as the requested LLVM artifact.
-///
-pub fn emit_llvm_artifact(
-    modules: &[LIRModule],
-    artifact_request: LLVMArtifactRequest,
-) -> Result<LLVMArtifact, LLVMBackendError> {
-    emission::emit_llvm_artifact(modules, artifact_request)
-}
-
-/// Emits lowered modules as one textual LLVM IR artifact.
-///
-pub fn emit_llvm_ir_modules(modules: &[LIRModule]) -> Result<String, LLVMBackendError> {
-    match emit_llvm_artifact(modules, LLVMArtifactRequest::LLVMIR)? {
-        LLVMArtifact::LLVMIR(llvm_ir) => Ok(llvm_ir),
-        LLVMArtifact::ObjectCode(_) => {
-            unreachable!("LLVM IR artifact request returned object code")
-        }
-    }
-}
-
-/// Emits one lowered module as textual LLVM IR.
-///
-pub fn emit_llvm_ir_module(module: &LIRModule) -> Result<String, LLVMBackendError> {
-    emit_llvm_ir_modules(std::slice::from_ref(module))
-}
-
-/// Emits lowered modules as host-target object code.
-///
-pub fn emit_host_object_modules(modules: &[LIRModule]) -> Result<Vec<u8>, LLVMBackendError> {
-    match emit_llvm_artifact(
-        modules,
-        LLVMArtifactRequest::ObjectCode {
-            target: LLVMTarget::Host,
-        },
-    )? {
-        LLVMArtifact::ObjectCode(object_code) => Ok(object_code),
-        LLVMArtifact::LLVMIR(_) => {
-            unreachable!("host object artifact request returned LLVM IR")
-        }
-    }
-}
-
-/// Emits one lowered module as host-target object code.
-///
-pub fn emit_host_object_module(module: &LIRModule) -> Result<Vec<u8>, LLVMBackendError> {
-    emit_host_object_modules(std::slice::from_ref(module))
-}
+mod error;
+pub use error::{LLVMCodeGenerationError, LLVMCodeGenerationErrorKind};

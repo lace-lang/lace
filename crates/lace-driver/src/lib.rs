@@ -4,7 +4,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use lace_codegen_llvm::LLVMBackendError;
+use lace_codegen_llvm::{
+    generate_target_artifact_with_llvm, LLVMCodeGenerationError, Target, TargetArtifact,
+    TargetArtifactRequest,
+};
 use lace_ir::{LIRModule, LoweringError};
 use lace_lex::{LexError, LexedCodeBlock};
 use lace_link::LinkError;
@@ -552,10 +555,10 @@ pub enum CompileError {
         source_name: String,
         source: LoweringError,
     },
-    /// The LLVM backend could not emit the requested artifact from lowered IR.
-    EmitLLVMArtifact {
+    /// LLVM code generation could not produce the requested target artifact from LIR.
+    GenerateLLVMTargetArtifact {
         source_name: String,
-        source: LLVMBackendError,
+        source: LLVMCodeGenerationError,
     },
     /// A temporary directory for linker inputs could not be created.
     CreateTemporaryObjectDirectory { source: io::Error },
@@ -623,13 +626,13 @@ impl fmt::Display for CompileError {
             } => {
                 write!(formatter, "failed to lower {source_name}: {source}")
             }
-            CompileError::EmitLLVMArtifact {
+            CompileError::GenerateLLVMTargetArtifact {
                 source_name,
                 source,
             } => {
                 write!(
                     formatter,
-                    "failed to emit LLVM artifact for {source_name}: {source}"
+                    "failed to generate LLVM target artifact for {source_name}: {source}"
                 )
             }
             CompileError::CreateTemporaryObjectDirectory { source } => {
@@ -661,7 +664,7 @@ impl Error for CompileError {
             CompileError::ParseSource { source, .. } => Some(source),
             CompileError::CheckSource { source, .. } => Some(source),
             CompileError::LowerSource { source, .. } => Some(source),
-            CompileError::EmitLLVMArtifact { source, .. } => Some(source),
+            CompileError::GenerateLLVMTargetArtifact { source, .. } => Some(source),
             CompileError::CreateTemporaryObjectDirectory { source } => Some(source),
             CompileError::WriteTemporaryObject { source, .. } => Some(source),
             CompileError::LinkExecutable { source } => Some(source),
@@ -1322,8 +1325,13 @@ fn emit_llvm_ir(
     }
 
     let lowered_modules = lowered_modules.expect("LLVM IR emit should lower modules first");
-    let llvm_ir = lace_codegen_llvm::emit_llvm_ir_modules(lowered_modules)
-        .map_err(|source| llvm_backend_compile_error(source_manager, inputs, source))?;
+    let artifact =
+        generate_target_artifact_with_llvm(lowered_modules, TargetArtifactRequest::LLVMIR)
+            .map_err(|source| llvm_code_generation_compile_error(source_manager, inputs, source))?;
+
+    let TargetArtifact::LLVMIR(llvm_ir) = artifact else {
+        unreachable!("LLVM IR target artifact request returned object code")
+    };
 
     Ok(Some(llvm_ir))
 }
@@ -1339,8 +1347,17 @@ fn emit_object_code(
     }
 
     let lowered_modules = lowered_modules.expect("object emit should lower modules first");
-    let object = lace_codegen_llvm::emit_host_object_modules(lowered_modules)
-        .map_err(|source| llvm_backend_compile_error(source_manager, inputs, source))?;
+    let artifact = generate_target_artifact_with_llvm(
+        lowered_modules,
+        TargetArtifactRequest::ObjectCode {
+            target: Target::Host,
+        },
+    )
+    .map_err(|source| llvm_code_generation_compile_error(source_manager, inputs, source))?;
+
+    let TargetArtifact::ObjectCode(object) = artifact else {
+        unreachable!("host object target artifact request returned LLVM IR")
+    };
 
     Ok(Some(object))
 }
@@ -1431,10 +1448,10 @@ fn lowering_compile_error(
     }
 }
 
-fn llvm_backend_compile_error(
+fn llvm_code_generation_compile_error(
     source_manager: &SourceManager,
     inputs: &[CompileInput],
-    source: LLVMBackendError,
+    source: LLVMCodeGenerationError,
 ) -> CompileError {
     let source_name = source
         .diagnostics()
@@ -1442,7 +1459,7 @@ fn llvm_backend_compile_error(
         .map(|diagnostic| source_name(source_manager, diagnostic.primary().span().source_id()))
         .unwrap_or_else(|| source_name(source_manager, inputs[0].source_id()));
 
-    CompileError::EmitLLVMArtifact {
+    CompileError::GenerateLLVMTargetArtifact {
         source_name,
         source,
     }

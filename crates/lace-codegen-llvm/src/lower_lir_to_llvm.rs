@@ -1,15 +1,16 @@
-// # Translating LIR to LLVM IR
+// # Lowering LIR Into LLVM IR
 //
-// The translator consumes Lace LIR and builds one LLVM module for a backend
-// request. LIR has already crossed semantic checking and HIR-to-LIR lowering, so
-// this module treats malformed LIR as an internal compiler bug. Unsupported but
-// structurally valid LIR is reported as an explicit backend capability error.
+// LIR-to-LLVM lowering consumes Lace LIR and builds one LLVM module for one code
+// generation request. LIR has already crossed semantic checking and HIR-to-LIR
+// lowering, so this module treats malformed LIR as an internal compiler bug.
+// Unsupported but structurally valid LIR is reported as an explicit LLVM code
+// generation capability error.
 
 // ## Dependencies
 //
-// Translation needs LLVM builders and values from inkwell, a block-local value
-// map for LIR value IDs, Lace diagnostics for unsupported backend capabilities,
-// and LIR declarations as the input representation.
+// Lowering needs LLVM builders and values from Inkwell, a block-local value map
+// for LIR value IDs, Lace diagnostics for unsupported code-generation
+// capabilities, and LIR declarations as the input representation.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -26,60 +27,50 @@ use lace_ir::{
     LIRType, LIRValueID,
 };
 
-use crate::LLVMBackendError;
+use crate::LLVMCodeGenerationError;
 
-/// Creates one LLVM module from LIR and passes it to an artifact-specific continuation.
-///
-pub(super) fn with_translated_llvm_module<T>(
-    modules: &[LIRModule],
-    use_translated_module: impl FnOnce(&Module<'_>) -> Result<T, LLVMBackendError>,
-) -> Result<T, LLVMBackendError> {
-    // Inkwell modules borrow their context, so the context, module, builder, and
-    // artifact continuation live in one stack frame. That keeps LLVM lifetimes
-    // out of the public backend API without allocating a self-referential owner.
-    //
-    let context = Context::create();
+// ## Lowering Into One LLVM Module
+//
+// The caller owns the LLVM context for the whole target-artifact request. This
+// function creates the LLVM module and builder inside that context, lowers every
+// input LIR module into the same LLVM module, and returns the finished module
+// while the context is still alive in the caller.
+
+pub(super) fn lower_lir_to_llvm<'ctx>(
+    context: &'ctx Context,
+    lir_modules: &[LIRModule],
+) -> Result<Module<'ctx>, LLVMCodeGenerationError> {
     let llvm_module = context.create_module("lace");
     let builder = context.create_builder();
-    let mut translator = LIRToLLVMIRTranslator::new(&context, &llvm_module, &builder);
+    let mut lowerer = LIRToLLVMLowerer::new(context, &llvm_module, &builder);
 
-    for module in modules {
-        translator.translate_module(module);
+    for lir_module in lir_modules {
+        lowerer.lower_module(lir_module);
     }
 
-    translator.finish()?;
-    use_translated_module(&llvm_module)
+    lowerer.finish()?;
+
+    Ok(llvm_module)
 }
 
-/// Verifies generated LLVM IR and treats verifier failures as compiler bugs.
-///
-pub(super) fn verify_generated_llvm_module(module: &Module<'_>) {
-    if let Err(message) = module.verify() {
-        panic!(
-            "internal compiler error: generated LLVM IR failed verification: {}",
-            message.to_string()
-        );
-    }
-}
-
-// ## Module Translation
+// ## LIR-To-LLVM Lowerer
 //
-// The translator owns backend diagnostics for one artifact request. It borrows
-// LLVM construction objects from the request scope, which keeps inkwell
-// lifetimes out of the public API.
+// The lowerer owns diagnostics for one code-generation request. It borrows the
+// LLVM context, module, and builder that are scoped to the top-level request, so
+// no Inkwell lifetime appears in the public API.
 
-struct LIRToLLVMIRTranslator<'ctx, 'backend> {
+struct LIRToLLVMLowerer<'ctx, 'request> {
     context: &'ctx Context,
-    module: &'backend Module<'ctx>,
-    builder: &'backend Builder<'ctx>,
+    module: &'request Module<'ctx>,
+    builder: &'request Builder<'ctx>,
     diagnostics: Vec<Diagnostic>,
 }
 
-impl<'ctx, 'backend> LIRToLLVMIRTranslator<'ctx, 'backend> {
+impl<'ctx, 'request> LIRToLLVMLowerer<'ctx, 'request> {
     fn new(
         context: &'ctx Context,
-        module: &'backend Module<'ctx>,
-        builder: &'backend Builder<'ctx>,
+        module: &'request Module<'ctx>,
+        builder: &'request Builder<'ctx>,
     ) -> Self {
         Self {
             context,
@@ -89,27 +80,26 @@ impl<'ctx, 'backend> LIRToLLVMIRTranslator<'ctx, 'backend> {
         }
     }
 
-    fn translate_module(&mut self, module: &LIRModule) {
+    fn lower_module(&mut self, module: &LIRModule) {
         for function in module.functions() {
-            self.translate_function(function);
+            self.lower_function(function);
         }
     }
 
     // ## Functions
     //
-    // LLVM module symbols are flat, and the current backend slice translates
-    // only single-block function bodies. Both limits are backend capabilities,
-    // so they become structured diagnostics rather than internal errors.
+    // LLVM module symbols are flat, and the current code-generation slice lowers
+    // only single-block function bodies. Lowering a function therefore rejects
+    // unsupported control-flow shape, declares one LLVM function symbol, and
+    // lowers the sole block into that function. Unsupported but structurally
+    // valid LIR becomes a structured diagnostic rather than an internal error.
 
-    fn translate_function(&mut self, function: &LIRFunction) {
+    fn lower_function(&mut self, function: &LIRFunction) {
         if function.blocks().len() != 1 {
             self.diagnostics.push(Diagnostic::new(
                 Severity::Error,
-                "LLVM backend cannot translate multi-block LIR functions yet",
-                Label::new(
-                    function.span(),
-                    "function needs backend control-flow translation",
-                ),
+                "LLVM code generator cannot lower multi-block LIR functions yet",
+                Label::new(function.span(), "function needs LLVM control-flow lowering"),
             ));
             return;
         }
@@ -118,20 +108,24 @@ impl<'ctx, 'backend> LIRToLLVMIRTranslator<'ctx, 'backend> {
             return;
         };
 
-        self.translate_block(function_value, &function.blocks()[0]);
+        self.lower_block(function_value, &function.blocks()[0]);
     }
 
     fn declare_function(&mut self, function: &LIRFunction) -> Option<FunctionValue<'ctx>> {
+        // Declaring an LLVM function rejects duplicate module-level symbols,
+        // lowers the LIR signature into an LLVM function type, and creates the
+        // corresponding LLVM function value.
+        //
         if self.module.get_function(function.name()).is_some() {
             self.diagnostics.push(Diagnostic::new(
                 Severity::Error,
                 format!(
-                    "LLVM backend cannot emit duplicate LLVM symbol `{}`",
+                    "LLVM code generator cannot create duplicate LLVM symbol `{}`",
                     function.name()
                 ),
                 Label::new(
                     function.span(),
-                    "another function with this LLVM symbol was already translated",
+                    "another function with this LLVM symbol was already lowered",
                 ),
             ));
             return None;
@@ -179,9 +173,9 @@ impl<'ctx, 'backend> LIRToLLVMIRTranslator<'ctx, 'backend> {
     // populate the map in order; the terminator resolves returned values through
     // the same map. If an instruction records an unsupported capability, the
     // terminator is skipped so derivative missing-value panics do not hide the
-    // original backend error.
+    // original code-generation error.
 
-    fn translate_block(&mut self, function_value: FunctionValue<'ctx>, block: &LIRBlock) {
+    fn lower_block(&mut self, function_value: FunctionValue<'ctx>, block: &LIRBlock) {
         let llvm_block = self
             .context
             .append_basic_block(function_value, block.name());
@@ -192,27 +186,27 @@ impl<'ctx, 'backend> LIRToLLVMIRTranslator<'ctx, 'backend> {
         let diagnostics_before = self.diagnostics.len();
 
         for instruction in block.instructions() {
-            self.translate_instruction(instruction, &mut values);
+            self.lower_instruction(instruction, &mut values);
         }
 
         if self.diagnostics.len() == diagnostics_before {
-            self.translate_terminator(block.terminator(), &values);
+            self.lower_terminator(block.terminator(), &values);
         }
     }
 
-    fn translate_instruction(
+    fn lower_instruction(
         &mut self,
         instruction: &LIRInstruction,
         values: &mut HashMap<LIRValueID, BasicValueEnum<'ctx>>,
     ) {
         match instruction {
             LIRInstruction::IntegerConstant(instruction) => {
-                self.translate_integer_constant(instruction, values);
+                self.lower_integer_constant(instruction, values);
             }
         }
     }
 
-    fn translate_integer_constant(
+    fn lower_integer_constant(
         &mut self,
         instruction: &LIRIntegerConstantInstruction,
         values: &mut HashMap<LIRValueID, BasicValueEnum<'ctx>>,
@@ -228,7 +222,7 @@ impl<'ctx, 'backend> LIRToLLVMIRTranslator<'ctx, 'backend> {
                     self.diagnostics.push(Diagnostic::new(
                         Severity::Error,
                         format!(
-                            "LLVM backend cannot encode integer literal `{}` as i32",
+                            "LLVM code generator cannot encode integer literal `{}` as i32",
                             instruction.text()
                         ),
                         Label::new(
@@ -258,10 +252,10 @@ impl<'ctx, 'backend> LIRToLLVMIRTranslator<'ctx, 'backend> {
     // ## Terminators
     //
     // A return terminator must name an instruction result from the same LIR
-    // block. Missing values and LLVM builder rejection both violate backend
+    // block. Missing values and LLVM builder rejection both violate compiler
     // invariants, so this code reports them as internal compiler errors.
 
-    fn translate_terminator(
+    fn lower_terminator(
         &self,
         terminator: &LIRTerminator,
         values: &HashMap<LIRValueID, BasicValueEnum<'ctx>>,
@@ -284,14 +278,12 @@ impl<'ctx, 'backend> LIRToLLVMIRTranslator<'ctx, 'backend> {
         }
     }
 
-    fn finish(self) -> Result<(), LLVMBackendError> {
+    fn finish(self) -> Result<(), LLVMCodeGenerationError> {
         if self.diagnostics.is_empty() {
             return Ok(());
         }
 
-        Err(LLVMBackendError::unsupported_backend_capability(
-            self.diagnostics,
-        ))
+        Err(LLVMCodeGenerationError::unsupported_code_generation_capability(self.diagnostics))
     }
 }
 
