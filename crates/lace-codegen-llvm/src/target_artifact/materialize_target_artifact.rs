@@ -53,7 +53,7 @@ use inkwell::targets::{FileType, TargetMachine};
 
 use crate::LLVMCodeGenerationError;
 
-use super::target::get_llvm_target_machine;
+use super::target::create_llvm_target_machine;
 use super::{Target, TargetArtifact, TargetArtifactFormat};
 
 // ## Textual LLVM IR
@@ -83,7 +83,7 @@ fn materialize_object_code(
     // we map it to a corresponding LLVM target machine, and then
     // materialize object code for that target machine:
     //
-    let llvm_target_machine = get_llvm_target_machine(target)?;
+    let llvm_target_machine = create_llvm_target_machine(target)?;
     materialize_object_code_for_target_machine(module, &llvm_target_machine)
 }
 
