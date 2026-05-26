@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use lace_codegen_llvm::{
     generate_target_artifact_with_llvm, LLVMCodeGenerationError, Target, TargetArtifact,
-    TargetArtifactRequest,
+    TargetArtifactFormat,
 };
 use lace_ir::{LIRModule, LoweringError};
 use lace_lex::{LexError, LexedCodeBlock};
@@ -1325,11 +1325,14 @@ fn emit_llvm_ir(
     }
 
     let lowered_modules = lowered_modules.expect("LLVM IR emit should lower modules first");
-    let artifact =
-        generate_target_artifact_with_llvm(lowered_modules, TargetArtifactRequest::LLVMIR)
-            .map_err(|source| llvm_code_generation_compile_error(source_manager, inputs, source))?;
+    let artifact = generate_target_artifact_with_llvm(
+        lowered_modules,
+        Target::Host,
+        TargetArtifactFormat::TextualLLVMIR,
+    )
+    .map_err(|source| llvm_code_generation_compile_error(source_manager, inputs, source))?;
 
-    let TargetArtifact::LLVMIR(llvm_ir) = artifact else {
+    let TargetArtifact::TextualLLVMIR(llvm_ir) = artifact else {
         unreachable!("LLVM IR target artifact request returned object code")
     };
 
@@ -1349,9 +1352,8 @@ fn emit_object_code(
     let lowered_modules = lowered_modules.expect("object emit should lower modules first");
     let artifact = generate_target_artifact_with_llvm(
         lowered_modules,
-        TargetArtifactRequest::ObjectCode {
-            target: Target::Host,
-        },
+        Target::Host,
+        TargetArtifactFormat::ObjectCode,
     )
     .map_err(|source| llvm_code_generation_compile_error(source_manager, inputs, source))?;
 

@@ -12,7 +12,7 @@
 
 use lace_codegen_llvm::{
     generate_target_artifact_with_llvm, LLVMCodeGenerationError, LLVMCodeGenerationErrorKind,
-    Target, TargetArtifact, TargetArtifactRequest,
+    Target, TargetArtifact, TargetArtifactFormat,
 };
 
 #[test]
@@ -21,11 +21,12 @@ fn generates_textual_llvm_ir_for_a_returning_function() {
 
     let artifact = generate_target_artifact_with_llvm(
         std::slice::from_ref(&module),
-        TargetArtifactRequest::LLVMIR,
+        Target::Host,
+        TargetArtifactFormat::TextualLLVMIR,
     )
     .expect("function should generate LLVM IR");
 
-    let TargetArtifact::LLVMIR(llvm_ir) = artifact else {
+    let TargetArtifact::TextualLLVMIR(llvm_ir) = artifact else {
         panic!("LLVM IR request should return textual LLVM IR");
     };
 
@@ -39,9 +40,8 @@ fn generates_host_object_code_for_a_returning_function() {
 
     let artifact = generate_target_artifact_with_llvm(
         std::slice::from_ref(&module),
-        TargetArtifactRequest::ObjectCode {
-            target: Target::Host,
-        },
+        Target::Host,
+        TargetArtifactFormat::ObjectCode,
     )
     .expect("function should generate host object code");
 
@@ -103,9 +103,13 @@ fn unencodable_int32_literals_are_code_generation_capability_errors() {
 }
 
 fn generate_llvm_ir(modules: &[lace_ir::LIRModule]) -> Result<String, LLVMCodeGenerationError> {
-    let artifact = generate_target_artifact_with_llvm(modules, TargetArtifactRequest::LLVMIR)?;
+    let artifact = generate_target_artifact_with_llvm(
+        modules,
+        Target::Host,
+        TargetArtifactFormat::TextualLLVMIR,
+    )?;
 
-    let TargetArtifact::LLVMIR(llvm_ir) = artifact else {
+    let TargetArtifact::TextualLLVMIR(llvm_ir) = artifact else {
         unreachable!("LLVM IR target artifact request returned object code")
     };
 

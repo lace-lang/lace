@@ -30,7 +30,8 @@
 ///
 pub fn generate_target_artifact_with_llvm(
     lir_modules: &[LIRModule],
-    target_artifact_request: TargetArtifactRequest,
+    target: Target,
+    target_artifact_format: TargetArtifactFormat,
 ) -> Result<TargetArtifact, LLVMCodeGenerationError> {
     // We receive as input a collection of LIR modules, along with a representation
     // of a request to materialize a particular target artifact.
@@ -44,7 +45,7 @@ pub fn generate_target_artifact_with_llvm(
 
     // - Materializing the requested target artifact from the generated LLVM module:
 
-    target_artifact::materialize_target_artifact(target_artifact_request, &llvm_module)
+    target_artifact::materialize_target_artifact(&llvm_module, target, target_artifact_format)
 }
 
 // The two steps - `lower_lir_to_llvm` and `materialize_target_artifact` - are implemented as
@@ -52,7 +53,7 @@ pub fn generate_target_artifact_with_llvm(
 
 mod lower_lir_to_llvm;
 mod target_artifact;
-pub use target_artifact::{Target, TargetArtifact, TargetArtifactRequest};
+pub use target_artifact::{Target, TargetArtifact, TargetArtifactFormat};
 
 // The `generate_target_artifact_with_llvm` depends on the LIR representation in its signature,
 // and relies on an Inkwell code-generation context in its implementation:
