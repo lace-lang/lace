@@ -1,4 +1,4 @@
-//! Semantic terms classified for use during compilation.
+//! Semantic terms and normalization for Lace's compile-time language.
 //!
 //! Lace uses one source-expression language for runtime values, types, and
 //! other compile-time entities. Semantic representations nevertheless keep
@@ -7,12 +7,22 @@
 //! symbolic terms over generic parameters. A [`CheckedTypeTerm`] adds the
 //! proof that such a term denotes a type.
 //!
-//! These categories embed in one direction. A concrete value is always usable
-//! as a compile-time term, and a checked type term is already a compile-time
-//! term proven to denote a type. The reverse direction is an operation on the
-//! program's type store because it must validate both meaning and ownership.
+//! Compound terms form an immutable DAG owned by a [`CompileTimeTermStore`].
+//! The opaque DAG handles keep terms and checked type terms cheap and `Copy`
+//! while still allowing recursive intrinsic applications and specializations.
+//! Normalization evaluates that DAG under an explicit environment and then
+//! reifies any unresolved computation as structural neutral syntax. It does
+//! not apply algebraic laws: operand order remains semantically observable.
 
-use crate::{DeclRef, TypeID};
+use std::collections::HashMap;
+use std::error::Error;
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::{
+    BuiltinType, DeclContentKind, DeclRef, DeclarationIndex, SemanticDatabase, SemanticFact,
+    SemanticQuery, SubstitutionEnvironmentID, TypeID, TypeStore,
+};
 
 /// One exact semantic value known during compilation.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -24,6 +34,15 @@ pub struct ConcreteValue {
 enum ConcreteValueKind {
     /// A concrete type value represented by its canonical semantic identity.
     Type(TypeID),
+    /// One signed integer together with the type and width that interpret it.
+    SignedInteger(SignedIntegerValue),
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct SignedIntegerValue {
+    type_id: TypeID,
+    bit_width: u16,
+    value: i128,
 }
 
 impl ConcreteValue {
@@ -33,17 +52,68 @@ impl ConcreteValue {
         }
     }
 
-    /// Projects the canonical identity from a concrete type value.
+    /// Creates a concrete value of the built-in signed `Int32` type.
     ///
-    /// This directed accessor keeps clients independent of the concrete-value
-    /// representation while the bootstrap vocabulary contains only types.
-    /// Later value categories can make the projection meaningfully fallible
-    /// without changing its callers.
+    /// The type store owns the fact that `type_id` denotes `Int32`; keeping the
+    /// constructor crate-visible prevents external clients from forging that
+    /// relationship while giving normalization an explicit width to enforce.
+    pub(crate) fn signed_integer_32(type_id: TypeID, value: i32) -> Self {
+        Self {
+            kind: ConcreteValueKind::SignedInteger(SignedIntegerValue {
+                type_id,
+                bit_width: 32,
+                value: i128::from(value),
+            }),
+        }
+    }
+
+    /// Projects the canonical identity from a concrete type value.
     pub fn as_type_value(self) -> Option<TypeID> {
         match self.kind {
             ConcreteValueKind::Type(type_id) => Some(type_id),
+            ConcreteValueKind::SignedInteger(_) => None,
         }
     }
+
+    /// Projects a signed integer as `(type, width, mathematical value)`.
+    pub fn as_signed_integer(self) -> Option<(TypeID, u16, i128)> {
+        match self.kind {
+            ConcreteValueKind::Type(_) => None,
+            ConcreteValueKind::SignedInteger(integer) => {
+                Some((integer.type_id, integer.bit_width, integer.value))
+            }
+        }
+    }
+}
+
+/// A compiler-known operation whose compile-time behavior is specified.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum CompileTimeIntrinsic {
+    /// Checked addition of two same-typed signed integers.
+    IntegerAdd,
+}
+
+impl CompileTimeIntrinsic {
+    fn arity(self) -> usize {
+        match self {
+            Self::IntegerAdd => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct CompileTimeTermStoreID(u64);
+
+/// Opaque address of one compound node in a compile-time term store.
+///
+/// Clients may copy this address as part of a [`CompileTimeTerm`], but only the
+/// originating store can resolve it. The private fields prevent construction
+/// of forward edges, so every successfully allocated compound term belongs to
+/// an acyclic append-only graph.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct CompoundCompileTimeTermID {
+    store: CompileTimeTermStoreID,
+    index: usize,
 }
 
 /// An ordinary term whose value is available for compile-time use.
@@ -53,18 +123,13 @@ pub enum CompileTimeTerm {
     Concrete(ConcreteValue),
     /// The value bound by one generic parameter in an unspecialized context.
     ///
-    /// Every generic parameter has a rigid term, irrespective of whether it
-    /// binds a type or a value. The program's type store separately records
-    /// which of these declarations have been proven to denote types. Keeping
-    /// that proof out of this variant prevents an ordinary value parameter
-    /// such as `N: Int` from being mistaken for a type merely because its
-    /// value is available during compilation.
+    /// Generic type and value parameters use the same representation. Whether
+    /// a parameter denotes a type follows from its declared type, not from a
+    /// special term variant.
     RigidParameter(DeclRef),
+    /// An intrinsic application or generic specialization in an owned DAG.
+    Compound(CompoundCompileTimeTermID),
     /// Poisoned knowledge retained after a source diagnostic.
-    ///
-    /// `type_id` is the recovery type assigned by the checking context. It is
-    /// not a concrete value, so semantic operations must propagate the poison
-    /// rather than comparing it as an ordinary term.
     Error { type_id: TypeID },
 }
 
@@ -77,39 +142,201 @@ impl CompileTimeTerm {
     }
 
     /// Projects the canonical identity from a concrete type value.
-    ///
-    /// This directed observation does not decide whether an arbitrary future
-    /// symbolic term denotes a type; [`crate::TypeStore::project_type_term`]
-    /// owns that semantic judgment.
     pub fn as_type_value(self) -> Option<TypeID> {
         match self {
             Self::Concrete(value) => value.as_type_value(),
-            Self::RigidParameter(_) => None,
-            Self::Error { .. } => None,
+            Self::RigidParameter(_) | Self::Compound(_) | Self::Error { .. } => None,
         }
     }
 
-    /// Returns the contextual type assigned to poisoned knowledge, if any.
+    /// Returns the contextual type assigned to directly poisoned knowledge.
     pub fn recovery_type(self) -> Option<TypeID> {
         match self {
-            Self::Concrete(_) => None,
-            Self::RigidParameter(_) => None,
             Self::Error { type_id } => Some(type_id),
+            Self::Concrete(_) | Self::RigidParameter(_) | Self::Compound(_) => None,
         }
     }
 
-    /// Returns whether evaluation already diagnosed this term as invalid.
+    /// Returns whether this handle is directly poisoned.
+    ///
+    /// Poison nested in a compound DAG node is discovered by normalization,
+    /// because resolving a compound handle requires its originating store.
     pub fn contains_error(self) -> bool {
         matches!(self, Self::Error { .. })
     }
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum CompoundCompileTimeTerm {
+    IntrinsicApplication {
+        intrinsic: CompileTimeIntrinsic,
+        arguments: Box<[CompileTimeTerm]>,
+    },
+    Specialization {
+        declaration: DeclRef,
+        arguments: Box<[CompileTimeTerm]>,
+    },
+}
+
+/// Failure to construct a well-formed node in a compile-time term DAG.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompileTimeTermStoreError {
+    /// An intrinsic received a number of operands outside its contract.
+    WrongIntrinsicArity {
+        intrinsic: CompileTimeIntrinsic,
+        expected: usize,
+        actual: usize,
+    },
+    /// A child belongs to another independently owned term store.
+    CompoundChildFromAnotherStore { child: CompoundCompileTimeTermID },
+    /// A child does not resolve to an earlier node in this store.
+    UnknownCompoundChild { child: CompoundCompileTimeTermID },
+}
+
+impl fmt::Display for CompileTimeTermStoreError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WrongIntrinsicArity {
+                intrinsic,
+                expected,
+                actual,
+            } => write!(
+                formatter,
+                "compile-time intrinsic {intrinsic:?} expects {expected} operands but received {actual}"
+            ),
+            Self::CompoundChildFromAnotherStore { .. } => {
+                formatter.write_str("compound compile-time child belongs to another term store")
+            }
+            Self::UnknownCompoundChild { .. } => {
+                formatter.write_str("compound compile-time child does not resolve in this term store")
+            }
+        }
+    }
+}
+
+impl Error for CompileTimeTermStoreError {}
+
+/// Unique append-only owner for compound compile-time terms.
+#[derive(Debug)]
+pub struct CompileTimeTermStore {
+    id: CompileTimeTermStoreID,
+    compounds: Vec<CompoundCompileTimeTerm>,
+}
+
+impl CompileTimeTermStore {
+    /// Creates an empty, independently owned term DAG.
+    pub fn new() -> Self {
+        static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
+
+        let id = NEXT_STORE_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                next.checked_add(1)
+            })
+            .expect("compile-time term-store identity space exhausted");
+
+        Self {
+            id: CompileTimeTermStoreID(id),
+            compounds: Vec::new(),
+        }
+    }
+
+    /// Allocates a compiler-known intrinsic application.
+    pub fn intrinsic_application(
+        &mut self,
+        intrinsic: CompileTimeIntrinsic,
+        arguments: impl IntoIterator<Item = CompileTimeTerm>,
+    ) -> Result<CompileTimeTerm, CompileTimeTermStoreError> {
+        let arguments = arguments.into_iter().collect::<Vec<_>>();
+        let expected = intrinsic.arity();
+        let actual = arguments.len();
+        if actual != expected {
+            return Err(CompileTimeTermStoreError::WrongIntrinsicArity {
+                intrinsic,
+                expected,
+                actual,
+            });
+        }
+
+        self.allocate(CompoundCompileTimeTerm::IntrinsicApplication {
+            intrinsic,
+            arguments: arguments.into_boxed_slice(),
+        })
+    }
+
+    /// Allocates a symbolic specialization without performing generic checking.
+    ///
+    /// The semantic checker is responsible for establishing arity and argument
+    /// types before calling this shape-level constructor. Normalization only
+    /// substitutes and reifies the already-checked arguments.
+    pub fn specialization(
+        &mut self,
+        declaration: DeclRef,
+        arguments: impl IntoIterator<Item = CompileTimeTerm>,
+    ) -> Result<CompileTimeTerm, CompileTimeTermStoreError> {
+        self.allocate(CompoundCompileTimeTerm::Specialization {
+            declaration,
+            arguments: arguments.into_iter().collect::<Vec<_>>().into_boxed_slice(),
+        })
+    }
+
+    fn allocate(
+        &mut self,
+        compound: CompoundCompileTimeTerm,
+    ) -> Result<CompileTimeTerm, CompileTimeTermStoreError> {
+        for child in compound.children() {
+            let CompileTimeTerm::Compound(child) = child else {
+                continue;
+            };
+            if child.store != self.id {
+                return Err(CompileTimeTermStoreError::CompoundChildFromAnotherStore {
+                    child: *child,
+                });
+            }
+            if child.index >= self.compounds.len() {
+                return Err(CompileTimeTermStoreError::UnknownCompoundChild { child: *child });
+            }
+        }
+
+        let id = CompoundCompileTimeTermID {
+            store: self.id,
+            index: self.compounds.len(),
+        };
+        self.compounds.push(compound);
+        Ok(CompileTimeTerm::Compound(id))
+    }
+
+    fn resolve(
+        &self,
+        id: CompoundCompileTimeTermID,
+    ) -> Result<&CompoundCompileTimeTerm, CompileTimeNormalizationError> {
+        if id.store != self.id {
+            return Err(CompileTimeNormalizationError::CompoundTermFromAnotherStore { term: id });
+        }
+
+        self.compounds
+            .get(id.index)
+            .ok_or(CompileTimeNormalizationError::UnknownCompoundTerm { term: id })
+    }
+}
+
+impl Default for CompileTimeTermStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CompoundCompileTimeTerm {
+    fn children(&self) -> &[CompileTimeTerm] {
+        match self {
+            Self::IntrinsicApplication { arguments, .. }
+            | Self::Specialization { arguments, .. } => arguments,
+        }
+    }
+}
+
 /// A compile-time term checked to denote one semantic type.
 ///
-/// `type_id` is the type denoted by the term, not the type *of* the term. For
-/// example, the checked term for `Int32` denotes the `Int32` type while its
-/// most specific type is `Type`. [`crate::TypeStore::most_specific_type_of`]
-/// computes that latter projection.
+/// `type_id` is the type denoted by the term, not the type *of* the term.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct CheckedTypeTerm {
     term: CompileTimeTerm,
@@ -134,5 +361,709 @@ impl CheckedTypeTerm {
     /// Returns whether this is recovery knowledge rather than a valid type.
     pub fn contains_error(self) -> bool {
         self.term.contains_error()
+    }
+}
+
+/// Canonical result of normalizing one compile-time term.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum CompileTimeNormalForm {
+    /// One exact value.
+    Concrete(ConcreteValue),
+    /// Well-formed symbolic structure blocked on rigid knowledge.
+    Neutral(NeutralCompileTimeTerm),
+    /// Recovery knowledge propagated after an earlier diagnostic.
+    Poisoned { type_id: TypeID },
+}
+
+/// Unresolved structure retained by normalization.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum NeutralCompileTimeTerm {
+    /// A generic parameter not replaced by the active environment.
+    RigidParameter(DeclRef),
+    /// An intrinsic application with at least one symbolic operand.
+    IntrinsicApplication {
+        intrinsic: CompileTimeIntrinsic,
+        arguments: Box<[CompileTimeNormalForm]>,
+    },
+    /// A specialization retained in declaration and argument order.
+    Specialization {
+        declaration: DeclRef,
+        arguments: Box<[CompileTimeNormalForm]>,
+    },
+}
+
+/// Explicit substitutions used for one normalization request.
+///
+/// `base` identifies the canonical declaration-specialization context. The
+/// overlay maps complete declaration references to values that are already in
+/// normal form. Exact `DeclRef` keys ensure equally spelled parameters from
+/// different binders, or from different enclosing specializations, cannot
+/// capture one another.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NormalizationEnvironment {
+    base: SubstitutionEnvironmentID,
+    substitutions: HashMap<DeclRef, CompileTimeNormalForm>,
+}
+
+impl NormalizationEnvironment {
+    /// Returns the canonical specialization environment beneath this overlay.
+    pub fn base(&self) -> SubstitutionEnvironmentID {
+        self.base
+    }
+
+    /// Returns a derived environment with one exact-identity substitution.
+    pub fn with_substitution(&self, declaration: DeclRef, value: CompileTimeNormalForm) -> Self {
+        let mut derived = self.clone();
+        derived.substitutions.insert(declaration, value);
+        derived
+    }
+
+    fn replacement(&self, declaration: DeclRef) -> Option<&CompileTimeNormalForm> {
+        self.substitutions.get(&declaration)
+    }
+}
+
+/// Outcome of crossing from normalized compile-time knowledge to a value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConcreteRecovery {
+    Concrete(ConcreteValue),
+    NonConcrete,
+    Poisoned,
+}
+
+/// Structural definitional-equality result after normalization.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DefinitionalEquality {
+    Equal,
+    Distinct,
+    Poisoned,
+}
+
+/// Structured failure of the compile-time normalization kernel.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CompileTimeNormalizationError {
+    ForeignType {
+        type_id: TypeID,
+    },
+    ForeignDeclaration {
+        declaration: DeclRef,
+    },
+    ForeignEnvironment {
+        environment: SubstitutionEnvironmentID,
+    },
+    CompoundTermFromAnotherStore {
+        term: CompoundCompileTimeTermID,
+    },
+    UnknownCompoundTerm {
+        term: CompoundCompileTimeTermID,
+    },
+    WrongIntrinsicArity {
+        intrinsic: CompileTimeIntrinsic,
+        expected: usize,
+        actual: usize,
+    },
+    WrongIntrinsicOperand {
+        intrinsic: CompileTimeIntrinsic,
+        operand_index: usize,
+        operand: CompileTimeNormalForm,
+    },
+    IncompatibleIntegerOperands {
+        intrinsic: CompileTimeIntrinsic,
+        left_type: TypeID,
+        right_type: TypeID,
+    },
+    IntegerOverflow {
+        intrinsic: CompileTimeIntrinsic,
+        type_id: TypeID,
+        bit_width: u16,
+        left: i128,
+        right: i128,
+    },
+    InvalidSignedIntegerWidth {
+        bit_width: u16,
+    },
+    ConcreteSpecializationUnsupported {
+        declaration: DeclRef,
+    },
+}
+
+impl fmt::Display for CompileTimeNormalizationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ForeignType { .. } => {
+                formatter.write_str("compile-time value uses a type from another program")
+            }
+            Self::ForeignDeclaration { .. } => formatter
+                .write_str("compile-time term uses a declaration outside the checked program"),
+            Self::ForeignEnvironment { .. } => formatter
+                .write_str("normalization environment does not belong to the checked program"),
+            Self::CompoundTermFromAnotherStore { .. } => {
+                formatter.write_str("compound term belongs to another compile-time term store")
+            }
+            Self::UnknownCompoundTerm { .. } => {
+                formatter.write_str("compound term does not resolve in its term store")
+            }
+            Self::WrongIntrinsicArity {
+                intrinsic,
+                expected,
+                actual,
+            } => write!(
+                formatter,
+                "compile-time intrinsic {intrinsic:?} expects {expected} operands but received {actual}"
+            ),
+            Self::WrongIntrinsicOperand {
+                intrinsic,
+                operand_index,
+                ..
+            } => write!(
+                formatter,
+                "operand {operand_index} is not valid for compile-time intrinsic {intrinsic:?}"
+            ),
+            Self::IncompatibleIntegerOperands { intrinsic, .. } => write!(
+                formatter,
+                "integer operands have incompatible types for compile-time intrinsic {intrinsic:?}"
+            ),
+            Self::IntegerOverflow { intrinsic, .. } => write!(
+                formatter,
+                "checked integer overflow while evaluating compile-time intrinsic {intrinsic:?}"
+            ),
+            Self::InvalidSignedIntegerWidth { bit_width } => {
+                write!(formatter, "invalid signed integer width {bit_width}")
+            }
+            Self::ConcreteSpecializationUnsupported { .. } => formatter.write_str(
+                "normalization of a fully concrete declaration specialization is not implemented",
+            ),
+        }
+    }
+}
+
+impl Error for CompileTimeNormalizationError {}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum EvaluationValue {
+    Concrete(ConcreteValue),
+    Neutral(NeutralCompileTimeTerm),
+    Poisoned { type_id: TypeID },
+}
+
+/// Program-owned normalization service for the compile-time semantic kernel.
+pub struct CompileTimeNormalizer<'a> {
+    types: &'a TypeStore,
+    declarations: &'a DeclarationIndex,
+    semantic_database: &'a SemanticDatabase,
+    terms: &'a CompileTimeTermStore,
+}
+
+impl<'a> CompileTimeNormalizer<'a> {
+    pub(crate) fn new(
+        types: &'a TypeStore,
+        declarations: &'a DeclarationIndex,
+        semantic_database: &'a SemanticDatabase,
+        terms: &'a CompileTimeTermStore,
+    ) -> Self {
+        Self {
+            types,
+            declarations,
+            semantic_database,
+            terms,
+        }
+    }
+
+    /// Returns the environment for an unspecialized program context.
+    pub fn empty_environment(&self) -> NormalizationEnvironment {
+        NormalizationEnvironment {
+            base: self.declarations.empty_substitutions(),
+            substitutions: HashMap::new(),
+        }
+    }
+
+    /// Normalizes one term under explicit declaration substitutions.
+    pub fn normalize(
+        &self,
+        term: CompileTimeTerm,
+        environment: &NormalizationEnvironment,
+    ) -> Result<CompileTimeNormalForm, CompileTimeNormalizationError> {
+        self.validate_environment(environment)?;
+        self.evaluate(term, environment).map(Self::reify)
+    }
+
+    /// Compares normalized structure without invoking any other type relation.
+    pub fn definitionally_equal(
+        &self,
+        left: CompileTimeTerm,
+        left_environment: &NormalizationEnvironment,
+        right: CompileTimeTerm,
+        right_environment: &NormalizationEnvironment,
+    ) -> Result<DefinitionalEquality, CompileTimeNormalizationError> {
+        let left = self.normalize(left, left_environment)?;
+        if matches!(left, CompileTimeNormalForm::Poisoned { .. }) {
+            return Ok(DefinitionalEquality::Poisoned);
+        }
+        let right = self.normalize(right, right_environment)?;
+
+        if matches!(right, CompileTimeNormalForm::Poisoned { .. }) {
+            Ok(DefinitionalEquality::Poisoned)
+        } else if left == right {
+            Ok(DefinitionalEquality::Equal)
+        } else {
+            Ok(DefinitionalEquality::Distinct)
+        }
+    }
+
+    /// Attempts the explicit normal-form-to-concrete boundary crossing.
+    pub fn recover_concrete(&self, normal: &CompileTimeNormalForm) -> ConcreteRecovery {
+        match normal {
+            CompileTimeNormalForm::Concrete(value) => ConcreteRecovery::Concrete(*value),
+            CompileTimeNormalForm::Neutral(_) => ConcreteRecovery::NonConcrete,
+            CompileTimeNormalForm::Poisoned { .. } => ConcreteRecovery::Poisoned,
+        }
+    }
+
+    fn evaluate(
+        &self,
+        term: CompileTimeTerm,
+        environment: &NormalizationEnvironment,
+    ) -> Result<EvaluationValue, CompileTimeNormalizationError> {
+        match term {
+            CompileTimeTerm::Concrete(value) => {
+                self.validate_concrete(value)?;
+                Ok(EvaluationValue::Concrete(value))
+            }
+            CompileTimeTerm::RigidParameter(declaration) => {
+                self.validate_declaration(declaration)?;
+                if let Some(replacement) = environment.replacement(declaration) {
+                    self.evaluate_normal_form(replacement)
+                } else {
+                    Ok(EvaluationValue::Neutral(
+                        NeutralCompileTimeTerm::RigidParameter(declaration),
+                    ))
+                }
+            }
+            CompileTimeTerm::Compound(id) => match self.terms.resolve(id)? {
+                CompoundCompileTimeTerm::IntrinsicApplication {
+                    intrinsic,
+                    arguments,
+                } => self.evaluate_intrinsic(*intrinsic, arguments, environment),
+                CompoundCompileTimeTerm::Specialization {
+                    declaration,
+                    arguments,
+                } => self.evaluate_specialization(*declaration, arguments, environment),
+            },
+            CompileTimeTerm::Error { type_id } => {
+                self.validate_type(type_id)?;
+                Ok(EvaluationValue::Poisoned { type_id })
+            }
+        }
+    }
+
+    fn evaluate_intrinsic(
+        &self,
+        intrinsic: CompileTimeIntrinsic,
+        arguments: &[CompileTimeTerm],
+        environment: &NormalizationEnvironment,
+    ) -> Result<EvaluationValue, CompileTimeNormalizationError> {
+        let mut normal_arguments = Vec::with_capacity(arguments.len());
+        for argument in arguments.iter().copied() {
+            let value = self.evaluate(argument, environment)?;
+            if let EvaluationValue::Poisoned { type_id } = value {
+                return Ok(EvaluationValue::Poisoned { type_id });
+            }
+
+            normal_arguments.push(Self::reify(value));
+        }
+        self.evaluate_normal_intrinsic(intrinsic, normal_arguments.into_boxed_slice())
+    }
+
+    fn evaluate_normal_intrinsic(
+        &self,
+        intrinsic: CompileTimeIntrinsic,
+        arguments: Box<[CompileTimeNormalForm]>,
+    ) -> Result<EvaluationValue, CompileTimeNormalizationError> {
+        let expected = intrinsic.arity();
+        if arguments.len() != expected {
+            return Err(CompileTimeNormalizationError::WrongIntrinsicArity {
+                intrinsic,
+                expected,
+                actual: arguments.len(),
+            });
+        }
+
+        for (operand_index, normal) in arguments.iter().enumerate() {
+            self.validate_intrinsic_operand(intrinsic, operand_index, normal)?;
+        }
+
+        match intrinsic {
+            CompileTimeIntrinsic::IntegerAdd => self.evaluate_integer_add(arguments),
+        }
+    }
+
+    fn evaluate_integer_add(
+        &self,
+        arguments: Box<[CompileTimeNormalForm]>,
+    ) -> Result<EvaluationValue, CompileTimeNormalizationError> {
+        let [left, right] = arguments.as_ref() else {
+            unreachable!("term-store construction enforces intrinsic arity");
+        };
+        let (
+            CompileTimeNormalForm::Concrete(left_value),
+            CompileTimeNormalForm::Concrete(right_value),
+        ) = (left, right)
+        else {
+            return Ok(EvaluationValue::Neutral(
+                NeutralCompileTimeTerm::IntrinsicApplication {
+                    intrinsic: CompileTimeIntrinsic::IntegerAdd,
+                    arguments,
+                },
+            ));
+        };
+        let left_integer = self
+            .signed_integer(*left_value)
+            .expect("integer operands were validated before intrinsic evaluation");
+        let right_integer = self
+            .signed_integer(*right_value)
+            .expect("integer operands were validated before intrinsic evaluation");
+
+        if left_integer.type_id != right_integer.type_id
+            || left_integer.bit_width != right_integer.bit_width
+        {
+            return Err(CompileTimeNormalizationError::IncompatibleIntegerOperands {
+                intrinsic: CompileTimeIntrinsic::IntegerAdd,
+                left_type: left_integer.type_id,
+                right_type: right_integer.type_id,
+            });
+        }
+
+        let Some(sum) = left_integer.value.checked_add(right_integer.value) else {
+            return Err(self.integer_overflow(left_integer, right_integer));
+        };
+        if !signed_integer_contains(left_integer.bit_width, sum)? {
+            return Err(self.integer_overflow(left_integer, right_integer));
+        }
+
+        Ok(EvaluationValue::Concrete(ConcreteValue {
+            kind: ConcreteValueKind::SignedInteger(SignedIntegerValue {
+                type_id: left_integer.type_id,
+                bit_width: left_integer.bit_width,
+                value: sum,
+            }),
+        }))
+    }
+
+    fn evaluate_specialization(
+        &self,
+        declaration: DeclRef,
+        arguments: &[CompileTimeTerm],
+        environment: &NormalizationEnvironment,
+    ) -> Result<EvaluationValue, CompileTimeNormalizationError> {
+        self.validate_declaration(declaration)?;
+        let mut normal_arguments = Vec::with_capacity(arguments.len());
+        for argument in arguments.iter().copied() {
+            let value = self.evaluate(argument, environment)?;
+            if let EvaluationValue::Poisoned { type_id } = value {
+                return Ok(EvaluationValue::Poisoned { type_id });
+            }
+            normal_arguments.push(Self::reify(value));
+        }
+
+        self.evaluate_normal_specialization(declaration, normal_arguments.into_boxed_slice())
+    }
+
+    fn evaluate_normal_specialization(
+        &self,
+        declaration: DeclRef,
+        arguments: Box<[CompileTimeNormalForm]>,
+    ) -> Result<EvaluationValue, CompileTimeNormalizationError> {
+        if arguments
+            .iter()
+            .all(|argument| matches!(argument, CompileTimeNormalForm::Concrete(_)))
+        {
+            return Err(
+                CompileTimeNormalizationError::ConcreteSpecializationUnsupported { declaration },
+            );
+        }
+
+        Ok(EvaluationValue::Neutral(
+            NeutralCompileTimeTerm::Specialization {
+                declaration,
+                arguments,
+            },
+        ))
+    }
+
+    fn validate_environment(
+        &self,
+        environment: &NormalizationEnvironment,
+    ) -> Result<(), CompileTimeNormalizationError> {
+        if self
+            .declarations
+            .substitution_environment(environment.base)
+            .is_none()
+        {
+            return Err(CompileTimeNormalizationError::ForeignEnvironment {
+                environment: environment.base,
+            });
+        }
+
+        for (declaration, value) in &environment.substitutions {
+            self.validate_declaration(*declaration)?;
+            self.evaluate_normal_form(value)?;
+        }
+        Ok(())
+    }
+
+    /// Re-evaluates an externally representable normal form at a trust boundary.
+    ///
+    /// Normal-form variants are public so clients can inspect and compose
+    /// explicit substitution environments. That representation alone is not
+    /// proof of canonicity: a client can spell a reducible intrinsic or nest
+    /// poison beneath a neutral node. Re-evaluation both validates ownership
+    /// and restores the invariants expected by the normalization kernel.
+    fn evaluate_normal_form(
+        &self,
+        normal: &CompileTimeNormalForm,
+    ) -> Result<EvaluationValue, CompileTimeNormalizationError> {
+        match normal {
+            CompileTimeNormalForm::Concrete(value) => {
+                self.validate_concrete(*value)?;
+                Ok(EvaluationValue::Concrete(*value))
+            }
+            CompileTimeNormalForm::Poisoned { type_id } => {
+                self.validate_type(*type_id)?;
+                Ok(EvaluationValue::Poisoned { type_id: *type_id })
+            }
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(declaration)) => {
+                self.validate_declaration(*declaration)?;
+                Ok(EvaluationValue::Neutral(
+                    NeutralCompileTimeTerm::RigidParameter(*declaration),
+                ))
+            }
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::IntrinsicApplication {
+                intrinsic,
+                arguments,
+            }) => {
+                let mut canonical_arguments = Vec::with_capacity(arguments.len());
+                for argument in arguments {
+                    let value = self.evaluate_normal_form(argument)?;
+                    if let EvaluationValue::Poisoned { type_id } = value {
+                        return Ok(EvaluationValue::Poisoned { type_id });
+                    }
+                    canonical_arguments.push(Self::reify(value));
+                }
+
+                self.evaluate_normal_intrinsic(*intrinsic, canonical_arguments.into_boxed_slice())
+            }
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
+                declaration,
+                arguments,
+            }) => {
+                self.validate_declaration(*declaration)?;
+                let mut canonical_arguments = Vec::with_capacity(arguments.len());
+                for argument in arguments {
+                    let value = self.evaluate_normal_form(argument)?;
+                    if let EvaluationValue::Poisoned { type_id } = value {
+                        return Ok(EvaluationValue::Poisoned { type_id });
+                    }
+                    canonical_arguments.push(Self::reify(value));
+                }
+
+                self.evaluate_normal_specialization(
+                    *declaration,
+                    canonical_arguments.into_boxed_slice(),
+                )
+            }
+        }
+    }
+
+    fn validate_intrinsic_operand(
+        &self,
+        intrinsic: CompileTimeIntrinsic,
+        operand_index: usize,
+        operand: &CompileTimeNormalForm,
+    ) -> Result<(), CompileTimeNormalizationError> {
+        match (intrinsic, operand) {
+            (CompileTimeIntrinsic::IntegerAdd, operand)
+                if self.is_supported_integer_operand(operand) =>
+            {
+                Ok(())
+            }
+            (_, CompileTimeNormalForm::Poisoned { .. }) => {
+                unreachable!("poison is propagated before operand validation")
+            }
+            _ => Err(CompileTimeNormalizationError::WrongIntrinsicOperand {
+                intrinsic,
+                operand_index,
+                operand: operand.clone(),
+            }),
+        }
+    }
+
+    /// Returns whether a canonical operand carries the kernel's current
+    /// compile-time integer type, including when its value remains symbolic.
+    ///
+    /// Neutral syntax deliberately does not manufacture a type. Rigid terms
+    /// recover their checked declaration type from the durable generic
+    /// signature fact, while intrinsic applications inherit the result type
+    /// established by recursively validating their own operands. Generic
+    /// specializations remain unsupported here until specialization checking
+    /// can expose their instantiated result types.
+    fn is_supported_integer_operand(&self, operand: &CompileTimeNormalForm) -> bool {
+        match operand {
+            CompileTimeNormalForm::Concrete(value) => {
+                value
+                    .as_signed_integer()
+                    .is_some_and(|(type_id, bit_width, _)| {
+                        type_id == self.types.int32().type_id() && bit_width == 32
+                    })
+            }
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(declaration)) => {
+                self.rigid_parameter_declared_type(*declaration)
+                    .is_some_and(|declared_type| {
+                        self.types.is_builtin(declared_type, BuiltinType::Int32)
+                    })
+            }
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::IntrinsicApplication {
+                intrinsic: CompileTimeIntrinsic::IntegerAdd,
+                arguments,
+            }) => arguments
+                .iter()
+                .all(|argument| self.is_supported_integer_operand(argument)),
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization { .. })
+            | CompileTimeNormalForm::Poisoned { .. } => false,
+        }
+    }
+
+    fn rigid_parameter_declared_type(&self, declaration: DeclRef) -> Option<CheckedTypeTerm> {
+        let parameter = self.declarations.content(declaration.content())?;
+        let DeclContentKind::GenericParameter(parameter) = parameter.kind() else {
+            return None;
+        };
+        let generic = DeclRef::new(parameter.generic_content(), declaration.substitutions());
+        let record = self
+            .semantic_database
+            .record(SemanticQuery::GenericSignature(generic))?;
+        let SemanticFact::GenericSignature(signature) = record.fact() else {
+            return None;
+        };
+
+        signature
+            .parameters()
+            .iter()
+            .copied()
+            .find(|parameter| parameter.declaration() == declaration)
+            .map(|parameter| parameter.declared_type())
+    }
+
+    fn validate_concrete(&self, value: ConcreteValue) -> Result<(), CompileTimeNormalizationError> {
+        match value.kind {
+            ConcreteValueKind::Type(type_id) => self.validate_type(type_id),
+            ConcreteValueKind::SignedInteger(integer) => {
+                self.validate_type(integer.type_id)?;
+                if signed_integer_contains(integer.bit_width, integer.value)? {
+                    Ok(())
+                } else {
+                    Err(CompileTimeNormalizationError::IntegerOverflow {
+                        intrinsic: CompileTimeIntrinsic::IntegerAdd,
+                        type_id: integer.type_id,
+                        bit_width: integer.bit_width,
+                        left: integer.value,
+                        right: 0,
+                    })
+                }
+            }
+        }
+    }
+
+    fn validate_type(&self, type_id: TypeID) -> Result<(), CompileTimeNormalizationError> {
+        if self.types.owns(type_id) && self.types.data(type_id).is_some() {
+            Ok(())
+        } else {
+            Err(CompileTimeNormalizationError::ForeignType { type_id })
+        }
+    }
+
+    fn validate_declaration(
+        &self,
+        declaration: DeclRef,
+    ) -> Result<(), CompileTimeNormalizationError> {
+        if self.declarations.contains_reference(declaration) {
+            Ok(())
+        } else {
+            Err(CompileTimeNormalizationError::ForeignDeclaration { declaration })
+        }
+    }
+
+    fn signed_integer(&self, value: ConcreteValue) -> Option<SignedIntegerValue> {
+        match value.kind {
+            ConcreteValueKind::SignedInteger(integer) => Some(integer),
+            ConcreteValueKind::Type(_) => None,
+        }
+    }
+
+    fn integer_overflow(
+        &self,
+        left: SignedIntegerValue,
+        right: SignedIntegerValue,
+    ) -> CompileTimeNormalizationError {
+        CompileTimeNormalizationError::IntegerOverflow {
+            intrinsic: CompileTimeIntrinsic::IntegerAdd,
+            type_id: left.type_id,
+            bit_width: left.bit_width,
+            left: left.value,
+            right: right.value,
+        }
+    }
+
+    fn reify(value: EvaluationValue) -> CompileTimeNormalForm {
+        match value {
+            EvaluationValue::Concrete(value) => CompileTimeNormalForm::Concrete(value),
+            EvaluationValue::Neutral(neutral) => CompileTimeNormalForm::Neutral(neutral),
+            EvaluationValue::Poisoned { type_id } => CompileTimeNormalForm::Poisoned { type_id },
+        }
+    }
+}
+
+fn signed_integer_contains(
+    bit_width: u16,
+    value: i128,
+) -> Result<bool, CompileTimeNormalizationError> {
+    match bit_width {
+        0 | 129.. => Err(CompileTimeNormalizationError::InvalidSignedIntegerWidth { bit_width }),
+        128 => Ok(true),
+        _ => {
+            let magnitude_bit = u32::from(bit_width - 1);
+            let minimum = -(1_i128 << magnitude_bit);
+            let maximum = (1_i128 << magnitude_bit) - 1;
+            Ok((minimum..=maximum).contains(&value))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::identity::{DeclContentID, SemanticProgramID, SubstitutionEnvironmentID};
+
+    use super::{CompileTimeTermStore, CompileTimeTermStoreError, DeclRef};
+
+    #[test]
+    fn compound_allocation_rejects_a_child_from_another_store() {
+        let program = SemanticProgramID::fresh();
+        let declaration = DeclRef::new(
+            DeclContentID::new(program, 0),
+            SubstitutionEnvironmentID::new(program, 0),
+        );
+        let mut first = CompileTimeTermStore::new();
+        let foreign_child = first
+            .specialization(declaration, [])
+            .expect("a leaf specialization should allocate");
+        let mut second = CompileTimeTermStore::new();
+
+        let error = second
+            .specialization(declaration, [foreign_child])
+            .expect_err("one term store must not acquire another store's DAG node");
+
+        assert!(matches!(
+            error,
+            CompileTimeTermStoreError::CompoundChildFromAnotherStore { .. }
+        ));
     }
 }

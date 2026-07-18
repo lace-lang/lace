@@ -10,7 +10,12 @@ mod query;
 mod semantic_database;
 mod types;
 
-pub use compile_time::{CheckedTypeTerm, CompileTimeTerm, ConcreteValue};
+pub use compile_time::{
+    CheckedTypeTerm, CompileTimeIntrinsic, CompileTimeNormalForm, CompileTimeNormalizationError,
+    CompileTimeNormalizer, CompileTimeTerm, CompileTimeTermStore, CompileTimeTermStoreError,
+    CompoundCompileTimeTermID, ConcreteRecovery, ConcreteValue, DefinitionalEquality,
+    NeutralCompileTimeTerm, NormalizationEnvironment,
+};
 pub use declarations::{
     AliasDeclContent, BuiltinTypeDeclContent, DeclBinding, DeclContent, DeclContentKind,
     DeclOrigin, DeclRef, DeclarationIndex, FunctionDeclContent, FunctionParameterDeclContent,
@@ -126,6 +131,24 @@ impl CheckedProgram {
     /// Returns the memoized semantic facts that justify this program's HIR.
     pub fn semantic_database(&self) -> &SemanticDatabase {
         &self.semantic_database
+    }
+
+    /// Creates a read-only evaluator for program-owned compile-time terms.
+    ///
+    /// Compound term storage is supplied explicitly because it is a semantic
+    /// kernel input rather than part of type identity. The resulting normalizer
+    /// borrows both owners and validates their handles without moving evaluation
+    /// into [`TypeStore`].
+    pub fn compile_time_normalizer<'program>(
+        &'program self,
+        terms: &'program CompileTimeTermStore,
+    ) -> CompileTimeNormalizer<'program> {
+        CompileTimeNormalizer::new(
+            &self.types,
+            &self.declarations,
+            &self.semantic_database,
+            terms,
+        )
     }
 
     /// Returns the unordered declaration scope shared by the program's chunks.

@@ -175,6 +175,14 @@ The default type for integer literals is `Int`.
 
 Operations on integer values panic on overflow or underflow.
 
+Integer addition is a compile-time-evaluable operation. When an addition is
+used in a context that requires a compile-time term, the compiler evaluates it
+whenever its operands are concrete. The evaluation uses the range of the
+operation's integer type and never wraps: overflow during required compile-time
+evaluation is a compile-time error. If an operand remains symbolic, as in
+`N + 1` inside a generic declaration parameterized by `N: Int`, the addition
+remains a symbolic compile-time term for later substitution and evaluation.
+
 > Note:
 >
 > Wrapping variants of the arithmetic operators (that silently wrap on overflow rather than panicking) will be provided in a future revision.

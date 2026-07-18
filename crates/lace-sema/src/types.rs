@@ -291,6 +291,15 @@ impl TypeStore {
         self.builtin(BuiltinType::Int32)
     }
 
+    /// Returns one concrete signed 32-bit integer owned by this program.
+    ///
+    /// Concrete primitive values retain their semantic type identity so that
+    /// normalization can reject values copied across checked-program owners and
+    /// can distinguish future integer widths without consulting source syntax.
+    pub fn int32_value(&self, value: i32) -> ConcreteValue {
+        ConcreteValue::signed_integer_32(self.int32().type_id(), value)
+    }
+
     /// Returns one finitely represented universe as a checked type term.
     pub fn universe(&self, level: UniverseLevel) -> CheckedTypeTerm {
         self.checked_type(self.type_id(TypeAddress::Universe(level)))
@@ -435,6 +444,7 @@ impl TypeStore {
                     self.type_id(TypeAddress::Interned(index)),
                 ))
             }
+            CompileTimeTerm::Compound(_) => Err(TypeProjectionError::NotAType),
             CompileTimeTerm::Error { type_id } => {
                 self.validate_type_id(type_id)
                     .map_err(TypeProjectionError::ForeignTypeID)?;
@@ -558,6 +568,12 @@ impl TypeStore {
                     Some(TypeData::RigidParameterType(declaration)),
                     "a checked rigid type term must denote its own parameter"
                 );
+            }
+            CompileTimeTerm::Compound(_) => {
+                unreachable!(
+                    "compound compile-time terms cannot construct checked type terms before \
+                     compound type projection is implemented"
+                )
             }
             CompileTimeTerm::Error { type_id } => self.validate_type_id(type_id)?,
         }

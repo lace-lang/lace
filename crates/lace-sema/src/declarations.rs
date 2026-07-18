@@ -526,6 +526,28 @@ impl DeclarationIndex {
             .flatten()
     }
 
+    /// Returns the canonical environment containing no generic substitutions.
+    ///
+    /// Compile-time normalization starts from this environment before later
+    /// specialization work appends program-owned argument frames. Keeping the
+    /// identity on the declaration index ensures that even an empty environment
+    /// cannot be mistaken for one owned by another checked program.
+    pub(crate) fn empty_substitutions(&self) -> SubstitutionEnvironmentID {
+        self.empty_substitutions
+    }
+
+    /// Returns whether a complete declaration reference resolves in this index.
+    ///
+    /// Checking both halves matters: owner equality alone does not prove that a
+    /// fabricated arena index exists, and a declaration reference is meaningful
+    /// only when both its selected content and substitution environment resolve.
+    pub(crate) fn contains_reference(&self, declaration: DeclRef) -> bool {
+        self.content(declaration.content()).is_some()
+            && self
+                .substitution_environment(declaration.substitutions())
+                .is_some()
+    }
+
     /// Looks up one name from a lexical scope.
     ///
     /// Lookup stops at the nearest scope containing the name.  Scope distance
