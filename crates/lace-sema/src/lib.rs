@@ -13,9 +13,9 @@ mod types;
 pub use compile_time::{CheckedTypeTerm, CompileTimeTerm, ConcreteValue};
 pub use declarations::{
     AliasDeclContent, BuiltinTypeDeclContent, DeclBinding, DeclContent, DeclContentKind,
-    DeclOrigin, DeclRef, DeclarationIndex, FunctionDeclContent, GenericDeclContent,
-    GenericParameterDeclContent, IndexedSyntax, IndexedSyntaxKind, LookupCandidate, NameLookup,
-    OverloadSet, Scope, SourceSyntaxOrigin, SubstitutionEnvironment,
+    DeclOrigin, DeclRef, DeclarationIndex, FunctionDeclContent, FunctionParameterDeclContent,
+    GenericDeclContent, GenericParameterDeclContent, IndexedSyntax, IndexedSyntaxKind,
+    LookupCandidate, NameLookup, OverloadSet, Scope, SourceSyntaxOrigin, SubstitutionEnvironment,
 };
 pub use identity::{
     DeclBindingID, DeclContentID, ScopeID, SemanticProgramID, SubstitutionEnvironmentID, SyntaxID,
@@ -47,11 +47,12 @@ use lace_syntax::{
 /// Checks one parsed module and returns HIR with its declaration-identity owner.
 ///
 /// The current semantic surface supports direct functions, dependent generic
-/// function signatures, and unannotated transparent aliases whose initializer
-/// is an identifier naming a builtin type or another alias. Generic bodies and
-/// calls remain deliberately absent from HIR until their checking increment.
-/// Alias syntax already admits ordinary expressions; broader compile-time
-/// evaluation and contextual alias annotations remain later semantic
+/// function signatures and bodies, and unannotated transparent aliases whose
+/// initializer is an identifier naming a builtin type or another alias.
+/// Generic bodies are checked once under rigid parameters and remain wrapped
+/// explicitly in HIR; generic application and call inference are later
+/// capabilities. Alias syntax already admits ordinary expressions; broader
+/// compile-time evaluation and contextual alias annotations also remain later
 /// capabilities. Literate scrap references should be resolved and parsed by a
 /// higher layer before this API is asked to check their contents.
 pub fn check_module(module: &ModuleSyntax) -> Result<CheckedProgram, SemanticError> {
@@ -191,7 +192,7 @@ impl<'syntax> ModuleSyntaxInput<'syntax> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRModule {
     span: Span,
-    functions: Vec<HIRFunction>,
+    declarations: Vec<HIRDeclaration>,
 }
 
 impl HIRModule {
@@ -200,16 +201,138 @@ impl HIRModule {
         self.span
     }
 
-    /// Returns checked functions in source order.
-    pub fn functions(&self) -> &[HIRFunction] {
-        &self.functions
+    /// Returns checked declarations in source order.
+    pub fn declarations(&self) -> &[HIRDeclaration] {
+        &self.declarations
+    }
+}
+
+/// One checked executable declaration preserved in HIR.
+///
+/// Generic structure remains explicit rather than becoming optional metadata
+/// on a concrete declaration. This lets later specialization transform a
+/// wrapper deliberately without losing the distinction between `Foo` and the
+/// declaration content that it produces when applied.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HIRDeclaration {
+    /// A directly callable, nongeneric function declaration.
+    Function(HIRFunction),
+    /// A generic binder wrapping another declaration.
+    Generic(HIRGenericDeclaration),
+}
+
+impl HIRDeclaration {
+    /// Returns the source span covered by this declaration.
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Function(function) => function.span(),
+            Self::Generic(generic) => generic.span(),
+        }
+    }
+}
+
+/// HIR for one generic declaration wrapper.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HIRGenericDeclaration {
+    declaration: DeclRef,
+    span: Span,
+    name: String,
+    name_span: Span,
+    parameters: Vec<HIRGenericParameter>,
+    inner_declaration: Box<HIRDeclaration>,
+}
+
+impl HIRGenericDeclaration {
+    /// Returns the outer generic content represented by this wrapper.
+    pub fn declaration(&self) -> DeclRef {
+        self.declaration
+    }
+
+    /// Returns the source span covered by the complete generic declaration.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the source name bound by the generic declaration.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns the source span covered by the declaration name.
+    pub fn name_span(&self) -> Span {
+        self.name_span
+    }
+
+    /// Returns rigid generic parameters in telescope order.
+    pub fn parameters(&self) -> &[HIRGenericParameter] {
+        &self.parameters
+    }
+
+    /// Returns the concrete declaration wrapped by this generic layer.
+    pub fn inner_declaration(&self) -> &HIRDeclaration {
+        &self.inner_declaration
+    }
+}
+
+/// HIR for one typed compile-time parameter of a generic declaration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HIRGenericParameter {
+    binding: DeclBindingID,
+    declaration: DeclRef,
+    span: Span,
+    name: String,
+    name_span: Span,
+    term: CompileTimeTerm,
+    declared_type: CheckedTypeTerm,
+    type_term: Option<CheckedTypeTerm>,
+}
+
+impl HIRGenericParameter {
+    /// Returns the stable logical binding introduced by this parameter.
+    pub fn binding(&self) -> DeclBindingID {
+        self.binding
+    }
+
+    /// Returns the parameter content under its enclosing substitutions.
+    pub fn declaration(&self) -> DeclRef {
+        self.declaration
+    }
+
+    /// Returns the source span covered by the complete parameter.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the source name of the parameter.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns the source span covered by the parameter name.
+    pub fn name_span(&self) -> Span {
+        self.name_span
+    }
+
+    /// Returns the rigid compile-time term denoted by the parameter.
+    pub fn term(&self) -> CompileTimeTerm {
+        self.term
+    }
+
+    /// Returns the checked type declared for the parameter.
+    pub fn declared_type(&self) -> CheckedTypeTerm {
+        self.declared_type
+    }
+
+    /// Returns the symbolic type denoted by a type-valued parameter.
+    pub fn type_term(&self) -> Option<CheckedTypeTerm> {
+        self.type_term
     }
 }
 
 /// HIR for a function declaration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRFunction {
-    declaration_content: DeclContentID,
+    declaration: DeclRef,
     span: Span,
     name: String,
     name_span: Span,
@@ -219,9 +342,16 @@ pub struct HIRFunction {
 }
 
 impl HIRFunction {
+    /// Returns the function content under its enclosing substitutions.
+    pub fn declaration(&self) -> DeclRef {
+        self.declaration
+    }
+
     /// Returns the indexed function-content identity defined by this HIR node.
+    ///
+    /// Prefer [`Self::declaration`] when specialization context matters.
     pub fn declaration_content(&self) -> DeclContentID {
-        self.declaration_content
+        self.declaration.content()
     }
 
     /// Returns the source span covered by this function declaration.
@@ -258,6 +388,7 @@ impl HIRFunction {
 /// HIR for a checked positional function parameter.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRParameter {
+    declaration: DeclRef,
     span: Span,
     name: String,
     name_span: Span,
@@ -265,6 +396,10 @@ pub struct HIRParameter {
 }
 
 impl HIRParameter {
+    /// Returns the stable parameter declaration under enclosing substitutions.
+    pub fn declaration(&self) -> DeclRef {
+        self.declaration
+    }
     /// Returns the source span covered by this parameter.
     pub fn span(&self) -> Span {
         self.span
@@ -375,6 +510,8 @@ pub enum HIRExpression {
     Error(HIRErrorExpression),
     /// An integer literal after a concrete type has been selected.
     IntegerLiteral(HIRIntegerLiteralExpression),
+    /// A runtime or compile-time parameter selected by declaration identity.
+    ParameterReference(HIRParameterReferenceExpression),
     /// A direct call whose selected declaration is preserved by identity.
     Call(HIRCallExpression),
 }
@@ -385,6 +522,7 @@ impl HIRExpression {
         match self {
             HIRExpression::Error(expression) => expression.span(),
             HIRExpression::IntegerLiteral(expression) => expression.span(),
+            HIRExpression::ParameterReference(expression) => expression.span(),
             HIRExpression::Call(expression) => expression.span(),
         }
     }
@@ -394,6 +532,7 @@ impl HIRExpression {
         match self {
             HIRExpression::Error(expression) => expression.checked_type(),
             HIRExpression::IntegerLiteral(expression) => expression.checked_type(),
+            HIRExpression::ParameterReference(expression) => expression.checked_type(),
             HIRExpression::Call(expression) => expression.checked_type(),
         }
     }
@@ -435,6 +574,37 @@ pub struct HIRIntegerLiteralExpression {
     span: Span,
     text: String,
     checked_type: CheckedTypeTerm,
+}
+
+/// HIR for a use of one function or generic parameter.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HIRParameterReferenceExpression {
+    span: Span,
+    declaration: DeclRef,
+    name: String,
+    checked_type: CheckedTypeTerm,
+}
+
+impl HIRParameterReferenceExpression {
+    /// Returns the source span covered by this reference.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the selected parameter declaration.
+    pub fn declaration(&self) -> DeclRef {
+        self.declaration
+    }
+
+    /// Returns the source spelling retained for dumps and diagnostics.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns the checked type of this parameter use.
+    pub fn checked_type(&self) -> CheckedTypeTerm {
+        self.checked_type
+    }
 }
 
 /// HIR for a direct call after one function declaration has been selected.
@@ -648,6 +818,16 @@ impl GenericSignature {
     }
 }
 
+/// Immutable lexical and semantic context for checking one function body.
+///
+/// Passing this context explicitly keeps nested literate scrap bodies and
+/// later speculative checking independent of mutable ambient checker state.
+struct FunctionBodyEnvironment<'hir> {
+    body_scope: ScopeID,
+    generic_parameters: &'hir [GenericParameterSignature],
+    function_parameters: &'hir [HIRParameter],
+}
+
 #[derive(Clone, Debug)]
 enum DeclarationSignature {
     Ordinary(CallableSignature),
@@ -821,7 +1001,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .iter()
             .map(|module| HIRModule {
                 span: module.module().span(),
-                functions: Vec::new(),
+                declarations: Vec::new(),
             })
             .collect::<Vec<_>>();
 
@@ -846,21 +1026,72 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         for function_index in 0..self.indexed_functions.len() {
             let indexed_function = self.indexed_functions[function_index];
-
-            if let Some(generic_content) = indexed_function.generic_content {
+            let generic_signature = indexed_function.generic_content.map(|generic_content| {
                 let declaration = self.declarations.reference_to_content(generic_content);
-                self.query_generic_signature(declaration);
+                self.query_generic_signature(declaration)
+            });
+            let Some(function) = self.query_checked_function(indexed_function.function_content)
+            else {
                 continue;
-            }
+            };
+            let declaration = if let Some(signature) = generic_signature {
+                self.build_generic_hir(indexed_function, signature, function)
+            } else {
+                HIRDeclaration::Function(function)
+            };
 
-            if let Some(function) = self.query_checked_function(indexed_function.function_content) {
-                hir_modules[indexed_function.output_module_index]
-                    .functions
-                    .push(function);
-            }
+            hir_modules[indexed_function.output_module_index]
+                .declarations
+                .push(declaration);
         }
 
         self.finish(hir_modules)
+    }
+
+    /// Reifies an already-checked generic signature around its one inner body.
+    fn build_generic_hir(
+        &self,
+        indexed: IndexedFunction<'syntax>,
+        signature: GenericSignature,
+        function: HIRFunction,
+    ) -> HIRDeclaration {
+        let syntax = indexed.syntax;
+        let parameter_syntax = syntax
+            .generic_parameters()
+            .expect("indexed generic content should retain generic syntax")
+            .parameters();
+        assert_eq!(
+            parameter_syntax.len(),
+            signature.parameters.len(),
+            "generic HIR must preserve every checked telescope binder",
+        );
+        assert_eq!(
+            function.declaration, signature.inner_function,
+            "the checked body must define the signature's inner function content",
+        );
+        let parameters = parameter_syntax
+            .iter()
+            .zip(signature.parameters.iter())
+            .map(|(syntax, parameter)| HIRGenericParameter {
+                binding: parameter.binding,
+                declaration: parameter.declaration,
+                span: syntax.span(),
+                name: syntax.name().text().to_owned(),
+                name_span: syntax.name().span(),
+                term: parameter.term,
+                declared_type: parameter.declared_type,
+                type_term: parameter.type_term,
+            })
+            .collect();
+
+        HIRDeclaration::Generic(HIRGenericDeclaration {
+            declaration: signature.declaration,
+            span: syntax.span(),
+            name: syntax.name().text().to_owned(),
+            name_span: syntax.name().span(),
+            parameters,
+            inner_declaration: Box::new(HIRDeclaration::Function(function)),
+        })
     }
 
     fn index_declarations(
@@ -938,7 +1169,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         match self.semantic_database.begin(query) {
             semantic_database::SemanticQueryEvaluation::Cached(fact) => {
-                let SemanticFact::AliasValue(value) = fact else {
+                let SemanticFact::AliasValue(value) = *fact else {
                     panic!("an alias-value query must cache a compile-time term");
                 };
 
@@ -1050,7 +1281,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::Alias(_) => self.query_alias_value(declaration),
             DeclContentKind::Function(_)
             | DeclContentKind::Generic(_)
-            | DeclContentKind::GenericParameter(_) => {
+            | DeclContentKind::GenericParameter(_)
+            | DeclContentKind::FunctionParameter(_) => {
                 self.emit_diagnostic(Diagnostic::new(
                     Severity::Error,
                     format!("alias value `{name}` does not denote a type"),
@@ -1191,7 +1423,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         match self.semantic_database.begin(query) {
             semantic_database::SemanticQueryEvaluation::Cached(fact) => {
-                let SemanticFact::CallableSignature(signature) = fact else {
+                let SemanticFact::CallableSignature(signature) = *fact else {
                     panic!("a callable-signature query must cache a callable signature");
                 };
 
@@ -1216,7 +1448,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         match self.semantic_database.begin(query) {
             semantic_database::SemanticQueryEvaluation::Cached(fact) => {
-                let SemanticFact::GenericSignature(signature) = fact else {
+                let SemanticFact::GenericSignature(signature) = *fact else {
                     panic!("a generic-signature query must cache a generic signature");
                 };
 
@@ -1457,7 +1689,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         match self.semantic_database.begin(query) {
             semantic_database::SemanticQueryEvaluation::Cached(fact) => {
-                let SemanticFact::RedeclarationValidation(validation) = fact else {
+                let SemanticFact::RedeclarationValidation(validation) = *fact else {
                     panic!("a redeclaration query must cache redeclaration validation");
                 };
 
@@ -1650,7 +1882,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         match self.semantic_database.begin(query) {
             semantic_database::SemanticQueryEvaluation::Cached(fact) => {
-                let SemanticFact::CheckedFunction(function) = fact else {
+                let SemanticFact::CheckedFunction(function) = *fact else {
                     panic!("a checked-function query must cache checked function HIR");
                 };
 
@@ -1688,10 +1920,27 @@ impl<'syntax> SemanticChecker<'syntax> {
             .binding(declaration_content.binding())
             .expect("indexed function content should retain its logical binding");
         let redeclarations = self.query_redeclaration_validation(binding.containing_scope());
-        let declaration = self.declarations.reference_to_content(content);
-        let signature = self.query_callable_signature(declaration);
+        let (declaration, signature, generic_parameters, signature_contains_error) =
+            if let Some(generic_content) = indexed.generic_content {
+                let outer_declaration = self.declarations.reference_to_content(generic_content);
+                let generic_signature = self.query_generic_signature(outer_declaration);
+                let signature_contains_error = generic_signature.contains_error();
 
-        if redeclarations.is_duplicate(content) {
+                (
+                    generic_signature.inner_function,
+                    generic_signature.callable_signature.clone(),
+                    generic_signature.parameters,
+                    signature_contains_error,
+                )
+            } else {
+                let declaration = self.declarations.reference_to_content(content);
+                let signature = self.query_callable_signature(declaration);
+                let signature_contains_error = signature.contains_error();
+
+                (declaration, signature, Vec::new(), signature_contains_error)
+            };
+
+        if redeclarations.is_duplicate(indexed.exposed_content) {
             return None;
         }
 
@@ -1700,8 +1949,8 @@ impl<'syntax> SemanticChecker<'syntax> {
         // author.  Check the body under the error type to preserve those
         // diagnostics, then withhold the function fact regardless of whether
         // the body itself recovered cleanly.
-        let signature_contains_error = signature.contains_error();
-        let function = self.check_function_hir(indexed, signature);
+        let function =
+            self.check_function_hir(indexed, declaration, signature, &generic_parameters);
 
         if signature_contains_error {
             None
@@ -1713,29 +1962,65 @@ impl<'syntax> SemanticChecker<'syntax> {
     fn check_function_hir(
         &mut self,
         indexed: IndexedFunction<'syntax>,
+        declaration: DeclRef,
         signature: CallableSignature,
+        generic_parameters: &[GenericParameterSignature],
     ) -> Option<HIRFunction> {
         let function = indexed.syntax;
+        let function_content = self
+            .declarations
+            .content(indexed.function_content)
+            .expect("indexed function content should resolve");
+        let DeclContentKind::Function(function_kind) = function_content.kind().clone() else {
+            panic!("an indexed function must retain function content");
+        };
+        assert_eq!(
+            function_kind.parameters().len(),
+            function.parameters().parameters().len(),
+            "indexed runtime parameters must parallel source parameters",
+        );
+        let diagnostics_before = self.diagnostic_checkpoint();
+        self.diagnose_duplicate_function_parameters(function);
         let parameters = function
             .parameters()
             .parameters()
             .iter()
+            .zip(function_kind.parameters())
             .zip(signature.parameter_types.iter().copied())
-            .map(|(parameter, checked_type)| HIRParameter {
-                span: parameter.span(),
-                name: parameter.name().text().to_owned(),
-                name_span: parameter.name().span(),
-                checked_type,
+            .map(|((parameter, parameter_binding), checked_type)| {
+                let parameter_content = self
+                    .declarations
+                    .binding(*parameter_binding)
+                    .expect("an indexed function parameter binding should resolve")
+                    .outermost_content();
+
+                HIRParameter {
+                    declaration: DeclRef::new(parameter_content, declaration.substitutions()),
+                    span: parameter.span(),
+                    name: parameter.name().text().to_owned(),
+                    name_span: parameter.name().span(),
+                    checked_type,
+                }
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let environment = FunctionBodyEnvironment {
+            body_scope: function_kind.body_scope(),
+            generic_parameters,
+            function_parameters: &parameters,
+        };
         let body = self.check_block(
             indexed.code_block_index,
             function.body(),
             signature.return_type,
+            &environment,
         )?;
 
+        if self.diagnostics_changed_since(diagnostics_before) {
+            return None;
+        }
+
         Some(HIRFunction {
-            declaration_content: indexed.function_content,
+            declaration,
             span: function.span(),
             name: function.name().text().to_owned(),
             name_span: function.name().span(),
@@ -1743,6 +2028,26 @@ impl<'syntax> SemanticChecker<'syntax> {
             return_type: signature.return_type,
             body,
         })
+    }
+
+    fn diagnose_duplicate_function_parameters(&mut self, function: &FunctionDeclarationSyntax) {
+        let mut first_bindings = HashMap::<String, Span>::new();
+
+        for parameter in function.parameters().parameters() {
+            let name = parameter.name().text();
+            if let Some(first_span) = first_bindings.get(name) {
+                self.emit_diagnostic(
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!("duplicate function parameter `{name}`"),
+                        Label::new(parameter.name().span(), "this name is repeated"),
+                    )
+                    .with_secondary_label(Label::new(*first_span, "first declared here")),
+                );
+            } else {
+                first_bindings.insert(name.to_owned(), parameter.name().span());
+            }
+        }
     }
 
     /// Resolves an ordinary expression used in a type-annotation context.
@@ -1832,7 +2137,9 @@ impl<'syntax> SemanticChecker<'syntax> {
 
                     return self.types.error();
                 }
-                DeclContentKind::Function(_) | DeclContentKind::Generic(_) => {}
+                DeclContentKind::Function(_)
+                | DeclContentKind::Generic(_)
+                | DeclContentKind::FunctionParameter(_) => {}
             }
         }
 
@@ -1970,12 +2277,14 @@ impl<'syntax> SemanticChecker<'syntax> {
         code_block_index: usize,
         block: &BlockSyntax,
         return_type: CheckedTypeTerm,
+        environment: &FunctionBodyEnvironment<'_>,
     ) -> Option<HIRBlock> {
         self.check_statement_slice(
             code_block_index,
             block.span(),
             block.statements(),
             return_type,
+            environment,
         )
     }
 
@@ -1984,12 +2293,14 @@ impl<'syntax> SemanticChecker<'syntax> {
         code_block_index: usize,
         sequence: &StatementSequenceSyntax,
         return_type: CheckedTypeTerm,
+        environment: &FunctionBodyEnvironment<'_>,
     ) -> Option<HIRBlock> {
         self.check_statement_slice(
             code_block_index,
             sequence.span(),
             sequence.statements(),
             return_type,
+            environment,
         )
     }
 
@@ -1999,12 +2310,14 @@ impl<'syntax> SemanticChecker<'syntax> {
         span: Span,
         statement_syntax: &[StatementSyntax],
         return_type: CheckedTypeTerm,
+        environment: &FunctionBodyEnvironment<'_>,
     ) -> Option<HIRBlock> {
         let diagnostics_before = self.diagnostic_checkpoint();
         let mut statements = Vec::new();
 
         for statement in statement_syntax {
-            if let Some(statement) = self.check_statement(code_block_index, statement, return_type)
+            if let Some(statement) =
+                self.check_statement(code_block_index, statement, return_type, environment)
             {
                 statements.push(statement);
             }
@@ -2022,13 +2335,19 @@ impl<'syntax> SemanticChecker<'syntax> {
         code_block_index: usize,
         statement: &StatementSyntax,
         return_type: CheckedTypeTerm,
+        environment: &FunctionBodyEnvironment<'_>,
     ) -> Option<HIRStatement> {
         match statement {
             StatementSyntax::Return(statement) => Some(HIRStatement::Return(
-                self.check_return_statement(statement, return_type),
+                self.check_return_statement(statement, return_type, environment),
             )),
             StatementSyntax::ScrapReference(reference) => self
-                .check_statement_scrap_reference(code_block_index, reference, return_type)
+                .check_statement_scrap_reference(
+                    code_block_index,
+                    reference,
+                    return_type,
+                    environment,
+                )
                 .map(HIRStatement::ScrapReference),
         }
     }
@@ -2038,6 +2357,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         code_block_index: usize,
         reference: &ScrapReferenceStatementSyntax,
         return_type: CheckedTypeTerm,
+        environment: &FunctionBodyEnvironment<'_>,
     ) -> Option<HIRStatementScrapReference> {
         let Some(parsed_reference) =
             self.parsed_statement_scrap_reference(code_block_index, reference)
@@ -2065,6 +2385,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 definition.code_block_index(),
                 definition.body(),
                 return_type,
+                environment,
             ) {
                 checked_bodies.push(body);
             }
@@ -2117,9 +2438,10 @@ impl<'syntax> SemanticChecker<'syntax> {
         &mut self,
         statement: &ReturnStatementSyntax,
         return_type: CheckedTypeTerm,
+        environment: &FunctionBodyEnvironment<'_>,
     ) -> HIRReturnStatement {
         let expression = if let Some(expression) = statement.expression() {
-            self.check_expression(expression, return_type)
+            self.check_expression(expression, return_type, environment)
         } else {
             self.check_missing_return_expression(statement, return_type)
         };
@@ -2156,13 +2478,18 @@ impl<'syntax> SemanticChecker<'syntax> {
         &mut self,
         expression: &ExpressionSyntax,
         expected_type: CheckedTypeTerm,
+        environment: &FunctionBodyEnvironment<'_>,
     ) -> HIRExpression {
-        let expression = self.pre_check_expression(expression);
+        let expression = self.pre_check_expression(expression, environment);
 
         self.coerce_intermediate_expression(expression, expected_type)
     }
 
-    fn pre_check_expression(&mut self, expression: &ExpressionSyntax) -> IntermediateExpression {
+    fn pre_check_expression(
+        &mut self,
+        expression: &ExpressionSyntax,
+        environment: &FunctionBodyEnvironment<'_>,
+    ) -> IntermediateExpression {
         match expression {
             ExpressionSyntax::IntegerLiteral(expression) => {
                 IntermediateExpression::IntegerLiteral {
@@ -2174,13 +2501,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                 span: expression.span(),
             },
             ExpressionSyntax::Identifier(expression) => {
-                self.diagnose_unknown_name(expression);
-                IntermediateExpression::Error(HIRErrorExpression::new(
-                    expression.span(),
-                    self.types.error(),
-                ))
+                self.pre_check_identifier_expression(expression, environment)
             }
-            ExpressionSyntax::Call(expression) => self.pre_check_call_expression(expression),
+            ExpressionSyntax::Call(expression) => {
+                self.pre_check_call_expression(expression, environment)
+            }
             ExpressionSyntax::GenericApplication(_) | ExpressionSyntax::MemberAccess(_) => {
                 self.emit_diagnostic(Diagnostic::new(
                     Severity::Error,
@@ -2198,9 +2523,89 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
     }
 
+    /// Resolves a bare body identifier through the indexed function scope.
+    ///
+    /// Both runtime parameters and compile-time generic parameters lower to
+    /// the same identity-bearing HIR form. Their checked types differ, but the
+    /// expression checker does not invent a categorical distinction between
+    /// the two kinds of value.
+    fn pre_check_identifier_expression(
+        &mut self,
+        expression: &IdentifierExpressionSyntax,
+        environment: &FunctionBodyEnvironment<'_>,
+    ) -> IntermediateExpression {
+        let name = expression.name().text();
+        let lookup = self.declarations.lookup(environment.body_scope, name);
+        let declaration = match lookup {
+            NameLookup::Unique(candidate) => candidate.declaration(),
+            NameLookup::Overloaded(overloads)
+                if overloads.candidates().iter().all(|candidate| {
+                    matches!(
+                        self.declarations
+                            .content(candidate.declaration().content())
+                            .map(DeclContent::kind),
+                        Some(DeclContentKind::FunctionParameter(_))
+                    )
+                }) =>
+            {
+                // Duplicate parameter declarations already own one precise
+                // diagnostic at their binding sites. Do not add an ambiguous
+                // reference cascade inside the body.
+                return IntermediateExpression::Error(HIRErrorExpression::new(
+                    expression.span(),
+                    self.types.error(),
+                ));
+            }
+            NameLookup::NotFound | NameLookup::Overloaded(_) => {
+                self.diagnose_unknown_name(expression);
+                return IntermediateExpression::Error(HIRErrorExpression::new(
+                    expression.span(),
+                    self.types.error(),
+                ));
+            }
+        };
+        let content = self
+            .declarations
+            .content(declaration.content())
+            .expect("body lookup candidates should resolve in the declaration index");
+        let selected = match content.kind() {
+            DeclContentKind::FunctionParameter(_) => environment
+                .function_parameters
+                .iter()
+                .find(|parameter| parameter.declaration.content() == declaration.content())
+                .map(|parameter| (parameter.declaration, parameter.checked_type)),
+            DeclContentKind::GenericParameter(_) => environment
+                .generic_parameters
+                .iter()
+                .find(|parameter| parameter.declaration.content() == declaration.content())
+                .map(|parameter| (parameter.declaration, parameter.declared_type)),
+            DeclContentKind::Alias(_)
+            | DeclContentKind::BuiltinType(_)
+            | DeclContentKind::Function(_)
+            | DeclContentKind::Generic(_) => None,
+        };
+        let Some((declaration, checked_type)) = selected else {
+            self.diagnose_unknown_name(expression);
+            return IntermediateExpression::Error(HIRErrorExpression::new(
+                expression.span(),
+                self.types.error(),
+            ));
+        };
+
+        IntermediateExpression::Checked(HIRExpression::ParameterReference(
+            HIRParameterReferenceExpression {
+                span: expression.span(),
+                declaration,
+                name: name.to_owned(),
+                checked_type,
+            },
+        ))
+    }
+
     fn pre_check_call_expression(
         &mut self,
         expression: &CallExpressionSyntax,
+        environment: &FunctionBodyEnvironment<'_>,
     ) -> IntermediateExpression {
         let callee_syntax = match expression.callee() {
             ExpressionSyntax::Identifier(callee) => callee,
@@ -2236,7 +2641,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
         };
         let callee_name = callee_syntax.name().text();
-        let Some((callee, signature)) = self.resolve_direct_function_callee(callee_syntax) else {
+        let Some((callee, signature)) =
+            self.resolve_direct_function_callee(callee_syntax, environment.body_scope)
+        else {
             return IntermediateExpression::Error(HIRErrorExpression::new(
                 expression.span(),
                 self.types.error(),
@@ -2261,7 +2668,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             .arguments()
             .iter()
             .zip(signature.parameter_types.iter().copied())
-            .map(|(argument, parameter_type)| self.check_expression(argument, parameter_type))
+            .map(|(argument, parameter_type)| {
+                self.check_expression(argument, parameter_type, environment)
+            })
             .collect();
 
         IntermediateExpression::Checked(HIRExpression::Call(HIRCallExpression {
@@ -2282,11 +2691,10 @@ impl<'syntax> SemanticChecker<'syntax> {
     fn resolve_direct_function_callee(
         &mut self,
         callee_syntax: &IdentifierExpressionSyntax,
+        starting_scope: ScopeID,
     ) -> Option<(DeclRef, CallableSignature)> {
         let callee_name = callee_syntax.name().text();
-        let lookup = self
-            .declarations
-            .lookup(self.declarations.module_scope(), callee_name);
+        let lookup = self.declarations.lookup(starting_scope, callee_name);
         let callee =
             match lookup {
                 NameLookup::NotFound => {
@@ -2295,6 +2703,18 @@ impl<'syntax> SemanticChecker<'syntax> {
                     return None;
                 }
                 NameLookup::Overloaded(overloads) => {
+                    if overloads.candidates().iter().all(|candidate| {
+                        matches!(
+                            self.declarations
+                                .content(candidate.declaration().content())
+                                .map(DeclContent::kind),
+                            Some(DeclContentKind::FunctionParameter(_))
+                        )
+                    }) {
+                        // The body query has already diagnosed duplicate
+                        // parameter bindings at their declaration sites.
+                        return None;
+                    }
                     let redeclarations =
                         self.query_redeclaration_validation(self.declarations.module_scope());
 
@@ -2338,6 +2758,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
             DeclContentKind::Alias(_)
             | DeclContentKind::GenericParameter(_)
+            | DeclContentKind::FunctionParameter(_)
             | DeclContentKind::BuiltinType(_) => {
                 self.emit_diagnostic(Diagnostic::new(
                     Severity::Error,
@@ -2411,7 +2832,13 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         match expression {
             IntermediateExpression::Checked(expression) => {
-                if expression.checked_type() == expected_type {
+                if expression.checked_type().contains_error() {
+                    // The diagnostic that poisoned this expression's type is
+                    // already owned by the query that established the type.
+                    // Coercion is a recovery boundary, not evidence for a
+                    // second mismatch involving the internal error sentinel.
+                    HIRExpression::Error(HIRErrorExpression::new(expression.span(), expected_type))
+                } else if expression.checked_type() == expected_type {
                     expression
                 } else {
                     self.emit_diagnostic(Diagnostic::new(
@@ -2518,10 +2945,34 @@ impl<'types> HIRTreeDumper<'types> {
     fn dump_module(&mut self, module: &HIRModule) {
         self.line("module");
         self.indented(|dumper| {
-            for function in module.functions() {
-                dumper.dump_function(function);
+            for declaration in module.declarations() {
+                dumper.dump_declaration(declaration);
             }
         });
+    }
+
+    fn dump_declaration(&mut self, declaration: &HIRDeclaration) {
+        match declaration {
+            HIRDeclaration::Function(function) => self.dump_function(function),
+            HIRDeclaration::Generic(generic) => self.dump_generic_declaration(generic),
+        }
+    }
+
+    fn dump_generic_declaration(&mut self, generic: &HIRGenericDeclaration) {
+        let parameters = generic
+            .parameters()
+            .iter()
+            .map(|parameter| {
+                format!(
+                    "{}: {}",
+                    parameter.name(),
+                    format_diagnostic_display(&self.types.display(parameter.declared_type()))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.line(format_args!("generic {}<{parameters}>", generic.name()));
+        self.indented(|dumper| dumper.dump_declaration(generic.inner_declaration()));
     }
 
     fn dump_function(&mut self, function: &HIRFunction) {
@@ -2596,6 +3047,11 @@ impl<'types> HIRTreeDumper<'types> {
                 expression.text(),
                 format_diagnostic_display(&self.types.display(expression.checked_type()))
             )),
+            HIRExpression::ParameterReference(expression) => self.line(format_args!(
+                "parameter {} : {}",
+                expression.name(),
+                format_diagnostic_display(&self.types.display(expression.checked_type()))
+            )),
             HIRExpression::Call(expression) => {
                 self.line(format_args!(
                     "call {} : {}",
@@ -2632,6 +3088,22 @@ mod tests {
     use lace_literate::{DocumentCodeBlock, TokenRange};
     use lace_source::{BytePosition, SourceManager};
 
+    fn first_ordinary_function(module: &HIRModule) -> &HIRFunction {
+        let Some(HIRDeclaration::Function(function)) = module.declarations().first() else {
+            panic!("expected an ordinary function declaration");
+        };
+
+        function
+    }
+
+    fn empty_body_environment(body_scope: ScopeID) -> FunctionBodyEnvironment<'static> {
+        FunctionBodyEnvironment {
+            body_scope,
+            generic_parameters: &[],
+            function_parameters: &[],
+        }
+    }
+
     #[test]
     fn check_module_builds_hir_for_return_zero() {
         let module = parse_module("func main() -> Int32\n{\n    return 0\n}\n");
@@ -2639,9 +3111,9 @@ mod tests {
         let checked = check_module(&module).expect("module should pass semantic analysis");
         let hir_module = &checked.modules()[0];
 
-        assert_eq!(hir_module.functions().len(), 1);
+        assert_eq!(hir_module.declarations().len(), 1);
 
-        let function = &hir_module.functions()[0];
+        let function = first_ordinary_function(hir_module);
 
         assert_eq!(function.name(), "main");
         assert!(function.parameters().is_empty());
@@ -2669,7 +3141,7 @@ mod tests {
         );
 
         let checked = check_module(&module).expect("module should pass semantic analysis");
-        let function = &checked.modules()[0].functions()[0];
+        let function = first_ordinary_function(&checked.modules()[0]);
 
         assert_eq!(function.parameters().len(), 1);
 
@@ -2860,6 +3332,44 @@ mod tests {
     }
 
     #[test]
+    fn poisoned_generic_parameters_withhold_checked_function_hir() {
+        let module = parse_module("func generic<T: Missing>() -> Int32 { return T }\n");
+        let mut checker = SemanticChecker::new(&[], &[]);
+
+        checker.index_declarations(0, 0, module.declarations());
+        let indexed = checker.indexed_functions[0];
+        let generic_content = indexed
+            .generic_content
+            .expect("the source declaration should retain its generic wrapper");
+
+        assert!(checker
+            .query_checked_function(indexed.function_content)
+            .is_none());
+
+        let signature_record = checker
+            .semantic_database
+            .record(SemanticQuery::GenericSignature(
+                checker.declarations.reference_to_content(generic_content),
+            ))
+            .expect("the poisoned generic signature should still complete");
+        assert_eq!(signature_record.diagnostics().len(), 1);
+        assert_eq!(
+            signature_record.diagnostics()[0].message(),
+            "unknown type `Missing`"
+        );
+
+        let function_record = checker
+            .semantic_database
+            .record(SemanticQuery::CheckedFunction(indexed.function_content))
+            .expect("the withheld body should still complete its query");
+        assert!(function_record.diagnostics().is_empty());
+        assert!(matches!(
+            function_record.fact(),
+            SemanticFact::CheckedFunction(None)
+        ));
+    }
+
+    #[test]
     fn poisoned_return_type_suppresses_expression_mismatch_cascade() {
         let module = parse_module("func main() -> Number\n{\n    return \"hello\"\n}\n");
 
@@ -2939,8 +3449,9 @@ mod tests {
         let statement = first_return_statement(&module);
         let mut checker = SemanticChecker::new(&[], &[]);
         let int32 = checker.types.int32();
+        let environment = empty_body_environment(checker.declarations.module_scope());
 
-        let checked_statement = checker.check_return_statement(statement, int32);
+        let checked_statement = checker.check_return_statement(statement, int32, &environment);
 
         assert_eq!(checker.diagnostics.len(), 1);
         assert_eq!(
@@ -2976,8 +3487,9 @@ mod tests {
         let expression = first_return_expression(&module);
         let mut checker = SemanticChecker::new(&[], &[]);
         let int32 = checker.types.int32();
+        let environment = empty_body_environment(checker.declarations.module_scope());
 
-        let checked_expression = checker.check_expression(expression, int32);
+        let checked_expression = checker.check_expression(expression, int32, &environment);
 
         assert_eq!(checker.diagnostics.len(), 1);
         assert_eq!(checker.diagnostics[0].message(), "unknown name `answer`");
@@ -2996,8 +3508,9 @@ mod tests {
         let expression = first_return_expression(&module);
         let mut checker = SemanticChecker::new(&[], &[]);
         let int32 = checker.types.int32();
+        let environment = empty_body_environment(checker.declarations.module_scope());
 
-        let checked_expression = checker.check_expression(expression, int32);
+        let checked_expression = checker.check_expression(expression, int32, &environment);
 
         assert_eq!(checker.diagnostics.len(), 1);
         assert_eq!(
@@ -3057,8 +3570,9 @@ mod tests {
         )
         .expect("declaration scrap definitions should pass semantic analysis");
 
-        assert_eq!(checked.modules()[0].functions().len(), 1);
-        assert_eq!(checked.modules()[0].functions()[0].name(), "helper");
+        assert_eq!(checked.modules()[0].declarations().len(), 1);
+        let helper = first_ordinary_function(&checked.modules()[0]);
+        assert_eq!(helper.name(), "helper");
         let NameLookup::Unique(candidate) = checked
             .declarations()
             .lookup(checked.module_scope(), "helper")
@@ -3066,7 +3580,7 @@ mod tests {
             panic!("the declaration scrap should contribute one indexed helper");
         };
         assert_eq!(
-            checked.modules()[0].functions()[0].declaration_content(),
+            helper.declaration_content(),
             candidate.declaration().content()
         );
     }
@@ -3089,7 +3603,7 @@ mod tests {
             &parsed.statement_scraps,
         )
         .expect("statement scrap definitions should pass semantic analysis");
-        let function = &checked.modules()[0].functions()[0];
+        let function = first_ordinary_function(&checked.modules()[0]);
 
         assert_eq!(function.body().statements().len(), 1);
 

@@ -7,7 +7,8 @@
 
 use lace_literate::TokenRange;
 use lace_sema::{
-    check_module, CheckedProgram, HIRCallExpression, HIRExpression, HIRFunction, HIRStatement,
+    check_module, CheckedProgram, HIRCallExpression, HIRDeclaration, HIRExpression, HIRFunction,
+    HIRStatement,
 };
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
@@ -114,6 +115,34 @@ fn a_checked_call_preserves_its_checked_literal_argument() {
 }
 
 #[test]
+fn a_runtime_parameter_reference_can_flow_into_a_call_argument() {
+    let module = parse_module(
+        "func caller(value: Int32) -> Int32\n\
+         {\n\
+             return identity(value)\n\
+         }\n\
+         func identity(value: Int32) -> Int32\n\
+         {\n\
+             return value\n\
+         }\n",
+    );
+
+    let checked =
+        check_module(&module).expect("the caller parameter should type-check as an argument");
+    let caller = function_named(&checked, "caller");
+    let [caller_parameter] = caller.parameters() else {
+        panic!("caller should retain its parameter");
+    };
+    let call = returned_call(caller);
+    let [HIRExpression::ParameterReference(argument)] = call.arguments() else {
+        panic!("the call should retain a checked parameter-reference argument");
+    };
+
+    assert_eq!(argument.declaration(), caller_parameter.declaration());
+    assert_eq!(argument.checked_type(), checked.types().int32());
+}
+
+#[test]
 fn nested_calls_preserve_each_selected_declaration() {
     let module = parse_module(
         "func caller() -> Int32\n\
@@ -153,7 +182,11 @@ fn function_named<'program>(
     program
         .modules()
         .iter()
-        .flat_map(|module| module.functions())
+        .flat_map(|module| module.declarations())
+        .filter_map(|declaration| match declaration {
+            HIRDeclaration::Function(function) => Some(function),
+            HIRDeclaration::Generic(_) => None,
+        })
         .find(|function| function.name() == expected_name)
         .unwrap_or_else(|| panic!("checked HIR should contain `{expected_name}`"))
 }

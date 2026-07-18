@@ -29,9 +29,9 @@ use lace_diagnostics::{
     format_diagnostic_display, Diagnostic, DiagnosticDisplay, DiagnosticFormatter, Label, Severity,
 };
 use lace_sema::{
-    BuiltinType, CheckedProgram, CheckedTypeTerm, HIRBlock, HIRExpression, HIRFunction,
-    HIRIntegerLiteralExpression, HIRModule, HIRParameter, HIRReturnStatement, HIRStatement,
-    HIRStatementScrapReference, TypeData, TypeStore,
+    BuiltinType, CheckedProgram, CheckedTypeTerm, HIRBlock, HIRDeclaration, HIRExpression,
+    HIRFunction, HIRIntegerLiteralExpression, HIRModule, HIRParameter, HIRReturnStatement,
+    HIRStatement, HIRStatementScrapReference, TypeData, TypeStore,
 };
 use lace_source::Span;
 
@@ -469,9 +469,9 @@ impl<'program> HIRToLIRLowerer<'program> {
         let diagnostics_before = self.diagnostics.len();
 
         let functions = module
-            .functions()
+            .declarations()
             .iter()
-            .filter_map(|function| self.lower_function(function))
+            .filter_map(|declaration| self.lower_declaration(declaration))
             .collect();
 
         if self.diagnostics.len() == diagnostics_before {
@@ -481,6 +481,35 @@ impl<'program> HIRToLIRLowerer<'program> {
             })
         } else {
             None
+        }
+    }
+
+    /// Lowers one outer HIR declaration without discarding semantic wrappers.
+    ///
+    /// An ordinary function already has the concrete shape understood by this
+    /// LIR. A generic declaration does not: its binders must survive into a
+    /// future generic LIR and then reach an explicit monomorphization pass.
+    /// Diagnose that missing capability at the wrapper, before examining the
+    /// symbolic signature or body, so one source declaration produces one
+    /// useful error rather than a cascade of unsupported-type diagnostics.
+    fn lower_declaration(&mut self, declaration: &HIRDeclaration) -> Option<LIRFunction> {
+        match declaration {
+            HIRDeclaration::Function(function) => self.lower_function(function),
+            HIRDeclaration::Generic(generic) => {
+                self.diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "generic declaration `{}` cannot be lowered until monomorphization is implemented",
+                        generic.name()
+                    ),
+                    Label::new(
+                        generic.name_span(),
+                        "generic HIR cannot cross the LIR boundary yet",
+                    ),
+                ));
+
+                None
+            }
         }
     }
 
@@ -688,6 +717,18 @@ impl EntryBlockBuilder {
             }
             HIRExpression::IntegerLiteral(expression) => {
                 self.lower_integer_literal_expression(expression, lowerer)
+            }
+            HIRExpression::ParameterReference(expression) => {
+                lowerer.diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    "parameter reference cannot be lowered yet",
+                    Label::new(
+                        expression.span(),
+                        "LIR parameter values are not implemented yet",
+                    ),
+                ));
+
+                None
             }
             HIRExpression::Call(expression) => {
                 lowerer.diagnostics.push(Diagnostic::new(
@@ -963,6 +1004,29 @@ mod tests {
     }
 
     #[test]
+    fn reports_the_parameter_reference_capability_boundary() {
+        let checked = checked_program(
+            "func identity(value: Int32) -> Int32\n\
+             {\n\
+                 return value\n\
+             }\n",
+        );
+
+        let error = lower_single_module(&checked)
+            .expect_err("LIR does not yet map parameter declarations to value IDs");
+
+        assert_eq!(error.diagnostics().len(), 1);
+        assert_eq!(
+            error.diagnostics()[0].message(),
+            "parameter reference cannot be lowered yet"
+        );
+        assert_eq!(
+            error.diagnostics()[0].primary().message(),
+            "LIR parameter values are not implemented yet"
+        );
+    }
+
+    #[test]
     fn reports_the_program_owned_name_of_an_unsupported_semantic_type() {
         let checked = checked_program("func value() -> Int\n{\n}\n");
 
@@ -996,7 +1060,10 @@ mod tests {
     fn rejects_type_identities_owned_by_another_program() {
         let owner = checked_program("func owner() -> Int32\n{\n    return 0\n}\n");
         let foreign = checked_program("func foreign() -> Int32\n{\n    return 0\n}\n");
-        let foreign_function = &foreign.modules()[0].functions()[0];
+        let HIRDeclaration::Function(foreign_function) = &foreign.modules()[0].declarations()[0]
+        else {
+            panic!("the ordinary source function should remain an ordinary HIR declaration");
+        };
         let mut lowerer = HIRToLIRLowerer::new(owner.types());
 
         lowerer.lower_semantic_type(foreign_function.return_type(), foreign_function.name_span());

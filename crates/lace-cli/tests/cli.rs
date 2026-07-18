@@ -111,6 +111,28 @@ fn compile_hir_loads_plain_lace_source() {
 }
 
 #[test]
+fn compile_hir_exposes_a_parametrically_checked_generic_body() {
+    let path = temporary_path("lace");
+    fs::write(&path, "func identity<T>(value: T) -> T { return value }\n").unwrap();
+
+    lace()
+        .args(["compile", path.to_str().unwrap(), "--emit", "hir"])
+        .assert()
+        .success()
+        .stdout(concat!(
+            "module\n",
+            "  generic identity<T: Type>\n",
+            "    function identity(value: T) -> T\n",
+            "      block\n",
+            "        return\n",
+            "          parameter value : T\n",
+        ))
+        .stderr("");
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn compile_requires_emit_option() {
     lace()
         .args(["compile", "input.lace"])
@@ -172,6 +194,23 @@ fn compile_lir_loads_plain_lace_source() {
         .success()
         .stdout("module\n  function main -> Int32\n    block entry\n      %0 = integer 0 : Int32\n      return %0\n")
         .stderr("");
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn compile_lir_reports_the_generic_monomorphization_boundary() {
+    let path = temporary_path("lace");
+    fs::write(&path, "func identity<T>(value: T) -> T { return value }\n").unwrap();
+
+    lace()
+        .args(["compile", path.to_str().unwrap(), "--emit", "lir"])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains(
+            "generic declaration `identity` cannot be lowered until monomorphization is implemented",
+        ));
 
     fs::remove_file(path).unwrap();
 }

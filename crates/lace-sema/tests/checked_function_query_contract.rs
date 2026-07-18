@@ -8,7 +8,7 @@
 
 use lace_literate::TokenRange;
 use lace_sema::{
-    check_module, CheckedProgram, DeclRef, HIRFunction, NameLookup, SemanticFact,
+    check_module, CheckedProgram, DeclRef, HIRDeclaration, HIRFunction, NameLookup, SemanticFact,
     SemanticFactRecord, SemanticQuery,
 };
 use lace_source::{BytePosition, SourceManager};
@@ -57,12 +57,81 @@ fn program_checking_preserves_one_checked_function_root_for_every_function() {
         let SemanticFact::CheckedFunction(Some(queried_function)) = record.fact() else {
             panic!("a valid function root should preserve checked HIR");
         };
-        assert_eq!(
-            queried_function.declaration_content(),
-            declaration.content()
-        );
+        assert_eq!(queried_function.declaration(), declaration);
         assert_eq!(queried_function.name(), name);
         assert_eq!(checked_function_named(&checked, name), queried_function);
+    }
+}
+
+#[test]
+fn one_unspecialized_inner_query_owns_a_generic_body_and_depends_on_its_signature() {
+    let module = parse_module("func identity<T>(value: T) -> T { return value }\n");
+    let checked = check_module(&module).expect("identity should check under rigid T");
+    let outer = unique_declaration_named(&checked, "identity");
+    let [HIRDeclaration::Generic(generic)] = checked.modules()[0].declarations() else {
+        panic!("identity should have an explicit generic wrapper");
+    };
+    let HIRDeclaration::Function(function) = generic.inner_declaration() else {
+        panic!("the generic wrapper should contain one inner function");
+    };
+    let inner = function.declaration();
+    let query = SemanticQuery::CheckedFunction(inner.content());
+    let record = checked
+        .semantic_database()
+        .record(query)
+        .expect("program checking should demand the unspecialized inner body once");
+
+    assert_eq!(
+        record.dependencies(),
+        &[
+            SemanticQuery::RedeclarationValidation(checked.module_scope()),
+            SemanticQuery::GenericSignature(outer),
+        ],
+        "a generic body should consume its dependent signature, not recompute an ordinary one"
+    );
+    assert!(std::ptr::eq(
+        record,
+        checked.semantic_database().record(query).unwrap()
+    ));
+    let SemanticFact::CheckedFunction(Some(queried_function)) = record.fact() else {
+        panic!("the one inner body query should retain checked function HIR");
+    };
+    assert_eq!(queried_function, function);
+
+    assert!(
+        checked
+            .semantic_database()
+            .record(SemanticQuery::CheckedFunction(outer.content()))
+            .is_none(),
+        "the generic wrapper is not a second body-checking root"
+    );
+    assert!(
+        checked
+            .semantic_database()
+            .record(SemanticQuery::CallableSignature(inner))
+            .is_none(),
+        "the inner callable must use the signature checked under the generic telescope"
+    );
+    // `CheckedFunction` accepts only `DeclContentID`, not a substituted
+    // `DeclRef`; the public query shape therefore excludes per-specialization
+    // body checks in addition to the concrete observations above.
+}
+
+#[test]
+fn poisoned_parameter_references_do_not_create_return_mismatch_cascades() {
+    for text in [
+        "func ordinary(value: Missing) -> Int32 { return value }\n",
+        "func generic<T: Missing>() -> Int32 { return T }\n",
+    ] {
+        let module = parse_module(text);
+        let error = check_module(&module).expect_err("Missing should remain the only root error");
+
+        assert_eq!(error.diagnostics().len(), 1, "source: {text}");
+        assert_eq!(error.diagnostics()[0].message(), "unknown type `Missing`");
+        assert_eq!(
+            error.diagnostics()[0].primary().span().start().offset(),
+            text.find("Missing").unwrap()
+        );
     }
 }
 
@@ -172,7 +241,7 @@ fn checked_function_record<'program>(
     name: &str,
 ) -> &'program SemanticFactRecord {
     let function = checked_function_named(program, name);
-    let query = SemanticQuery::CheckedFunction(function.declaration_content());
+    let query = SemanticQuery::CheckedFunction(function.declaration().content());
 
     program
         .semantic_database()
@@ -187,9 +256,22 @@ fn checked_function_named<'program>(
     program
         .modules()
         .iter()
-        .flat_map(|module| module.functions())
-        .find(|function| function.name() == expected_name)
+        .flat_map(|module| module.declarations())
+        .find_map(|declaration| checked_function_in_declaration(declaration, expected_name))
         .unwrap_or_else(|| panic!("checked HIR should contain `{expected_name}`"))
+}
+
+fn checked_function_in_declaration<'program>(
+    declaration: &'program HIRDeclaration,
+    expected_name: &str,
+) -> Option<&'program HIRFunction> {
+    match declaration {
+        HIRDeclaration::Function(function) if function.name() == expected_name => Some(function),
+        HIRDeclaration::Function(_) => None,
+        HIRDeclaration::Generic(generic) => {
+            checked_function_in_declaration(generic.inner_declaration(), expected_name)
+        }
+    }
 }
 
 fn unique_declaration_named(program: &CheckedProgram, name: &str) -> DeclRef {

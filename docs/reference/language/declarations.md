@@ -39,6 +39,8 @@ expression after `->` in a return type clause.
 
 If a parameter is declared with a single name, it has no external label and is passed positionally at the call site.
 If a parameter is declared with two names, the first is the external label and the second is the internal name.
+The internal parameter names of one function must be unique, because they are
+simultaneously visible as bindings throughout the function body.
 
 ```
 func add(left: Int, right: Int) -> Int
@@ -1022,6 +1024,14 @@ annotation stable when a binder is added to or reordered within a telescope.
 Only the order inside the telescope controls this visibility. The enclosing
 declaration scope is unordered: an annotation may name a module declaration
 written later in the same module, just as it may name one written earlier.
+
+After the complete telescope has been established, all of its parameters are
+visible throughout the declaration that the generic clause parameterizes,
+including the declaration's signature and body. That declaration must be valid
+parametrically: its implementation must type-check for every substitution that
+satisfies the parameter annotations and declared constraints. A generic
+definition cannot rely on facts that hold only for one particular
+specialization.
 
 ### Where Clauses
 

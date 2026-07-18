@@ -36,7 +36,11 @@ pub enum SemanticQuery {
     GenericSignature(DeclRef),
     /// Validate same-scope function declarations after signatures are known.
     RedeclarationValidation(ScopeID),
-    /// Check one function body parametrically under its declaration content.
+    /// Check one source body under its unspecialized inner function content.
+    ///
+    /// A generic declaration uses the same key while its enclosing parameters
+    /// remain rigid. Because substitutions are absent from this query shape,
+    /// specialization cannot accidentally trigger a second body check.
     CheckedFunction(DeclContentID),
 }
 
@@ -88,7 +92,8 @@ pub enum SemanticFact {
     GenericSignature(GenericSignature),
     /// The duplicate declarations discovered for one lexical scope.
     RedeclarationValidation(RedeclarationValidation),
-    /// Checked HIR for one function, or no HIR after recoverable diagnostics.
+    /// Parametrically checked HIR for one inner function definition, or no HIR
+    /// after recoverable diagnostics.
     CheckedFunction(Option<HIRFunction>),
 }
 
@@ -166,7 +171,9 @@ impl SemanticDatabase {
 
     pub(crate) fn begin(&mut self, query: SemanticQuery) -> SemanticQueryEvaluation {
         match self.runtime.begin(query) {
-            QueryEvaluation::Cached(memo) => SemanticQueryEvaluation::Cached(memo.value().clone()),
+            QueryEvaluation::Cached(memo) => {
+                SemanticQueryEvaluation::Cached(Box::new(memo.value().clone()))
+            }
             QueryEvaluation::Start => SemanticQueryEvaluation::Start,
             QueryEvaluation::Cycle(cycle) => SemanticQueryEvaluation::Cycle(cycle),
         }
@@ -208,7 +215,9 @@ impl Default for SemanticDatabase {
 }
 
 pub(crate) enum SemanticQueryEvaluation {
-    Cached(SemanticFact),
+    /// A completed value kept behind indirection so this short-lived protocol
+    /// does not reserve stack space for its largest HIR-bearing fact.
+    Cached(Box<SemanticFact>),
     Start,
     Cycle(QueryCycle<SemanticQuery>),
 }

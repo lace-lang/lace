@@ -6,7 +6,7 @@
 //! checked HIR uses to identify one declaration.
 
 use lace_literate::TokenRange;
-use lace_sema::{check_module, NameLookup};
+use lace_sema::{check_module, HIRDeclaration, HIRFunction, NameLookup};
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
 
@@ -110,7 +110,14 @@ fn hir_functions_refer_to_the_same_declarations_as_lookup() {
 
     let checked = check_module(&module).expect("the functions should pass semantic analysis");
     let declarations = checked.declarations();
-    let functions = checked.modules()[0].functions();
+    let functions = checked.modules()[0]
+        .declarations()
+        .iter()
+        .filter_map(|declaration| match declaration {
+            HIRDeclaration::Function(function) => Some(function),
+            HIRDeclaration::Generic(_) => None,
+        })
+        .collect::<Vec<_>>();
 
     let NameLookup::Overloaded(choose_overloads) =
         declarations.lookup(checked.module_scope(), "choose")
@@ -144,9 +151,45 @@ fn declaration_ids_cannot_resolve_in_a_different_program_owner() {
     let second_module = parse_module("func second() -> Int32 { return 0 }\n");
     let first = check_module(&first_module).expect("the first program should check");
     let second = check_module(&second_module).expect("the second program should check");
-    let foreign_content = second.modules()[0].functions()[0].declaration_content();
+    let foreign_content = first_ordinary_function(&second).declaration_content();
 
     assert!(first.declarations().content(foreign_content).is_none());
+}
+
+#[test]
+fn duplicate_runtime_parameter_names_are_diagnosed_at_their_bindings() {
+    let text = "func invalid(value: Int32, value: Int32) -> Int32 { return value }\n";
+    let module = parse_module(text);
+    let error = check_module(&module).expect_err("runtime parameter names must be unique");
+    let first_offset = text.find("value").unwrap();
+    let second_offset = text.rfind("value: Int32").unwrap();
+
+    assert_eq!(error.diagnostics().len(), 1);
+    assert_eq!(
+        error.diagnostics()[0].message(),
+        "duplicate function parameter `value`"
+    );
+    assert_eq!(
+        error.diagnostics()[0].primary().span().start().offset(),
+        second_offset
+    );
+    assert_eq!(error.diagnostics()[0].secondary_labels().len(), 1);
+    assert_eq!(
+        error.diagnostics()[0].secondary_labels()[0]
+            .span()
+            .start()
+            .offset(),
+        first_offset
+    );
+}
+
+fn first_ordinary_function(program: &lace_sema::CheckedProgram) -> &HIRFunction {
+    let Some(HIRDeclaration::Function(function)) = program.modules()[0].declarations().first()
+    else {
+        panic!("expected an ordinary function declaration");
+    };
+
+    function
 }
 
 fn parse_module(text: &str) -> ModuleSyntax {

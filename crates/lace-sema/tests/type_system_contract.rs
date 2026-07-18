@@ -9,8 +9,8 @@
 use lace_literate::TokenRange;
 use lace_sema::{
     check_module, BuiltinType, CheckedProgram, CheckedTypeTerm, CompileTimeTerm, DeclContentKind,
-    NameLookup, SemanticFact, SemanticQuery, TrueSubtypeRelation, TypeData, TypeStoreError,
-    UniverseLevel,
+    HIRDeclaration, HIRFunction, NameLookup, SemanticFact, SemanticQuery, TrueSubtypeRelation,
+    TypeData, TypeStoreError, UniverseLevel,
 };
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
@@ -22,8 +22,8 @@ fn semantic_type_handles_belong_to_one_checked_program() {
     let first = check_module(&first_module).expect("the first program should check");
     let second = check_module(&second_module).expect("the second program should check");
 
-    let first_return_type = first.modules()[0].functions()[0].return_type();
-    let second_return_type = second.modules()[0].functions()[0].return_type();
+    let first_return_type = first_ordinary_function(&first).return_type();
+    let second_return_type = first_ordinary_function(&second).return_type();
 
     assert_eq!(first_return_type, first.types().int32());
     assert_eq!(second_return_type, second.types().int32());
@@ -124,7 +124,7 @@ fn type_values_embed_through_semantic_categories_without_changing_identity() {
         "embedding a checked type into the wider category must preserve identity"
     );
 
-    let function = &checked.modules()[0].functions()[0];
+    let function = first_ordinary_function(&checked);
     assert_eq!(function.parameters()[0].checked_type(), checked_alias_type);
     assert_eq!(function.return_type(), checked_alias_type);
     let return_expression = match &function.body().statements()[0] {
@@ -134,6 +134,15 @@ fn type_values_embed_through_semantic_categories_without_changing_identity() {
         }
     };
     assert_eq!(return_expression.checked_type(), checked_alias_type);
+}
+
+fn first_ordinary_function(program: &CheckedProgram) -> &HIRFunction {
+    let Some(HIRDeclaration::Function(function)) = program.modules()[0].declarations().first()
+    else {
+        panic!("expected an ordinary function declaration");
+    };
+
+    function
 }
 
 #[test]

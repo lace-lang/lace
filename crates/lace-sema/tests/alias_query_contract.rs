@@ -8,7 +8,8 @@
 use lace_literate::TokenRange;
 use lace_sema::{
     check_module, CheckedProgram, CheckedTypeTerm, DeclContentKind, DeclOrigin, DeclRef,
-    IndexedSyntaxKind, NameLookup, SemanticFact, SemanticQuery, SemanticQueryCyclePolicy,
+    HIRDeclaration, IndexedSyntaxKind, NameLookup, SemanticFact, SemanticQuery,
+    SemanticQueryCyclePolicy,
 };
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
@@ -86,7 +87,10 @@ fn forward_alias_chains_canonicalize_function_signatures() {
     assert_eq!(signature.parameter_types(), &[checked.types().int32()]);
     assert_eq!(signature.return_type(), checked.types().int32());
 
-    let function = &checked.modules()[0].functions()[0];
+    let Some(HIRDeclaration::Function(function)) = checked.modules()[0].declarations().first()
+    else {
+        panic!("the checked alias user should remain an ordinary function");
+    };
     assert_eq!(
         function.parameters()[0].checked_type(),
         checked.types().int32()

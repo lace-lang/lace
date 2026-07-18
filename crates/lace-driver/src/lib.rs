@@ -13,7 +13,9 @@ use lace_lex::{LexError, LexedCodeBlock};
 use lace_link::LinkError;
 use lace_literate::{CodeBlockChunks, DocumentCodeBlock, ResolvedScrapGraph, ScrapResolutionError};
 use lace_markdown::MarkdownParseError;
-use lace_sema::{CheckedProgram, ModuleSyntaxInput, SemanticError};
+use lace_sema::{
+    CheckedProgram, HIRDeclaration, HIRFunction, HIRModule, ModuleSyntaxInput, SemanticError,
+};
 use lace_source::{BytePosition, SourceID, SourceManager, Span};
 use lace_syntax::{
     DeclarationSyntax, ModuleSyntax, ParseError, ParsedDeclarationScrapReference,
@@ -1393,7 +1395,7 @@ fn validate_executable_entry_point(
         program
             .modules()
             .iter()
-            .flat_map(lace_sema::HIRModule::functions)
+            .flat_map(direct_hir_functions)
             .any(|function| {
                 function.name() == "main"
                     && function.parameters().is_empty()
@@ -1406,6 +1408,21 @@ fn validate_executable_entry_point(
     } else {
         Err(CompileError::MissingExecutableEntryPoint)
     }
+}
+
+/// Iterates concrete top-level functions without flattening generic wrappers.
+///
+/// An executable entry point must already be a concrete declaration. Treating
+/// a generic inner function as direct HIR here would erase the very
+/// monomorphization boundary enforced by LIR lowering.
+fn direct_hir_functions(module: &HIRModule) -> impl Iterator<Item = &HIRFunction> {
+    module
+        .declarations()
+        .iter()
+        .filter_map(|declaration| match declaration {
+            HIRDeclaration::Function(function) => Some(function),
+            HIRDeclaration::Generic(_) => None,
+        })
 }
 
 fn link_executable(
@@ -1842,11 +1859,17 @@ mod tests {
             .references()
             .is_empty());
         assert_eq!(
-            compiled.checked_programs()[0].modules()[0].functions()[0].name(),
+            direct_hir_functions(&compiled.checked_programs()[0].modules()[0])
+                .next()
+                .unwrap()
+                .name(),
             "first"
         );
         assert_eq!(
-            compiled.checked_programs()[1].modules()[0].functions()[0].name(),
+            direct_hir_functions(&compiled.checked_programs()[1].modules()[0])
+                .next()
+                .unwrap()
+                .name(),
             "second"
         );
         assert_eq!(compiled.lowered_modules(), None);
@@ -2204,7 +2227,10 @@ mod tests {
         assert_eq!(compiled.checked_programs().len(), 1);
         assert_eq!(compiled.checked_programs()[0].modules().len(), 1);
         assert_eq!(
-            compiled.checked_programs()[0].modules()[0].functions()[0].name(),
+            direct_hir_functions(&compiled.checked_programs()[0].modules()[0])
+                .next()
+                .unwrap()
+                .name(),
             "main"
         );
     }
@@ -2502,7 +2528,10 @@ mod tests {
         assert_eq!(compiled.checked_programs().len(), 1);
         assert_eq!(compiled.checked_programs()[0].modules().len(), 1);
         assert_eq!(
-            compiled.checked_programs()[0].modules()[0].functions()[0].name(),
+            direct_hir_functions(&compiled.checked_programs()[0].modules()[0])
+                .next()
+                .unwrap()
+                .name(),
             "helper"
         );
     }
@@ -2852,11 +2881,16 @@ mod tests {
         assert_eq!(compiled.checked_programs().len(), 1);
         assert_eq!(compiled.checked_programs()[0].modules().len(), 1);
         assert_eq!(
-            compiled.checked_programs()[0].modules()[0].functions()[0].name(),
+            direct_hir_functions(&compiled.checked_programs()[0].modules()[0])
+                .next()
+                .unwrap()
+                .name(),
             "main"
         );
 
-        let function = &compiled.checked_programs()[0].modules()[0].functions()[0];
+        let function = direct_hir_functions(&compiled.checked_programs()[0].modules()[0])
+            .next()
+            .unwrap();
         let HIRStatement::ScrapReference(reference) = &function.body().statements()[0] else {
             panic!("checked hello function body should preserve the statement scrap reference");
         };

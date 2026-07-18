@@ -5,13 +5,16 @@
 //! checked declared type. These tests exercise that architecture through the
 //! public checked-program and semantic-query APIs.
 
-use lace_literate::TokenRange;
+use lace_literate::{DocumentCodeBlock, TokenRange};
 use lace_sema::{
-    check_module, CheckedProgram, CompileTimeTerm, DeclContentKind, DeclOrigin, DeclRef,
-    IndexedSyntaxKind, NameLookup, SemanticFact, SemanticQuery, TypeData,
+    check_module, check_module_with_scraps, CheckedProgram, CompileTimeTerm, DeclContentKind,
+    DeclOrigin, DeclRef, HIRDeclaration, HIRExpression, HIRStatement, IndexedSyntaxKind,
+    NameLookup, SemanticFact, SemanticQuery, TypeData,
 };
 use lace_source::{BytePosition, SourceManager};
-use lace_syntax::ModuleSyntax;
+use lace_syntax::{
+    DeclarationSyntax, ModuleSyntax, ParsedStatementScrapReference, StatementSyntax,
+};
 
 #[test]
 fn source_generic_function_has_one_binding_with_generic_outer_and_function_inner() {
@@ -69,9 +72,280 @@ fn source_generic_function_has_one_binding_with_generic_outer_and_function_inner
         parameter_binding.declaration_span().unwrap()
     );
 
-    assert!(
-        checked.modules()[0].functions().is_empty(),
-        "generic HIR and body checking belong to the next semantic layer"
+    let [HIRDeclaration::Generic(hir_generic)] = checked.modules()[0].declarations() else {
+        panic!("checked HIR should preserve the outer generic declaration");
+    };
+    assert_eq!(hir_generic.declaration(), generic_declaration);
+
+    let [hir_type_parameter] = hir_generic.parameters() else {
+        panic!("checked HIR should preserve the generic parameter");
+    };
+    let signature = generic_signature(&checked, generic_declaration);
+    assert_eq!(
+        hir_type_parameter.declaration(),
+        signature.parameters()[0].declaration()
+    );
+    assert_eq!(hir_type_parameter.term(), signature.parameters()[0].term());
+    assert_eq!(
+        hir_type_parameter.type_term(),
+        signature.parameters()[0].type_term()
+    );
+    assert_eq!(
+        hir_type_parameter.declared_type(),
+        checked.types().type_classifier()
+    );
+
+    let HIRDeclaration::Function(function) = hir_generic.inner_declaration() else {
+        panic!("the generic wrapper should contain its inner function declaration");
+    };
+    assert_eq!(function.declaration(), signature.inner_function());
+
+    let [value_parameter] = function.parameters() else {
+        panic!("identity should retain its runtime parameter");
+    };
+    let parameter_content = declarations
+        .content(value_parameter.declaration().content())
+        .expect("the HIR runtime parameter should have indexed content identity");
+    let parameter_binding = declarations
+        .binding(parameter_content.binding())
+        .expect("the HIR runtime parameter should have stable binding identity");
+    assert_eq!(parameter_binding.name(), "value");
+
+    let [HIRStatement::Return(return_statement)] = function.body().statements() else {
+        panic!("identity should contain one checked return statement");
+    };
+    let HIRExpression::ParameterReference(returned_parameter) = return_statement.expression()
+    else {
+        panic!("identity should return a checked parameter-reference expression");
+    };
+    assert_eq!(
+        returned_parameter.declaration(),
+        value_parameter.declaration(),
+        "the body reference and parameter declaration must share stable identity"
+    );
+
+    let symbolic_type = signature.parameters()[0]
+        .type_term()
+        .expect("T should denote one symbolic type");
+    assert_eq!(value_parameter.checked_type(), symbolic_type);
+    assert_eq!(returned_parameter.checked_type(), symbolic_type);
+    assert_eq!(function.return_type(), symbolic_type);
+}
+
+#[test]
+fn mixed_type_and_value_parameters_survive_in_hir_and_value_binders_are_expressions() {
+    let module = parse_module("func select<T, N: Int, V: T>(value: T) -> Int { return N }\n");
+    let checked = check_module(&module).expect("the mixed generic body should check once");
+    let declaration = unique_declaration_named(&checked, "select");
+    let signature = generic_signature(&checked, declaration);
+    let [HIRDeclaration::Generic(generic)] = checked.modules()[0].declarations() else {
+        panic!("select should remain an explicit generic HIR declaration");
+    };
+    let [type_parameter, integer_parameter, dependent_value] = generic.parameters() else {
+        panic!("the HIR wrapper should preserve the complete ordered telescope");
+    };
+
+    assert_eq!(
+        type_parameter.declaration(),
+        signature.parameters()[0].declaration()
+    );
+    assert_eq!(
+        integer_parameter.declaration(),
+        signature.parameters()[1].declaration()
+    );
+    assert_eq!(
+        dependent_value.declaration(),
+        signature.parameters()[2].declaration()
+    );
+    assert_eq!(
+        type_parameter.declared_type(),
+        checked.types().type_classifier()
+    );
+    assert_eq!(integer_parameter.declared_type(), checked.types().int());
+    assert_eq!(
+        dependent_value.declared_type(),
+        type_parameter
+            .type_term()
+            .expect("the leading type parameter should denote T")
+    );
+
+    let HIRDeclaration::Function(function) = generic.inner_declaration() else {
+        panic!("the generic wrapper should contain the checked function body");
+    };
+    let [HIRStatement::Return(return_statement)] = function.body().statements() else {
+        panic!("select should contain one return statement");
+    };
+    let HIRExpression::ParameterReference(returned_parameter) = return_statement.expression()
+    else {
+        panic!("a generic value parameter should be a checked parameter reference");
+    };
+    assert_eq!(
+        returned_parameter.declaration(),
+        integer_parameter.declaration()
+    );
+    assert_eq!(returned_parameter.checked_type(), checked.types().int());
+}
+
+#[test]
+fn a_type_valued_generic_parameter_is_also_an_ordinary_body_expression() {
+    let module = parse_module("func selected_type<T>() -> Type { return T }\n");
+    let checked = check_module(&module).expect("T is a compile-time value of type Type");
+    let [HIRDeclaration::Generic(generic)] = checked.modules()[0].declarations() else {
+        panic!("selected_type should remain generic HIR");
+    };
+    let [type_parameter] = generic.parameters() else {
+        panic!("selected_type should retain T");
+    };
+    let HIRDeclaration::Function(function) = generic.inner_declaration() else {
+        panic!("the generic wrapper should contain its inner function");
+    };
+    let [HIRStatement::Return(return_statement)] = function.body().statements() else {
+        panic!("selected_type should contain one return statement");
+    };
+    let HIRExpression::ParameterReference(reference) = return_statement.expression() else {
+        panic!("T should be represented as a parameter value, not type-only syntax");
+    };
+
+    assert_eq!(reference.declaration(), type_parameter.declaration());
+    assert_eq!(reference.checked_type(), checked.types().type_classifier());
+    assert_eq!(function.return_type(), checked.types().type_classifier());
+}
+
+#[test]
+fn an_invalid_generic_body_is_diagnosed_without_waiting_for_specialization() {
+    let text = "func invalid<T>() -> T { return 0 }\n";
+    let module = parse_module(text);
+    let error = check_module(&module)
+        .expect_err("an integer literal cannot inhabit every possible rigid T");
+
+    assert_eq!(error.diagnostics().len(), 1);
+    assert_eq!(
+        error.diagnostics()[0].message(),
+        "expected `T`, found integer literal"
+    );
+    assert_eq!(
+        error.diagnostics()[0].primary().span().start().offset(),
+        text.rfind('0').unwrap()
+    );
+    assert_eq!(
+        error.diagnostics()[0].primary().message(),
+        "expression has the wrong type"
+    );
+}
+
+#[test]
+fn hir_dump_exposes_the_generic_wrapper_binder_and_symbolic_parameter_reference() {
+    let module = parse_module("func identity<T>(value: T) -> T { return value }\n");
+    let checked = check_module(&module).expect("identity should check parametrically");
+
+    assert_eq!(
+        lace_sema::dump_hir_program(&checked),
+        concat!(
+            "module\n",
+            "  generic identity<T: Type>\n",
+            "    function identity(value: T) -> T\n",
+            "      block\n",
+            "        return\n",
+            "          parameter value : T\n",
+        )
+    );
+}
+
+#[test]
+fn an_ordinary_runtime_parameter_shadows_a_module_function_in_body_lookup() {
+    let module = parse_module(
+        "func value() -> Int32 { return 0 }\n\
+         func choose(value: Int32) -> Int32 { return value }\n",
+    );
+    let checked = check_module(&module).expect("the body-local parameter should resolve");
+    let [HIRDeclaration::Function(_), HIRDeclaration::Function(choose)] =
+        checked.modules()[0].declarations()
+    else {
+        panic!("ordinary declarations should remain in source order");
+    };
+    let [parameter] = choose.parameters() else {
+        panic!("choose should retain its runtime parameter");
+    };
+    let [HIRStatement::Return(return_statement)] = choose.body().statements() else {
+        panic!("choose should contain one return statement");
+    };
+    let HIRExpression::ParameterReference(reference) = return_statement.expression() else {
+        panic!("the body-local name should resolve as a parameter reference");
+    };
+
+    assert_eq!(reference.declaration(), parameter.declaration());
+    assert_ne!(
+        reference.declaration(),
+        unique_declaration_named(&checked, "value"),
+        "body lookup must stop at the inner runtime-parameter scope"
+    );
+}
+
+#[test]
+fn hir_module_preserves_mixed_declaration_kinds_in_source_order() {
+    let module = parse_module(
+        "func before() -> Int32 { return 0 }\n\
+         func identity<T>(value: T) -> T { return value }\n\
+         func after() -> Int32 { return 1 }\n",
+    );
+    let checked = check_module(&module).expect("all three declarations should check");
+    let [HIRDeclaration::Function(before), HIRDeclaration::Generic(identity), HIRDeclaration::Function(after)] =
+        checked.modules()[0].declarations()
+    else {
+        panic!("HIR should preserve the heterogeneous source declaration sequence");
+    };
+
+    assert_eq!(before.name(), "before");
+    assert_eq!(identity.name(), "identity");
+    assert_eq!(after.name(), "after");
+    assert!(matches!(
+        identity.inner_declaration(),
+        HIRDeclaration::Function(_)
+    ));
+}
+
+#[test]
+fn scrap_defined_generic_body_uses_the_enclosing_parameter_environment() {
+    let (module, statement_scraps) = parse_module_with_statement_scrap(
+        "func identity<T>(value: T) -> T\n\
+         {\n\
+             <<identity body>>\n\
+         }\n\
+         <<identity body>>=\n\
+             return value\n",
+    );
+    let checked = check_module_with_scraps(0, &module, &[], &statement_scraps)
+        .expect("the scrap definition should inherit identity's body environment");
+    let [HIRDeclaration::Generic(generic)] = checked.modules()[0].declarations() else {
+        panic!("identity should remain an explicit generic declaration");
+    };
+    let HIRDeclaration::Function(function) = generic.inner_declaration() else {
+        panic!("identity's generic wrapper should contain its function");
+    };
+    let [parameter] = function.parameters() else {
+        panic!("identity should retain its runtime parameter");
+    };
+    let [HIRStatement::ScrapReference(reference)] = function.body().statements() else {
+        panic!("the function body should preserve its scrap reference");
+    };
+    let [definition] = reference.definition_bodies() else {
+        panic!("the scrap reference should resolve to one definition");
+    };
+    let [HIRStatement::Return(return_statement)] = definition.statements() else {
+        panic!("the scrap definition should contain one checked return");
+    };
+    let HIRExpression::ParameterReference(returned_parameter) = return_statement.expression()
+    else {
+        panic!("the scrap body should resolve value through the enclosing function scope");
+    };
+
+    assert_eq!(returned_parameter.declaration(), parameter.declaration());
+    assert_eq!(returned_parameter.checked_type(), function.return_type());
+    assert_eq!(
+        returned_parameter.checked_type(),
+        generic.parameters()[0]
+            .type_term()
+            .expect("T should remain a symbolic type inside the scrap definition")
     );
 }
 
@@ -363,4 +637,42 @@ fn parse_module(text: &str) -> ModuleSyntax {
 
     lace_syntax::parse_module_chunk(&lexed, module_chunk)
         .expect("test source should parse as a module")
+}
+
+fn parse_module_with_statement_scrap(
+    text: &str,
+) -> (ModuleSyntax, Vec<ParsedStatementScrapReference>) {
+    let mut sources = SourceManager::new();
+    let source_id = sources.add_source("generic-statement-scrap-contract.lace", text);
+    let source = sources.source(source_id).expect("test source should exist");
+    let whole_file_span = source
+        .span(BytePosition::new(0), source.text().end_position())
+        .expect("the whole test source should form a valid span");
+    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
+    let chunks = lace_literate::chunk_code_block(&lexed);
+    let graph =
+        lace_literate::resolve_scraps_in_document([DocumentCodeBlock::new(&lexed, &chunks)])
+            .expect("the statement scrap should resolve");
+    let module = lace_syntax::parse_module_chunk(
+        &lexed,
+        chunks
+            .module_chunk()
+            .expect("test source should have a module chunk"),
+    )
+    .expect("test source should parse as a module");
+    let [DeclarationSyntax::Function(function)] = module.declarations() else {
+        panic!("test source should contain one function");
+    };
+    let [StatementSyntax::ScrapReference(reference)] = function.body().statements() else {
+        panic!("the function should contain one statement scrap reference");
+    };
+    let statement_scrap = lace_syntax::parse_resolved_statement_scrap_reference(
+        std::slice::from_ref(&lexed),
+        &graph,
+        0,
+        reference,
+    )
+    .expect("the statement scrap definition should parse");
+
+    (module, vec![statement_scrap])
 }
