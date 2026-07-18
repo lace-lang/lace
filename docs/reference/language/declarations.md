@@ -32,6 +32,11 @@ Each parameter in a function declaration has:
 * An optional **external label**, which callers must use at the call site
 * An optional **default value**
 
+The text after `:` uses the ordinary expression grammar. Semantic checking
+requires that expression to denote a type; parsing does not place it in a
+separate type-expression syntax category. The same rule applies to the
+expression after `->` in a return type clause.
+
 If a parameter is declared with a single name, it has no external label and is passed positionally at the call site.
 If a parameter is declared with two names, the first is the external label and the second is the internal name.
 
@@ -985,9 +990,11 @@ struct Buffer<N: Int, Element: Type>
 }
 ```
 
-Each generic parameter is a typed compile-time binding. The syntax `Name: Type`
-introduces a type parameter, while `N: Int` introduces an integer-valued
-parameter. A later parameter's type may refer to earlier generic parameters.
+Each generic parameter is a typed compile-time binding. Syntactically, a
+parameter is an identifier followed by an optional `:` and an ordinary
+expression. The syntax `Name: Type` introduces a type parameter, while
+`N: Int` introduces an integer-valued parameter. A later parameter's type may
+refer to earlier generic parameters.
 
 The annotation may be omitted for a type parameter: `<T>` is sugar for
 `<T: Type>`. When the expression after `:` resolves to an interface rather than
@@ -995,6 +1002,9 @@ a type, the binder is also conformance sugar. Thus `<T: Printable>` means
 `<T: Type> where T: Printable`. The shorthand is accepted because it is common
 and readable even though `:` also introduces the declared type in `<N: Int>`.
 Name resolution of the expression after `:` determines which meaning applies.
+
+A generic parameter clause must contain at least one parameter. A trailing
+comma is permitted, as in `<N: Int, Element,>`.
 
 ### Where Clauses
 

@@ -47,7 +47,7 @@ fn alias_preserves_an_expression_annotation_and_explicit_terminator() {
         .expect("the first alias should preserve its annotation");
     assert_eq!(annotation.colon().text(), ":");
     assert!(matches!(
-        annotation.type_expression(),
+        annotation.expression(),
         ExpressionSyntax::Identifier(identifier) if identifier.name().text() == "Type"
     ));
     assert_eq!(number.equals().text(), "=");

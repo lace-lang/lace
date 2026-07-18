@@ -10,16 +10,53 @@ use lace_source::{BytePosition, Span};
 /// A token preserved in parser output with its source identity.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SyntaxToken {
-    token_index: usize,
+    origin: SyntaxTokenOrigin,
     kind: TokenKind,
     text: String,
     span: Span,
 }
 
+/// The exact fragment of one maximal-munch lexical token used by the parser.
+///
+/// Most syntax tokens cover their entire lexical token.  An angle delimiter
+/// may instead cover one byte of an operator such as `<>` or `>>`; retaining both the
+/// lexical index and byte range makes that contextual split lossless.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SyntaxTokenOrigin {
+    lexical_token_index: usize,
+    fragment_start: usize,
+    fragment_end: usize,
+}
+
+impl SyntaxTokenOrigin {
+    /// Returns the zero-based index of the containing lexical token.
+    pub fn lexical_token_index(self) -> usize {
+        self.lexical_token_index
+    }
+
+    /// Returns the inclusive byte offset of this fragment within its token.
+    pub fn fragment_start(self) -> usize {
+        self.fragment_start
+    }
+
+    /// Returns the exclusive byte offset of this fragment within its token.
+    pub fn fragment_end(self) -> usize {
+        self.fragment_end
+    }
+}
+
 impl SyntaxToken {
-    /// Returns the token's zero-based index in the parsed code block.
+    /// Returns the containing lexical token's zero-based index.
+    ///
+    /// Contextually split angle brackets can share this index.  Use
+    /// [`Self::origin`] when the exact fragment matters.
     pub fn token_index(&self) -> usize {
-        self.token_index
+        self.origin.lexical_token_index()
+    }
+
+    /// Returns this token's exact origin within a maximal-munch lexical token.
+    pub fn origin(&self) -> SyntaxTokenOrigin {
+        self.origin
     }
 
     /// Returns the lexical token kind.
@@ -90,7 +127,7 @@ pub struct AliasDeclarationSyntax {
     span: Span,
     alias_token: SyntaxToken,
     name: SyntaxToken,
-    annotation: Option<AliasTypeAnnotationSyntax>,
+    annotation: Option<ColonAnnotationSyntax>,
     equals: SyntaxToken,
     value: ExpressionSyntax,
     terminator: DeclarationTerminatorSyntax,
@@ -113,7 +150,7 @@ impl AliasDeclarationSyntax {
     }
 
     /// Returns the optional contextual type annotation.
-    pub fn annotation(&self) -> Option<&AliasTypeAnnotationSyntax> {
+    pub fn annotation(&self) -> Option<&ColonAnnotationSyntax> {
         self.annotation.as_ref()
     }
 
@@ -133,15 +170,19 @@ impl AliasDeclarationSyntax {
     }
 }
 
-/// Concrete syntax for the optional `: expression` on an alias declaration.
+/// Concrete syntax for a `: expression` attached to a binding.
+///
+/// The expression uses the ordinary expression grammar.  This node records
+/// only the colon form; it does not decide whether the expression denotes a
+/// type, an interface used as conformance sugar, or another contextual entity.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AliasTypeAnnotationSyntax {
+pub struct ColonAnnotationSyntax {
     span: Span,
     colon: SyntaxToken,
-    type_expression: ExpressionSyntax,
+    expression: ExpressionSyntax,
 }
 
-impl AliasTypeAnnotationSyntax {
+impl ColonAnnotationSyntax {
     /// Returns the source span covered by this annotation.
     pub fn span(&self) -> Span {
         self.span
@@ -153,8 +194,8 @@ impl AliasTypeAnnotationSyntax {
     }
 
     /// Returns the ordinary expression that supplies the annotation.
-    pub fn type_expression(&self) -> &ExpressionSyntax {
-        &self.type_expression
+    pub fn expression(&self) -> &ExpressionSyntax {
+        &self.expression
     }
 }
 
@@ -183,6 +224,7 @@ pub struct FunctionDeclarationSyntax {
     span: Span,
     func_token: SyntaxToken,
     name: SyntaxToken,
+    generic_parameters: Option<GenericParameterClauseSyntax>,
     parameters: ParameterListSyntax,
     return_type: Option<ReturnTypeClauseSyntax>,
     body: BlockSyntax,
@@ -204,6 +246,11 @@ impl FunctionDeclarationSyntax {
         &self.name
     }
 
+    /// Returns the generic parameter clause, if one was written.
+    pub fn generic_parameters(&self) -> Option<&GenericParameterClauseSyntax> {
+        self.generic_parameters.as_ref()
+    }
+
     /// Returns the parameter list syntax.
     pub fn parameters(&self) -> &ParameterListSyntax {
         &self.parameters
@@ -217,6 +264,71 @@ impl FunctionDeclarationSyntax {
     /// Returns the function body block.
     pub fn body(&self) -> &BlockSyntax {
         &self.body
+    }
+}
+
+/// Concrete syntax for an ordered generic parameter clause.
+///
+/// The CST preserves an omitted annotation instead of elaborating `<T>` into
+/// `<T: Type>`; semantic checking owns that language-level sugar.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenericParameterClauseSyntax {
+    span: Span,
+    left_angle: SyntaxToken,
+    parameters: Vec<GenericParameterSyntax>,
+    comma_tokens: Vec<SyntaxToken>,
+    right_angle: SyntaxToken,
+}
+
+impl GenericParameterClauseSyntax {
+    /// Returns the source span covered by this clause.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the opening angle token.
+    pub fn left_angle(&self) -> &SyntaxToken {
+        &self.left_angle
+    }
+
+    /// Returns generic parameters in source order.
+    pub fn parameters(&self) -> &[GenericParameterSyntax] {
+        &self.parameters
+    }
+
+    /// Returns comma separators, including a trailing comma when present.
+    pub fn comma_tokens(&self) -> &[SyntaxToken] {
+        &self.comma_tokens
+    }
+
+    /// Returns the closing angle token.
+    pub fn right_angle(&self) -> &SyntaxToken {
+        &self.right_angle
+    }
+}
+
+/// Concrete syntax for one generic compile-time binding.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenericParameterSyntax {
+    span: Span,
+    name: SyntaxToken,
+    annotation: Option<ColonAnnotationSyntax>,
+}
+
+impl GenericParameterSyntax {
+    /// Returns the source span covered by this parameter.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the name introduced by this parameter.
+    pub fn name(&self) -> &SyntaxToken {
+        &self.name
+    }
+
+    /// Returns the written annotation, before omitted `Type` sugar.
+    pub fn annotation(&self) -> Option<&ColonAnnotationSyntax> {
+        self.annotation.as_ref()
     }
 }
 
@@ -262,8 +374,7 @@ impl ParameterListSyntax {
 pub struct ParameterSyntax {
     span: Span,
     name: SyntaxToken,
-    colon: SyntaxToken,
-    type_name: NamedTypeSyntax,
+    annotation: ColonAnnotationSyntax,
 }
 
 impl ParameterSyntax {
@@ -279,12 +390,17 @@ impl ParameterSyntax {
 
     /// Returns the separating colon token.
     pub fn colon(&self) -> &SyntaxToken {
-        &self.colon
+        self.annotation.colon()
     }
 
-    /// Returns the written parameter type.
-    pub fn type_name(&self) -> &NamedTypeSyntax {
-        &self.type_name
+    /// Returns the parameter's complete type annotation.
+    pub fn annotation(&self) -> &ColonAnnotationSyntax {
+        &self.annotation
+    }
+
+    /// Returns the ordinary expression written as the parameter type.
+    pub fn type_expression(&self) -> &ExpressionSyntax {
+        self.annotation.expression()
     }
 }
 
@@ -293,7 +409,7 @@ impl ParameterSyntax {
 pub struct ReturnTypeClauseSyntax {
     span: Span,
     arrow: SyntaxToken,
-    type_name: NamedTypeSyntax,
+    type_expression: ExpressionSyntax,
 }
 
 impl ReturnTypeClauseSyntax {
@@ -307,27 +423,9 @@ impl ReturnTypeClauseSyntax {
         &self.arrow
     }
 
-    /// Returns the named return type.
-    pub fn type_name(&self) -> &NamedTypeSyntax {
-        &self.type_name
-    }
-}
-
-/// Concrete syntax for a named type.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct NamedTypeSyntax {
-    name: SyntaxToken,
-}
-
-impl NamedTypeSyntax {
-    /// Returns the type name token.
-    pub fn name(&self) -> &SyntaxToken {
-        &self.name
-    }
-
-    /// Returns the source span covered by this type syntax.
-    pub fn span(&self) -> Span {
-        self.name.span()
+    /// Returns the ordinary expression written as the result type.
+    pub fn type_expression(&self) -> &ExpressionSyntax {
+        &self.type_expression
     }
 }
 
@@ -622,6 +720,10 @@ pub enum ExpressionSyntax {
     Identifier(IdentifierExpressionSyntax),
     /// A function-call expression.
     Call(Box<CallExpressionSyntax>),
+    /// A postfix generic application with ordinary expression arguments.
+    GenericApplication(Box<GenericApplicationExpressionSyntax>),
+    /// A postfix member selection.
+    MemberAccess(Box<MemberAccessExpressionSyntax>),
 }
 
 impl ExpressionSyntax {
@@ -632,7 +734,87 @@ impl ExpressionSyntax {
             | ExpressionSyntax::StringLiteral(expression) => expression.span(),
             ExpressionSyntax::Identifier(expression) => expression.span(),
             ExpressionSyntax::Call(expression) => expression.span(),
+            ExpressionSyntax::GenericApplication(expression) => expression.span(),
+            ExpressionSyntax::MemberAccess(expression) => expression.span(),
         }
+    }
+}
+
+/// Concrete syntax for applying compile-time arguments to a generic value.
+///
+/// Neither the base nor the arguments are classified syntactically as types.
+/// Semantic checking determines whether they are valid compile-time terms in
+/// the context established by the generic declaration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenericApplicationExpressionSyntax {
+    span: Span,
+    base: ExpressionSyntax,
+    left_angle: SyntaxToken,
+    arguments: Vec<ExpressionSyntax>,
+    comma_tokens: Vec<SyntaxToken>,
+    right_angle: SyntaxToken,
+}
+
+impl GenericApplicationExpressionSyntax {
+    /// Returns the source span covered by this application.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the ordinary expression being specialized.
+    pub fn base(&self) -> &ExpressionSyntax {
+        &self.base
+    }
+
+    /// Returns the opening angle token.
+    pub fn left_angle(&self) -> &SyntaxToken {
+        &self.left_angle
+    }
+
+    /// Returns compile-time argument expressions in source order.
+    pub fn arguments(&self) -> &[ExpressionSyntax] {
+        &self.arguments
+    }
+
+    /// Returns comma separators, including a trailing comma when present.
+    pub fn comma_tokens(&self) -> &[SyntaxToken] {
+        &self.comma_tokens
+    }
+
+    /// Returns the closing angle token.
+    pub fn right_angle(&self) -> &SyntaxToken {
+        &self.right_angle
+    }
+}
+
+/// Concrete syntax for selecting a named or positional member.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MemberAccessExpressionSyntax {
+    span: Span,
+    base: ExpressionSyntax,
+    dot: SyntaxToken,
+    member: SyntaxToken,
+}
+
+impl MemberAccessExpressionSyntax {
+    /// Returns the source span covered by this member access.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the expression from which the member is selected.
+    pub fn base(&self) -> &ExpressionSyntax {
+        &self.base
+    }
+
+    /// Returns the separating dot token.
+    pub fn dot(&self) -> &SyntaxToken {
+        &self.dot
+    }
+
+    /// Returns the identifier or positional integer member token.
+    pub fn member(&self) -> &SyntaxToken {
+        &self.member
     }
 }
 
@@ -973,6 +1155,13 @@ struct Parser<'code> {
     lexed_code_block: &'code LexedCodeBlock,
     range: TokenRange,
     cursor: usize,
+    /// The unconsumed suffix of a contextually split operator token.
+    ///
+    /// The lexical cursor already points past the suffix's containing token.
+    /// Treating this fragment as the current token preserves a single forward
+    /// cursor while allowing nested parsers to consume adjacent angle brackets
+    /// one at a time.
+    pending_token_fragment: Option<SyntaxToken>,
     registry: SyntaxRegistry,
     context_stack: Vec<&'static str>,
 }
@@ -983,6 +1172,7 @@ impl<'code> Parser<'code> {
             lexed_code_block,
             cursor: range.start(),
             range,
+            pending_token_fragment: None,
             registry: SyntaxRegistry::standard(),
             context_stack: Vec::new(),
         }
@@ -1062,10 +1252,10 @@ impl<'code> Parser<'code> {
                 let type_expression = self.parse_expression()?;
                 let span = span_between(colon.span(), type_expression.span());
 
-                Some(AliasTypeAnnotationSyntax {
+                Some(ColonAnnotationSyntax {
                     span,
                     colon,
-                    type_expression,
+                    expression: type_expression,
                 })
             } else {
                 None
@@ -1102,6 +1292,11 @@ impl<'code> Parser<'code> {
         let result = (|| {
             let func_token = self.expect_token_kind(TokenKind::Identifier, "`func`")?;
             let name = self.expect_token_kind(TokenKind::Identifier, "function name")?;
+            let generic_parameters = if self.current_token_starts_with_opening_angle() {
+                Some(self.parse_generic_parameter_clause()?)
+            } else {
+                None
+            };
             let parameters = self.parse_parameter_list()?;
             let return_type = if self.current_token_kind() == Some(&TokenKind::Arrow) {
                 Some(self.parse_return_type_clause()?)
@@ -1115,6 +1310,7 @@ impl<'code> Parser<'code> {
                 span,
                 func_token,
                 name,
+                generic_parameters,
                 parameters,
                 return_type,
                 body,
@@ -1124,6 +1320,71 @@ impl<'code> Parser<'code> {
         self.context_stack.pop();
 
         result
+    }
+
+    fn parse_generic_parameter_clause(
+        &mut self,
+    ) -> Result<GenericParameterClauseSyntax, ParseError> {
+        let left_angle = self.consume_opening_angle("opening generic parameter angle")?;
+        if self.current_token_starts_with_closing_angle() {
+            return Err(self.error_at_current(
+                "expected a generic parameter",
+                "a generic parameter clause cannot be empty",
+            ));
+        }
+
+        let mut parameters = Vec::new();
+        let mut comma_tokens = Vec::new();
+        loop {
+            parameters.push(self.parse_generic_parameter()?);
+
+            if self.current_token_kind() != Some(&TokenKind::Comma) {
+                break;
+            }
+
+            comma_tokens.push(self.consume_current_token()?);
+            if self.current_token_starts_with_closing_angle() {
+                break;
+            }
+        }
+
+        let right_angle = self.consume_closing_angle("closing generic parameter angle")?;
+        let span = span_between(left_angle.span(), right_angle.span());
+
+        Ok(GenericParameterClauseSyntax {
+            span,
+            left_angle,
+            parameters,
+            comma_tokens,
+            right_angle,
+        })
+    }
+
+    fn parse_generic_parameter(&mut self) -> Result<GenericParameterSyntax, ParseError> {
+        let name = self.expect_token_kind(TokenKind::Identifier, "generic parameter name")?;
+        let annotation = if self.current_token_kind() == Some(&TokenKind::Colon) {
+            let colon = self.consume_current_token()?;
+            let type_expression = self.parse_expression()?;
+            let span = span_between(colon.span(), type_expression.span());
+
+            Some(ColonAnnotationSyntax {
+                span,
+                colon,
+                expression: type_expression,
+            })
+        } else {
+            None
+        };
+        let end_span = annotation
+            .as_ref()
+            .map_or_else(|| name.span(), ColonAnnotationSyntax::span);
+        let span = span_between(name.span(), end_span);
+
+        Ok(GenericParameterSyntax {
+            span,
+            name,
+            annotation,
+        })
     }
 
     fn parse_parameter_list(&mut self) -> Result<ParameterListSyntax, ParseError> {
@@ -1160,33 +1421,31 @@ impl<'code> Parser<'code> {
     fn parse_parameter(&mut self) -> Result<ParameterSyntax, ParseError> {
         let name = self.expect_token_kind(TokenKind::Identifier, "parameter name")?;
         let colon = self.expect_token_kind(TokenKind::Colon, "`:` after parameter name")?;
-        let type_name = self.parse_named_type()?;
-        let span = span_between(name.span(), type_name.span());
+        let type_expression = self.parse_expression()?;
+        let annotation_span = span_between(colon.span(), type_expression.span());
+        let span = span_between(name.span(), type_expression.span());
 
         Ok(ParameterSyntax {
             span,
             name,
-            colon,
-            type_name,
+            annotation: ColonAnnotationSyntax {
+                span: annotation_span,
+                colon,
+                expression: type_expression,
+            },
         })
     }
 
     fn parse_return_type_clause(&mut self) -> Result<ReturnTypeClauseSyntax, ParseError> {
         let arrow = self.expect_token_kind(TokenKind::Arrow, "`->`")?;
-        let type_name = self.parse_named_type()?;
-        let span = span_between(arrow.span(), type_name.span());
+        let type_expression = self.parse_expression()?;
+        let span = span_between(arrow.span(), type_expression.span());
 
         Ok(ReturnTypeClauseSyntax {
             span,
             arrow,
-            type_name,
+            type_expression,
         })
-    }
-
-    fn parse_named_type(&mut self) -> Result<NamedTypeSyntax, ParseError> {
-        let name = self.expect_token_kind(TokenKind::Identifier, "type name")?;
-
-        Ok(NamedTypeSyntax { name })
     }
 
     fn parse_block(&mut self) -> Result<BlockSyntax, ParseError> {
@@ -1288,8 +1547,20 @@ impl<'code> Parser<'code> {
     fn parse_expression(&mut self) -> Result<ExpressionSyntax, ParseError> {
         let mut expression = self.parse_primary_expression()?;
 
-        while self.current_token_kind() == Some(&TokenKind::LeftParenthesis) {
-            expression = ExpressionSyntax::Call(Box::new(self.parse_call_expression(expression)?));
+        loop {
+            expression = if self.current_token_kind() == Some(&TokenKind::LeftParenthesis) {
+                ExpressionSyntax::Call(Box::new(self.parse_call_expression(expression)?))
+            } else if self.current_token_starts_with_opening_angle() {
+                ExpressionSyntax::GenericApplication(Box::new(
+                    self.parse_generic_application_expression(expression)?,
+                ))
+            } else if self.current_token_kind() == Some(&TokenKind::Dot) {
+                ExpressionSyntax::MemberAccess(Box::new(
+                    self.parse_member_access_expression(expression)?,
+                ))
+            } else {
+                break;
+            };
         }
 
         Ok(expression)
@@ -1354,6 +1625,68 @@ impl<'code> Parser<'code> {
             arguments,
             comma_tokens,
             right_parenthesis,
+        })
+    }
+
+    fn parse_generic_application_expression(
+        &mut self,
+        base: ExpressionSyntax,
+    ) -> Result<GenericApplicationExpressionSyntax, ParseError> {
+        let left_angle = self.consume_opening_angle("opening generic argument angle")?;
+        let mut arguments = Vec::new();
+        let mut comma_tokens = Vec::new();
+
+        if !self.current_token_starts_with_closing_angle() {
+            loop {
+                arguments.push(self.parse_expression()?);
+
+                if self.current_token_kind() != Some(&TokenKind::Comma) {
+                    break;
+                }
+
+                comma_tokens.push(self.consume_current_token()?);
+                if self.current_token_starts_with_closing_angle() {
+                    break;
+                }
+            }
+        }
+
+        let right_angle = self.consume_closing_angle("closing generic argument angle")?;
+        let span = span_between(base.span(), right_angle.span());
+
+        Ok(GenericApplicationExpressionSyntax {
+            span,
+            base,
+            left_angle,
+            arguments,
+            comma_tokens,
+            right_angle,
+        })
+    }
+
+    fn parse_member_access_expression(
+        &mut self,
+        base: ExpressionSyntax,
+    ) -> Result<MemberAccessExpressionSyntax, ParseError> {
+        let dot = self.expect_token_kind(TokenKind::Dot, "member-access dot")?;
+        let member = match self.current_token_kind() {
+            Some(TokenKind::Identifier | TokenKind::IntegerLiteral) => {
+                self.consume_current_token()?
+            }
+            _ => {
+                return Err(self.error_at_current(
+                    "expected a member name",
+                    "expected an identifier or positional integer after `.`",
+                ));
+            }
+        };
+        let span = span_between(base.span(), member.span());
+
+        Ok(MemberAccessExpressionSyntax {
+            span,
+            base,
+            dot,
+            member,
         })
     }
 
@@ -1435,9 +1768,93 @@ impl<'code> Parser<'code> {
         ))
     }
 
+    fn consume_opening_angle(
+        &mut self,
+        expected_description: &'static str,
+    ) -> Result<SyntaxToken, ParseError> {
+        if !self.current_token_starts_with_opening_angle() {
+            return Err(self.error_at_current(
+                format!("expected {expected_description}"),
+                "expected `<` here",
+            ));
+        }
+
+        self.consume_leading_angle('<')
+    }
+
+    fn consume_closing_angle(
+        &mut self,
+        expected_description: &'static str,
+    ) -> Result<SyntaxToken, ParseError> {
+        if !self.current_token_starts_with_closing_angle() {
+            return Err(self.error_at_current(
+                format!("expected {expected_description}"),
+                "expected `>` here",
+            ));
+        }
+
+        self.consume_leading_angle('>')
+    }
+
+    /// Consumes one ASCII angle from the current maximal-munch operator.
+    ///
+    /// The returned token and any pending suffix share a lexical origin but
+    /// cover disjoint source and origin subranges.  Trivia remains attached to
+    /// the one lexical token and is never manufactured between fragments.
+    fn consume_leading_angle(&mut self, angle: char) -> Result<SyntaxToken, ParseError> {
+        let token = self.consume_current_token()?;
+        let angle_text = angle.to_string();
+        if token.text() == angle_text {
+            return Ok(token);
+        }
+
+        let fragment_start = token.origin.fragment_start;
+        let leading_end = fragment_start + 1;
+        let leading_span = Span::new(
+            token.span.source_id(),
+            token.span.start(),
+            BytePosition::new(token.span.start().offset() + 1),
+        )
+        .expect("a leading ASCII angle should form a valid source span");
+        let remainder_text = token.text[1..].to_owned();
+        let remainder_kind = if remainder_text == "=" {
+            TokenKind::Equals
+        } else {
+            TokenKind::Operator
+        };
+        let remainder_span =
+            Span::new(token.span.source_id(), leading_span.end(), token.span.end())
+                .expect("an operator suffix should form a valid source span");
+        self.pending_token_fragment = Some(SyntaxToken {
+            origin: SyntaxTokenOrigin {
+                lexical_token_index: token.origin.lexical_token_index,
+                fragment_start: leading_end,
+                fragment_end: token.origin.fragment_end,
+            },
+            kind: remainder_kind,
+            text: remainder_text,
+            span: remainder_span,
+        });
+
+        Ok(SyntaxToken {
+            origin: SyntaxTokenOrigin {
+                lexical_token_index: token.origin.lexical_token_index,
+                fragment_start,
+                fragment_end: leading_end,
+            },
+            kind: TokenKind::Operator,
+            text: angle_text,
+            span: leading_span,
+        })
+    }
+
     fn consume_current_token(&mut self) -> Result<SyntaxToken, ParseError> {
         if self.is_at_end() {
             return Err(self.error_at_current("unexpected end of input", "expected a token here"));
+        }
+
+        if let Some(token) = self.pending_token_fragment.take() {
+            return Ok(token);
         }
 
         let token = syntax_token_at(self.lexed_code_block, self.cursor);
@@ -1448,6 +1865,10 @@ impl<'code> Parser<'code> {
     }
 
     fn current_token_kind(&self) -> Option<&TokenKind> {
+        if let Some(token) = &self.pending_token_fragment {
+            return Some(token.kind());
+        }
+
         self.current_token_info().map(|info| match info.kind() {
             LexemeKind::Token(kind) => kind,
             LexemeKind::Trivia(_) => unreachable!("attached parser tokens are not trivia"),
@@ -1455,11 +1876,29 @@ impl<'code> Parser<'code> {
     }
 
     fn current_token_text(&self) -> Option<&str> {
+        if let Some(token) = &self.pending_token_fragment {
+            return Some(token.text());
+        }
+
         self.current_token_info().map(|info| info.text())
     }
 
+    fn current_token_starts_with_opening_angle(&self) -> bool {
+        self.current_token_kind() == Some(&TokenKind::Operator)
+            && self
+                .current_token_text()
+                .is_some_and(|text| text.starts_with('<'))
+    }
+
+    fn current_token_starts_with_closing_angle(&self) -> bool {
+        self.current_token_kind() == Some(&TokenKind::Operator)
+            && self
+                .current_token_text()
+                .is_some_and(|text| text.starts_with('>'))
+    }
+
     fn current_token_info(&self) -> Option<&lace_lex::LexemeInfo> {
-        if self.is_at_end() {
+        if self.pending_token_fragment.is_some() || self.cursor >= self.range.end() {
             return None;
         }
 
@@ -1469,7 +1908,10 @@ impl<'code> Parser<'code> {
     }
 
     fn current_token_starts_line(&self) -> bool {
-        if self.is_at_end() || self.cursor == self.range.start() {
+        if self.pending_token_fragment.is_some()
+            || self.is_at_end()
+            || self.cursor == self.range.start()
+        {
             return false;
         }
 
@@ -1480,7 +1922,7 @@ impl<'code> Parser<'code> {
     }
 
     fn is_at_end(&self) -> bool {
-        self.cursor >= self.range.end()
+        self.pending_token_fragment.is_none() && self.cursor >= self.range.end()
     }
 
     fn error_at_current(&self, message: impl Into<String>, label: impl Into<String>) -> ParseError {
@@ -1506,6 +1948,10 @@ impl<'code> Parser<'code> {
     }
 
     fn current_span(&self) -> Span {
+        if let Some(token) = &self.pending_token_fragment {
+            return token.span();
+        }
+
         if !self.is_at_end() {
             return self.lexed_code_block.tokens()[self.cursor]
                 .raw_token()
@@ -1527,7 +1973,11 @@ fn syntax_token_at(lexed_code_block: &LexedCodeBlock, token_index: usize) -> Syn
     };
 
     SyntaxToken {
-        token_index,
+        origin: SyntaxTokenOrigin {
+            lexical_token_index: token_index,
+            fragment_start: 0,
+            fragment_end: info.text().len(),
+        },
         kind: kind.clone(),
         text: info.text().to_owned(),
         span: token.raw_token().span(),
@@ -1706,10 +2156,12 @@ mod tests {
         assert!(function.parameters().parameters().is_empty());
         assert!(function.parameters().comma_tokens().is_empty());
         assert_eq!(function.parameters().right_parenthesis().text(), ")");
-        assert_eq!(
-            function.return_type().unwrap().type_name().name().text(),
-            "Int32"
-        );
+        let ExpressionSyntax::Identifier(return_type) =
+            function.return_type().unwrap().type_expression()
+        else {
+            panic!("the return type should be an identifier expression");
+        };
+        assert_eq!(return_type.name().text(), "Int32");
         assert_eq!(function.body().statements().len(), 1);
 
         let StatementSyntax::Return(statement) = &function.body().statements()[0] else {
@@ -2099,10 +2551,16 @@ mod tests {
 
         assert_eq!(left.name().text(), "left");
         assert_eq!(left.colon().text(), ":");
-        assert_eq!(left.type_name().name().text(), "Int32");
+        let ExpressionSyntax::Identifier(left_type) = left.type_expression() else {
+            panic!("the left parameter type should be an identifier expression");
+        };
+        assert_eq!(left_type.name().text(), "Int32");
         assert_eq!(right.name().text(), "right");
         assert_eq!(right.colon().text(), ":");
-        assert_eq!(right.type_name().name().text(), "Int32");
+        let ExpressionSyntax::Identifier(right_type) = right.type_expression() else {
+            panic!("the right parameter type should be an identifier expression");
+        };
+        assert_eq!(right_type.name().text(), "Int32");
     }
 
     #[test]

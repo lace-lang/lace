@@ -184,10 +184,18 @@ In such cases, punctuation takes priority.
 ### Angle Brackets
 
 The code points `<` and `>` serve dual roles as both operators and as delimiters for generic parameter lists and generic argument lists.
-The lexer does not distinguish these roles; disambiguation is performed during parsing based on context.
+The lexer does not distinguish these roles and continues to form operator
+tokens by maximal munch. Disambiguation is performed during parsing based on
+context.
 
-When parsing determines that a `<` opens a generic parameter or argument list, a corresponding closing delimiter is found by looking for a `>` that balances the nesting.
-An operator token that merely *starts with* `>` (such as `>=`) may be split so that its leading `>` is treated as the closing angle bracket, with the remainder forming a separate token.
+When parsing determines that a `<` opens a generic parameter or argument list,
+a corresponding closing delimiter is found by looking for a `>` that balances
+the nesting. Only while expecting such a delimiter may the parser consume one
+leading `>` from an operator token. The consumed delimiter retains its exact
+source subspan, and any operator or punctuation suffix remains available to
+the enclosing parse. Thus the two closers in `Array<3, Array<5, Int32>>` need
+no separating whitespace even though the lexer formed one `>>` token. Outside
+this contextual delimiter operation, `>>` remains one operator token.
 
 Operators
 ---------

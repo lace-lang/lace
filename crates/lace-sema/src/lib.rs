@@ -39,7 +39,7 @@ use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_source::Span;
 use lace_syntax::{
     AliasDeclarationSyntax, BlockSyntax, CallExpressionSyntax, DeclarationSyntax, ExpressionSyntax,
-    FunctionDeclarationSyntax, IdentifierExpressionSyntax, ModuleSyntax, NamedTypeSyntax,
+    FunctionDeclarationSyntax, IdentifierExpressionSyntax, ModuleSyntax,
     ParsedDeclarationScrapReference, ParsedStatementScrapReference, ReturnStatementSyntax,
     ScrapReferenceStatementSyntax, ScrapReferenceSyntax, StatementSequenceSyntax, StatementSyntax,
 };
@@ -717,6 +717,19 @@ impl<'syntax> SemanticChecker<'syntax> {
             return;
         }
 
+        if let Some(generic_parameters) = function.generic_parameters() {
+            self.emit_diagnostic(Diagnostic::new(
+                Severity::Error,
+                "generic function declarations are not implemented yet",
+                Label::new(
+                    generic_parameters.span(),
+                    "generic parameters are preserved, but semantic checking is not implemented yet",
+                ),
+            ));
+
+            return;
+        }
+
         let (_, _, content) = self.declarations.index_function(code_block_index, function);
         self.indexed_functions.push(IndexedFunction {
             content,
@@ -1026,10 +1039,10 @@ impl<'syntax> SemanticChecker<'syntax> {
             .parameters()
             .parameters()
             .iter()
-            .map(|parameter| self.resolve_named_type(parameter.type_name()))
+            .map(|parameter| self.resolve_type_expression(parameter.type_expression()))
             .collect();
         let return_type = if let Some(return_type_clause) = function.return_type() {
-            self.resolve_named_type(return_type_clause.type_name())
+            self.resolve_type_expression(return_type_clause.type_expression())
         } else {
             self.diagnose_missing_return_type(function);
             self.types.error()
@@ -1326,8 +1339,46 @@ impl<'syntax> SemanticChecker<'syntax> {
         })
     }
 
-    fn resolve_named_type(&mut self, named_type: &NamedTypeSyntax) -> CheckedTypeTerm {
-        let type_name = named_type.name().text();
+    /// Resolves an ordinary expression used in a type-annotation context.
+    ///
+    /// The surface grammar is already unified.  This first semantic provider
+    /// retains the old identifier behavior and diagnoses every broader form at
+    /// the capability boundary rather than pretending a separate type grammar
+    /// exists or silently discarding postfix structure.
+    fn resolve_type_expression(&mut self, expression: &ExpressionSyntax) -> CheckedTypeTerm {
+        let ExpressionSyntax::Identifier(identifier) = expression else {
+            let (message, label) = match expression {
+                ExpressionSyntax::IntegerLiteral(_) => (
+                    "expected a type, found an integer literal",
+                    "this concrete value does not denote a type",
+                ),
+                ExpressionSyntax::StringLiteral(_) => (
+                    "expected a type, found a string literal",
+                    "this concrete value does not denote a type",
+                ),
+                ExpressionSyntax::Call(_) => (
+                    "compile-time calls in type annotations are not implemented yet",
+                    "the syntax is valid, but the prototype cannot evaluate this type expression",
+                ),
+                ExpressionSyntax::GenericApplication(_) => (
+                    "generic applications in type annotations are not implemented yet",
+                    "the syntax is valid, but generic specialization is not checked yet",
+                ),
+                ExpressionSyntax::MemberAccess(_) => (
+                    "member access in type annotations is not implemented yet",
+                    "the syntax is valid, but compile-time member lookup is not checked yet",
+                ),
+                ExpressionSyntax::Identifier(_) => unreachable!("handled by the outer pattern"),
+            };
+            self.emit_diagnostic(Diagnostic::new(
+                Severity::Error,
+                message,
+                Label::new(expression.span(), label),
+            ));
+
+            return self.types.error();
+        };
+        let type_name = identifier.name().text();
 
         if let NameLookup::Unique(candidate) = self
             .declarations
@@ -1361,7 +1412,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             Severity::Error,
             format!("unknown type `{type_name}`"),
             Label::new(
-                named_type.span(),
+                identifier.span(),
                 "this name does not resolve to a type in the current scope",
             ),
         ));
@@ -1596,6 +1647,20 @@ impl<'syntax> SemanticChecker<'syntax> {
                 ))
             }
             ExpressionSyntax::Call(expression) => self.pre_check_call_expression(expression),
+            ExpressionSyntax::GenericApplication(_) | ExpressionSyntax::MemberAccess(_) => {
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    "this postfix expression form is not implemented yet",
+                    Label::new(
+                        expression.span(),
+                        "the parser preserves this expression, but semantic checking is not available yet",
+                    ),
+                ));
+                IntermediateExpression::Error(HIRErrorExpression::new(
+                    expression.span(),
+                    self.types.error(),
+                ))
+            }
         }
     }
 
@@ -1603,20 +1668,38 @@ impl<'syntax> SemanticChecker<'syntax> {
         &mut self,
         expression: &CallExpressionSyntax,
     ) -> IntermediateExpression {
-        let ExpressionSyntax::Identifier(callee_syntax) = expression.callee() else {
-            self.emit_diagnostic(Diagnostic::new(
-                Severity::Error,
-                "this function-call form is not implemented yet",
-                Label::new(
-                    expression.callee().span(),
-                    "the prototype currently requires a direct identifier callee",
-                ),
-            ));
+        let callee_syntax = match expression.callee() {
+            ExpressionSyntax::Identifier(callee) => callee,
+            ExpressionSyntax::GenericApplication(_) => {
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    "generic function application is not implemented yet",
+                    Label::new(
+                        expression.callee().span(),
+                        "the specialized callee is preserved instead of being reduced to its base name",
+                    ),
+                ));
 
-            return IntermediateExpression::Error(HIRErrorExpression::new(
-                expression.span(),
-                self.types.error(),
-            ));
+                return IntermediateExpression::Error(HIRErrorExpression::new(
+                    expression.span(),
+                    self.types.error(),
+                ));
+            }
+            _ => {
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    "this function-call form is not implemented yet",
+                    Label::new(
+                        expression.callee().span(),
+                        "the prototype currently requires a direct identifier callee",
+                    ),
+                ));
+
+                return IntermediateExpression::Error(HIRErrorExpression::new(
+                    expression.span(),
+                    self.types.error(),
+                ));
+            }
         };
         let callee_name = callee_syntax.name().text();
         let Some((callee, signature)) = self.resolve_direct_function_callee(callee_syntax) else {

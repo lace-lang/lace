@@ -151,11 +151,45 @@ Array
 Printable
 ```
 
-In Lace, the expression grammar and the type-expression grammar are largely unified.
-An expression that names a type (such as `Int` or `Array`) is an ordinary expression, not a distinct syntactic category.
-This unification is necessary for a language with flexible support for generic value parameters, where the boundary between "type arguments" and "value arguments" is not always clear-cut.
+Lace uses the ordinary expression grammar in every syntactic position that
+expects a type or another compile-time value. An expression that names a type
+(such as `Int` or `Array`) is not a distinct syntactic category. Parameter and
+result annotations, generic bases, and generic arguments all contain ordinary
+expressions; semantic checking determines what those expressions denote and
+whether they satisfy the context's compile-time requirements.
 
-As a consequence, expressions like `Array<_, Int>` or `Optional<String>` are parsed and resolved using the same rules as any other expression involving generic arguments.
+This unification is necessary for flexible generic value parameters, where the
+boundary between "type arguments" and "value arguments" is not a syntactic
+one.
+
+Generic Application Expressions
+-------------------------------
+
+A generic application supplies compile-time arguments to a generic value:
+
+```
+Optional<String>
+Array<4, Int32>
+Tuple<>
+```
+
+Generic application is a postfix expression. Its base and every argument use
+the ordinary expression grammar. The declaration of the generic value decides
+which arguments must denote types and which may denote other compile-time
+values. An argument list may be empty and, like other argument lists, may have
+a trailing comma.
+
+Generic application composes from left to right with member access, calls, and
+other postfix operations:
+
+```
+Foo<Int32>.Bar<4>.someFunc
+factory<Result<Int32>>()
+```
+
+The first example is a sequence of ordinary generic-application and
+member-access expressions; it is not parsed as a special qualified type path.
+Whitespace around angle brackets does not select a different grammar.
 
 Operator Expressions
 --------------------
