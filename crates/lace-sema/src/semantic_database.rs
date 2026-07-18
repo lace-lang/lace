@@ -1,0 +1,175 @@
+//! Typed, memoized semantic knowledge retained by a checked program.
+//!
+//! Declaration indexing answers *which entity* a name denotes without forcing
+//! that entity's definition.  The semantic database answers subsequent
+//! questions about those stable entities.  Each [`SemanticQuery`] has one
+//! immutable [`SemanticFactRecord`] containing its value, direct dependencies,
+//! and locally produced diagnostics.
+//!
+//! The database covers one immutable compiler request.  It intentionally has
+//! no revision or invalidation model: editing source creates a new declaration
+//! owner and a new database.  Query cycles likewise have no universal fallback.
+//! The mechanical runtime reports an ordered cycle, while the provider for the
+//! affected query applies the policy documented by
+//! [`SemanticQuery::cycle_policy`].  Fixed-point evaluation is unavailable
+//! until a real monotone query defines its domain, join, and convergence proof.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use lace_diagnostics::Diagnostic;
+
+use crate::query::{QueryCycle, QueryEvaluation, QueryMemo, QueryRuntime};
+use crate::{CallableSignature, DeclContentID, DeclRef, ScopeID};
+
+/// One demand that can be memoized by the initial semantic database.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum SemanticQuery {
+    /// Obtain the canonical callable signature under a specialization.
+    CallableSignature(DeclRef),
+    /// Validate same-scope function declarations after signatures are known.
+    RedeclarationValidation(ScopeID),
+}
+
+impl SemanticQuery {
+    /// Returns how re-entry must be interpreted by this query's provider.
+    pub fn cycle_policy(self) -> SemanticQueryCyclePolicy {
+        match self {
+            // A callable signature is explicit source information.  A cycle
+            // can arise only through a recursively defined constituent such
+            // as a future alias, and must recover as erroneous knowledge.
+            SemanticQuery::CallableSignature(_) => SemanticQueryCyclePolicy::Reject,
+            // Redeclaration validation requests signatures only.  A recurrence
+            // would reveal a compiler dependency mistake, not legal recursion.
+            SemanticQuery::RedeclarationValidation(_) => {
+                SemanticQueryCyclePolicy::AcyclicByConstruction
+            }
+        }
+    }
+}
+
+/// The cycle contract implemented by one production query kind.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SemanticQueryCyclePolicy {
+    /// Re-entry denotes invalid semantic source and produces poisoned knowledge.
+    Reject,
+    /// The query decomposition must never re-enter this kind.
+    AcyclicByConstruction,
+}
+
+/// One immutable value computed by a semantic query.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SemanticFact {
+    /// Canonical callable information available before checking a body.
+    CallableSignature(CallableSignature),
+    /// The duplicate declarations discovered for one lexical scope.
+    RedeclarationValidation(RedeclarationValidation),
+}
+
+/// Result of comparing all callable signatures in one lexical scope.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RedeclarationValidation {
+    duplicate_contents: Vec<DeclContentID>,
+}
+
+impl RedeclarationValidation {
+    pub(crate) fn new(duplicate_contents: Vec<DeclContentID>) -> Self {
+        Self { duplicate_contents }
+    }
+
+    /// Returns whether this declaration repeats an earlier canonical signature.
+    pub fn is_duplicate(&self, content: DeclContentID) -> bool {
+        self.duplicate_contents.contains(&content)
+    }
+
+    /// Returns duplicate declaration contents in deterministic indexing order.
+    pub fn duplicate_contents(&self) -> &[DeclContentID] {
+        &self.duplicate_contents
+    }
+}
+
+type RuntimeMemo = QueryMemo<SemanticQuery, SemanticFact, Diagnostic>;
+
+/// Public view of one immutable memoized semantic query.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SemanticFactRecord {
+    memo: Arc<RuntimeMemo>,
+}
+
+impl SemanticFactRecord {
+    /// Returns the exact query key whose meaning this record stores.
+    pub fn query(&self) -> SemanticQuery {
+        *self.memo.key()
+    }
+
+    /// Returns the semantic knowledge computed for the query.
+    pub fn fact(&self) -> &SemanticFact {
+        self.memo.value()
+    }
+
+    /// Returns direct dependencies in first-demand order.
+    pub fn dependencies(&self) -> &[SemanticQuery] {
+        self.memo.dependencies()
+    }
+
+    /// Returns diagnostics produced directly by this query.
+    pub fn diagnostics(&self) -> &[Diagnostic] {
+        self.memo.diagnostics()
+    }
+}
+
+/// Completed semantic facts for one immutable checked-program owner.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SemanticDatabase {
+    runtime: QueryRuntime<SemanticQuery, SemanticFact, Diagnostic>,
+    records: HashMap<SemanticQuery, SemanticFactRecord>,
+}
+
+impl SemanticDatabase {
+    pub(crate) fn new() -> Self {
+        Self {
+            runtime: QueryRuntime::new(),
+            records: HashMap::new(),
+        }
+    }
+
+    /// Returns a completed semantic record without creating a new demand.
+    pub fn record(&self, query: SemanticQuery) -> Option<&SemanticFactRecord> {
+        self.records.get(&query)
+    }
+
+    pub(crate) fn begin(&mut self, query: SemanticQuery) -> SemanticQueryEvaluation {
+        match self.runtime.begin(query) {
+            QueryEvaluation::Cached(memo) => SemanticQueryEvaluation::Cached(memo.value().clone()),
+            QueryEvaluation::Start => SemanticQueryEvaluation::Start,
+            QueryEvaluation::Cycle(cycle) => SemanticQueryEvaluation::Cycle(cycle),
+        }
+    }
+
+    pub(crate) fn finish(&mut self, query: SemanticQuery, fact: SemanticFact) {
+        let memo = self.runtime.finish(query, fact);
+        let previous = self.records.insert(query, SemanticFactRecord { memo });
+
+        assert!(previous.is_none(), "a semantic query completes only once");
+    }
+
+    pub(crate) fn emit_diagnostic(&mut self, diagnostic: Diagnostic) {
+        self.runtime.emit_diagnostic(diagnostic);
+    }
+
+    pub(crate) fn aggregate_diagnostics(&self) -> Vec<Diagnostic> {
+        self.runtime.aggregate_diagnostics()
+    }
+}
+
+impl Default for SemanticDatabase {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub(crate) enum SemanticQueryEvaluation {
+    Cached(SemanticFact),
+    Start,
+    Cycle(QueryCycle<SemanticQuery>),
+}

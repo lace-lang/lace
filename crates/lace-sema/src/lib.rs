@@ -5,6 +5,8 @@
 
 mod declarations;
 mod identity;
+mod query;
+mod semantic_database;
 
 pub use declarations::{
     BuiltinTypeDeclContent, DeclBinding, DeclContent, DeclContentKind, DeclOrigin, DeclRef,
@@ -13,6 +15,10 @@ pub use declarations::{
 };
 pub use identity::{
     DeclBindingID, DeclContentID, ScopeID, SemanticProgramID, SubstitutionEnvironmentID, SyntaxID,
+};
+pub use semantic_database::{
+    RedeclarationValidation, SemanticDatabase, SemanticFact, SemanticFactRecord, SemanticQuery,
+    SemanticQueryCyclePolicy,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -88,6 +94,7 @@ pub fn check_modules_with_scraps(
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CheckedProgram {
     declarations: DeclarationIndex,
+    semantic_database: SemanticDatabase,
     modules: Vec<HIRModule>,
 }
 
@@ -95,6 +102,11 @@ impl CheckedProgram {
     /// Returns the program-owned declaration inventory.
     pub fn declarations(&self) -> &DeclarationIndex {
         &self.declarations
+    }
+
+    /// Returns the memoized semantic facts that justify this program's HIR.
+    pub fn semantic_database(&self) -> &SemanticDatabase {
+        &self.semantic_database
     }
 
     /// Returns the unordered declaration scope shared by the program's chunks.
@@ -548,12 +560,22 @@ struct IndexedFunction<'syntax> {
 /// present because Lace permits the expected result type to distinguish
 /// overloads.
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct CanonicalCallableSignature {
+pub struct CallableSignature {
     parameter_types: Vec<TypeID>,
     return_type: TypeID,
 }
 
-impl CanonicalCallableSignature {
+impl CallableSignature {
+    /// Returns canonical parameter types in positional order.
+    pub fn parameter_types(&self) -> &[TypeID] {
+        &self.parameter_types
+    }
+
+    /// Returns the canonical result type.
+    pub fn return_type(&self) -> TypeID {
+        self.return_type
+    }
+
     fn contains_error(&self) -> bool {
         self.return_type == TypeID::ERROR || self.parameter_types.contains(&TypeID::ERROR)
     }
@@ -561,11 +583,11 @@ impl CanonicalCallableSignature {
 
 struct SemanticChecker<'syntax> {
     declarations: DeclarationIndex,
+    semantic_database: SemanticDatabase,
     indexed_functions: Vec<IndexedFunction<'syntax>>,
     indexed_function_spans: HashSet<Span>,
-    function_signatures: HashMap<DeclContentID, CanonicalCallableSignature>,
-    duplicate_functions: HashSet<DeclContentID>,
     diagnostics: Vec<Diagnostic>,
+    reported_query_diagnostic_count: usize,
     declaration_scrap_references: &'syntax [ParsedDeclarationScrapReference],
     statement_scrap_references: &'syntax [ParsedStatementScrapReference],
 }
@@ -577,11 +599,11 @@ impl<'syntax> SemanticChecker<'syntax> {
     ) -> Self {
         Self {
             declarations: DeclarationIndex::new(),
+            semantic_database: SemanticDatabase::new(),
             indexed_functions: Vec::new(),
             indexed_function_spans: HashSet::new(),
-            function_signatures: HashMap::new(),
-            duplicate_functions: HashSet::new(),
             diagnostics: Vec::new(),
+            reported_query_diagnostic_count: 0,
             declaration_scrap_references,
             statement_scrap_references,
         }
@@ -607,13 +629,13 @@ impl<'syntax> SemanticChecker<'syntax> {
             );
         }
 
-        self.check_all_function_signatures();
-        self.diagnose_duplicate_function_signatures();
+        let redeclarations = self.query_redeclaration_validation(self.declarations.module_scope());
+        self.collect_new_query_diagnostics();
 
         for function_index in 0..self.indexed_functions.len() {
             let indexed_function = self.indexed_functions[function_index];
 
-            if self.duplicate_functions.contains(&indexed_function.content) {
+            if redeclarations.is_duplicate(indexed_function.content) {
                 continue;
             }
 
@@ -624,6 +646,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
         }
 
+        self.collect_new_query_diagnostics();
         self.finish(hir_modules)
     }
 
@@ -714,18 +737,51 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
     }
 
-    fn check_all_function_signatures(&mut self) {
-        for function_index in 0..self.indexed_functions.len() {
-            let function = self.indexed_functions[function_index];
-            let signature = self.check_function_signature(function.syntax);
-            self.function_signatures.insert(function.content, signature);
+    /// Demands canonical callable information without forcing a function body.
+    ///
+    /// The full declaration reference is the query key because later generic
+    /// substitutions may change a callable's signature.  The current provider
+    /// accepts only the empty environment, but that is a capability boundary
+    /// rather than a second identity model.
+    fn query_callable_signature(&mut self, declaration: DeclRef) -> CallableSignature {
+        let query = SemanticQuery::CallableSignature(declaration);
+
+        match self.semantic_database.begin(query) {
+            semantic_database::SemanticQueryEvaluation::Cached(fact) => {
+                let SemanticFact::CallableSignature(signature) = fact else {
+                    panic!("a callable-signature query must cache a callable signature");
+                };
+
+                signature
+            }
+            semantic_database::SemanticQueryEvaluation::Start => {
+                let signature = self.compute_callable_signature(declaration);
+                self.semantic_database
+                    .finish(query, SemanticFact::CallableSignature(signature.clone()));
+
+                signature
+            }
+            semantic_database::SemanticQueryEvaluation::Cycle(cycle) => {
+                self.recover_callable_signature_cycle(declaration, cycle.path())
+            }
         }
+    }
+
+    fn compute_callable_signature(&mut self, declaration: DeclRef) -> CallableSignature {
+        let indexed = self
+            .indexed_functions
+            .iter()
+            .copied()
+            .find(|function| function.content == declaration.content())
+            .expect("callable-signature queries must target indexed function content");
+
+        self.check_function_signature(indexed.syntax)
     }
 
     fn check_function_signature(
         &mut self,
         function: &FunctionDeclarationSyntax,
-    ) -> CanonicalCallableSignature {
+    ) -> CallableSignature {
         let parameter_types = function
             .parameters()
             .parameters()
@@ -739,17 +795,63 @@ impl<'syntax> SemanticChecker<'syntax> {
             TypeID::ERROR
         };
 
-        CanonicalCallableSignature {
+        CallableSignature {
             parameter_types,
             return_type,
         }
     }
 
-    fn diagnose_duplicate_function_signatures(&mut self) {
-        let mut prior_functions = HashMap::<String, Vec<(CanonicalCallableSignature, Span)>>::new();
+    /// Validates exact callable redeclarations after demanding their signatures.
+    fn query_redeclaration_validation(&mut self, scope: ScopeID) -> RedeclarationValidation {
+        let query = SemanticQuery::RedeclarationValidation(scope);
 
-        for function in &self.indexed_functions {
-            let signature = self.function_signatures[&function.content].clone();
+        match self.semantic_database.begin(query) {
+            semantic_database::SemanticQueryEvaluation::Cached(fact) => {
+                let SemanticFact::RedeclarationValidation(validation) = fact else {
+                    panic!("a redeclaration query must cache redeclaration validation");
+                };
+
+                validation
+            }
+            semantic_database::SemanticQueryEvaluation::Start => {
+                let validation = self.compute_redeclaration_validation(scope);
+                self.semantic_database.finish(
+                    query,
+                    SemanticFact::RedeclarationValidation(validation.clone()),
+                );
+
+                validation
+            }
+            semantic_database::SemanticQueryEvaluation::Cycle(cycle) => {
+                panic!(
+                    "redeclaration validation must be acyclic, but re-entered through {:?}",
+                    cycle.path()
+                )
+            }
+        }
+    }
+
+    fn compute_redeclaration_validation(&mut self, scope: ScopeID) -> RedeclarationValidation {
+        let mut prior_functions = HashMap::<String, Vec<(CallableSignature, Span)>>::new();
+        let mut duplicate_contents = Vec::new();
+
+        for function_index in 0..self.indexed_functions.len() {
+            let function = self.indexed_functions[function_index];
+            let content = self
+                .declarations
+                .content(function.content)
+                .expect("indexed function content should remain in the declaration inventory");
+            let binding = self
+                .declarations
+                .binding(content.binding())
+                .expect("indexed function content should retain its logical binding");
+
+            if binding.containing_scope() != scope {
+                continue;
+            }
+
+            let declaration = self.declarations.reference_to_content(function.content);
+            let signature = self.query_callable_signature(declaration);
 
             if signature.contains_error() {
                 continue;
@@ -762,7 +864,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .iter()
                 .find(|(previous_signature, _)| *previous_signature == signature)
             {
-                self.diagnostics.push(
+                self.semantic_database.emit_diagnostic(
                     Diagnostic::new(
                         Severity::Error,
                         format!("duplicate declaration `{name}`"),
@@ -773,17 +875,71 @@ impl<'syntax> SemanticChecker<'syntax> {
                     )
                     .with_secondary_label(Label::new(*previous_span, "first declared here")),
                 );
-                self.duplicate_functions.insert(function.content);
+                duplicate_contents.push(function.content);
             } else {
                 same_name.push((signature, function.syntax.name().span()));
             }
         }
+
+        RedeclarationValidation::new(duplicate_contents)
+    }
+
+    fn recover_callable_signature_cycle(
+        &mut self,
+        declaration: DeclRef,
+        cycle: &[SemanticQuery],
+    ) -> CallableSignature {
+        let content = self
+            .declarations
+            .content(declaration.content())
+            .expect("a queried declaration should belong to this semantic program");
+        let binding = self
+            .declarations
+            .binding(content.binding())
+            .expect("declaration content should retain its logical binding");
+        let span = binding
+            .name_span()
+            .or(binding.declaration_span())
+            .expect("source function declarations should retain a diagnostic span");
+
+        self.semantic_database.emit_diagnostic(
+            Diagnostic::new(
+                Severity::Error,
+                format!(
+                    "cyclic dependency while computing signature of `{}`",
+                    binding.name()
+                ),
+                Label::new(span, "signature depends on itself"),
+            )
+            .with_note(format!(
+                "semantic query cycle contains {} dependency edges",
+                cycle.len().saturating_sub(1)
+            )),
+        );
+
+        CallableSignature {
+            parameter_types: Vec::new(),
+            return_type: TypeID::ERROR,
+        }
+    }
+
+    fn collect_new_query_diagnostics(&mut self) {
+        let diagnostics = self.semantic_database.aggregate_diagnostics();
+
+        self.diagnostics.extend(
+            diagnostics
+                .iter()
+                .skip(self.reported_query_diagnostic_count)
+                .cloned(),
+        );
+        self.reported_query_diagnostic_count = diagnostics.len();
     }
 
     fn finish(self, modules: Vec<HIRModule>) -> Result<CheckedProgram, SemanticError> {
         if self.diagnostics.is_empty() {
             Ok(CheckedProgram {
                 declarations: self.declarations,
+                semantic_database: self.semantic_database,
                 modules,
             })
         } else {
@@ -795,7 +951,8 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     fn check_function(&mut self, indexed: IndexedFunction<'syntax>) -> Option<HIRFunction> {
         let function = indexed.syntax;
-        let signature = self.function_signatures[&indexed.content].clone();
+        let declaration = self.declarations.reference_to_content(indexed.content);
+        let signature = self.query_callable_signature(declaration);
         let parameters = function
             .parameters()
             .parameters()
@@ -842,7 +999,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
         }
 
-        self.diagnostics.push(Diagnostic::new(
+        self.semantic_database.emit_diagnostic(Diagnostic::new(
             Severity::Error,
             format!("unknown type `{type_name}`"),
             Label::new(named_type.span(), "type name is not in the builtin prelude"),
@@ -852,7 +1009,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     }
 
     fn diagnose_missing_return_type(&mut self, function: &FunctionDeclarationSyntax) {
-        self.diagnostics.push(Diagnostic::new(
+        self.semantic_database.emit_diagnostic(Diagnostic::new(
             Severity::Error,
             format!(
                 "function `{}` must declare `-> Int32`",
@@ -1141,44 +1298,47 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     /// Resolves the declaration and signature needed to check a direct call.
     ///
-    /// This operation reads only the declaration inventory and the eager
-    /// signature table.  In particular, it never checks the target body, so
+    /// This operation reads only the declaration inventory and the memoized
+    /// signature fact.  In particular, it never checks the target body, so
     /// forward and mutually recursive calls do not create recursive checking.
     fn resolve_direct_function_callee(
         &mut self,
         callee_syntax: &IdentifierExpressionSyntax,
-    ) -> Option<(DeclRef, CanonicalCallableSignature)> {
+    ) -> Option<(DeclRef, CallableSignature)> {
         let callee_name = callee_syntax.name().text();
-        let callee = match self
+        let lookup = self
             .declarations
-            .lookup(self.declarations.module_scope(), callee_name)
-        {
-            NameLookup::NotFound => {
-                self.diagnose_unknown_name(callee_syntax);
+            .lookup(self.declarations.module_scope(), callee_name);
+        let callee =
+            match lookup {
+                NameLookup::NotFound => {
+                    self.diagnose_unknown_name(callee_syntax);
 
-                return None;
-            }
-            NameLookup::Overloaded(overloads) => {
-                if overloads.candidates().iter().any(|candidate| {
-                    self.duplicate_functions
-                        .contains(&candidate.declaration().content())
-                }) {
                     return None;
                 }
+                NameLookup::Overloaded(overloads) => {
+                    let redeclarations =
+                        self.query_redeclaration_validation(self.declarations.module_scope());
 
-                self.diagnostics.push(Diagnostic::new(
-                    Severity::Error,
-                    format!("overload resolution for `{callee_name}` is not implemented yet"),
-                    Label::new(
-                        callee_syntax.span(),
-                        "the call denotes more than one declaration candidate",
-                    ),
-                ));
+                    if overloads.candidates().iter().any(|candidate| {
+                        redeclarations.is_duplicate(candidate.declaration().content())
+                    }) {
+                        return None;
+                    }
 
-                return None;
-            }
-            NameLookup::Unique(candidate) => candidate.declaration(),
-        };
+                    self.diagnostics.push(Diagnostic::new(
+                        Severity::Error,
+                        format!("overload resolution for `{callee_name}` is not implemented yet"),
+                        Label::new(
+                            callee_syntax.span(),
+                            "the call denotes more than one declaration candidate",
+                        ),
+                    ));
+
+                    return None;
+                }
+                NameLookup::Unique(candidate) => candidate.declaration(),
+            };
         let content = self
             .declarations
             .content(callee.content())
@@ -1194,11 +1354,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             return None;
         }
 
-        let signature = self
-            .function_signatures
-            .get(&callee.content())
-            .expect("indexed function content should have a checked signature")
-            .clone();
+        let signature = self.query_callable_signature(callee);
 
         if signature.contains_error() {
             return None;
