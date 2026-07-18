@@ -14,13 +14,14 @@ Together, they aim to make codebases that are genuinely readable, where the "why
 Goals
 -----
 
-Lace's design is guided by two primary goals:
+Lace's design is guided by two complementary goals, in this order:
 
-* **Enable LLM-based agents to write high-quality, functionally correct code.** Static type checking provides feedback that guides agents toward correctness. The literate structure provides rich context about intent and architecture. The language's straightforward semantics reduce the surface area for subtle bugs.
+* **Ensure that Lace codebases are easy---even pleasant---for humans to read, review, and comprehend.** Code should be understandable at a glance. Architecture and design rationale should live alongside the code they describe, not in separate documents that inevitably drift out of sync. A well-written program should help a new contributor understand its domain and behavior with little unreferenced external context.
 
-* **Ensure that Lace codebases are easy---even pleasant---for humans to read and comprehend.** Code should be understandable at a glance. Architecture and design rationale should live alongside the code they describe, not in separate documents that inevitably drift out of sync.
+* **Enable humans and LLM-based agents to write high-quality, functionally correct code.** Static type checking provides feedback that guides authors toward correctness. The literate structure provides rich context about intent and architecture. The language's straightforward semantics reduce the surface area for subtle bugs.
 
 Both goals push toward the same design principle: *code should do what it looks like it does.*
+The [Language Design Principles](./design-principles.md) develop that rule into a decision framework for the language and its programmer-facing environment.
 
 Key Design Choices
 ------------------

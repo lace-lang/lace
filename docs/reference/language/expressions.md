@@ -246,6 +246,25 @@ connect(to: "example.com", port: 8080)
 connect(to: "example.com", using: "http")
 ```
 
+### Overload Resolution
+
+When lookup and contextual checking leave more than one viable function, Lace
+compares the candidates using the evidence visible at the call site. Candidate
+`A` is better than candidate `B` only when `A` is no worse by every applicable
+comparison and is strictly better by at least one. Applicable comparisons
+include the conversions required for corresponding arguments and whether the
+call must supply omitted parameters from default arguments. An expected result
+type may eliminate or distinguish candidates when the surrounding expression
+provides one.
+
+When every other comparison is tied, a candidate that avoids a default another
+candidate needs is the better match. No single advantage is sufficient if that
+candidate is worse by another applicable comparison. If each candidate is
+better by a different comparison, neither wins: the call is ambiguous. The
+compiler does not combine unrelated comparisons into a scalar score, use source
+declaration order as a tie-breaker, or otherwise choose without contextual
+evidence that a reader could recognize.
+
 ### Parameter-Passing Modes
 
 When a parameter uses a non-default passing mode (such as `inout`, `out`, or `ref`), the argument expression must be preceded by the corresponding keyword:

@@ -19,6 +19,7 @@ This reference is organized into two major parts:
 * **Part II: The Literate Programming Model** covers the structures and conventions that allow Markdown documents to serve as the organizational backbone of a Lace codebase, including how code is embedded, how it is decomposed and reassembled via scraps, and how packages and tests are structured.
 
 These two parts are largely independent and can be read in either order, though readers new to Lace may benefit from starting with the [Introduction](./introduction.md), which provides a high-level overview of both aspects of the system.
+The [Language Design Principles](./design-principles.md) explain the programmer-facing goals that guide decisions where the detailed reference is not yet complete.
 
 Contents
 --------
@@ -26,6 +27,10 @@ Contents
 ### [Introduction](./introduction.md)
 
 A high-level overview of the Lace system: its goals, the relationship between the code language and the literate programming model, and a brief walkthrough of a small example.
+
+### [Language Design Principles](./design-principles.md)
+
+The principles used to evaluate programmer-facing language, library, diagnostic, and tooling choices, with an emphasis on readable meaning and the path of least resistance.
 
 ### Part I: The Lace Language
 

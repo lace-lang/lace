@@ -363,7 +363,8 @@ A concrete record that extends an abstract record inherits all of the base recor
 Key properties of record hierarchies:
 
 * Only `abstract` records may be extended.
-* A record may only extend records declared in the same module or a parent module.
+* Every record in an inheritance hierarchy must be declared in the same module.
+  A separately controlled module cannot add a subtype to the hierarchy.
 * Record types have value semantics, regardless of the complexity of their hierarchy. The implementation may use indirection internally, but this is not observable to the programmer.
 * A `match` on an abstract record type may have cases that match on any subtype of that type, whether concrete or abstract. A case matching an abstract subtype covers the entire subtree of the hierarchy rooted at that subtype. Exhaustiveness checking considers all concrete records that transitively extend the abstract base.
 * Records do not support virtual functions, method overriding, or any other OOP-style dispatch.
@@ -460,7 +461,7 @@ An interface may declare generic parameters.
 See [Generic Declarations](#generic-declarations) for details.
 
 ```
-interface Collection<Element>
+interface Collection<Element: Type>
 {
     func count(this) -> Int
     func contains(this, Element) -> Bool
@@ -554,7 +555,7 @@ The developer resolves it by consolidating, renaming, or using the literate mode
 An `implement` declaration may introduce generic parameters immediately after the `implement` keyword, allowing a single implementation to cover a family of types:
 
 ```
-implement<N, T> Printable for Array<N, T>
+implement<N: Int, T: Type> Printable for Array<N, T>
     where T: Printable
 {
     func description(this) -> String { ... }
@@ -564,7 +565,7 @@ implement<N, T> Printable for Array<N, T>
 A plain `implement` may also be generic:
 
 ```
-implement<N, T> Array<N, T>
+implement<N: Int, T: Type> Array<N, T>
     where T: Comparable
 {
     func sorted(this) -> Array<N, T> { ... }
@@ -618,9 +619,12 @@ An `alias` may be generic:
 alias Pair<T> = (T, T)
 ```
 
-Conceptually, `alias` and `constant` are closely related: both bind a name to a compile-time-known value.
-The distinction is that `constant` is for constants at the *value level* (integers, floats, strings, etc.), while `alias` is for constants at the *type level*.
-The two could in principle be unified under a single syntax, but having distinct keywords helps clarify the author's intent and makes code easier to understand for both humans and AI agents.
+Conceptually, `alias` and `constant` are closely related: both bind a name to a
+compile-time term, using the same expression and value model. An `alias`
+specifically promises that its bound term denotes a type, while `constant`
+communicates an ordinary compile-time value such as an integer, float, or
+string. The distinct keywords clarify the author's intent; they do not imply
+separate type-expression and value-expression languages.
 
 Import Declarations
 -------------------
@@ -945,26 +949,35 @@ A *generic parameter clause* is a comma-separated list of parameter declarations
 ```
 func first<T>(items: Array<_, T>) -> T { ... }
 
-struct Pair<A, B>
+struct Pair<A: Type, B: Type>
 {
     first: A
     second: B
 }
+
+struct Buffer<N: Int, Element: Type>
+{
+    storage: Array<N, Element>
+}
 ```
 
-Each generic parameter introduces a name that may be used as a type within the scope of the declaration.
+Each generic parameter is a typed compile-time binding. The syntax `Name: Type`
+introduces a type parameter, while `N: Int` introduces an integer-valued
+parameter. A later parameter's type may refer to earlier generic parameters.
 
-> Note:
->
-> Generic parameters are not limited to type parameters.
-> Lace may support value parameters and other kinds of generic parameters in the future, though the details are still being refined.
+The annotation may be omitted for a type parameter: `<T>` is sugar for
+`<T: Type>`. When the expression after `:` resolves to an interface rather than
+a type, the binder is also conformance sugar. Thus `<T: Printable>` means
+`<T: Type> where T: Printable`. The shorthand is accepted because it is common
+and readable even though `:` also introduces the declared type in `<N: Int>`.
+Name resolution of the expression after `:` determines which meaning applies.
 
 ### Where Clauses
 
 A `where` clause may follow a generic parameter clause to impose additional constraints on generic parameters:
 
 ```
-func sort<N, T>(items: Array<N, T>) -> Array<N, T>
+func sort<N: Int, T: Type>(items: Array<N, T>) -> Array<N, T>
     where T: Comparable
 {
     ...
@@ -975,10 +988,10 @@ A `where` clause consists of the keyword `where` followed by a comma-separated l
 
 ### Constraints
 
-A *constraint* restricts the types that may be substituted for a generic parameter.
+A *constraint* restricts the compile-time values that may be substituted for a generic parameter.
 The following forms of constraint are anticipated:
 
-* **Conformance constraints** require that a parameter conform to an interface: `T: Comparable`.
+* **Conformance constraints** require that the type denoted by a parameter conform to an interface: `T: Comparable`.
 * **Same-type constraints** require that two types be identical: `T == U` or `T.Element == Int`.
 
 The full set of supported constraint forms is still being refined.

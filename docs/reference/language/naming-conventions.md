@@ -98,7 +98,7 @@ Generic value parameters, associated constants, and values derived from them fol
 Single-character names are acceptable for generic value parameters when the scope is narrow:
 
 ```
-constant<N> IDENTITY_MATRIX: Matrix<N, N> = ...
+constant<N: Int> IDENTITY_MATRIX: Matrix<N, N> = ...
 ```
 
 The built-in literals `true`, `false`, and `null` are syntax, not named constants, and are not subject to naming conventions.

@@ -2,7 +2,11 @@ Types and Values
 ================
 
 Lace is a statically typed language.
-Every expression in Lace has a type that is determined at compile time, and the compiler guarantees that the value produced by evaluating that expression at runtime is an instance of that type.
+Every expression in Lace has a type that is determined during semantic checking.
+Depending on its context and form, an expression may denote a compile-time term
+or a computation that must be evaluated at runtime. Whenever an expression is
+evaluated at runtime, the compiler guarantees that the resulting value is an
+instance of the expression's type.
 
 Values also have types---a value's type is an intrinsic property of the value itself---but the work of the type system is primarily about reasoning over expressions, declarations, and other compile-time constructs, so that the types of values at runtime are known before the program ever executes.
 
@@ -13,7 +17,12 @@ Guiding Principles
 
 * **Value semantics by default.** All types in Lace have value semantics unless explicitly indicated otherwise. Assigning a value to a new variable, passing it to a function, or returning it from a function produces a logically independent copy. This eliminates a large class of aliasing bugs.
 
-* **No implicit conversions.** Lace does not perform implicit type conversions. All conversions between types must be explicit.
+* **Bounded implicit conversions.** Lace permits implicit conversion only when
+  the source-to-destination relationship is unambiguous and can be represented
+  by a conversion witness. A single coercion applies at most one user-defined
+  conversion. The standard prelude reserves implicit edges for relationships
+  whose meaning is predictable from the source and destination; conversions
+  that require the programmer to choose a policy remain explicit.
 
 * **Type inference.** Lace infers types in many contexts (local variable bindings, closure parameters, generic arguments) but requires explicit type annotations on function signatures, struct fields, and other public interfaces.
 
@@ -40,37 +49,92 @@ Some Lace values corresponding to the abstract examples above:
 Note that the last example is itself a type---the tuple type of pairs of integers.
 This is because types are values in Lace.
 
+### Evaluation Categories
+
+Lace uses one expression language for terms at every meta-level, but not every
+term is suitable for every evaluation context. The language distinguishes three
+nested categories:
+
+* A **concrete value** denotes one fully known canonical value, such as `123`,
+  `"hello"`, `Int`, or a fully specialized type such as `Array<3, Int>`.
+* A **compile-time term** may be used where compilation requires a value but
+  need not denote a single concrete value in isolation. Inside a declaration
+  parameterized by `N: Int`, for example, `N` and `N + 1` are symbolic
+  compile-time terms. Types used in declarations and arguments supplied to
+  generic parameters must be compile-time terms.
+* An **arbitrary term** is an unrestricted typed computation. It may depend on runtime
+  inputs or effects and therefore cannot necessarily be used as a generic
+  argument or type.
+
+Every concrete value can be represented as a compile-time term, and every
+compile-time term can be represented as an arbitrary term. The reverse operations
+are checks: an arbitrary term is usable at compile time only if it belongs to the
+compile-time language, and a compile-time term has a concrete value only
+when evaluation determines that value uniquely.
+
+The compile-time language includes concrete values; references to generic
+parameters, constants, and aliases; generic specializations whose arguments are
+compile-time terms; and calls or primitive operations that this reference or the
+standard prelude explicitly designates as compile-time evaluable. This boundary
+is distinct from the concrete-value boundary: generic code must be able to
+represent symbolic terms involving its generic parameters without pretending
+those terms are runtime computations or already-known constants. A compiler may
+support additional forms only when their compile-time behavior is specified as
+part of the language or its standard environment.
+
+Definitional equality of compile-time terms is decided by normalizing them
+through evaluation and then comparing their resulting structure. The normalizer
+may reduce constants and substitutions without proving arbitrary algebraic
+identities. Thus `3 + 1` can normalize to the same value as `4`, while `N + 1`
+need not normalize to the same term as `1 + N` merely because addition is
+commutative.
+
 Types
 -----
 
 Through a mathematical lens, a type can be thought of as a set of values: a value is an *instance* of a type if it is a member of the corresponding set.
 
 Types are themselves values, which means they also have types.
-In order for this self-referential structure to remain logically sound, Lace divides values into a tower of *universes* at distinct *levels*:
+In order for this self-referential structure to remain logically sound, Lace
+stratifies values by *meta-level* and provides a tower of *universe* types.
 
-* **Level 0** contains ordinary values---the `Int` value `5`, the `String` value `"hello"`, the `Bool` value `true`, and so on.
-* **Level 1** contains the types of ordinary values---what one would normally think of as "types," including `Int`, `String`, `Bool`, `Array<3, Int>`, and user-defined types.
-* **Level 2** contains `Type`, which is the type of ordinary types.
+* **Meta-level 0** contains ordinary values---the `Int` value `5`, the `String`
+  value `"hello"`, the `Bool` value `true`, and so on.
+* **Meta-level 1** contains the types of ordinary values---what one would
+  normally think of as "types," including `Int`, `String`, `Bool`,
+  `Array<3, Int>`, and user-defined types.
+* **Meta-level 2** contains types that classify meta-level-1 values, including
+  `Type` and `Universe(1)`.
 
-In general, if a value belongs to universe level *N*, its type belongs to universe level *N + 1*.
+`Universe(N)` classifies values at meta-level *N* or lower, and its own type is
+`Universe(N + 1)`. `Universe(N)` is specification notation for this indefinitely
+extensible tower and has no Lace surface syntax. An implementation need only
+materialize the finite prefix a program uses.
+
+`Type` is the built-in type whose instances are ordinary types. It is a proper
+subtype of `Universe(1)`, not another spelling for that universe. Consequently,
+both `Int : Type` and `Int : Universe(1)` hold. The value `Type` is itself at
+meta-level 2, and its most specific type is `Universe(2)`. This arrangement
+avoids the inconsistent equation `Type : Type` while reserving room for other
+built-in classifiers at the same meta-level.
 
 ### Terminology
 
 Throughout this reference, the following conventions apply:
 
-* **value** --- on its own, may refer to a value at any universe level.
-* **ordinary value** --- a level-0 value (e.g., the `Int` `5`, the `String` `"hello"`).
-* **type** --- on its own, may refer to any type (level 1 or above).
-* **ordinary type** --- a level-1 value whose type is `Type` (e.g., `Int`, `String`, `Array<3, Float>`).
-* **kind** --- a level-2 type, including `Type` itself.
+* **value** --- on its own, may refer to a value at any meta-level.
+* **ordinary value** --- a meta-level-0 value (e.g., the `Int` `5`, the `String` `"hello"`).
+* **type** --- on its own, may refer to any type (meta-level 1 or above).
+* **ordinary type** --- a meta-level-1 value that is an instance of `Type` (e.g., `Int`, `String`, `Array<3, Float>`).
+* **kind** --- a meta-level-2 type, including `Type` itself.
 
 Where the meaning is clear from context, the unqualified terms "value" and "type" may be used informally to mean "ordinary value" and "ordinary type," respectively.
 
 > Note:
 >
 > For the vast majority of Lace programs, the universe-level machinery is invisible.
-> Programmers work with ordinary values (level 0) and ordinary types (level 1) without needing to think about levels.
-> The tower of universes matters primarily at the boundaries of the type system's expressiveness---for example, when writing highly generic code that needs to abstract over types themselves.
+> Programmers work with ordinary values (meta-level 0) and ordinary types (meta-level 1) without needing to think about levels.
+> The universe tower matters primarily at the boundaries of the type system's expressiveness---for example, when writing highly generic code that needs to abstract over types themselves.
 
 Fundamental Types
 -----------------
@@ -529,13 +593,20 @@ An `interface` declaration defines a set of requirements (function signatures, a
 A type conforms to an interface through an explicit `implement` declaration.
 All declarations inside an `implement` block---whether a plain implementation or a conformance implementation---are visible for lookup on the type (see [Implementation Declarations](./declarations.md#implementation-declarations)).
 
-An interface is a value at universe level 1---the same level as ordinary types---but it is *not* itself an ordinary type.
+An interface is a value at meta-level 1---the same level as ordinary types---but it is *not* itself an ordinary type.
 Rather than being a set of ordinary values, an interface describes a set of *requirements* that ordinary types may satisfy.
 The meaningful relationship is *conformance*: the proposition that an ordinary type satisfies an interface's requirements.
-When such a proposition holds, it is backed by a *conformance witness*---an ordinary value (level 0) that provides concrete implementations of the interface's requirements for that type.
+When such a proposition holds, it is backed by a *conformance witness*---an ordinary value (meta-level 0) that provides concrete implementations of the interface's requirements for that type.
 Operationally, a conformance witness can be thought of as a struct of function pointers.
 
 The constraint syntax `T : Printable` in a generic parameter list is shorthand for requiring that a conformance witness exists for `T` with respect to `Printable`.
+
+An unnamed `implement Printable for Point` declaration introduces a witness that
+is eligible for automatic conformance resolution. When checking a constraint,
+the compiler gathers the unnamed witnesses visible at that use site and must
+find a unique applicable witness. Finding none leaves the constraint
+unsatisfied; finding more than one is an ambiguity. Source order is never a
+tie-breaker.
 
 Because an interface is not an ordinary type, using an interface name in a position where an ordinary type is expected (e.g., as a parameter type) is an error:
 
@@ -574,7 +645,10 @@ Because the concrete type is erased, only the operations declared by the interfa
 
 ### `some` Types
 
-A `some` type represents a single, specific ordinary type that conforms to the named interface, but whose identity is not revealed to the caller or the surrounding context.
+A `some` type hides the identity of an ordinary type that conforms to the named
+interface. The quantification, and therefore which context chooses and knows
+that hidden type, depends on whether `some` appears in a parameter or result
+position.
 
 When used as a **parameter type**, `some` is shorthand for universal quantification---the function accepts any conforming type, and each call site may provide a different concrete type:
 
@@ -623,7 +697,13 @@ Generics
 --------
 
 Many types and functions in Lace can be parameterized with generic parameters.
-When a generic parameter is used as a type, the set of operations available on values of that type is determined by the constraints placed on the parameter.
+Every generic parameter is a typed compile-time binding. A type parameter is not
+a separate category of parameter; it is a generic parameter whose declared type
+is `Type`. Other parameters may have types such as `Int`, allowing both type and
+value arguments to use the same generic mechanism.
+
+When a generic parameter has type `Type`, the set of operations available on
+values of that type is determined by the constraints placed on the parameter.
 
 ```
 func max<T: Comparable>(a: T, b: T) -> T
@@ -633,6 +713,7 @@ func max<T: Comparable>(a: T, b: T) -> T
 ```
 
 Here `T` is a generic parameter constrained to conform to the `Comparable` interface, so the `>=` operator is available.
+The binder is shorthand for `<T: Type> where T: Comparable`.
 
 Internally, the compiler represents the type of a generic declaration as a *generic type*---a form of dependent function type where the parameters are given inside `<>` rather than `()`, and where the types of later parameters (and the result) may reference earlier generic parameters.
 For example, the type of `max` above could be written in pseudo-notation as:
@@ -665,6 +746,56 @@ There is no general structural subtyping. Lace does not have class-based inherit
 > Note:
 >
 > The subtyping rules, particularly around records and optionals, will be specified more precisely as the type system is finalized.
+
+Implicit Convertibility
+-----------------------
+
+Type identity, true subtyping, implicit convertibility, and interface
+conformance are distinct relations in Lace:
+
+* Identity says that two type terms denote the same type.
+* True subtyping says that a value can be used through the destination type's
+  representation and operations without running a conversion function.
+* Implicit convertibility says that a value can be transformed to the
+  destination type by applying conversion evidence.
+* Interface conformance supplies a witness that a type satisfies an interface;
+  an interface is not thereby a supertype of the conforming type.
+
+Identity and subtype evidence can satisfy a context that asks whether one type
+is convertible to another, but the underlying relation remains visible in the
+semantics. In particular, a user-defined conversion is an operation, not a
+subtyping assertion.
+
+The standard prelude defines the conversion interface as follows:
+
+```
+interface ImplicitlyConvertibleTo<Destination: Type>
+{
+    func convert_implicitly(this) -> Destination
+}
+```
+
+An unnamed conformance of a source type to a specialization of this
+interface---written with the ordinary header
+`implement ImplicitlyConvertibleTo<Destination> for Source`---declares a
+user-defined conversion edge and supplies `convert_implicitly` as the operation
+that realizes it. A conversion may be used implicitly in assignments,
+arguments, returns, type ascriptions, and other contexts that check a term
+against an expected type.
+
+A single coercion may use identity and built-in subtype or conversion steps, but
+it applies at most one user-defined conversion edge. The compiler does not chain
+two user-defined conversions merely because `A` converts to `B` and `B` converts
+to `C`; code that needs that composition must make an intermediate conversion
+explicit or declare a direct conversion from `A` to `C`.
+
+Visible user-declared conversion edges must form a directed acyclic graph.
+Whenever the compiler can prove that a declaration creates a cycle, it reports
+the declarations as an error. Generic and conditional conversions may prevent a
+complete global check, so the compiler must also reject a cycle discovered
+during conversion resolution. A future diagnostic may identify a multi-edge
+path when no admissible direct conversion exists, helping library authors find a
+missing direct declaration without silently accepting the chain.
 
 Reference Types
 ---------------
