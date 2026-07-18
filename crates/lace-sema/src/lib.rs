@@ -3,7 +3,19 @@
     reason = "HIR and ID are repository-wide spellings for compiler acronyms."
 )]
 
-use std::collections::HashMap;
+mod declarations;
+mod identity;
+
+pub use declarations::{
+    BuiltinTypeDeclContent, DeclBinding, DeclContent, DeclContentKind, DeclOrigin, DeclRef,
+    DeclarationIndex, FunctionDeclContent, GenericDeclContent, IndexedSyntax, IndexedSyntaxKind,
+    LookupCandidate, NameLookup, OverloadSet, Scope, SourceSyntaxOrigin, SubstitutionEnvironment,
+};
+pub use identity::{
+    DeclBindingID, DeclContentID, ScopeID, SemanticProgramID, SubstitutionEnvironmentID, SyntaxID,
+};
+
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt::{self, Write};
 
@@ -13,27 +25,24 @@ use lace_diagnostics::{
 use lace_source::Span;
 use lace_syntax::{
     BlockSyntax, DeclarationSyntax, ExpressionSyntax, FunctionDeclarationSyntax,
-    IdentifierExpressionSyntax, ModuleSyntax, NamedTypeSyntax, ParameterSyntax,
-    ParsedDeclarationScrapReference, ParsedStatementScrapReference, ReturnStatementSyntax,
-    ScrapReferenceStatementSyntax, ScrapReferenceSyntax, StatementSequenceSyntax, StatementSyntax,
+    IdentifierExpressionSyntax, ModuleSyntax, NamedTypeSyntax, ParsedDeclarationScrapReference,
+    ParsedStatementScrapReference, ReturnStatementSyntax, ScrapReferenceStatementSyntax,
+    ScrapReferenceSyntax, StatementSequenceSyntax, StatementSyntax,
 };
 
-/// Converts a parsed module into HIR after the first semantic checks.
+/// Checks one parsed module and returns HIR with its declaration-identity owner.
 ///
 /// The first semantic slice supports direct function declarations with explicit
 /// `-> Int32` return types and `return 0` style function bodies. Literate scrap
 /// references should be resolved and parsed by a higher layer before this API is
 /// asked to check their contents.
-pub fn check_module(module: &ModuleSyntax) -> Result<HIRModule, SemanticError> {
+pub fn check_module(module: &ModuleSyntax) -> Result<CheckedProgram, SemanticError> {
     let input = ModuleSyntaxInput::new(0, module);
-    let mut modules = check_modules_with_scraps(&[input], &[], &[])?;
 
-    Ok(modules
-        .pop()
-        .expect("checking one module should produce one HIR module"))
+    check_modules_with_scraps(&[input], &[], &[])
 }
 
-/// Converts a parsed module into HIR using already-parsed literate scrap bodies.
+/// Checks one parsed module and its already-parsed literate scrap bodies.
 ///
 /// `module_code_block_index` and the code-block indexes inside the parsed scrap
 /// references are local to one source document. This mirrors the resolver's
@@ -44,31 +53,59 @@ pub fn check_module_with_scraps(
     module: &ModuleSyntax,
     declaration_scrap_references: &[ParsedDeclarationScrapReference],
     statement_scrap_references: &[ParsedStatementScrapReference],
-) -> Result<HIRModule, SemanticError> {
+) -> Result<CheckedProgram, SemanticError> {
     let input = ModuleSyntaxInput::new(module_code_block_index, module);
-    let mut modules = check_modules_with_scraps(
+
+    check_modules_with_scraps(
         &[input],
         declaration_scrap_references,
         statement_scrap_references,
-    )?;
-
-    Ok(modules
-        .pop()
-        .expect("checking one module should produce one HIR module"))
+    )
 }
 
-/// Converts parsed modules from one source-document scope into HIR.
+/// Checks parsed module chunks from one input-local semantic scope.
 ///
-/// Function names are bound across all supplied module chunks and declaration
-/// scrap definitions, matching the first-slice module-scope duplicate-name
-/// rule.
+/// Declarations are indexed across all supplied module chunks and declaration
+/// scrap definitions before any body is checked.  Same-name declarations form
+/// structured candidate sets; canonical same-signature redeclarations are
+/// diagnosed after their signatures are known.
 pub fn check_modules_with_scraps(
     modules: &[ModuleSyntaxInput<'_>],
     declaration_scrap_references: &[ParsedDeclarationScrapReference],
     statement_scrap_references: &[ParsedStatementScrapReference],
-) -> Result<Vec<HIRModule>, SemanticError> {
+) -> Result<CheckedProgram, SemanticError> {
     SemanticChecker::new(declaration_scrap_references, statement_scrap_references)
         .check_modules(modules)
+}
+
+/// Successful semantic output and the identity tables that give its HIR meaning.
+///
+/// The current driver creates one checked program for each explicit compile
+/// input because those inputs are checked independently today.  That is a
+/// pipeline boundary, not a claim that a future Lace module must occupy one
+/// file: this owner already accepts multiple module chunks sharing one
+/// unordered declaration scope.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckedProgram {
+    declarations: DeclarationIndex,
+    modules: Vec<HIRModule>,
+}
+
+impl CheckedProgram {
+    /// Returns the program-owned declaration inventory.
+    pub fn declarations(&self) -> &DeclarationIndex {
+        &self.declarations
+    }
+
+    /// Returns the unordered declaration scope shared by the program's chunks.
+    pub fn module_scope(&self) -> ScopeID {
+        self.declarations.module_scope()
+    }
+
+    /// Returns checked HIR modules in source chunk order.
+    pub fn modules(&self) -> &[HIRModule] {
+        &self.modules
+    }
 }
 
 /// Formats one HIR module as a simple debug tree.
@@ -77,6 +114,11 @@ pub fn check_modules_with_scraps(
 /// interchange format.
 pub fn dump_hir_module(module: &HIRModule) -> String {
     dump_hir_modules(std::slice::from_ref(module))
+}
+
+/// Formats every HIR module owned by one checked program.
+pub fn dump_hir_program(program: &CheckedProgram) -> String {
+    dump_hir_modules(program.modules())
 }
 
 /// Formats HIR modules as a simple debug tree.
@@ -169,6 +211,7 @@ impl HIRModule {
 /// HIR for a function declaration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRFunction {
+    declaration_content: DeclContentID,
     span: Span,
     name: String,
     name_span: Span,
@@ -178,6 +221,11 @@ pub struct HIRFunction {
 }
 
 impl HIRFunction {
+    /// Returns the indexed function-content identity defined by this HIR node.
+    pub fn declaration_content(&self) -> DeclContentID {
+        self.declaration_content
+    }
+
     /// Returns the source span covered by this function declaration.
     pub fn span(&self) -> Span {
         self.span
@@ -434,20 +482,53 @@ impl fmt::Display for SemanticError {
 
 impl Error for SemanticError {}
 
-struct SemanticChecker<'scraps> {
-    function_names: HashMap<String, Span>,
-    diagnostics: Vec<Diagnostic>,
-    declaration_scrap_references: &'scraps [ParsedDeclarationScrapReference],
-    statement_scrap_references: &'scraps [ParsedStatementScrapReference],
+#[derive(Clone, Copy)]
+struct IndexedFunction<'syntax> {
+    content: DeclContentID,
+    code_block_index: usize,
+    output_module_index: usize,
+    syntax: &'syntax FunctionDeclarationSyntax,
 }
 
-impl<'scraps> SemanticChecker<'scraps> {
+/// The canonical callable information available before any function body is checked.
+///
+/// Internal parameter names are deliberately absent.  Result information is
+/// present because Lace permits the expected result type to distinguish
+/// overloads.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CanonicalCallableSignature {
+    parameter_types: Vec<TypeID>,
+    return_type: TypeID,
+}
+
+impl CanonicalCallableSignature {
+    fn contains_error(&self) -> bool {
+        self.return_type == TypeID::ERROR || self.parameter_types.contains(&TypeID::ERROR)
+    }
+}
+
+struct SemanticChecker<'syntax> {
+    declarations: DeclarationIndex,
+    indexed_functions: Vec<IndexedFunction<'syntax>>,
+    indexed_function_spans: HashSet<Span>,
+    function_signatures: HashMap<DeclContentID, CanonicalCallableSignature>,
+    duplicate_functions: HashSet<DeclContentID>,
+    diagnostics: Vec<Diagnostic>,
+    declaration_scrap_references: &'syntax [ParsedDeclarationScrapReference],
+    statement_scrap_references: &'syntax [ParsedStatementScrapReference],
+}
+
+impl<'syntax> SemanticChecker<'syntax> {
     fn new(
-        declaration_scrap_references: &'scraps [ParsedDeclarationScrapReference],
-        statement_scrap_references: &'scraps [ParsedStatementScrapReference],
+        declaration_scrap_references: &'syntax [ParsedDeclarationScrapReference],
+        statement_scrap_references: &'syntax [ParsedStatementScrapReference],
     ) -> Self {
         Self {
-            function_names: HashMap::new(),
+            declarations: DeclarationIndex::new(),
+            indexed_functions: Vec::new(),
+            indexed_function_spans: HashSet::new(),
+            function_signatures: HashMap::new(),
+            duplicate_functions: HashSet::new(),
             diagnostics: Vec::new(),
             declaration_scrap_references,
             statement_scrap_references,
@@ -456,55 +537,203 @@ impl<'scraps> SemanticChecker<'scraps> {
 
     fn check_modules(
         mut self,
-        modules: &[ModuleSyntaxInput<'_>],
-    ) -> Result<Vec<HIRModule>, SemanticError> {
-        let mut hir_modules = Vec::with_capacity(modules.len());
+        modules: &[ModuleSyntaxInput<'syntax>],
+    ) -> Result<CheckedProgram, SemanticError> {
+        let mut hir_modules = modules
+            .iter()
+            .map(|module| HIRModule {
+                span: module.module().span(),
+                functions: Vec::new(),
+            })
+            .collect::<Vec<_>>();
 
-        for module in modules {
-            let mut functions = Vec::new();
-
-            self.check_declarations(
+        for (output_module_index, module) in modules.iter().enumerate() {
+            self.index_declarations(
+                output_module_index,
                 module.code_block_index(),
                 module.module().declarations(),
-                &mut functions,
             );
-            hir_modules.push(HIRModule {
-                span: module.module().span(),
-                functions,
-            });
+        }
+
+        self.check_all_function_signatures();
+        self.diagnose_duplicate_function_signatures();
+
+        for function_index in 0..self.indexed_functions.len() {
+            let indexed_function = self.indexed_functions[function_index];
+
+            if self.duplicate_functions.contains(&indexed_function.content) {
+                continue;
+            }
+
+            if let Some(function) = self.check_function(indexed_function) {
+                hir_modules[indexed_function.output_module_index]
+                    .functions
+                    .push(function);
+            }
         }
 
         self.finish(hir_modules)
     }
 
-    fn check_declarations(
+    fn index_declarations(
         &mut self,
+        output_module_index: usize,
         code_block_index: usize,
-        declarations: &[DeclarationSyntax],
-        functions: &mut Vec<HIRFunction>,
+        declarations: &'syntax [DeclarationSyntax],
     ) {
         for declaration in declarations {
             match declaration {
                 DeclarationSyntax::Function(function) => {
-                    let is_duplicate = self.record_function_name(function);
-                    let checked_function = self.check_function(code_block_index, function);
-
-                    if !is_duplicate {
-                        if let Some(checked_function) = checked_function {
-                            functions.push(checked_function);
-                        }
-                    }
+                    self.index_function(output_module_index, code_block_index, function);
                 }
                 DeclarationSyntax::ScrapReference(reference) => {
-                    self.check_declaration_scrap_reference(code_block_index, reference, functions);
+                    self.index_declaration_scrap_reference(
+                        output_module_index,
+                        code_block_index,
+                        reference,
+                    );
                 }
             }
         }
     }
 
-    fn finish<T>(self, value: T) -> Result<T, SemanticError> {
+    fn index_function(
+        &mut self,
+        output_module_index: usize,
+        code_block_index: usize,
+        function: &'syntax FunctionDeclarationSyntax,
+    ) {
+        // A declaration scrap definition may be reached through more than one
+        // presentation reference.  Its source span identifies the one syntax
+        // occurrence within this compiler request, so it receives one semantic
+        // binding no matter how many references expose it.
+        if !self.indexed_function_spans.insert(function.span()) {
+            return;
+        }
+
+        let (_, _, content) = self.declarations.index_function(code_block_index, function);
+        self.indexed_functions.push(IndexedFunction {
+            content,
+            code_block_index,
+            output_module_index,
+            syntax: function,
+        });
+    }
+
+    fn index_declaration_scrap_reference(
+        &mut self,
+        output_module_index: usize,
+        code_block_index: usize,
+        reference: &ScrapReferenceSyntax,
+    ) {
+        let Some(parsed_reference) =
+            self.parsed_declaration_scrap_reference(code_block_index, reference)
+        else {
+            self.diagnostics.push(Diagnostic::new(
+                Severity::Error,
+                format!(
+                    "unresolved declaration scrap reference `{}`",
+                    reference.raw_name()
+                ),
+                Label::new(
+                    reference.span(),
+                    "semantic analysis needs parsed declaration definitions",
+                ),
+            ));
+
+            return;
+        };
+
+        // Copy the small slice of references, not the syntax trees themselves,
+        // so mutable indexing can proceed without assigning identity from Rust
+        // addresses or cloned CST nodes.
+        let definition_modules = parsed_reference
+            .definition_modules()
+            .iter()
+            .map(|definition| (definition.code_block_index(), definition.body()))
+            .collect::<Vec<_>>();
+
+        for (definition_code_block_index, definition_module) in definition_modules {
+            self.index_declarations(
+                output_module_index,
+                definition_code_block_index,
+                definition_module.declarations(),
+            );
+        }
+    }
+
+    fn check_all_function_signatures(&mut self) {
+        for function_index in 0..self.indexed_functions.len() {
+            let function = self.indexed_functions[function_index];
+            let signature = self.check_function_signature(function.syntax);
+            self.function_signatures.insert(function.content, signature);
+        }
+    }
+
+    fn check_function_signature(
+        &mut self,
+        function: &FunctionDeclarationSyntax,
+    ) -> CanonicalCallableSignature {
+        let parameter_types = function
+            .parameters()
+            .parameters()
+            .iter()
+            .map(|parameter| self.resolve_named_type(parameter.type_name()))
+            .collect();
+        let return_type = if let Some(return_type_clause) = function.return_type() {
+            self.resolve_named_type(return_type_clause.type_name())
+        } else {
+            self.diagnose_missing_return_type(function);
+            TypeID::ERROR
+        };
+
+        CanonicalCallableSignature {
+            parameter_types,
+            return_type,
+        }
+    }
+
+    fn diagnose_duplicate_function_signatures(&mut self) {
+        let mut prior_functions = HashMap::<String, Vec<(CanonicalCallableSignature, Span)>>::new();
+
+        for function in &self.indexed_functions {
+            let signature = self.function_signatures[&function.content].clone();
+
+            if signature.contains_error() {
+                continue;
+            }
+
+            let name = function.syntax.name().text();
+            let same_name = prior_functions.entry(name.to_owned()).or_default();
+
+            if let Some((_, previous_span)) = same_name
+                .iter()
+                .find(|(previous_signature, _)| *previous_signature == signature)
+            {
+                self.diagnostics.push(
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!("duplicate declaration `{name}`"),
+                        Label::new(
+                            function.syntax.name().span(),
+                            "callable signature is already declared in this scope",
+                        ),
+                    )
+                    .with_secondary_label(Label::new(*previous_span, "first declared here")),
+                );
+                self.duplicate_functions.insert(function.content);
+            } else {
+                same_name.push((signature, function.syntax.name().span()));
+            }
+        }
+    }
+
+    fn finish(self, modules: Vec<HIRModule>) -> Result<CheckedProgram, SemanticError> {
         if self.diagnostics.is_empty() {
-            Ok(value)
+            Ok(CheckedProgram {
+                declarations: self.declarations,
+                modules,
+            })
         } else {
             Err(SemanticError {
                 diagnostics: self.diagnostics,
@@ -512,84 +741,53 @@ impl<'scraps> SemanticChecker<'scraps> {
         }
     }
 
-    fn record_function_name(&mut self, function: &FunctionDeclarationSyntax) -> bool {
-        let name = function.name().text();
-
-        if let Some(previous_span) = self.function_names.get(name).copied() {
-            self.diagnostics.push(
-                Diagnostic::new(
-                    Severity::Error,
-                    format!("duplicate function `{name}`"),
-                    Label::new(function.name().span(), "duplicate function name"),
-                )
-                .with_secondary_label(Label::new(previous_span, "first declared here")),
-            );
-
-            true
-        } else {
-            self.function_names
-                .insert(name.to_owned(), function.name().span());
-
-            false
-        }
-    }
-
-    fn check_function(
-        &mut self,
-        code_block_index: usize,
-        function: &FunctionDeclarationSyntax,
-    ) -> Option<HIRFunction> {
-        let return_type_clause = function.return_type();
-
-        if return_type_clause.is_none() {
-            self.diagnose_missing_return_type(function);
-        }
-
-        let parameters = self.check_parameters(function.parameters().parameters());
-        let return_type = if let Some(return_type_clause) = return_type_clause {
-            self.resolve_named_type(return_type_clause.type_name())
-        } else {
-            TypeID::ERROR
-        };
-
-        let body = self.check_block(code_block_index, function.body(), return_type)?;
+    fn check_function(&mut self, indexed: IndexedFunction<'syntax>) -> Option<HIRFunction> {
+        let function = indexed.syntax;
+        let signature = self.function_signatures[&indexed.content].clone();
+        let parameters = function
+            .parameters()
+            .parameters()
+            .iter()
+            .zip(signature.parameter_types.iter().copied())
+            .map(|(parameter, type_id)| HIRParameter {
+                span: parameter.span(),
+                name: parameter.name().text().to_owned(),
+                name_span: parameter.name().span(),
+                type_id,
+            })
+            .collect();
+        let body = self.check_block(
+            indexed.code_block_index,
+            function.body(),
+            signature.return_type,
+        )?;
 
         Some(HIRFunction {
+            declaration_content: indexed.content,
             span: function.span(),
             name: function.name().text().to_owned(),
             name_span: function.name().span(),
             parameters,
-            return_type,
+            return_type: signature.return_type,
             body,
         })
-    }
-
-    fn check_parameters(&mut self, parameters: &[ParameterSyntax]) -> Vec<HIRParameter> {
-        let mut checked_parameters = Vec::with_capacity(parameters.len());
-
-        for parameter in parameters {
-            checked_parameters.push(self.check_parameter(parameter));
-        }
-
-        checked_parameters
-    }
-
-    fn check_parameter(&mut self, parameter: &ParameterSyntax) -> HIRParameter {
-        let type_id = self.resolve_named_type(parameter.type_name());
-
-        HIRParameter {
-            span: parameter.span(),
-            name: parameter.name().text().to_owned(),
-            name_span: parameter.name().span(),
-            type_id,
-        }
     }
 
     fn resolve_named_type(&mut self, named_type: &NamedTypeSyntax) -> TypeID {
         let type_name = named_type.name().text();
 
-        if type_name == "Int32" {
-            return TypeID::INT32;
+        if let NameLookup::Unique(candidate) = self
+            .declarations
+            .lookup(self.declarations.module_scope(), type_name)
+        {
+            let content = self
+                .declarations
+                .content(candidate.declaration().content())
+                .expect("lookup candidates should refer to indexed declaration content");
+
+            if let DeclContentKind::BuiltinType(builtin_type) = content.kind() {
+                return builtin_type.type_id();
+            }
         }
 
         self.diagnostics.push(Diagnostic::new(
@@ -680,41 +878,6 @@ impl<'scraps> SemanticChecker<'scraps> {
         }
     }
 
-    fn check_declaration_scrap_reference(
-        &mut self,
-        code_block_index: usize,
-        reference: &ScrapReferenceSyntax,
-        functions: &mut Vec<HIRFunction>,
-    ) {
-        let Some(parsed_reference) =
-            self.parsed_declaration_scrap_reference(code_block_index, reference)
-        else {
-            self.diagnostics.push(Diagnostic::new(
-                Severity::Error,
-                format!(
-                    "unresolved declaration scrap reference `{}`",
-                    reference.raw_name()
-                ),
-                Label::new(
-                    reference.span(),
-                    "semantic analysis needs parsed declaration definitions",
-                ),
-            ));
-
-            return;
-        };
-
-        let definition_modules = parsed_reference.definition_modules().to_vec();
-
-        for definition in definition_modules {
-            self.check_declarations(
-                definition.code_block_index(),
-                definition.body().declarations(),
-                functions,
-            );
-        }
-    }
-
     fn check_statement_scrap_reference(
         &mut self,
         code_block_index: usize,
@@ -767,7 +930,7 @@ impl<'scraps> SemanticChecker<'scraps> {
         &self,
         code_block_index: usize,
         reference: &ScrapReferenceSyntax,
-    ) -> Option<&ParsedDeclarationScrapReference> {
+    ) -> Option<&'syntax ParsedDeclarationScrapReference> {
         self.declaration_scrap_references
             .iter()
             .find(|parsed_reference| {
@@ -781,7 +944,7 @@ impl<'scraps> SemanticChecker<'scraps> {
         &self,
         code_block_index: usize,
         reference: &ScrapReferenceStatementSyntax,
-    ) -> Option<&ParsedStatementScrapReference> {
+    ) -> Option<&'syntax ParsedStatementScrapReference> {
         self.statement_scrap_references
             .iter()
             .find(|parsed_reference| {
@@ -1063,7 +1226,8 @@ mod tests {
     fn check_module_builds_hir_for_return_zero() {
         let module = parse_module("func main() -> Int32\n{\n    return 0\n}\n");
 
-        let hir_module = check_module(&module).expect("module should pass semantic analysis");
+        let checked = check_module(&module).expect("module should pass semantic analysis");
+        let hir_module = &checked.modules()[0];
 
         assert_eq!(hir_module.functions().len(), 1);
 
@@ -1094,8 +1258,8 @@ mod tests {
              }\n",
         );
 
-        let hir_module = check_module(&module).expect("module should pass semantic analysis");
-        let function = &hir_module.functions()[0];
+        let checked = check_module(&module).expect("module should pass semantic analysis");
+        let function = &checked.modules()[0].functions()[0];
 
         assert_eq!(function.parameters().len(), 1);
 
@@ -1125,7 +1289,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_duplicate_function_names() {
+    fn rejects_duplicate_function_signatures() {
         let module = parse_module(
             "func main() -> Int32\n\
              {\n\
@@ -1142,11 +1306,11 @@ mod tests {
         assert_eq!(error.diagnostics().len(), 1);
         assert_eq!(
             error.diagnostics()[0].message(),
-            "duplicate function `main`"
+            "duplicate declaration `main`"
         );
         assert_eq!(
             error.diagnostics()[0].primary().message(),
-            "duplicate function name"
+            "callable signature is already declared in this scope"
         );
         assert_eq!(
             error.diagnostics()[0].secondary_labels()[0].message(),
@@ -1356,10 +1520,10 @@ mod tests {
     #[test]
     fn dumps_direct_return_hir_tree() {
         let module = parse_module("func main() -> Int32\n{\n    return 0\n}\n");
-        let hir_module = check_module(&module).expect("module should pass semantic analysis");
+        let checked = check_module(&module).expect("module should pass semantic analysis");
 
         assert_eq!(
-            dump_hir_module(&hir_module),
+            dump_hir_program(&checked),
             "module\n  function main -> Int32\n    block\n      return\n        integer 0 : Int32\n"
         );
     }
@@ -1375,7 +1539,7 @@ mod tests {
              }\n",
         );
 
-        let hir_module = check_module_with_scraps(
+        let checked = check_module_with_scraps(
             0,
             &parsed.module,
             &parsed.declaration_scraps,
@@ -1383,8 +1547,18 @@ mod tests {
         )
         .expect("declaration scrap definitions should pass semantic analysis");
 
-        assert_eq!(hir_module.functions().len(), 1);
-        assert_eq!(hir_module.functions()[0].name(), "helper");
+        assert_eq!(checked.modules()[0].functions().len(), 1);
+        assert_eq!(checked.modules()[0].functions()[0].name(), "helper");
+        let NameLookup::Unique(candidate) = checked
+            .declarations()
+            .lookup(checked.module_scope(), "helper")
+        else {
+            panic!("the declaration scrap should contribute one indexed helper");
+        };
+        assert_eq!(
+            checked.modules()[0].functions()[0].declaration_content(),
+            candidate.declaration().content()
+        );
     }
 
     #[test]
@@ -1398,14 +1572,14 @@ mod tests {
                  return 0\n",
         );
 
-        let hir_module = check_module_with_scraps(
+        let checked = check_module_with_scraps(
             0,
             &parsed.module,
             &parsed.declaration_scraps,
             &parsed.statement_scraps,
         )
         .expect("statement scrap definitions should pass semantic analysis");
-        let function = &hir_module.functions()[0];
+        let function = &checked.modules()[0].functions()[0];
 
         assert_eq!(function.body().statements().len(), 1);
 
@@ -1439,7 +1613,7 @@ mod tests {
              <<program body>>=\n\
                  return 0\n",
         );
-        let hir_module = check_module_with_scraps(
+        let checked = check_module_with_scraps(
             0,
             &parsed.module,
             &parsed.declaration_scraps,
@@ -1448,7 +1622,7 @@ mod tests {
         .expect("statement scrap definitions should pass semantic analysis");
 
         assert_eq!(
-            dump_hir_module(&hir_module),
+            dump_hir_program(&checked),
             "module\n  function main -> Int32\n    block\n      statement scrap `program body`\n        definition body\n          block\n            return\n              integer 0 : Int32\n"
         );
     }

@@ -134,7 +134,7 @@ fn lowered_module(text: &str) -> lace_ir::LIRModule {
         .module_chunk()
         .unwrap_or(TokenRange::new(0, lexed_code_block.tokens().len()));
     let syntax_module = lace_syntax::parse_module_chunk(&lexed_code_block, module_chunk).unwrap();
-    let hir_module = check_module(&syntax_module).expect("source should check");
+    let checked = check_module(&syntax_module).expect("source should check");
 
-    lower_hir_module(&hir_module).expect("checked HIR should lower")
+    lower_hir_module(&checked.modules()[0]).expect("checked HIR should lower")
 }

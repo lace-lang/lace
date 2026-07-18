@@ -1,0 +1,15 @@
+// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+
+func choose(value: Int32) -> Int32
+{
+    return 0
+}
+
+func choose(value: Int32) -> Int32
+{
+    return 1
+}
+
+// CHECK: failed to check
+// CHECK: semantic analysis failed
+// CHECK: duplicate declaration `choose`

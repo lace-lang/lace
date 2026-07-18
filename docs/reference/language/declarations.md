@@ -113,6 +113,16 @@ func identity<T>(value: T) -> T
 }
 ```
 
+### Overload Sets and Redeclarations
+
+Several functions in one declaration scope may have the same name when their canonical callable signatures are distinct.
+Those declarations form an *overload set*: a use of the shared name denotes the set until the surrounding context provides enough evidence to select one declaration.
+If the available context does not establish a unique best declaration, the use is ambiguous and the compiler reports an error at that use.
+
+Two functions with the same name and the same canonical callable signature in one declaration scope are instead an invalid redeclaration, which the compiler diagnoses at the later declaration.
+The canonical signature describes the callable interface rather than incidental source details such as parameter-internal names.
+It includes any result information that can distinguish overloads when a call is checked against an expected result type, so this rule does not preclude contextual result overloading.
+
 ### The `this` Parameter
 
 Any parameter of a function may be named `this`.

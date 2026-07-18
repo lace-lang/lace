@@ -13,7 +13,7 @@ use lace_lex::{LexError, LexedCodeBlock};
 use lace_link::LinkError;
 use lace_literate::{CodeBlockChunks, DocumentCodeBlock, ResolvedScrapGraph, ScrapResolutionError};
 use lace_markdown::MarkdownParseError;
-use lace_sema::{HIRModule, ModuleSyntaxInput, SemanticError, TypeID};
+use lace_sema::{CheckedProgram, ModuleSyntaxInput, SemanticError, TypeID};
 use lace_source::{BytePosition, SourceID, SourceManager, Span};
 use lace_syntax::{
     DeclarationSyntax, ModuleSyntax, ParseError, ParsedDeclarationScrapReference,
@@ -50,7 +50,7 @@ pub struct CompileResult {
     parsed_module_chunks: Vec<ParsedModuleChunk>,
     parsed_declaration_scrap_references: Vec<ParsedInputDeclarationScrapReferences>,
     parsed_statement_scrap_references: Vec<ParsedInputStatementScrapReferences>,
-    checked_modules: Vec<HIRModule>,
+    checked_programs: Vec<CheckedProgram>,
     lowered_modules: Option<Vec<LIRModule>>,
     llvm_ir: Option<String>,
     object: Option<Vec<u8>>,
@@ -100,9 +100,13 @@ impl CompileResult {
         &self.parsed_statement_scrap_references
     }
 
-    /// Returns HIR modules checked during the compile pipeline.
-    pub fn checked_modules(&self) -> &[HIRModule] {
-        &self.checked_modules
+    /// Returns input-local semantic programs checked during the compile pipeline.
+    ///
+    /// Each program owns the declaration identities used by its HIR modules.
+    /// Keeping that association explicit prevents equal numeric handles from
+    /// separate compile inputs from being mistaken for one another.
+    pub fn checked_programs(&self) -> &[CheckedProgram] {
+        &self.checked_programs
     }
 
     /// Returns lowered LIR modules when the requested emit stage required lowering.
@@ -114,7 +118,10 @@ impl CompileResult {
     ///
     /// Modules are dumped in the compile-input order preserved by this result.
     pub fn hir_dump(&self) -> String {
-        lace_sema::dump_hir_modules(&self.checked_modules)
+        self.checked_programs
+            .iter()
+            .map(lace_sema::dump_hir_program)
+            .collect()
     }
 
     /// Formats lowered LIR modules as the textual `--emit lir` dump, when present.
@@ -761,14 +768,15 @@ where
         &resolved_scrap_graphs,
         &parsed_module_chunks,
     )?;
-    let checked_modules = check_parsed_modules(
+    let checked_programs = check_parsed_modules(
         &source_manager,
         &inputs,
         &parsed_module_chunks,
         &parsed_scrap_references,
     )?;
-    validate_executable_entry_point(emit, &checked_modules)?;
-    let lowered_modules = lower_checked_modules(&source_manager, &inputs, emit, &checked_modules)?;
+    validate_executable_entry_point(emit, &checked_programs)?;
+    let lowered_modules =
+        lower_checked_programs(&source_manager, &inputs, emit, &checked_programs)?;
     let llvm_ir = emit_llvm_ir(&source_manager, &inputs, emit, lowered_modules.as_deref())?;
     let object = emit_object_code(&source_manager, &inputs, emit, lowered_modules.as_deref())?;
     let executable_path = link_executable(emit, object.as_deref(), options.output_path())?;
@@ -786,7 +794,7 @@ where
         parsed_module_chunks,
         parsed_declaration_scrap_references: parsed_scrap_references.declarations,
         parsed_statement_scrap_references: parsed_scrap_references.statements,
-        checked_modules,
+        checked_programs,
         lowered_modules,
         llvm_ir,
         object,
@@ -1250,7 +1258,7 @@ fn check_parsed_modules(
     inputs: &[CompileInput],
     parsed_module_chunks: &[ParsedModuleChunk],
     parsed_scrap_references: &ParsedScrapReferenceGroups,
-) -> Result<Vec<HIRModule>, CompileError> {
+) -> Result<Vec<CheckedProgram>, CompileError> {
     debug_assert_eq!(
         inputs.len(),
         parsed_scrap_references.declarations.len(),
@@ -1262,7 +1270,7 @@ fn check_parsed_modules(
         "parsed statement scrap groups should match inputs"
     );
 
-    let mut checked_modules = Vec::new();
+    let mut checked_programs = Vec::with_capacity(inputs.len());
     let mut code_block_start = 0usize;
 
     for (input_index, input) in inputs.iter().enumerate() {
@@ -1281,25 +1289,25 @@ fn check_parsed_modules(
             })
             .collect::<Vec<_>>();
 
-        let mut input_modules = lace_sema::check_modules_with_scraps(
+        let input_program = lace_sema::check_modules_with_scraps(
             &module_inputs,
             parsed_scrap_references.declarations[input_index].references(),
             parsed_scrap_references.statements[input_index].references(),
         )
         .map_err(|source| semantic_compile_error(source_manager, input, source))?;
 
-        checked_modules.append(&mut input_modules);
+        checked_programs.push(input_program);
         code_block_start = code_block_end;
     }
 
-    Ok(checked_modules)
+    Ok(checked_programs)
 }
 
-fn lower_checked_modules(
+fn lower_checked_programs(
     source_manager: &SourceManager,
     inputs: &[CompileInput],
     emit: EmitKind,
-    checked_modules: &[HIRModule],
+    checked_programs: &[CheckedProgram],
 ) -> Result<Option<Vec<LIRModule>>, CompileError> {
     if !matches!(
         emit,
@@ -1308,8 +1316,13 @@ fn lower_checked_modules(
         return Ok(None);
     }
 
-    let lowered_modules = lace_ir::lower_hir_modules(checked_modules)
-        .map_err(|source| lowering_compile_error(source_manager, inputs, source))?;
+    let mut lowered_modules = Vec::new();
+
+    for program in checked_programs {
+        let mut program_modules = lace_ir::lower_hir_modules(program.modules())
+            .map_err(|source| lowering_compile_error(source_manager, inputs, source))?;
+        lowered_modules.append(&mut program_modules);
+    }
 
     Ok(Some(lowered_modules))
 }
@@ -1366,15 +1379,16 @@ fn emit_object_code(
 
 fn validate_executable_entry_point(
     emit: EmitKind,
-    checked_modules: &[HIRModule],
+    checked_programs: &[CheckedProgram],
 ) -> Result<(), CompileError> {
     if emit != EmitKind::Executable {
         return Ok(());
     }
 
-    let has_entry_point = checked_modules
+    let has_entry_point = checked_programs
         .iter()
-        .flat_map(HIRModule::functions)
+        .flat_map(|program| program.modules())
+        .flat_map(lace_sema::HIRModule::functions)
         .any(|function| {
             function.name() == "main"
                 && function.parameters().is_empty()
@@ -1755,7 +1769,9 @@ mod tests {
         assert_eq!(compiled.parsed_module_chunks().len(), 2);
         assert_eq!(compiled.parsed_declaration_scrap_references().len(), 2);
         assert_eq!(compiled.parsed_statement_scrap_references().len(), 2);
-        assert_eq!(compiled.checked_modules().len(), 2);
+        assert_eq!(compiled.checked_programs().len(), 2);
+        assert_eq!(compiled.checked_programs()[0].modules().len(), 1);
+        assert_eq!(compiled.checked_programs()[1].modules().len(), 1);
         assert_eq!(
             lexed_token_texts(&compiled.lexed_code_blocks()[0]),
             vec!["func", "first", "(", ")", "->", "Int32", "{", "return", "0", "}"]
@@ -1819,9 +1835,12 @@ mod tests {
         assert!(compiled.parsed_statement_scrap_references()[1]
             .references()
             .is_empty());
-        assert_eq!(compiled.checked_modules()[0].functions()[0].name(), "first");
         assert_eq!(
-            compiled.checked_modules()[1].functions()[0].name(),
+            compiled.checked_programs()[0].modules()[0].functions()[0].name(),
+            "first"
+        );
+        assert_eq!(
+            compiled.checked_programs()[1].modules()[0].functions()[0].name(),
             "second"
         );
         assert_eq!(compiled.lowered_modules(), None);
@@ -2176,8 +2195,12 @@ mod tests {
         assert!(compiled.parsed_statement_scrap_references()[0]
             .references()
             .is_empty());
-        assert_eq!(compiled.checked_modules().len(), 1);
-        assert_eq!(compiled.checked_modules()[0].functions()[0].name(), "main");
+        assert_eq!(compiled.checked_programs().len(), 1);
+        assert_eq!(compiled.checked_programs()[0].modules().len(), 1);
+        assert_eq!(
+            compiled.checked_programs()[0].modules()[0].functions()[0].name(),
+            "main"
+        );
     }
 
     #[test]
@@ -2209,7 +2232,8 @@ mod tests {
         assert!(compiled.parsed_statement_scrap_references()[0]
             .references()
             .is_empty());
-        assert!(compiled.checked_modules().is_empty());
+        assert_eq!(compiled.checked_programs().len(), 1);
+        assert!(compiled.checked_programs()[0].modules().is_empty());
     }
 
     #[test]
@@ -2321,7 +2345,8 @@ mod tests {
 
         fs::remove_file(&path).unwrap();
 
-        assert_eq!(compiled.checked_modules().len(), 1);
+        assert_eq!(compiled.checked_programs().len(), 1);
+        assert_eq!(compiled.checked_programs()[0].modules().len(), 1);
         assert_eq!(compiled.lowered_modules(), None);
     }
 
@@ -2382,7 +2407,7 @@ mod tests {
         assert_eq!(source.diagnostics().len(), 1);
         assert_eq!(
             source.diagnostics()[0].message(),
-            "duplicate function `main`"
+            "duplicate declaration `main`"
         );
         assert_eq!(
             source.diagnostics()[0].secondary_labels()[0].message(),
@@ -2468,9 +2493,10 @@ mod tests {
             parsed_function_name(parsed_scrap.definition_modules()[0].body()),
             "helper"
         );
-        assert_eq!(compiled.checked_modules().len(), 1);
+        assert_eq!(compiled.checked_programs().len(), 1);
+        assert_eq!(compiled.checked_programs()[0].modules().len(), 1);
         assert_eq!(
-            compiled.checked_modules()[0].functions()[0].name(),
+            compiled.checked_programs()[0].modules()[0].functions()[0].name(),
             "helper"
         );
     }
@@ -2817,10 +2843,14 @@ mod tests {
         };
 
         assert!(return_statement.expression().is_some());
-        assert_eq!(compiled.checked_modules().len(), 1);
-        assert_eq!(compiled.checked_modules()[0].functions()[0].name(), "main");
+        assert_eq!(compiled.checked_programs().len(), 1);
+        assert_eq!(compiled.checked_programs()[0].modules().len(), 1);
+        assert_eq!(
+            compiled.checked_programs()[0].modules()[0].functions()[0].name(),
+            "main"
+        );
 
-        let function = &compiled.checked_modules()[0].functions()[0];
+        let function = &compiled.checked_programs()[0].modules()[0].functions()[0];
         let HIRStatement::ScrapReference(reference) = &function.body().statements()[0] else {
             panic!("checked hello function body should preserve the statement scrap reference");
         };

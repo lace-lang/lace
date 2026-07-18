@@ -21,6 +21,7 @@
 // dependencies therefore split three ways: diagnostics for unsupported lowered
 // constructs, checked HIR as input, and source spans for preserving blame.
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::{self, Write};
 
@@ -457,12 +458,14 @@ impl Error for LoweringError {}
 
 struct HIRToLIRLowerer {
     diagnostics: Vec<Diagnostic>,
+    function_symbols: HashMap<String, Span>,
 }
 
 impl HIRToLIRLowerer {
     fn new() -> Self {
         Self {
             diagnostics: Vec::new(),
+            function_symbols: HashMap::new(),
         }
     }
 
@@ -486,6 +489,28 @@ impl HIRToLIRLowerer {
     }
 
     fn lower_function(&mut self, function: &HIRFunction) -> Option<LIRFunction> {
+        if let Some(previous_span) = self.function_symbols.get(function.name()).copied() {
+            self.diagnostics.push(
+                Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "overloaded function `{}` cannot be lowered yet",
+                        function.name()
+                    ),
+                    Label::new(
+                        function.name_span(),
+                        "backend symbol identity for overloads is not implemented",
+                    ),
+                )
+                .with_secondary_label(Label::new(previous_span, "first overload declared here")),
+            );
+
+            return None;
+        }
+
+        self.function_symbols
+            .insert(function.name().to_owned(), function.name_span());
+
         let diagnostics_before = self.diagnostics.len();
         let parameters = self.lower_parameters(function.parameters());
         let return_type = self.lower_semantic_type(function.return_type(), function.name_span())?;
@@ -977,7 +1002,10 @@ mod tests {
     fn checked_module(text: &str) -> HIRModule {
         let module = parse_module(text);
 
-        check_module(&module).expect("source should pass semantic analysis")
+        check_module(&module)
+            .expect("source should pass semantic analysis")
+            .modules()[0]
+            .clone()
     }
 
     fn checked_module_with_scraps(text: &str) -> HIRModule {
@@ -990,6 +1018,8 @@ mod tests {
             &parsed.statement_scraps,
         )
         .expect("source should pass semantic analysis")
+        .modules()[0]
+            .clone()
     }
 
     fn parse_module(text: &str) -> ModuleSyntax {
