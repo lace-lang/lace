@@ -1,0 +1,21 @@
+// RUN: %{lace} compile %s --emit hir | %{filecheck} %s
+
+func first() -> Int32
+{
+    return second()
+}
+
+func second() -> Int32
+{
+    return 0
+}
+
+// CHECK-LABEL: module
+// CHECK-NEXT: function first -> Int32
+// CHECK-NEXT: block
+// CHECK-NEXT: return
+// CHECK-NEXT: call second : Int32
+// CHECK-NEXT: function second -> Int32
+// CHECK-NEXT: block
+// CHECK-NEXT: return
+// CHECK-NEXT: integer 0 : Int32

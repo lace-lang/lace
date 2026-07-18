@@ -522,6 +522,10 @@ impl HIRToLIRLowerer {
         //
         entry_block.extend_from_hir_block(function.body(), self);
 
+        if self.diagnostics.len() != diagnostics_before {
+            return None;
+        }
+
         let block = entry_block.finish(self)?;
 
         if self.diagnostics.len() == diagnostics_before {
@@ -681,6 +685,18 @@ impl EntryBlockBuilder {
             }
             HIRExpression::IntegerLiteral(expression) => {
                 self.lower_integer_literal_expression(expression, lowerer)
+            }
+            HIRExpression::Call(expression) => {
+                lowerer.diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    "function call cannot be lowered yet",
+                    Label::new(
+                        expression.span(),
+                        "LIR call representation and calling convention are not implemented",
+                    ),
+                ));
+
+                None
             }
         }
     }
@@ -938,6 +954,33 @@ mod tests {
 
         assert_eq!(parameter.name(), "value");
         assert_eq!(parameter.parameter_type(), LIRType::Int32);
+    }
+
+    #[test]
+    fn reports_one_capability_diagnostic_for_a_checked_function_call() {
+        let hir_module = checked_module(
+            "func answer() -> Int32\n\
+             {\n\
+                 return 42\n\
+             }\n\
+             func main() -> Int32\n\
+             {\n\
+                 return answer()\n\
+             }\n",
+        );
+
+        let error = lower_hir_module(&hir_module)
+            .expect_err("the current LIR should reject checked function calls");
+
+        assert_eq!(error.diagnostics().len(), 1);
+        assert_eq!(
+            error.diagnostics()[0].message(),
+            "function call cannot be lowered yet"
+        );
+        assert_eq!(
+            error.diagnostics()[0].primary().message(),
+            "LIR call representation and calling convention are not implemented"
+        );
     }
 
     #[test]

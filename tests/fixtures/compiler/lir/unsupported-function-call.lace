@@ -1,0 +1,14 @@
+// RUN: not %{lace} compile %s --emit lir 2>&1 | %{filecheck} %s
+
+func answer() -> Int32
+{
+    return 42
+}
+
+func main() -> Int32
+{
+    return answer()
+}
+
+// CHECK: failed to lower
+// CHECK: function call cannot be lowered yet

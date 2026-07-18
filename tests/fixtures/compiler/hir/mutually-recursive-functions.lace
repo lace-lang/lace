@@ -1,0 +1,21 @@
+// RUN: %{lace} compile %s --emit hir | %{filecheck} %s
+
+func even() -> Int32
+{
+    return odd()
+}
+
+func odd() -> Int32
+{
+    return even()
+}
+
+// CHECK-LABEL: module
+// CHECK-NEXT: function even -> Int32
+// CHECK-NEXT: block
+// CHECK-NEXT: return
+// CHECK-NEXT: call odd : Int32
+// CHECK-NEXT: function odd -> Int32
+// CHECK-NEXT: block
+// CHECK-NEXT: return
+// CHECK-NEXT: call even : Int32

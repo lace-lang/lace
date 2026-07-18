@@ -24,10 +24,10 @@ use lace_diagnostics::{
 };
 use lace_source::Span;
 use lace_syntax::{
-    BlockSyntax, DeclarationSyntax, ExpressionSyntax, FunctionDeclarationSyntax,
-    IdentifierExpressionSyntax, ModuleSyntax, NamedTypeSyntax, ParsedDeclarationScrapReference,
-    ParsedStatementScrapReference, ReturnStatementSyntax, ScrapReferenceStatementSyntax,
-    ScrapReferenceSyntax, StatementSequenceSyntax, StatementSyntax,
+    BlockSyntax, CallExpressionSyntax, DeclarationSyntax, ExpressionSyntax,
+    FunctionDeclarationSyntax, IdentifierExpressionSyntax, ModuleSyntax, NamedTypeSyntax,
+    ParsedDeclarationScrapReference, ParsedStatementScrapReference, ReturnStatementSyntax,
+    ScrapReferenceStatementSyntax, ScrapReferenceSyntax, StatementSequenceSyntax, StatementSyntax,
 };
 
 /// Checks one parsed module and returns HIR with its declaration-identity owner.
@@ -377,6 +377,8 @@ pub enum HIRExpression {
     Error(HIRErrorExpression),
     /// An integer literal after a concrete type has been selected.
     IntegerLiteral(HIRIntegerLiteralExpression),
+    /// A direct call whose selected declaration is preserved by identity.
+    Call(HIRCallExpression),
 }
 
 impl HIRExpression {
@@ -385,6 +387,7 @@ impl HIRExpression {
         match self {
             HIRExpression::Error(expression) => expression.span(),
             HIRExpression::IntegerLiteral(expression) => expression.span(),
+            HIRExpression::Call(expression) => expression.span(),
         }
     }
 
@@ -393,6 +396,7 @@ impl HIRExpression {
         match self {
             HIRExpression::Error(expression) => expression.type_id(),
             HIRExpression::IntegerLiteral(expression) => expression.type_id(),
+            HIRExpression::Call(expression) => expression.type_id(),
         }
     }
 }
@@ -430,6 +434,54 @@ pub struct HIRIntegerLiteralExpression {
     span: Span,
     text: String,
     type_id: TypeID,
+}
+
+/// HIR for a direct call after one function declaration has been selected.
+///
+/// `callee_name` preserves reader-facing source text for dumps and diagnostics.
+/// Later compiler phases must use `callee`, which is the stable semantic link
+/// and already includes the specialization environment required by generic
+/// declaration references.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HIRCallExpression {
+    span: Span,
+    callee_name: String,
+    callee_span: Span,
+    callee: DeclRef,
+    arguments: Vec<HIRExpression>,
+    type_id: TypeID,
+}
+
+impl HIRCallExpression {
+    /// Returns the source span covered by the entire call.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the callee spelling retained for diagnostics and debug output.
+    pub fn callee_name(&self) -> &str {
+        &self.callee_name
+    }
+
+    /// Returns the source span covered by the callee identifier.
+    pub fn callee_span(&self) -> Span {
+        self.callee_span
+    }
+
+    /// Returns the selected semantic declaration reference.
+    pub fn callee(&self) -> DeclRef {
+        self.callee
+    }
+
+    /// Returns checked positional arguments in source order.
+    pub fn arguments(&self) -> &[HIRExpression] {
+        &self.arguments
+    }
+
+    /// Returns the selected function's result type.
+    pub fn type_id(&self) -> TypeID {
+        self.type_id
+    }
 }
 
 impl HIRIntegerLiteralExpression {
@@ -1025,19 +1077,173 @@ impl<'syntax> SemanticChecker<'syntax> {
                     TypeID::ERROR,
                 ))
             }
-            ExpressionSyntax::Call(expression) => {
+            ExpressionSyntax::Call(expression) => self.pre_check_call_expression(expression),
+        }
+    }
+
+    fn pre_check_call_expression(
+        &mut self,
+        expression: &CallExpressionSyntax,
+    ) -> IntermediateExpression {
+        let ExpressionSyntax::Identifier(callee_syntax) = expression.callee() else {
+            self.diagnostics.push(Diagnostic::new(
+                Severity::Error,
+                "this function-call form is not implemented yet",
+                Label::new(
+                    expression.callee().span(),
+                    "the prototype currently requires a direct identifier callee",
+                ),
+            ));
+
+            return IntermediateExpression::Error(HIRErrorExpression::new(
+                expression.span(),
+                TypeID::ERROR,
+            ));
+        };
+        let callee_name = callee_syntax.name().text();
+        let Some((callee, signature)) = self.resolve_direct_function_callee(callee_syntax) else {
+            return IntermediateExpression::Error(HIRErrorExpression::new(
+                expression.span(),
+                TypeID::ERROR,
+            ));
+        };
+
+        if expression.arguments().len() != signature.parameter_types.len() {
+            self.diagnose_wrong_argument_count(
+                expression,
+                callee,
+                callee_name,
+                signature.parameter_types.len(),
+            );
+
+            return IntermediateExpression::Error(HIRErrorExpression::new(
+                expression.span(),
+                signature.return_type,
+            ));
+        }
+
+        let arguments = expression
+            .arguments()
+            .iter()
+            .zip(signature.parameter_types.iter().copied())
+            .map(|(argument, parameter_type)| self.check_expression(argument, parameter_type))
+            .collect();
+
+        IntermediateExpression::Checked(HIRExpression::Call(HIRCallExpression {
+            span: expression.span(),
+            callee_name: callee_name.to_owned(),
+            callee_span: callee_syntax.span(),
+            callee,
+            arguments,
+            type_id: signature.return_type,
+        }))
+    }
+
+    /// Resolves the declaration and signature needed to check a direct call.
+    ///
+    /// This operation reads only the declaration inventory and the eager
+    /// signature table.  In particular, it never checks the target body, so
+    /// forward and mutually recursive calls do not create recursive checking.
+    fn resolve_direct_function_callee(
+        &mut self,
+        callee_syntax: &IdentifierExpressionSyntax,
+    ) -> Option<(DeclRef, CanonicalCallableSignature)> {
+        let callee_name = callee_syntax.name().text();
+        let callee = match self
+            .declarations
+            .lookup(self.declarations.module_scope(), callee_name)
+        {
+            NameLookup::NotFound => {
+                self.diagnose_unknown_name(callee_syntax);
+
+                return None;
+            }
+            NameLookup::Overloaded(overloads) => {
+                if overloads.candidates().iter().any(|candidate| {
+                    self.duplicate_functions
+                        .contains(&candidate.declaration().content())
+                }) {
+                    return None;
+                }
+
                 self.diagnostics.push(Diagnostic::new(
                     Severity::Error,
-                    "function calls are not supported by this semantic slice",
-                    Label::new(expression.span(), "unsupported call expression"),
+                    format!("overload resolution for `{callee_name}` is not implemented yet"),
+                    Label::new(
+                        callee_syntax.span(),
+                        "the call denotes more than one declaration candidate",
+                    ),
                 ));
 
-                IntermediateExpression::Error(HIRErrorExpression::new(
-                    expression.span(),
-                    TypeID::ERROR,
-                ))
+                return None;
             }
+            NameLookup::Unique(candidate) => candidate.declaration(),
+        };
+        let content = self
+            .declarations
+            .content(callee.content())
+            .expect("lookup candidates should refer to indexed declaration content");
+
+        if !matches!(content.kind(), DeclContentKind::Function(_)) {
+            self.diagnostics.push(Diagnostic::new(
+                Severity::Error,
+                format!("`{callee_name}` is not a directly callable function"),
+                Label::new(callee_syntax.span(), "unsupported callee declaration"),
+            ));
+
+            return None;
         }
+
+        let signature = self
+            .function_signatures
+            .get(&callee.content())
+            .expect("indexed function content should have a checked signature")
+            .clone();
+
+        if signature.contains_error() {
+            return None;
+        }
+
+        Some((callee, signature))
+    }
+
+    fn diagnose_wrong_argument_count(
+        &mut self,
+        expression: &CallExpressionSyntax,
+        callee: DeclRef,
+        callee_name: &str,
+        expected_count: usize,
+    ) {
+        let provided_count = expression.arguments().len();
+        let expected_noun = if expected_count == 1 {
+            "argument"
+        } else {
+            "arguments"
+        };
+        let provided_verb = if provided_count == 1 { "was" } else { "were" };
+        let mut diagnostic = Diagnostic::new(
+            Severity::Error,
+            format!(
+                "function `{callee_name}` expects {expected_count} {expected_noun}, but \
+                 {provided_count} {provided_verb} provided"
+            ),
+            Label::new(expression.span(), "call has the wrong number of arguments"),
+        );
+        let content = self
+            .declarations
+            .content(callee.content())
+            .expect("a checked declaration reference should resolve in its owning program");
+        let binding = self
+            .declarations
+            .binding(content.binding())
+            .expect("declaration content should refer back to an indexed binding");
+
+        if let Some(name_span) = binding.name_span() {
+            diagnostic =
+                diagnostic.with_secondary_label(Label::new(name_span, "function declared here"));
+        }
+
+        self.diagnostics.push(diagnostic);
     }
 
     fn coerce_intermediate_expression(
@@ -1050,6 +1256,23 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
 
         match expression {
+            IntermediateExpression::Checked(expression) => {
+                if expression.type_id() == expected_type {
+                    expression
+                } else {
+                    self.diagnostics.push(Diagnostic::new(
+                        Severity::Error,
+                        format!(
+                            "expected `{}`, found `{}`",
+                            format_diagnostic_display(&expected_type),
+                            format_diagnostic_display(&expression.type_id())
+                        ),
+                        Label::new(expression.span(), "expression has the wrong type"),
+                    ));
+
+                    HIRExpression::Error(HIRErrorExpression::new(expression.span(), expected_type))
+                }
+            }
             IntermediateExpression::IntegerLiteral { span, text } => {
                 HIRExpression::IntegerLiteral(HIRIntegerLiteralExpression {
                     span,
@@ -1085,6 +1308,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 }
 
 enum IntermediateExpression {
+    Checked(HIRExpression),
     Error(HIRErrorExpression),
     IntegerLiteral { span: Span, text: String },
     StringLiteral { span: Span },
@@ -1093,6 +1317,7 @@ enum IntermediateExpression {
 impl IntermediateExpression {
     fn span(&self) -> Span {
         match self {
+            IntermediateExpression::Checked(expression) => expression.span(),
             IntermediateExpression::Error(expression) => expression.span(),
             IntermediateExpression::IntegerLiteral { span, .. }
             | IntermediateExpression::StringLiteral { span } => *span,
@@ -1198,6 +1423,18 @@ impl HIRTreeDumper {
                 expression.text(),
                 format_diagnostic_display(&expression.type_id())
             )),
+            HIRExpression::Call(expression) => {
+                self.line(format_args!(
+                    "call {} : {}",
+                    expression.callee_name(),
+                    format_diagnostic_display(&expression.type_id())
+                ));
+                self.indented(|dumper| {
+                    for argument in expression.arguments() {
+                        dumper.dump_expression(argument);
+                    }
+                });
+            }
         }
     }
 
