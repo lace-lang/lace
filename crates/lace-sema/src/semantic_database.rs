@@ -20,7 +20,10 @@ use std::sync::Arc;
 use lace_diagnostics::Diagnostic;
 
 use crate::query::{QueryCycle, QueryEvaluation, QueryMemo, QueryRuntime};
-use crate::{CallableSignature, CompileTimeTerm, DeclContentID, DeclRef, HIRFunction, ScopeID};
+use crate::{
+    CallableSignature, CompileTimeTerm, DeclContentID, DeclRef, GenericSignature, HIRFunction,
+    ScopeID,
+};
 
 /// One demand that can be memoized by the initial semantic database.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -29,6 +32,8 @@ pub enum SemanticQuery {
     AliasValue(DeclRef),
     /// Obtain the canonical callable signature under a specialization.
     CallableSignature(DeclRef),
+    /// Obtain one dependent signature from an outer generic declaration.
+    GenericSignature(DeclRef),
     /// Validate same-scope function declarations after signatures are known.
     RedeclarationValidation(ScopeID),
     /// Check one function body parametrically under its declaration content.
@@ -47,6 +52,10 @@ impl SemanticQuery {
             // can arise only through a recursively defined constituent such
             // as a future alias, and must recover as erroneous knowledge.
             SemanticQuery::CallableSignature(_) => SemanticQueryCyclePolicy::Reject,
+            // A generic signature is explicit source information checked under
+            // a finite ordered telescope. Re-entry would expose an invalid
+            // provider dependency rather than legal recursive source.
+            SemanticQuery::GenericSignature(_) => SemanticQueryCyclePolicy::AcyclicByConstruction,
             // Redeclaration validation requests signatures only.  A recurrence
             // would reveal a compiler dependency mistake, not legal recursion.
             SemanticQuery::RedeclarationValidation(_) => {
@@ -75,6 +84,8 @@ pub enum SemanticFact {
     AliasValue(CompileTimeTerm),
     /// Canonical callable information available before checking a body.
     CallableSignature(CallableSignature),
+    /// A dependent generic telescope and its wrapped callable signature.
+    GenericSignature(GenericSignature),
     /// The duplicate declarations discovered for one lexical scope.
     RedeclarationValidation(RedeclarationValidation),
     /// Checked HIR for one function, or no HIR after recoverable diagnostics.

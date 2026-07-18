@@ -3,16 +3,16 @@
 //! Lace uses one source-expression language for runtime values, types, and
 //! other compile-time entities. Semantic representations nevertheless keep
 //! their evaluation categories explicit. A [`ConcreteValue`] denotes one
-//! canonical known value. A [`CompileTimeTerm`] admits those values and, in
-//! later increments, symbolic terms over generic parameters. A
-//! [`CheckedTypeTerm`] adds the proof that such a term denotes a type.
+//! canonical known value. A [`CompileTimeTerm`] admits those values and rigid
+//! symbolic terms over generic parameters. A [`CheckedTypeTerm`] adds the
+//! proof that such a term denotes a type.
 //!
 //! These categories embed in one direction. A concrete value is always usable
 //! as a compile-time term, and a checked type term is already a compile-time
 //! term proven to denote a type. The reverse direction is an operation on the
 //! program's type store because it must validate both meaning and ownership.
 
-use crate::TypeID;
+use crate::{DeclRef, TypeID};
 
 /// One exact semantic value known during compilation.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -51,6 +51,15 @@ impl ConcreteValue {
 pub enum CompileTimeTerm {
     /// A term reduced to one exact value.
     Concrete(ConcreteValue),
+    /// The value bound by one generic parameter in an unspecialized context.
+    ///
+    /// Every generic parameter has a rigid term, irrespective of whether it
+    /// binds a type or a value. The program's type store separately records
+    /// which of these declarations have been proven to denote types. Keeping
+    /// that proof out of this variant prevents an ordinary value parameter
+    /// such as `N: Int` from being mistaken for a type merely because its
+    /// value is available during compilation.
+    RigidParameter(DeclRef),
     /// Poisoned knowledge retained after a source diagnostic.
     ///
     /// `type_id` is the recovery type assigned by the checking context. It is
@@ -75,6 +84,7 @@ impl CompileTimeTerm {
     pub fn as_type_value(self) -> Option<TypeID> {
         match self {
             Self::Concrete(value) => value.as_type_value(),
+            Self::RigidParameter(_) => None,
             Self::Error { .. } => None,
         }
     }
@@ -83,6 +93,7 @@ impl CompileTimeTerm {
     pub fn recovery_type(self) -> Option<TypeID> {
         match self {
             Self::Concrete(_) => None,
+            Self::RigidParameter(_) => None,
             Self::Error { type_id } => Some(type_id),
         }
     }

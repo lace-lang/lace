@@ -11,19 +11,6 @@ use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
 
 #[test]
-fn generic_function_declarations_are_not_checked_as_ordinary_functions() {
-    let module = parse_module("func zero<T>() -> Int32 { return 0 }\n");
-    let error = check_module(&module).expect_err("generic checking is not implemented yet");
-
-    assert_eq!(error.diagnostics().len(), 1);
-    assert_eq!(
-        error.diagnostics()[0].message(),
-        "generic function declarations are not implemented yet"
-    );
-    assert_eq!(error.diagnostics()[0].primary().span().len(), 3);
-}
-
-#[test]
 fn compound_annotation_is_rejected_at_its_semantic_capability_boundary() {
     let module = parse_module("func first(value: Array<3, Int32>) -> Int32 { return 0 }\n");
     let error = check_module(&module).expect_err("specialized types are not checked yet");
@@ -55,6 +42,25 @@ fn specialized_callee_is_not_reduced_to_its_base_identifier() {
     assert_eq!(
         error.diagnostics()[0].primary().message(),
         "the specialized callee is preserved instead of being reduced to its base name"
+    );
+}
+
+#[test]
+fn direct_generic_call_reports_the_inference_capability_boundary() {
+    let module = parse_module(
+        "func identity<T>(value: T) -> T { return value }\n\
+         func main() -> Int32 { return identity(0) }\n",
+    );
+    let error = check_module(&module).expect_err("generic call inference is not checked yet");
+
+    assert_eq!(error.diagnostics().len(), 1);
+    assert_eq!(
+        error.diagnostics()[0].message(),
+        "generic call inference for `identity` is not implemented yet"
+    );
+    assert_eq!(
+        error.diagnostics()[0].primary().message(),
+        "the generic declaration is valid, but its arguments cannot be inferred yet"
     );
 }
 

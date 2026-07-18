@@ -13,9 +13,9 @@ mod types;
 pub use compile_time::{CheckedTypeTerm, CompileTimeTerm, ConcreteValue};
 pub use declarations::{
     AliasDeclContent, BuiltinTypeDeclContent, DeclBinding, DeclContent, DeclContentKind,
-    DeclOrigin, DeclRef, DeclarationIndex, FunctionDeclContent, GenericDeclContent, IndexedSyntax,
-    IndexedSyntaxKind, LookupCandidate, NameLookup, OverloadSet, Scope, SourceSyntaxOrigin,
-    SubstitutionEnvironment,
+    DeclOrigin, DeclRef, DeclarationIndex, FunctionDeclContent, GenericDeclContent,
+    GenericParameterDeclContent, IndexedSyntax, IndexedSyntaxKind, LookupCandidate, NameLookup,
+    OverloadSet, Scope, SourceSyntaxOrigin, SubstitutionEnvironment,
 };
 pub use identity::{
     DeclBindingID, DeclContentID, ScopeID, SemanticProgramID, SubstitutionEnvironmentID, SyntaxID,
@@ -39,20 +39,21 @@ use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_source::Span;
 use lace_syntax::{
     AliasDeclarationSyntax, BlockSyntax, CallExpressionSyntax, DeclarationSyntax, ExpressionSyntax,
-    FunctionDeclarationSyntax, IdentifierExpressionSyntax, ModuleSyntax,
+    FunctionDeclarationSyntax, GenericParameterSyntax, IdentifierExpressionSyntax, ModuleSyntax,
     ParsedDeclarationScrapReference, ParsedStatementScrapReference, ReturnStatementSyntax,
     ScrapReferenceStatementSyntax, ScrapReferenceSyntax, StatementSequenceSyntax, StatementSyntax,
 };
 
 /// Checks one parsed module and returns HIR with its declaration-identity owner.
 ///
-/// The current semantic surface supports direct functions and unannotated
-/// transparent aliases whose initializer is an identifier naming a builtin
-/// type or another alias. Alias syntax already admits ordinary expressions;
-/// broader compile-time evaluation and contextual alias annotations remain
-/// later semantic capabilities. Literate scrap references should be resolved
-/// and parsed by a higher layer before this API is asked to check their
-/// contents.
+/// The current semantic surface supports direct functions, dependent generic
+/// function signatures, and unannotated transparent aliases whose initializer
+/// is an identifier naming a builtin type or another alias. Generic bodies and
+/// calls remain deliberately absent from HIR until their checking increment.
+/// Alias syntax already admits ordinary expressions; broader compile-time
+/// evaluation and contextual alias annotations remain later semantic
+/// capabilities. Literate scrap references should be resolved and parsed by a
+/// higher layer before this API is asked to check their contents.
 pub fn check_module(module: &ModuleSyntax) -> Result<CheckedProgram, SemanticError> {
     let input = ModuleSyntaxInput::new(0, module);
 
@@ -542,7 +543,11 @@ struct IndexedAlias<'syntax> {
 
 #[derive(Clone, Copy)]
 struct IndexedFunction<'syntax> {
-    content: DeclContentID,
+    binding: DeclBindingID,
+    exposed_content: DeclContentID,
+    function_content: DeclContentID,
+    generic_content: Option<DeclContentID>,
+    signature_scope: ScopeID,
     code_block_index: usize,
     output_module_index: usize,
     syntax: &'syntax FunctionDeclarationSyntax,
@@ -557,6 +562,192 @@ struct IndexedFunction<'syntax> {
 pub struct CallableSignature {
     parameter_types: Vec<CheckedTypeTerm>,
     return_type: CheckedTypeTerm,
+}
+
+/// Checked semantic information for one rigid generic parameter.
+///
+/// Every parameter uses this representation. Whether it is conventionally a
+/// "type parameter" or a value parameter follows from `declared_type`; it is
+/// not encoded as a categorical declaration distinction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GenericParameterSignature {
+    binding: DeclBindingID,
+    declaration: DeclRef,
+    term: CompileTimeTerm,
+    declared_type: CheckedTypeTerm,
+    type_term: Option<CheckedTypeTerm>,
+}
+
+impl GenericParameterSignature {
+    /// Returns the stable logical binding introduced by the parameter.
+    pub fn binding(self) -> DeclBindingID {
+        self.binding
+    }
+
+    /// Returns the parameter's unspecialized declaration reference.
+    pub fn declaration(self) -> DeclRef {
+        self.declaration
+    }
+
+    /// Returns the rigid compile-time term denoted by the parameter name.
+    pub fn term(self) -> CompileTimeTerm {
+        self.term
+    }
+
+    /// Returns the checked type declared for this compile-time parameter.
+    pub fn declared_type(self) -> CheckedTypeTerm {
+        self.declared_type
+    }
+
+    /// Returns the symbolic type denoted by this parameter, when it is known
+    /// to be type-valued.
+    pub fn type_term(self) -> Option<CheckedTypeTerm> {
+        self.type_term
+    }
+}
+
+/// The checked dependent signature of one source generic declaration.
+///
+/// The outer and inner references are both explicit so clients never infer
+/// declaration structure from arena adjacency. The wrapped callable is
+/// checked under the complete ordered parameter telescope.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenericSignature {
+    declaration: DeclRef,
+    parameters: Vec<GenericParameterSignature>,
+    inner_function: DeclRef,
+    callable_signature: CallableSignature,
+}
+
+impl GenericSignature {
+    /// Returns the outer generic declaration that keys this signature.
+    pub fn declaration(&self) -> DeclRef {
+        self.declaration
+    }
+
+    /// Returns checked rigid parameters in declaration order.
+    pub fn parameters(&self) -> &[GenericParameterSignature] {
+        &self.parameters
+    }
+
+    /// Returns the wrapped function content under the same substitutions.
+    pub fn inner_function(&self) -> DeclRef {
+        self.inner_function
+    }
+
+    /// Returns the callable signature checked under the parameter telescope.
+    pub fn callable_signature(&self) -> &CallableSignature {
+        &self.callable_signature
+    }
+
+    fn contains_error(&self) -> bool {
+        self.parameters
+            .iter()
+            .any(|parameter| parameter.declared_type.contains_error())
+            || self.callable_signature.contains_error()
+    }
+}
+
+#[derive(Clone, Debug)]
+enum DeclarationSignature {
+    Ordinary(CallableSignature),
+    Generic(GenericSignature),
+}
+
+impl DeclarationSignature {
+    fn contains_error(&self) -> bool {
+        match self {
+            Self::Ordinary(signature) => signature.contains_error(),
+            Self::Generic(signature) => signature.contains_error(),
+        }
+    }
+
+    /// Compares callable meaning while treating corresponding rigid binders as
+    /// alpha-equivalent. Raw `TypeID` equality cannot perform this comparison:
+    /// `f<T>(T)` and `f<U>(U)` intentionally use distinct parameter identities.
+    fn equivalent_to(&self, other: &Self, types: &TypeStore) -> bool {
+        match (self, other) {
+            (Self::Ordinary(left), Self::Ordinary(right)) => left == right,
+            (Self::Generic(left), Self::Generic(right)) => {
+                generic_signatures_are_alpha_equivalent(left, right, types)
+            }
+            (Self::Ordinary(_), Self::Generic(_)) | (Self::Generic(_), Self::Ordinary(_)) => false,
+        }
+    }
+}
+
+fn generic_signatures_are_alpha_equivalent(
+    left: &GenericSignature,
+    right: &GenericSignature,
+    types: &TypeStore,
+) -> bool {
+    if left.parameters.len() != right.parameters.len()
+        || left.callable_signature.parameter_types.len()
+            != right.callable_signature.parameter_types.len()
+    {
+        return false;
+    }
+
+    left.parameters
+        .iter()
+        .zip(&right.parameters)
+        .all(|(left_parameter, right_parameter)| {
+            generic_type_terms_are_alpha_equivalent(
+                left_parameter.declared_type,
+                right_parameter.declared_type,
+                left,
+                right,
+                types,
+            )
+        })
+        && left
+            .callable_signature
+            .parameter_types
+            .iter()
+            .zip(&right.callable_signature.parameter_types)
+            .all(|(left_type, right_type)| {
+                generic_type_terms_are_alpha_equivalent(*left_type, *right_type, left, right, types)
+            })
+        && generic_type_terms_are_alpha_equivalent(
+            left.callable_signature.return_type,
+            right.callable_signature.return_type,
+            left,
+            right,
+            types,
+        )
+}
+
+fn generic_type_terms_are_alpha_equivalent(
+    left_type: CheckedTypeTerm,
+    right_type: CheckedTypeTerm,
+    left_signature: &GenericSignature,
+    right_signature: &GenericSignature,
+    types: &TypeStore,
+) -> bool {
+    if left_type == right_type {
+        return true;
+    }
+
+    let (
+        Some(TypeData::RigidParameterType(left_parameter)),
+        Some(TypeData::RigidParameterType(right_parameter)),
+    ) = (
+        types.data(left_type.type_id()),
+        types.data(right_type.type_id()),
+    )
+    else {
+        return false;
+    };
+    let left_ordinal = left_signature
+        .parameters
+        .iter()
+        .position(|parameter| parameter.declaration == left_parameter);
+    let right_ordinal = right_signature
+        .parameters
+        .iter()
+        .position(|parameter| parameter.declaration == right_parameter);
+
+    left_ordinal.is_some() && left_ordinal == right_ordinal
 }
 
 impl CallableSignature {
@@ -656,7 +847,13 @@ impl<'syntax> SemanticChecker<'syntax> {
         for function_index in 0..self.indexed_functions.len() {
             let indexed_function = self.indexed_functions[function_index];
 
-            if let Some(function) = self.query_checked_function(indexed_function.content) {
+            if let Some(generic_content) = indexed_function.generic_content {
+                let declaration = self.declarations.reference_to_content(generic_content);
+                self.query_generic_signature(declaration);
+                continue;
+            }
+
+            if let Some(function) = self.query_checked_function(indexed_function.function_content) {
                 hir_modules[indexed_function.output_module_index]
                     .functions
                     .push(function);
@@ -717,22 +914,13 @@ impl<'syntax> SemanticChecker<'syntax> {
             return;
         }
 
-        if let Some(generic_parameters) = function.generic_parameters() {
-            self.emit_diagnostic(Diagnostic::new(
-                Severity::Error,
-                "generic function declarations are not implemented yet",
-                Label::new(
-                    generic_parameters.span(),
-                    "generic parameters are preserved, but semantic checking is not implemented yet",
-                ),
-            ));
-
-            return;
-        }
-
-        let (_, _, content) = self.declarations.index_function(code_block_index, function);
+        let indexed = self.declarations.index_function(code_block_index, function);
         self.indexed_functions.push(IndexedFunction {
-            content,
+            binding: indexed.binding(),
+            exposed_content: indexed.exposed_content(),
+            function_content: indexed.function_content(),
+            generic_content: indexed.generic_content(),
+            signature_scope: indexed.signature_scope(),
             code_block_index,
             output_module_index,
             syntax: function,
@@ -860,7 +1048,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                 builtin_type.checked_type().as_compile_time_term()
             }
             DeclContentKind::Alias(_) => self.query_alias_value(declaration),
-            DeclContentKind::Function(_) | DeclContentKind::Generic(_) => {
+            DeclContentKind::Function(_)
+            | DeclContentKind::Generic(_)
+            | DeclContentKind::GenericParameter(_) => {
                 self.emit_diagnostic(Diagnostic::new(
                     Severity::Error,
                     format!("alias value `{name}` does not denote a type"),
@@ -1020,12 +1210,219 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
     }
 
+    /// Demands the dependent signature of one exposed generic declaration.
+    fn query_generic_signature(&mut self, declaration: DeclRef) -> GenericSignature {
+        let query = SemanticQuery::GenericSignature(declaration);
+
+        match self.semantic_database.begin(query) {
+            semantic_database::SemanticQueryEvaluation::Cached(fact) => {
+                let SemanticFact::GenericSignature(signature) = fact else {
+                    panic!("a generic-signature query must cache a generic signature");
+                };
+
+                signature
+            }
+            semantic_database::SemanticQueryEvaluation::Start => {
+                let signature = self.compute_generic_signature(declaration);
+                self.semantic_database
+                    .finish(query, SemanticFact::GenericSignature(signature.clone()));
+
+                signature
+            }
+            semantic_database::SemanticQueryEvaluation::Cycle(cycle) => {
+                panic!(
+                    "generic-signature checking must be acyclic, but re-entered through {:?}",
+                    cycle.path()
+                )
+            }
+        }
+    }
+
+    fn compute_generic_signature(&mut self, declaration: DeclRef) -> GenericSignature {
+        let indexed = self
+            .indexed_functions
+            .iter()
+            .copied()
+            .find(|function| function.generic_content == Some(declaration.content()))
+            .expect("generic-signature queries must target indexed generic content");
+        let function = indexed.syntax;
+        let parameter_syntax = function
+            .generic_parameters()
+            .expect("indexed generic content must have source generic parameters")
+            .parameters();
+        let generic_content = self
+            .declarations
+            .content(declaration.content())
+            .expect("an indexed generic declaration should resolve")
+            .kind()
+            .clone();
+        let DeclContentKind::Generic(generic_content) = generic_content else {
+            panic!("a generic-signature query must target generic content");
+        };
+        assert_eq!(
+            generic_content.parameter_scope(),
+            indexed.signature_scope,
+            "the indexed function and generic layer must agree on their completed telescope",
+        );
+        assert_eq!(
+            generic_content.parameters().len(),
+            parameter_syntax.len(),
+            "indexed generic identities must parallel source parameters"
+        );
+
+        let duplicate_names = self.diagnose_duplicate_generic_parameters(parameter_syntax);
+        let mut parameters = Vec::with_capacity(parameter_syntax.len());
+
+        for (parameter_index, syntax) in parameter_syntax.iter().enumerate() {
+            let binding = generic_content.parameters()[parameter_index];
+            let parameter_content = self
+                .declarations
+                .binding(binding)
+                .expect("an indexed generic parameter binding should resolve")
+                .outermost_content();
+            let parameter_declaration = self
+                .declarations
+                .content(parameter_content)
+                .expect("an indexed generic parameter content should resolve");
+            let DeclContentKind::GenericParameter(parameter_kind) = parameter_declaration.kind()
+            else {
+                panic!("a generic telescope must contain generic-parameter content");
+            };
+            assert_eq!(
+                parameter_kind.ordinal(),
+                parameter_index,
+                "the indexed parameter ordinal must parallel source order",
+            );
+            let parameter = DeclRef::new(parameter_content, declaration.substitutions());
+            let declared_type = if duplicate_names.contains(syntax.name().text()) {
+                self.types.error()
+            } else if let Some(annotation) = syntax.annotation() {
+                self.resolve_telescope_type_expression(
+                    annotation.expression(),
+                    parameter_kind.annotation_scope(),
+                    parameter_index,
+                    parameter_syntax,
+                    &parameters,
+                    &duplicate_names,
+                )
+            } else {
+                self.types.type_classifier()
+            };
+            let term = CompileTimeTerm::RigidParameter(parameter);
+            let type_term = if self.types.is_builtin(declared_type, BuiltinType::Type) {
+                Some(
+                    self.types
+                        .rigid_parameter_type(parameter, syntax.name().text())
+                        .expect("indexed parameter identities belong to the semantic type owner"),
+                )
+            } else {
+                None
+            };
+
+            parameters.push(GenericParameterSignature {
+                binding,
+                declaration: parameter,
+                term,
+                declared_type,
+                type_term,
+            });
+        }
+
+        let callable_signature = self.check_generic_callable_signature(
+            function,
+            generic_content.parameter_scope(),
+            parameter_syntax,
+            &parameters,
+            &duplicate_names,
+        );
+        let inner_function =
+            DeclRef::new(generic_content.inner_content(), declaration.substitutions());
+
+        GenericSignature {
+            declaration,
+            parameters,
+            inner_function,
+            callable_signature,
+        }
+    }
+
+    fn check_generic_callable_signature(
+        &mut self,
+        function: &FunctionDeclarationSyntax,
+        signature_scope: ScopeID,
+        parameter_syntax: &[GenericParameterSyntax],
+        parameters: &[GenericParameterSignature],
+        duplicate_names: &HashSet<String>,
+    ) -> CallableSignature {
+        let completed_telescope = parameter_syntax.len();
+        let parameter_types = function
+            .parameters()
+            .parameters()
+            .iter()
+            .map(|parameter| {
+                self.resolve_telescope_type_expression(
+                    parameter.type_expression(),
+                    signature_scope,
+                    completed_telescope,
+                    parameter_syntax,
+                    parameters,
+                    duplicate_names,
+                )
+            })
+            .collect();
+        let return_type = if let Some(return_type_clause) = function.return_type() {
+            self.resolve_telescope_type_expression(
+                return_type_clause.type_expression(),
+                signature_scope,
+                completed_telescope,
+                parameter_syntax,
+                parameters,
+                duplicate_names,
+            )
+        } else {
+            self.diagnose_missing_return_type(function);
+            self.types.error()
+        };
+
+        CallableSignature {
+            parameter_types,
+            return_type,
+        }
+    }
+
+    fn diagnose_duplicate_generic_parameters(
+        &mut self,
+        parameters: &[GenericParameterSyntax],
+    ) -> HashSet<String> {
+        let mut first_bindings = HashMap::<String, Span>::new();
+        let mut duplicate_names = HashSet::new();
+
+        for parameter in parameters {
+            let name = parameter.name().text();
+            if let Some(first_span) = first_bindings.get(name) {
+                duplicate_names.insert(name.to_owned());
+                self.emit_diagnostic(
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!("duplicate generic parameter `{name}`"),
+                        Label::new(parameter.name().span(), "this name is repeated"),
+                    )
+                    .with_secondary_label(Label::new(*first_span, "first declared here")),
+                );
+            } else {
+                first_bindings.insert(name.to_owned(), parameter.name().span());
+            }
+        }
+
+        duplicate_names
+    }
+
     fn compute_callable_signature(&mut self, declaration: DeclRef) -> CallableSignature {
         let indexed = self
             .indexed_functions
             .iter()
             .copied()
-            .find(|function| function.content == declaration.content())
+            .find(|function| function.function_content == declaration.content())
             .expect("callable-signature queries must target indexed function content");
 
         self.check_function_signature(indexed.syntax)
@@ -1085,26 +1482,36 @@ impl<'syntax> SemanticChecker<'syntax> {
     }
 
     fn compute_redeclaration_validation(&mut self, scope: ScopeID) -> RedeclarationValidation {
-        let mut prior_functions = HashMap::<String, Vec<(CallableSignature, Span)>>::new();
+        let mut prior_functions = HashMap::<String, Vec<(DeclarationSignature, Span)>>::new();
         let mut duplicate_contents = Vec::new();
 
         for function_index in 0..self.indexed_functions.len() {
             let function = self.indexed_functions[function_index];
             let content = self
                 .declarations
-                .content(function.content)
+                .content(function.exposed_content)
                 .expect("indexed function content should remain in the declaration inventory");
             let binding = self
                 .declarations
-                .binding(content.binding())
+                .binding(function.binding)
                 .expect("indexed function content should retain its logical binding");
+            assert_eq!(content.binding(), function.binding);
 
             if binding.containing_scope() != scope {
                 continue;
             }
 
-            let declaration = self.declarations.reference_to_content(function.content);
-            let signature = self.query_callable_signature(declaration);
+            let declaration = self
+                .declarations
+                .reference_to_content(function.exposed_content);
+            let signature = if function.generic_content.is_some() {
+                DeclarationSignature::Generic(self.query_generic_signature(declaration))
+            } else {
+                let function_declaration = self
+                    .declarations
+                    .reference_to_content(function.function_content);
+                DeclarationSignature::Ordinary(self.query_callable_signature(function_declaration))
+            };
 
             if signature.contains_error() {
                 continue;
@@ -1113,10 +1520,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             let name = function.syntax.name().text();
             let same_name = prior_functions.entry(name.to_owned()).or_default();
 
-            if let Some((_, previous_span)) = same_name
-                .iter()
-                .find(|(previous_signature, _)| *previous_signature == signature)
-            {
+            if let Some((_, previous_span)) = same_name.iter().find(|(previous_signature, _)| {
+                previous_signature.equivalent_to(&signature, &self.types)
+            }) {
                 self.semantic_database.emit_diagnostic(
                     Diagnostic::new(
                         Severity::Error,
@@ -1128,7 +1534,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     )
                     .with_secondary_label(Label::new(*previous_span, "first declared here")),
                 );
-                duplicate_contents.push(function.content);
+                duplicate_contents.push(function.exposed_content);
             } else {
                 same_name.push((signature, function.syntax.name().span()));
             }
@@ -1271,7 +1677,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .indexed_functions
             .iter()
             .copied()
-            .find(|function| function.content == content)
+            .find(|function| function.function_content == content)
             .expect("checked-function queries must target indexed function content");
         let declaration_content = self
             .declarations
@@ -1329,7 +1735,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         )?;
 
         Some(HIRFunction {
-            declaration_content: indexed.content,
+            declaration_content: indexed.function_content,
             span: function.span(),
             name: function.name().text().to_owned(),
             name_span: function.name().span(),
@@ -1347,43 +1753,26 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// exists or silently discarding postfix structure.
     fn resolve_type_expression(&mut self, expression: &ExpressionSyntax) -> CheckedTypeTerm {
         let ExpressionSyntax::Identifier(identifier) = expression else {
-            let (message, label) = match expression {
-                ExpressionSyntax::IntegerLiteral(_) => (
-                    "expected a type, found an integer literal",
-                    "this concrete value does not denote a type",
-                ),
-                ExpressionSyntax::StringLiteral(_) => (
-                    "expected a type, found a string literal",
-                    "this concrete value does not denote a type",
-                ),
-                ExpressionSyntax::Call(_) => (
-                    "compile-time calls in type annotations are not implemented yet",
-                    "the syntax is valid, but the prototype cannot evaluate this type expression",
-                ),
-                ExpressionSyntax::GenericApplication(_) => (
-                    "generic applications in type annotations are not implemented yet",
-                    "the syntax is valid, but generic specialization is not checked yet",
-                ),
-                ExpressionSyntax::MemberAccess(_) => (
-                    "member access in type annotations is not implemented yet",
-                    "the syntax is valid, but compile-time member lookup is not checked yet",
-                ),
-                ExpressionSyntax::Identifier(_) => unreachable!("handled by the outer pattern"),
-            };
-            self.emit_diagnostic(Diagnostic::new(
-                Severity::Error,
-                message,
-                Label::new(expression.span(), label),
-            ));
-
-            return self.types.error();
+            return self.diagnose_unsupported_type_expression(expression);
         };
+
+        self.resolve_type_identifier_from_scope(identifier, self.declarations.module_scope(), &[])
+    }
+
+    /// Resolves an identifier through one frozen lexical scope chain.
+    ///
+    /// `generic_parameters` supplies checked meaning for parameter bindings
+    /// that can occur in a telescope scope. All other declarations are handled
+    /// through the same module/prelude lookup used by ordinary annotations.
+    fn resolve_type_identifier_from_scope(
+        &mut self,
+        identifier: &IdentifierExpressionSyntax,
+        starting_scope: ScopeID,
+        generic_parameters: &[GenericParameterSignature],
+    ) -> CheckedTypeTerm {
         let type_name = identifier.name().text();
 
-        if let NameLookup::Unique(candidate) = self
-            .declarations
-            .lookup(self.declarations.module_scope(), type_name)
-        {
+        if let NameLookup::Unique(candidate) = self.declarations.lookup(starting_scope, type_name) {
             let declaration = candidate.declaration();
             let content_kind = self
                 .declarations
@@ -1404,6 +1793,45 @@ impl<'syntax> SemanticChecker<'syntax> {
                         return self.types.error();
                     }
                 }
+                DeclContentKind::GenericParameter(_) => {
+                    let parameter = generic_parameters
+                        .iter()
+                        .find(|parameter| parameter.declaration.content() == declaration.content())
+                        .copied()
+                        .expect("a parameter visible in a telescope scope must already be checked");
+                    if parameter.declared_type.contains_error() {
+                        return self.types.error();
+                    }
+                    if let Some(type_term) = parameter.type_term {
+                        return type_term;
+                    }
+
+                    let binding = self
+                        .declarations
+                        .binding(parameter.binding)
+                        .expect("a checked generic parameter binding should resolve");
+                    let declared_type =
+                        format_diagnostic_display(&self.types.display(parameter.declared_type));
+                    let diagnostic = Diagnostic::new(
+                        Severity::Error,
+                        format!("generic parameter `{type_name}` does not denote a type"),
+                        Label::new(
+                            identifier.span(),
+                            format!("this parameter denotes a value of type `{declared_type}`"),
+                        ),
+                    );
+                    let diagnostic = if let Some(name_span) = binding.name_span() {
+                        diagnostic.with_secondary_label(Label::new(
+                            name_span,
+                            "the value parameter is declared here",
+                        ))
+                    } else {
+                        diagnostic
+                    };
+                    self.emit_diagnostic(diagnostic);
+
+                    return self.types.error();
+                }
                 DeclContentKind::Function(_) | DeclContentKind::Generic(_) => {}
             }
         }
@@ -1418,6 +1846,112 @@ impl<'syntax> SemanticChecker<'syntax> {
         ));
 
         self.types.error()
+    }
+
+    fn diagnose_unsupported_type_expression(
+        &mut self,
+        expression: &ExpressionSyntax,
+    ) -> CheckedTypeTerm {
+        let (message, label) = match expression {
+            ExpressionSyntax::IntegerLiteral(_) => (
+                "expected a type, found an integer literal",
+                "this concrete value does not denote a type",
+            ),
+            ExpressionSyntax::StringLiteral(_) => (
+                "expected a type, found a string literal",
+                "this concrete value does not denote a type",
+            ),
+            ExpressionSyntax::Call(_) => (
+                "compile-time calls in type annotations are not implemented yet",
+                "the syntax is valid, but the prototype cannot evaluate this type expression",
+            ),
+            ExpressionSyntax::GenericApplication(_) => (
+                "generic applications in type annotations are not implemented yet",
+                "the syntax is valid, but generic specialization is not checked yet",
+            ),
+            ExpressionSyntax::MemberAccess(_) => (
+                "member access in type annotations is not implemented yet",
+                "the syntax is valid, but compile-time member lookup is not checked yet",
+            ),
+            ExpressionSyntax::Identifier(_) => unreachable!("identifier resolution is separate"),
+        };
+        self.emit_diagnostic(Diagnostic::new(
+            Severity::Error,
+            message,
+            Label::new(expression.span(), label),
+        ));
+
+        self.types.error()
+    }
+
+    /// Resolves a type expression at one cut through an ordered telescope.
+    ///
+    /// All parameter identities already exist, but only parameters strictly
+    /// to the left of `parameter_index` are semantically visible. Inspecting
+    /// the complete syntax list before outer lookup prevents a self or later
+    /// reference from accidentally resolving to a same-named module entity.
+    fn resolve_telescope_type_expression(
+        &mut self,
+        expression: &ExpressionSyntax,
+        annotation_scope: ScopeID,
+        parameter_index: usize,
+        parameter_syntax: &[GenericParameterSyntax],
+        checked_parameters: &[GenericParameterSignature],
+        duplicate_names: &HashSet<String>,
+    ) -> CheckedTypeTerm {
+        let ExpressionSyntax::Identifier(identifier) = expression else {
+            return self.diagnose_unsupported_type_expression(expression);
+        };
+        let name = identifier.name().text();
+        let matching_indices = parameter_syntax
+            .iter()
+            .enumerate()
+            .filter_map(|(index, parameter)| (parameter.name().text() == name).then_some(index))
+            .collect::<Vec<_>>();
+
+        if duplicate_names.contains(name) {
+            // The duplicate-name pre-scan owns the useful source diagnostic.
+            // Returning poison here prevents dependent annotations or the
+            // callable signature from multiplying that one root cause.
+            return self.types.error();
+        }
+
+        let referenced_index = matching_indices.first().copied();
+        if referenced_index == Some(parameter_index) {
+            self.emit_diagnostic(
+                Diagnostic::new(
+                    Severity::Error,
+                    format!("generic parameter `{name}` cannot use itself in its declared type"),
+                    Label::new(identifier.span(), "this parameter is not visible here"),
+                )
+                .with_secondary_label(Label::new(
+                    parameter_syntax[parameter_index].name().span(),
+                    "the parameter is introduced only after its declared type is checked",
+                )),
+            );
+
+            return self.types.error();
+        }
+        if let Some(referenced_index) = referenced_index.filter(|index| *index > parameter_index) {
+            let current_name = parameter_syntax[parameter_index].name().text();
+            self.emit_diagnostic(
+                Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "generic parameter `{current_name}` cannot refer to later parameter `{name}` in its declared type"
+                    ),
+                    Label::new(identifier.span(), "this later parameter is not visible yet"),
+                )
+                .with_secondary_label(Label::new(
+                    parameter_syntax[referenced_index].name().span(),
+                    "the referenced parameter is introduced here",
+                )),
+            );
+
+            return self.types.error();
+        }
+
+        self.resolve_type_identifier_from_scope(identifier, annotation_scope, checked_parameters)
     }
 
     fn diagnose_missing_return_type(&mut self, function: &FunctionDeclarationSyntax) {
@@ -1788,14 +2322,31 @@ impl<'syntax> SemanticChecker<'syntax> {
             .content(callee.content())
             .expect("lookup candidates should refer to indexed declaration content");
 
-        if !matches!(content.kind(), DeclContentKind::Function(_)) {
-            self.emit_diagnostic(Diagnostic::new(
-                Severity::Error,
-                format!("`{callee_name}` is not a directly callable function"),
-                Label::new(callee_syntax.span(), "unsupported callee declaration"),
-            ));
+        match content.kind() {
+            DeclContentKind::Function(_) => {}
+            DeclContentKind::Generic(_) => {
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    format!("generic call inference for `{callee_name}` is not implemented yet"),
+                    Label::new(
+                        callee_syntax.span(),
+                        "the generic declaration is valid, but its arguments cannot be inferred yet",
+                    ),
+                ));
 
-            return None;
+                return None;
+            }
+            DeclContentKind::Alias(_)
+            | DeclContentKind::GenericParameter(_)
+            | DeclContentKind::BuiltinType(_) => {
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    format!("`{callee_name}` is not a directly callable function"),
+                    Label::new(callee_syntax.span(), "unsupported callee declaration"),
+                ));
+
+                return None;
+            }
         }
 
         let signature = self.query_callable_signature(callee);
@@ -2192,8 +2743,8 @@ mod tests {
         let mut checker = SemanticChecker::new(&[], &[]);
 
         checker.index_declarations(0, 0, module.declarations());
-        let first = checker.indexed_functions[0].content;
-        let duplicate = checker.indexed_functions[1].content;
+        let first = checker.indexed_functions[0].function_content;
+        let duplicate = checker.indexed_functions[1].function_content;
 
         assert!(checker.query_checked_function(first).is_some());
         assert!(checker.query_checked_function(duplicate).is_none());
@@ -2274,7 +2825,7 @@ mod tests {
         let mut checker = SemanticChecker::new(&[], &[]);
 
         checker.index_declarations(0, 0, module.declarations());
-        let content = checker.indexed_functions[0].content;
+        let content = checker.indexed_functions[0].function_content;
         let declaration = checker.declarations.reference_to_content(content);
 
         assert!(checker.query_checked_function(content).is_none());

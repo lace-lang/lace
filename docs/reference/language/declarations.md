@@ -1006,6 +1006,23 @@ Name resolution of the expression after `:` determines which meaning applies.
 A generic parameter clause must contain at least one parameter. A trailing
 comma is permitted, as in `<N: Int, Element,>`.
 
+Generic parameters form an ordered telescope. While checking one parameter's
+annotation, parameters written earlier in the same clause are visible, but the
+parameter itself and parameters written later are not. Names must be unique
+within one clause. For example, `V: T` is valid in `<T: Type, V: T>`, while
+`<T: U, U: Type>` is invalid because `U` is not yet visible when `T` is
+introduced.
+
+The names bound by a generic parameter clause are reserved throughout that
+clause. A self or later reference is therefore an error even if an enclosing
+scope contains another declaration with the same spelling; it does not fall
+through to that enclosing declaration. This rule keeps the meaning of an
+annotation stable when a binder is added to or reordered within a telescope.
+
+Only the order inside the telescope controls this visibility. The enclosing
+declaration scope is unordered: an annotation may name a module declaration
+written later in the same module, just as it may name one written earlier.
+
 ### Where Clauses
 
 A `where` clause may follow a generic parameter clause to impose additional constraints on generic parameters:

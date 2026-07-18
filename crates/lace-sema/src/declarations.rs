@@ -4,9 +4,10 @@
 //! is not the declaration.  This module inventories each declaration into two
 //! related identities: a [`DeclBinding`] for the logical name introduced to a
 //! scope, and one or more [`DeclContent`] layers for what that declaration
-//! denotes.  The distinction lets a future generic declaration have one
-//! programmer-visible binding whose generic content wraps function, record, or
-//! protocol content.
+//! denotes. A generic declaration has one programmer-visible binding whose
+//! generic content wraps function, record, or protocol content. Its parameters
+//! are separate bindings arranged in persistent prefix scopes, so the frozen
+//! inventory records telescope visibility without relying on checking order.
 //!
 //! The inventory is intentionally not a semantic query engine.  It is frozen
 //! before checking and supplies stable keys to the demand-driven facts retained
@@ -48,6 +49,8 @@ pub enum IndexedSyntaxKind {
     AliasDeclaration,
     /// A function declaration occurrence.
     FunctionDeclaration,
+    /// One parameter occurrence in a generic declaration's telescope.
+    GenericParameter,
 }
 
 /// Durable origin data for one syntax occurrence indexed during checking.
@@ -161,6 +164,8 @@ pub enum DeclContentKind {
     Function(FunctionDeclContent),
     /// A generic binder layer wrapping another content layer.
     Generic(GenericDeclContent),
+    /// One typed compile-time parameter introduced by generic content.
+    GenericParameter(GenericParameterDeclContent),
     /// A type supplied by the compiler's initial prelude.
     BuiltinType(BuiltinTypeDeclContent),
 }
@@ -177,6 +182,7 @@ pub struct FunctionDeclContent;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GenericDeclContent {
     parameters: Vec<DeclBindingID>,
+    parameter_scope: ScopeID,
     inner_content: DeclContentID,
 }
 
@@ -186,9 +192,84 @@ impl GenericDeclContent {
         &self.parameters
     }
 
+    /// Returns the scope in which every parameter is visible.
+    ///
+    /// Each parameter annotation is checked in an earlier prefix scope stored
+    /// on its [`GenericParameterDeclContent`]. The final scope is therefore the
+    /// correct starting point for checking the wrapped declaration.
+    pub fn parameter_scope(&self) -> ScopeID {
+        self.parameter_scope
+    }
+
     /// Returns the concrete content wrapped by this generic layer.
     pub fn inner_content(&self) -> DeclContentID {
         self.inner_content
+    }
+}
+
+/// Concrete content for one binding in a generic declaration's telescope.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GenericParameterDeclContent {
+    generic_content: DeclContentID,
+    ordinal: usize,
+    annotation_scope: ScopeID,
+}
+
+impl GenericParameterDeclContent {
+    /// Returns the generic content that owns this parameter.
+    pub fn generic_content(self) -> DeclContentID {
+        self.generic_content
+    }
+
+    /// Returns the parameter's zero-based position in its telescope.
+    pub fn ordinal(self) -> usize {
+        self.ordinal
+    }
+
+    /// Returns the prefix scope used to check this parameter's annotation.
+    ///
+    /// The scope contains all earlier binders and excludes this binder and all
+    /// later binders.
+    pub fn annotation_scope(self) -> ScopeID {
+        self.annotation_scope
+    }
+}
+
+/// Stable identities allocated for one indexed source function.
+///
+/// A non-generic function exposes its function content directly. A generic
+/// function instead exposes an outer generic layer, while `function_content`
+/// deliberately identifies the wrapped callable definition. Keeping both
+/// identities explicit prevents semantic queries from rediscovering the
+/// content relationship through syntax or names.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct IndexedFunctionDeclaration {
+    binding: DeclBindingID,
+    exposed_content: DeclContentID,
+    function_content: DeclContentID,
+    generic_content: Option<DeclContentID>,
+    signature_scope: ScopeID,
+}
+
+impl IndexedFunctionDeclaration {
+    pub(crate) fn binding(self) -> DeclBindingID {
+        self.binding
+    }
+
+    pub(crate) fn exposed_content(self) -> DeclContentID {
+        self.exposed_content
+    }
+
+    pub(crate) fn function_content(self) -> DeclContentID {
+        self.function_content
+    }
+
+    pub(crate) fn generic_content(self) -> Option<DeclContentID> {
+        self.generic_content
+    }
+
+    pub(crate) fn signature_scope(self) -> ScopeID {
+        self.signature_scope
     }
 }
 
@@ -439,7 +520,7 @@ impl DeclarationIndex {
         &mut self,
         code_block_index: usize,
         function: &FunctionDeclarationSyntax,
-    ) -> (SyntaxID, DeclBindingID, DeclContentID) {
+    ) -> IndexedFunctionDeclaration {
         let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
         self.syntaxes.push(IndexedSyntax {
             origin: SourceSyntaxOrigin {
@@ -450,8 +531,93 @@ impl DeclarationIndex {
         });
 
         let binding_id = DeclBindingID::new(self.program, self.bindings.len());
-        let content_id = DeclContentID::new(self.program, self.contents.len());
         let origin = DeclOrigin::Syntax(syntax_id);
+
+        let Some(generic_parameters) = function.generic_parameters() else {
+            let function_content_id = DeclContentID::new(self.program, self.contents.len());
+
+            self.bindings.push(DeclBinding {
+                origin,
+                name: function.name().text().to_owned(),
+                name_span: Some(function.name().span()),
+                declaration_span: Some(function.span()),
+                containing_scope: self.module_scope,
+                outermost_content: function_content_id,
+            });
+            self.contents.push(DeclContent {
+                origin,
+                binding: binding_id,
+                outer_content: None,
+                kind: DeclContentKind::Function(FunctionDeclContent),
+            });
+            self.insert_name(self.module_scope, function.name().text(), binding_id);
+
+            return IndexedFunctionDeclaration {
+                binding: binding_id,
+                exposed_content: function_content_id,
+                function_content: function_content_id,
+                generic_content: None,
+                signature_scope: self.module_scope,
+            };
+        };
+
+        // Content indexes are chosen before allocation so every edge can be
+        // installed in its final form. The outer generic is followed by the
+        // parameter contents and then the wrapped function content. Parameter
+        // bindings similarly follow the one logical function binding.
+        let generic_content_id = DeclContentID::new(self.program, self.contents.len());
+        let parameter_count = generic_parameters.parameters().len();
+        let function_content_id =
+            DeclContentID::new(self.program, self.contents.len() + parameter_count + 1);
+        let parameter_binding_start = self.bindings.len() + 1;
+        let parameter_content_start = self.contents.len() + 1;
+        let parameter_bindings = (0..parameter_count)
+            .map(|ordinal| DeclBindingID::new(self.program, parameter_binding_start + ordinal))
+            .collect::<Vec<_>>();
+        let parameter_contents = (0..parameter_count)
+            .map(|ordinal| DeclContentID::new(self.program, parameter_content_start + ordinal))
+            .collect::<Vec<_>>();
+        let mut annotation_scope = self.module_scope;
+        let mut indexed_parameter_bindings = Vec::with_capacity(parameter_count);
+        let mut indexed_parameter_contents = Vec::with_capacity(parameter_count);
+
+        for (ordinal, parameter) in generic_parameters.parameters().iter().enumerate() {
+            let parameter_syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+            let parameter_origin = DeclOrigin::Syntax(parameter_syntax_id);
+            let parameter_binding_id = parameter_bindings[ordinal];
+            let parameter_content_id = parameter_contents[ordinal];
+            let visible_scope = self.allocate_scope(Some(annotation_scope));
+
+            self.syntaxes.push(IndexedSyntax {
+                origin: SourceSyntaxOrigin {
+                    code_block_index,
+                    span: parameter.span(),
+                },
+                kind: IndexedSyntaxKind::GenericParameter,
+            });
+            indexed_parameter_bindings.push(DeclBinding {
+                origin: parameter_origin,
+                name: parameter.name().text().to_owned(),
+                name_span: Some(parameter.name().span()),
+                declaration_span: Some(parameter.span()),
+                containing_scope: visible_scope,
+                outermost_content: parameter_content_id,
+            });
+            indexed_parameter_contents.push(DeclContent {
+                origin: parameter_origin,
+                binding: parameter_binding_id,
+                outer_content: None,
+                kind: DeclContentKind::GenericParameter(GenericParameterDeclContent {
+                    generic_content: generic_content_id,
+                    ordinal,
+                    annotation_scope,
+                }),
+            });
+            self.insert_name(visible_scope, parameter.name().text(), parameter_binding_id);
+            annotation_scope = visible_scope;
+        }
+
+        let signature_scope = annotation_scope;
 
         self.bindings.push(DeclBinding {
             origin,
@@ -459,17 +625,35 @@ impl DeclarationIndex {
             name_span: Some(function.name().span()),
             declaration_span: Some(function.span()),
             containing_scope: self.module_scope,
-            outermost_content: content_id,
+            outermost_content: generic_content_id,
         });
+        self.bindings.extend(indexed_parameter_bindings);
         self.contents.push(DeclContent {
             origin,
             binding: binding_id,
             outer_content: None,
+            kind: DeclContentKind::Generic(GenericDeclContent {
+                parameters: parameter_bindings,
+                parameter_scope: signature_scope,
+                inner_content: function_content_id,
+            }),
+        });
+        self.contents.extend(indexed_parameter_contents);
+        self.contents.push(DeclContent {
+            origin,
+            binding: binding_id,
+            outer_content: Some(generic_content_id),
             kind: DeclContentKind::Function(FunctionDeclContent),
         });
         self.insert_name(self.module_scope, function.name().text(), binding_id);
 
-        (syntax_id, binding_id, content_id)
+        IndexedFunctionDeclaration {
+            binding: binding_id,
+            exposed_content: generic_content_id,
+            function_content: function_content_id,
+            generic_content: Some(generic_content_id),
+            signature_scope,
+        }
     }
 
     pub(crate) fn index_alias(
@@ -555,45 +739,14 @@ impl DeclarationIndex {
             .or_default()
             .push(binding);
     }
-
-    #[cfg(test)]
-    fn allocate_synthetic_generic_function(&mut self, name: &str) -> DeclBindingID {
-        let binding_id = DeclBindingID::new(self.program, self.bindings.len());
-        let generic_content_id = DeclContentID::new(self.program, self.contents.len());
-        let function_content_id = DeclContentID::new(self.program, self.contents.len() + 1);
-
-        self.bindings.push(DeclBinding {
-            origin: DeclOrigin::Builtin,
-            name: name.to_owned(),
-            name_span: None,
-            declaration_span: None,
-            containing_scope: self.module_scope,
-            outermost_content: generic_content_id,
-        });
-        self.contents.push(DeclContent {
-            origin: DeclOrigin::Builtin,
-            binding: binding_id,
-            outer_content: None,
-            kind: DeclContentKind::Generic(GenericDeclContent {
-                parameters: Vec::new(),
-                inner_content: function_content_id,
-            }),
-        });
-        self.contents.push(DeclContent {
-            origin: DeclOrigin::Builtin,
-            binding: binding_id,
-            outer_content: Some(generic_content_id),
-            kind: DeclContentKind::Function(FunctionDeclContent),
-        });
-        self.insert_name(self.module_scope, name, binding_id);
-
-        binding_id
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lace_literate::TokenRange;
+    use lace_source::{BytePosition, SourceManager};
+    use lace_syntax::{DeclarationSyntax, ModuleSyntax};
 
     fn declaration_index() -> (TypeStore, DeclarationIndex) {
         let program = SemanticProgramID::fresh();
@@ -604,9 +757,13 @@ mod tests {
     }
 
     #[test]
-    fn generic_and_function_content_share_one_logical_binding() {
+    fn generic_function_content_and_parameters_have_their_distinct_owners() {
         let (_, mut declarations) = declaration_index();
-        let binding_id = declarations.allocate_synthetic_generic_function("identity");
+        let function_syntax = parse_function(
+            "func identity<T: Type, N: Int, V: T>(value: V) -> T { return value }\n",
+        );
+        let indexed = declarations.index_function(7, &function_syntax);
+        let binding_id = indexed.binding();
         let binding = declarations.binding(binding_id).unwrap();
         let generic_id = binding.outermost_content();
         let generic = declarations.content(generic_id).unwrap();
@@ -614,13 +771,140 @@ mod tests {
             panic!("the binding should denote its outer generic content");
         };
         let function_id = generic_kind.inner_content();
-        let function = declarations.content(function_id).unwrap();
+        let function_content = declarations.content(function_id).unwrap();
 
         assert_eq!(generic.binding(), binding_id);
-        assert_eq!(function.binding(), binding_id);
-        assert_eq!(function.outer_content(), Some(generic_id));
+        assert_eq!(function_content.binding(), binding_id);
+        assert_eq!(function_content.outer_content(), Some(generic_id));
+        assert!(matches!(binding.origin(), DeclOrigin::Syntax(_)));
+        assert_eq!(indexed.exposed_content(), generic_id);
+        assert_eq!(indexed.function_content(), function_id);
+        assert_eq!(indexed.generic_content(), Some(generic_id));
+        assert_eq!(indexed.signature_scope(), generic_kind.parameter_scope());
         assert!(matches!(
-            function.kind(),
+            function_content.kind(),
+            DeclContentKind::Function(FunctionDeclContent)
+        ));
+
+        let parameter_syntax = function_syntax_parameters(&function_syntax);
+        assert_eq!(generic_kind.parameters().len(), parameter_syntax.len());
+
+        for (ordinal, (parameter_binding_id, parameter_syntax)) in generic_kind
+            .parameters()
+            .iter()
+            .copied()
+            .zip(parameter_syntax)
+            .enumerate()
+        {
+            let parameter_binding = declarations.binding(parameter_binding_id).unwrap();
+            let parameter_content = declarations
+                .content(parameter_binding.outermost_content())
+                .unwrap();
+            let DeclContentKind::GenericParameter(parameter_kind) = parameter_content.kind() else {
+                panic!("a generic parameter binding should expose parameter content");
+            };
+            let DeclOrigin::Syntax(parameter_syntax_id) = parameter_binding.origin() else {
+                panic!("a source generic parameter should have a syntax origin");
+            };
+            let indexed_syntax = declarations.syntax(parameter_syntax_id).unwrap();
+
+            assert_ne!(parameter_binding_id, binding_id);
+            assert_eq!(parameter_content.binding(), parameter_binding_id);
+            assert_eq!(parameter_content.outer_content(), None);
+            assert_eq!(parameter_kind.generic_content(), generic_id);
+            assert_eq!(parameter_kind.ordinal(), ordinal);
+            assert_eq!(indexed_syntax.kind(), IndexedSyntaxKind::GenericParameter);
+            assert_eq!(indexed_syntax.origin().code_block_index(), 7);
+            assert_eq!(indexed_syntax.origin().span(), parameter_syntax.span());
+            assert_eq!(
+                parameter_binding.name_span(),
+                Some(parameter_syntax.name().span())
+            );
+        }
+    }
+
+    #[test]
+    fn generic_parameter_scopes_form_frozen_telescope_prefixes() {
+        let (_, mut declarations) = declaration_index();
+        let function =
+            parse_function("func project<T: Type, N: Int, V: T>(value: V) -> T { return value }\n");
+        let indexed = declarations.index_function(0, &function);
+        let generic_id = indexed.generic_content().unwrap();
+        let generic = declarations.content(generic_id).unwrap();
+        let DeclContentKind::Generic(generic_kind) = generic.kind() else {
+            panic!("a generic source function should expose generic content");
+        };
+        let parameter_names = ["T", "N", "V"];
+        let mut expected_annotation_scope = declarations.module_scope();
+
+        for (ordinal, parameter_binding_id) in generic_kind.parameters().iter().copied().enumerate()
+        {
+            let parameter_binding = declarations.binding(parameter_binding_id).unwrap();
+            let parameter_content = declarations
+                .content(parameter_binding.outermost_content())
+                .unwrap();
+            let DeclContentKind::GenericParameter(parameter_kind) = parameter_content.kind() else {
+                panic!("the telescope should contain only generic parameters");
+            };
+
+            assert_eq!(parameter_kind.annotation_scope(), expected_annotation_scope);
+            assert_eq!(
+                declarations
+                    .scope(parameter_binding.containing_scope())
+                    .unwrap()
+                    .parent(),
+                Some(expected_annotation_scope)
+            );
+
+            for earlier_name in &parameter_names[..ordinal] {
+                assert!(matches!(
+                    declarations.lookup(parameter_kind.annotation_scope(), earlier_name),
+                    NameLookup::Unique(_)
+                ));
+            }
+            for unavailable_name in &parameter_names[ordinal..] {
+                assert_eq!(
+                    declarations.lookup(parameter_kind.annotation_scope(), unavailable_name),
+                    NameLookup::NotFound
+                );
+            }
+
+            let NameLookup::Unique(candidate) = declarations.lookup(
+                parameter_binding.containing_scope(),
+                parameter_names[ordinal],
+            ) else {
+                panic!("a parameter should become visible in its own prefix scope");
+            };
+            assert_eq!(
+                candidate.declaration().content(),
+                parameter_binding.outermost_content()
+            );
+
+            expected_annotation_scope = parameter_binding.containing_scope();
+        }
+
+        assert_eq!(generic_kind.parameter_scope(), expected_annotation_scope);
+        assert_eq!(indexed.signature_scope(), expected_annotation_scope);
+    }
+
+    #[test]
+    fn nongeneric_functions_keep_their_direct_content_and_module_scope() {
+        let (_, mut declarations) = declaration_index();
+        let function = parse_function("func value() -> Int32 { return 0 }\n");
+        let indexed = declarations.index_function(0, &function);
+
+        assert_eq!(indexed.exposed_content(), indexed.function_content());
+        assert_eq!(indexed.generic_content(), None);
+        assert_eq!(indexed.signature_scope(), declarations.module_scope());
+
+        let binding = declarations.binding(indexed.binding()).unwrap();
+        let content = declarations.content(indexed.function_content()).unwrap();
+
+        assert_eq!(binding.outermost_content(), indexed.function_content());
+        assert_eq!(content.binding(), indexed.binding());
+        assert_eq!(content.outer_content(), None);
+        assert!(matches!(
+            content.kind(),
             DeclContentKind::Function(FunctionDeclContent)
         ));
     }
@@ -642,5 +926,41 @@ mod tests {
             content.kind(),
             DeclContentKind::BuiltinType(kind) if kind.checked_type() == types.int32()
         ));
+    }
+
+    fn parse_function(text: &str) -> FunctionDeclarationSyntax {
+        let module = parse_module(text);
+        let [DeclarationSyntax::Function(function)] = module.declarations() else {
+            panic!("test source should contain exactly one function");
+        };
+
+        function.as_ref().clone()
+    }
+
+    fn function_syntax_parameters(
+        function: &FunctionDeclarationSyntax,
+    ) -> &[lace_syntax::GenericParameterSyntax] {
+        function
+            .generic_parameters()
+            .expect("test function should be generic")
+            .parameters()
+    }
+
+    fn parse_module(text: &str) -> ModuleSyntax {
+        let mut sources = SourceManager::new();
+        let source_id = sources.add_source("declarations-test.lace", text);
+        let source = sources.source(source_id).expect("test source should exist");
+        let whole_file_span = source
+            .span(BytePosition::new(0), source.text().end_position())
+            .expect("the whole test source should form a valid span");
+        let lexed_code_block =
+            lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
+        let chunks = lace_literate::chunk_code_block(&lexed_code_block);
+        let module_chunk = chunks
+            .module_chunk()
+            .unwrap_or(TokenRange::new(0, lexed_code_block.tokens().len()));
+
+        lace_syntax::parse_module_chunk(&lexed_code_block, module_chunk)
+            .expect("test source should parse as a module")
     }
 }
