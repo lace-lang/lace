@@ -175,6 +175,31 @@ where
             .push(diagnostic);
     }
 
+    /// Captures the active provider and its current diagnostic count.
+    ///
+    /// A caller outside query evaluation receives `None`; compiler phases that
+    /// can run both inside and outside a provider use this distinction to route
+    /// diagnostics without inventing a second sink.
+    pub(crate) fn diagnostic_checkpoint(&self) -> Option<(K, usize)> {
+        self.active
+            .last()
+            .map(|query| (query.key.clone(), query.diagnostics.len()))
+    }
+
+    /// Returns whether the same active provider emitted another diagnostic.
+    pub(crate) fn diagnostics_changed_since(&self, key: &K, count: usize) -> bool {
+        let active = self
+            .active
+            .last()
+            .expect("a query diagnostic checkpoint requires an active provider");
+        assert!(
+            &active.key == key,
+            "a query diagnostic checkpoint must be tested in its owning provider"
+        );
+
+        active.diagnostics.len() != count
+    }
+
     /// Completes the top active query and installs its immutable memo.
     ///
     /// Completing a key that is not the top active query is a provider
@@ -455,6 +480,33 @@ mod tests {
             vec!["outer before child", "outer after child", "child"],
             "cache hits must not replay memo-owned diagnostics"
         );
+    }
+
+    #[test]
+    fn diagnostic_checkpoints_follow_one_active_provider_across_nested_queries() {
+        let mut runtime = TestRuntime::new();
+
+        assert!(matches!(
+            runtime.begin(TestQuery::A),
+            QueryEvaluation::Start
+        ));
+        let (checkpoint_key, checkpoint_count) = runtime
+            .diagnostic_checkpoint()
+            .expect("A should own the checkpoint");
+        assert!(matches!(
+            runtime.begin(TestQuery::B),
+            QueryEvaluation::Start
+        ));
+        runtime.emit_diagnostic("child only");
+        runtime.finish(TestQuery::B, 2);
+
+        assert!(
+            !runtime.diagnostics_changed_since(&checkpoint_key, checkpoint_count),
+            "a child diagnostic must not change its parent's checkpoint"
+        );
+        runtime.emit_diagnostic("parent");
+        assert!(runtime.diagnostics_changed_since(&checkpoint_key, checkpoint_count));
+        runtime.finish(TestQuery::A, 1);
     }
 
     #[test]

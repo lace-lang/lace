@@ -587,9 +587,17 @@ struct SemanticChecker<'syntax> {
     indexed_functions: Vec<IndexedFunction<'syntax>>,
     indexed_function_spans: HashSet<Span>,
     diagnostics: Vec<Diagnostic>,
-    reported_query_diagnostic_count: usize,
     declaration_scrap_references: &'syntax [ParsedDeclarationScrapReference],
     statement_scrap_references: &'syntax [ParsedStatementScrapReference],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SemanticDiagnosticCheckpoint {
+    Phase(usize),
+    Query {
+        query: SemanticQuery,
+        diagnostic_count: usize,
+    },
 }
 
 impl<'syntax> SemanticChecker<'syntax> {
@@ -603,7 +611,6 @@ impl<'syntax> SemanticChecker<'syntax> {
             indexed_functions: Vec::new(),
             indexed_function_spans: HashSet::new(),
             diagnostics: Vec::new(),
-            reported_query_diagnostic_count: 0,
             declaration_scrap_references,
             statement_scrap_references,
         }
@@ -629,24 +636,18 @@ impl<'syntax> SemanticChecker<'syntax> {
             );
         }
 
-        let redeclarations = self.query_redeclaration_validation(self.declarations.module_scope());
-        self.collect_new_query_diagnostics();
+        self.query_redeclaration_validation(self.declarations.module_scope());
 
         for function_index in 0..self.indexed_functions.len() {
             let indexed_function = self.indexed_functions[function_index];
 
-            if redeclarations.is_duplicate(indexed_function.content) {
-                continue;
-            }
-
-            if let Some(function) = self.check_function(indexed_function) {
+            if let Some(function) = self.query_checked_function(indexed_function.content) {
                 hir_modules[indexed_function.output_module_index]
                     .functions
                     .push(function);
             }
         }
 
-        self.collect_new_query_diagnostics();
         self.finish(hir_modules)
     }
 
@@ -704,7 +705,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let Some(parsed_reference) =
             self.parsed_declaration_scrap_reference(code_block_index, reference)
         else {
-            self.diagnostics.push(Diagnostic::new(
+            self.emit_diagnostic(Diagnostic::new(
                 Severity::Error,
                 format!(
                     "unresolved declaration scrap reference `{}`",
@@ -923,19 +924,54 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
     }
 
-    fn collect_new_query_diagnostics(&mut self) {
-        let diagnostics = self.semantic_database.aggregate_diagnostics();
-
-        self.diagnostics.extend(
-            diagnostics
-                .iter()
-                .skip(self.reported_query_diagnostic_count)
-                .cloned(),
-        );
-        self.reported_query_diagnostic_count = diagnostics.len();
+    /// Routes a semantic diagnostic to the fact currently being computed.
+    ///
+    /// Some focused white-box tests invoke expression helpers outside a query;
+    /// those diagnostics remain in the checker's phase-level sink.  Production
+    /// body checking runs under `CheckedFunction`, so its diagnostics become
+    /// immutable provenance on that query's memo.
+    fn emit_diagnostic(&mut self, diagnostic: Diagnostic) {
+        if self.semantic_database.diagnostic_checkpoint().is_some() {
+            self.semantic_database.emit_diagnostic(diagnostic);
+        } else {
+            self.diagnostics.push(diagnostic);
+        }
     }
 
-    fn finish(self, modules: Vec<HIRModule>) -> Result<CheckedProgram, SemanticError> {
+    fn diagnostic_checkpoint(&self) -> SemanticDiagnosticCheckpoint {
+        if let Some((query, diagnostic_count)) = self.semantic_database.diagnostic_checkpoint() {
+            SemanticDiagnosticCheckpoint::Query {
+                query,
+                diagnostic_count,
+            }
+        } else {
+            SemanticDiagnosticCheckpoint::Phase(self.diagnostics.len())
+        }
+    }
+
+    fn diagnostics_changed_since(&self, checkpoint: SemanticDiagnosticCheckpoint) -> bool {
+        match checkpoint {
+            SemanticDiagnosticCheckpoint::Phase(diagnostic_count) => {
+                assert!(
+                    self.semantic_database.diagnostic_checkpoint().is_none(),
+                    "a phase diagnostic checkpoint cannot be tested inside a query"
+                );
+
+                self.diagnostics.len() != diagnostic_count
+            }
+            SemanticDiagnosticCheckpoint::Query {
+                query,
+                diagnostic_count,
+            } => self
+                .semantic_database
+                .diagnostics_changed_since(query, diagnostic_count),
+        }
+    }
+
+    fn finish(mut self, modules: Vec<HIRModule>) -> Result<CheckedProgram, SemanticError> {
+        self.diagnostics
+            .extend(self.semantic_database.aggregate_diagnostics());
+
         if self.diagnostics.is_empty() {
             Ok(CheckedProgram {
                 declarations: self.declarations,
@@ -949,10 +985,78 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
     }
 
-    fn check_function(&mut self, indexed: IndexedFunction<'syntax>) -> Option<HIRFunction> {
-        let function = indexed.syntax;
-        let declaration = self.declarations.reference_to_content(indexed.content);
+    /// Demands one checked function without allowing calls to force other bodies.
+    fn query_checked_function(&mut self, content: DeclContentID) -> Option<HIRFunction> {
+        let query = SemanticQuery::CheckedFunction(content);
+
+        match self.semantic_database.begin(query) {
+            semantic_database::SemanticQueryEvaluation::Cached(fact) => {
+                let SemanticFact::CheckedFunction(function) = fact else {
+                    panic!("a checked-function query must cache checked function HIR");
+                };
+
+                function
+            }
+            semantic_database::SemanticQueryEvaluation::Start => {
+                let function = self.compute_checked_function(content);
+                self.semantic_database
+                    .finish(query, SemanticFact::CheckedFunction(function.clone()));
+
+                function
+            }
+            semantic_database::SemanticQueryEvaluation::Cycle(cycle) => {
+                panic!(
+                    "checked-function queries must be acyclic, but re-entered through {:?}",
+                    cycle.path()
+                )
+            }
+        }
+    }
+
+    fn compute_checked_function(&mut self, content: DeclContentID) -> Option<HIRFunction> {
+        let indexed = self
+            .indexed_functions
+            .iter()
+            .copied()
+            .find(|function| function.content == content)
+            .expect("checked-function queries must target indexed function content");
+        let declaration_content = self
+            .declarations
+            .content(content)
+            .expect("indexed function content should remain in the declaration inventory");
+        let binding = self
+            .declarations
+            .binding(declaration_content.binding())
+            .expect("indexed function content should retain its logical binding");
+        let redeclarations = self.query_redeclaration_validation(binding.containing_scope());
+        let declaration = self.declarations.reference_to_content(content);
         let signature = self.query_callable_signature(declaration);
+
+        if redeclarations.is_duplicate(content) {
+            return None;
+        }
+
+        // A poisoned signature cannot contribute HIR to a successful program,
+        // but its body may contain independent errors that remain useful to the
+        // author.  Check the body under the error type to preserve those
+        // diagnostics, then withhold the function fact regardless of whether
+        // the body itself recovered cleanly.
+        let signature_contains_error = signature.contains_error();
+        let function = self.check_function_hir(indexed, signature);
+
+        if signature_contains_error {
+            None
+        } else {
+            function
+        }
+    }
+
+    fn check_function_hir(
+        &mut self,
+        indexed: IndexedFunction<'syntax>,
+        signature: CallableSignature,
+    ) -> Option<HIRFunction> {
+        let function = indexed.syntax;
         let parameters = function
             .parameters()
             .parameters()
@@ -1054,7 +1158,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         statement_syntax: &[StatementSyntax],
         return_type: TypeID,
     ) -> Option<HIRBlock> {
-        let diagnostics_before = self.diagnostics.len();
+        let diagnostics_before = self.diagnostic_checkpoint();
         let mut statements = Vec::new();
 
         for statement in statement_syntax {
@@ -1064,10 +1168,10 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
         }
 
-        if self.diagnostics.len() == diagnostics_before {
-            Some(HIRBlock { span, statements })
-        } else {
+        if self.diagnostics_changed_since(diagnostics_before) {
             None
+        } else {
+            Some(HIRBlock { span, statements })
         }
     }
 
@@ -1096,7 +1200,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let Some(parsed_reference) =
             self.parsed_statement_scrap_reference(code_block_index, reference)
         else {
-            self.diagnostics.push(Diagnostic::new(
+            self.emit_diagnostic(Diagnostic::new(
                 Severity::Error,
                 format!(
                     "unresolved statement scrap reference `{}`",
@@ -1110,7 +1214,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
             return None;
         };
-        let diagnostics_before = self.diagnostics.len();
+        let diagnostics_before = self.diagnostic_checkpoint();
         let definition_bodies = parsed_reference.definition_bodies().to_vec();
         let mut checked_bodies = Vec::with_capacity(definition_bodies.len());
 
@@ -1124,14 +1228,14 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
         }
 
-        if self.diagnostics.len() == diagnostics_before {
+        if self.diagnostics_changed_since(diagnostics_before) {
+            None
+        } else {
             Some(HIRStatementScrapReference {
                 span: reference.span(),
                 raw_name: reference.reference().raw_name().to_owned(),
                 definition_bodies: checked_bodies,
             })
-        } else {
-            None
         }
     }
 
@@ -1190,7 +1294,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         return_type: TypeID,
     ) -> HIRExpression {
         if return_type != TypeID::ERROR {
-            self.diagnostics.push(Diagnostic::new(
+            self.emit_diagnostic(Diagnostic::new(
                 Severity::Error,
                 format!(
                     "return statement must return `{}`",
@@ -1243,7 +1347,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         expression: &CallExpressionSyntax,
     ) -> IntermediateExpression {
         let ExpressionSyntax::Identifier(callee_syntax) = expression.callee() else {
-            self.diagnostics.push(Diagnostic::new(
+            self.emit_diagnostic(Diagnostic::new(
                 Severity::Error,
                 "this function-call form is not implemented yet",
                 Label::new(
@@ -1326,7 +1430,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                         return None;
                     }
 
-                    self.diagnostics.push(Diagnostic::new(
+                    self.emit_diagnostic(Diagnostic::new(
                         Severity::Error,
                         format!("overload resolution for `{callee_name}` is not implemented yet"),
                         Label::new(
@@ -1345,7 +1449,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .expect("lookup candidates should refer to indexed declaration content");
 
         if !matches!(content.kind(), DeclContentKind::Function(_)) {
-            self.diagnostics.push(Diagnostic::new(
+            self.emit_diagnostic(Diagnostic::new(
                 Severity::Error,
                 format!("`{callee_name}` is not a directly callable function"),
                 Label::new(callee_syntax.span(), "unsupported callee declaration"),
@@ -1399,7 +1503,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 diagnostic.with_secondary_label(Label::new(name_span, "function declared here"));
         }
 
-        self.diagnostics.push(diagnostic);
+        self.emit_diagnostic(diagnostic);
     }
 
     fn coerce_intermediate_expression(
@@ -1416,7 +1520,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 if expression.type_id() == expected_type {
                     expression
                 } else {
-                    self.diagnostics.push(Diagnostic::new(
+                    self.emit_diagnostic(Diagnostic::new(
                         Severity::Error,
                         format!(
                             "expected `{}`, found `{}`",
@@ -1437,7 +1541,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 })
             }
             IntermediateExpression::StringLiteral { span } => {
-                self.diagnostics.push(Diagnostic::new(
+                self.emit_diagnostic(Diagnostic::new(
                     Severity::Error,
                     format!(
                         "expected `{}`, found string literal",
@@ -1455,7 +1559,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     }
 
     fn diagnose_unknown_name(&mut self, expression: &IdentifierExpressionSyntax) {
-        self.diagnostics.push(Diagnostic::new(
+        self.emit_diagnostic(Diagnostic::new(
             Severity::Error,
             format!("unknown name `{}`", expression.name().text()),
             Label::new(expression.span(), "name is not bound in this scope"),
@@ -1712,6 +1816,50 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_function_roots_are_memoized_without_checking_their_bodies() {
+        let module = parse_module(
+            "func repeated() -> Int32\n\
+             {\n\
+                 return 0\n\
+             }\n\
+             func repeated() -> Int32\n\
+             {\n\
+                 return unknown\n\
+             }\n",
+        );
+        let mut checker = SemanticChecker::new(&[], &[]);
+
+        checker.index_declarations(0, 0, module.declarations());
+        let first = checker.indexed_functions[0].content;
+        let duplicate = checker.indexed_functions[1].content;
+
+        assert!(checker.query_checked_function(first).is_some());
+        assert!(checker.query_checked_function(duplicate).is_none());
+
+        let duplicate_record = checker
+            .semantic_database
+            .record(SemanticQuery::CheckedFunction(duplicate))
+            .expect("the duplicate declaration should still be demanded as a root");
+        assert!(duplicate_record.diagnostics().is_empty());
+        assert!(matches!(
+            duplicate_record.fact(),
+            SemanticFact::CheckedFunction(None)
+        ));
+
+        let validation_record = checker
+            .semantic_database
+            .record(SemanticQuery::RedeclarationValidation(
+                checker.declarations.module_scope(),
+            ))
+            .expect("duplicate status should come from scope validation");
+        assert_eq!(validation_record.diagnostics().len(), 1);
+        assert_eq!(
+            validation_record.diagnostics()[0].message(),
+            "duplicate declaration `repeated`"
+        );
+    }
+
+    #[test]
     fn requires_explicit_int32_return_type() {
         let module = parse_module("func main()\n{\n    return 0\n}\n");
 
@@ -1751,6 +1899,51 @@ mod tests {
         assert_eq!(error.diagnostics().len(), 2);
         assert_eq!(error.diagnostics()[0].message(), "unknown type `Number`");
         assert_eq!(error.diagnostics()[1].message(), "unknown name `answer`");
+    }
+
+    #[test]
+    fn checked_function_and_signature_queries_own_only_their_direct_diagnostics() {
+        let module = parse_module(
+            "func main() -> Mystery\n\
+             {\n\
+                 return answer\n\
+             }\n",
+        );
+        let mut checker = SemanticChecker::new(&[], &[]);
+
+        checker.index_declarations(0, 0, module.declarations());
+        let content = checker.indexed_functions[0].content;
+        let declaration = checker.declarations.reference_to_content(content);
+
+        assert!(checker.query_checked_function(content).is_none());
+
+        let signature_record = checker
+            .semantic_database
+            .record(SemanticQuery::CallableSignature(declaration))
+            .expect("the invalid signature should still complete its query");
+        assert_eq!(signature_record.diagnostics().len(), 1);
+        assert_eq!(
+            signature_record.diagnostics()[0].message(),
+            "unknown type `Mystery`"
+        );
+
+        let function_record = checker
+            .semantic_database
+            .record(SemanticQuery::CheckedFunction(content))
+            .expect("the invalid body should still complete its query");
+        assert_eq!(function_record.diagnostics().len(), 1);
+        assert_eq!(
+            function_record.diagnostics()[0].message(),
+            "unknown name `answer`"
+        );
+        assert!(matches!(
+            function_record.fact(),
+            SemanticFact::CheckedFunction(None)
+        ));
+        assert!(
+            checker.diagnostics.is_empty(),
+            "query diagnostics must not leak into the phase sink before aggregation"
+        );
     }
 
     #[test]

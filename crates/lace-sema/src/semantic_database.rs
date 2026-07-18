@@ -20,7 +20,7 @@ use std::sync::Arc;
 use lace_diagnostics::Diagnostic;
 
 use crate::query::{QueryCycle, QueryEvaluation, QueryMemo, QueryRuntime};
-use crate::{CallableSignature, DeclContentID, DeclRef, ScopeID};
+use crate::{CallableSignature, DeclContentID, DeclRef, HIRFunction, ScopeID};
 
 /// One demand that can be memoized by the initial semantic database.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -29,6 +29,8 @@ pub enum SemanticQuery {
     CallableSignature(DeclRef),
     /// Validate same-scope function declarations after signatures are known.
     RedeclarationValidation(ScopeID),
+    /// Check one function body parametrically under its declaration content.
+    CheckedFunction(DeclContentID),
 }
 
 impl SemanticQuery {
@@ -44,6 +46,9 @@ impl SemanticQuery {
             SemanticQuery::RedeclarationValidation(_) => {
                 SemanticQueryCyclePolicy::AcyclicByConstruction
             }
+            // Calls request signatures rather than checked bodies.  A body
+            // recurrence would therefore expose an invalid provider edge.
+            SemanticQuery::CheckedFunction(_) => SemanticQueryCyclePolicy::AcyclicByConstruction,
         }
     }
 }
@@ -64,6 +69,8 @@ pub enum SemanticFact {
     CallableSignature(CallableSignature),
     /// The duplicate declarations discovered for one lexical scope.
     RedeclarationValidation(RedeclarationValidation),
+    /// Checked HIR for one function, or no HIR after recoverable diagnostics.
+    CheckedFunction(Option<HIRFunction>),
 }
 
 /// Result of comparing all callable signatures in one lexical scope.
@@ -155,6 +162,19 @@ impl SemanticDatabase {
 
     pub(crate) fn emit_diagnostic(&mut self, diagnostic: Diagnostic) {
         self.runtime.emit_diagnostic(diagnostic);
+    }
+
+    pub(crate) fn diagnostic_checkpoint(&self) -> Option<(SemanticQuery, usize)> {
+        self.runtime.diagnostic_checkpoint()
+    }
+
+    pub(crate) fn diagnostics_changed_since(
+        &self,
+        query: SemanticQuery,
+        diagnostic_count: usize,
+    ) -> bool {
+        self.runtime
+            .diagnostics_changed_since(&query, diagnostic_count)
     }
 
     pub(crate) fn aggregate_diagnostics(&self) -> Vec<Diagnostic> {
