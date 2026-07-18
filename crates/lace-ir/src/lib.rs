@@ -1109,6 +1109,7 @@ mod tests {
 
         for declaration in module.declarations() {
             match declaration {
+                DeclarationSyntax::Alias(_) => {}
                 DeclarationSyntax::Function(function) => {
                     for statement in function.body().statements() {
                         let StatementSyntax::ScrapReference(reference) = statement else {

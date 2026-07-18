@@ -3,15 +3,18 @@
     reason = "HIR and ID are repository-wide spellings for compiler acronyms."
 )]
 
+mod compile_time;
 mod declarations;
 mod identity;
 mod query;
 mod semantic_database;
 
+pub use compile_time::{CompileTimeTerm, ConcreteValue};
 pub use declarations::{
-    BuiltinTypeDeclContent, DeclBinding, DeclContent, DeclContentKind, DeclOrigin, DeclRef,
-    DeclarationIndex, FunctionDeclContent, GenericDeclContent, IndexedSyntax, IndexedSyntaxKind,
-    LookupCandidate, NameLookup, OverloadSet, Scope, SourceSyntaxOrigin, SubstitutionEnvironment,
+    AliasDeclContent, BuiltinTypeDeclContent, DeclBinding, DeclContent, DeclContentKind,
+    DeclOrigin, DeclRef, DeclarationIndex, FunctionDeclContent, GenericDeclContent, IndexedSyntax,
+    IndexedSyntaxKind, LookupCandidate, NameLookup, OverloadSet, Scope, SourceSyntaxOrigin,
+    SubstitutionEnvironment,
 };
 pub use identity::{
     DeclBindingID, DeclContentID, ScopeID, SemanticProgramID, SubstitutionEnvironmentID, SyntaxID,
@@ -30,7 +33,7 @@ use lace_diagnostics::{
 };
 use lace_source::Span;
 use lace_syntax::{
-    BlockSyntax, CallExpressionSyntax, DeclarationSyntax, ExpressionSyntax,
+    AliasDeclarationSyntax, BlockSyntax, CallExpressionSyntax, DeclarationSyntax, ExpressionSyntax,
     FunctionDeclarationSyntax, IdentifierExpressionSyntax, ModuleSyntax, NamedTypeSyntax,
     ParsedDeclarationScrapReference, ParsedStatementScrapReference, ReturnStatementSyntax,
     ScrapReferenceStatementSyntax, ScrapReferenceSyntax, StatementSequenceSyntax, StatementSyntax,
@@ -38,10 +41,13 @@ use lace_syntax::{
 
 /// Checks one parsed module and returns HIR with its declaration-identity owner.
 ///
-/// The first semantic slice supports direct function declarations with explicit
-/// `-> Int32` return types and `return 0` style function bodies. Literate scrap
-/// references should be resolved and parsed by a higher layer before this API is
-/// asked to check their contents.
+/// The current semantic surface supports direct functions and unannotated
+/// transparent aliases whose initializer is an identifier naming a builtin
+/// type or another alias. Alias syntax already admits ordinary expressions;
+/// broader compile-time evaluation and contextual alias annotations remain
+/// later semantic capabilities. Literate scrap references should be resolved
+/// and parsed by a higher layer before this API is asked to check their
+/// contents.
 pub fn check_module(module: &ModuleSyntax) -> Result<CheckedProgram, SemanticError> {
     let input = ModuleSyntaxInput::new(0, module);
 
@@ -547,6 +553,12 @@ impl fmt::Display for SemanticError {
 impl Error for SemanticError {}
 
 #[derive(Clone, Copy)]
+struct IndexedAlias<'syntax> {
+    content: DeclContentID,
+    syntax: &'syntax AliasDeclarationSyntax,
+}
+
+#[derive(Clone, Copy)]
 struct IndexedFunction<'syntax> {
     content: DeclContentID,
     code_block_index: usize,
@@ -584,8 +596,9 @@ impl CallableSignature {
 struct SemanticChecker<'syntax> {
     declarations: DeclarationIndex,
     semantic_database: SemanticDatabase,
+    indexed_aliases: Vec<IndexedAlias<'syntax>>,
     indexed_functions: Vec<IndexedFunction<'syntax>>,
-    indexed_function_spans: HashSet<Span>,
+    indexed_declaration_spans: HashSet<Span>,
     diagnostics: Vec<Diagnostic>,
     declaration_scrap_references: &'syntax [ParsedDeclarationScrapReference],
     statement_scrap_references: &'syntax [ParsedStatementScrapReference],
@@ -608,8 +621,9 @@ impl<'syntax> SemanticChecker<'syntax> {
         Self {
             declarations: DeclarationIndex::new(),
             semantic_database: SemanticDatabase::new(),
+            indexed_aliases: Vec::new(),
             indexed_functions: Vec::new(),
-            indexed_function_spans: HashSet::new(),
+            indexed_declaration_spans: HashSet::new(),
             diagnostics: Vec::new(),
             declaration_scrap_references,
             statement_scrap_references,
@@ -636,6 +650,15 @@ impl<'syntax> SemanticChecker<'syntax> {
             );
         }
 
+        for alias_index in 0..self.indexed_aliases.len() {
+            let indexed_alias = self.indexed_aliases[alias_index];
+            let declaration = self
+                .declarations
+                .reference_to_content(indexed_alias.content);
+
+            self.query_alias_value(declaration);
+        }
+
         self.query_redeclaration_validation(self.declarations.module_scope());
 
         for function_index in 0..self.indexed_functions.len() {
@@ -659,6 +682,9 @@ impl<'syntax> SemanticChecker<'syntax> {
     ) {
         for declaration in declarations {
             match declaration {
+                DeclarationSyntax::Alias(alias) => {
+                    self.index_alias(code_block_index, alias);
+                }
                 DeclarationSyntax::Function(function) => {
                     self.index_function(output_module_index, code_block_index, function);
                 }
@@ -673,6 +699,18 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
     }
 
+    fn index_alias(&mut self, code_block_index: usize, alias: &'syntax AliasDeclarationSyntax) {
+        if !self.indexed_declaration_spans.insert(alias.span()) {
+            return;
+        }
+
+        let (_, _, content) = self.declarations.index_alias(code_block_index, alias);
+        self.indexed_aliases.push(IndexedAlias {
+            content,
+            syntax: alias,
+        });
+    }
+
     fn index_function(
         &mut self,
         output_module_index: usize,
@@ -683,7 +721,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         // presentation reference.  Its source span identifies the one syntax
         // occurrence within this compiler request, so it receives one semantic
         // binding no matter how many references expose it.
-        if !self.indexed_function_spans.insert(function.span()) {
+        if !self.indexed_declaration_spans.insert(function.span()) {
             return;
         }
 
@@ -694,6 +732,215 @@ impl<'syntax> SemanticChecker<'syntax> {
             output_module_index,
             syntax: function,
         });
+    }
+
+    /// Demands the normalized compile-time value of one transparent alias.
+    ///
+    /// The complete declaration reference is the key because substitutions
+    /// will affect generic alias values.  The first provider accepts only the
+    /// empty environment and identifier initializers, but clients already use
+    /// the durable specialization-shaped query boundary.
+    fn query_alias_value(&mut self, declaration: DeclRef) -> CompileTimeTerm {
+        let query = SemanticQuery::AliasValue(declaration);
+
+        match self.semantic_database.begin(query) {
+            semantic_database::SemanticQueryEvaluation::Cached(fact) => {
+                let SemanticFact::AliasValue(value) = fact else {
+                    panic!("an alias-value query must cache a compile-time term");
+                };
+
+                value
+            }
+            semantic_database::SemanticQueryEvaluation::Start => {
+                let value = self.compute_alias_value(declaration);
+                self.semantic_database
+                    .finish(query, SemanticFact::AliasValue(value.clone()));
+
+                value
+            }
+            semantic_database::SemanticQueryEvaluation::Cycle(cycle) => {
+                self.recover_alias_value_cycle(cycle.path())
+            }
+        }
+    }
+
+    fn compute_alias_value(&mut self, declaration: DeclRef) -> CompileTimeTerm {
+        let indexed = self
+            .indexed_aliases
+            .iter()
+            .copied()
+            .find(|alias| alias.content == declaration.content())
+            .expect("alias-value queries must target indexed alias content");
+
+        if let Some(annotation) = indexed.syntax.annotation() {
+            self.emit_diagnostic(Diagnostic::new(
+                Severity::Error,
+                "alias type annotations are not supported by the prototype evaluator",
+                Label::new(
+                    annotation.span(),
+                    "remove this annotation until contextual compile-time checking is available",
+                ),
+            ));
+
+            return CompileTimeTerm::Error;
+        }
+
+        self.evaluate_alias_initializer(indexed.syntax)
+    }
+
+    /// Evaluates the deliberately narrow first alias-initializer subset.
+    ///
+    /// Parsing accepts every ordinary expression form supported by the CST.
+    /// Evaluation initially accepts only an identifier that resolves to a
+    /// builtin type or another alias.  Keeping the rejection here makes the
+    /// prototype boundary explicit without redefining Lace's expression
+    /// grammar around current compiler capability.
+    fn evaluate_alias_initializer(&mut self, alias: &AliasDeclarationSyntax) -> CompileTimeTerm {
+        let ExpressionSyntax::Identifier(identifier) = alias.value() else {
+            self.emit_diagnostic(Diagnostic::new(
+                Severity::Error,
+                format!(
+                    "alias `{}` uses a compile-time expression the prototype cannot evaluate yet",
+                    alias.name().text()
+                ),
+                Label::new(
+                    alias.value().span(),
+                    "the initial alias evaluator accepts only identifier expressions",
+                ),
+            ));
+
+            return CompileTimeTerm::Error;
+        };
+        let name = identifier.name().text();
+        let lookup = self
+            .declarations
+            .lookup(self.declarations.module_scope(), name);
+
+        let declaration = match lookup {
+            NameLookup::NotFound => {
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    format!("unknown name `{name}` in alias value"),
+                    Label::new(
+                        identifier.span(),
+                        "this name is not bound in the alias scope",
+                    ),
+                ));
+
+                return CompileTimeTerm::Error;
+            }
+            NameLookup::Overloaded(_) => {
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    format!("ambiguous name `{name}` in alias value"),
+                    Label::new(
+                        identifier.span(),
+                        "more than one declaration has this name in the alias scope",
+                    ),
+                ));
+
+                return CompileTimeTerm::Error;
+            }
+            NameLookup::Unique(candidate) => candidate.declaration(),
+        };
+        let content_kind = self
+            .declarations
+            .content(declaration.content())
+            .expect("lookup candidates should refer to indexed declaration content")
+            .kind()
+            .clone();
+
+        match content_kind {
+            DeclContentKind::BuiltinType(builtin_type) => {
+                CompileTimeTerm::type_value(builtin_type.type_id())
+            }
+            DeclContentKind::Alias(_) => self.query_alias_value(declaration),
+            DeclContentKind::Function(_) | DeclContentKind::Generic(_) => {
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    format!("alias value `{name}` does not denote a type"),
+                    Label::new(identifier.span(), "this declaration is not a type value"),
+                ));
+
+                CompileTimeTerm::Error
+            }
+        }
+    }
+
+    /// Applies the rejecting cycle policy for transparent alias evaluation.
+    ///
+    /// The runtime reports the active dependency path in discovery order.  A
+    /// closed cycle has no privileged starting edge, so diagnostics rotate it
+    /// to the smallest declaration-content index.  The same source cycle then
+    /// has one stable spelling even if a future root schedule discovers a
+    /// different member first.
+    fn recover_alias_value_cycle(&mut self, cycle: &[SemanticQuery]) -> CompileTimeTerm {
+        let mut members = cycle
+            .iter()
+            .take(cycle.len().saturating_sub(1))
+            .map(|query| match query {
+                SemanticQuery::AliasValue(declaration) => *declaration,
+                _ => panic!("an alias-value provider may depend only on other alias values"),
+            })
+            .collect::<Vec<_>>();
+        assert!(!members.is_empty(), "an alias cycle must contain a query");
+        let canonical_start = members
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, declaration)| declaration.content().index())
+            .map(|(index, _)| index)
+            .expect("the cycle should have a canonical starting member");
+        members.rotate_left(canonical_start);
+
+        let names = members
+            .iter()
+            .map(|declaration| self.alias_binding(*declaration).name().to_owned())
+            .collect::<Vec<_>>();
+        let mut closed_names = names.clone();
+        closed_names.push(names[0].clone());
+        let primary_binding = self.alias_binding(members[0]);
+        let primary_span = primary_binding
+            .name_span()
+            .or(primary_binding.declaration_span())
+            .expect("source aliases should retain a diagnostic span");
+        let mut diagnostic = Diagnostic::new(
+            Severity::Error,
+            "recursive alias definition",
+            Label::new(primary_span, "this alias participates in its own value"),
+        );
+
+        for declaration in members.iter().skip(1) {
+            let binding = self.alias_binding(*declaration);
+            let span = binding
+                .name_span()
+                .or(binding.declaration_span())
+                .expect("source aliases should retain a diagnostic span");
+            diagnostic = diagnostic.with_secondary_label(Label::new(
+                span,
+                "this alias is another member of the cycle",
+            ));
+        }
+
+        self.semantic_database.emit_diagnostic(
+            diagnostic.with_note(format!("alias cycle: {}", closed_names.join(" -> "))),
+        );
+
+        CompileTimeTerm::Error
+    }
+
+    fn alias_binding(&self, declaration: DeclRef) -> &DeclBinding {
+        let content = self
+            .declarations
+            .content(declaration.content())
+            .expect("an alias cycle should contain indexed declaration content");
+        assert!(
+            matches!(content.kind(), DeclContentKind::Alias(_)),
+            "an alias-value cycle should contain only alias content"
+        );
+
+        self.declarations
+            .binding(content.binding())
+            .expect("alias content should retain its logical binding")
     }
 
     fn index_declaration_scrap_reference(
@@ -1093,20 +1340,37 @@ impl<'syntax> SemanticChecker<'syntax> {
             .declarations
             .lookup(self.declarations.module_scope(), type_name)
         {
-            let content = self
+            let declaration = candidate.declaration();
+            let content_kind = self
                 .declarations
-                .content(candidate.declaration().content())
-                .expect("lookup candidates should refer to indexed declaration content");
+                .content(declaration.content())
+                .expect("lookup candidates should refer to indexed declaration content")
+                .kind()
+                .clone();
 
-            if let DeclContentKind::BuiltinType(builtin_type) = content.kind() {
-                return builtin_type.type_id();
+            match content_kind {
+                DeclContentKind::BuiltinType(builtin_type) => return builtin_type.type_id(),
+                DeclContentKind::Alias(_) => {
+                    let value = self.query_alias_value(declaration);
+
+                    if let Some(type_id) = value.as_type_value() {
+                        return type_id;
+                    }
+                    if value.contains_error() {
+                        return TypeID::ERROR;
+                    }
+                }
+                DeclContentKind::Function(_) | DeclContentKind::Generic(_) => {}
             }
         }
 
-        self.semantic_database.emit_diagnostic(Diagnostic::new(
+        self.emit_diagnostic(Diagnostic::new(
             Severity::Error,
             format!("unknown type `{type_name}`"),
-            Label::new(named_type.span(), "type name is not in the builtin prelude"),
+            Label::new(
+                named_type.span(),
+                "this name does not resolve to a type in the current scope",
+            ),
         ));
 
         TypeID::ERROR
@@ -1781,7 +2045,7 @@ mod tests {
         assert_eq!(error.diagnostics()[0].message(), "unknown type `Mystery`");
         assert_eq!(
             error.diagnostics()[0].primary().message(),
-            "type name is not in the builtin prelude"
+            "this name does not resolve to a type in the current scope"
         );
     }
 
@@ -1886,7 +2150,7 @@ mod tests {
         assert_eq!(error.diagnostics()[0].message(), "unknown type `Number`");
         assert_eq!(
             error.diagnostics()[0].primary().message(),
-            "type name is not in the builtin prelude"
+            "this name does not resolve to a type in the current scope"
         );
     }
 
@@ -2274,6 +2538,7 @@ mod tests {
 
         for declaration in module.declarations() {
             match declaration {
+                DeclarationSyntax::Alias(_) => {}
                 DeclarationSyntax::Function(function) => {
                     for statement in function.body().statements() {
                         let StatementSyntax::ScrapReference(reference) = statement else {

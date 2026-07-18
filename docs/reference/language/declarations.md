@@ -636,6 +636,20 @@ communicates an ordinary compile-time value such as an integer, float, or
 string. The distinct keywords clarify the author's intent; they do not imply
 separate type-expression and value-expression languages.
 
+The right-hand side of an `alias` is an ordinary Lace expression. It is parsed
+and checked using the same expression rules and name lookup as any other term,
+and must be usable as a compile-time term that denotes a type. A type annotation
+supplies context for checking that expression; it does not select a separate
+type-expression grammar.
+
+Alias declarations participate in their enclosing unordered declaration scope,
+so an alias may refer to a declaration written later. Because an alias is
+transparent, however, it does not introduce a nominal or equi-recursive type.
+An alias is ill-formed when evaluating its bound term directly or indirectly
+requires evaluating that same alias again. The compiler diagnoses such a
+recursive alias cycle. Recursive data structures must instead be introduced
+through an appropriate nominal type declaration.
+
 Import Declarations
 -------------------
 

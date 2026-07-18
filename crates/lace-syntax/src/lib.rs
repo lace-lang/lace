@@ -60,6 +60,8 @@ impl ModuleSyntax {
 /// A top-level declaration syntax node.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DeclarationSyntax {
+    /// An `alias` declaration.
+    Alias(Box<AliasDeclarationSyntax>),
     /// A `func` declaration.
     Function(Box<FunctionDeclarationSyntax>),
     /// A declaration-position literate scrap reference.
@@ -70,8 +72,107 @@ impl DeclarationSyntax {
     /// Returns the source span covered by this declaration.
     pub fn span(&self) -> Span {
         match self {
+            DeclarationSyntax::Alias(alias) => alias.span(),
             DeclarationSyntax::Function(function) => function.span(),
             DeclarationSyntax::ScrapReference(reference) => reference.span(),
+        }
+    }
+}
+
+/// Concrete syntax for a transparent compile-time alias declaration.
+///
+/// Both the optional annotation and the initializer use the ordinary
+/// expression grammar.  Syntax therefore records what the author wrote
+/// without deciding whether either expression denotes a type or another
+/// compile-time value; semantic checking owns those category judgments.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AliasDeclarationSyntax {
+    span: Span,
+    alias_token: SyntaxToken,
+    name: SyntaxToken,
+    annotation: Option<AliasTypeAnnotationSyntax>,
+    equals: SyntaxToken,
+    value: ExpressionSyntax,
+    terminator: DeclarationTerminatorSyntax,
+}
+
+impl AliasDeclarationSyntax {
+    /// Returns the source span covered by this alias declaration.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the `alias` introducer token.
+    pub fn alias_token(&self) -> &SyntaxToken {
+        &self.alias_token
+    }
+
+    /// Returns the name introduced by the declaration.
+    pub fn name(&self) -> &SyntaxToken {
+        &self.name
+    }
+
+    /// Returns the optional contextual type annotation.
+    pub fn annotation(&self) -> Option<&AliasTypeAnnotationSyntax> {
+        self.annotation.as_ref()
+    }
+
+    /// Returns the `=` token separating the declaration head and value.
+    pub fn equals(&self) -> &SyntaxToken {
+        &self.equals
+    }
+
+    /// Returns the ordinary expression bound to the alias name.
+    pub fn value(&self) -> &ExpressionSyntax {
+        &self.value
+    }
+
+    /// Returns how the declaration was terminated.
+    pub fn terminator(&self) -> &DeclarationTerminatorSyntax {
+        &self.terminator
+    }
+}
+
+/// Concrete syntax for the optional `: expression` on an alias declaration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AliasTypeAnnotationSyntax {
+    span: Span,
+    colon: SyntaxToken,
+    type_expression: ExpressionSyntax,
+}
+
+impl AliasTypeAnnotationSyntax {
+    /// Returns the source span covered by this annotation.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the leading `:` token.
+    pub fn colon(&self) -> &SyntaxToken {
+        &self.colon
+    }
+
+    /// Returns the ordinary expression that supplies the annotation.
+    pub fn type_expression(&self) -> &ExpressionSyntax {
+        &self.type_expression
+    }
+}
+
+/// Syntax that terminates a top-level declaration without an enclosed body.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DeclarationTerminatorSyntax {
+    /// An explicit semicolon token.
+    Semicolon(SyntaxToken),
+    /// An implicit terminator at a line break or the end of input.
+    Implicit,
+}
+
+impl DeclarationTerminatorSyntax {
+    /// Returns the explicit semicolon token, if present.
+    pub fn semicolon(&self) -> Option<&SyntaxToken> {
+        match self {
+            DeclarationTerminatorSyntax::Semicolon(token) => Some(token),
+            DeclarationTerminatorSyntax::Implicit => None,
         }
     }
 }
@@ -817,6 +918,7 @@ enum SyntaxCategory {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SyntaxConstruct {
+    AliasDeclaration,
     FunctionDeclaration,
     ReturnStatement,
 }
@@ -824,7 +926,9 @@ enum SyntaxConstruct {
 impl SyntaxConstruct {
     fn category(self) -> SyntaxCategory {
         match self {
-            SyntaxConstruct::FunctionDeclaration => SyntaxCategory::Declaration,
+            SyntaxConstruct::AliasDeclaration | SyntaxConstruct::FunctionDeclaration => {
+                SyntaxCategory::Declaration
+            }
             SyntaxConstruct::ReturnStatement => SyntaxCategory::Statement,
         }
     }
@@ -841,6 +945,7 @@ impl SyntaxRegistry {
             by_introducer: HashMap::new(),
         };
 
+        registry.register("alias", SyntaxConstruct::AliasDeclaration);
         registry.register("func", SyntaxConstruct::FunctionDeclaration);
         registry.register("return", SyntaxConstruct::ReturnStatement);
 
@@ -933,12 +1038,61 @@ impl<'code> Parser<'code> {
         };
 
         match construct {
+            SyntaxConstruct::AliasDeclaration => self
+                .parse_alias_declaration()
+                .map(Box::new)
+                .map(DeclarationSyntax::Alias),
             SyntaxConstruct::FunctionDeclaration => self
                 .parse_function_declaration()
                 .map(Box::new)
                 .map(DeclarationSyntax::Function),
             SyntaxConstruct::ReturnStatement => unreachable!("return is not a declaration"),
         }
+    }
+
+    fn parse_alias_declaration(&mut self) -> Result<AliasDeclarationSyntax, ParseError> {
+        self.context_stack
+            .push("while parsing an alias declaration");
+
+        let result = (|| {
+            let alias_token = self.expect_token_kind(TokenKind::Identifier, "`alias`")?;
+            let name = self.expect_token_kind(TokenKind::Identifier, "alias name")?;
+            let annotation = if self.current_token_kind() == Some(&TokenKind::Colon) {
+                let colon = self.consume_current_token()?;
+                let type_expression = self.parse_expression()?;
+                let span = span_between(colon.span(), type_expression.span());
+
+                Some(AliasTypeAnnotationSyntax {
+                    span,
+                    colon,
+                    type_expression,
+                })
+            } else {
+                None
+            };
+            let equals = self.expect_token_kind(TokenKind::Equals, "`=` after alias name")?;
+            let value = self.parse_expression()?;
+            let terminator = self.parse_declaration_terminator()?;
+            let end_span = match &terminator {
+                DeclarationTerminatorSyntax::Semicolon(semicolon) => semicolon.span(),
+                DeclarationTerminatorSyntax::Implicit => value.span(),
+            };
+            let span = span_between(alias_token.span(), end_span);
+
+            Ok(AliasDeclarationSyntax {
+                span,
+                alias_token,
+                name,
+                annotation,
+                equals,
+                value,
+                terminator,
+            })
+        })();
+
+        self.context_stack.pop();
+
+        result
     }
 
     fn parse_function_declaration(&mut self) -> Result<FunctionDeclarationSyntax, ParseError> {
@@ -1080,7 +1234,9 @@ impl<'code> Parser<'code> {
             SyntaxConstruct::ReturnStatement => {
                 self.parse_return_statement().map(StatementSyntax::Return)
             }
-            SyntaxConstruct::FunctionDeclaration => unreachable!("func is not a statement"),
+            SyntaxConstruct::AliasDeclaration | SyntaxConstruct::FunctionDeclaration => {
+                unreachable!("declarations are not statements")
+            }
         }
     }
 
@@ -1221,6 +1377,22 @@ impl<'code> Parser<'code> {
         Err(self.error_at_current(
             "expected statement terminator",
             "expected `;`, a line break, a closing delimiter, or end of input",
+        ))
+    }
+
+    fn parse_declaration_terminator(&mut self) -> Result<DeclarationTerminatorSyntax, ParseError> {
+        if self.current_token_kind() == Some(&TokenKind::Semicolon) {
+            let semicolon = self.consume_current_token()?;
+            return Ok(DeclarationTerminatorSyntax::Semicolon(semicolon));
+        }
+
+        if self.is_at_end() || self.current_token_starts_line() {
+            return Ok(DeclarationTerminatorSyntax::Implicit);
+        }
+
+        Err(self.error_at_current(
+            "expected declaration terminator",
+            "expected `;`, a line break, or end of input",
         ))
     }
 

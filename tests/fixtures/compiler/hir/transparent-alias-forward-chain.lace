@@ -1,0 +1,16 @@
+// RUN: %{lace} compile %s --emit hir | %{filecheck} %s
+
+alias PublicNumber = BackingNumber
+
+func accept(value: PublicNumber) -> PublicNumber
+{
+    return 0
+}
+
+alias BackingNumber = Int32
+
+// CHECK-LABEL: module
+// CHECK-NEXT: function accept(value: Int32) -> Int32
+// CHECK-NEXT: block
+// CHECK-NEXT: return
+// CHECK-NEXT: integer 0 : Int32

@@ -20,11 +20,13 @@ use std::sync::Arc;
 use lace_diagnostics::Diagnostic;
 
 use crate::query::{QueryCycle, QueryEvaluation, QueryMemo, QueryRuntime};
-use crate::{CallableSignature, DeclContentID, DeclRef, HIRFunction, ScopeID};
+use crate::{CallableSignature, CompileTimeTerm, DeclContentID, DeclRef, HIRFunction, ScopeID};
 
 /// One demand that can be memoized by the initial semantic database.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SemanticQuery {
+    /// Evaluate one transparent alias under a specialization.
+    AliasValue(DeclRef),
     /// Obtain the canonical callable signature under a specialization.
     CallableSignature(DeclRef),
     /// Validate same-scope function declarations after signatures are known.
@@ -37,6 +39,10 @@ impl SemanticQuery {
     /// Returns how re-entry must be interpreted by this query's provider.
     pub fn cycle_policy(self) -> SemanticQueryCyclePolicy {
         match self {
+            // Transparent aliases do not define recursive fixed points.  A
+            // direct or indirect recurrence is invalid source and recovers
+            // with a poisoned compile-time term.
+            SemanticQuery::AliasValue(_) => SemanticQueryCyclePolicy::Reject,
             // A callable signature is explicit source information.  A cycle
             // can arise only through a recursively defined constituent such
             // as a future alias, and must recover as erroneous knowledge.
@@ -65,6 +71,8 @@ pub enum SemanticQueryCyclePolicy {
 /// One immutable value computed by a semantic query.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SemanticFact {
+    /// The normalized compile-time value of one transparent alias.
+    AliasValue(CompileTimeTerm),
     /// Canonical callable information available before checking a body.
     CallableSignature(CallableSignature),
     /// The duplicate declarations discovered for one lexical scope.

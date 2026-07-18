@@ -9,13 +9,13 @@
 //! protocol content.
 //!
 //! The inventory is intentionally not a semantic query engine.  It is frozen
-//! before body checking and supplies stable keys to the demand-driven facts
-//! introduced by the next semantic-foundation increment.
+//! before checking and supplies stable keys to the demand-driven facts retained
+//! by the adjacent semantic database.
 
 use std::collections::HashMap;
 
 use lace_source::Span;
-use lace_syntax::FunctionDeclarationSyntax;
+use lace_syntax::{AliasDeclarationSyntax, FunctionDeclarationSyntax};
 
 use crate::{
     DeclBindingID, DeclContentID, ScopeID, SemanticProgramID, SubstitutionEnvironmentID, SyntaxID,
@@ -44,6 +44,8 @@ impl SourceSyntaxOrigin {
 /// The source-level construct represented by an indexed syntax occurrence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IndexedSyntaxKind {
+    /// An alias declaration occurrence.
+    AliasDeclaration,
     /// A function declaration occurrence.
     FunctionDeclaration,
 }
@@ -153,6 +155,8 @@ impl DeclContent {
 /// Semantic-content forms represented by the first declaration index.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DeclContentKind {
+    /// A transparent alias whose value is computed by a semantic query.
+    Alias(AliasDeclContent),
     /// A function declaration's concrete callable content.
     Function(FunctionDeclContent),
     /// A generic binder layer wrapping another content layer.
@@ -160,6 +164,10 @@ pub enum DeclContentKind {
     /// A type supplied by the compiler's initial prelude.
     BuiltinType(BuiltinTypeDeclContent),
 }
+
+/// Concrete content for a transparent compile-time alias.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AliasDeclContent;
 
 /// Concrete function content.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -459,6 +467,43 @@ impl DeclarationIndex {
             kind: DeclContentKind::Function(FunctionDeclContent),
         });
         self.insert_name(self.module_scope, function.name().text(), binding_id);
+
+        (syntax_id, binding_id, content_id)
+    }
+
+    pub(crate) fn index_alias(
+        &mut self,
+        code_block_index: usize,
+        alias: &AliasDeclarationSyntax,
+    ) -> (SyntaxID, DeclBindingID, DeclContentID) {
+        let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+        self.syntaxes.push(IndexedSyntax {
+            origin: SourceSyntaxOrigin {
+                code_block_index,
+                span: alias.span(),
+            },
+            kind: IndexedSyntaxKind::AliasDeclaration,
+        });
+
+        let binding_id = DeclBindingID::new(self.program, self.bindings.len());
+        let content_id = DeclContentID::new(self.program, self.contents.len());
+        let origin = DeclOrigin::Syntax(syntax_id);
+
+        self.bindings.push(DeclBinding {
+            origin,
+            name: alias.name().text().to_owned(),
+            name_span: Some(alias.name().span()),
+            declaration_span: Some(alias.span()),
+            containing_scope: self.module_scope,
+            outermost_content: content_id,
+        });
+        self.contents.push(DeclContent {
+            origin,
+            binding: binding_id,
+            outer_content: None,
+            kind: DeclContentKind::Alias(AliasDeclContent),
+        });
+        self.insert_name(self.module_scope, alias.name().text(), binding_id);
 
         (syntax_id, binding_id, content_id)
     }

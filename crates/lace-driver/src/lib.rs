@@ -1126,6 +1126,10 @@ fn collect_scrap_references_in_module(
 ) -> Result<(), CompileError> {
     for declaration in module.declarations() {
         match declaration {
+            // Alias annotations and values are ordinary expressions, but the
+            // current expression grammar has no literate scrap-reference
+            // form to recurse into.
+            DeclarationSyntax::Alias(_) => {}
             DeclarationSyntax::Function(function) => collect_scrap_references_in_statements(
                 source_manager,
                 lexed_code_blocks,

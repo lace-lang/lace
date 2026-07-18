@@ -1,0 +1,9 @@
+// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+
+alias First = Second
+alias Second = First
+
+// CHECK: failed to check
+// CHECK: semantic analysis failed
+// CHECK: recursive alias definition
+// CHECK-NOT: recursive alias definition
