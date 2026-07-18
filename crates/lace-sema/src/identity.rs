@@ -1,12 +1,14 @@
 //! Opaque identities owned by one semantic-program revision.
 //!
-//! Every handle carries both a program identity and an append-only table
-//! index.  The program component prevents an ID copied from one compile input
-//! or checking request from accidentally resolving to an unrelated entry at
-//! the same numeric index in another declaration store.  These identities are
-//! process-local and deliberately do not persist across compiler invocations.
+//! Every handle carries a program identity plus either an append-only table
+//! index or a compact structural address. The program component prevents an ID
+//! copied from one compile input or checking request from accidentally
+//! resolving to unrelated data in another semantic store. These identities
+//! are process-local and deliberately do not persist across compiler runs.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::types::{BuiltinType, UniverseLevel};
 
 static NEXT_SEMANTIC_PROGRAM_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -17,6 +19,59 @@ pub struct SemanticProgramID(u64);
 impl SemanticProgramID {
     pub(crate) fn fresh() -> Self {
         Self(NEXT_SEMANTIC_PROGRAM_ID.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+// ## Semantic Type Identity
+//
+// Builtin types and universes already have compact canonical descriptions, so
+// assigning them append-only indexes would add a mutable lookup to operations
+// such as taking `Universe(N)` to `Universe(N + 1)`. Composite types instead
+// need an interned address once generic and dependent forms arrive. `TypeID`
+// combines both representations behind one owner-aware handle: structural
+// addresses cover the closed bootstrap vocabulary, while an arena index is
+// reserved for canonical composite data owned by the same
+// [`crate::types::TypeStore`].
+
+/// The canonical address of one semantic type within a program owner.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum TypeAddress {
+    /// Poisoned type knowledge used after a source diagnostic.
+    Error,
+    /// One compiler-known type from the bootstrap vocabulary.
+    Builtin(BuiltinType),
+    /// One member of the finitely represented universe tower.
+    Universe(UniverseLevel),
+    /// One structurally interned composite type.
+    #[allow(
+        dead_code,
+        reason = "later implementation establishes the composite-type address before generic type data uses it"
+    )]
+    Interned(usize),
+}
+
+/// Identifies one canonical semantic type in a semantic-program revision.
+///
+/// Equality includes the program owner. Two programs may describe structurally
+/// identical types, but their handles cannot accidentally resolve through one
+/// another's declaration or type store.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct TypeID {
+    program: SemanticProgramID,
+    address: TypeAddress,
+}
+
+impl TypeID {
+    pub(crate) fn new(program: SemanticProgramID, address: TypeAddress) -> Self {
+        Self { program, address }
+    }
+
+    pub(crate) fn belongs_to(self, program: SemanticProgramID) -> bool {
+        self.program == program
+    }
+
+    pub(crate) fn address(self) -> TypeAddress {
+        self.address
     }
 }
 

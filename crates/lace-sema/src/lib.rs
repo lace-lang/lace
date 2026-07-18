@@ -8,8 +8,9 @@ mod declarations;
 mod identity;
 mod query;
 mod semantic_database;
+mod types;
 
-pub use compile_time::{CompileTimeTerm, ConcreteValue};
+pub use compile_time::{CheckedTypeTerm, CompileTimeTerm, ConcreteValue};
 pub use declarations::{
     AliasDeclContent, BuiltinTypeDeclContent, DeclBinding, DeclContent, DeclContentKind,
     DeclOrigin, DeclRef, DeclarationIndex, FunctionDeclContent, GenericDeclContent, IndexedSyntax,
@@ -18,19 +19,23 @@ pub use declarations::{
 };
 pub use identity::{
     DeclBindingID, DeclContentID, ScopeID, SemanticProgramID, SubstitutionEnvironmentID, SyntaxID,
+    TypeID,
 };
 pub use semantic_database::{
     RedeclarationValidation, SemanticDatabase, SemanticFact, SemanticFactRecord, SemanticQuery,
     SemanticQueryCyclePolicy,
+};
+pub use types::{
+    BuiltinType, ForeignTypeID, TrueSubtypeRelation, TrueSubtypeWitness, TypeData,
+    TypeIdentityWitness, TypeProjectionError, TypeStore, TypeStoreError, UniverseLevel,
+    UniverseLevelOverflow,
 };
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt::{self, Write};
 
-use lace_diagnostics::{
-    format_diagnostic_display, Diagnostic, DiagnosticDisplay, DiagnosticFormatter, Label, Severity,
-};
+use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_source::Span;
 use lace_syntax::{
     AliasDeclarationSyntax, BlockSyntax, CallExpressionSyntax, DeclarationSyntax, ExpressionSyntax,
@@ -99,12 +104,18 @@ pub fn check_modules_with_scraps(
 /// unordered declaration scope.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CheckedProgram {
+    types: TypeStore,
     declarations: DeclarationIndex,
     semantic_database: SemanticDatabase,
     modules: Vec<HIRModule>,
 }
 
 impl CheckedProgram {
+    /// Returns the program-owned semantic type inventory and relation kernel.
+    pub fn types(&self) -> &TypeStore {
+        &self.types
+    }
+
     /// Returns the program-owned declaration inventory.
     pub fn declarations(&self) -> &DeclarationIndex {
         &self.declarations
@@ -126,25 +137,20 @@ impl CheckedProgram {
     }
 }
 
-/// Formats one HIR module as a simple debug tree.
+/// Formats every HIR module owned by one checked program.
 ///
 /// The dump is intended for tests and early compiler debugging, not as a stable
 /// interchange format.
-pub fn dump_hir_module(module: &HIRModule) -> String {
-    dump_hir_modules(std::slice::from_ref(module))
-}
-
-/// Formats every HIR module owned by one checked program.
 pub fn dump_hir_program(program: &CheckedProgram) -> String {
-    dump_hir_modules(program.modules())
+    dump_hir_modules(program.types(), program.modules())
 }
 
 /// Formats HIR modules as a simple debug tree.
 ///
 /// The dump is intentionally compact and follows HIR structure rather than
 /// concrete syntax.
-pub fn dump_hir_modules(modules: &[HIRModule]) -> String {
-    let mut dumper = HIRTreeDumper::new();
+fn dump_hir_modules(types: &TypeStore, modules: &[HIRModule]) -> String {
+    let mut dumper = HIRTreeDumper::new(types);
 
     for module in modules {
         dumper.dump_module(module);
@@ -180,33 +186,6 @@ impl<'syntax> ModuleSyntaxInput<'syntax> {
     }
 }
 
-/// Stable handle for a semantic type known to HIR.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct TypeID(usize);
-
-impl TypeID {
-    /// A poisoned type used while semantic analysis recovers from an earlier error.
-    pub const ERROR: Self = Self(usize::MAX);
-
-    /// The first builtin primitive type supported by the semantic checker.
-    pub const INT32: Self = Self(0);
-
-    /// Returns the zero-based storage index for this type handle.
-    pub fn index(self) -> usize {
-        self.0
-    }
-}
-
-impl DiagnosticDisplay for TypeID {
-    fn fmt_diagnostic(&self, formatter: &mut DiagnosticFormatter<'_>) -> fmt::Result {
-        match *self {
-            TypeID::ERROR => formatter.write_str("<error>"),
-            TypeID::INT32 => formatter.write_str("Int32"),
-            TypeID(index) => formatter.write_fmt(format_args!("<type#{index}>")),
-        }
-    }
-}
-
 /// HIR for one parsed module after semantic checking.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRModule {
@@ -234,7 +213,7 @@ pub struct HIRFunction {
     name: String,
     name_span: Span,
     parameters: Vec<HIRParameter>,
-    return_type: TypeID,
+    return_type: CheckedTypeTerm,
     body: HIRBlock,
 }
 
@@ -265,7 +244,7 @@ impl HIRFunction {
     }
 
     /// Returns the checked function result type.
-    pub fn return_type(&self) -> TypeID {
+    pub fn return_type(&self) -> CheckedTypeTerm {
         self.return_type
     }
 
@@ -281,7 +260,7 @@ pub struct HIRParameter {
     span: Span,
     name: String,
     name_span: Span,
-    type_id: TypeID,
+    checked_type: CheckedTypeTerm,
 }
 
 impl HIRParameter {
@@ -301,8 +280,8 @@ impl HIRParameter {
     }
 
     /// Returns the checked parameter type.
-    pub fn type_id(&self) -> TypeID {
-        self.type_id
+    pub fn checked_type(&self) -> CheckedTypeTerm {
+        self.checked_type
     }
 }
 
@@ -410,11 +389,11 @@ impl HIRExpression {
     }
 
     /// Returns the semantic type of this expression.
-    pub fn type_id(&self) -> TypeID {
+    pub fn checked_type(&self) -> CheckedTypeTerm {
         match self {
-            HIRExpression::Error(expression) => expression.type_id(),
-            HIRExpression::IntegerLiteral(expression) => expression.type_id(),
-            HIRExpression::Call(expression) => expression.type_id(),
+            HIRExpression::Error(expression) => expression.checked_type(),
+            HIRExpression::IntegerLiteral(expression) => expression.checked_type(),
+            HIRExpression::Call(expression) => expression.checked_type(),
         }
     }
 }
@@ -423,16 +402,19 @@ impl HIRExpression {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRErrorExpression {
     span: Span,
-    type_id: TypeID,
+    checked_type: CheckedTypeTerm,
 }
 
 impl HIRErrorExpression {
-    fn new(span: Span, type_id: TypeID) -> Self {
-        Self { span, type_id }
+    fn new(span: Span, checked_type: CheckedTypeTerm) -> Self {
+        Self { span, checked_type }
     }
 
-    fn with_type_id(self, type_id: TypeID) -> Self {
-        Self { type_id, ..self }
+    fn with_checked_type(self, checked_type: CheckedTypeTerm) -> Self {
+        Self {
+            checked_type,
+            ..self
+        }
     }
 
     /// Returns the source span covered by the poisoned expression.
@@ -441,8 +423,8 @@ impl HIRErrorExpression {
     }
 
     /// Returns the recovery type assigned to the poisoned expression.
-    pub fn type_id(&self) -> TypeID {
-        self.type_id
+    pub fn checked_type(&self) -> CheckedTypeTerm {
+        self.checked_type
     }
 }
 
@@ -451,7 +433,7 @@ impl HIRErrorExpression {
 pub struct HIRIntegerLiteralExpression {
     span: Span,
     text: String,
-    type_id: TypeID,
+    checked_type: CheckedTypeTerm,
 }
 
 /// HIR for a direct call after one function declaration has been selected.
@@ -467,7 +449,7 @@ pub struct HIRCallExpression {
     callee_span: Span,
     callee: DeclRef,
     arguments: Vec<HIRExpression>,
-    type_id: TypeID,
+    checked_type: CheckedTypeTerm,
 }
 
 impl HIRCallExpression {
@@ -497,8 +479,8 @@ impl HIRCallExpression {
     }
 
     /// Returns the selected function's result type.
-    pub fn type_id(&self) -> TypeID {
-        self.type_id
+    pub fn checked_type(&self) -> CheckedTypeTerm {
+        self.checked_type
     }
 }
 
@@ -514,8 +496,8 @@ impl HIRIntegerLiteralExpression {
     }
 
     /// Returns the semantic type selected for this literal.
-    pub fn type_id(&self) -> TypeID {
-        self.type_id
+    pub fn checked_type(&self) -> CheckedTypeTerm {
+        self.checked_type
     }
 }
 
@@ -573,27 +555,32 @@ struct IndexedFunction<'syntax> {
 /// overloads.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CallableSignature {
-    parameter_types: Vec<TypeID>,
-    return_type: TypeID,
+    parameter_types: Vec<CheckedTypeTerm>,
+    return_type: CheckedTypeTerm,
 }
 
 impl CallableSignature {
     /// Returns canonical parameter types in positional order.
-    pub fn parameter_types(&self) -> &[TypeID] {
+    pub fn parameter_types(&self) -> &[CheckedTypeTerm] {
         &self.parameter_types
     }
 
     /// Returns the canonical result type.
-    pub fn return_type(&self) -> TypeID {
+    pub fn return_type(&self) -> CheckedTypeTerm {
         self.return_type
     }
 
     fn contains_error(&self) -> bool {
-        self.return_type == TypeID::ERROR || self.parameter_types.contains(&TypeID::ERROR)
+        self.return_type.contains_error()
+            || self
+                .parameter_types
+                .iter()
+                .any(|parameter_type| parameter_type.contains_error())
     }
 }
 
 struct SemanticChecker<'syntax> {
+    types: TypeStore,
     declarations: DeclarationIndex,
     semantic_database: SemanticDatabase,
     indexed_aliases: Vec<IndexedAlias<'syntax>>,
@@ -618,8 +605,13 @@ impl<'syntax> SemanticChecker<'syntax> {
         declaration_scrap_references: &'syntax [ParsedDeclarationScrapReference],
         statement_scrap_references: &'syntax [ParsedStatementScrapReference],
     ) -> Self {
+        let program = SemanticProgramID::fresh();
+        let types = TypeStore::new(program);
+        let declarations = DeclarationIndex::new(program, &types);
+
         Self {
-            declarations: DeclarationIndex::new(),
+            types,
+            declarations,
             semantic_database: SemanticDatabase::new(),
             indexed_aliases: Vec::new(),
             indexed_functions: Vec::new(),
@@ -754,7 +746,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             semantic_database::SemanticQueryEvaluation::Start => {
                 let value = self.compute_alias_value(declaration);
                 self.semantic_database
-                    .finish(query, SemanticFact::AliasValue(value.clone()));
+                    .finish(query, SemanticFact::AliasValue(value));
 
                 value
             }
@@ -782,7 +774,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 ),
             ));
 
-            return CompileTimeTerm::Error;
+            return CompileTimeTerm::error(self.types.type_classifier());
         }
 
         self.evaluate_alias_initializer(indexed.syntax)
@@ -809,7 +801,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 ),
             ));
 
-            return CompileTimeTerm::Error;
+            return CompileTimeTerm::error(self.types.type_classifier());
         };
         let name = identifier.name().text();
         let lookup = self
@@ -827,7 +819,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     ),
                 ));
 
-                return CompileTimeTerm::Error;
+                return CompileTimeTerm::error(self.types.type_classifier());
             }
             NameLookup::Overloaded(_) => {
                 self.emit_diagnostic(Diagnostic::new(
@@ -839,7 +831,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     ),
                 ));
 
-                return CompileTimeTerm::Error;
+                return CompileTimeTerm::error(self.types.type_classifier());
             }
             NameLookup::Unique(candidate) => candidate.declaration(),
         };
@@ -852,7 +844,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         match content_kind {
             DeclContentKind::BuiltinType(builtin_type) => {
-                CompileTimeTerm::type_value(builtin_type.type_id())
+                builtin_type.checked_type().as_compile_time_term()
             }
             DeclContentKind::Alias(_) => self.query_alias_value(declaration),
             DeclContentKind::Function(_) | DeclContentKind::Generic(_) => {
@@ -862,7 +854,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     Label::new(identifier.span(), "this declaration is not a type value"),
                 ));
 
-                CompileTimeTerm::Error
+                CompileTimeTerm::error(self.types.type_classifier())
             }
         }
     }
@@ -925,7 +917,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             diagnostic.with_note(format!("alias cycle: {}", closed_names.join(" -> "))),
         );
 
-        CompileTimeTerm::Error
+        CompileTimeTerm::error(self.types.type_classifier())
     }
 
     fn alias_binding(&self, declaration: DeclRef) -> &DeclBinding {
@@ -1040,7 +1032,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             self.resolve_named_type(return_type_clause.type_name())
         } else {
             self.diagnose_missing_return_type(function);
-            TypeID::ERROR
+            self.types.error()
         };
 
         CallableSignature {
@@ -1167,7 +1159,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         CallableSignature {
             parameter_types: Vec::new(),
-            return_type: TypeID::ERROR,
+            return_type: self.types.error(),
         }
     }
 
@@ -1221,6 +1213,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         if self.diagnostics.is_empty() {
             Ok(CheckedProgram {
+                types: self.types,
                 declarations: self.declarations,
                 semantic_database: self.semantic_database,
                 modules,
@@ -1309,11 +1302,11 @@ impl<'syntax> SemanticChecker<'syntax> {
             .parameters()
             .iter()
             .zip(signature.parameter_types.iter().copied())
-            .map(|(parameter, type_id)| HIRParameter {
+            .map(|(parameter, checked_type)| HIRParameter {
                 span: parameter.span(),
                 name: parameter.name().text().to_owned(),
                 name_span: parameter.name().span(),
-                type_id,
+                checked_type,
             })
             .collect();
         let body = self.check_block(
@@ -1333,7 +1326,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         })
     }
 
-    fn resolve_named_type(&mut self, named_type: &NamedTypeSyntax) -> TypeID {
+    fn resolve_named_type(&mut self, named_type: &NamedTypeSyntax) -> CheckedTypeTerm {
         let type_name = named_type.name().text();
 
         if let NameLookup::Unique(candidate) = self
@@ -1349,15 +1342,15 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .clone();
 
             match content_kind {
-                DeclContentKind::BuiltinType(builtin_type) => return builtin_type.type_id(),
+                DeclContentKind::BuiltinType(builtin_type) => return builtin_type.checked_type(),
                 DeclContentKind::Alias(_) => {
                     let value = self.query_alias_value(declaration);
 
-                    if let Some(type_id) = value.as_type_value() {
-                        return type_id;
+                    if let Ok(checked_type) = self.types.project_type_term(value) {
+                        return checked_type;
                     }
                     if value.contains_error() {
-                        return TypeID::ERROR;
+                        return self.types.error();
                     }
                 }
                 DeclContentKind::Function(_) | DeclContentKind::Generic(_) => {}
@@ -1373,7 +1366,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             ),
         ));
 
-        TypeID::ERROR
+        self.types.error()
     }
 
     fn diagnose_missing_return_type(&mut self, function: &FunctionDeclarationSyntax) {
@@ -1391,7 +1384,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         &mut self,
         code_block_index: usize,
         block: &BlockSyntax,
-        return_type: TypeID,
+        return_type: CheckedTypeTerm,
     ) -> Option<HIRBlock> {
         self.check_statement_slice(
             code_block_index,
@@ -1405,7 +1398,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         &mut self,
         code_block_index: usize,
         sequence: &StatementSequenceSyntax,
-        return_type: TypeID,
+        return_type: CheckedTypeTerm,
     ) -> Option<HIRBlock> {
         self.check_statement_slice(
             code_block_index,
@@ -1420,7 +1413,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         code_block_index: usize,
         span: Span,
         statement_syntax: &[StatementSyntax],
-        return_type: TypeID,
+        return_type: CheckedTypeTerm,
     ) -> Option<HIRBlock> {
         let diagnostics_before = self.diagnostic_checkpoint();
         let mut statements = Vec::new();
@@ -1443,7 +1436,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         &mut self,
         code_block_index: usize,
         statement: &StatementSyntax,
-        return_type: TypeID,
+        return_type: CheckedTypeTerm,
     ) -> Option<HIRStatement> {
         match statement {
             StatementSyntax::Return(statement) => Some(HIRStatement::Return(
@@ -1459,7 +1452,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         &mut self,
         code_block_index: usize,
         reference: &ScrapReferenceStatementSyntax,
-        return_type: TypeID,
+        return_type: CheckedTypeTerm,
     ) -> Option<HIRStatementScrapReference> {
         let Some(parsed_reference) =
             self.parsed_statement_scrap_reference(code_block_index, reference)
@@ -1538,7 +1531,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     fn check_return_statement(
         &mut self,
         statement: &ReturnStatementSyntax,
-        return_type: TypeID,
+        return_type: CheckedTypeTerm,
     ) -> HIRReturnStatement {
         let expression = if let Some(expression) = statement.expression() {
             self.check_expression(expression, return_type)
@@ -1555,14 +1548,14 @@ impl<'syntax> SemanticChecker<'syntax> {
     fn check_missing_return_expression(
         &mut self,
         statement: &ReturnStatementSyntax,
-        return_type: TypeID,
+        return_type: CheckedTypeTerm,
     ) -> HIRExpression {
-        if return_type != TypeID::ERROR {
+        if !return_type.contains_error() {
             self.emit_diagnostic(Diagnostic::new(
                 Severity::Error,
                 format!(
                     "return statement must return `{}`",
-                    format_diagnostic_display(&return_type)
+                    format_diagnostic_display(&self.types.display(return_type))
                 ),
                 Label::new(statement.return_token().span(), "missing returned value"),
             ));
@@ -1577,7 +1570,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     fn check_expression(
         &mut self,
         expression: &ExpressionSyntax,
-        expected_type: TypeID,
+        expected_type: CheckedTypeTerm,
     ) -> HIRExpression {
         let expression = self.pre_check_expression(expression);
 
@@ -1599,7 +1592,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 self.diagnose_unknown_name(expression);
                 IntermediateExpression::Error(HIRErrorExpression::new(
                     expression.span(),
-                    TypeID::ERROR,
+                    self.types.error(),
                 ))
             }
             ExpressionSyntax::Call(expression) => self.pre_check_call_expression(expression),
@@ -1622,14 +1615,14 @@ impl<'syntax> SemanticChecker<'syntax> {
 
             return IntermediateExpression::Error(HIRErrorExpression::new(
                 expression.span(),
-                TypeID::ERROR,
+                self.types.error(),
             ));
         };
         let callee_name = callee_syntax.name().text();
         let Some((callee, signature)) = self.resolve_direct_function_callee(callee_syntax) else {
             return IntermediateExpression::Error(HIRErrorExpression::new(
                 expression.span(),
-                TypeID::ERROR,
+                self.types.error(),
             ));
         };
 
@@ -1660,7 +1653,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             callee_span: callee_syntax.span(),
             callee,
             arguments,
-            type_id: signature.return_type,
+            checked_type: signature.return_type,
         }))
     }
 
@@ -1773,23 +1766,28 @@ impl<'syntax> SemanticChecker<'syntax> {
     fn coerce_intermediate_expression(
         &mut self,
         expression: IntermediateExpression,
-        expected_type: TypeID,
+        expected_type: CheckedTypeTerm,
     ) -> HIRExpression {
-        if expected_type == TypeID::ERROR {
-            return HIRExpression::Error(HIRErrorExpression::new(expression.span(), TypeID::ERROR));
+        if expected_type.contains_error() {
+            return HIRExpression::Error(HIRErrorExpression::new(
+                expression.span(),
+                self.types.error(),
+            ));
         }
 
         match expression {
             IntermediateExpression::Checked(expression) => {
-                if expression.type_id() == expected_type {
+                if expression.checked_type() == expected_type {
                     expression
                 } else {
                     self.emit_diagnostic(Diagnostic::new(
                         Severity::Error,
                         format!(
                             "expected `{}`, found `{}`",
-                            format_diagnostic_display(&expected_type),
-                            format_diagnostic_display(&expression.type_id())
+                            format_diagnostic_display(&self.types.display(expected_type)),
+                            format_diagnostic_display(
+                                &self.types.display(expression.checked_type())
+                            )
                         ),
                         Label::new(expression.span(), "expression has the wrong type"),
                     ));
@@ -1797,19 +1795,34 @@ impl<'syntax> SemanticChecker<'syntax> {
                     HIRExpression::Error(HIRErrorExpression::new(expression.span(), expected_type))
                 }
             }
-            IntermediateExpression::IntegerLiteral { span, text } => {
+            IntermediateExpression::IntegerLiteral { span, text }
+                if self.types.is_builtin(expected_type, BuiltinType::Int)
+                    || self.types.is_builtin(expected_type, BuiltinType::Int32) =>
+            {
                 HIRExpression::IntegerLiteral(HIRIntegerLiteralExpression {
                     span,
                     text,
-                    type_id: expected_type,
+                    checked_type: expected_type,
                 })
+            }
+            IntermediateExpression::IntegerLiteral { span, .. } => {
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "expected `{}`, found integer literal",
+                        format_diagnostic_display(&self.types.display(expected_type))
+                    ),
+                    Label::new(span, "expression has the wrong type"),
+                ));
+
+                HIRExpression::Error(HIRErrorExpression::new(span, expected_type))
             }
             IntermediateExpression::StringLiteral { span } => {
                 self.emit_diagnostic(Diagnostic::new(
                     Severity::Error,
                     format!(
                         "expected `{}`, found string literal",
-                        format_diagnostic_display(&expected_type)
+                        format_diagnostic_display(&self.types.display(expected_type))
                     ),
                     Label::new(span, "expression has the wrong type"),
                 ));
@@ -1817,7 +1830,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 HIRExpression::Error(HIRErrorExpression::new(span, expected_type))
             }
             IntermediateExpression::Error(expression) => {
-                HIRExpression::Error(expression.with_type_id(expected_type))
+                HIRExpression::Error(expression.with_checked_type(expected_type))
             }
         }
     }
@@ -1849,14 +1862,16 @@ impl IntermediateExpression {
     }
 }
 
-struct HIRTreeDumper {
+struct HIRTreeDumper<'types> {
+    types: &'types TypeStore,
     output: String,
     indent: usize,
 }
 
-impl HIRTreeDumper {
-    fn new() -> Self {
+impl<'types> HIRTreeDumper<'types> {
+    fn new(types: &'types TypeStore) -> Self {
         Self {
+            types,
             output: String::new(),
             indent: 0,
         }
@@ -1880,7 +1895,7 @@ impl HIRTreeDumper {
             self.line(format_args!(
                 "function {} -> {}",
                 function.name(),
-                format_diagnostic_display(&function.return_type())
+                format_diagnostic_display(&self.types.display(function.return_type()))
             ));
         } else {
             let parameters = function
@@ -1890,7 +1905,7 @@ impl HIRTreeDumper {
                     format!(
                         "{}: {}",
                         parameter.name(),
-                        format_diagnostic_display(&parameter.type_id())
+                        format_diagnostic_display(&self.types.display(parameter.checked_type()))
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1899,7 +1914,7 @@ impl HIRTreeDumper {
             self.line(format_args!(
                 "function {}({parameters}) -> {}",
                 function.name(),
-                format_diagnostic_display(&function.return_type())
+                format_diagnostic_display(&self.types.display(function.return_type()))
             ));
         }
         self.indented(|dumper| dumper.dump_block(function.body()));
@@ -1940,18 +1955,18 @@ impl HIRTreeDumper {
         match expression {
             HIRExpression::Error(expression) => self.line(format_args!(
                 "error : {}",
-                format_diagnostic_display(&expression.type_id())
+                format_diagnostic_display(&self.types.display(expression.checked_type()))
             )),
             HIRExpression::IntegerLiteral(expression) => self.line(format_args!(
                 "integer {} : {}",
                 expression.text(),
-                format_diagnostic_display(&expression.type_id())
+                format_diagnostic_display(&self.types.display(expression.checked_type()))
             )),
             HIRExpression::Call(expression) => {
                 self.line(format_args!(
                     "call {} : {}",
                     expression.callee_name(),
-                    format_diagnostic_display(&expression.type_id())
+                    format_diagnostic_display(&self.types.display(expression.checked_type()))
                 ));
                 self.indented(|dumper| {
                     for argument in expression.arguments() {
@@ -1996,7 +2011,7 @@ mod tests {
 
         assert_eq!(function.name(), "main");
         assert!(function.parameters().is_empty());
-        assert_eq!(function.return_type(), TypeID::INT32);
+        assert_eq!(function.return_type(), checked.types().int32());
         assert_eq!(function.body().statements().len(), 1);
 
         let HIRStatement::Return(statement) = &function.body().statements()[0] else {
@@ -2007,7 +2022,7 @@ mod tests {
         };
 
         assert_eq!(expression.text(), "0");
-        assert_eq!(expression.type_id(), TypeID::INT32);
+        assert_eq!(expression.checked_type(), checked.types().int32());
     }
 
     #[test]
@@ -2027,7 +2042,7 @@ mod tests {
         let parameter = &function.parameters()[0];
 
         assert_eq!(parameter.name(), "value");
-        assert_eq!(parameter.type_id(), TypeID::INT32);
+        assert_eq!(parameter.checked_type(), checked.types().int32());
     }
 
     #[test]
@@ -2289,8 +2304,9 @@ mod tests {
         let module = parse_module("func main() -> Int32\n{\n    return\n}\n");
         let statement = first_return_statement(&module);
         let mut checker = SemanticChecker::new(&[], &[]);
+        let int32 = checker.types.int32();
 
-        let checked_statement = checker.check_return_statement(statement, TypeID::INT32);
+        let checked_statement = checker.check_return_statement(statement, int32);
 
         assert_eq!(checker.diagnostics.len(), 1);
         assert_eq!(
@@ -2303,7 +2319,7 @@ mod tests {
         };
 
         assert_eq!(error_expression.span(), statement.return_token().span());
-        assert_eq!(error_expression.type_id(), TypeID::INT32);
+        assert_eq!(error_expression.checked_type(), int32);
     }
 
     #[test]
@@ -2325,8 +2341,9 @@ mod tests {
         let module = parse_module("func main() -> Int32\n{\n    return answer\n}\n");
         let expression = first_return_expression(&module);
         let mut checker = SemanticChecker::new(&[], &[]);
+        let int32 = checker.types.int32();
 
-        let checked_expression = checker.check_expression(expression, TypeID::INT32);
+        let checked_expression = checker.check_expression(expression, int32);
 
         assert_eq!(checker.diagnostics.len(), 1);
         assert_eq!(checker.diagnostics[0].message(), "unknown name `answer`");
@@ -2336,7 +2353,7 @@ mod tests {
         };
 
         assert_eq!(error_expression.span(), expression.span());
-        assert_eq!(error_expression.type_id(), TypeID::INT32);
+        assert_eq!(error_expression.checked_type(), int32);
     }
 
     #[test]
@@ -2344,8 +2361,9 @@ mod tests {
         let module = parse_module("func main() -> Int32\n{\n    return \"hello\"\n}\n");
         let expression = first_return_expression(&module);
         let mut checker = SemanticChecker::new(&[], &[]);
+        let int32 = checker.types.int32();
 
-        let checked_expression = checker.check_expression(expression, TypeID::INT32);
+        let checked_expression = checker.check_expression(expression, int32);
 
         assert_eq!(checker.diagnostics.len(), 1);
         assert_eq!(
@@ -2358,13 +2376,21 @@ mod tests {
         };
 
         assert_eq!(error_expression.span(), expression.span());
-        assert_eq!(error_expression.type_id(), TypeID::INT32);
+        assert_eq!(error_expression.checked_type(), int32);
     }
 
     #[test]
-    fn type_id_formats_for_diagnostics() {
-        assert_eq!(format_diagnostic_display(&TypeID::ERROR), "<error>");
-        assert_eq!(format_diagnostic_display(&TypeID::INT32), "Int32");
+    fn checked_types_format_through_their_owning_store() {
+        let checker = SemanticChecker::new(&[], &[]);
+
+        assert_eq!(
+            format_diagnostic_display(&checker.types.display(checker.types.error())),
+            "<error>"
+        );
+        assert_eq!(
+            format_diagnostic_display(&checker.types.display(checker.types.int32())),
+            "Int32"
+        );
     }
 
     #[test]
@@ -2450,7 +2476,7 @@ mod tests {
         };
 
         assert_eq!(expression.text(), "0");
-        assert_eq!(expression.type_id(), TypeID::INT32);
+        assert_eq!(expression.checked_type(), checked.types().int32());
     }
 
     #[test]

@@ -8,7 +8,6 @@
 use lace_literate::TokenRange;
 use lace_sema::{
     check_module, CheckedProgram, HIRCallExpression, HIRExpression, HIRFunction, HIRStatement,
-    TypeID,
 };
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
@@ -105,13 +104,13 @@ fn a_checked_call_preserves_its_checked_literal_argument() {
     let checked = check_module(&module).expect("the literal argument should match `Int32`");
     let call = returned_call(function_named(&checked, "caller"));
 
-    assert_eq!(call.type_id(), TypeID::INT32);
+    assert_eq!(call.checked_type(), checked.types().int32());
     assert_eq!(call.arguments().len(), 1);
     let HIRExpression::IntegerLiteral(argument) = &call.arguments()[0] else {
         panic!("the call argument should remain a checked integer literal");
     };
     assert_eq!(argument.text(), "41");
-    assert_eq!(argument.type_id(), TypeID::INT32);
+    assert_eq!(argument.checked_type(), checked.types().int32());
 }
 
 #[test]

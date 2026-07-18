@@ -29,8 +29,9 @@ use lace_diagnostics::{
     format_diagnostic_display, Diagnostic, DiagnosticDisplay, DiagnosticFormatter, Label, Severity,
 };
 use lace_sema::{
-    HIRBlock, HIRExpression, HIRFunction, HIRIntegerLiteralExpression, HIRModule, HIRParameter,
-    HIRReturnStatement, HIRStatement, HIRStatementScrapReference, TypeID,
+    BuiltinType, CheckedProgram, CheckedTypeTerm, HIRBlock, HIRExpression, HIRFunction,
+    HIRIntegerLiteralExpression, HIRModule, HIRParameter, HIRReturnStatement, HIRStatement,
+    HIRStatementScrapReference, TypeData, TypeStore,
 };
 use lace_source::Span;
 
@@ -49,40 +50,33 @@ use lace_source::Span;
 // either every chunk lowered or the diagnostics for the chunks that cannot cross
 // this phase boundary.
 
-/// Lowers checked HIR modules into backend-facing LIR modules.
+/// Lowers one checked semantic program into backend-facing LIR modules.
 ///
 /// Successful semantic analysis is a precondition for this function. In
-/// particular, HIR error expressions and `TypeID::ERROR` values are compiler
+/// particular, HIR error expressions and poisoned checked types are compiler
 /// invariant violations at this point, not recoverable Lace-language errors.
 /// Unsupported-but-well-formed HIR is reported through `LoweringError`.
 ///
-pub fn lower_hir_modules(modules: &[HIRModule]) -> Result<Vec<LIRModule>, LoweringError> {
-    let mut lowerer = HIRToLIRLowerer::new();
+/// The complete [`CheckedProgram`] is the phase boundary because its type store
+/// gives meaning to every semantic type handle in its HIR. Accepting detached
+/// modules here would let a caller accidentally pair HIR from one program with
+/// a matching structural address or interned index from another.
+///
+pub fn lower_checked_program(program: &CheckedProgram) -> Result<Vec<LIRModule>, LoweringError> {
+    let mut lowerer = HIRToLIRLowerer::new(program.types());
 
     // Lowering accumulates diagnostics across the whole request so clients can
     // show every backend-facing limitation they hit, while each malformed module
     // or function is omitted from the partial result that will be discarded on
     // error.
     //
-    let modules = modules
+    let modules = program
+        .modules()
         .iter()
         .filter_map(|module| lowerer.lower_module(module))
         .collect();
 
     lowerer.finish(modules)
-}
-
-/// Lowers one checked HIR module into one LIR module.
-///
-/// This is a convenience wrapper for tests and clients that already know they
-/// are working with a single parsed module chunk.
-///
-pub fn lower_hir_module(module: &HIRModule) -> Result<LIRModule, LoweringError> {
-    let mut modules = lower_hir_modules(std::slice::from_ref(module))?;
-
-    Ok(modules
-        .pop()
-        .expect("lowering one HIR module should produce one LIR module"))
 }
 
 /// Formats one LIR module as a simple debug tree.
@@ -456,14 +450,16 @@ impl Error for LoweringError {}
 // discovered during the pass.
 //
 
-struct HIRToLIRLowerer {
+struct HIRToLIRLowerer<'program> {
+    types: &'program TypeStore,
     diagnostics: Vec<Diagnostic>,
     function_symbols: HashMap<String, Span>,
 }
 
-impl HIRToLIRLowerer {
-    fn new() -> Self {
+impl<'program> HIRToLIRLowerer<'program> {
+    fn new(types: &'program TypeStore) -> Self {
         Self {
+            types,
             diagnostics: Vec::new(),
             function_symbols: HashMap::new(),
         }
@@ -550,7 +546,7 @@ impl HIRToLIRLowerer {
 
     fn lower_parameter(&mut self, parameter: &HIRParameter) -> Option<LIRParameter> {
         let parameter_type =
-            self.lower_semantic_type(parameter.type_id(), parameter.name_span())?;
+            self.lower_semantic_type(parameter.checked_type(), parameter.name_span())?;
 
         Some(LIRParameter {
             span: parameter.span(),
@@ -559,14 +555,21 @@ impl HIRToLIRLowerer {
         })
     }
 
-    fn lower_semantic_type(&mut self, type_id: TypeID, label_span: Span) -> Option<LIRType> {
-        assert_ne!(
-            type_id,
-            TypeID::ERROR,
-            "HIR error types must not reach LIR lowering"
+    fn lower_semantic_type(
+        &mut self,
+        checked_type: CheckedTypeTerm,
+        label_span: Span,
+    ) -> Option<LIRType> {
+        assert!(
+            !checked_type.contains_error(),
+            "poisoned checked types must not reach LIR lowering"
         );
+        let type_data = self
+            .types
+            .data(checked_type.type_id())
+            .expect("HIR type identities must belong to the checked program being lowered");
 
-        if type_id == TypeID::INT32 {
+        if matches!(type_data, TypeData::Builtin(BuiltinType::Int32)) {
             return Some(LIRType::Int32);
         }
 
@@ -574,7 +577,7 @@ impl HIRToLIRLowerer {
             Severity::Error,
             format!(
                 "unsupported HIR type `{}`",
-                format_diagnostic_display(&type_id)
+                format_diagnostic_display(&self.types.display(checked_type))
             ),
             Label::new(label_span, "type cannot be lowered yet"),
         ));
@@ -610,7 +613,7 @@ impl EntryBlockBuilder {
         }
     }
 
-    fn extend_from_hir_block(&mut self, block: &HIRBlock, lowerer: &mut HIRToLIRLowerer) {
+    fn extend_from_hir_block(&mut self, block: &HIRBlock, lowerer: &mut HIRToLIRLowerer<'_>) {
         for statement in block.statements() {
             self.extend_from_hir_statement(statement, lowerer);
         }
@@ -619,7 +622,7 @@ impl EntryBlockBuilder {
     fn extend_from_hir_statement(
         &mut self,
         statement: &HIRStatement,
-        lowerer: &mut HIRToLIRLowerer,
+        lowerer: &mut HIRToLIRLowerer<'_>,
     ) {
         match statement {
             HIRStatement::Return(statement) => self.lower_return_statement(statement, lowerer),
@@ -632,7 +635,7 @@ impl EntryBlockBuilder {
     fn lower_return_statement(
         &mut self,
         statement: &HIRReturnStatement,
-        lowerer: &mut HIRToLIRLowerer,
+        lowerer: &mut HIRToLIRLowerer<'_>,
     ) {
         if !self.require_open_terminator(statement.span(), lowerer) {
             return;
@@ -659,7 +662,7 @@ impl EntryBlockBuilder {
     fn lower_statement_scrap_reference(
         &mut self,
         statement: &HIRStatementScrapReference,
-        lowerer: &mut HIRToLIRLowerer,
+        lowerer: &mut HIRToLIRLowerer<'_>,
     ) {
         if !self.require_open_terminator(statement.span(), lowerer) {
             return;
@@ -677,7 +680,7 @@ impl EntryBlockBuilder {
     fn lower_expression(
         &mut self,
         expression: &HIRExpression,
-        lowerer: &mut HIRToLIRLowerer,
+        lowerer: &mut HIRToLIRLowerer<'_>,
     ) -> Option<LIRValueID> {
         match expression {
             HIRExpression::Error(_) => {
@@ -704,9 +707,10 @@ impl EntryBlockBuilder {
     fn lower_integer_literal_expression(
         &mut self,
         expression: &HIRIntegerLiteralExpression,
-        lowerer: &mut HIRToLIRLowerer,
+        lowerer: &mut HIRToLIRLowerer<'_>,
     ) -> Option<LIRValueID> {
-        let value_type = lowerer.lower_semantic_type(expression.type_id(), expression.span())?;
+        let value_type =
+            lowerer.lower_semantic_type(expression.checked_type(), expression.span())?;
         let result = self.next_value();
 
         self.instructions.push(LIRInstruction::IntegerConstant(
@@ -729,7 +733,7 @@ impl EntryBlockBuilder {
         value
     }
 
-    fn require_open_terminator(&mut self, span: Span, lowerer: &mut HIRToLIRLowerer) -> bool {
+    fn require_open_terminator(&mut self, span: Span, lowerer: &mut HIRToLIRLowerer<'_>) -> bool {
         if self.terminator.is_none() {
             return true;
         }
@@ -747,7 +751,7 @@ impl EntryBlockBuilder {
         false
     }
 
-    fn finish(self, lowerer: &mut HIRToLIRLowerer) -> Option<LIRBlock> {
+    fn finish(self, lowerer: &mut HIRToLIRLowerer<'_>) -> Option<LIRBlock> {
         let Some(terminator) = self.terminator else {
             lowerer.diagnostics.push(Diagnostic::new(
                 Severity::Error,
@@ -903,9 +907,10 @@ mod tests {
 
     #[test]
     fn lowers_return_zero_to_entry_block_with_return_terminator() {
-        let hir_module = checked_module("func main() -> Int32\n{\n    return 0\n}\n");
+        let checked = checked_program("func main() -> Int32\n{\n    return 0\n}\n");
 
-        let lir_module = lower_hir_module(&hir_module).expect("HIR should lower to LIR");
+        let lir_module =
+            lower_single_module(&checked).expect("checked program should lower to LIR");
 
         assert_eq!(lir_module.functions().len(), 1);
 
@@ -938,14 +943,15 @@ mod tests {
 
     #[test]
     fn lowers_function_parameters() {
-        let hir_module = checked_module(
+        let checked = checked_program(
             "func ignored(value: Int32) -> Int32\n\
              {\n\
                  return 0\n\
              }\n",
         );
 
-        let lir_module = lower_hir_module(&hir_module).expect("HIR should lower to LIR");
+        let lir_module =
+            lower_single_module(&checked).expect("checked program should lower to LIR");
         let function = &lir_module.functions()[0];
 
         assert_eq!(function.parameters().len(), 1);
@@ -957,8 +963,48 @@ mod tests {
     }
 
     #[test]
+    fn reports_the_program_owned_name_of_an_unsupported_semantic_type() {
+        let checked = checked_program("func value() -> Int\n{\n}\n");
+
+        let error = lower_single_module(&checked)
+            .expect_err("the current LIR should reject the platform-default Int type");
+
+        assert_eq!(error.diagnostics().len(), 1);
+        assert_eq!(
+            error.diagnostics()[0].message(),
+            "unsupported HIR type `Int`"
+        );
+        assert_eq!(
+            error.diagnostics()[0].primary().message(),
+            "type cannot be lowered yet"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "poisoned checked types must not reach LIR lowering")]
+    fn rejects_poisoned_types_as_a_phase_invariant() {
+        let checked = checked_program("func main() -> Int32\n{\n    return 0\n}\n");
+        let mut lowerer = HIRToLIRLowerer::new(checked.types());
+
+        lowerer.lower_semantic_type(checked.types().error(), checked.modules()[0].span());
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "HIR type identities must belong to the checked program being lowered"
+    )]
+    fn rejects_type_identities_owned_by_another_program() {
+        let owner = checked_program("func owner() -> Int32\n{\n    return 0\n}\n");
+        let foreign = checked_program("func foreign() -> Int32\n{\n    return 0\n}\n");
+        let foreign_function = &foreign.modules()[0].functions()[0];
+        let mut lowerer = HIRToLIRLowerer::new(owner.types());
+
+        lowerer.lower_semantic_type(foreign_function.return_type(), foreign_function.name_span());
+    }
+
+    #[test]
     fn reports_one_capability_diagnostic_for_a_checked_function_call() {
-        let hir_module = checked_module(
+        let checked = checked_program(
             "func answer() -> Int32\n\
              {\n\
                  return 42\n\
@@ -969,7 +1015,7 @@ mod tests {
              }\n",
         );
 
-        let error = lower_hir_module(&hir_module)
+        let error = lower_single_module(&checked)
             .expect_err("the current LIR should reject checked function calls");
 
         assert_eq!(error.diagnostics().len(), 1);
@@ -985,7 +1031,7 @@ mod tests {
 
     #[test]
     fn lowers_statement_scrap_definition_bodies_into_the_entry_block() {
-        let hir_module = checked_module_with_scraps(
+        let checked = checked_program_with_scraps(
             "func main() -> Int32\n\
              {\n\
                  <<program body>>\n\
@@ -994,7 +1040,8 @@ mod tests {
                  return 0\n",
         );
 
-        let lir_module = lower_hir_module(&hir_module).expect("scrap HIR should lower to LIR");
+        let lir_module =
+            lower_single_module(&checked).expect("checked scrap program should lower to LIR");
         let function = &lir_module.functions()[0];
 
         assert_eq!(function.blocks().len(), 1);
@@ -1010,9 +1057,9 @@ mod tests {
 
     #[test]
     fn rejects_function_body_without_return_terminator() {
-        let hir_module = checked_module("func main() -> Int32\n{\n}\n");
+        let checked = checked_program("func main() -> Int32\n{\n}\n");
 
-        let error = lower_hir_module(&hir_module).expect_err("missing terminator should fail");
+        let error = lower_single_module(&checked).expect_err("missing terminator should fail");
 
         assert_eq!(error.diagnostics().len(), 1);
         assert_eq!(
@@ -1027,9 +1074,9 @@ mod tests {
 
     #[test]
     fn rejects_statements_after_a_return_terminator() {
-        let hir_module = checked_module("func main() -> Int32\n{\n    return 0\n    return 1\n}\n");
+        let checked = checked_program("func main() -> Int32\n{\n    return 0\n    return 1\n}\n");
 
-        let error = lower_hir_module(&hir_module).expect_err("unreachable return should fail");
+        let error = lower_single_module(&checked).expect_err("unreachable return should fail");
 
         assert_eq!(error.diagnostics().len(), 1);
         assert_eq!(
@@ -1042,16 +1089,21 @@ mod tests {
         );
     }
 
-    fn checked_module(text: &str) -> HIRModule {
-        let module = parse_module(text);
+    fn lower_single_module(program: &CheckedProgram) -> Result<LIRModule, LoweringError> {
+        let mut modules = lower_checked_program(program)?;
 
-        check_module(&module)
-            .expect("source should pass semantic analysis")
-            .modules()[0]
-            .clone()
+        Ok(modules
+            .pop()
+            .expect("a checked program with one module should lower one module"))
     }
 
-    fn checked_module_with_scraps(text: &str) -> HIRModule {
+    fn checked_program(text: &str) -> CheckedProgram {
+        let module = parse_module(text);
+
+        check_module(&module).expect("source should pass semantic analysis")
+    }
+
+    fn checked_program_with_scraps(text: &str) -> CheckedProgram {
         let parsed = parse_source_with_scraps(text);
 
         check_module_with_scraps(
@@ -1061,8 +1113,6 @@ mod tests {
             &parsed.statement_scraps,
         )
         .expect("source should pass semantic analysis")
-        .modules()[0]
-            .clone()
     }
 
     fn parse_module(text: &str) -> ModuleSyntax {

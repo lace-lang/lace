@@ -7,9 +7,8 @@
 
 use lace_literate::TokenRange;
 use lace_sema::{
-    check_module, CheckedProgram, CompileTimeTerm, ConcreteValue, DeclContentKind, DeclOrigin,
-    DeclRef, IndexedSyntaxKind, NameLookup, SemanticFact, SemanticQuery, SemanticQueryCyclePolicy,
-    TypeID,
+    check_module, CheckedProgram, CheckedTypeTerm, DeclContentKind, DeclOrigin, DeclRef,
+    IndexedSyntaxKind, NameLookup, SemanticFact, SemanticQuery, SemanticQueryCyclePolicy,
 };
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
@@ -66,13 +65,13 @@ fn forward_alias_chains_canonicalize_function_signatures() {
         public_record.dependencies(),
         &[SemanticQuery::AliasValue(backing_number)]
     );
-    assert_type_value(public_record.fact(), TypeID::INT32);
+    assert_type_value(public_record.fact(), checked.types().int32());
 
     let backing_record = database
         .record(SemanticQuery::AliasValue(backing_number))
         .expect("the later alias should be evaluated on demand");
     assert!(backing_record.dependencies().is_empty());
-    assert_type_value(backing_record.fact(), TypeID::INT32);
+    assert_type_value(backing_record.fact(), checked.types().int32());
 
     let signature_record = database
         .record(SemanticQuery::CallableSignature(accept))
@@ -84,12 +83,15 @@ fn forward_alias_chains_canonicalize_function_signatures() {
     let SemanticFact::CallableSignature(signature) = signature_record.fact() else {
         panic!("the callable query should preserve its signature");
     };
-    assert_eq!(signature.parameter_types(), &[TypeID::INT32]);
-    assert_eq!(signature.return_type(), TypeID::INT32);
+    assert_eq!(signature.parameter_types(), &[checked.types().int32()]);
+    assert_eq!(signature.return_type(), checked.types().int32());
 
     let function = &checked.modules()[0].functions()[0];
-    assert_eq!(function.parameters()[0].type_id(), TypeID::INT32);
-    assert_eq!(function.return_type(), TypeID::INT32);
+    assert_eq!(
+        function.parameters()[0].checked_type(),
+        checked.types().int32()
+    );
+    assert_eq!(function.return_type(), checked.types().int32());
 }
 
 #[test]
@@ -107,7 +109,7 @@ fn an_unused_alias_is_still_a_semantic_root() {
         .expect("every alias should be demanded as a program root");
 
     assert!(record.dependencies().is_empty());
-    assert_type_value(record.fact(), TypeID::INT32);
+    assert_type_value(record.fact(), checked.types().int32());
 }
 
 #[test]
@@ -221,15 +223,12 @@ fn transparent_aliases_do_not_hide_duplicate_callable_signatures() {
     assert_eq!(diagnostic.message(), "duplicate declaration `choose`");
 }
 
-fn assert_type_value(fact: &SemanticFact, expected: TypeID) {
+fn assert_type_value(fact: &SemanticFact, expected: CheckedTypeTerm) {
     let SemanticFact::AliasValue(term) = fact else {
         panic!("the alias query should preserve a compile-time term");
     };
-    assert_eq!(
-        term,
-        &CompileTimeTerm::Concrete(ConcreteValue::Type(expected))
-    );
-    assert_eq!(term.as_type_value(), Some(expected));
+    assert_eq!(term, &expected.as_compile_time_term());
+    assert_eq!(term.as_type_value(), Some(expected.type_id()));
     assert!(!term.contains_error());
 }
 

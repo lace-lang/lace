@@ -13,7 +13,7 @@ use lace_lex::{LexError, LexedCodeBlock};
 use lace_link::LinkError;
 use lace_literate::{CodeBlockChunks, DocumentCodeBlock, ResolvedScrapGraph, ScrapResolutionError};
 use lace_markdown::MarkdownParseError;
-use lace_sema::{CheckedProgram, ModuleSyntaxInput, SemanticError, TypeID};
+use lace_sema::{CheckedProgram, ModuleSyntaxInput, SemanticError};
 use lace_source::{BytePosition, SourceID, SourceManager, Span};
 use lace_syntax::{
     DeclarationSyntax, ModuleSyntax, ParseError, ParsedDeclarationScrapReference,
@@ -1323,7 +1323,7 @@ fn lower_checked_programs(
     let mut lowered_modules = Vec::new();
 
     for program in checked_programs {
-        let mut program_modules = lace_ir::lower_hir_modules(program.modules())
+        let mut program_modules = lace_ir::lower_checked_program(program)
             .map_err(|source| lowering_compile_error(source_manager, inputs, source))?;
         lowered_modules.append(&mut program_modules);
     }
@@ -1389,15 +1389,17 @@ fn validate_executable_entry_point(
         return Ok(());
     }
 
-    let has_entry_point = checked_programs
-        .iter()
-        .flat_map(|program| program.modules())
-        .flat_map(lace_sema::HIRModule::functions)
-        .any(|function| {
-            function.name() == "main"
-                && function.parameters().is_empty()
-                && function.return_type() == TypeID::INT32
-        });
+    let has_entry_point = checked_programs.iter().any(|program| {
+        program
+            .modules()
+            .iter()
+            .flat_map(lace_sema::HIRModule::functions)
+            .any(|function| {
+                function.name() == "main"
+                    && function.parameters().is_empty()
+                    && function.return_type() == program.types().int32()
+            })
+    });
 
     if has_entry_point {
         Ok(())

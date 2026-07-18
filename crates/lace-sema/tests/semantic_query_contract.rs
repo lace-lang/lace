@@ -6,9 +6,7 @@
 //! depended on, and diagnostics owned by that query.
 
 use lace_literate::TokenRange;
-use lace_sema::{
-    check_module, CheckedProgram, DeclRef, NameLookup, SemanticFact, SemanticQuery, TypeID,
-};
+use lace_sema::{check_module, CheckedProgram, DeclRef, NameLookup, SemanticFact, SemanticQuery};
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
 
@@ -46,7 +44,7 @@ fn checked_program_preserves_one_callable_signature_record_per_declaration() {
         panic!("the callable-signature query should preserve a callable-signature fact");
     };
     assert!(zero_signature.parameter_types().is_empty());
-    assert_eq!(zero_signature.return_type(), TypeID::INT32);
+    assert_eq!(zero_signature.return_type(), checked.types().int32());
 
     let identity_query = SemanticQuery::CallableSignature(identity);
     let identity_record = database
@@ -60,8 +58,11 @@ fn checked_program_preserves_one_callable_signature_record_per_declaration() {
     let SemanticFact::CallableSignature(identity_signature) = identity_record.fact() else {
         panic!("the callable-signature query should preserve a callable-signature fact");
     };
-    assert_eq!(identity_signature.parameter_types(), &[TypeID::INT32]);
-    assert_eq!(identity_signature.return_type(), TypeID::INT32);
+    assert_eq!(
+        identity_signature.parameter_types(),
+        &[checked.types().int32()]
+    );
+    assert_eq!(identity_signature.return_type(), checked.types().int32());
 }
 
 #[test]

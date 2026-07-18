@@ -18,8 +18,8 @@ use lace_source::Span;
 use lace_syntax::{AliasDeclarationSyntax, FunctionDeclarationSyntax};
 
 use crate::{
-    DeclBindingID, DeclContentID, ScopeID, SemanticProgramID, SubstitutionEnvironmentID, SyntaxID,
-    TypeID,
+    CheckedTypeTerm, DeclBindingID, DeclContentID, ScopeID, SemanticProgramID,
+    SubstitutionEnvironmentID, SyntaxID, TypeStore,
 };
 
 /// Source information for an indexed syntax occurrence.
@@ -195,13 +195,13 @@ impl GenericDeclContent {
 /// Compiler-known type content introduced through the ordinary declaration graph.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BuiltinTypeDeclContent {
-    type_id: TypeID,
+    checked_type: CheckedTypeTerm,
 }
 
 impl BuiltinTypeDeclContent {
-    /// Returns the semantic type handle represented by this declaration.
-    pub fn type_id(self) -> TypeID {
-        self.type_id
+    /// Returns the checked type term represented by this declaration.
+    pub fn checked_type(self) -> CheckedTypeTerm {
+        self.checked_type
     }
 }
 
@@ -328,8 +328,7 @@ pub struct DeclarationIndex {
 }
 
 impl DeclarationIndex {
-    pub(crate) fn new() -> Self {
-        let program = SemanticProgramID::fresh();
+    pub(crate) fn new(program: SemanticProgramID, types: &TypeStore) -> Self {
         let mut index = Self {
             program,
             syntaxes: Vec::new(),
@@ -346,7 +345,9 @@ impl DeclarationIndex {
         let module_scope = index.allocate_scope(Some(prelude_scope));
         index.prelude_scope = prelude_scope;
         index.module_scope = module_scope;
-        index.allocate_builtin_type("Int32", TypeID::INT32);
+        index.allocate_builtin_type("Type", types.type_classifier());
+        index.allocate_builtin_type("Int", types.int());
+        index.allocate_builtin_type("Int32", types.int32());
 
         index
     }
@@ -526,7 +527,7 @@ impl DeclarationIndex {
         id
     }
 
-    fn allocate_builtin_type(&mut self, name: &str, type_id: TypeID) {
+    fn allocate_builtin_type(&mut self, name: &str, checked_type: CheckedTypeTerm) {
         let binding_id = DeclBindingID::new(self.program, self.bindings.len());
         let content_id = DeclContentID::new(self.program, self.contents.len());
 
@@ -542,7 +543,7 @@ impl DeclarationIndex {
             origin: DeclOrigin::Builtin,
             binding: binding_id,
             outer_content: None,
-            kind: DeclContentKind::BuiltinType(BuiltinTypeDeclContent { type_id }),
+            kind: DeclContentKind::BuiltinType(BuiltinTypeDeclContent { checked_type }),
         });
         self.insert_name(self.prelude_scope, name, binding_id);
     }
@@ -594,9 +595,17 @@ impl DeclarationIndex {
 mod tests {
     use super::*;
 
+    fn declaration_index() -> (TypeStore, DeclarationIndex) {
+        let program = SemanticProgramID::fresh();
+        let types = TypeStore::new(program);
+        let declarations = DeclarationIndex::new(program, &types);
+
+        (types, declarations)
+    }
+
     #[test]
     fn generic_and_function_content_share_one_logical_binding() {
-        let mut declarations = DeclarationIndex::new();
+        let (_, mut declarations) = declaration_index();
         let binding_id = declarations.allocate_synthetic_generic_function("identity");
         let binding = declarations.binding(binding_id).unwrap();
         let generic_id = binding.outermost_content();
@@ -618,7 +627,7 @@ mod tests {
 
     #[test]
     fn builtin_types_use_ordinary_binding_and_content_identity() {
-        let declarations = DeclarationIndex::new();
+        let (types, declarations) = declaration_index();
         let NameLookup::Unique(candidate) =
             declarations.lookup(declarations.module_scope(), "Int32")
         else {
@@ -631,7 +640,7 @@ mod tests {
         assert_eq!(content.origin(), DeclOrigin::Builtin);
         assert!(matches!(
             content.kind(),
-            DeclContentKind::BuiltinType(kind) if kind.type_id() == TypeID::INT32
+            DeclContentKind::BuiltinType(kind) if kind.checked_type() == types.int32()
         ));
     }
 }

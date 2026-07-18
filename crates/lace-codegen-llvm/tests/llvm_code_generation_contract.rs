@@ -117,7 +117,7 @@ fn generate_llvm_ir(modules: &[lace_ir::LIRModule]) -> Result<String, LLVMCodeGe
 }
 
 fn lowered_module(text: &str) -> lace_ir::LIRModule {
-    use lace_ir::lower_hir_module;
+    use lace_ir::lower_checked_program;
     use lace_literate::TokenRange;
     use lace_sema::check_module;
     use lace_source::{BytePosition, SourceManager};
@@ -135,6 +135,9 @@ fn lowered_module(text: &str) -> lace_ir::LIRModule {
         .unwrap_or(TokenRange::new(0, lexed_code_block.tokens().len()));
     let syntax_module = lace_syntax::parse_module_chunk(&lexed_code_block, module_chunk).unwrap();
     let checked = check_module(&syntax_module).expect("source should check");
+    let mut lowered = lower_checked_program(&checked).expect("checked program should lower");
 
-    lower_hir_module(&checked.modules()[0]).expect("checked HIR should lower")
+    lowered
+        .pop()
+        .expect("a checked program with one module should lower one module")
 }
