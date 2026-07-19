@@ -6,12 +6,15 @@
 //! declaration receives an isolated child world, and only a selected child's
 //! delta may reach the enclosing statement root.
 //!
-//! The current selector uses arity and argument applicability. A candidate retains
-//! diagnostic-free coercion plans rather than checked HIR. Once comparison finds
-//! exactly one viable non-generic function, its transaction commits and those
-//! plans materialize the call's arguments. Rejections remain structured data
-//! used by one call-site diagnostic; they are never emitted as speculative
-//! standalone errors.
+//! The selector uses arity plus a labeled vector of argument and, when known,
+//! result conversions. Conversion quality is deliberately only a partial order:
+//! a candidate wins when it is no worse at every site and strictly better at
+//! least one, and selection requires that candidate to dominate every viable
+//! alternative. Each candidate retains diagnostic-free coercion plans rather
+//! than checked HIR. Once comparison finds a unique universal dominator, its
+//! transaction commits and those exact plans materialize the call. Rejections
+//! remain structured data used by one call-site diagnostic; they are never
+//! emitted as speculative standalone errors.
 
 use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_source::Span;
@@ -23,7 +26,7 @@ use super::{
         CandidateInferenceWorld,
     },
     CallableSignature, DeclContent, DeclContentKind, DeclRef, HIRCallExpression,
-    HIRErrorExpression, HIRExpression, LookupCandidate, SemanticChecker,
+    HIRErrorExpression, HIRExpression, LookupCandidate, SemanticChecker, TypeConvertibilityWitness,
 };
 
 /// A same-named declaration set preserved until contextual checking selects it.
@@ -118,15 +121,186 @@ impl CandidateShape {
 
 enum CandidateDisposition {
     Viable(Box<PreparedCandidate>),
-    Refuted(CandidateRejection),
+    Refuted(Box<CandidateRejection>),
     Indeterminate { generic: bool },
     Poisoned,
+}
+
+/// One source-visible position whose conversion can distinguish candidates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConversionSite {
+    Argument(usize),
+    Result,
+}
+
+impl ConversionSite {
+    fn description(self) -> String {
+        match self {
+            Self::Argument(ordinal) => format!("argument {}", ordinal + 1),
+            Self::Result => "result".to_owned(),
+        }
+    }
+}
+
+/// The kind of evidence used to satisfy one conversion site.
+///
+/// This is intentionally a partial order. Identity is better than proper true
+/// subtyping. Contextual materialization describes a different direction of
+/// elaboration and therefore does not compare with relation evidence. Deferred
+/// evidence cannot justify any ordering, including against another deferred
+/// site.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConversionQuality {
+    Identity,
+    ProperTrueSubtype,
+    ContextualMaterialization,
+    /// Positive evidence whose final ground witness is not yet known.
+    ///
+    /// The ground candidate API classifies this state before comparison, but
+    /// keeping it in the ranking algebra makes its conservative treatment
+    /// explicit: unknown evidence cannot establish equality or preference.
+    #[allow(
+        dead_code,
+        reason = "ground candidates do not retain deferred evidence"
+    )]
+    Deferred,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CriterionOrdering {
+    Better,
+    Equal,
+    Worse,
+    Unordered,
+}
+
+impl ConversionQuality {
+    fn from_prepared_coercion(coercion: &PreparedCoercion) -> Self {
+        match coercion {
+            PreparedCoercion::Checked(TypeConvertibilityWitness::Identity(_)) => Self::Identity,
+            PreparedCoercion::Checked(TypeConvertibilityWitness::TrueSubtype(_)) => {
+                Self::ProperTrueSubtype
+            }
+            PreparedCoercion::IntegerLiteral(_) => Self::ContextualMaterialization,
+        }
+    }
+
+    fn compare(self, other: Self) -> CriterionOrdering {
+        use ConversionQuality::{ContextualMaterialization, Deferred, Identity, ProperTrueSubtype};
+
+        match (self, other) {
+            (Deferred, _) | (_, Deferred) => CriterionOrdering::Unordered,
+            (Identity, ProperTrueSubtype) => CriterionOrdering::Better,
+            (ProperTrueSubtype, Identity) => CriterionOrdering::Worse,
+            (Identity, Identity)
+            | (ProperTrueSubtype, ProperTrueSubtype)
+            | (ContextualMaterialization, ContextualMaterialization) => CriterionOrdering::Equal,
+            (ContextualMaterialization, Identity | ProperTrueSubtype)
+            | (Identity | ProperTrueSubtype, ContextualMaterialization) => {
+                CriterionOrdering::Unordered
+            }
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::Identity => "identity",
+            Self::ProperTrueSubtype => "proper true-subtype conversion",
+            Self::ContextualMaterialization => "contextual materialization",
+            Self::Deferred => "deferred evidence",
+        }
+    }
+}
+
+/// A labeled conversion judgment retained for candidate comparison.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ConversionCriterion {
+    site: ConversionSite,
+    quality: ConversionQuality,
+}
+
+impl ConversionCriterion {
+    fn new(site: ConversionSite, quality: ConversionQuality) -> Self {
+        Self { site, quality }
+    }
+}
+
+/// The independent evidence criteria accumulated for one viable candidate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CandidateEvidence {
+    criteria: Box<[ConversionCriterion]>,
+}
+
+impl CandidateEvidence {
+    fn new(criteria: impl Into<Box<[ConversionCriterion]>>) -> Self {
+        Self {
+            criteria: criteria.into(),
+        }
+    }
+
+    /// Tests strict Pareto dominance: better somewhere and worse nowhere.
+    fn strictly_dominates(&self, other: &Self) -> bool {
+        if self.criteria.len() != other.criteria.len() {
+            return false;
+        }
+
+        let mut found_strict_improvement = false;
+        for (left, right) in self.criteria.iter().zip(other.criteria.iter()) {
+            if left.site != right.site {
+                return false;
+            }
+            match left.quality.compare(right.quality) {
+                CriterionOrdering::Better => found_strict_improvement = true,
+                CriterionOrdering::Equal => {}
+                CriterionOrdering::Worse | CriterionOrdering::Unordered => return false,
+            }
+        }
+        found_strict_improvement
+    }
+
+    fn description(&self) -> String {
+        if self.criteria.is_empty() {
+            return "no conversion criteria".to_owned();
+        }
+        self.criteria
+            .iter()
+            .map(|criterion| {
+                format!(
+                    "{} uses {}",
+                    criterion.site.description(),
+                    criterion.quality.description()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+/// Finds a candidate that is strictly better than every alternative.
+///
+/// Merely being undominated is insufficient: a unique selection exists only
+/// when one candidate directly dominates all other viable candidates.
+fn universal_dominator_index(evidence: &[&CandidateEvidence]) -> Option<usize> {
+    evidence
+        .iter()
+        .enumerate()
+        .find_map(|(candidate_index, candidate)| {
+            evidence
+                .iter()
+                .enumerate()
+                .all(|(other_index, other)| {
+                    candidate_index == other_index || candidate.strictly_dominates(other)
+                })
+                .then_some(candidate_index)
+        })
 }
 
 struct PreparedCandidate {
     declaration: DeclRef,
     signature: CallableSignature,
     argument_plans: Box<[PreparedCoercion]>,
+    result_plan: Option<PreparedCoercion>,
+    evidence: CandidateEvidence,
     transaction: Box<CandidateInferenceTransaction>,
 }
 
@@ -145,21 +319,25 @@ enum CandidateRejectionReason {
         expected: super::CheckedTypeTerm,
         source: String,
     },
+    Result {
+        actual: super::CheckedTypeTerm,
+        expected: super::CheckedTypeTerm,
+    },
     ContradictoryRequirements,
     NonCallable,
 }
 
 impl<'syntax> SemanticChecker<'syntax> {
-    /// Forces one deferred call using argument evidence alone.
+    /// Forces one deferred call using every conversion site currently known.
     ///
-    /// Expected-result evidence deliberately does not enter this operation in
-    /// the current ground-only selector. Coercing the resulting checked call
-    /// handles its surrounding context only after argument evidence selects a
-    /// declaration.
+    /// Synthesis supplies no result site. Coercion supplies the required result
+    /// type before candidates are compared, so the selected candidate retains
+    /// the exact result witness that justified its use.
     pub(super) fn resolve_deferred_call(
         &mut self,
         inference_root: &ActiveInferenceRoot,
         call: DeferredCall,
+        expected_result: Option<super::CheckedTypeTerm>,
     ) -> HIRExpression {
         let DeferredCall {
             span,
@@ -177,7 +355,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             .collect::<Vec<_>>();
         let dispositions = shapes
             .into_iter()
-            .map(|shape| self.prepare_overload_candidate(inference_root, shape, &arguments))
+            .map(|shape| {
+                self.prepare_overload_candidate(inference_root, shape, &arguments, expected_result)
+            })
             .collect::<Vec<_>>();
 
         let mut viable = Vec::new();
@@ -188,7 +368,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         for disposition in dispositions {
             match disposition {
                 CandidateDisposition::Viable(candidate) => viable.push(candidate),
-                CandidateDisposition::Refuted(rejection) => rejected.push(rejection),
+                CandidateDisposition::Refuted(rejection) => rejected.push(*rejection),
                 CandidateDisposition::Indeterminate { generic } => {
                     has_indeterminate = true;
                     has_indeterminate_generic |= generic;
@@ -211,30 +391,36 @@ impl<'syntax> SemanticChecker<'syntax> {
             return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
         }
 
-        match viable.len() {
-            1 => {
-                let selected = viable
-                    .pop()
-                    .expect("one viable candidate remains after cardinality checking");
-                self.materialize_selected_candidate(
+        let selected = match viable.len() {
+            1 => viable
+                .pop()
+                .expect("one viable candidate remains after cardinality checking"),
+            0 => {
+                self.diagnose_no_applicable_overload(
                     inference_root,
                     span,
-                    callee,
-                    arguments,
-                    *selected,
-                )
-            }
-            0 => {
-                self.diagnose_no_applicable_overload(inference_root, span, &callee, &rejected);
+                    &callee,
+                    expected_result,
+                    &rejected,
+                );
                 self.recover_deferred_argument_questions(inference_root, &arguments);
-                HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()))
+                return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
             }
             _ => {
-                self.diagnose_ambiguous_overload(inference_root, span, &callee, &viable);
-                self.recover_deferred_argument_questions(inference_root, &arguments);
-                HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()))
+                let evidence = viable
+                    .iter()
+                    .map(|candidate| &candidate.evidence)
+                    .collect::<Vec<_>>();
+                let Some(selected_index) = universal_dominator_index(&evidence) else {
+                    self.diagnose_ambiguous_overload(inference_root, span, &callee, &viable);
+                    self.recover_deferred_argument_questions(inference_root, &arguments);
+                    return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
+                };
+                viable.swap_remove(selected_index)
             }
-        }
+        };
+
+        self.materialize_selected_candidate(inference_root, span, callee, arguments, *selected)
     }
 
     fn overload_candidate_shape(
@@ -272,6 +458,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         inference_root: &ActiveInferenceRoot,
         shape: CandidateShape,
         arguments: &[PrecheckedExpression],
+        expected_result: Option<super::CheckedTypeTerm>,
     ) -> CandidateDisposition {
         let declaration = shape.declaration();
         // Every declaration receives a world, including candidates that the
@@ -290,10 +477,10 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
             CandidateShape::NonCallable { .. } => {
                 self.close_unselected_candidate(candidate);
-                return CandidateDisposition::Refuted(CandidateRejection {
+                return CandidateDisposition::Refuted(Box::new(CandidateRejection {
                     declaration,
                     reason: CandidateRejectionReason::NonCallable,
-                });
+                }));
             }
             CandidateShape::Poisoned { .. } => {
                 self.close_unselected_candidate(candidate);
@@ -302,15 +489,17 @@ impl<'syntax> SemanticChecker<'syntax> {
         };
         if arguments.len() != signature.parameter_types().len() {
             self.close_unselected_candidate(candidate);
-            return CandidateDisposition::Refuted(CandidateRejection {
+            return CandidateDisposition::Refuted(Box::new(CandidateRejection {
                 declaration,
                 reason: CandidateRejectionReason::WrongArity {
                     expected: signature.parameter_types().len(),
                     provided: arguments.len(),
                 },
-            });
+            }));
         }
         let mut plans = Vec::with_capacity(arguments.len());
+        let mut criteria =
+            Vec::with_capacity(arguments.len() + usize::from(expected_result.is_some()));
         for (ordinal, (argument, parameter_type)) in arguments
             .iter()
             .zip(signature.parameter_types().iter().copied())
@@ -320,17 +509,23 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .prepare_candidate_coercion(&candidate, argument, parameter_type)
                 .expect("candidate endpoints belong to this semantic program");
             match preparation {
-                CoercionPreparation::Ready(plan) => plans.push(plan),
+                CoercionPreparation::Ready(plan) => {
+                    criteria.push(ConversionCriterion::new(
+                        ConversionSite::Argument(ordinal),
+                        ConversionQuality::from_prepared_coercion(&plan),
+                    ));
+                    plans.push(plan);
+                }
                 CoercionPreparation::Refuted => {
                     self.close_unselected_candidate(candidate);
-                    return CandidateDisposition::Refuted(CandidateRejection {
+                    return CandidateDisposition::Refuted(Box::new(CandidateRejection {
                         declaration,
                         reason: CandidateRejectionReason::Argument {
                             ordinal,
                             expected: parameter_type,
                             source: self.overload_argument_description(argument),
                         },
-                    });
+                    }));
                 }
                 CoercionPreparation::Indeterminate => {
                     self.close_unselected_candidate(candidate);
@@ -343,6 +538,45 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
         }
 
+        let result_plan = if let Some(expected_result) = expected_result {
+            let preparation = self
+                .prepare_candidate_checked_type_coercion(
+                    &candidate,
+                    signature.return_type(),
+                    expected_result,
+                )
+                .expect("candidate result endpoints belong to this semantic program");
+            match preparation {
+                CoercionPreparation::Ready(plan) => {
+                    criteria.push(ConversionCriterion::new(
+                        ConversionSite::Result,
+                        ConversionQuality::from_prepared_coercion(&plan),
+                    ));
+                    Some(plan)
+                }
+                CoercionPreparation::Refuted => {
+                    self.close_unselected_candidate(candidate);
+                    return CandidateDisposition::Refuted(Box::new(CandidateRejection {
+                        declaration,
+                        reason: CandidateRejectionReason::Result {
+                            actual: signature.return_type(),
+                            expected: expected_result,
+                        },
+                    }));
+                }
+                CoercionPreparation::Indeterminate => {
+                    self.close_unselected_candidate(candidate);
+                    return CandidateDisposition::Indeterminate { generic: false };
+                }
+                CoercionPreparation::Poisoned => {
+                    self.close_unselected_candidate(candidate);
+                    return CandidateDisposition::Poisoned;
+                }
+            }
+        } else {
+            None
+        };
+
         match candidate
             .finish(&self.types)
             .expect("candidate closure preserves solver structure")
@@ -352,14 +586,16 @@ impl<'syntax> SemanticChecker<'syntax> {
                     declaration,
                     signature,
                     argument_plans: plans.into_boxed_slice(),
+                    result_plan,
+                    evidence: CandidateEvidence::new(criteria.into_boxed_slice()),
                     transaction,
                 }))
             }
             CandidateInferenceClosure::Refuted => {
-                CandidateDisposition::Refuted(CandidateRejection {
+                CandidateDisposition::Refuted(Box::new(CandidateRejection {
                     declaration,
                     reason: CandidateRejectionReason::ContradictoryRequirements,
-                })
+                }))
             }
             CandidateInferenceClosure::Indeterminate => {
                 CandidateDisposition::Indeterminate { generic: false }
@@ -402,14 +638,23 @@ impl<'syntax> SemanticChecker<'syntax> {
             })
             .collect();
 
-        HIRExpression::Call(HIRCallExpression {
+        let call = HIRExpression::Call(HIRCallExpression {
             span,
             callee_name: callee.name,
             callee_span: callee.span,
             callee: selected.declaration,
             arguments,
             checked_type: selected.signature.return_type(),
-        })
+        });
+        let Some(result_plan) = selected.result_plan else {
+            return call;
+        };
+        self.apply_prepared_coercion(
+            inference_root,
+            PrecheckedExpression::Checked(call),
+            result_plan,
+        )
+        .into_subexpression(self, inference_root)
     }
 
     fn overload_argument_description(&self, argument: &PrecheckedExpression) -> String {
@@ -440,13 +685,27 @@ impl<'syntax> SemanticChecker<'syntax> {
         inference_root: &ActiveInferenceRoot,
         span: Span,
         callee: &DeferredOverloadSet,
+        expected_result: Option<super::CheckedTypeTerm>,
         rejected: &[CandidateRejection],
     ) {
-        let mut diagnostic = Diagnostic::new(
-            Severity::Error,
-            format!("no overload of `{}` accepts these arguments", callee.name()),
-            Label::new(span, "call has no applicable declaration"),
-        );
+        let rejected_on_result = rejected
+            .iter()
+            .any(|rejection| matches!(&rejection.reason, CandidateRejectionReason::Result { .. }));
+        let (message, primary) = if let (Some(expected_result), true) =
+            (expected_result, rejected_on_result)
+        {
+            let expected = format_diagnostic_display(&self.types.display(expected_result));
+            (
+                format!("no overload of `{}` accepts this call", callee.name()),
+                format!("no declaration matches the arguments and expected result `{expected}`"),
+            )
+        } else {
+            (
+                format!("no overload of `{}` accepts these arguments", callee.name()),
+                "call has no applicable declaration".to_owned(),
+            )
+        };
+        let mut diagnostic = Diagnostic::new(Severity::Error, message, Label::new(span, primary));
         for rejection in rejected {
             if let Some(label_span) = self.declaration_name_span(rejection.declaration) {
                 diagnostic = diagnostic.with_secondary_label(Label::new(
@@ -469,12 +728,18 @@ impl<'syntax> SemanticChecker<'syntax> {
             Severity::Error,
             format!("call to `{}` is ambiguous", callee.name()),
             Label::new(span, "more than one declaration accepts these arguments"),
-        );
-        for candidate in viable {
+        )
+        .with_note("no candidate is better on every available conversion criterion");
+        for (ordinal, candidate) in viable.iter().enumerate() {
             if let Some(label_span) = self.declaration_name_span(candidate.declaration) {
                 diagnostic = diagnostic
                     .with_secondary_label(Label::new(label_span, "viable candidate declared here"));
             }
+            diagnostic = diagnostic.with_note(format!(
+                "candidate {} evidence: {}",
+                ordinal + 1,
+                candidate.evidence.description()
+            ));
         }
         self.emit_inference_diagnostic(inference_root, diagnostic);
     }
@@ -530,6 +795,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                 ordinal + 1,
                 format_diagnostic_display(&self.types.display(*expected))
             ),
+            CandidateRejectionReason::Result { actual, expected } => format!(
+                "candidate result `{}` is not convertible to expected `{}`",
+                format_diagnostic_display(&self.types.display(*actual)),
+                format_diagnostic_display(&self.types.display(*expected))
+            ),
             CandidateRejectionReason::ContradictoryRequirements => {
                 "candidate requirements are contradictory".to_owned()
             }
@@ -537,5 +807,201 @@ impl<'syntax> SemanticChecker<'syntax> {
                 "candidate is not a directly callable function".to_owned()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argument_evidence(qualities: &[ConversionQuality]) -> CandidateEvidence {
+        CandidateEvidence::new(
+            qualities
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(ordinal, quality)| {
+                    ConversionCriterion::new(ConversionSite::Argument(ordinal), quality)
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        )
+    }
+
+    fn labeled_evidence(criteria: &[(ConversionSite, ConversionQuality)]) -> CandidateEvidence {
+        CandidateEvidence::new(
+            criteria
+                .iter()
+                .map(|(site, quality)| ConversionCriterion::new(*site, *quality))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        )
+    }
+
+    #[test]
+    fn identity_is_better_than_proper_true_subtyping() {
+        assert_eq!(
+            ConversionQuality::Identity.compare(ConversionQuality::ProperTrueSubtype),
+            CriterionOrdering::Better
+        );
+        assert_eq!(
+            ConversionQuality::ProperTrueSubtype.compare(ConversionQuality::Identity),
+            CriterionOrdering::Worse
+        );
+    }
+
+    #[test]
+    fn strict_dominance_requires_better_somewhere_and_worse_nowhere() {
+        let better = argument_evidence(&[
+            ConversionQuality::Identity,
+            ConversionQuality::ProperTrueSubtype,
+        ]);
+        let worse = argument_evidence(&[
+            ConversionQuality::ProperTrueSubtype,
+            ConversionQuality::ProperTrueSubtype,
+        ]);
+
+        assert!(better.strictly_dominates(&worse));
+        assert!(!worse.strictly_dominates(&better));
+    }
+
+    #[test]
+    fn cross_criterion_advantages_are_incomparable() {
+        let first = argument_evidence(&[
+            ConversionQuality::Identity,
+            ConversionQuality::ProperTrueSubtype,
+        ]);
+        let second = argument_evidence(&[
+            ConversionQuality::ProperTrueSubtype,
+            ConversionQuality::Identity,
+        ]);
+
+        assert!(!first.strictly_dominates(&second));
+        assert!(!second.strictly_dominates(&first));
+    }
+
+    #[test]
+    fn argument_improvement_can_dominate_when_result_evidence_ties() {
+        let better = labeled_evidence(&[
+            (ConversionSite::Argument(0), ConversionQuality::Identity),
+            (ConversionSite::Result, ConversionQuality::ProperTrueSubtype),
+        ]);
+        let worse = labeled_evidence(&[
+            (
+                ConversionSite::Argument(0),
+                ConversionQuality::ProperTrueSubtype,
+            ),
+            (ConversionSite::Result, ConversionQuality::ProperTrueSubtype),
+        ]);
+
+        assert!(better.strictly_dominates(&worse));
+        assert!(!worse.strictly_dominates(&better));
+    }
+
+    #[test]
+    fn argument_and_result_advantages_are_incomparable() {
+        let better_argument = labeled_evidence(&[
+            (ConversionSite::Argument(0), ConversionQuality::Identity),
+            (ConversionSite::Result, ConversionQuality::ProperTrueSubtype),
+        ]);
+        let better_result = labeled_evidence(&[
+            (
+                ConversionSite::Argument(0),
+                ConversionQuality::ProperTrueSubtype,
+            ),
+            (ConversionSite::Result, ConversionQuality::Identity),
+        ]);
+
+        assert!(!better_argument.strictly_dominates(&better_result));
+        assert!(!better_result.strictly_dominates(&better_argument));
+    }
+
+    #[test]
+    fn criteria_with_different_site_order_cannot_be_compared() {
+        let argument_then_result = labeled_evidence(&[
+            (ConversionSite::Argument(0), ConversionQuality::Identity),
+            (ConversionSite::Result, ConversionQuality::Identity),
+        ]);
+        let result_then_argument = labeled_evidence(&[
+            (ConversionSite::Result, ConversionQuality::ProperTrueSubtype),
+            (
+                ConversionSite::Argument(0),
+                ConversionQuality::ProperTrueSubtype,
+            ),
+        ]);
+
+        assert!(!argument_then_result.strictly_dominates(&result_then_argument));
+        assert!(!result_then_argument.strictly_dominates(&argument_then_result));
+    }
+
+    #[test]
+    fn tied_evidence_has_no_strict_dominator() {
+        let first = argument_evidence(&[
+            ConversionQuality::Identity,
+            ConversionQuality::ProperTrueSubtype,
+        ]);
+        let second = first.clone();
+
+        assert!(!first.strictly_dominates(&second));
+        assert_eq!(universal_dominator_index(&[&first, &second]), None);
+    }
+
+    #[test]
+    fn contextual_materialization_and_relation_evidence_are_unordered() {
+        for relation in [
+            ConversionQuality::Identity,
+            ConversionQuality::ProperTrueSubtype,
+        ] {
+            assert_eq!(
+                ConversionQuality::ContextualMaterialization.compare(relation),
+                CriterionOrdering::Unordered
+            );
+            assert_eq!(
+                relation.compare(ConversionQuality::ContextualMaterialization),
+                CriterionOrdering::Unordered
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_evidence_is_unordered_even_with_itself() {
+        for other in [
+            ConversionQuality::Identity,
+            ConversionQuality::ProperTrueSubtype,
+            ConversionQuality::ContextualMaterialization,
+            ConversionQuality::Deferred,
+        ] {
+            assert_eq!(
+                ConversionQuality::Deferred.compare(other),
+                CriterionOrdering::Unordered
+            );
+            assert_eq!(
+                other.compare(ConversionQuality::Deferred),
+                CriterionOrdering::Unordered
+            );
+        }
+    }
+
+    #[test]
+    fn three_candidates_select_only_a_universal_dominator() {
+        let universal =
+            argument_evidence(&[ConversionQuality::Identity, ConversionQuality::Identity]);
+        let intermediate = argument_evidence(&[
+            ConversionQuality::ProperTrueSubtype,
+            ConversionQuality::Identity,
+        ]);
+        let weakest = argument_evidence(&[
+            ConversionQuality::ProperTrueSubtype,
+            ConversionQuality::ProperTrueSubtype,
+        ]);
+
+        assert_eq!(
+            universal_dominator_index(&[&universal, &intermediate, &weakest]),
+            Some(0)
+        );
+        assert_eq!(
+            universal_dominator_index(&[&weakest, &universal, &intermediate]),
+            Some(1)
+        );
     }
 }

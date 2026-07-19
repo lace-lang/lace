@@ -317,7 +317,10 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
         let expression = match expression {
             PrecheckedExpression::Deferred(DeferredExpression::Call(call)) => {
-                PrecheckedExpression::Checked(self.resolve_deferred_call(inference_root, *call))
+                return CheckedExpressionDraft::durable(
+                    owner,
+                    self.resolve_deferred_call(inference_root, *call, Some(expected_type)),
+                );
             }
             expression => expression,
         };
@@ -419,6 +422,33 @@ impl<'syntax> SemanticChecker<'syntax> {
         self.prepare_coercion_with(expression, expected_type, |source, destination| {
             candidate.prepare_checked_type_convertibility(&self.types, source, destination)
         })
+    }
+
+    /// Prepares a ground type-to-type coercion inside one candidate world.
+    ///
+    /// Result compatibility has no source expression to precheck, but it uses
+    /// the same four-way applicability contract and produces the same durable
+    /// witness plan as a checked argument.
+    pub(super) fn prepare_candidate_checked_type_coercion(
+        &self,
+        candidate: &CandidateInferenceWorld,
+        source_type: CheckedTypeTerm,
+        expected_type: CheckedTypeTerm,
+    ) -> Result<CoercionPreparation, SolverError> {
+        Ok(
+            match candidate.prepare_checked_type_convertibility(
+                &self.types,
+                source_type,
+                expected_type,
+            )? {
+                CandidateTypeConvertibility::Proven(witness) => {
+                    CoercionPreparation::Ready(PreparedCoercion::Checked(witness))
+                }
+                CandidateTypeConvertibility::Refuted => CoercionPreparation::Refuted,
+                CandidateTypeConvertibility::Indeterminate => CoercionPreparation::Indeterminate,
+                CandidateTypeConvertibility::Poisoned => CoercionPreparation::Poisoned,
+            },
+        )
     }
 
     fn prepare_coercion_with(
@@ -637,7 +667,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 )
             }
             PrecheckedExpression::Deferred(DeferredExpression::Call(call)) => {
-                let call = self.resolve_deferred_call(inference_root, *call);
+                let call = self.resolve_deferred_call(inference_root, *call, None);
                 CheckedExpressionDraft::durable(owner, call)
             }
         }
