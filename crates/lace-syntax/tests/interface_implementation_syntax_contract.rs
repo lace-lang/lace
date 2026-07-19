@@ -328,6 +328,51 @@ fn some_prefix_owns_a_complete_postfix_operand_but_remains_contextual() {
 }
 
 #[test]
+fn any_prefix_owns_its_operand_complete_postfix_chain() {
+    let module = parse_module("alias PrintableElement = any Traits.Collection<Int32>.Element\n");
+    let [DeclarationSyntax::Alias(prefixed)] = module.declarations() else {
+        panic!("the module should contain the existential alias");
+    };
+
+    let ExpressionSyntax::Any(any) = prefixed.value() else {
+        panic!("any followed by an operand should form a prefix expression");
+    };
+    assert_contextual_token(any.any_token(), "any");
+    assert_eq!(any.span().start(), any.any_token().span().start());
+    assert_eq!(any.span().end(), any.operand().span().end());
+    let ExpressionSyntax::MemberAccess(element) = any.operand() else {
+        panic!("any should own the operand's entire postfix chain");
+    };
+    assert_eq!(element.member().text(), "Element");
+    let ExpressionSyntax::GenericApplication(collection) = element.base() else {
+        panic!("generic application should bind inside the any operand");
+    };
+    let ExpressionSyntax::MemberAccess(collection_name) = collection.base() else {
+        panic!("qualified lookup should bind inside the generic application");
+    };
+    assert_eq!(collection_name.member().text(), "Collection");
+}
+
+#[test]
+fn lone_any_remains_an_ordinary_identifier() {
+    let module = parse_module(
+        "alias unchanged = any\n\
+         alias after = Int32\n",
+    );
+    let [DeclarationSyntax::Alias(unchanged), DeclarationSyntax::Alias(after)] =
+        module.declarations()
+    else {
+        panic!("the module should contain both aliases");
+    };
+
+    let ExpressionSyntax::Identifier(identifier) = unchanged.value() else {
+        panic!("a lone any should remain an ordinary identifier");
+    };
+    assert_contextual_token(identifier.name(), "any");
+    assert_identifier(after.value(), "Int32");
+}
+
+#[test]
 fn elided_this_context_is_deferred_but_other_missing_annotations_are_malformed() {
     let module = parse_module("func inspect(this) { return }\n");
     let parameter = &only_function(&module).parameters().parameters()[0];

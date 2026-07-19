@@ -732,7 +732,36 @@ func print(value: some Printable)
 }
 ```
 
-This is equivalent to the generic form `func print<T: Printable>(value: T)`, and the compiler may use either form interchangeably.
+This is equivalent to the generic form `func print<T: Printable>(value: T)`,
+and the compiler may use either form interchangeably. More precisely, every
+parameter-position `some` occurrence introduces a fresh hidden generic type
+parameter and a conformance requirement for that parameter. Two occurrences
+are therefore independent, even when they use the same interface expression:
+
+```
+func compare(left: some Comparable, right: some Comparable)
+```
+
+The types of `left` and `right` need not be equal. When two or more parameter
+positions must use the same type, the declaration expresses that relationship
+with one explicitly written generic parameter:
+
+```
+func compare<T: Comparable>(left: T, right: T)
+```
+
+For a function that has both written generic parameters and parameter-position
+`some` types, the written parameters form the prefix of the function's generic
+parameter list. The fresh hidden parameters form a suffix in function-parameter
+order. Explicit generic arguments at a call supply only the written prefix;
+arguments for the hidden suffix are always inferred from the corresponding
+function arguments.
+
+The function body is checked once, parametrically. Each hidden type remains a
+rigid type within the body, and its interface conformance is available as an
+abstract witness. At every call, the caller may infer a different concrete type
+for each hidden parameter, but it must also supply a uniquely determined
+conformance witness for that inferred type.
 
 When used as a **result type**, `some` indicates that the function returns a value of a fixed concrete type that the caller cannot name, but can rely on conforming to the stated interface:
 

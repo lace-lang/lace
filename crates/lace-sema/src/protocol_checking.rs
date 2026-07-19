@@ -501,7 +501,6 @@ impl<'syntax> SemanticChecker<'syntax> {
                 parameter_syntax: written_syntax,
                 parameter_bindings: &indexed.written_parameters,
                 ambient: &written_ambient,
-                where_clause: None,
                 supports_requirements: false,
             },
         );
@@ -604,13 +603,13 @@ impl<'syntax> SemanticChecker<'syntax> {
                     parameter_syntax: syntax,
                     parameter_bindings: generic.parameters(),
                     ambient: interface_environment,
-                    where_clause: None,
                     supports_requirements: false,
                 },
             );
             GenericSignature {
                 declaration,
                 parameters: telescope.parameters,
+                written_parameter_count: syntax.len(),
                 requirements: Vec::new(),
                 poisoned: telescope.poisoned,
                 inner_declaration: DeclRef::new(
@@ -641,6 +640,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             indexed.signature_scope,
             visible.parameters(),
             Some(this_type),
+            &[],
         );
         let content = self
             .declarations
@@ -870,6 +870,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             GenericSignature {
                 declaration: DeclRef::new(generic.declaration().content(), substitutions),
                 parameters,
+                written_parameter_count: generic.written_parameter_count(),
                 requirements: Vec::new(),
                 poisoned: false,
                 inner_declaration: DeclRef::new(
@@ -1151,6 +1152,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let generic_signature = GenericSignature {
             declaration: protocol.declaration(),
             parameters: protocol.parameters().to_vec(),
+            written_parameter_count: protocol.parameters().len(),
             requirements: Vec::new(),
             poisoned: false,
             inner_declaration: DeclRef::new(
@@ -1323,6 +1325,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let generic_signature = GenericSignature {
             declaration: protocol.declaration(),
             parameters: protocol.parameters().to_vec(),
+            written_parameter_count: protocol.parameters().len(),
             requirements: Vec::new(),
             poisoned: false,
             inner_declaration: DeclRef::new(

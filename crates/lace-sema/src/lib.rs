@@ -92,7 +92,8 @@ use lace_syntax::{
     InfixOperatorSequenceExpressionSyntax, InterfaceDeclarationSyntax, InterfaceRequirementSyntax,
     ModuleSyntax, ParsedDeclarationScrapReference, ParsedStatementScrapReference,
     ReturnStatementSyntax, ScrapReferenceStatementSyntax, ScrapReferenceSyntax,
-    StatementSequenceSyntax, StatementSyntax, WhereClauseSyntax, WhereConstraintSyntax,
+    SomeExpressionSyntax, StatementSequenceSyntax, StatementSyntax, WhereClauseSyntax,
+    WhereConstraintSyntax,
 };
 
 /// Checks one parsed module and returns HIR with its declaration-identity owner.
@@ -110,10 +111,11 @@ use lace_syntax::{
 /// generic functions may state conformance requirements through parameter
 /// shorthand or a trailing `where` clause; their calls select visible witnesses
 /// transactionally and retain the chosen evidence in specialization identity
-/// and HIR. Constraints on interface declarations and implementation-owned
-/// declarations, contextual `some` expressions, and general protocol-typed
-/// terms remain explicit later capabilities. Literate scrap references should
-/// be resolved and parsed by a higher layer before this API
+/// and HIR. Argument-position `some` types use that same generic machinery.
+/// Constraints on interface declarations and implementation-owned
+/// declarations, result-position `some`, and existential `any` types remain
+/// explicit later capabilities. Literate scrap references should be resolved
+/// and parsed by a higher layer before this API
 /// is asked to check their contents.
 pub fn check_module(module: &ModuleSyntax) -> Result<CheckedProgram, SemanticError> {
     let input = ModuleSyntaxInput::new(0, module);
@@ -362,12 +364,35 @@ impl HIRGenericDeclaration {
 pub struct HIRGenericParameter {
     binding: DeclBindingID,
     declaration: DeclRef,
-    span: Span,
-    name: String,
-    name_span: Span,
+    presentation: HIRGenericParameterPresentation,
     term: CompileTimeTerm,
     declared_type: CheckedTypeTerm,
     type_term: Option<CheckedTypeTerm>,
+}
+
+/// Source-facing presentation of one generic HIR binder.
+///
+/// Synthesized opaque parameters have semantic identity and a diagnostic
+/// anchor, but no source identifier. Keeping that distinction explicit avoids
+/// manufacturing a name that later diagnostics might ask a programmer to use.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HIRGenericParameterPresentation {
+    /// A generic parameter written in an angle-bracket telescope.
+    Written {
+        /// Source span of the complete parameter declaration.
+        span: Span,
+        /// Source spelling of the parameter name.
+        name: String,
+        /// Source span of the parameter name.
+        name_span: Span,
+    },
+    /// A hidden binder introduced by one runtime parameter's `some` type.
+    OpaqueFunctionParameter {
+        /// Source span of the complete `some InterfaceExpression` annotation.
+        span: Span,
+        /// Position of the runtime parameter whose type introduced the binder.
+        parameter_ordinal: usize,
+    },
 }
 
 impl HIRGenericParameter {
@@ -381,19 +406,43 @@ impl HIRGenericParameter {
         self.declaration
     }
 
+    /// Returns whether source wrote this binder or a `some` parameter synthesized it.
+    pub fn presentation(&self) -> &HIRGenericParameterPresentation {
+        &self.presentation
+    }
+
     /// Returns the source span covered by the complete parameter.
     pub fn span(&self) -> Span {
-        self.span
+        match self.presentation {
+            HIRGenericParameterPresentation::Written { span, .. }
+            | HIRGenericParameterPresentation::OpaqueFunctionParameter { span, .. } => span,
+        }
     }
 
-    /// Returns the source name of the parameter.
-    pub fn name(&self) -> &str {
-        &self.name
+    /// Returns the written source name, or `None` for a hidden binder.
+    pub fn written_name(&self) -> Option<&str> {
+        match &self.presentation {
+            HIRGenericParameterPresentation::Written { name, .. } => Some(name),
+            HIRGenericParameterPresentation::OpaqueFunctionParameter { .. } => None,
+        }
     }
 
-    /// Returns the source span covered by the parameter name.
-    pub fn name_span(&self) -> Span {
-        self.name_span
+    /// Returns the written name span, or `None` for a hidden binder.
+    pub fn written_name_span(&self) -> Option<Span> {
+        match self.presentation {
+            HIRGenericParameterPresentation::Written { name_span, .. } => Some(name_span),
+            HIRGenericParameterPresentation::OpaqueFunctionParameter { .. } => None,
+        }
+    }
+
+    /// Returns the runtime-parameter position that introduced a hidden binder.
+    pub fn opaque_parameter_ordinal(&self) -> Option<usize> {
+        match self.presentation {
+            HIRGenericParameterPresentation::Written { .. } => None,
+            HIRGenericParameterPresentation::OpaqueFunctionParameter {
+                parameter_ordinal, ..
+            } => Some(parameter_ordinal),
+        }
     }
 
     /// Returns the rigid compile-time term denoted by the parameter.
@@ -962,9 +1011,16 @@ struct IndexedImplementation<'syntax> {
 /// wrapped declaration kinds differ, but checking the telescope itself needs
 /// only the written parameters, the completed parameter scope, and any
 /// lexically enclosing implementation whose rigid parameters are visible.
-#[derive(Clone, Copy)]
+struct IndexedOpaqueParameterSource<'syntax> {
+    parameter_ordinal: usize,
+    parameter_name: &'syntax str,
+    syntax: &'syntax SomeExpressionSyntax,
+    binding: DeclBindingID,
+}
+
 struct IndexedGenericSignatureSource<'syntax> {
-    parameters: &'syntax [GenericParameterSyntax],
+    written_parameters: &'syntax [GenericParameterSyntax],
+    opaque_parameters: Vec<IndexedOpaqueParameterSource<'syntax>>,
     where_clause: Option<&'syntax WhereClauseSyntax>,
     parameter_scope: ScopeID,
     owning_implementation: Option<DeclContentID>,
@@ -1052,6 +1108,7 @@ impl GenericParameterSignature {
 pub struct GenericSignature {
     declaration: DeclRef,
     parameters: Vec<GenericParameterSignature>,
+    written_parameter_count: usize,
     requirements: Vec<GenericConformanceRequirement>,
     poisoned: bool,
     inner_declaration: DeclRef,
@@ -1066,6 +1123,14 @@ impl GenericSignature {
     /// Returns checked rigid parameters in declaration order.
     pub fn parameters(&self) -> &[GenericParameterSignature] {
         &self.parameters
+    }
+
+    /// Returns how many leading parameters may be supplied by source generic arguments.
+    ///
+    /// The remaining suffix contains compiler-synthesized binders, such as the
+    /// fresh type introduced for an argument-position `some` annotation.
+    pub fn written_parameter_count(&self) -> usize {
+        self.written_parameter_count
     }
 
     /// Returns required conformance propositions in implicit-evidence order.
@@ -1119,7 +1184,6 @@ struct WrittenGenericTelescopeInput<'input> {
     parameter_syntax: &'input [GenericParameterSyntax],
     parameter_bindings: &'input [DeclBindingID],
     ambient: &'input RigidGenericEnvironment,
-    where_clause: Option<&'input WhereClauseSyntax>,
     supports_requirements: bool,
 }
 
@@ -1716,12 +1780,18 @@ impl<'syntax> SemanticChecker<'syntax> {
         function: HIRFunction,
     ) -> HIRDeclaration {
         let syntax = indexed.syntax;
-        let parameter_syntax = syntax
+        let written_syntax = syntax
             .generic_parameters()
-            .expect("indexed generic content should retain generic syntax")
-            .parameters();
+            .map(|parameters| parameters.parameters())
+            .unwrap_or_default();
+        let opaque_syntax = Self::opaque_function_parameter_syntax(syntax);
         assert_eq!(
-            parameter_syntax.len(),
+            written_syntax.len(),
+            signature.written_parameter_count,
+            "generic HIR must preserve the written telescope prefix",
+        );
+        assert_eq!(
+            written_syntax.len() + opaque_syntax.len(),
             signature.parameters.len(),
             "generic HIR must preserve every checked telescope binder",
         );
@@ -1729,20 +1799,40 @@ impl<'syntax> SemanticChecker<'syntax> {
             function.declaration, signature.inner_declaration,
             "the checked body must define the signature's inner declaration content",
         );
-        let parameters = parameter_syntax
+        let mut parameters = written_syntax
             .iter()
-            .zip(signature.parameters.iter())
+            .zip(&signature.parameters[..signature.written_parameter_count])
             .map(|(syntax, parameter)| HIRGenericParameter {
                 binding: parameter.binding,
                 declaration: parameter.declaration,
-                span: syntax.span(),
-                name: syntax.name().text().to_owned(),
-                name_span: syntax.name().span(),
+                presentation: HIRGenericParameterPresentation::Written {
+                    span: syntax.span(),
+                    name: syntax.name().text().to_owned(),
+                    name_span: syntax.name().span(),
+                },
                 term: parameter.term,
                 declared_type: parameter.declared_type,
                 type_term: parameter.type_term,
             })
-            .collect();
+            .collect::<Vec<_>>();
+        parameters.extend(
+            opaque_syntax
+                .iter()
+                .zip(&signature.parameters[signature.written_parameter_count..])
+                .map(
+                    |((parameter_ordinal, syntax), parameter)| HIRGenericParameter {
+                        binding: parameter.binding,
+                        declaration: parameter.declaration,
+                        presentation: HIRGenericParameterPresentation::OpaqueFunctionParameter {
+                            span: syntax.span(),
+                            parameter_ordinal: *parameter_ordinal,
+                        },
+                        term: parameter.term,
+                        declared_type: parameter.declared_type,
+                        type_term: parameter.type_term,
+                    },
+                ),
+        );
 
         HIRDeclaration::Generic(HIRGenericDeclaration {
             declaration: signature.declaration,
@@ -2466,17 +2556,130 @@ impl<'syntax> SemanticChecker<'syntax> {
         );
         let ambient =
             self.rigid_environment_for_owner(inference_root, source.owning_implementation);
-        let telescope = self.check_written_generic_parameters(
+        let written_parameter_count = source.written_parameters.len();
+        let mut telescope = self.check_written_generic_parameters(
             inference_root,
             WrittenGenericTelescopeInput {
                 generic_declaration: declaration,
-                parameter_syntax: source.parameters,
-                parameter_bindings: generic_content.parameters(),
+                parameter_syntax: source.written_parameters,
+                parameter_bindings: &generic_content.parameters()[..written_parameter_count],
                 ambient: &ambient,
-                where_clause: source.where_clause,
                 supports_requirements: source.supports_requirements,
             },
         );
+        for (opaque_index, opaque) in source.opaque_parameters.iter().enumerate() {
+            let complete_ordinal = written_parameter_count + opaque_index;
+            assert_eq!(
+                generic_content.parameters()[complete_ordinal],
+                opaque.binding,
+                "indexed hidden binders must form the telescope suffix in parameter order",
+            );
+            let binding = self
+                .declarations
+                .binding(opaque.binding)
+                .expect("an indexed hidden generic parameter should resolve");
+            let parameter_content = binding.outermost_content();
+            let parameter_declaration = self
+                .declarations
+                .content(parameter_content)
+                .expect("an indexed hidden generic parameter should retain content");
+            let DeclContentKind::GenericParameter(parameter_kind) = parameter_declaration.kind()
+            else {
+                panic!("a hidden telescope binder must have generic-parameter content");
+            };
+            assert_eq!(parameter_kind.ordinal(), complete_ordinal);
+            let parameter = DeclRef::new(parameter_content, declaration.substitutions());
+            let term = CompileTimeTerm::RigidParameter(parameter);
+            // Type diagnostics describe the source parameter that introduced
+            // this rigid identity. The HIR dumper has its own `<some#N>`
+            // presentation for distinguishing hidden binders; leaking that
+            // debug spelling into a source error would ask programmers to
+            // understand an implementation detail they cannot write.
+            let display_name = format!("some type for parameter {}", opaque.parameter_name);
+            let type_term = self
+                .types
+                .rigid_parameter_type(parameter, &display_name)
+                .expect("a synthesized binder belongs to the semantic type owner");
+            let signature = GenericParameterSignature {
+                binding: opaque.binding,
+                declaration: parameter,
+                term,
+                declared_type: self.types.type_classifier(),
+                type_term: Some(type_term),
+            };
+            telescope.parameters.push(signature);
+
+            if source.supports_requirements {
+                let mut visible_parameters = ambient.parameters().to_vec();
+                visible_parameters.extend_from_slice(&telescope.parameters);
+                if let Some(proposition) = self.check_generic_conformance_proposition(
+                    inference_root,
+                    SpecializationArgument::CompileTime(term),
+                    opaque.syntax.operand(),
+                    source.parameter_scope,
+                    &visible_parameters,
+                ) {
+                    telescope
+                        .requirements
+                        .push(GenericConformanceRequirement::new(
+                            GenericConformanceRequirementRef::new(
+                                declaration,
+                                telescope.requirements.len(),
+                            ),
+                            proposition,
+                            opaque.syntax.span(),
+                        ));
+                } else {
+                    telescope.poisoned = true;
+                }
+            } else {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "argument-position `some` constraints are not checked in this declaration context yet",
+                        Label::new(
+                            opaque.syntax.span(),
+                            "this hidden conformance requirement cannot yet be represented here",
+                        ),
+                    ),
+                );
+                telescope.poisoned = true;
+            }
+        }
+
+        if source.supports_requirements {
+            if let Some(where_clause) = source.where_clause {
+                let mut complete_parameters = ambient.parameters().to_vec();
+                complete_parameters.extend_from_slice(&telescope.parameters);
+                let mut available_requirements = ambient.requirements().to_vec();
+                available_requirements.extend_from_slice(&telescope.requirements);
+                telescope.poisoned |= !self.check_generic_where_clause(
+                    inference_root,
+                    where_clause,
+                    GenericWhereEnvironment {
+                        generic_declaration: declaration,
+                        scope: source.parameter_scope,
+                        parameters: &complete_parameters,
+                        available_requirements: &available_requirements,
+                    },
+                    &mut telescope.requirements,
+                );
+            }
+        } else if let Some(where_clause) = source.where_clause {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "callable `where` constraints are not checked yet",
+                    Label::new(
+                        where_clause.span(),
+                        "this callable constraint cannot yet participate in signature matching",
+                    ),
+                ),
+            );
+            telescope.poisoned = true;
+        }
 
         let inner_declaration =
             DeclRef::new(generic_content.inner_content(), declaration.substitutions());
@@ -2484,6 +2687,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         GenericSignature {
             declaration,
             parameters: telescope.parameters,
+            written_parameter_count,
             requirements: telescope.requirements,
             poisoned: telescope.poisoned,
             inner_declaration,
@@ -2505,11 +2709,12 @@ impl<'syntax> SemanticChecker<'syntax> {
                 IndexedFunctionPlacement::Implementation(implementation) => Some(implementation),
             };
             return IndexedGenericSignatureSource {
-                parameters: indexed
+                written_parameters: indexed
                     .syntax
                     .generic_parameters()
-                    .expect("indexed generic function content retains written parameters")
-                    .parameters(),
+                    .map(|parameters| parameters.parameters())
+                    .unwrap_or_default(),
+                opaque_parameters: self.indexed_opaque_parameter_sources(indexed),
                 where_clause: indexed.syntax.where_clause(),
                 parameter_scope: indexed.signature_scope,
                 owning_implementation,
@@ -2527,16 +2732,79 @@ impl<'syntax> SemanticChecker<'syntax> {
             .find(|implementation| implementation.generic_content == Some(generic_content))
             .expect("generic-signature queries target indexed functions or implementations");
         IndexedGenericSignatureSource {
-            parameters: indexed
+            written_parameters: indexed
                 .syntax
                 .generic_parameters()
                 .expect("indexed generic implementation content retains written parameters")
                 .parameters(),
+            opaque_parameters: Vec::new(),
             where_clause: None,
             parameter_scope: indexed.telescope_scope,
             owning_implementation: indexed.owning_implementation,
             supports_requirements: false,
         }
+    }
+
+    fn opaque_function_parameter_syntax(
+        function: &'syntax FunctionDeclarationSyntax,
+    ) -> Vec<(usize, &'syntax SomeExpressionSyntax)> {
+        function
+            .parameters()
+            .parameters()
+            .iter()
+            .enumerate()
+            .filter_map(|(parameter_ordinal, parameter)| {
+                let ExpressionSyntax::Some(syntax) = parameter.type_expression()? else {
+                    return None;
+                };
+                Some((parameter_ordinal, syntax.as_ref()))
+            })
+            .collect()
+    }
+
+    fn indexed_opaque_parameter_sources(
+        &self,
+        indexed: IndexedFunction<'syntax>,
+    ) -> Vec<IndexedOpaqueParameterSource<'syntax>> {
+        let function_content = self
+            .declarations
+            .content(indexed.function_content)
+            .expect("an indexed function should retain function content");
+        let DeclContentKind::Function(function) = function_content.kind() else {
+            panic!("an indexed function must resolve to function content");
+        };
+
+        Self::opaque_function_parameter_syntax(indexed.syntax)
+            .into_iter()
+            .map(|(parameter_ordinal, syntax)| {
+                let runtime_binding = function.parameters()[parameter_ordinal];
+                let runtime_content = self
+                    .declarations
+                    .binding(runtime_binding)
+                    .expect("an indexed runtime parameter binding should resolve")
+                    .outermost_content();
+                let runtime_content = self
+                    .declarations
+                    .content(runtime_content)
+                    .expect("an indexed runtime parameter should retain content");
+                let DeclContentKind::FunctionParameter(runtime_parameter) = runtime_content.kind()
+                else {
+                    panic!("a function parameter binding must expose parameter content");
+                };
+                let binding = runtime_parameter
+                    .opaque_type_parameter()
+                    .expect("a `some` annotation should retain its synthesized binder");
+
+                IndexedOpaqueParameterSource {
+                    parameter_ordinal,
+                    parameter_name: indexed.syntax.parameters().parameters()[parameter_ordinal]
+                        .name()
+                        .text(),
+                    syntax,
+                    binding,
+                }
+            })
+            .collect()
     }
 
     /// Checks one written telescope beneath an explicit outer rigid context.
@@ -2556,7 +2824,6 @@ impl<'syntax> SemanticChecker<'syntax> {
             parameter_syntax,
             parameter_bindings,
             ambient,
-            where_clause,
             supports_requirements,
         } = input;
         assert_eq!(
@@ -2693,48 +2960,6 @@ impl<'syntax> SemanticChecker<'syntax> {
                     poisoned = true;
                 }
             }
-        }
-
-        if supports_requirements {
-            if let Some(where_clause) = where_clause {
-                let mut complete_parameters = ambient.parameters().to_vec();
-                complete_parameters.extend_from_slice(&parameters);
-                let mut available_requirements = ambient.requirements().to_vec();
-                available_requirements.extend_from_slice(&requirements);
-                poisoned |= !self.check_generic_where_clause(
-                    inference_root,
-                    where_clause,
-                    GenericWhereEnvironment {
-                        generic_declaration,
-                        scope: self
-                            .declarations
-                            .content(generic_declaration.content())
-                            .and_then(|content| match content.kind() {
-                                DeclContentKind::Generic(generic) => {
-                                    Some(generic.parameter_scope())
-                                }
-                                _ => None,
-                            })
-                            .expect("a generic signature retains its completed telescope scope"),
-                        parameters: &complete_parameters,
-                        available_requirements: &available_requirements,
-                    },
-                    &mut requirements,
-                );
-            }
-        } else if let Some(where_clause) = where_clause {
-            self.emit_inference_diagnostic(
-                inference_root,
-                Diagnostic::new(
-                    Severity::Error,
-                    "callable `where` constraints are not checked yet",
-                    Label::new(
-                        where_clause.span(),
-                        "this callable constraint cannot yet participate in signature matching",
-                    ),
-                ),
-            );
-            poisoned = true;
         }
 
         CheckedGenericTelescope {
@@ -2929,17 +3154,30 @@ impl<'syntax> SemanticChecker<'syntax> {
     fn check_generic_callable_signature(
         &mut self,
         inference_root: &ActiveInferenceRoot,
-        function: &FunctionDeclarationSyntax,
-        signature_scope: ScopeID,
+        indexed: IndexedFunction<'syntax>,
         parameters: &[GenericParameterSignature],
         contextual_this_type: Option<CheckedTypeTerm>,
     ) -> CallableSignature {
+        let function = indexed.syntax;
+        let mut opaque_parameter_types = vec![None; function.parameters().parameters().len()];
+        for source in self.indexed_opaque_parameter_sources(indexed) {
+            let parameter = parameters
+                .iter()
+                .find(|parameter| parameter.binding() == source.binding)
+                .expect("the complete generic signature should contain each hidden binder");
+            opaque_parameter_types[source.parameter_ordinal] = Some(
+                parameter
+                    .type_term()
+                    .expect("an argument-position `some` binder is type-valued"),
+            );
+        }
         self.check_callable_signature_syntax(
             inference_root,
             function.signature(),
-            signature_scope,
+            indexed.signature_scope,
             parameters,
             contextual_this_type,
+            &opaque_parameter_types,
         )
     }
 
@@ -3027,6 +3265,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                         indexed.signature_scope,
                         implementation.parameters(),
                         Some(implementation.target_type()),
+                        &[],
                     )
                 }
             };
@@ -3077,8 +3316,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         self.check_generic_callable_signature(
             inference_root,
-            indexed.syntax,
-            indexed.signature_scope,
+            indexed,
             visible.parameters(),
             contextual_this_type,
         )
@@ -3171,6 +3409,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             self.declarations.module_scope(),
             &[],
             None,
+            &[],
         )
     }
 
@@ -3182,13 +3421,37 @@ impl<'syntax> SemanticChecker<'syntax> {
         signature_scope: ScopeID,
         generic_parameters: &[GenericParameterSignature],
         contextual_this_type: Option<CheckedTypeTerm>,
+        opaque_parameter_types: &[Option<CheckedTypeTerm>],
     ) -> CallableSignature {
         let parameter_types = signature
             .parameters()
             .parameters()
             .iter()
-            .map(|parameter| {
+            .enumerate()
+            .map(|(parameter_ordinal, parameter)| {
                 if let Some(type_expression) = parameter.type_expression() {
+                    if let Some(opaque_type) = opaque_parameter_types
+                        .get(parameter_ordinal)
+                        .copied()
+                        .flatten()
+                    {
+                        assert!(matches!(type_expression, ExpressionSyntax::Some(_)));
+                        return opaque_type;
+                    }
+                    if let ExpressionSyntax::Any(_) = type_expression {
+                        self.emit_inference_diagnostic(
+                            inference_root,
+                            Diagnostic::new(
+                                Severity::Error,
+                                "`any` interface types are not implemented yet",
+                                Label::new(
+                                    type_expression.span(),
+                                    "existential interface values are valid Lace syntax but remain outside the prototype's semantic surface",
+                                ),
+                            ),
+                        );
+                        return self.types.error();
+                    }
                     return self.resolve_rigid_type_expression(
                         inference_root,
                         type_expression,
@@ -3229,12 +3492,43 @@ impl<'syntax> SemanticChecker<'syntax> {
             })
             .collect();
         let return_type = if let Some(return_type_clause) = signature.return_type() {
-            self.resolve_rigid_type_expression(
-                inference_root,
-                return_type_clause.type_expression(),
-                signature_scope,
-                generic_parameters,
-            )
+            let expression = return_type_clause.type_expression();
+            match expression {
+                ExpressionSyntax::Some(_) => {
+                    self.emit_inference_diagnostic(
+                        inference_root,
+                        Diagnostic::new(
+                            Severity::Error,
+                            "`some` result types are not implemented yet",
+                            Label::new(
+                                expression.span(),
+                                "result-position opaque types are valid Lace syntax but remain outside this prototype increment",
+                            ),
+                        ),
+                    );
+                    self.types.error()
+                }
+                ExpressionSyntax::Any(_) => {
+                    self.emit_inference_diagnostic(
+                        inference_root,
+                        Diagnostic::new(
+                            Severity::Error,
+                            "`any` interface types are not implemented yet",
+                            Label::new(
+                                expression.span(),
+                                "existential interface values are valid Lace syntax but remain outside the prototype's semantic surface",
+                            ),
+                        ),
+                    );
+                    self.types.error()
+                }
+                _ => self.resolve_rigid_type_expression(
+                    inference_root,
+                    expression,
+                    signature_scope,
+                    generic_parameters,
+                ),
+            }
         } else {
             self.types.unit()
         };
@@ -3990,6 +4284,10 @@ impl<'syntax> SemanticChecker<'syntax> {
             ExpressionSyntax::Some(_) => (
                 "`some` interface types are not implemented yet",
                 "the syntax is valid, but constrained opaque types are not checked yet",
+            ),
+            ExpressionSyntax::Any(_) => (
+                "`any` interface types are not implemented yet",
+                "the syntax is valid, but existential interface values are not checked yet",
             ),
             ExpressionSyntax::InfixOperatorSequence(_) => (
                 "operator expressions in type annotations are not implemented yet",
@@ -5030,7 +5328,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             | ExpressionSyntax::Call(_)
             | ExpressionSyntax::GenericApplication(_)
             | ExpressionSyntax::MemberAccess(_)
-            | ExpressionSyntax::Some(_) => {
+            | ExpressionSyntax::Some(_)
+            | ExpressionSyntax::Any(_) => {
                 self.emit_inference_diagnostic(
                     inference_root,
                     Diagnostic::new(
@@ -5514,9 +5813,20 @@ impl<'program> HIRTreeDumper<'program> {
             .parameters()
             .iter()
             .map(|parameter| {
+                let name = parameter.written_name().map_or_else(
+                    || {
+                        format!(
+                            "<some#{}>",
+                            parameter
+                                .opaque_parameter_ordinal()
+                                .expect("an unnamed HIR binder is an opaque parameter")
+                        )
+                    },
+                    str::to_owned,
+                );
                 format!(
                     "{}: {}",
-                    parameter.name(),
+                    name,
                     format_diagnostic_display(&self.types.display(parameter.declared_type()))
                 )
             })

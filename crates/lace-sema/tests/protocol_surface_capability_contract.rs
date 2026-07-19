@@ -1,8 +1,8 @@
 //! Supported and deliberately deferred boundaries of protocol-first syntax.
 //!
 //! Interfaces and implementation declarations now produce checked protocol
-//! and implementation facts. Contextual interface types and function `where`
-//! constraints remain later capabilities. These tests keep that line visible:
+//! and implementation facts. Existential and result-position opaque interface
+//! types remain later capabilities. These tests keep that line visible:
 //! accepted declarations must pass semantic analysis, while deferred uses must
 //! fail at their precise boundary rather than reviving a declaration-wide
 //! capability diagnostic.
@@ -114,22 +114,19 @@ fn a_requirement_cannot_shadow_the_synthesized_interface_subject() {
 }
 
 #[test]
-fn contextual_some_reports_a_semantic_capability_boundary() {
+fn result_position_some_reports_a_semantic_capability_boundary() {
     let module = parse_module(
         "interface Printable {}\n\
-         func inspect(value: some Printable) -> Int32 {\n\
+         func make_printable() -> some Printable {\n\
              return 0\n\
          }\n",
     );
 
-    let error = check_module(&module).expect_err("opaque interface types are not checked yet");
-    assert!(
-        error
-            .diagnostics()
-            .iter()
-            .any(|diagnostic| diagnostic.message()
-                == "`some` interface types are not implemented yet")
-    );
+    let error = check_module(&module).expect_err("opaque result types are not checked yet");
+    assert!(error
+        .diagnostics()
+        .iter()
+        .any(|diagnostic| diagnostic.message() == "`some` result types are not implemented yet"));
 }
 
 #[test]

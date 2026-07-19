@@ -285,6 +285,23 @@ impl<'syntax> SemanticChecker<'syntax> {
                     self.types.error(),
                 )))
             }
+            ExpressionSyntax::Any(_) => {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "`any` interface expressions are not checked yet",
+                        Label::new(
+                            expression.span(),
+                            "the parser preserves this existential interface type, but interface-value elaboration is not available yet",
+                        ),
+                    ),
+                );
+                PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
+                    expression.span(),
+                    self.types.error(),
+                )))
+            }
             ExpressionSyntax::InfixOperatorSequence(_) => {
                 self.emit_inference_diagnostic(
                     inference_root,

@@ -47,12 +47,13 @@ use super::{
         InferenceOrigin, SolutionPreference,
     },
     specialization::{
-        GenericSpecializationError, PreparedCallableSpecialization, SpecializationArgument,
+        GenericSpecializationError, PreparedCallableSpecialization, PreparedGenericArgumentPrefix,
+        SpecializationArgument,
     },
     CallableSignature, CheckedTypeTerm, ConformanceEvidence, ConformanceResolutionError,
-    ConformanceVisibilityContext, DeclContent, DeclContentKind, DeclRef,
+    ConformanceVisibilityContext, DeclContent, DeclContentKind, DeclOrigin, DeclRef,
     GenericConformanceRequirement, GenericSignature, HIRCallExpression, HIRErrorExpression,
-    HIRExpression, LookupCandidate, ProtocolConstructorID, SemanticChecker,
+    HIRExpression, LookupCandidate, ProtocolConstructorID, SemanticChecker, SynthesizedDeclRole,
     TypeConvertibilityWitness,
 };
 
@@ -438,6 +439,21 @@ struct CandidateCallContext<'call> {
     available_requirements: &'call [GenericConformanceRequirement],
 }
 
+/// Immutable semantic inputs for inferring one generic candidate suffix.
+///
+/// Grouping the inputs makes the boundary between candidate-local solver state
+/// and durable declaration knowledge explicit. The mutable world travels as a
+/// separate argument because this operation consumes it on every outcome.
+struct InferredGenericCandidateContext<'call> {
+    declaration: DeclRef,
+    generic_signature: &'call GenericSignature,
+    callable_signature: &'call CallableSignature,
+    arguments: &'call [PrecheckedExpression],
+    expected_result: Option<CheckedTypeTerm>,
+    prepared_written_prefix: Option<&'call PreparedGenericArgumentPrefix>,
+    written_arguments: &'call [SpecializationArgument],
+}
+
 struct CandidateCallablePattern {
     parameter_types: Box<[CandidateImportedTypeValue]>,
     return_type: CandidateImportedTypeValue,
@@ -606,6 +622,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                         span,
                         &callee,
                         parameters,
+                        &arguments,
                     );
                     self.recover_deferred_argument_questions(inference_root, &arguments);
                     return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
@@ -743,7 +760,22 @@ impl<'syntax> SemanticChecker<'syntax> {
                 generic_signature,
                 callable_signature,
             } => {
-                if let Some(explicit_generic_arguments) = explicit_generic_arguments {
+                let complete_parameter_count = generic_signature.parameters().len();
+                let written_parameter_count = generic_signature.written_parameter_count();
+                assert!(
+                    written_parameter_count <= complete_parameter_count,
+                    "a generic signature's written prefix must fit inside its complete telescope",
+                );
+                let has_hidden_parameter_suffix =
+                    written_parameter_count < complete_parameter_count;
+
+                // A wholly written telescope retains the direct preparation
+                // path. No solver variables are necessary because source
+                // syntax supplies every parameter that the specialization
+                // frame will contain.
+                if let (Some(explicit_generic_arguments), false) =
+                    (explicit_generic_arguments, has_hidden_parameter_suffix)
+                {
                     let prepared_generic =
                         match super::specialization::prepare_generic_specialization_with_signature(
                             self.specialization_context(),
@@ -809,6 +841,44 @@ impl<'syntax> SemanticChecker<'syntax> {
                         signature,
                     )
                 } else {
+                    // A mixed application validates its written prefix before
+                    // opening inference over the hidden suffix. The prefix is
+                    // immutable candidate knowledge, while every constraint
+                    // introduced for the suffix remains in this candidate's
+                    // isolated solver world.
+                    let prepared_written_prefix = if let Some(explicit_generic_arguments) =
+                        explicit_generic_arguments
+                    {
+                        match super::specialization::prepare_generic_argument_prefix_with_signature(
+                            self.specialization_context(),
+                            declaration,
+                            &generic_signature,
+                            explicit_generic_arguments.arguments().iter().copied(),
+                        ) {
+                            Ok(prepared) => Some(prepared),
+                            Err(error) => {
+                                if error.is_poisoned() {
+                                    self.close_unselected_candidate(candidate);
+                                    return CandidateDisposition::Poisoned;
+                                }
+                                let argument_span = error.argument_index().and_then(|index| {
+                                    explicit_generic_arguments.argument_span(index)
+                                });
+                                self.close_unselected_candidate(candidate);
+                                return CandidateDisposition::Refuted(Box::new(
+                                    CandidateRejection {
+                                        declaration,
+                                        reason: CandidateRejectionReason::GenericSpecialization {
+                                            error: Box::new(error),
+                                            argument_span,
+                                        },
+                                    },
+                                ));
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let expected_arity = callable_signature.parameter_types().len();
                     if arguments.len() != expected_arity {
                         self.close_unselected_candidate(candidate);
@@ -820,14 +890,18 @@ impl<'syntax> SemanticChecker<'syntax> {
                             },
                         }));
                     }
-                    match self.prepare_inferred_generic_candidate(
-                        candidate,
+                    let inference_context = InferredGenericCandidateContext {
                         declaration,
-                        &generic_signature,
-                        &callable_signature,
+                        generic_signature: &generic_signature,
+                        callable_signature: &callable_signature,
                         arguments,
                         expected_result,
-                    ) {
+                        prepared_written_prefix: prepared_written_prefix.as_ref(),
+                        written_arguments: explicit_generic_arguments
+                            .map(DeferredExplicitGenericArguments::arguments)
+                            .unwrap_or_default(),
+                    };
+                    match self.prepare_inferred_generic_candidate(candidate, inference_context) {
                         InferredGenericPreparation::Ready {
                             world,
                             specialization,
@@ -1110,24 +1184,31 @@ impl<'syntax> SemanticChecker<'syntax> {
         GenericConformancePreparation::Ready(evidence.into_boxed_slice())
     }
 
-    /// Infers one omitted generic clause without retaining provisional evidence.
+    /// Infers a generic telescope suffix without retaining provisional evidence.
     ///
-    /// The first pass owns only constraints. Once its telescope scope closes,
-    /// every inferred argument is zonked from a transaction that has already
-    /// passed child-world validation. The arguments then enter the same pure
-    /// specialization preparation as explicit source arguments. Ordinary
-    /// ground coercion preparation runs later against that durable signature,
-    /// so ranking never observes a provisional witness or a candidate's
-    /// generic status.
+    /// With no explicit clause the suffix is the complete telescope. A mixed
+    /// call instead begins after a separately validated written prefix, whose
+    /// normalization environment fixes those source arguments while hidden
+    /// parameters receive candidate-local existentials. Once the local scope
+    /// closes, the complete written-plus-inferred argument list enters the same
+    /// pure specialization preparation used by direct explicit application.
+    /// Ordinary ground coercion preparation runs later against that durable
+    /// signature, so ranking never observes provisional witnesses or a partial
+    /// specialization frame.
     fn prepare_inferred_generic_candidate(
         &self,
         mut candidate: CandidateInferenceWorld,
-        declaration: DeclRef,
-        generic_signature: &GenericSignature,
-        callable_signature: &CallableSignature,
-        arguments: &[PrecheckedExpression],
-        expected_result: Option<CheckedTypeTerm>,
+        context: InferredGenericCandidateContext<'_>,
     ) -> InferredGenericPreparation {
+        let InferredGenericCandidateContext {
+            declaration,
+            generic_signature,
+            callable_signature,
+            arguments,
+            expected_result,
+            prepared_written_prefix,
+            written_arguments,
+        } = context;
         let normalizer = CompileTimeNormalizer::new(
             &self.types,
             &self.declarations,
@@ -1135,22 +1216,67 @@ impl<'syntax> SemanticChecker<'syntax> {
             &self.semantic_database,
             &self.compile_time_terms,
         );
-        let Ok(base_environment) = normalizer.environment_for(declaration.substitutions()) else {
-            self.close_unselected_candidate(candidate);
-            return InferredGenericPreparation::Refuted(
-                CandidateRejectionReason::GenericInferenceCapability {
-                    detail: "candidate parent substitutions could not be normalized",
-                },
-            );
+        let inferred_parameter_start = match prepared_written_prefix {
+            Some(prefix) => {
+                debug_assert_eq!(
+                    prefix.generic(),
+                    declaration,
+                    "a prepared written prefix belongs to its candidate declaration",
+                );
+                debug_assert_eq!(
+                    prefix.canonical_arguments().len(),
+                    generic_signature.written_parameter_count(),
+                    "a prepared written prefix must parallel the signature's source arity",
+                );
+                debug_assert_eq!(
+                    written_arguments.len(),
+                    generic_signature.written_parameter_count(),
+                    "source arguments must parallel their validated written prefix",
+                );
+                generic_signature.written_parameter_count()
+            }
+            None => {
+                debug_assert!(
+                    written_arguments.is_empty(),
+                    "all-inferred application cannot retain explicit source arguments",
+                );
+                0
+            }
         };
-        let mut overlay = Vec::with_capacity(generic_signature.parameters().len() * 2);
-        let mut inferred_terms = Vec::with_capacity(generic_signature.parameters().len());
+        let base_environment = match prepared_written_prefix {
+            Some(prefix) => prefix.telescope_environment().clone(),
+            None => {
+                let Ok(environment) = normalizer.environment_for(declaration.substitutions())
+                else {
+                    self.close_unselected_candidate(candidate);
+                    return InferredGenericPreparation::Refuted(
+                        CandidateRejectionReason::GenericInferenceCapability {
+                            detail: "candidate parent substitutions could not be normalized",
+                        },
+                    );
+                };
+                environment
+            }
+        };
+        assert!(
+            inferred_parameter_start <= generic_signature.parameters().len(),
+            "an inferred suffix must begin within its complete telescope",
+        );
+        let inferred_parameter_count =
+            generic_signature.parameters().len() - inferred_parameter_start;
+        let mut overlay = Vec::with_capacity(inferred_parameter_count * 2);
+        let mut inferred_terms = Vec::with_capacity(inferred_parameter_count);
 
         // A telescope is introduced in dependency order. Each declared type
         // can therefore use the exact candidate-local term associated with an
         // earlier template or contextual parameter reference, but never a
         // later one.
-        for parameter in generic_signature.parameters().iter().copied() {
+        for parameter in generic_signature
+            .parameters()
+            .iter()
+            .copied()
+            .skip(inferred_parameter_start)
+        {
             let declared_type = match candidate.import_candidate_type_value(
                 &self.types,
                 &normalizer,
@@ -1348,7 +1474,10 @@ impl<'syntax> SemanticChecker<'syntax> {
             CandidateLocalInferenceClosure::Unsolved { argument_indexes } => {
                 let parameters = argument_indexes
                     .iter()
-                    .map(|index| generic_signature.parameters()[*index].declaration())
+                    .map(|index| {
+                        generic_signature.parameters()[inferred_parameter_start + *index]
+                            .declaration()
+                    })
                     .collect::<Vec<_>>()
                     .into_boxed_slice();
                 return InferredGenericPreparation::Refuted(
@@ -1374,10 +1503,12 @@ impl<'syntax> SemanticChecker<'syntax> {
                 self.specialization_context(),
                 declaration,
                 generic_signature,
-                inferred_arguments
-                    .iter()
-                    .copied()
-                    .map(SpecializationArgument::CompileTime),
+                written_arguments.iter().copied().chain(
+                    inferred_arguments
+                        .iter()
+                        .copied()
+                        .map(SpecializationArgument::CompileTime),
+                ),
             ) {
                 Ok(specialization) => specialization,
                 Err(error) if error.is_poisoned() => return InferredGenericPreparation::Poisoned,
@@ -1593,7 +1724,24 @@ impl<'syntax> SemanticChecker<'syntax> {
         span: Span,
         callee: &DeferredOverloadSet,
         parameters: &[DeclRef],
+        arguments: &[PrecheckedExpression],
     ) {
+        let hidden_parameters = parameters
+            .iter()
+            .filter_map(|parameter| self.argument_position_some_origin(*parameter))
+            .collect::<Vec<_>>();
+        if !hidden_parameters.is_empty() {
+            self.diagnose_uninferred_call_with_hidden_parameters(
+                inference_root,
+                span,
+                callee,
+                parameters,
+                arguments,
+                &hidden_parameters,
+            );
+            return;
+        }
+
         let names = parameters
             .iter()
             .map(|parameter| self.declaration_name(*parameter))
@@ -1631,6 +1779,113 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
         }
         self.emit_inference_diagnostic(inference_root, diagnostic);
+    }
+
+    /// Diagnoses inference failure without exposing synthesized telescope slots.
+    ///
+    /// A parameter-position `some` binder has no source name and cannot be
+    /// supplied by explicit generic syntax. Its useful source identity is the
+    /// corresponding runtime argument position. Mixed failures may also retain
+    /// written parameters, but advice must preserve the boundary between that
+    /// explicit prefix and the inference-only hidden suffix.
+    fn diagnose_uninferred_call_with_hidden_parameters(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        span: Span,
+        callee: &DeferredOverloadSet,
+        parameters: &[DeclRef],
+        arguments: &[PrecheckedExpression],
+        hidden_parameters: &[(usize, Option<Span>)],
+    ) {
+        let written_parameters = parameters
+            .iter()
+            .copied()
+            .filter(|parameter| self.argument_position_some_origin(*parameter).is_none())
+            .collect::<Vec<_>>();
+        let hidden_are_the_only_unknowns = written_parameters.is_empty();
+        let hidden_noun = if hidden_parameters.len() == 1 {
+            "type"
+        } else {
+            "types"
+        };
+        let message = if hidden_are_the_only_unknowns {
+            format!(
+                "cannot infer the hidden argument {hidden_noun} for `{}`",
+                callee.name()
+            )
+        } else {
+            format!("cannot infer all generic arguments for `{}`", callee.name())
+        };
+        let primary = if hidden_are_the_only_unknowns {
+            format!(
+                "this call provides no known {hidden_noun} for its `some` parameter{}",
+                if hidden_parameters.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                },
+            )
+        } else {
+            "this call leaves both written and hidden generic parameters undetermined".to_owned()
+        };
+        let mut diagnostic = Diagnostic::new(Severity::Error, message, Label::new(span, primary))
+            .with_note(
+                "hidden `some` arguments are inferred from their corresponding call arguments and cannot be supplied explicitly",
+            );
+
+        for (parameter_ordinal, declaration_span) in hidden_parameters {
+            if let Some(argument) = arguments.get(*parameter_ordinal) {
+                diagnostic = diagnostic.with_secondary_label(Label::new(
+                    argument.span(),
+                    format!(
+                        "argument {} needs an independently known type",
+                        parameter_ordinal + 1
+                    ),
+                ));
+            }
+            if let Some(declaration_span) = declaration_span {
+                diagnostic = diagnostic.with_secondary_label(Label::new(
+                    *declaration_span,
+                    "this `some` annotation introduced the hidden type",
+                ));
+            }
+        }
+
+        if !written_parameters.is_empty() {
+            let names = written_parameters
+                .iter()
+                .map(|parameter| self.declaration_name(*parameter))
+                .collect::<Vec<_>>();
+            diagnostic = diagnostic.with_note(format!(
+                "explicit generic syntax may supply only the written parameter{} `{}`",
+                if names.len() == 1 { "" } else { "s" },
+                names.join(", "),
+            ));
+            for (parameter, name) in written_parameters.iter().zip(names) {
+                if let Some(parameter_span) = self.declaration_name_span(*parameter) {
+                    diagnostic = diagnostic.with_secondary_label(Label::new(
+                        parameter_span,
+                        format!("written generic parameter `{name}` declared here"),
+                    ));
+                }
+            }
+        }
+
+        self.emit_inference_diagnostic(inference_root, diagnostic);
+    }
+
+    fn argument_position_some_origin(&self, parameter: DeclRef) -> Option<(usize, Option<Span>)> {
+        let binding = self.declarations.binding_for_reference(parameter)?;
+        let DeclOrigin::Synthesized(origin) = binding.origin() else {
+            return None;
+        };
+        let SynthesizedDeclRole::ArgumentPositionSomeTypeParameter { parameter_ordinal } =
+            origin.role()
+        else {
+            return None;
+        };
+
+        Some((parameter_ordinal, origin.diagnostic_anchor()))
     }
 
     /// Restores source-precise diagnostics when an explicit application names
@@ -1846,12 +2101,19 @@ impl<'syntax> SemanticChecker<'syntax> {
                 format!("candidate generic arguments do not apply: {error}")
             }
             CandidateRejectionReason::CouldNotInferGenericArguments { parameters } => {
-                let names = parameters
+                let subjects = parameters
                     .iter()
-                    .map(|parameter| self.declaration_name(*parameter))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("candidate generic arguments `{names}` could not be inferred")
+                    .map(|parameter| {
+                        if let Some((parameter_ordinal, _)) =
+                            self.argument_position_some_origin(*parameter)
+                        {
+                            format!("hidden type for argument {}", parameter_ordinal + 1)
+                        } else {
+                            format!("generic argument `{}`", self.declaration_name(*parameter))
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                format!("candidate could not infer {}", subjects.join(", "))
             }
             CandidateRejectionReason::GenericInferenceCapability { detail } => {
                 format!("candidate generic inference is not available: {detail}")
@@ -1908,6 +2170,45 @@ impl<'syntax> SemanticChecker<'syntax> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lace_literate::TokenRange;
+    use lace_source::{BytePosition, SourceManager};
+
+    #[test]
+    fn uninferred_hidden_parameter_is_diagnosed_through_its_call_argument() {
+        let module = parse_module(
+            "interface Marker {}\n\
+             func inspect(value: some Marker) -> Int32 { return 0 }\n\
+             func caller() -> Int32 { return inspect([]) }\n",
+        );
+        let error = crate::check_module(&module)
+            .expect_err("a context-free empty array cannot determine the hidden type");
+        let diagnostic = error
+            .diagnostics()
+            .iter()
+            .find(|diagnostic| diagnostic.message().contains("hidden argument type"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "the hidden inference failure should be diagnosed directly: {:?}",
+                    error.diagnostics()
+                )
+            });
+        let complete_text = std::iter::once(diagnostic.message())
+            .chain(std::iter::once(diagnostic.primary().message()))
+            .chain(
+                diagnostic
+                    .secondary_labels()
+                    .iter()
+                    .map(|label| label.message()),
+            )
+            .chain(diagnostic.notes().iter().map(|note| note.message()))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        assert!(complete_text.contains("argument 1 needs an independently known type"));
+        assert!(complete_text.contains("cannot be supplied explicitly"));
+        assert!(!complete_text.contains("<anonymous"));
+        assert!(!complete_text.contains("supply an explicit generic argument"));
+    }
 
     fn argument_evidence(qualities: &[ConversionQuality]) -> CandidateEvidence {
         CandidateEvidence::new(
@@ -2098,5 +2399,20 @@ mod tests {
             universal_dominator_index(&[&weakest, &universal, &intermediate]),
             Some(1)
         );
+    }
+
+    fn parse_module(text: &str) -> lace_syntax::ModuleSyntax {
+        let mut sources = SourceManager::new();
+        let source_id = sources.add_source("overload-test.lace", text);
+        let source = sources.source(source_id).unwrap();
+        let span = source
+            .span(BytePosition::new(0), source.text().end_position())
+            .unwrap();
+        let lexed = lace_lex::lex_code_block(source, span).unwrap();
+        let chunks = lace_literate::chunk_code_block(&lexed);
+        let module_chunk = chunks
+            .module_chunk()
+            .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
+        lace_syntax::parse_module_chunk(&lexed, module_chunk).unwrap()
     }
 }

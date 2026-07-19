@@ -22,7 +22,7 @@ use std::fmt;
 
 use lace_source::Span;
 use lace_syntax::{
-    AliasDeclarationSyntax, FunctionDeclarationSyntax, FunctionRequirementSyntax,
+    AliasDeclarationSyntax, ExpressionSyntax, FunctionDeclarationSyntax, FunctionRequirementSyntax,
     ImplementationDeclarationSyntax, InterfaceDeclarationSyntax, InterfaceRequirementSyntax,
 };
 
@@ -202,6 +202,11 @@ impl NamedDeclName {
 pub enum SynthesizedDeclRole {
     /// The implicit `This` parameter that turns an interface into a protocol.
     InterfaceThisParameter,
+    /// The fresh hidden type parameter introduced for one `some` function parameter.
+    ArgumentPositionSomeTypeParameter {
+        /// The positional runtime parameter whose annotation introduced the binder.
+        parameter_ordinal: usize,
+    },
 }
 
 /// Provenance for a declaration synthesized beneath another declaration.
@@ -367,6 +372,7 @@ impl FunctionDeclContent {
 pub struct FunctionParameterDeclContent {
     function_content: DeclContentID,
     ordinal: usize,
+    opaque_type_parameter: Option<DeclBindingID>,
 }
 
 impl FunctionParameterDeclContent {
@@ -378,6 +384,17 @@ impl FunctionParameterDeclContent {
     /// Returns the parameter's zero-based position in its function signature.
     pub fn ordinal(self) -> usize {
         self.ordinal
+    }
+
+    /// Returns the hidden type binder introduced by this parameter's direct
+    /// `some InterfaceExpression` annotation, when present.
+    ///
+    /// The binder belongs to the function's generic telescope rather than to
+    /// the runtime parameter itself. Retaining the relationship here lets
+    /// callable-signature checking recover the exact rigid type without
+    /// rediscovering identities from syntax or positional conventions.
+    pub fn opaque_type_parameter(self) -> Option<DeclBindingID> {
+        self.opaque_type_parameter
     }
 }
 
@@ -1658,18 +1675,33 @@ impl DeclarationIndex {
         let origin = site.origin(syntax_id);
 
         // Every identity is selected before any table is extended, so all
-        // ownership edges can be installed in their final form. Generic
-        // content retains its established layout: outer generic content,
-        // generic-parameter content, then inner function content. Runtime
-        // parameter content follows the function because those parameters are
-        // separate declarations owned by the concrete callable layer.
-        let generic_parameter_syntax = function
+        // ownership edges can be installed in their final form. Written
+        // generic parameters form the telescope prefix. Each direct
+        // argument-position `some` then contributes a distinct anonymous
+        // parameter in runtime-parameter order. Both forms share the existing
+        // generic layer; the surface sugar never creates a competing kind of
+        // declaration or type.
+        let written_generic_parameter_syntax = function
             .generic_parameters()
             .map(|parameters| parameters.parameters())
             .unwrap_or_default();
         let runtime_parameter_syntax = function.parameters().parameters();
-        let generic_layer_count = usize::from(function.generic_parameters().is_some());
-        let generic_parameter_count = generic_parameter_syntax.len();
+        let opaque_parameter_occurrences = runtime_parameter_syntax
+            .iter()
+            .enumerate()
+            .filter_map(|(parameter_ordinal, parameter)| {
+                let ExpressionSyntax::Some(some) = parameter.type_expression()? else {
+                    return None;
+                };
+                Some((parameter_ordinal, some.span()))
+            })
+            .collect::<Vec<_>>();
+        let has_generic_layer =
+            function.generic_parameters().is_some() || !opaque_parameter_occurrences.is_empty();
+        let generic_layer_count = usize::from(has_generic_layer);
+        let written_generic_parameter_count = written_generic_parameter_syntax.len();
+        let generic_parameter_count =
+            written_generic_parameter_count + opaque_parameter_occurrences.len();
         let runtime_parameter_count = runtime_parameter_syntax.len();
         let generic_binding_start = self.bindings.len() + 1;
         let runtime_binding_start = generic_binding_start + generic_parameter_count;
@@ -1679,15 +1711,21 @@ impl DeclarationIndex {
         let runtime_parameter_bindings = (0..runtime_parameter_count)
             .map(|ordinal| DeclBindingID::new(self.program, runtime_binding_start + ordinal))
             .collect::<Vec<_>>();
-        let generic_content_id = function
-            .generic_parameters()
-            .map(|_| DeclContentID::new(self.program, self.contents.len()));
+        let generic_content_id =
+            has_generic_layer.then(|| DeclContentID::new(self.program, self.contents.len()));
         let generic_parameter_content_start = self.contents.len() + generic_layer_count;
         let generic_parameter_contents = (0..generic_parameter_count)
             .map(|ordinal| {
                 DeclContentID::new(self.program, generic_parameter_content_start + ordinal)
             })
             .collect::<Vec<_>>();
+        let mut opaque_type_parameter_bindings = vec![None; runtime_parameter_count];
+        for (opaque_ordinal, (parameter_ordinal, _)) in
+            opaque_parameter_occurrences.iter().enumerate()
+        {
+            opaque_type_parameter_bindings[*parameter_ordinal] =
+                Some(generic_parameter_bindings[written_generic_parameter_count + opaque_ordinal]);
+        }
         let function_content_id = DeclContentID::new(
             self.program,
             generic_parameter_content_start + generic_parameter_count,
@@ -1706,7 +1744,7 @@ impl DeclarationIndex {
         let mut indexed_generic_parameter_bindings = Vec::with_capacity(generic_parameter_count);
         let mut indexed_generic_parameter_contents = Vec::with_capacity(generic_parameter_count);
 
-        for (ordinal, parameter) in generic_parameter_syntax.iter().enumerate() {
+        for (ordinal, parameter) in written_generic_parameter_syntax.iter().enumerate() {
             let parameter_syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
             let parameter_origin = site.origin(parameter_syntax_id);
             let parameter_binding_id = generic_parameter_bindings[ordinal];
@@ -1732,6 +1770,41 @@ impl DeclarationIndex {
                 kind: DeclContentKind::GenericParameter(GenericParameterDeclContent {
                     generic_content: generic_content_id
                         .expect("generic parameters require outer generic content"),
+                    ordinal,
+                    annotation_scope,
+                }),
+            });
+            annotation_scope = visible_scope;
+        }
+
+        // Opaque argument binders are deliberately anonymous. Their ordered
+        // scopes still make the complete telescope structurally identical to
+        // an explicit generic declaration, while the absence of a lookup name
+        // prevents source from spelling or constraining the hidden identity.
+        for (opaque_ordinal, (parameter_ordinal, anchor)) in
+            opaque_parameter_occurrences.iter().copied().enumerate()
+        {
+            let ordinal = written_generic_parameter_count + opaque_ordinal;
+            let parameter_binding_id = generic_parameter_bindings[ordinal];
+            let parameter_content_id = generic_parameter_contents[ordinal];
+            let visible_scope = self.allocate_scope(Some(annotation_scope));
+
+            indexed_generic_parameter_bindings.push(DeclBinding {
+                origin: DeclOrigin::Synthesized(SynthesizedDeclOrigin::new(
+                    function_binding_id,
+                    SynthesizedDeclRole::ArgumentPositionSomeTypeParameter { parameter_ordinal },
+                    Some(anchor),
+                )),
+                name: DeclName::Anonymous,
+                containing_scope: visible_scope,
+                outermost_content: parameter_content_id,
+            });
+            indexed_generic_parameter_contents.push(DeclContent {
+                binding: parameter_binding_id,
+                outer_content: None,
+                kind: DeclContentKind::GenericParameter(GenericParameterDeclContent {
+                    generic_content: generic_content_id
+                        .expect("an opaque argument binder requires generic content"),
                     ordinal,
                     annotation_scope,
                 }),
@@ -1774,6 +1847,7 @@ impl DeclarationIndex {
                 kind: DeclContentKind::FunctionParameter(FunctionParameterDeclContent {
                     function_content: function_content_id,
                     ordinal,
+                    opaque_type_parameter: opaque_type_parameter_bindings[ordinal],
                 }),
             });
         }
@@ -2872,6 +2946,146 @@ mod tests {
 
         assert_eq!(generic_kind.parameter_scope(), expected_annotation_scope);
         assert_eq!(indexed.signature_scope(), expected_annotation_scope);
+    }
+
+    #[test]
+    fn some_only_function_gets_one_anonymous_generic_binder() {
+        let (_, mut declarations) = declaration_index();
+        let function =
+            parse_function("func inspect(value: some Printable) -> Int32 { return 0 }\n");
+        let indexed = declarations.index_function(13, &function);
+        let generic_id = indexed
+            .generic_content()
+            .expect("a some-only function should expose generic content");
+        let generic = declarations.content(generic_id).unwrap();
+        let DeclContentKind::Generic(generic_kind) = generic.kind() else {
+            panic!("the function binding should expose its synthesized generic wrapper");
+        };
+        let [opaque_binding_id] = generic_kind.parameters() else {
+            panic!("one some occurrence should introduce one generic binder");
+        };
+        let opaque_binding = declarations.binding(*opaque_binding_id).unwrap();
+        let DeclOrigin::Synthesized(origin) = opaque_binding.origin() else {
+            panic!("the hidden binder should retain synthesized provenance");
+        };
+        let ExpressionSyntax::Some(some) = function.parameters().parameters()[0]
+            .type_expression()
+            .unwrap()
+        else {
+            panic!("the fixture should retain its some prefix");
+        };
+
+        assert_eq!(indexed.exposed_content(), generic_id);
+        assert_eq!(generic_kind.inner_content(), indexed.function_content());
+        assert_eq!(origin.parent(), indexed.binding());
+        assert_eq!(
+            origin.role(),
+            SynthesizedDeclRole::ArgumentPositionSomeTypeParameter {
+                parameter_ordinal: 0,
+            }
+        );
+        assert_eq!(origin.diagnostic_anchor(), Some(some.span()));
+        assert_eq!(opaque_binding.name(), &DeclName::Anonymous);
+        assert_eq!(
+            declarations.declaration_span_for_binding(*opaque_binding_id),
+            None
+        );
+        assert_eq!(
+            declarations.diagnostic_span_for_binding(*opaque_binding_id),
+            Some(some.span())
+        );
+
+        let function_content = declarations.content(indexed.function_content()).unwrap();
+        let DeclContentKind::Function(function_kind) = function_content.kind() else {
+            panic!("the generic wrapper should contain function content");
+        };
+        let runtime_binding = declarations.binding(function_kind.parameters()[0]).unwrap();
+        let runtime_content = declarations
+            .content(runtime_binding.outermost_content())
+            .unwrap();
+        let DeclContentKind::FunctionParameter(runtime_parameter) = runtime_content.kind() else {
+            panic!("the runtime parameter should retain parameter content");
+        };
+        assert_eq!(
+            runtime_parameter.opaque_type_parameter(),
+            Some(*opaque_binding_id)
+        );
+        assert_eq!(indexed.signature_scope(), generic_kind.parameter_scope());
+        assert_eq!(
+            declarations
+                .scope(function_kind.body_scope())
+                .unwrap()
+                .parent(),
+            Some(indexed.signature_scope())
+        );
+    }
+
+    #[test]
+    fn each_some_parameter_appends_a_fresh_binder_after_written_parameters() {
+        let (_, mut declarations) = declaration_index();
+        let function = parse_function(
+            "func combine<T: Type>(left: some Marker, exact: T, right: some Marker) -> T { return exact }\n",
+        );
+        let indexed = declarations.index_function(0, &function);
+        let generic = declarations
+            .content(indexed.generic_content().unwrap())
+            .unwrap();
+        let DeclContentKind::Generic(generic_kind) = generic.kind() else {
+            panic!("the function should retain one combined generic telescope");
+        };
+        let [written, left_opaque, right_opaque] = generic_kind.parameters() else {
+            panic!("the written binder should precede both hidden binders");
+        };
+        assert_ne!(left_opaque, right_opaque);
+        assert_eq!(
+            declarations.binding(*written).unwrap().name().text(),
+            Some("T")
+        );
+        assert_eq!(
+            declarations.binding(*left_opaque).unwrap().name(),
+            &DeclName::Anonymous
+        );
+        assert_eq!(
+            declarations.binding(*right_opaque).unwrap().name(),
+            &DeclName::Anonymous
+        );
+
+        let function_content = declarations.content(indexed.function_content()).unwrap();
+        let DeclContentKind::Function(function_kind) = function_content.kind() else {
+            panic!("the generic wrapper should contain function content");
+        };
+        let opaque_parameters = function_kind
+            .parameters()
+            .iter()
+            .map(|binding| {
+                let content = declarations
+                    .binding(*binding)
+                    .and_then(|binding| declarations.content(binding.outermost_content()))
+                    .expect("each runtime parameter should resolve");
+                let DeclContentKind::FunctionParameter(parameter) = content.kind() else {
+                    panic!("each runtime binding should expose parameter content");
+                };
+                parameter.opaque_type_parameter()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            opaque_parameters,
+            vec![Some(*left_opaque), None, Some(*right_opaque)]
+        );
+
+        for (expected_ordinal, binding) in [left_opaque, right_opaque].into_iter().enumerate() {
+            let content = declarations
+                .content(declarations.binding(*binding).unwrap().outermost_content())
+                .unwrap();
+            let DeclContentKind::GenericParameter(parameter) = content.kind() else {
+                panic!("a hidden binder should expose generic-parameter content");
+            };
+            assert_eq!(
+                parameter.generic_content(),
+                indexed.generic_content().unwrap()
+            );
+            assert_eq!(parameter.ordinal(), expected_ordinal + 1);
+        }
     }
 
     #[test]

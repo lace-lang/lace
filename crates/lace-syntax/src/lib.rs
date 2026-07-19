@@ -1172,6 +1172,8 @@ pub enum ExpressionSyntax {
     MemberAccess(Box<MemberAccessExpressionSyntax>),
     /// A contextual `some` prefix whose operand is a complete postfix expression.
     Some(Box<SomeExpressionSyntax>),
+    /// A contextual `any` prefix whose operand is a complete postfix expression.
+    Any(Box<AnyExpressionSyntax>),
     /// An unresolved, flat sequence of infix operators and their operands.
     InfixOperatorSequence(Box<InfixOperatorSequenceExpressionSyntax>),
 }
@@ -1188,6 +1190,7 @@ impl ExpressionSyntax {
             ExpressionSyntax::GenericApplication(expression) => expression.span(),
             ExpressionSyntax::MemberAccess(expression) => expression.span(),
             ExpressionSyntax::Some(expression) => expression.span(),
+            ExpressionSyntax::Any(expression) => expression.span(),
             ExpressionSyntax::InfixOperatorSequence(expression) => expression.span(),
         }
     }
@@ -1215,6 +1218,35 @@ impl SomeExpressionSyntax {
     /// Returns the contextual `some` introducer.
     pub fn some_token(&self) -> &SyntaxToken {
         &self.some_token
+    }
+
+    /// Returns the complete postfix operand owned by the prefix.
+    pub fn operand(&self) -> &ExpressionSyntax {
+        &self.operand
+    }
+}
+
+/// Concrete syntax for the contextual `any InterfaceExpression` prefix.
+///
+/// Like [`SomeExpressionSyntax`], this node preserves language syntax without
+/// claiming that the prototype can yet elaborate existential interface values.
+/// A lone `any` remains an ordinary identifier.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AnyExpressionSyntax {
+    span: Span,
+    any_token: SyntaxToken,
+    operand: ExpressionSyntax,
+}
+
+impl AnyExpressionSyntax {
+    /// Returns the source span covered by the prefix and its operand.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the contextual `any` introducer.
+    pub fn any_token(&self) -> &SyntaxToken {
+        &self.any_token
     }
 
     /// Returns the complete postfix operand owned by the prefix.
@@ -2485,17 +2517,25 @@ impl<'code> Parser<'code> {
                 .map(ExpressionSyntax::EmptyArrayLiteral),
             Some(TokenKind::Identifier) => {
                 let name = self.consume_current_token()?;
-                if name.text() == "some"
+                if matches!(name.text(), "some" | "any")
                     && !self.current_token_starts_line()
                     && self.current_token_can_start_primary_expression()
                 {
                     let operand = self.parse_postfix_expression()?;
                     let span = span_between(name.span(), operand.span());
-                    Ok(ExpressionSyntax::Some(Box::new(SomeExpressionSyntax {
-                        span,
-                        some_token: name,
-                        operand,
-                    })))
+                    if name.text() == "some" {
+                        Ok(ExpressionSyntax::Some(Box::new(SomeExpressionSyntax {
+                            span,
+                            some_token: name,
+                            operand,
+                        })))
+                    } else {
+                        Ok(ExpressionSyntax::Any(Box::new(AnyExpressionSyntax {
+                            span,
+                            any_token: name,
+                            operand,
+                        })))
+                    }
                 } else {
                     Ok(ExpressionSyntax::Identifier(IdentifierExpressionSyntax {
                         name,

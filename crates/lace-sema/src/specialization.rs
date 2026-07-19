@@ -104,6 +104,37 @@ pub(crate) struct PreparedGenericSpecialization {
     evidence: Box<[ConformanceEvidence]>,
 }
 
+/// A validated written prefix whose hidden telescope suffix remains unapplied.
+///
+/// Argument-position `some` keeps its synthesized parameters out of explicit
+/// call syntax. A mixed call must therefore establish the written arguments
+/// before candidate inference can interpret the hidden parameters' declared
+/// types. This value retains that canonical prefix environment without
+/// claiming that the generic application is complete or permitting a partial
+/// substitution frame to be committed.
+pub(crate) struct PreparedGenericArgumentPrefix {
+    generic: DeclRef,
+    canonical_arguments: Box<[CompileTimeNormalForm]>,
+    telescope_environment: NormalizationEnvironment,
+}
+
+impl PreparedGenericArgumentPrefix {
+    /// Returns the generic declaration whose written prefix was prepared.
+    pub(crate) fn generic(&self) -> DeclRef {
+        self.generic
+    }
+
+    /// Returns the canonical values supplied by explicit source syntax.
+    pub(crate) fn canonical_arguments(&self) -> &[CompileTimeNormalForm] {
+        &self.canonical_arguments
+    }
+
+    /// Returns the environment in which the hidden suffix must be inferred.
+    pub(crate) fn telescope_environment(&self) -> &NormalizationEnvironment {
+        &self.telescope_environment
+    }
+}
+
 impl PreparedGenericSpecialization {
     /// Returns the generic declaration whose telescope was prepared.
     pub(crate) fn generic(&self) -> DeclRef {
@@ -416,7 +447,8 @@ pub enum GenericSpecializationError {
     NotGeneric { declaration: DeclRef },
     /// No completed parametric signature exists for the generic content.
     MissingGenericSignature { generic: DeclRef },
-    /// The explicit argument list does not parallel the complete telescope.
+    /// The supplied argument list does not parallel the expected telescope
+    /// segment, whether a written prefix or a complete application.
     WrongArgumentCount {
         generic: DeclRef,
         expected: usize,
@@ -820,6 +852,38 @@ pub(crate) fn prepare_generic_specialization_with_signature(
     )
 }
 
+/// Validates the source-visible prefix of a generic telescope.
+///
+/// A successful prefix is deliberately weaker than a specialization: it has
+/// no inner declaration, requirement evidence, or commit operation. Its sole
+/// purpose is to make written arguments available while a candidate-local
+/// solver infers the hidden suffix introduced by parameter-position `some`.
+#[allow(
+    clippy::result_large_err,
+    reason = "the structured error deliberately retains both normalized dependent types for diagnostics"
+)]
+pub(crate) fn prepare_generic_argument_prefix_with_signature(
+    context: SpecializationContext<'_>,
+    generic: DeclRef,
+    template_signature: &GenericSignature,
+    arguments: impl IntoIterator<Item = SpecializationArgument>,
+) -> Result<PreparedGenericArgumentPrefix, GenericSpecializationError> {
+    let written_parameter_count = template_signature.written_parameter_count();
+    let prepared = prepare_generic_argument_sequence(
+        context,
+        generic,
+        template_signature,
+        written_parameter_count,
+        arguments.into_iter().map(|argument| (argument, None)),
+    )?;
+
+    Ok(PreparedGenericArgumentPrefix {
+        generic,
+        canonical_arguments: prepared.canonical_arguments,
+        telescope_environment: prepared.telescope_environment,
+    })
+}
+
 /// Prepares a telescope while accepting already-checked argument types.
 ///
 /// Most callers can recover a compile-time term's type from durable semantic
@@ -838,6 +902,52 @@ pub(crate) fn prepare_generic_specialization_with_known_argument_types(
     template_signature: &GenericSignature,
     arguments: impl IntoIterator<Item = (SpecializationArgument, Option<CheckedTypeTerm>)>,
 ) -> Result<PreparedGenericSpecialization, GenericSpecializationError> {
+    let expected_count = template_signature.parameters().len();
+    let prepared = prepare_generic_argument_sequence(
+        context,
+        generic,
+        template_signature,
+        expected_count,
+        arguments,
+    )?;
+
+    Ok(PreparedGenericSpecialization {
+        generic,
+        inner_content: prepared.inner_content,
+        canonical_arguments: prepared.canonical_arguments,
+        telescope_environment: prepared.telescope_environment,
+        requirements: template_signature
+            .requirements()
+            .to_vec()
+            .into_boxed_slice(),
+        evidence: Box::new([]),
+    })
+}
+
+/// Canonical knowledge accumulated by validating one telescope prefix.
+///
+/// The same representation backs a complete specialization and the written
+/// prefix of a mixed explicit/inferred application. Centralizing the sequence
+/// judgment here ensures that value parameters, dependent parameter types,
+/// normalization, and true-subtype acceptance do not acquire a weaker path
+/// merely because hidden parameters follow the source arguments.
+struct PreparedGenericArgumentSequence {
+    inner_content: DeclContentID,
+    canonical_arguments: Box<[CompileTimeNormalForm]>,
+    telescope_environment: NormalizationEnvironment,
+}
+
+#[allow(
+    clippy::result_large_err,
+    reason = "the structured error deliberately retains both normalized dependent types for diagnostics"
+)]
+fn prepare_generic_argument_sequence(
+    context: SpecializationContext<'_>,
+    generic: DeclRef,
+    template_signature: &GenericSignature,
+    expected_argument_count: usize,
+    arguments: impl IntoIterator<Item = (SpecializationArgument, Option<CheckedTypeTerm>)>,
+) -> Result<PreparedGenericArgumentSequence, GenericSpecializationError> {
     let types = context.types;
     let declarations = context.declarations;
     if !declarations.contains_reference(generic) {
@@ -873,20 +983,23 @@ pub(crate) fn prepare_generic_specialization_with_known_argument_types(
         "specialization must instantiate the canonical empty-context signature",
     );
     let (arguments, known_argument_types): (Vec<_>, Vec<_>) = arguments.into_iter().unzip();
-    let expected_count = template_signature.parameters().len();
 
-    if arguments.len() != expected_count {
+    if arguments.len() != expected_argument_count {
         return Err(GenericSpecializationError::WrongArgumentCount {
             generic,
-            expected: expected_count,
+            expected: expected_argument_count,
             actual: arguments.len(),
         });
     }
 
     debug_assert_eq!(
         generic_content.parameters().len(),
-        expected_count,
+        template_signature.parameters().len(),
         "indexed generic content and its checked signature must describe one telescope",
+    );
+    assert!(
+        expected_argument_count <= template_signature.parameters().len(),
+        "an explicit generic prefix cannot extend beyond the complete telescope",
     );
 
     let normalizer = context.normalizer();
@@ -896,12 +1009,13 @@ pub(crate) fn prepare_generic_specialization_with_known_argument_types(
             |source| GenericSpecializationError::EnvironmentNormalization { generic, source },
         )?;
     let mut telescope_environment = base_environment.clone();
-    let mut canonical_arguments = Vec::with_capacity(expected_count);
+    let mut canonical_arguments = Vec::with_capacity(expected_argument_count);
 
     for (argument_index, (parameter, argument)) in template_signature
         .parameters()
         .iter()
         .copied()
+        .take(expected_argument_count)
         .zip(arguments.into_iter().zip(known_argument_types))
         .enumerate()
     {
@@ -1041,16 +1155,10 @@ pub(crate) fn prepare_generic_specialization_with_known_argument_types(
         canonical_arguments.push(canonical_argument);
     }
 
-    Ok(PreparedGenericSpecialization {
-        generic,
+    Ok(PreparedGenericArgumentSequence {
         inner_content: generic_content.inner_content(),
         canonical_arguments: canonical_arguments.into_boxed_slice(),
         telescope_environment,
-        requirements: template_signature
-            .requirements()
-            .to_vec()
-            .into_boxed_slice(),
-        evidence: Box::new([]),
     })
 }
 
@@ -1097,8 +1205,119 @@ mod tests {
     use crate::{
         check_module, ConformanceResolution, ConformanceVisibilityContext,
         GenericConformanceRequirement, GenericConformanceRequirementRef, ImplementationSignature,
-        NameLookup, SemanticProgramID,
+        NameLookup, NeutralCompileTimeTerm, SemanticProgramID,
     };
+
+    #[test]
+    fn written_prefix_validation_stops_before_the_hidden_suffix() {
+        let module = parse_module(
+            "interface Marker {}\n\
+             func tagged<N: Int32>(value: some Marker) -> Int32 { return 0 }\n",
+        );
+        let checked = check_module(&module).expect("the mixed generic fixture should check");
+        let generic = unique_declaration_named(&checked, "tagged");
+        let signature = generic_signature(&checked, generic);
+        assert_eq!(signature.written_parameter_count(), 1);
+        assert_eq!(signature.parameters().len(), 2);
+        let terms = CompileTimeTermStore::new();
+        let value = checked.types().int32_value(4);
+        let argument = SpecializationArgument::CompileTime(CompileTimeTerm::Concrete(value));
+        let frame_count = checked.declarations().substitution_environment_count();
+
+        let prefix = prepare_generic_argument_prefix_with_signature(
+            test_context(&checked, &terms),
+            generic,
+            signature,
+            [argument],
+        )
+        .expect("the written value argument should validate independently of the hidden suffix");
+        assert_eq!(
+            prefix.canonical_arguments(),
+            &[CompileTimeNormalForm::Concrete(value)]
+        );
+        let normalizer = test_context(&checked, &terms).normalizer();
+        assert_eq!(
+            normalizer
+                .normalize(
+                    signature.parameters()[0].term(),
+                    prefix.telescope_environment(),
+                )
+                .unwrap(),
+            CompileTimeNormalForm::Concrete(value),
+        );
+        assert_eq!(
+            normalizer
+                .normalize(
+                    signature.parameters()[1].term(),
+                    prefix.telescope_environment(),
+                )
+                .unwrap(),
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(
+                signature.parameters()[1].declaration(),
+            )),
+            "prefix preparation must not pretend that the hidden parameter is applied",
+        );
+        assert_eq!(
+            checked.declarations().substitution_environment_count(),
+            frame_count,
+            "preparing a written prefix must not allocate a partial specialization frame",
+        );
+
+        let missing = match prepare_generic_argument_prefix_with_signature(
+            test_context(&checked, &terms),
+            generic,
+            signature,
+            [],
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("the written source parameter cannot be omitted"),
+        };
+        assert_eq!(
+            missing,
+            GenericSpecializationError::WrongArgumentCount {
+                generic,
+                expected: 1,
+                actual: 0,
+            }
+        );
+
+        let hidden_was_exposed = match prepare_generic_argument_prefix_with_signature(
+            test_context(&checked, &terms),
+            generic,
+            signature,
+            [argument, argument],
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("explicit syntax cannot supply the hidden suffix"),
+        };
+        assert_eq!(
+            hidden_was_exposed,
+            GenericSpecializationError::WrongArgumentCount {
+                generic,
+                expected: 1,
+                actual: 2,
+            }
+        );
+
+        let wrong_type =
+            SpecializationArgument::CompileTime(checked.types().int32().as_compile_time_term());
+        let mismatch = match prepare_generic_argument_prefix_with_signature(
+            test_context(&checked, &terms),
+            generic,
+            signature,
+            [wrong_type],
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("the mixed path must retain generic value-parameter validation"),
+        };
+        assert!(matches!(
+            mismatch,
+            GenericSpecializationError::ArgumentTypeMismatch {
+                argument_index: 0,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn prepared_specialization_rejects_bad_evidence_before_committing_a_frame() {
