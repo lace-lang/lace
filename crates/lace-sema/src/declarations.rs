@@ -90,53 +90,54 @@ impl IndexedSyntax {
     }
 }
 
+/// Identifies which source domain supplied one declaration syntax tree.
+///
+/// Source and prelude declarations share the same indexing algorithms and
+/// semantic content. The domain affects only durable provenance: every syntax
+/// declaration descended from a prelude root remains a prelude declaration,
+/// even when it is nested inside an interface or implementation body.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DeclarationSyntaxDomain {
+    /// Syntax supplied by a checked user module.
+    Source,
+    /// Syntax supplied by the embedded language prelude.
+    Prelude,
+}
+
 /// The syntax domain and root scope used while indexing one declaration tree.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SyntaxDeclarationSite {
-    /// Syntax supplied by a checked source module.
-    Source {
-        code_block_index: usize,
-        declaration_scope: ScopeID,
-    },
-    /// Syntax supplied by the language prelude.
-    #[allow(
-        dead_code,
-        reason = "the prelude indexing path is established before the embedded prelude is parsed"
-    )]
-    Prelude {
-        code_block_index: usize,
-        declaration_scope: ScopeID,
-    },
+struct SyntaxDeclarationSite {
+    domain: DeclarationSyntaxDomain,
+    code_block_index: usize,
+    declaration_scope: ScopeID,
 }
 
 impl SyntaxDeclarationSite {
-    fn code_block_index(self) -> usize {
-        match self {
-            Self::Source {
-                code_block_index, ..
-            }
-            | Self::Prelude {
-                code_block_index, ..
-            } => code_block_index,
+    fn new(
+        domain: DeclarationSyntaxDomain,
+        code_block_index: usize,
+        declaration_scope: ScopeID,
+    ) -> Self {
+        Self {
+            domain,
+            code_block_index,
+            declaration_scope,
         }
     }
 
+    fn code_block_index(self) -> usize {
+        self.code_block_index
+    }
+
     fn origin(self, syntax: SyntaxID) -> DeclOrigin {
-        match self {
-            Self::Source { .. } => DeclOrigin::Source(syntax),
-            Self::Prelude { .. } => DeclOrigin::Prelude(syntax),
+        match self.domain {
+            DeclarationSyntaxDomain::Source => DeclOrigin::Source(syntax),
+            DeclarationSyntaxDomain::Prelude => DeclOrigin::Prelude(syntax),
         }
     }
 
     fn declaration_scope(self) -> ScopeID {
-        match self {
-            Self::Source {
-                declaration_scope, ..
-            }
-            | Self::Prelude {
-                declaration_scope, ..
-            } => declaration_scope,
-        }
+        self.declaration_scope
     }
 }
 
@@ -1642,15 +1643,33 @@ impl DeclarationIndex {
         declaration_scope: ScopeID,
         function: &FunctionDeclarationSyntax,
     ) -> IndexedFunctionDeclaration {
+        self.index_function_in_domain(
+            DeclarationSyntaxDomain::Source,
+            code_block_index,
+            declaration_scope,
+            function,
+        )
+    }
+
+    /// Indexes a function from an explicit syntax domain and containing scope.
+    ///
+    /// The embedded prelude and user modules deliberately share the complete
+    /// declaration-graph construction. Selecting a domain here changes only
+    /// the provenance assigned to written syntax; compiler-synthesized binders
+    /// retain their own explicit origins.
+    pub(crate) fn index_function_in_domain(
+        &mut self,
+        domain: DeclarationSyntaxDomain,
+        code_block_index: usize,
+        declaration_scope: ScopeID,
+        function: &FunctionDeclarationSyntax,
+    ) -> IndexedFunctionDeclaration {
         assert!(
             self.scope(declaration_scope).is_some(),
             "a function requires an indexed same-program containing scope"
         );
         self.index_function_at_site(
-            SyntaxDeclarationSite::Source {
-                code_block_index,
-                declaration_scope,
-            },
+            SyntaxDeclarationSite::new(domain, code_block_index, declaration_scope),
             function,
         )
     }
@@ -1930,15 +1949,28 @@ impl DeclarationIndex {
         declaration_scope: ScopeID,
         interface: &InterfaceDeclarationSyntax,
     ) -> Result<IndexedInterfaceDeclaration, ReservedInterfaceThisBinding> {
+        self.index_interface_in_domain(
+            DeclarationSyntaxDomain::Source,
+            code_block_index,
+            declaration_scope,
+            interface,
+        )
+    }
+
+    /// Indexes an interface from an explicit syntax domain and containing scope.
+    pub(crate) fn index_interface_in_domain(
+        &mut self,
+        domain: DeclarationSyntaxDomain,
+        code_block_index: usize,
+        declaration_scope: ScopeID,
+        interface: &InterfaceDeclarationSyntax,
+    ) -> Result<IndexedInterfaceDeclaration, ReservedInterfaceThisBinding> {
         assert!(
             self.scope(declaration_scope).is_some(),
             "an interface requires an indexed same-program containing scope"
         );
         self.index_interface_at_site(
-            SyntaxDeclarationSite::Source {
-                code_block_index,
-                declaration_scope,
-            },
+            SyntaxDeclarationSite::new(domain, code_block_index, declaration_scope),
             interface,
         )
     }
@@ -2384,15 +2416,28 @@ impl DeclarationIndex {
         declaration_scope: ScopeID,
         implementation: &ImplementationDeclarationSyntax,
     ) -> IndexedImplementationDeclaration {
+        self.index_implementation_in_domain(
+            DeclarationSyntaxDomain::Source,
+            code_block_index,
+            declaration_scope,
+            implementation,
+        )
+    }
+
+    /// Indexes an implementation from an explicit syntax domain and containing scope.
+    pub(crate) fn index_implementation_in_domain(
+        &mut self,
+        domain: DeclarationSyntaxDomain,
+        code_block_index: usize,
+        declaration_scope: ScopeID,
+        implementation: &ImplementationDeclarationSyntax,
+    ) -> IndexedImplementationDeclaration {
         assert!(
             self.scope(declaration_scope).is_some(),
             "an implementation requires an indexed same-program containing scope"
         );
         self.index_implementation_at_site(
-            SyntaxDeclarationSite::Source {
-                code_block_index,
-                declaration_scope,
-            },
+            SyntaxDeclarationSite::new(domain, code_block_index, declaration_scope),
             implementation,
         )
     }
@@ -2608,15 +2653,28 @@ impl DeclarationIndex {
         declaration_scope: ScopeID,
         alias: &AliasDeclarationSyntax,
     ) -> (SyntaxID, DeclBindingID, DeclContentID) {
+        self.index_alias_in_domain(
+            DeclarationSyntaxDomain::Source,
+            code_block_index,
+            declaration_scope,
+            alias,
+        )
+    }
+
+    /// Indexes an alias from an explicit syntax domain and containing scope.
+    pub(crate) fn index_alias_in_domain(
+        &mut self,
+        domain: DeclarationSyntaxDomain,
+        code_block_index: usize,
+        declaration_scope: ScopeID,
+        alias: &AliasDeclarationSyntax,
+    ) -> (SyntaxID, DeclBindingID, DeclContentID) {
         assert!(
             self.scope(declaration_scope).is_some(),
             "an alias requires an indexed same-program containing scope"
         );
         self.index_alias_at_site(
-            SyntaxDeclarationSite::Source {
-                code_block_index,
-                declaration_scope,
-            },
+            SyntaxDeclarationSite::new(domain, code_block_index, declaration_scope),
             alias,
         )
     }
@@ -3261,11 +3319,10 @@ mod tests {
     fn prelude_syntax_uses_prelude_provenance_and_is_visible_only_inward() {
         let (_, mut declarations) = declaration_index();
         let function = parse_function("func prelude_identity<T>(value: T) -> T { return value }\n");
-        let indexed = declarations.index_function_at_site(
-            SyntaxDeclarationSite::Prelude {
-                code_block_index: 17,
-                declaration_scope: declarations.prelude_scope(),
-            },
+        let indexed = declarations.index_function_in_domain(
+            DeclarationSyntaxDomain::Prelude,
+            17,
+            declarations.prelude_scope(),
             &function,
         );
         let binding = declarations.binding(indexed.binding()).unwrap();
@@ -3313,6 +3370,120 @@ mod tests {
             parameter_content.annotation_scope(),
             declarations.prelude_scope()
         );
+    }
+
+    #[test]
+    fn prelude_domain_reaches_every_written_declaration_in_nested_graphs() {
+        let (_, mut declarations) = declaration_index();
+        let module = parse_module(
+            "alias PreludeAlias = Int32\n\
+             func prelude_function<T: Type>(value: T) -> T { return value }\n\
+             interface PreludeInterface<Destination: Type> {\n\
+                 func transform<Local: Type>(this, value: Local) -> Destination\n\
+             }\n\
+             implement<Outer: Type> Int32 {\n\
+                 alias NestedAlias = Int32\n\
+                 func nested_function<Inner: Type>(value: Inner) -> Inner { return value }\n\
+                 interface NestedInterface { func inspect(this) }\n\
+                 implement<N: Int32> Int32 {\n\
+                     func deeply_nested() -> Int32 { return 0 }\n\
+                 }\n\
+             }\n",
+        );
+        let [DeclarationSyntax::Alias(alias), DeclarationSyntax::Function(function), DeclarationSyntax::Interface(interface), DeclarationSyntax::Implementation(implementation_syntax)] =
+            module.declarations()
+        else {
+            panic!("the fixture should contain every top-level declaration kind");
+        };
+        let prelude_scope = declarations.prelude_scope();
+        let code_block_index = 31;
+
+        let (_, alias_binding, _) = declarations.index_alias_in_domain(
+            DeclarationSyntaxDomain::Prelude,
+            code_block_index,
+            prelude_scope,
+            alias,
+        );
+        let function = declarations.index_function_in_domain(
+            DeclarationSyntaxDomain::Prelude,
+            code_block_index,
+            prelude_scope,
+            function,
+        );
+        let interface = declarations
+            .index_interface_in_domain(
+                DeclarationSyntaxDomain::Prelude,
+                code_block_index,
+                prelude_scope,
+                interface,
+            )
+            .expect("the prelude interface should have a valid telescope");
+        let implementation = declarations.index_implementation_in_domain(
+            DeclarationSyntaxDomain::Prelude,
+            code_block_index,
+            prelude_scope,
+            implementation_syntax,
+        );
+
+        assert_prelude_binding(&declarations, alias_binding, code_block_index);
+        assert_function_written_in_prelude(&declarations, function, code_block_index);
+        assert_interface_written_in_prelude(&declarations, &interface, code_block_index);
+        assert_implementation_written_in_prelude(&declarations, implementation, code_block_index);
+
+        let [DeclarationSyntax::Alias(nested_alias), DeclarationSyntax::Function(nested_function), DeclarationSyntax::Interface(nested_interface), DeclarationSyntax::Implementation(nested_implementation_syntax)] =
+            implementation_syntax.body().declarations()
+        else {
+            panic!("the implementation should contain every nested declaration kind");
+        };
+        let member_scope = implementation.member_scope();
+        let (_, nested_alias_binding, _) = declarations.index_alias_in_domain(
+            DeclarationSyntaxDomain::Prelude,
+            code_block_index,
+            member_scope,
+            nested_alias,
+        );
+        let nested_function = declarations.index_function_in_domain(
+            DeclarationSyntaxDomain::Prelude,
+            code_block_index,
+            member_scope,
+            nested_function,
+        );
+        let nested_interface = declarations
+            .index_interface_in_domain(
+                DeclarationSyntaxDomain::Prelude,
+                code_block_index,
+                member_scope,
+                nested_interface,
+            )
+            .expect("the nested prelude interface should index");
+        let nested_implementation = declarations.index_implementation_in_domain(
+            DeclarationSyntaxDomain::Prelude,
+            code_block_index,
+            member_scope,
+            nested_implementation_syntax,
+        );
+
+        assert_prelude_binding(&declarations, nested_alias_binding, code_block_index);
+        assert_function_written_in_prelude(&declarations, nested_function, code_block_index);
+        assert_interface_written_in_prelude(&declarations, &nested_interface, code_block_index);
+        assert_implementation_written_in_prelude(
+            &declarations,
+            nested_implementation,
+            code_block_index,
+        );
+
+        let [DeclarationSyntax::Function(deep_function)] =
+            nested_implementation_syntax.body().declarations()
+        else {
+            panic!("the nested implementation should contain one function");
+        };
+        let deep_function = declarations.index_function_in_domain(
+            DeclarationSyntaxDomain::Prelude,
+            code_block_index,
+            nested_implementation.member_scope(),
+            deep_function,
+        );
+        assert_function_written_in_prelude(&declarations, deep_function, code_block_index);
     }
 
     #[test]
@@ -3918,6 +4089,130 @@ mod tests {
             Some(inner_generic_id),
             "selection must not reinterpret content wrapping as a namespace path"
         );
+    }
+
+    fn assert_prelude_binding(
+        declarations: &DeclarationIndex,
+        binding: DeclBindingID,
+        expected_code_block_index: usize,
+    ) {
+        let binding = declarations
+            .binding(binding)
+            .expect("a tested prelude binding should resolve");
+        let DeclOrigin::Prelude(syntax) = binding.origin() else {
+            panic!("a written prelude declaration should retain prelude provenance");
+        };
+        assert_eq!(
+            declarations
+                .syntax(syntax)
+                .expect("prelude provenance should retain indexed syntax")
+                .origin()
+                .code_block_index(),
+            expected_code_block_index,
+        );
+    }
+
+    fn assert_function_written_in_prelude(
+        declarations: &DeclarationIndex,
+        indexed: IndexedFunctionDeclaration,
+        code_block_index: usize,
+    ) {
+        assert_prelude_binding(declarations, indexed.binding(), code_block_index);
+        if let Some(generic_content) = indexed.generic_content() {
+            let DeclContentKind::Generic(generic) = declarations
+                .content(generic_content)
+                .expect("a generic prelude function should retain generic content")
+                .kind()
+            else {
+                panic!("the function's outer content should be generic");
+            };
+            for parameter in generic.parameters() {
+                assert_prelude_binding(declarations, *parameter, code_block_index);
+            }
+        }
+
+        let DeclContentKind::Function(function) = declarations
+            .content(indexed.function_content())
+            .expect("a prelude function should retain callable content")
+            .kind()
+        else {
+            panic!("the indexed function should expose callable content");
+        };
+        for parameter in function.parameters() {
+            assert_prelude_binding(declarations, *parameter, code_block_index);
+        }
+    }
+
+    fn assert_interface_written_in_prelude(
+        declarations: &DeclarationIndex,
+        indexed: &IndexedInterfaceDeclaration,
+        code_block_index: usize,
+    ) {
+        assert_prelude_binding(declarations, indexed.binding(), code_block_index);
+        let this_binding = declarations
+            .binding(indexed.this_parameter())
+            .expect("an interface should retain synthesized `This`");
+        let DeclOrigin::Synthesized(this_origin) = this_binding.origin() else {
+            panic!("the interface subject should remain compiler-synthesized");
+        };
+        assert_eq!(this_origin.parent(), indexed.binding());
+        assert_eq!(
+            this_origin.role(),
+            SynthesizedDeclRole::InterfaceThisParameter,
+        );
+
+        for parameter in indexed.written_parameters() {
+            assert_prelude_binding(declarations, *parameter, code_block_index);
+        }
+        for (requirement, exposed_content) in indexed
+            .requirement_bindings()
+            .iter()
+            .zip(indexed.requirement_contents())
+        {
+            assert_prelude_binding(declarations, *requirement, code_block_index);
+            let mut callable_content = *exposed_content;
+            if let DeclContentKind::Generic(generic) = declarations
+                .content(callable_content)
+                .expect("a requirement's exposed content should resolve")
+                .kind()
+            {
+                for parameter in generic.parameters() {
+                    assert_prelude_binding(declarations, *parameter, code_block_index);
+                }
+                callable_content = generic.inner_content();
+            }
+            let DeclContentKind::FunctionRequirement(requirement) = declarations
+                .content(callable_content)
+                .expect("a requirement should retain callable content")
+                .kind()
+            else {
+                panic!("interface requirement content should be callable");
+            };
+            for parameter in requirement.parameters() {
+                assert_prelude_binding(declarations, *parameter, code_block_index);
+            }
+        }
+    }
+
+    fn assert_implementation_written_in_prelude(
+        declarations: &DeclarationIndex,
+        indexed: IndexedImplementationDeclaration,
+        code_block_index: usize,
+    ) {
+        assert_prelude_binding(declarations, indexed.binding(), code_block_index);
+        let Some(generic_content) = indexed.generic_content() else {
+            return;
+        };
+        let DeclContentKind::Generic(generic) = declarations
+            .content(generic_content)
+            .expect("a generic prelude implementation should retain its telescope")
+            .kind()
+        else {
+            panic!("the implementation's exposed content should be generic");
+        };
+        for parameter in generic.parameters() {
+            assert_prelude_binding(declarations, *parameter, code_block_index);
+        }
     }
 
     fn parse_function(text: &str) -> FunctionDeclarationSyntax {

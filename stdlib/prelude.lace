@@ -1,0 +1,4 @@
+interface ImplicitlyConvertibleTo<Destination: Type>
+{
+    func convert_implicitly(this) -> Destination
+}

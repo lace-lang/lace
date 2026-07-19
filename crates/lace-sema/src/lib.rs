@@ -11,6 +11,7 @@ mod elaboration;
 mod generic_constraints;
 mod identity;
 mod overload;
+mod prelude;
 mod protocol_checking;
 #[cfg(test)]
 mod protocol_contract_tests;
@@ -52,6 +53,10 @@ pub use identity::{
     ConformanceWitnessID, DeclBindingID, DeclContentID, ProtocolConstructorID,
     ProtocolPropositionID, ScopeID, SemanticProgramID, SubstitutionEnvironmentID, SyntaxID, TypeID,
 };
+pub use prelude::{
+    CheckedPrelude, CompilerPreludeRoles, ImplicitConvertibilityRole, PreludeSyntaxInput,
+    EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
+};
 pub use protocol_checking::{
     ConformanceTemplate, ConformanceTemplateMapping, ImplementationSignature,
     ProtocolRequirementSignature, ProtocolSignature, RequirementImplementationProvenance,
@@ -72,6 +77,7 @@ pub use types::{
     UniverseLevelOverflow,
 };
 
+use declarations::DeclarationSyntaxDomain;
 use elaboration::{CheckedExpressionDraft, DeferredExpression, PrecheckedExpression};
 use overload::{DeferredCall, DeferredExplicitGenericArguments, DeferredOverloadSet};
 use solver::{
@@ -96,8 +102,11 @@ use lace_syntax::{
     WhereConstraintSyntax,
 };
 
-/// Checks one parsed module and returns HIR with its declaration-identity owner.
+/// Checks one parsed module against the compiler kernel only.
 ///
+/// This focused seam intentionally does not inject the standard Lace prelude;
+/// the production driver uses [`check_modules_with_prelude_and_scraps`]. It is
+/// retained for semantic tests and tools that need to isolate kernel behavior.
 /// The current semantic surface supports direct functions, argument-directed
 /// selection among ordinary and generic overloads, dependent generic function
 /// signatures and bodies, explicit generic function calls, inference of
@@ -146,6 +155,9 @@ pub fn check_module_with_scraps(
 
 /// Checks parsed module chunks from one input-local semantic scope.
 ///
+/// Like [`check_module`], this is a kernel-only seam. Call
+/// [`check_modules_with_prelude_and_scraps`] for ordinary language compilation.
+///
 /// Declarations are indexed across all supplied module chunks and declaration
 /// scrap definitions before any body is checked.  Same-name declarations form
 /// structured candidate sets; canonical same-signature redeclarations are
@@ -156,7 +168,23 @@ pub fn check_modules_with_scraps(
     statement_scrap_references: &[ParsedStatementScrapReference],
 ) -> Result<CheckedProgram, SemanticError> {
     SemanticChecker::new(declaration_scrap_references, statement_scrap_references)
-        .check_modules(modules)
+        .check_modules(None, modules)
+}
+
+/// Checks user modules with one explicit parsed Lace-prelude dependency.
+///
+/// The dependency is indexed before user syntax under the dedicated prelude
+/// scope and provenance domain. Its functions are checked through the same
+/// semantic queries as user functions, but its HIR and compiler-known roles
+/// are published separately so source-module output remains user-only.
+pub fn check_modules_with_prelude_and_scraps(
+    prelude: PreludeSyntaxInput<'_>,
+    modules: &[ModuleSyntaxInput<'_>],
+    declaration_scrap_references: &[ParsedDeclarationScrapReference],
+    statement_scrap_references: &[ParsedStatementScrapReference],
+) -> Result<CheckedProgram, SemanticError> {
+    SemanticChecker::new(declaration_scrap_references, statement_scrap_references)
+        .check_modules(Some(prelude), modules)
 }
 
 /// Successful semantic output and the identity tables that give its HIR meaning.
@@ -172,6 +200,7 @@ pub struct CheckedProgram {
     declarations: DeclarationIndex,
     protocols: ProtocolStore,
     semantic_database: SemanticDatabase,
+    prelude: Option<CheckedPrelude>,
     modules: Vec<HIRModule>,
 }
 
@@ -218,6 +247,15 @@ impl CheckedProgram {
     /// Returns the unordered declaration scope shared by the program's chunks.
     pub fn module_scope(&self) -> ScopeID {
         self.declarations.module_scope()
+    }
+
+    /// Returns the atomically checked prelude dependency, when one was supplied.
+    ///
+    /// Production driver compilation always supplies this dependency. `None`
+    /// is reserved for the kernel-only semantic APIs used by focused compiler
+    /// tests; it never represents a partially validated prelude.
+    pub fn prelude(&self) -> Option<&CheckedPrelude> {
+        self.prelude.as_ref()
     }
 
     /// Returns checked HIR modules in source chunk order.
@@ -966,8 +1004,25 @@ struct IndexedFunction<'syntax> {
 /// while their enclosing implementation remains at a capability boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum IndexedFunctionPlacement {
+    Prelude,
     Module(usize),
     Implementation(DeclContentID),
+}
+
+/// Destination of declarations indexed at one top-level dependency boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IndexedTopLevelPlacement {
+    Prelude,
+    Module(usize),
+}
+
+impl IndexedTopLevelPlacement {
+    fn function_placement(self) -> IndexedFunctionPlacement {
+        match self {
+            Self::Prelude => IndexedFunctionPlacement::Prelude,
+            Self::Module(index) => IndexedFunctionPlacement::Module(index),
+        }
+    }
 }
 
 /// Source and declaration identities retained for one indexed interface.
@@ -1687,8 +1742,13 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     fn check_modules(
         mut self,
+        prelude: Option<PreludeSyntaxInput<'syntax>>,
         modules: &[ModuleSyntaxInput<'syntax>],
     ) -> Result<CheckedProgram, SemanticError> {
+        let mut prelude_hir = prelude.map(|prelude| HIRModule {
+            span: prelude.module().span(),
+            declarations: Vec::new(),
+        });
         let mut hir_modules = modules
             .iter()
             .map(|module| HIRModule {
@@ -1696,6 +1756,17 @@ impl<'syntax> SemanticChecker<'syntax> {
                 declarations: Vec::new(),
             })
             .collect::<Vec<_>>();
+
+        if let Some(prelude) = prelude {
+            self.index_declarations_in_scope(
+                DeclarationSyntaxDomain::Prelude,
+                IndexedTopLevelPlacement::Prelude,
+                prelude.code_block_index(),
+                self.declarations.prelude_scope(),
+                None,
+                prelude.module().declarations(),
+            );
+        }
 
         for (output_module_index, module) in modules.iter().enumerate() {
             self.index_declarations(
@@ -1730,6 +1801,12 @@ impl<'syntax> SemanticChecker<'syntax> {
             self.query_protocol_signature(None, constructor);
         }
 
+        if prelude.is_some() {
+            self.query_redeclaration_validation(None, self.declarations.prelude_scope());
+        }
+        let prelude_roles = prelude
+            .and_then(|prelude| self.validate_compiler_prelude_roles(prelude.module().span()));
+
         for implementation_index in 0..self.indexed_implementations.len() {
             let implementation = self.indexed_implementations[implementation_index];
             let declaration = self
@@ -1754,22 +1831,40 @@ impl<'syntax> SemanticChecker<'syntax> {
             else {
                 continue;
             };
-            let IndexedFunctionPlacement::Module(output_module_index) = indexed_function.placement
-            else {
-                continue;
-            };
             let declaration = if let Some(signature) = generic_signature {
                 self.build_generic_hir(indexed_function, signature, function)
             } else {
                 HIRDeclaration::Function(function)
             };
 
-            hir_modules[output_module_index]
-                .declarations
-                .push(declaration);
+            match indexed_function.placement {
+                IndexedFunctionPlacement::Prelude => prelude_hir
+                    .as_mut()
+                    .expect("prelude function placement requires a prelude HIR owner")
+                    .declarations
+                    .push(declaration),
+                IndexedFunctionPlacement::Module(output_module_index) => hir_modules
+                    [output_module_index]
+                    .declarations
+                    .push(declaration),
+                IndexedFunctionPlacement::Implementation(_) => {}
+            }
         }
 
-        self.finish(hir_modules)
+        let checked_prelude = match (prelude_hir, prelude_roles) {
+            (Some(module), Some(roles)) => Some(CheckedPrelude::new(
+                self.declarations.prelude_scope(),
+                module,
+                roles,
+            )),
+            (None, None) => None,
+            (Some(_), None) => None,
+            (None, Some(_)) => {
+                unreachable!("prelude roles cannot exist without a parsed dependency")
+            }
+        };
+
+        self.finish(checked_prelude, hir_modules)
     }
 
     /// Reifies an already-checked generic signature around its one inner body.
@@ -1852,7 +1947,8 @@ impl<'syntax> SemanticChecker<'syntax> {
         declarations: &'syntax [DeclarationSyntax],
     ) {
         self.index_declarations_in_scope(
-            output_module_index,
+            DeclarationSyntaxDomain::Source,
+            IndexedTopLevelPlacement::Module(output_module_index),
             code_block_index,
             self.declarations.module_scope(),
             None,
@@ -1868,7 +1964,8 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// checking and HIR emission.
     fn index_declarations_in_scope(
         &mut self,
-        output_module_index: usize,
+        domain: DeclarationSyntaxDomain,
+        top_level_placement: IndexedTopLevelPlacement,
         code_block_index: usize,
         declaration_scope: ScopeID,
         implementation_content: Option<DeclContentID>,
@@ -1878,6 +1975,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             match declaration {
                 DeclarationSyntax::Alias(alias) => {
                     self.index_alias(
+                        domain,
                         code_block_index,
                         declaration_scope,
                         implementation_content,
@@ -1886,7 +1984,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                 }
                 DeclarationSyntax::Function(function) => {
                     self.index_function(
-                        output_module_index,
+                        domain,
+                        top_level_placement,
                         code_block_index,
                         declaration_scope,
                         implementation_content,
@@ -1895,6 +1994,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 }
                 DeclarationSyntax::Interface(interface) => {
                     self.index_interface(
+                        domain,
                         code_block_index,
                         declaration_scope,
                         implementation_content,
@@ -1903,7 +2003,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                 }
                 DeclarationSyntax::Implementation(implementation) => {
                     self.index_implementation(
-                        output_module_index,
+                        domain,
+                        top_level_placement,
                         code_block_index,
                         declaration_scope,
                         implementation_content,
@@ -1912,7 +2013,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                 }
                 DeclarationSyntax::ScrapReference(reference) => {
                     self.index_declaration_scrap_reference(
-                        output_module_index,
+                        domain,
+                        top_level_placement,
                         code_block_index,
                         declaration_scope,
                         implementation_content,
@@ -1925,6 +2027,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     fn index_alias(
         &mut self,
+        domain: DeclarationSyntaxDomain,
         code_block_index: usize,
         declaration_scope: ScopeID,
         implementation_content: Option<DeclContentID>,
@@ -1934,9 +2037,12 @@ impl<'syntax> SemanticChecker<'syntax> {
             return;
         }
 
-        let (_, binding, content) =
-            self.declarations
-                .index_alias_in_scope(code_block_index, declaration_scope, alias);
+        let (_, binding, content) = self.declarations.index_alias_in_domain(
+            domain,
+            code_block_index,
+            declaration_scope,
+            alias,
+        );
         self.indexed_aliases.push(IndexedAlias {
             content,
             implementation: implementation_content,
@@ -1947,7 +2053,8 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     fn index_function(
         &mut self,
-        output_module_index: usize,
+        domain: DeclarationSyntaxDomain,
+        top_level_placement: IndexedTopLevelPlacement,
         code_block_index: usize,
         declaration_scope: ScopeID,
         implementation_content: Option<DeclContentID>,
@@ -1961,13 +2068,14 @@ impl<'syntax> SemanticChecker<'syntax> {
             return;
         }
 
-        let indexed = self.declarations.index_function_in_scope(
+        let indexed = self.declarations.index_function_in_domain(
+            domain,
             code_block_index,
             declaration_scope,
             function,
         );
         let placement = implementation_content.map_or(
-            IndexedFunctionPlacement::Module(output_module_index),
+            top_level_placement.function_placement(),
             IndexedFunctionPlacement::Implementation,
         );
         self.indexed_functions.push(IndexedFunction {
@@ -1985,6 +2093,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     fn index_interface(
         &mut self,
+        domain: DeclarationSyntaxDomain,
         code_block_index: usize,
         declaration_scope: ScopeID,
         implementation_content: Option<DeclContentID>,
@@ -1994,7 +2103,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             return;
         }
 
-        let indexed = match self.declarations.index_interface_in_scope(
+        let indexed = match self.declarations.index_interface_in_domain(
+            domain,
             code_block_index,
             declaration_scope,
             interface,
@@ -2080,7 +2190,8 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     fn index_implementation(
         &mut self,
-        output_module_index: usize,
+        domain: DeclarationSyntaxDomain,
+        top_level_placement: IndexedTopLevelPlacement,
         code_block_index: usize,
         declaration_scope: ScopeID,
         owning_implementation: Option<DeclContentID>,
@@ -2090,7 +2201,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             return;
         }
 
-        let indexed = self.declarations.index_implementation_in_scope(
+        let indexed = self.declarations.index_implementation_in_domain(
+            domain,
             code_block_index,
             declaration_scope,
             implementation,
@@ -2106,7 +2218,8 @@ impl<'syntax> SemanticChecker<'syntax> {
         });
 
         self.index_declarations_in_scope(
-            output_module_index,
+            domain,
+            top_level_placement,
             code_block_index,
             indexed.member_scope(),
             Some(indexed.implementation_content()),
@@ -2399,7 +2512,8 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     fn index_declaration_scrap_reference(
         &mut self,
-        output_module_index: usize,
+        domain: DeclarationSyntaxDomain,
+        top_level_placement: IndexedTopLevelPlacement,
         code_block_index: usize,
         declaration_scope: ScopeID,
         implementation_content: Option<DeclContentID>,
@@ -2434,7 +2548,8 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         for (definition_code_block_index, definition_module) in definition_modules {
             self.index_declarations_in_scope(
-                output_module_index,
+                domain,
+                top_level_placement,
                 definition_code_block_index,
                 declaration_scope,
                 implementation_content,
@@ -2705,7 +2820,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .find(|function| function.generic_content == Some(generic_content))
         {
             let owning_implementation = match indexed.placement {
-                IndexedFunctionPlacement::Module(_) => None,
+                IndexedFunctionPlacement::Prelude | IndexedFunctionPlacement::Module(_) => None,
                 IndexedFunctionPlacement::Implementation(implementation) => Some(implementation),
             };
             return IndexedGenericSignatureSource {
@@ -2720,7 +2835,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 owning_implementation,
                 supports_requirements: matches!(
                     indexed.placement,
-                    IndexedFunctionPlacement::Module(_)
+                    IndexedFunctionPlacement::Prelude | IndexedFunctionPlacement::Module(_)
                 ),
             };
         }
@@ -3246,7 +3361,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         let Some(generic_content) = indexed.generic_content else {
             return match indexed.placement {
-                IndexedFunctionPlacement::Module(_) => {
+                IndexedFunctionPlacement::Prelude | IndexedFunctionPlacement::Module(_) => {
                     self.check_function_signature(inference_root, indexed.syntax)
                 }
                 IndexedFunctionPlacement::Implementation(implementation) => {
@@ -3279,7 +3394,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             "an inner callable signature must be checked beneath its indexed generic",
         );
         let ambient = match indexed.placement {
-            IndexedFunctionPlacement::Module(_) => RigidGenericEnvironment::default(),
+            IndexedFunctionPlacement::Prelude | IndexedFunctionPlacement::Module(_) => {
+                RigidGenericEnvironment::default()
+            }
             IndexedFunctionPlacement::Implementation(implementation) => {
                 let implementation = self
                     .indexed_implementations
@@ -3298,7 +3415,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             generic_signature.requirements(),
         );
         let contextual_this_type = match indexed.placement {
-            IndexedFunctionPlacement::Module(_) => None,
+            IndexedFunctionPlacement::Prelude | IndexedFunctionPlacement::Module(_) => None,
             IndexedFunctionPlacement::Implementation(implementation) => {
                 let implementation = self
                     .indexed_implementations
@@ -3881,7 +3998,11 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
     }
 
-    fn finish(mut self, modules: Vec<HIRModule>) -> Result<CheckedProgram, SemanticError> {
+    fn finish(
+        mut self,
+        prelude: Option<CheckedPrelude>,
+        modules: Vec<HIRModule>,
+    ) -> Result<CheckedProgram, SemanticError> {
         assert!(
             self.solver.is_quiescent(),
             "semantic checking cannot finish with an active or suspended inference root"
@@ -3895,6 +4016,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 declarations: self.declarations,
                 protocols: self.protocols,
                 semantic_database: self.semantic_database,
+                prelude,
                 modules,
             })
         } else {
@@ -3967,7 +4089,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let redeclarations =
             self.query_redeclaration_validation(Some(inference_root), binding.containing_scope());
         let outer_generic_parameters = match indexed.placement {
-            IndexedFunctionPlacement::Module(_) => Vec::new(),
+            IndexedFunctionPlacement::Prelude | IndexedFunctionPlacement::Module(_) => Vec::new(),
             IndexedFunctionPlacement::Implementation(implementation) => {
                 let implementation = self
                     .indexed_implementations
@@ -6758,7 +6880,7 @@ mod tests {
             )
             .unwrap();
 
-        let _ = checker.finish(Vec::new());
+        let _ = checker.finish(None, Vec::new());
     }
 
     #[test]
@@ -6794,7 +6916,7 @@ mod tests {
             )
             .unwrap();
 
-        let _ = checker.finish(Vec::new());
+        let _ = checker.finish(None, Vec::new());
     }
 
     #[test]

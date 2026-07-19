@@ -14,7 +14,8 @@ use lace_link::LinkError;
 use lace_literate::{CodeBlockChunks, DocumentCodeBlock, ResolvedScrapGraph, ScrapResolutionError};
 use lace_markdown::MarkdownParseError;
 use lace_sema::{
-    CheckedProgram, HIRDeclaration, HIRFunction, HIRModule, ModuleSyntaxInput, SemanticError,
+    CheckedProgram, HIRDeclaration, HIRFunction, HIRModule, ModuleSyntaxInput, PreludeSyntaxInput,
+    SemanticError, EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 use lace_source::{BytePosition, SourceID, SourceManager, Span};
 use lace_syntax::{
@@ -45,6 +46,7 @@ pub enum EmitKind {
 #[derive(Debug, Eq, PartialEq)]
 pub struct CompileResult {
     source_manager: SourceManager,
+    embedded_prelude: EmbeddedPrelude,
     inputs: Vec<CompileInput>,
     lexed_code_blocks: Vec<LexedCodeBlock>,
     chunked_code_blocks: Vec<CodeBlockChunks>,
@@ -65,17 +67,27 @@ impl CompileResult {
         &self.source_manager
     }
 
+    /// Returns the parsed compiler-supplied Lace prelude dependency.
+    ///
+    /// The prelude belongs to this result's source manager but is deliberately
+    /// absent from the explicit-input and user-module arrays. Keeping its
+    /// ordinary front-end products together preserves source provenance for
+    /// diagnostics without making compiler-supplied code look user-authored.
+    pub fn embedded_prelude(&self) -> &EmbeddedPrelude {
+        &self.embedded_prelude
+    }
+
     /// Returns the loaded source-file inputs requested by the command.
     pub fn inputs(&self) -> &[CompileInput] {
         &self.inputs
     }
 
-    /// Returns code blocks lexed during the compile pipeline.
+    /// Returns code blocks lexed from the explicit compile inputs.
     pub fn lexed_code_blocks(&self) -> &[LexedCodeBlock] {
         &self.lexed_code_blocks
     }
 
-    /// Returns literate chunking results for each lexed code block.
+    /// Returns literate chunking results for each explicit-input code block.
     ///
     /// Entries are in the same order as `lexed_code_blocks`.
     pub fn chunked_code_blocks(&self) -> &[CodeBlockChunks] {
@@ -87,7 +99,7 @@ impl CompileResult {
         &self.resolved_scrap_graphs
     }
 
-    /// Returns module chunks parsed during the compile pipeline.
+    /// Returns module chunks parsed from the explicit compile inputs.
     pub fn parsed_module_chunks(&self) -> &[ParsedModuleChunk] {
         &self.parsed_module_chunks
     }
@@ -146,6 +158,50 @@ impl CompileResult {
     /// Returns the linked executable path when the requested emit stage produced one.
     pub fn executable_path(&self) -> Option<&Path> {
         self.executable_path.as_deref()
+    }
+}
+
+/// Ordinary front-end products retained for the compiler-supplied Lace prelude.
+///
+/// One invocation parses the embedded source once, then supplies that same
+/// syntax tree to every input-local semantic program. Semantic identities are
+/// still allocated independently by each checked program; this record owns
+/// only source and syntax provenance shared across those checks.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmbeddedPrelude {
+    source_id: SourceID,
+    lexed_code_block: LexedCodeBlock,
+    chunks: CodeBlockChunks,
+    module: ModuleSyntax,
+}
+
+impl EmbeddedPrelude {
+    /// Returns the virtual source file containing the embedded prelude text.
+    pub fn source_id(&self) -> SourceID {
+        self.source_id
+    }
+
+    /// Returns the prelude tokens produced by ordinary Lace lexing.
+    pub fn lexed_code_block(&self) -> &LexedCodeBlock {
+        &self.lexed_code_block
+    }
+
+    /// Returns the prelude's ordinary literate chunk classification.
+    pub fn chunks(&self) -> &CodeBlockChunks {
+        &self.chunks
+    }
+
+    /// Returns the parsed prelude module supplied to semantic analysis.
+    pub fn module(&self) -> &ModuleSyntax {
+        &self.module
+    }
+
+    /// Returns the whole source span lexed for the embedded prelude.
+    ///
+    /// The parsed module span may omit trailing trivia, so callers interested
+    /// in the complete virtual file should use this span instead.
+    pub fn span(&self) -> Span {
+        self.lexed_code_block.span()
     }
 }
 
@@ -744,6 +800,7 @@ where
     validate_emit_request(input_paths.len(), &options)?;
 
     let mut source_manager = SourceManager::new();
+    let embedded_prelude = load_embedded_prelude(&mut source_manager)?;
     let mut inputs = Vec::with_capacity(input_paths.len());
 
     for path in input_paths {
@@ -772,6 +829,7 @@ where
     )?;
     let checked_programs = check_parsed_modules(
         &source_manager,
+        &embedded_prelude,
         &inputs,
         &parsed_module_chunks,
         &parsed_scrap_references,
@@ -789,6 +847,7 @@ where
     };
     let compile_result = CompileResult {
         source_manager,
+        embedded_prelude,
         inputs,
         lexed_code_blocks,
         chunked_code_blocks,
@@ -804,6 +863,46 @@ where
     };
 
     Ok(compile_result)
+}
+
+/// Loads and parses the compiler-supplied prelude through ordinary front-end operations.
+///
+/// The virtual source is inserted before user inputs so its source identity is
+/// stable within every invocation. Unlike an explicit [`CompileInput`], this
+/// dependency has exactly one whole-file code block and cannot define or
+/// reference literate scraps.
+fn load_embedded_prelude(
+    source_manager: &mut SourceManager,
+) -> Result<EmbeddedPrelude, CompileError> {
+    let source_id =
+        source_manager.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE);
+    let source = source_manager
+        .source(source_id)
+        .expect("embedded prelude source was just inserted");
+    let span = source
+        .span(BytePosition::new(0), source.text().end_position())
+        .expect("whole-file span should fit the embedded prelude source");
+    let code_chunk = CodeChunk { source_id, span };
+    let lexed_code_block = lex_code_chunk(source_manager, &code_chunk)?;
+    let chunks = lace_literate::chunk_code_block(&lexed_code_block);
+    let mut parsed_modules = parse_module_chunks(
+        source_manager,
+        std::slice::from_ref(&lexed_code_block),
+        std::slice::from_ref(&chunks),
+    )?;
+    let module = parsed_modules
+        .pop()
+        .expect("the non-empty embedded prelude should contain one module chunk")
+        .module;
+
+    debug_assert!(parsed_modules.is_empty());
+
+    Ok(EmbeddedPrelude {
+        source_id,
+        lexed_code_block,
+        chunks,
+        module,
+    })
 }
 
 fn validate_emit_request(input_count: usize, options: &CompileOptions) -> Result<(), CompileError> {
@@ -1290,6 +1389,7 @@ fn parse_statement_scrap_reference(
 
 fn check_parsed_modules(
     source_manager: &SourceManager,
+    embedded_prelude: &EmbeddedPrelude,
     inputs: &[CompileInput],
     parsed_module_chunks: &[ParsedModuleChunk],
     parsed_scrap_references: &ParsedScrapReferenceGroups,
@@ -1324,7 +1424,8 @@ fn check_parsed_modules(
             })
             .collect::<Vec<_>>();
 
-        let input_program = lace_sema::check_modules_with_scraps(
+        let input_program = lace_sema::check_modules_with_prelude_and_scraps(
+            PreludeSyntaxInput::new(embedded_prelude.module()),
             &module_inputs,
             parsed_scrap_references.declarations[input_index].references(),
             parsed_scrap_references.statements[input_index].references(),
@@ -1902,6 +2003,100 @@ mod tests {
             "second"
         );
         assert_eq!(compiled.lowered_modules(), None);
+    }
+
+    #[test]
+    fn compile_hir_retains_embedded_prelude_without_exposing_it_as_an_input() {
+        let path = temporary_path("lace");
+        fs::write(&path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
+
+        let compiled = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap();
+
+        fs::remove_file(&path).unwrap();
+
+        let embedded_prelude = compiled.embedded_prelude();
+        let prelude_source = compiled
+            .source_manager()
+            .source(embedded_prelude.source_id())
+            .expect("the compile-owned source manager should retain the embedded prelude");
+
+        assert_eq!(prelude_source.name(), "<lace-prelude>");
+        assert_eq!(embedded_prelude.source_id().index(), 0);
+        assert!(prelude_source
+            .text()
+            .as_str()
+            .contains("interface ImplicitlyConvertibleTo"));
+        assert!(embedded_prelude.chunks().module_chunk().is_some());
+        assert!(embedded_prelude.chunks().scrap_definitions().is_empty());
+        assert_eq!(
+            embedded_prelude.span(),
+            embedded_prelude.lexed_code_block().span()
+        );
+        assert_eq!(embedded_prelude.span().source_id(), prelude_source.id());
+        assert_eq!(
+            embedded_prelude.module().span().source_id(),
+            prelude_source.id()
+        );
+        assert_eq!(embedded_prelude.span().start(), BytePosition::new(0));
+        assert_eq!(
+            embedded_prelude.span().end(),
+            prelude_source.text().end_position()
+        );
+
+        assert_eq!(compiled.inputs().len(), 1);
+        assert_ne!(
+            compiled.inputs()[0].source_id(),
+            embedded_prelude.source_id()
+        );
+        assert_eq!(compiled.lexed_code_blocks().len(), 1);
+        assert_eq!(compiled.chunked_code_blocks().len(), 1);
+        assert_eq!(compiled.resolved_scrap_graphs().len(), 1);
+        assert_eq!(compiled.parsed_module_chunks().len(), 1);
+        assert_eq!(compiled.parsed_declaration_scrap_references().len(), 1);
+        assert_eq!(compiled.parsed_statement_scrap_references().len(), 1);
+        assert_eq!(compiled.checked_programs().len(), 1);
+        assert_eq!(compiled.checked_programs()[0].modules().len(), 1);
+        assert_eq!(
+            parsed_function_name(compiled.parsed_module_chunks()[0].module()),
+            "main"
+        );
+    }
+
+    #[test]
+    fn compile_hir_instantiates_prelude_roles_per_program_without_emitting_prelude_modules() {
+        let first_path = temporary_path("first.lace");
+        let second_path = temporary_path("second.lace");
+        fs::write(&first_path, "func first() -> Int32\n{\n    return 0\n}\n").unwrap();
+        fs::write(&second_path, "func second() -> Int32\n{\n    return 0\n}\n").unwrap();
+
+        let compiled =
+            compile_source_files(vec![first_path.clone(), second_path.clone()], EmitKind::HIR)
+                .unwrap();
+
+        fs::remove_file(&first_path).unwrap();
+        fs::remove_file(&second_path).unwrap();
+
+        let first_prelude = compiled.checked_programs()[0]
+            .prelude()
+            .expect("the first semantic program should own a checked prelude");
+        let second_prelude = compiled.checked_programs()[1]
+            .prelude()
+            .expect("the second semantic program should own a checked prelude");
+        let first_role = first_prelude.roles().implicit_conversion().constructor();
+        let second_role = second_prelude.roles().implicit_conversion().constructor();
+
+        assert_ne!(first_role, second_role);
+        assert_eq!(compiled.inputs().len(), 2);
+        assert_eq!(compiled.parsed_module_chunks().len(), 2);
+        assert_eq!(compiled.checked_programs().len(), 2);
+        assert_eq!(compiled.checked_programs()[0].modules().len(), 1);
+        assert_eq!(compiled.checked_programs()[1].modules().len(), 1);
+        assert_eq!(
+            compiled.hir_dump(),
+            "module\n  function first -> Int32\n    block\n      return\n        integer 0 : Int32\n\
+             module\n  function second -> Int32\n    block\n      return\n        integer 0 : Int32\n"
+        );
+        assert!(!compiled.hir_dump().contains("ImplicitlyConvertibleTo"));
     }
 
     #[test]
