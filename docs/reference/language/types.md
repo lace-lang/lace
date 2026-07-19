@@ -603,9 +603,21 @@ For details on how type namespaces work---including lookup rules and `implement`
 Interfaces
 ----------
 
-An `interface` declaration defines a set of requirements (function signatures, associated types, etc.) that types may conform to.
+An `interface` declaration defines a set of callable requirements that types
+may conform to. The currently specified interface body contains bodyless
+function requirements; associated-type requirements and default requirement
+bodies are deferred.
 A type conforms to an interface through an explicit `implement` declaration.
 All declarations inside an `implement` block---whether a plain implementation or a conformance implementation---are visible for lookup on the type (see [Implementation Declarations](./declarations.md#implementation-declarations)).
+
+Semantically, a source interface `I<P...>` elaborates to an internal protocol
+proposition constructor with an implicit leading conforming-type parameter,
+schematically `protocol I<This, P...>`. Requiring `T` to conform to `I<A...>`
+specializes that proposition as `I<T, A...>`, while
+`implement I<A...> for T` supplies its witness. Protocols are the general
+internal representation; Lace does not currently expose a surface `protocol`
+declaration form. See [Interface Declarations](./declarations.md#interface-declarations)
+for the canonical surface syntax and elaboration rule.
 
 An interface is a value at meta-level 1---the same level as ordinary types---but it is *not* itself an ordinary type.
 Rather than being a set of ordinary values, an interface describes a set of *requirements* that ordinary types may satisfy.
@@ -625,8 +637,8 @@ tie-breaker.
 Because an interface is not an ordinary type, using an interface name in a position where an ordinary type is expected (e.g., as a parameter type) is an error:
 
 ```
-func print(value: Printable) // ERROR: `Printable` is an interface, not a type.
-                             // Did you mean `any Printable` or `some Printable`?
+func print(value: Printable) {} // ERROR: `Printable` is an interface, not a type.
+                                // Did you mean `any Printable` or `some Printable`?
 ```
 
 To use an interface to describe the type of a value, a programmer must choose between an *existential* (`any`) or a *constrained opaque* (`some`) type, described below.
@@ -663,6 +675,11 @@ A `some` type hides the identity of an ordinary type that conforms to the named
 interface. The quantification, and therefore which context chooses and knows
 that hidden type, depends on whether `some` appears in a parameter or result
 position.
+
+Syntactically, `some InterfaceExpression` is a prefix form in the ordinary
+expression grammar. Its operand is checked contextually to determine whether it
+denotes an interface; `some` does not introduce a separate type-expression
+grammar.
 
 When used as a **parameter type**, `some` is shorthand for universal quantification---the function accepts any conforming type, and each call site may provide a different concrete type:
 

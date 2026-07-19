@@ -268,6 +268,23 @@ impl<'syntax> SemanticChecker<'syntax> {
                     self.types.error(),
                 )))
             }
+            ExpressionSyntax::Some(_) => {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "`some` interface expressions are not checked yet",
+                        Label::new(
+                            expression.span(),
+                            "the parser preserves this constrained opaque type, but interface elaboration is not available yet",
+                        ),
+                    ),
+                );
+                PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
+                    expression.span(),
+                    self.types.error(),
+                )))
+            }
             ExpressionSyntax::InfixOperatorSequence(_) => {
                 self.emit_inference_diagnostic(
                     inference_root,

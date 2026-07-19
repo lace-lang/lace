@@ -23,6 +23,11 @@ func function_name(external_label internal_name: ParamType, ...) -> ReturnType
 }
 ```
 
+An ordinary function declaration always ends in a block containing its body.
+The bodyless callable syntax used for requirements inside an `interface` is a
+distinct declaration form; it does not make the body of an ordinary function
+optional.
+
 ### Parameters
 
 Each parameter in a function declaration has:
@@ -449,8 +454,24 @@ interface Printable
 }
 ```
 
+A source interface is elaborated through a more general, protocol-first
+semantic model. An interface `I<P...>` introduces an internal protocol
+proposition constructor with an implicit leading parameter for the conforming
+type, schematically `protocol I<This, P...>`. A constraint that requires `T` to
+conform to `I<A...>` specializes that proposition as `I<T, A...>`, and
+`implement I<A...> for T` provides a witness of the specialized proposition.
+`protocol` names an internal semantic concept in this model; Lace does not
+currently provide surface syntax for declaring a protocol without the implicit
+`This` parameter.
+
 Functions declared inside an `interface` use an explicit `this` parameter to refer to the conforming type.
 When the `this` parameter appears without a type annotation, it implicitly has the type `This`---a placeholder for whatever type conforms to the interface.
+
+An interface body currently contains only bodyless callable requirements. A
+requirement records a function signature but has no block. Ordinary function
+definitions, including functions written inside an `implement` block, still
+require blocks. Surface syntax for associated-type requirements and for default
+requirement bodies is deferred.
 
 ### When Interface Functions Are Callable
 
@@ -470,7 +491,8 @@ The interface's function *signatures* define the contract; the `implement` block
 
 > Note:
 >
-> The details of interface declarations---including associated types, default implementations, and constraint syntax---are still being refined.
+> The details of interface declarations---including the deferred associated-type
+> and default-requirement forms---are still being refined.
 
 ### Generic Interfaces
 
@@ -481,7 +503,7 @@ See [Generic Declarations](#generic-declarations) for details.
 interface Collection<Element: Type>
 {
     func count(this) -> Int
-    func contains(this, Element) -> Bool
+    func contains(this, value: Element) -> Bool
 }
 ```
 
@@ -1035,7 +1057,12 @@ specialization.
 
 ### Where Clauses
 
-A `where` clause may follow a generic parameter clause to impose additional constraints on generic parameters:
+A declaration with generic parameters may use a `where` clause to impose
+additional constraints on them. The clause follows the complete
+declaration-specific header or callable signature and appears immediately
+before the declaration's body. It does not necessarily appear immediately
+after the generic parameter clause; a function's parameter and result clauses,
+for example, precede its `where` clause:
 
 ```
 func sort<N: Int, T: Type>(items: Array<N, T>) -> Array<N, T>

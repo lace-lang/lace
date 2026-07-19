@@ -101,6 +101,10 @@ pub enum DeclarationSyntax {
     Alias(Box<AliasDeclarationSyntax>),
     /// A `func` declaration.
     Function(Box<FunctionDeclarationSyntax>),
+    /// An `interface` declaration.
+    Interface(Box<InterfaceDeclarationSyntax>),
+    /// An `implement` declaration.
+    Implementation(Box<ImplementationDeclarationSyntax>),
     /// A declaration-position literate scrap reference.
     ScrapReference(ScrapReferenceSyntax),
 }
@@ -111,6 +115,8 @@ impl DeclarationSyntax {
         match self {
             DeclarationSyntax::Alias(alias) => alias.span(),
             DeclarationSyntax::Function(function) => function.span(),
+            DeclarationSyntax::Interface(interface) => interface.span(),
+            DeclarationSyntax::Implementation(implementation) => implementation.span(),
             DeclarationSyntax::ScrapReference(reference) => reference.span(),
         }
     }
@@ -199,12 +205,12 @@ impl ColonAnnotationSyntax {
     }
 }
 
-/// Syntax that terminates a top-level declaration without an enclosed body.
+/// Syntax that terminates a declaration-shaped form without an enclosed body.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DeclarationTerminatorSyntax {
     /// An explicit semicolon token.
     Semicolon(SyntaxToken),
-    /// An implicit terminator at a line break or the end of input.
+    /// An implicit terminator at a line break, closing brace, or end of input.
     Implicit,
 }
 
@@ -218,20 +224,25 @@ impl DeclarationTerminatorSyntax {
     }
 }
 
-/// Concrete syntax for a function declaration.
+/// The callable signature shared by definitions and interface requirements.
+///
+/// A signature deliberately stops before the construct-specific completion:
+/// an ordinary declaration owns a statement body, while an interface
+/// requirement owns only a declaration terminator. Keeping that distinction
+/// in the CST prevents bodyless functions from leaking into ordinary source.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FunctionDeclarationSyntax {
+pub struct FunctionSignatureSyntax {
     span: Span,
     func_token: SyntaxToken,
     name: SyntaxToken,
     generic_parameters: Option<GenericParameterClauseSyntax>,
     parameters: ParameterListSyntax,
     return_type: Option<ReturnTypeClauseSyntax>,
-    body: BlockSyntax,
+    where_clause: Option<WhereClauseSyntax>,
 }
 
-impl FunctionDeclarationSyntax {
-    /// Returns the source span covered by this function declaration.
+impl FunctionSignatureSyntax {
+    /// Returns the source span covered by the callable signature.
     pub fn span(&self) -> Span {
         self.span
     }
@@ -241,7 +252,7 @@ impl FunctionDeclarationSyntax {
         &self.func_token
     }
 
-    /// Returns the declared function name.
+    /// Returns the declared callable name.
     pub fn name(&self) -> &SyntaxToken {
         &self.name
     }
@@ -261,9 +272,291 @@ impl FunctionDeclarationSyntax {
         self.return_type.as_ref()
     }
 
+    /// Returns the trailing generic constraints, if any were written.
+    pub fn where_clause(&self) -> Option<&WhereClauseSyntax> {
+        self.where_clause.as_ref()
+    }
+}
+
+/// Concrete syntax for a complete function definition.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FunctionDeclarationSyntax {
+    span: Span,
+    signature: FunctionSignatureSyntax,
+    body: BlockSyntax,
+}
+
+impl FunctionDeclarationSyntax {
+    /// Returns the source span covered by this function declaration.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the `func` introducer token.
+    pub fn func_token(&self) -> &SyntaxToken {
+        self.signature.func_token()
+    }
+
+    /// Returns the declared function name.
+    pub fn name(&self) -> &SyntaxToken {
+        self.signature.name()
+    }
+
+    /// Returns the generic parameter clause, if one was written.
+    pub fn generic_parameters(&self) -> Option<&GenericParameterClauseSyntax> {
+        self.signature.generic_parameters()
+    }
+
+    /// Returns the parameter list syntax.
+    pub fn parameters(&self) -> &ParameterListSyntax {
+        self.signature.parameters()
+    }
+
+    /// Returns the explicit return type clause, if one was written.
+    pub fn return_type(&self) -> Option<&ReturnTypeClauseSyntax> {
+        self.signature.return_type()
+    }
+
+    /// Returns the callable signature shared with interface requirements.
+    pub fn signature(&self) -> &FunctionSignatureSyntax {
+        &self.signature
+    }
+
+    /// Returns the trailing generic constraints, if any were written.
+    pub fn where_clause(&self) -> Option<&WhereClauseSyntax> {
+        self.signature.where_clause()
+    }
+
     /// Returns the function body block.
     pub fn body(&self) -> &BlockSyntax {
         &self.body
+    }
+}
+
+/// Concrete syntax for a source interface declaration.
+///
+/// The CST preserves only the surface's implicit-`This` form. Semantic
+/// elaboration later turns this declaration into the protocol-first internal
+/// proposition described by the language reference.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InterfaceDeclarationSyntax {
+    span: Span,
+    interface_token: SyntaxToken,
+    name: SyntaxToken,
+    generic_parameters: Option<GenericParameterClauseSyntax>,
+    where_clause: Option<WhereClauseSyntax>,
+    body: InterfaceBodySyntax,
+}
+
+impl InterfaceDeclarationSyntax {
+    /// Returns the source span covered by the declaration.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the contextual `interface` introducer.
+    pub fn interface_token(&self) -> &SyntaxToken {
+        &self.interface_token
+    }
+
+    /// Returns the declared interface name.
+    pub fn name(&self) -> &SyntaxToken {
+        &self.name
+    }
+
+    /// Returns the generic parameter clause, if one was written.
+    pub fn generic_parameters(&self) -> Option<&GenericParameterClauseSyntax> {
+        self.generic_parameters.as_ref()
+    }
+
+    /// Returns the trailing generic constraints, if any were written.
+    pub fn where_clause(&self) -> Option<&WhereClauseSyntax> {
+        self.where_clause.as_ref()
+    }
+
+    /// Returns the bodyless requirements in the interface body.
+    pub fn body(&self) -> &InterfaceBodySyntax {
+        &self.body
+    }
+}
+
+/// A brace-delimited collection of interface requirements.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InterfaceBodySyntax {
+    span: Span,
+    left_brace: SyntaxToken,
+    requirements: Vec<InterfaceRequirementSyntax>,
+    right_brace: SyntaxToken,
+}
+
+impl InterfaceBodySyntax {
+    /// Returns the source span covered by the block.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the opening brace.
+    pub fn left_brace(&self) -> &SyntaxToken {
+        &self.left_brace
+    }
+
+    /// Returns requirements in source order.
+    pub fn requirements(&self) -> &[InterfaceRequirementSyntax] {
+        &self.requirements
+    }
+
+    /// Returns the closing brace.
+    pub fn right_brace(&self) -> &SyntaxToken {
+        &self.right_brace
+    }
+}
+
+/// One declaration-shaped requirement inside an interface.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum InterfaceRequirementSyntax {
+    /// A bodyless callable signature.
+    Function(Box<FunctionRequirementSyntax>),
+}
+
+impl InterfaceRequirementSyntax {
+    /// Returns the source span covered by the requirement.
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Function(requirement) => requirement.span(),
+        }
+    }
+}
+
+/// A callable interface requirement, distinct from a function definition.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FunctionRequirementSyntax {
+    span: Span,
+    signature: FunctionSignatureSyntax,
+    terminator: DeclarationTerminatorSyntax,
+}
+
+impl FunctionRequirementSyntax {
+    /// Returns the source span covered by the requirement.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the required callable signature.
+    pub fn signature(&self) -> &FunctionSignatureSyntax {
+        &self.signature
+    }
+
+    /// Returns the explicit or line-delimited requirement terminator.
+    pub fn terminator(&self) -> &DeclarationTerminatorSyntax {
+        &self.terminator
+    }
+}
+
+/// Concrete syntax for a plain or conformance implementation declaration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImplementationDeclarationSyntax {
+    span: Span,
+    implement_token: SyntaxToken,
+    generic_parameters: Option<GenericParameterClauseSyntax>,
+    conformance: Option<ConformanceImplementationPrefixSyntax>,
+    implemented_type: ExpressionSyntax,
+    where_clause: Option<WhereClauseSyntax>,
+    body: DeclarationBlockSyntax,
+}
+
+impl ImplementationDeclarationSyntax {
+    /// Returns the source span covered by the declaration.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the contextual `implement` introducer.
+    pub fn implement_token(&self) -> &SyntaxToken {
+        &self.implement_token
+    }
+
+    /// Returns the implementation's generic parameter clause, if present.
+    pub fn generic_parameters(&self) -> Option<&GenericParameterClauseSyntax> {
+        self.generic_parameters.as_ref()
+    }
+
+    /// Returns the interface-and-`for` prefix of a conformance implementation.
+    pub fn conformance(&self) -> Option<&ConformanceImplementationPrefixSyntax> {
+        self.conformance.as_ref()
+    }
+
+    /// Returns the expression expected to denote the implemented type.
+    pub fn implemented_type(&self) -> &ExpressionSyntax {
+        &self.implemented_type
+    }
+
+    /// Returns the trailing generic constraints, if any were written.
+    pub fn where_clause(&self) -> Option<&WhereClauseSyntax> {
+        self.where_clause.as_ref()
+    }
+
+    /// Returns the complete declarations supplied by the implementation.
+    pub fn body(&self) -> &DeclarationBlockSyntax {
+        &self.body
+    }
+}
+
+/// The grouped `InterfaceExpression for` prefix of a conformance implementation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConformanceImplementationPrefixSyntax {
+    span: Span,
+    interface_expression: ExpressionSyntax,
+    for_token: SyntaxToken,
+}
+
+impl ConformanceImplementationPrefixSyntax {
+    /// Returns the source span covered by the prefix.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the expression expected to denote the conformed-to interface.
+    pub fn interface_expression(&self) -> &ExpressionSyntax {
+        &self.interface_expression
+    }
+
+    /// Returns the contextual `for` separator.
+    pub fn for_token(&self) -> &SyntaxToken {
+        &self.for_token
+    }
+}
+
+/// A brace-delimited collection of complete declarations.
+///
+/// This node is intentionally different from [`BlockSyntax`]: implementation
+/// bodies contain declarations, not runtime statements.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeclarationBlockSyntax {
+    span: Span,
+    left_brace: SyntaxToken,
+    declarations: Vec<DeclarationSyntax>,
+    right_brace: SyntaxToken,
+}
+
+impl DeclarationBlockSyntax {
+    /// Returns the source span covered by the block.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the opening brace.
+    pub fn left_brace(&self) -> &SyntaxToken {
+        &self.left_brace
+    }
+
+    /// Returns declarations in source order.
+    pub fn declarations(&self) -> &[DeclarationSyntax] {
+        &self.declarations
+    }
+
+    /// Returns the closing brace.
+    pub fn right_brace(&self) -> &SyntaxToken {
+        &self.right_brace
     }
 }
 
@@ -374,7 +667,7 @@ impl ParameterListSyntax {
 pub struct ParameterSyntax {
     span: Span,
     name: SyntaxToken,
-    annotation: ColonAnnotationSyntax,
+    annotation: Option<ColonAnnotationSyntax>,
 }
 
 impl ParameterSyntax {
@@ -389,18 +682,103 @@ impl ParameterSyntax {
     }
 
     /// Returns the separating colon token.
-    pub fn colon(&self) -> &SyntaxToken {
-        self.annotation.colon()
+    pub fn colon(&self) -> Option<&SyntaxToken> {
+        self.annotation.as_ref().map(ColonAnnotationSyntax::colon)
     }
 
     /// Returns the parameter's complete type annotation.
-    pub fn annotation(&self) -> &ColonAnnotationSyntax {
-        &self.annotation
+    pub fn annotation(&self) -> Option<&ColonAnnotationSyntax> {
+        self.annotation.as_ref()
     }
 
     /// Returns the ordinary expression written as the parameter type.
-    pub fn type_expression(&self) -> &ExpressionSyntax {
-        self.annotation.expression()
+    pub fn type_expression(&self) -> Option<&ExpressionSyntax> {
+        self.annotation
+            .as_ref()
+            .map(ColonAnnotationSyntax::expression)
+    }
+
+    /// Returns whether this is the contextual, annotation-free `this` form.
+    pub fn has_elided_this_annotation(&self) -> bool {
+        self.name.text() == "this" && self.annotation.is_none()
+    }
+}
+
+/// A trailing `where` clause containing source-order conformance constraints.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WhereClauseSyntax {
+    span: Span,
+    where_token: SyntaxToken,
+    constraints: Vec<WhereConstraintSyntax>,
+    comma_tokens: Vec<SyntaxToken>,
+}
+
+impl WhereClauseSyntax {
+    /// Returns the source span covered by the complete clause.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the contextual `where` introducer.
+    pub fn where_token(&self) -> &SyntaxToken {
+        &self.where_token
+    }
+
+    /// Returns constraints in source order.
+    pub fn constraints(&self) -> &[WhereConstraintSyntax] {
+        &self.constraints
+    }
+
+    /// Returns comma separators in source order.
+    pub fn comma_tokens(&self) -> &[SyntaxToken] {
+        &self.comma_tokens
+    }
+}
+
+/// A constraint admitted by the first `where`-clause surface.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WhereConstraintSyntax {
+    /// `subject: interface-expression` requires a conformance witness.
+    Conformance(WhereConformanceConstraintSyntax),
+}
+
+impl WhereConstraintSyntax {
+    /// Returns the source span covered by this constraint.
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Conformance(constraint) => constraint.span(),
+        }
+    }
+}
+
+/// Concrete syntax for one `subject: interface-expression` constraint.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WhereConformanceConstraintSyntax {
+    span: Span,
+    subject: ExpressionSyntax,
+    colon: SyntaxToken,
+    interface_expression: ExpressionSyntax,
+}
+
+impl WhereConformanceConstraintSyntax {
+    /// Returns the source span covered by this constraint.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the constrained compile-time expression.
+    pub fn subject(&self) -> &ExpressionSyntax {
+        &self.subject
+    }
+
+    /// Returns the separating colon token.
+    pub fn colon(&self) -> &SyntaxToken {
+        &self.colon
+    }
+
+    /// Returns the expression expected to denote an interface proposition.
+    pub fn interface_expression(&self) -> &ExpressionSyntax {
+        &self.interface_expression
     }
 }
 
@@ -776,6 +1154,8 @@ pub enum ExpressionSyntax {
     GenericApplication(Box<GenericApplicationExpressionSyntax>),
     /// A postfix member selection.
     MemberAccess(Box<MemberAccessExpressionSyntax>),
+    /// A contextual `some` prefix whose operand is a complete postfix expression.
+    Some(Box<SomeExpressionSyntax>),
     /// An unresolved, flat sequence of infix operators and their operands.
     InfixOperatorSequence(Box<InfixOperatorSequenceExpressionSyntax>),
 }
@@ -791,8 +1171,38 @@ impl ExpressionSyntax {
             ExpressionSyntax::Call(expression) => expression.span(),
             ExpressionSyntax::GenericApplication(expression) => expression.span(),
             ExpressionSyntax::MemberAccess(expression) => expression.span(),
+            ExpressionSyntax::Some(expression) => expression.span(),
             ExpressionSyntax::InfixOperatorSequence(expression) => expression.span(),
         }
+    }
+}
+
+/// Concrete syntax for the contextual `some InterfaceExpression` prefix.
+///
+/// The parser records the prefix only when `some` is followed by an operand;
+/// a lone `some` remains an ordinary identifier. Semantic checking determines
+/// whether the operand actually denotes an interface proposition.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SomeExpressionSyntax {
+    span: Span,
+    some_token: SyntaxToken,
+    operand: ExpressionSyntax,
+}
+
+impl SomeExpressionSyntax {
+    /// Returns the source span covered by the prefix and its operand.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the contextual `some` introducer.
+    pub fn some_token(&self) -> &SyntaxToken {
+        &self.some_token
+    }
+
+    /// Returns the complete postfix operand owned by the prefix.
+    pub fn operand(&self) -> &ExpressionSyntax {
+        &self.operand
     }
 }
 
@@ -1219,6 +1629,8 @@ enum SyntaxConstruct {
     AliasDeclaration,
     DiscardBindingStatement,
     FunctionDeclaration,
+    InterfaceDeclaration,
+    ImplementationDeclaration,
     ReturnStatement,
 }
 
@@ -1239,9 +1651,10 @@ enum ExpressionBoundary {
 impl SyntaxConstruct {
     fn category(self) -> SyntaxCategory {
         match self {
-            SyntaxConstruct::AliasDeclaration | SyntaxConstruct::FunctionDeclaration => {
-                SyntaxCategory::Declaration
-            }
+            SyntaxConstruct::AliasDeclaration
+            | SyntaxConstruct::FunctionDeclaration
+            | SyntaxConstruct::InterfaceDeclaration
+            | SyntaxConstruct::ImplementationDeclaration => SyntaxCategory::Declaration,
             SyntaxConstruct::DiscardBindingStatement | SyntaxConstruct::ReturnStatement => {
                 SyntaxCategory::Statement
             }
@@ -1262,6 +1675,8 @@ impl SyntaxRegistry {
 
         registry.register("alias", SyntaxConstruct::AliasDeclaration);
         registry.register("func", SyntaxConstruct::FunctionDeclaration);
+        registry.register("interface", SyntaxConstruct::InterfaceDeclaration);
+        registry.register("implement", SyntaxConstruct::ImplementationDeclaration);
         registry.register("let", SyntaxConstruct::DiscardBindingStatement);
         registry.register("return", SyntaxConstruct::ReturnStatement);
 
@@ -1370,6 +1785,14 @@ impl<'code> Parser<'code> {
                 .parse_function_declaration()
                 .map(Box::new)
                 .map(DeclarationSyntax::Function),
+            SyntaxConstruct::InterfaceDeclaration => self
+                .parse_interface_declaration()
+                .map(Box::new)
+                .map(DeclarationSyntax::Interface),
+            SyntaxConstruct::ImplementationDeclaration => self
+                .parse_implementation_declaration()
+                .map(Box::new)
+                .map(DeclarationSyntax::Implementation),
             SyntaxConstruct::DiscardBindingStatement | SyntaxConstruct::ReturnStatement => {
                 unreachable!("statements are not declarations")
             }
@@ -1426,29 +1849,13 @@ impl<'code> Parser<'code> {
             .push("while parsing a function declaration");
 
         let result = (|| {
-            let func_token = self.expect_token_kind(TokenKind::Identifier, "`func`")?;
-            let name = self.expect_token_kind(TokenKind::Identifier, "function name")?;
-            let generic_parameters = if self.current_token_starts_with_opening_angle() {
-                Some(self.parse_generic_parameter_clause()?)
-            } else {
-                None
-            };
-            let parameters = self.parse_parameter_list()?;
-            let return_type = if self.current_token_kind() == Some(&TokenKind::Arrow) {
-                Some(self.parse_return_type_clause()?)
-            } else {
-                None
-            };
+            let signature = self.parse_function_signature()?;
             let body = self.parse_block()?;
-            let span = span_between(func_token.span(), body.span());
+            let span = span_between(signature.span(), body.span());
 
             Ok(FunctionDeclarationSyntax {
                 span,
-                func_token,
-                name,
-                generic_parameters,
-                parameters,
-                return_type,
+                signature,
                 body,
             })
         })();
@@ -1456,6 +1863,238 @@ impl<'code> Parser<'code> {
         self.context_stack.pop();
 
         result
+    }
+
+    fn parse_function_signature(&mut self) -> Result<FunctionSignatureSyntax, ParseError> {
+        let func_token = self.expect_token_kind(TokenKind::Identifier, "`func`")?;
+        let name = self.expect_token_kind(TokenKind::Identifier, "function name")?;
+        let generic_parameters = if self.current_token_starts_with_opening_angle() {
+            Some(self.parse_generic_parameter_clause()?)
+        } else {
+            None
+        };
+        let parameters = self.parse_parameter_list()?;
+        let return_type = if self.current_token_kind() == Some(&TokenKind::Arrow) {
+            Some(self.parse_return_type_clause()?)
+        } else {
+            None
+        };
+        let where_clause = self.parse_optional_where_clause(generic_parameters.is_some())?;
+        let end_span = where_clause.as_ref().map_or_else(
+            || {
+                return_type
+                    .as_ref()
+                    .map_or_else(|| parameters.span(), ReturnTypeClauseSyntax::span)
+            },
+            WhereClauseSyntax::span,
+        );
+        let span = span_between(func_token.span(), end_span);
+
+        Ok(FunctionSignatureSyntax {
+            span,
+            func_token,
+            name,
+            generic_parameters,
+            parameters,
+            return_type,
+            where_clause,
+        })
+    }
+
+    fn parse_interface_declaration(&mut self) -> Result<InterfaceDeclarationSyntax, ParseError> {
+        self.context_stack
+            .push("while parsing an interface declaration");
+
+        let result = (|| {
+            let interface_token = self.expect_contextual_identifier("interface", "`interface`")?;
+            let name = self.expect_token_kind(TokenKind::Identifier, "interface name")?;
+            let generic_parameters = if self.current_token_starts_with_opening_angle() {
+                Some(self.parse_generic_parameter_clause()?)
+            } else {
+                None
+            };
+            let where_clause = self.parse_optional_where_clause(generic_parameters.is_some())?;
+            let body = self.parse_interface_requirement_block()?;
+            let span = span_between(interface_token.span(), body.span());
+
+            Ok(InterfaceDeclarationSyntax {
+                span,
+                interface_token,
+                name,
+                generic_parameters,
+                where_clause,
+                body,
+            })
+        })();
+
+        self.context_stack.pop();
+        result
+    }
+
+    fn parse_interface_requirement_block(&mut self) -> Result<InterfaceBodySyntax, ParseError> {
+        let left_brace = self.expect_token_kind(TokenKind::LeftBrace, "`{`")?;
+        let mut requirements = Vec::new();
+
+        while !self.is_at_end() && self.current_token_kind() != Some(&TokenKind::RightBrace) {
+            if self.current_token_kind() != Some(&TokenKind::Identifier)
+                || self.current_token_text() != Some("func")
+            {
+                return Err(self.error_at_current(
+                    "expected an interface requirement",
+                    "the current interface surface admits only bodyless `func` requirements",
+                ));
+            }
+
+            let signature = self.parse_function_signature()?;
+            let terminator = self.parse_interface_requirement_terminator()?;
+            let end_span = match &terminator {
+                DeclarationTerminatorSyntax::Semicolon(semicolon) => semicolon.span(),
+                DeclarationTerminatorSyntax::Implicit => signature.span(),
+            };
+            let span = span_between(signature.span(), end_span);
+            requirements.push(InterfaceRequirementSyntax::Function(Box::new(
+                FunctionRequirementSyntax {
+                    span,
+                    signature,
+                    terminator,
+                },
+            )));
+        }
+
+        let right_brace = self.expect_token_kind(TokenKind::RightBrace, "`}`")?;
+        let span = span_between(left_brace.span(), right_brace.span());
+
+        Ok(InterfaceBodySyntax {
+            span,
+            left_brace,
+            requirements,
+            right_brace,
+        })
+    }
+
+    fn parse_implementation_declaration(
+        &mut self,
+    ) -> Result<ImplementationDeclarationSyntax, ParseError> {
+        self.context_stack
+            .push("while parsing an implementation declaration");
+
+        let result = (|| {
+            let implement_token = self.expect_contextual_identifier("implement", "`implement`")?;
+            let generic_parameters = if self.current_token_starts_with_opening_angle() {
+                Some(self.parse_generic_parameter_clause()?)
+            } else {
+                None
+            };
+            let first_expression = self.parse_expression()?;
+            let (conformance, implemented_type) =
+                if self.current_token_is_contextual_identifier("for") {
+                    let for_token = self.expect_contextual_identifier("for", "`for`")?;
+                    let prefix_span = span_between(first_expression.span(), for_token.span());
+                    let implemented_type = self.parse_expression()?;
+                    (
+                        Some(ConformanceImplementationPrefixSyntax {
+                            span: prefix_span,
+                            interface_expression: first_expression,
+                            for_token,
+                        }),
+                        implemented_type,
+                    )
+                } else {
+                    (None, first_expression)
+                };
+            let where_clause = self.parse_optional_where_clause(generic_parameters.is_some())?;
+            let body = self.parse_declaration_block()?;
+            let span = span_between(implement_token.span(), body.span());
+
+            Ok(ImplementationDeclarationSyntax {
+                span,
+                implement_token,
+                generic_parameters,
+                conformance,
+                implemented_type,
+                where_clause,
+                body,
+            })
+        })();
+
+        self.context_stack.pop();
+        result
+    }
+
+    fn parse_declaration_block(&mut self) -> Result<DeclarationBlockSyntax, ParseError> {
+        let left_brace = self.expect_token_kind(TokenKind::LeftBrace, "`{`")?;
+        let mut declarations = Vec::new();
+
+        while !self.is_at_end() && self.current_token_kind() != Some(&TokenKind::RightBrace) {
+            declarations.push(self.parse_declaration()?);
+        }
+
+        let right_brace = self.expect_token_kind(TokenKind::RightBrace, "`}`")?;
+        let span = span_between(left_brace.span(), right_brace.span());
+
+        Ok(DeclarationBlockSyntax {
+            span,
+            left_brace,
+            declarations,
+            right_brace,
+        })
+    }
+
+    fn parse_optional_where_clause(
+        &mut self,
+        has_generic_parameters: bool,
+    ) -> Result<Option<WhereClauseSyntax>, ParseError> {
+        if !self.current_token_is_contextual_identifier("where") {
+            return Ok(None);
+        }
+        if !has_generic_parameters {
+            return Err(self.error_at_current(
+                "expected a generic parameter clause before `where`",
+                "a `where` clause constrains parameters introduced by the declaration",
+            ));
+        }
+
+        self.parse_where_clause().map(Some)
+    }
+
+    fn parse_where_clause(&mut self) -> Result<WhereClauseSyntax, ParseError> {
+        let where_token = self.expect_contextual_identifier("where", "`where`")?;
+        let mut constraints = Vec::new();
+        let mut comma_tokens = Vec::new();
+
+        loop {
+            let subject = self.parse_expression()?;
+            let colon =
+                self.expect_token_kind(TokenKind::Colon, "`:` in conformance constraint")?;
+            let interface_expression = self.parse_expression()?;
+            let span = span_between(subject.span(), interface_expression.span());
+            constraints.push(WhereConstraintSyntax::Conformance(
+                WhereConformanceConstraintSyntax {
+                    span,
+                    subject,
+                    colon,
+                    interface_expression,
+                },
+            ));
+
+            if self.current_token_kind() != Some(&TokenKind::Comma) {
+                break;
+            }
+            comma_tokens.push(self.consume_current_token()?);
+        }
+
+        let end_span = constraints
+            .last()
+            .expect("a parsed where clause contains at least one constraint")
+            .span();
+        let span = span_between(where_token.span(), end_span);
+
+        Ok(WhereClauseSyntax {
+            span,
+            where_token,
+            constraints,
+            comma_tokens,
+        })
     }
 
     fn parse_generic_parameter_clause(
@@ -1556,19 +2195,32 @@ impl<'code> Parser<'code> {
 
     fn parse_parameter(&mut self) -> Result<ParameterSyntax, ParseError> {
         let name = self.expect_token_kind(TokenKind::Identifier, "parameter name")?;
-        let colon = self.expect_token_kind(TokenKind::Colon, "`:` after parameter name")?;
-        let type_expression = self.parse_expression()?;
-        let annotation_span = span_between(colon.span(), type_expression.span());
-        let span = span_between(name.span(), type_expression.span());
+        let annotation = if self.current_token_kind() == Some(&TokenKind::Colon) {
+            let colon = self.consume_current_token()?;
+            let type_expression = self.parse_expression()?;
+            let span = span_between(colon.span(), type_expression.span());
+            Some(ColonAnnotationSyntax {
+                span,
+                colon,
+                expression: type_expression,
+            })
+        } else if name.text() == "this" {
+            None
+        } else {
+            return Err(self.error_at_current(
+                "expected `:` after parameter name",
+                "only the contextual `this` parameter may omit its annotation",
+            ));
+        };
+        let end_span = annotation
+            .as_ref()
+            .map_or_else(|| name.span(), ColonAnnotationSyntax::span);
+        let span = span_between(name.span(), end_span);
 
         Ok(ParameterSyntax {
             span,
             name,
-            annotation: ColonAnnotationSyntax {
-                span: annotation_span,
-                colon,
-                expression: type_expression,
-            },
+            annotation,
         })
     }
 
@@ -1632,7 +2284,10 @@ impl<'code> Parser<'code> {
             SyntaxConstruct::ReturnStatement => {
                 self.parse_return_statement().map(StatementSyntax::Return)
             }
-            SyntaxConstruct::AliasDeclaration | SyntaxConstruct::FunctionDeclaration => {
+            SyntaxConstruct::AliasDeclaration
+            | SyntaxConstruct::FunctionDeclaration
+            | SyntaxConstruct::InterfaceDeclaration
+            | SyntaxConstruct::ImplementationDeclaration => {
                 unreachable!("declarations are not statements")
             }
         }
@@ -1810,9 +2465,22 @@ impl<'code> Parser<'code> {
                 .map(ExpressionSyntax::EmptyArrayLiteral),
             Some(TokenKind::Identifier) => {
                 let name = self.consume_current_token()?;
-                Ok(ExpressionSyntax::Identifier(IdentifierExpressionSyntax {
-                    name,
-                }))
+                if name.text() == "some"
+                    && !self.current_token_starts_line()
+                    && self.current_token_can_start_primary_expression()
+                {
+                    let operand = self.parse_postfix_expression()?;
+                    let span = span_between(name.span(), operand.span());
+                    Ok(ExpressionSyntax::Some(Box::new(SomeExpressionSyntax {
+                        span,
+                        some_token: name,
+                        operand,
+                    })))
+                } else {
+                    Ok(ExpressionSyntax::Identifier(IdentifierExpressionSyntax {
+                        name,
+                    }))
+                }
             }
             _ => Err(self.error_at_current(
                 "expected an expression",
@@ -1968,7 +2636,10 @@ impl<'code> Parser<'code> {
             return Ok(DeclarationTerminatorSyntax::Semicolon(semicolon));
         }
 
-        if self.is_at_end() || self.current_token_starts_line() {
+        if self.is_at_end()
+            || self.current_token_kind() == Some(&TokenKind::RightBrace)
+            || self.current_token_starts_line()
+        {
             return Ok(DeclarationTerminatorSyntax::Implicit);
         }
 
@@ -1976,6 +2647,40 @@ impl<'code> Parser<'code> {
             "expected declaration terminator",
             "expected `;`, a line break, or end of input",
         ))
+    }
+
+    fn parse_interface_requirement_terminator(
+        &mut self,
+    ) -> Result<DeclarationTerminatorSyntax, ParseError> {
+        if self.current_token_kind() == Some(&TokenKind::Semicolon) {
+            return self
+                .consume_current_token()
+                .map(DeclarationTerminatorSyntax::Semicolon);
+        }
+
+        if self.is_at_end()
+            || self.current_token_kind() == Some(&TokenKind::RightBrace)
+            || self.current_token_starts_line()
+        {
+            return Ok(DeclarationTerminatorSyntax::Implicit);
+        }
+
+        Err(self.error_at_current(
+            "expected interface requirement terminator",
+            "expected `;`, a line break, or the interface's closing brace",
+        ))
+    }
+
+    fn current_token_can_start_primary_expression(&self) -> bool {
+        matches!(
+            self.current_token_kind(),
+            Some(
+                TokenKind::Identifier
+                    | TokenKind::IntegerLiteral
+                    | TokenKind::StringLiteral
+                    | TokenKind::LeftBracket
+            )
+        )
     }
 
     fn next_token_can_end_statement(&self) -> bool {
@@ -2000,6 +2705,26 @@ impl<'code> Parser<'code> {
 
         self.registry
             .construct_for(self.current_token_text()?, category)
+    }
+
+    fn current_token_is_contextual_identifier(&self, spelling: &str) -> bool {
+        self.current_token_kind() == Some(&TokenKind::Identifier)
+            && self.current_token_text() == Some(spelling)
+    }
+
+    fn expect_contextual_identifier(
+        &mut self,
+        spelling: &str,
+        expected_description: &'static str,
+    ) -> Result<SyntaxToken, ParseError> {
+        if self.current_token_is_contextual_identifier(spelling) {
+            return self.consume_current_token();
+        }
+
+        Err(self.error_at_current(
+            format!("expected {expected_description}"),
+            format!("expected {expected_description} here"),
+        ))
     }
 
     fn expect_token_kind(
@@ -2823,14 +3548,14 @@ mod tests {
         let right = &parameters.parameters()[1];
 
         assert_eq!(left.name().text(), "left");
-        assert_eq!(left.colon().text(), ":");
-        let ExpressionSyntax::Identifier(left_type) = left.type_expression() else {
+        assert_eq!(left.colon().unwrap().text(), ":");
+        let Some(ExpressionSyntax::Identifier(left_type)) = left.type_expression() else {
             panic!("the left parameter type should be an identifier expression");
         };
         assert_eq!(left_type.name().text(), "Int32");
         assert_eq!(right.name().text(), "right");
-        assert_eq!(right.colon().text(), ":");
-        let ExpressionSyntax::Identifier(right_type) = right.type_expression() else {
+        assert_eq!(right.colon().unwrap().text(), ":");
+        let Some(ExpressionSyntax::Identifier(right_type)) = right.type_expression() else {
             panic!("the right parameter type should be an identifier expression");
         };
         assert_eq!(right_type.name().text(), "Int32");

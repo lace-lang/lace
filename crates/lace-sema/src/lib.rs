@@ -60,9 +60,9 @@ use lace_syntax::{
     AliasDeclarationSyntax, BlockSyntax, CallExpressionSyntax, DeclarationSyntax,
     DiscardBindingStatementSyntax, ExpressionSyntax, FunctionDeclarationSyntax,
     GenericApplicationExpressionSyntax, GenericParameterSyntax, IdentifierExpressionSyntax,
-    InfixOperatorSequenceExpressionSyntax, ModuleSyntax, ParsedDeclarationScrapReference,
-    ParsedStatementScrapReference, ReturnStatementSyntax, ScrapReferenceStatementSyntax,
-    ScrapReferenceSyntax, StatementSequenceSyntax, StatementSyntax,
+    InfixOperatorSequenceExpressionSyntax, ModuleSyntax, ParameterSyntax,
+    ParsedDeclarationScrapReference, ParsedStatementScrapReference, ReturnStatementSyntax,
+    ScrapReferenceStatementSyntax, ScrapReferenceSyntax, StatementSequenceSyntax, StatementSyntax,
 };
 
 /// Checks one parsed module and returns HIR with its declaration-identity owner.
@@ -75,8 +75,11 @@ use lace_syntax::{
 /// alias. Generic bodies are checked once under rigid parameters and remain
 /// wrapped explicitly in HIR. Alias syntax already admits ordinary expressions;
 /// broader compile-time evaluation and contextual alias annotations also remain
-/// later capabilities. Literate scrap references should be resolved and parsed
-/// by a higher layer before this API is asked to check their contents.
+/// later capabilities. Interface and implementation declarations, written
+/// `where` constraints, and contextual `some` expressions are preserved by the
+/// CST but currently produce structured capability diagnostics here. Literate
+/// scrap references should be resolved and parsed by a higher layer before this
+/// API is asked to check their contents.
 pub fn check_module(module: &ModuleSyntax) -> Result<CheckedProgram, SemanticError> {
     let input = ModuleSyntaxInput::new(0, module);
 
@@ -1313,6 +1316,30 @@ impl<'syntax> SemanticChecker<'syntax> {
                 DeclarationSyntax::Function(function) => {
                     self.index_function(output_module_index, code_block_index, function);
                 }
+                DeclarationSyntax::Interface(interface) => {
+                    if self.indexed_declaration_spans.insert(interface.span()) {
+                        self.emit_diagnostic(Diagnostic::new(
+                            Severity::Error,
+                            "interface semantic checking is not implemented yet",
+                            Label::new(
+                                interface.name().span(),
+                                "the parser preserves this interface, but the prototype cannot elaborate its protocol proposition yet",
+                            ),
+                        ));
+                    }
+                }
+                DeclarationSyntax::Implementation(implementation) => {
+                    if self.indexed_declaration_spans.insert(implementation.span()) {
+                        self.emit_diagnostic(Diagnostic::new(
+                            Severity::Error,
+                            "implementation semantic checking is not implemented yet",
+                            Label::new(
+                                implementation.implement_token().span(),
+                                "the parser preserves this implementation, but conformance and member checking are not available yet",
+                            ),
+                        ));
+                    }
+                }
                 DeclarationSyntax::ScrapReference(reference) => {
                     self.index_declaration_scrap_reference(
                         output_module_index,
@@ -1885,11 +1912,13 @@ impl<'syntax> SemanticChecker<'syntax> {
             .parameters()
             .iter()
             .map(|parameter| {
-                self.resolve_telescope_type_expression(
-                    inference_root,
-                    parameter.type_expression(),
-                    telescope,
-                )
+                let Some(type_expression) = self
+                    .require_explicit_function_parameter_type_expression(inference_root, parameter)
+                else {
+                    return self.types.error();
+                };
+
+                self.resolve_telescope_type_expression(inference_root, type_expression, telescope)
             })
             .collect();
         let return_type = if let Some(return_type_clause) = function.return_type() {
@@ -1902,6 +1931,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             self.diagnose_missing_return_type(inference_root, function);
             self.types.error()
         };
+        self.diagnose_unsupported_function_where_clause(inference_root, function);
 
         CallableSignature {
             parameter_types,
@@ -2040,7 +2070,13 @@ impl<'syntax> SemanticChecker<'syntax> {
             .parameters()
             .iter()
             .map(|parameter| {
-                self.resolve_type_expression(inference_root, parameter.type_expression())
+                let Some(type_expression) = self
+                    .require_explicit_function_parameter_type_expression(inference_root, parameter)
+                else {
+                    return self.types.error();
+                };
+
+                self.resolve_type_expression(inference_root, type_expression)
             })
             .collect();
         let return_type = if let Some(return_type_clause) = function.return_type() {
@@ -2049,11 +2085,57 @@ impl<'syntax> SemanticChecker<'syntax> {
             self.diagnose_missing_return_type(inference_root, function);
             self.types.error()
         };
+        self.diagnose_unsupported_function_where_clause(inference_root, function);
 
         CallableSignature {
             parameter_types,
             return_type,
         }
+    }
+
+    fn require_explicit_function_parameter_type_expression<'parameter>(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        parameter: &'parameter ParameterSyntax,
+    ) -> Option<&'parameter ExpressionSyntax> {
+        let Some(type_expression) = parameter.type_expression() else {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "an elided `this` type requires an interface or implementation context",
+                    Label::new(
+                        parameter.span(),
+                        "write an explicit parameter type in an ordinary function",
+                    ),
+                ),
+            );
+            return None;
+        };
+
+        Some(type_expression)
+    }
+
+    fn diagnose_unsupported_function_where_clause(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        function: &FunctionDeclarationSyntax,
+    ) {
+        let Some(where_clause) = function.where_clause() else {
+            return;
+        };
+
+        self.emit_inference_diagnostic(
+            inference_root,
+            Diagnostic::new(
+                Severity::Error,
+                "function `where` constraints are not checked yet",
+                Label::new(
+                    where_clause.span(),
+                    "the syntax is preserved, but the prototype cannot enforce these conformances yet",
+                ),
+            ),
+        );
     }
 
     /// Validates exact callable redeclarations after demanding their signatures.
@@ -2748,6 +2830,10 @@ impl<'syntax> SemanticChecker<'syntax> {
             ExpressionSyntax::MemberAccess(_) => (
                 "member access in type annotations is not implemented yet",
                 "the syntax is valid, but compile-time member lookup is not checked yet",
+            ),
+            ExpressionSyntax::Some(_) => (
+                "`some` interface types are not implemented yet",
+                "the syntax is valid, but constrained opaque types are not checked yet",
             ),
             ExpressionSyntax::InfixOperatorSequence(_) => (
                 "operator expressions in type annotations are not implemented yet",
@@ -3724,7 +3810,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             | ExpressionSyntax::EmptyArrayLiteral(_)
             | ExpressionSyntax::Call(_)
             | ExpressionSyntax::GenericApplication(_)
-            | ExpressionSyntax::MemberAccess(_) => {
+            | ExpressionSyntax::MemberAccess(_)
+            | ExpressionSyntax::Some(_) => {
                 self.emit_inference_diagnostic(
                     inference_root,
                     Diagnostic::new(
@@ -5323,6 +5410,7 @@ mod tests {
                         statement_scraps.push(parsed_reference);
                     }
                 }
+                DeclarationSyntax::Interface(_) | DeclarationSyntax::Implementation(_) => {}
                 DeclarationSyntax::ScrapReference(reference) => {
                     let parsed_reference = lace_syntax::parse_resolved_declaration_scrap_reference(
                         &lexed_code_blocks,

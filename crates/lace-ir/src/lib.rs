@@ -1278,6 +1278,7 @@ mod tests {
                         statement_scraps.push(parsed_reference);
                     }
                 }
+                DeclarationSyntax::Interface(_) | DeclarationSyntax::Implementation(_) => {}
                 DeclarationSyntax::ScrapReference(reference) => {
                     let parsed_reference = lace_syntax::parse_resolved_declaration_scrap_reference(
                         &lexed_code_blocks,

@@ -51,7 +51,12 @@ fn generic_function_parameters_preserve_typed_and_untyped_binders() {
     assert_eq!(kind_member.member().text(), "Kind");
     assert_identifier(&kind_application.arguments()[0], "Type");
 
-    assert_identifier(function.parameters().parameters()[0].type_expression(), "T");
+    assert_identifier(
+        function.parameters().parameters()[0]
+            .type_expression()
+            .expect("an ordinary parameter should retain its annotation"),
+        "T",
+    );
     assert_identifier(
         function
             .return_type()
@@ -67,7 +72,9 @@ fn function_annotations_use_the_ordinary_postfix_expression_syntax() {
         "func transform(value: Schema.Types.Row<4, Int32>) -> Result<Int32>.Value { return value }\n",
     );
     let function = only_function(&module);
-    let parameter_type = function.parameters().parameters()[0].type_expression();
+    let parameter_type = function.parameters().parameters()[0]
+        .type_expression()
+        .expect("an ordinary parameter should retain its annotation");
 
     let ExpressionSyntax::GenericApplication(row_application) = parameter_type else {
         panic!("the parameter annotation should be a generic application");
@@ -106,13 +113,23 @@ fn ordinary_non_generic_function_syntax_is_unchanged() {
     assert_eq!(function.name().text(), "add");
     assert_eq!(function.parameters().parameters().len(), 2);
     assert_eq!(function.parameters().comma_tokens().len(), 1);
-    assert_eq!(function.parameters().parameters()[0].colon().text(), ":");
+    assert_eq!(
+        function.parameters().parameters()[0]
+            .colon()
+            .expect("an ordinary parameter should retain its colon")
+            .text(),
+        ":"
+    );
     assert_identifier(
-        function.parameters().parameters()[0].type_expression(),
+        function.parameters().parameters()[0]
+            .type_expression()
+            .expect("an ordinary parameter should retain its annotation"),
         "Int32",
     );
     assert_identifier(
-        function.parameters().parameters()[1].type_expression(),
+        function.parameters().parameters()[1]
+            .type_expression()
+            .expect("an ordinary parameter should retain its annotation"),
         "Int32",
     );
     assert_identifier(

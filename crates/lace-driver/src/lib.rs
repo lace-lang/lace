@@ -1126,7 +1126,25 @@ fn collect_scrap_references_in_module(
     module: &ModuleSyntax,
     parsed_input: &mut ParsedInputScrapReferences,
 ) -> Result<(), CompileError> {
-    for declaration in module.declarations() {
+    collect_scrap_references_in_declarations(
+        source_manager,
+        lexed_code_blocks,
+        resolved_scrap_graph,
+        local_code_block_index,
+        module.declarations(),
+        parsed_input,
+    )
+}
+
+fn collect_scrap_references_in_declarations(
+    source_manager: &SourceManager,
+    lexed_code_blocks: &[LexedCodeBlock],
+    resolved_scrap_graph: &ResolvedScrapGraph,
+    local_code_block_index: usize,
+    declarations: &[DeclarationSyntax],
+    parsed_input: &mut ParsedInputScrapReferences,
+) -> Result<(), CompileError> {
+    for declaration in declarations {
         match declaration {
             // Alias annotations and values are ordinary expressions, but the
             // current expression grammar has no literate scrap-reference
@@ -1140,6 +1158,17 @@ fn collect_scrap_references_in_module(
                 function.body().statements(),
                 parsed_input,
             )?,
+            DeclarationSyntax::Interface(_) => {}
+            DeclarationSyntax::Implementation(implementation) => {
+                collect_scrap_references_in_declarations(
+                    source_manager,
+                    lexed_code_blocks,
+                    resolved_scrap_graph,
+                    local_code_block_index,
+                    implementation.body().declarations(),
+                    parsed_input,
+                )?;
+            }
             DeclarationSyntax::ScrapReference(reference) => {
                 let parsed_reference = parse_declaration_scrap_reference(
                     source_manager,
@@ -2474,6 +2503,35 @@ mod tests {
         };
 
         assert_eq!(source_name, path.display().to_string());
+        assert_eq!(source.diagnostic().message(), "expected a statement");
+        assert_eq!(
+            source.diagnostic().primary().message(),
+            "this token cannot start a statement"
+        );
+    }
+
+    #[test]
+    fn compile_hir_visits_statement_scraps_inside_implementation_declarations() {
+        let path = temporary_path("lace");
+        fs::write(
+            &path,
+            "implement Point {\n\
+                 func inspect(this: Point) -> Int32 {\n\
+                     <<implementation body>>\n\
+                 }\n\
+             }\n\
+             <<implementation body>>=\n\
+                 func nested() {}\n",
+        )
+        .unwrap();
+
+        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
+
+        fs::remove_file(&path).unwrap();
+
+        let CompileError::ParseSource { source, .. } = error else {
+            panic!("the nested scrap must be parsed before the implementation capability check")
+        };
         assert_eq!(source.diagnostic().message(), "expected a statement");
         assert_eq!(
             source.diagnostic().primary().message(),
