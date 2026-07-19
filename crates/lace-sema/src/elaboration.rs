@@ -53,11 +53,13 @@ impl PrecheckedExpression {
 /// its owning diagnostic during prechecking and becomes a checked HIR error
 /// value, so error recovery never masquerades as a third elaboration state.
 pub(super) enum DeferredExpression {
+    /// An empty array literal waiting for an expected element type.
+    EmptyArray { span: Span },
     /// An integer literal waiting for a contextual integer type or defaulting
     /// to Lace's platform integer type during synthesis.
-    IntegerLiteral { span: Span, text: String },
+    Integer { span: Span, text: String },
     /// A string literal waiting for the future bootstrap `String` type.
-    StringLiteral {
+    String {
         span: Span,
         #[allow(
             dead_code,
@@ -71,7 +73,9 @@ impl DeferredExpression {
     /// Returns the source span of the deferred syntax.
     fn span(&self) -> Span {
         match self {
-            Self::IntegerLiteral { span, .. } | Self::StringLiteral { span, .. } => *span,
+            Self::EmptyArray { span } | Self::Integer { span, .. } | Self::String { span, .. } => {
+                *span
+            }
         }
     }
 }
@@ -100,14 +104,19 @@ impl<'syntax> SemanticChecker<'syntax> {
         environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
         match expression {
+            ExpressionSyntax::EmptyArrayLiteral(expression) => {
+                PrecheckedExpression::Deferred(DeferredExpression::EmptyArray {
+                    span: expression.span(),
+                })
+            }
             ExpressionSyntax::IntegerLiteral(expression) => {
-                PrecheckedExpression::Deferred(DeferredExpression::IntegerLiteral {
+                PrecheckedExpression::Deferred(DeferredExpression::Integer {
                     span: expression.span(),
                     text: expression.token().text().to_owned(),
                 })
             }
             ExpressionSyntax::StringLiteral(expression) => {
-                PrecheckedExpression::Deferred(DeferredExpression::StringLiteral {
+                PrecheckedExpression::Deferred(DeferredExpression::String {
                     span: expression.span(),
                     text: expression.token().text().to_owned(),
                 })
@@ -199,7 +208,22 @@ impl<'syntax> SemanticChecker<'syntax> {
                     HIRExpression::Error(HIRErrorExpression::new(expression.span(), expected_type))
                 }
             }
-            PrecheckedExpression::Deferred(DeferredExpression::IntegerLiteral { span, text })
+            PrecheckedExpression::Deferred(DeferredExpression::EmptyArray { span }) => {
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "cannot check an empty array literal against `{}` yet",
+                        format_diagnostic_display(&self.types.display(expected_type))
+                    ),
+                    Label::new(
+                        span,
+                        "contextual empty-array elaboration is not implemented yet",
+                    ),
+                ));
+
+                HIRExpression::Error(HIRErrorExpression::new(span, expected_type))
+            }
+            PrecheckedExpression::Deferred(DeferredExpression::Integer { span, text })
                 if self.types.is_builtin(expected_type, BuiltinType::Int)
                     || self.types.is_builtin(expected_type, BuiltinType::Int32) =>
             {
@@ -209,7 +233,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     checked_type: expected_type,
                 })
             }
-            PrecheckedExpression::Deferred(DeferredExpression::IntegerLiteral { span, .. }) => {
+            PrecheckedExpression::Deferred(DeferredExpression::Integer { span, .. }) => {
                 self.emit_diagnostic(Diagnostic::new(
                     Severity::Error,
                     format!(
@@ -221,7 +245,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
                 HIRExpression::Error(HIRErrorExpression::new(span, expected_type))
             }
-            PrecheckedExpression::Deferred(DeferredExpression::StringLiteral { span, .. }) => {
+            PrecheckedExpression::Deferred(DeferredExpression::String { span, .. }) => {
                 self.emit_diagnostic(Diagnostic::new(
                     Severity::Error,
                     format!(
@@ -242,24 +266,37 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// language defaults when the bootstrap type vocabulary can express them;
     /// otherwise synthesis diagnoses the capability boundary and produces
     /// checked error recovery.
-    #[allow(
-        dead_code,
-        reason = "the operation is part of the elaboration boundary before a synthesis-only source site exists"
-    )]
     pub(super) fn synthesize_expression(
         &mut self,
         expression: PrecheckedExpression,
     ) -> HIRExpression {
         match expression {
             PrecheckedExpression::Checked(expression) => expression,
-            PrecheckedExpression::Deferred(DeferredExpression::IntegerLiteral { span, text }) => {
+            PrecheckedExpression::Deferred(DeferredExpression::EmptyArray { span }) => {
+                self.emit_diagnostic(
+                    Diagnostic::new(
+                        Severity::Error,
+                        "cannot infer the element type of an empty array literal",
+                        Label::new(
+                            span,
+                            "empty array literal has no elements from which to infer a type",
+                        ),
+                    )
+                    .with_note(
+                        "add a type annotation that provides the array element type, such as `let _: Array<_, Int> = []`",
+                    ),
+                );
+
+                HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()))
+            }
+            PrecheckedExpression::Deferred(DeferredExpression::Integer { span, text }) => {
                 HIRExpression::IntegerLiteral(HIRIntegerLiteralExpression {
                     span,
                     text,
                     checked_type: self.types.int(),
                 })
             }
-            PrecheckedExpression::Deferred(DeferredExpression::StringLiteral { span, .. }) => {
+            PrecheckedExpression::Deferred(DeferredExpression::String { span, .. }) => {
                 self.emit_diagnostic(Diagnostic::new(
                     Severity::Error,
                     "cannot synthesize the default type of this string literal yet",
@@ -294,7 +331,7 @@ mod tests {
     fn integer_synthesis_uses_the_documented_default_type() {
         let mut checker = SemanticChecker::new(&[], &[]);
         let span = test_span("42");
-        let expression = PrecheckedExpression::Deferred(DeferredExpression::IntegerLiteral {
+        let expression = PrecheckedExpression::Deferred(DeferredExpression::Integer {
             span,
             text: "42".to_owned(),
         });

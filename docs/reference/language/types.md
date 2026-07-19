@@ -343,11 +343,17 @@ items.append("!")
 `Array<_, T>` is syntactic sugar for an existentially quantified type: it is equivalent to writing `exists N: Int . Array<N, T>`.
 Under this interpretation, the specific element count is part of the *value* rather than part of the type of the variable, so operations that change the element count (such as appending) are permitted.
 
-When an array literal appears in a context without a specific element-count constraint, the element count is inferred from the literal:
+When an array literal appears in a context without a specific element-count
+constraint, its element count is inferred from the literal. For a non-empty
+literal, the element type may likewise be inferred from the elements when no
+expected element type is available. An empty literal still determines that its
+count is zero, but it has no element from which to infer an element type and
+therefore requires that type from context:
 
 ```
 let pair = [10, 20]           // Array<2, Int>
 let empty: Array<_, Int> = [] // Array<_, Int>
+let missing = []              // error: no expected element type
 ```
 
 > Note:

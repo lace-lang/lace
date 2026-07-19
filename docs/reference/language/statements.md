@@ -7,16 +7,17 @@ This chapter describes the forms of statement syntax in Lace.
 Variable Bindings
 -----------------
 
-A `let` or `var` statement introduces one or more named storage locations, initialized from an expression:
+A `let` or `var` statement evaluates an initializer and applies a binding pattern to its value:
 
 ```
 let <binding-pattern> = <expression>
 var <binding-pattern> = <expression>
 ```
 
-Both forms allocate storage.
-A `let` binding produces a storage location that is read-only (immutable) after initialization.
-A `var` binding produces a storage location that is mutable---it may be read and written for the remainder of its scope.
+Each name introduced by the pattern denotes a storage location.
+A name introduced by `let` denotes storage that is read-only (immutable) after initialization.
+A name introduced by `var` denotes mutable storage---it may be read and written for the remainder of its scope.
+Pattern components that introduce no name, such as the wildcard `_`, allocate no storage.
 Inside a function body, `let` and `var` are statement forms rather than declaration forms.
 Most declaration forms are intentionally not allowed in statement contexts, so Lace code keeps helper functions, helper types, and other named declarations at module scope or in another explicit declaration context.
 
@@ -47,6 +48,17 @@ The wildcard pattern `_` may be used to ignore a component:
 ```
 let (_, second) = pair
 ```
+
+It may also be the complete pattern when the initializer should be evaluated and
+its result explicitly discarded:
+
+```
+let _ = compute_and_log()
+```
+
+This form introduces neither a binding nor a storage location. The initializer
+is still checked and evaluated. When the wildcard has no type ascription, it
+supplies no expected type, so the initializer must synthesize its own type.
 
 See the [Patterns](./patterns.md) chapter for the full grammar of binding patterns.
 
@@ -80,6 +92,9 @@ let _ = compute_and_log()
 ```
 
 This makes the intent to discard a value visible to both human readers and tooling.
+As with other wildcard bindings, an unannotated discard supplies no expected
+type to its initializer. A contextual expression that cannot synthesize a type
+therefore requires an annotation or another source of expected type.
 
 > Note:
 >

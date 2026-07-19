@@ -11,11 +11,16 @@ Each literal form in Lace is associated with an `interface` that defines how the
 Any type that conforms to the corresponding interface can be expressed using that literal syntax.
 For example, a user-defined `BigInt` type could conform to the integer-literal interface and then be initialized directly from an integer literal like `99999999999999999999`.
 
-When the type of a literal cannot be inferred from context, a *default type* is used.
-The default types are noted in the subsections below.
+An expected type constrains a literal when the surrounding context supplies
+one. Without that context, some literal forms use a *default type*, while
+composite literals may infer types from their contents or require context.
+The rules are noted in the subsections below.
 
 Lace does not support literal suffixes.
-There is no equivalent of C-style notation like `32u`, `1.0f`, or `42ull`; the type of a literal is always determined by type context or by the default.
+There is no equivalent of C-style notation like `32u`, `1.0f`, or `42ull`;
+the type of a literal is determined by expected context, information in the
+literal itself, or the form's documented default. A literal for which those
+sources provide insufficient information is an error.
 
 > Note:
 >
@@ -91,8 +96,22 @@ Dictionary literals use colon-separated key-value pairs:
 ["name": "Alice", "role": "Engineer"]
 ```
 
-An empty collection literal is written as `[]` for arrays or `[:]` for dictionaries; type context determines the element type.
-The default type for an array literal is `Array<N, T>` (where `N` is the element count of the literal and `T` is inferred from the contents) and for a dictionary literal is `Dictionary<K, V>`, where the key and value types are inferred from the literal contents.
+When no expected collection type is available, a non-empty array literal
+infers its element type from its elements, and a non-empty dictionary literal
+infers its key and value types from its entries. The resulting array type is
+`Array<N, T>`, where `N` is the literal's element count; the resulting
+dictionary type is `Dictionary<K, V>`.
+
+An empty collection literal is written as `[]` for an array or `[:]` for a
+dictionary. It contains no element or entry from which to infer `T`, or `K` and
+`V`, and those types have no context-free default. An empty collection literal
+therefore requires an expected collection type. If none is available, the
+compiler reports a missing-context error and suggests adding a type annotation:
+
+```
+let empty: Array<0, Int> = []
+let _ = [] // error: the empty array has no expected element type
+```
 
 ### Tuple Expressions
 

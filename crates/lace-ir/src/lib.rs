@@ -29,9 +29,9 @@ use lace_diagnostics::{
     format_diagnostic_display, Diagnostic, DiagnosticDisplay, DiagnosticFormatter, Label, Severity,
 };
 use lace_sema::{
-    BuiltinType, CheckedProgram, CheckedTypeTerm, HIRBlock, HIRDeclaration, HIRExpression,
-    HIRFunction, HIRIntegerLiteralExpression, HIRModule, HIRParameter, HIRReturnStatement,
-    HIRStatement, HIRStatementScrapReference, TypeData, TypeStore,
+    BuiltinType, CheckedProgram, CheckedTypeTerm, HIRBlock, HIRDeclaration, HIRDiscardStatement,
+    HIRExpression, HIRFunction, HIRIntegerLiteralExpression, HIRModule, HIRParameter,
+    HIRReturnStatement, HIRStatement, HIRStatementScrapReference, TypeData, TypeStore,
 };
 use lace_source::Span;
 
@@ -541,9 +541,10 @@ impl<'program> HIRToLIRLowerer<'program> {
         let return_type = self.lower_semantic_type(function.return_type(), function.name_span())?;
         let mut entry_block = EntryBlockBuilder::new(function.body().span());
 
-        // The statement subset has no branches or local bindings, so every
-        // checked body contributes to one `entry` block. Scrap references are
-        // transparent here: they supply checked statements, not runtime edges.
+        // The statement subset has no branches or storage-producing local
+        // bindings, so every checked body contributes to one `entry` block.
+        // Discards sequence initializer evaluation without naming its result;
+        // scrap references supply checked statements rather than runtime edges.
         //
         entry_block.extend_from_hir_block(function.body(), self);
 
@@ -654,11 +655,28 @@ impl EntryBlockBuilder {
         lowerer: &mut HIRToLIRLowerer<'_>,
     ) {
         match statement {
+            HIRStatement::Discard(statement) => self.lower_discard_statement(statement, lowerer),
             HIRStatement::Return(statement) => self.lower_return_statement(statement, lowerer),
             HIRStatement::ScrapReference(statement) => {
                 self.lower_statement_scrap_reference(statement, lowerer);
             }
         }
+    }
+
+    fn lower_discard_statement(
+        &mut self,
+        statement: &HIRDiscardStatement,
+        lowerer: &mut HIRToLIRLowerer<'_>,
+    ) {
+        if !self.require_open_terminator(statement.span(), lowerer) {
+            return;
+        }
+
+        // Semantic analysis has already selected the initializer's meaning and
+        // type. Lowering preserves its evaluation, including future side
+        // effects, and discards only the resulting value ID. A separate LIR
+        // discard instruction would add no runtime operation or checked fact.
+        let _ = self.lower_expression(statement.initializer(), lowerer);
     }
 
     fn lower_return_statement(

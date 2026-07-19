@@ -594,6 +594,8 @@ impl ParsedScrapDefinitionBody {
 /// A statement syntax node.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StatementSyntax {
+    /// A `let _ = expression` discard binding.
+    DiscardBinding(DiscardBindingStatementSyntax),
     /// A `return` statement.
     Return(ReturnStatementSyntax),
     /// A statement-position literate scrap reference.
@@ -604,6 +606,7 @@ impl StatementSyntax {
     /// Returns the source span covered by this statement.
     pub fn span(&self) -> Span {
         match self {
+            StatementSyntax::DiscardBinding(statement) => statement.span(),
             StatementSyntax::Return(statement) => statement.span(),
             StatementSyntax::ScrapReference(statement) => statement.span(),
         }
@@ -631,6 +634,53 @@ impl ScrapReferenceSyntax {
     /// Returns the source span covered by this scrap reference.
     pub fn span(&self) -> Span {
         self.token.span()
+    }
+}
+
+/// Concrete syntax for a `let _ = expression` discard binding.
+///
+/// The wildcard is retained as a token rather than generalized into a binding
+/// pattern that would imply support for named or destructuring locals. The
+/// initializer nevertheless uses the ordinary expression grammar.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DiscardBindingStatementSyntax {
+    span: Span,
+    let_token: SyntaxToken,
+    wildcard: SyntaxToken,
+    equals: SyntaxToken,
+    initializer: ExpressionSyntax,
+    terminator: StatementTerminatorSyntax,
+}
+
+impl DiscardBindingStatementSyntax {
+    /// Returns the source span covered by this discard binding.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the `let` introducer token.
+    pub fn let_token(&self) -> &SyntaxToken {
+        &self.let_token
+    }
+
+    /// Returns the `_` wildcard token.
+    pub fn wildcard(&self) -> &SyntaxToken {
+        &self.wildcard
+    }
+
+    /// Returns the `=` token separating the wildcard and initializer.
+    pub fn equals(&self) -> &SyntaxToken {
+        &self.equals
+    }
+
+    /// Returns the ordinary expression whose value is explicitly discarded.
+    pub fn initializer(&self) -> &ExpressionSyntax {
+        &self.initializer
+    }
+
+    /// Returns how the statement was terminated.
+    pub fn terminator(&self) -> &StatementTerminatorSyntax {
+        &self.terminator
     }
 }
 
@@ -712,6 +762,8 @@ impl StatementTerminatorSyntax {
 /// An expression syntax node.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExpressionSyntax {
+    /// An empty array literal expression.
+    EmptyArrayLiteral(Box<EmptyArrayLiteralExpressionSyntax>),
     /// An integer literal expression.
     IntegerLiteral(LiteralExpressionSyntax),
     /// A string literal expression.
@@ -732,6 +784,7 @@ impl ExpressionSyntax {
     /// Returns the source span covered by this expression.
     pub fn span(&self) -> Span {
         match self {
+            ExpressionSyntax::EmptyArrayLiteral(expression) => expression.span(),
             ExpressionSyntax::IntegerLiteral(expression)
             | ExpressionSyntax::StringLiteral(expression) => expression.span(),
             ExpressionSyntax::Identifier(expression) => expression.span(),
@@ -740,6 +793,35 @@ impl ExpressionSyntax {
             ExpressionSyntax::MemberAccess(expression) => expression.span(),
             ExpressionSyntax::InfixOperatorSequence(expression) => expression.span(),
         }
+    }
+}
+
+/// Concrete syntax for the empty array literal `[]`.
+///
+/// The two delimiter tokens remain distinct so diagnostics and source tools
+/// retain their exact spelling and spans. Non-empty arrays and dictionaries do
+/// not yet have CST representations.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmptyArrayLiteralExpressionSyntax {
+    span: Span,
+    left_bracket: SyntaxToken,
+    right_bracket: SyntaxToken,
+}
+
+impl EmptyArrayLiteralExpressionSyntax {
+    /// Returns the source span from the opening through the closing bracket.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the opening `[` token.
+    pub fn left_bracket(&self) -> &SyntaxToken {
+        &self.left_bracket
+    }
+
+    /// Returns the closing `]` token.
+    pub fn right_bracket(&self) -> &SyntaxToken {
+        &self.right_bracket
     }
 }
 
@@ -1135,6 +1217,7 @@ enum SyntaxCategory {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SyntaxConstruct {
     AliasDeclaration,
+    DiscardBindingStatement,
     FunctionDeclaration,
     ReturnStatement,
 }
@@ -1159,7 +1242,9 @@ impl SyntaxConstruct {
             SyntaxConstruct::AliasDeclaration | SyntaxConstruct::FunctionDeclaration => {
                 SyntaxCategory::Declaration
             }
-            SyntaxConstruct::ReturnStatement => SyntaxCategory::Statement,
+            SyntaxConstruct::DiscardBindingStatement | SyntaxConstruct::ReturnStatement => {
+                SyntaxCategory::Statement
+            }
         }
     }
 }
@@ -1177,6 +1262,7 @@ impl SyntaxRegistry {
 
         registry.register("alias", SyntaxConstruct::AliasDeclaration);
         registry.register("func", SyntaxConstruct::FunctionDeclaration);
+        registry.register("let", SyntaxConstruct::DiscardBindingStatement);
         registry.register("return", SyntaxConstruct::ReturnStatement);
 
         registry
@@ -1284,7 +1370,9 @@ impl<'code> Parser<'code> {
                 .parse_function_declaration()
                 .map(Box::new)
                 .map(DeclarationSyntax::Function),
-            SyntaxConstruct::ReturnStatement => unreachable!("return is not a declaration"),
+            SyntaxConstruct::DiscardBindingStatement | SyntaxConstruct::ReturnStatement => {
+                unreachable!("statements are not declarations")
+            }
         }
     }
 
@@ -1538,6 +1626,9 @@ impl<'code> Parser<'code> {
         };
 
         match construct {
+            SyntaxConstruct::DiscardBindingStatement => self
+                .parse_discard_binding_statement()
+                .map(StatementSyntax::DiscardBinding),
             SyntaxConstruct::ReturnStatement => {
                 self.parse_return_statement().map(StatementSyntax::Return)
             }
@@ -1545,6 +1636,36 @@ impl<'code> Parser<'code> {
                 unreachable!("declarations are not statements")
             }
         }
+    }
+
+    fn parse_discard_binding_statement(
+        &mut self,
+    ) -> Result<DiscardBindingStatementSyntax, ParseError> {
+        let let_token = self.expect_token_kind(TokenKind::Identifier, "`let`")?;
+        if self.current_token_kind() != Some(&TokenKind::Wildcard) {
+            return Err(self.error_at_current(
+                "expected a wildcard discard binding",
+                "the prototype currently supports only `_` after `let`; named local bindings are not implemented yet",
+            ));
+        }
+        let wildcard = self.consume_current_token()?;
+        let equals = self.expect_token_kind(TokenKind::Equals, "`=` after wildcard")?;
+        let initializer = self.parse_expression()?;
+        let terminator = self.parse_statement_terminator()?;
+        let end_span = match &terminator {
+            StatementTerminatorSyntax::Semicolon(semicolon) => semicolon.span(),
+            StatementTerminatorSyntax::Implicit => initializer.span(),
+        };
+        let span = span_between(let_token.span(), end_span);
+
+        Ok(DiscardBindingStatementSyntax {
+            span,
+            let_token,
+            wildcard,
+            equals,
+            initializer,
+            terminator,
+        })
     }
 
     fn parse_scrap_reference_statement(
@@ -1683,6 +1804,10 @@ impl<'code> Parser<'code> {
                     token,
                 }))
             }
+            Some(TokenKind::LeftBracket) => self
+                .parse_empty_array_literal_expression()
+                .map(Box::new)
+                .map(ExpressionSyntax::EmptyArrayLiteral),
             Some(TokenKind::Identifier) => {
                 let name = self.consume_current_token()?;
                 Ok(ExpressionSyntax::Identifier(IdentifierExpressionSyntax {
@@ -1694,6 +1819,27 @@ impl<'code> Parser<'code> {
                 "this token cannot start an expression",
             )),
         }
+    }
+
+    fn parse_empty_array_literal_expression(
+        &mut self,
+    ) -> Result<EmptyArrayLiteralExpressionSyntax, ParseError> {
+        let left_bracket =
+            self.expect_token_kind(TokenKind::LeftBracket, "opening array bracket")?;
+        if self.current_token_kind() != Some(&TokenKind::RightBracket) {
+            return Err(self.error_at_current(
+                "expected an empty array literal",
+                "the prototype currently supports only `[]`; non-empty array and dictionary literals are not implemented yet",
+            ));
+        }
+        let right_bracket = self.consume_current_token()?;
+        let span = span_between(left_bracket.span(), right_bracket.span());
+
+        Ok(EmptyArrayLiteralExpressionSyntax {
+            span,
+            left_bracket,
+            right_bracket,
+        })
     }
 
     fn parse_call_expression(
@@ -2609,6 +2755,30 @@ mod tests {
         assert_eq!(
             diagnostic.primary().message(),
             "this token cannot start an expression"
+        );
+    }
+
+    #[test]
+    fn rejects_named_local_bindings_at_the_discard_pattern_boundary() {
+        let error = parse_source("func main() { let value = 0\n}\n").unwrap_err();
+        let diagnostic = error.diagnostic();
+
+        assert_eq!(diagnostic.message(), "expected a wildcard discard binding");
+        assert_eq!(
+            diagnostic.primary().message(),
+            "the prototype currently supports only `_` after `let`; named local bindings are not implemented yet"
+        );
+    }
+
+    #[test]
+    fn rejects_non_empty_arrays_at_the_empty_literal_boundary() {
+        let error = parse_source("func main() { let _ = [1]\n}\n").unwrap_err();
+        let diagnostic = error.diagnostic();
+
+        assert_eq!(diagnostic.message(), "expected an empty array literal");
+        assert_eq!(
+            diagnostic.primary().message(),
+            "the prototype currently supports only `[]`; non-empty array and dictionary literals are not implemented yet"
         );
     }
 

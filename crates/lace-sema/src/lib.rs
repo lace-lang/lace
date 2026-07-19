@@ -49,11 +49,12 @@ use std::fmt::{self, Write};
 use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_source::Span;
 use lace_syntax::{
-    AliasDeclarationSyntax, BlockSyntax, CallExpressionSyntax, DeclarationSyntax, ExpressionSyntax,
-    FunctionDeclarationSyntax, GenericApplicationExpressionSyntax, GenericParameterSyntax,
-    IdentifierExpressionSyntax, InfixOperatorSequenceExpressionSyntax, ModuleSyntax,
-    ParsedDeclarationScrapReference, ParsedStatementScrapReference, ReturnStatementSyntax,
-    ScrapReferenceStatementSyntax, ScrapReferenceSyntax, StatementSequenceSyntax, StatementSyntax,
+    AliasDeclarationSyntax, BlockSyntax, CallExpressionSyntax, DeclarationSyntax,
+    DiscardBindingStatementSyntax, ExpressionSyntax, FunctionDeclarationSyntax,
+    GenericApplicationExpressionSyntax, GenericParameterSyntax, IdentifierExpressionSyntax,
+    InfixOperatorSequenceExpressionSyntax, ModuleSyntax, ParsedDeclarationScrapReference,
+    ParsedStatementScrapReference, ReturnStatementSyntax, ScrapReferenceStatementSyntax,
+    ScrapReferenceSyntax, StatementSequenceSyntax, StatementSyntax,
 };
 
 /// Checks one parsed module and returns HIR with its declaration-identity owner.
@@ -465,6 +466,8 @@ impl HIRBlock {
 /// HIR for a checked statement.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HIRStatement {
+    /// An initializer evaluated before its value is explicitly discarded.
+    Discard(HIRDiscardStatement),
     /// A return statement checked against the surrounding function result type.
     Return(HIRReturnStatement),
     /// A statement-position scrap reference with checked definition bodies.
@@ -475,9 +478,33 @@ impl HIRStatement {
     /// Returns the source span covered by this statement.
     pub fn span(&self) -> Span {
         match self {
+            HIRStatement::Discard(statement) => statement.span(),
             HIRStatement::Return(statement) => statement.span(),
             HIRStatement::ScrapReference(statement) => statement.span(),
         }
+    }
+}
+
+/// HIR for a checked `let _ = initializer` statement.
+///
+/// The dedicated statement records the programmer's intent to evaluate and
+/// discard a value. Its initializer is already complete checked HIR: later
+/// phases consume that meaning and must not infer it again from source syntax.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HIRDiscardStatement {
+    span: Span,
+    initializer: HIRExpression,
+}
+
+impl HIRDiscardStatement {
+    /// Returns the source span covered by this discard binding.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the fully checked expression evaluated before its value is discarded.
+    pub fn initializer(&self) -> &HIRExpression {
+        &self.initializer
     }
 }
 
@@ -2253,6 +2280,10 @@ impl<'syntax> SemanticChecker<'syntax> {
         expression: &ExpressionSyntax,
     ) -> CheckedTypeTerm {
         let (message, label) = match expression {
+            ExpressionSyntax::EmptyArrayLiteral(_) => (
+                "empty array literals in type annotations are not implemented yet",
+                "the syntax is valid, but this collection literal does not denote a type here",
+            ),
             ExpressionSyntax::IntegerLiteral(_) => (
                 "expected a type, found an integer literal",
                 "this concrete value does not denote a type",
@@ -2435,6 +2466,9 @@ impl<'syntax> SemanticChecker<'syntax> {
         environment: &FunctionBodyEnvironment<'_>,
     ) -> Option<HIRStatement> {
         match statement {
+            StatementSyntax::DiscardBinding(statement) => Some(HIRStatement::Discard(
+                self.check_discard_statement(statement, environment),
+            )),
             StatementSyntax::Return(statement) => Some(HIRStatement::Return(
                 self.check_return_statement(statement, return_type, environment),
             )),
@@ -2446,6 +2480,26 @@ impl<'syntax> SemanticChecker<'syntax> {
                     environment,
                 )
                 .map(HIRStatement::ScrapReference),
+        }
+    }
+
+    /// Checks the initializer of an explicit wildcard discard without context.
+    ///
+    /// A discard communicates what to do with the resulting value, but it says
+    /// nothing about that value's type. The initializer must therefore cross
+    /// the ordinary precheck/synthesis boundary before HIR records the
+    /// statement. In particular, deferred syntax can never leak to lowering.
+    fn check_discard_statement(
+        &mut self,
+        statement: &DiscardBindingStatementSyntax,
+        environment: &FunctionBodyEnvironment<'_>,
+    ) -> HIRDiscardStatement {
+        let initializer = self.precheck_expression(statement.initializer(), environment);
+        let initializer = self.synthesize_expression(initializer);
+
+        HIRDiscardStatement {
+            span: statement.span(),
+            initializer,
         }
     }
 
@@ -2900,6 +2954,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 self.pre_check_compile_time_infix_sequence(sequence, environment)
             }
             ExpressionSyntax::StringLiteral(_)
+            | ExpressionSyntax::EmptyArrayLiteral(_)
             | ExpressionSyntax::Call(_)
             | ExpressionSyntax::GenericApplication(_)
             | ExpressionSyntax::MemberAccess(_) => {
@@ -3430,9 +3485,15 @@ impl<'program> HIRTreeDumper<'program> {
 
     fn dump_statement(&mut self, statement: &HIRStatement) {
         match statement {
+            HIRStatement::Discard(statement) => self.dump_discard_statement(statement),
             HIRStatement::Return(statement) => self.dump_return_statement(statement),
             HIRStatement::ScrapReference(statement) => self.dump_scrap_reference(statement),
         }
+    }
+
+    fn dump_discard_statement(&mut self, statement: &HIRDiscardStatement) {
+        self.line("discard");
+        self.indented(|dumper| dumper.dump_expression(statement.initializer()));
     }
 
     fn dump_return_statement(&mut self, statement: &HIRReturnStatement) {
