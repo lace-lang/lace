@@ -36,9 +36,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use lace_diagnostics::Diagnostic;
 use lace_source::Span;
 
+use crate::compile_time::CheckedTypeNormalizationError;
 use crate::{
-    CheckedTypeTerm, CompileTimeIntrinsic, CompileTimeTerm, TrueSubtypeRelation,
-    TypeConvertibilityClassification, TypeConvertibilityWitness, TypeID, TypeStore, TypeStoreError,
+    CheckedTypeTerm, CompileTimeIntrinsic, CompileTimeNormalizer, CompileTimeTerm, DeclContentKind,
+    DeclRef, DeclarationIndex, GenericParameterSignature, NormalizationEnvironment,
+    TrueSubtypeRelation, TypeConvertibilityClassification, TypeConvertibilityWitness, TypeID,
+    TypeStore, TypeStoreError,
 };
 
 use self::solving::{BoundContradiction, ExistentialBounds};
@@ -510,6 +513,20 @@ impl InferenceWorldState {
 
         Ok(self.allocate_term(SolverTerm {
             kind: SolverTermKind::Ground(term),
+            checked_type,
+        }))
+    }
+
+    /// Imports a rigid parameter whose checked signature proves its value type.
+    fn ground_rigid_parameter(
+        &mut self,
+        types: &TypeStore,
+        declaration: DeclRef,
+        checked_type: CheckedTypeTerm,
+    ) -> Result<SolverTermID, SolverError> {
+        let checked_type = self.ground_type(types, checked_type)?;
+        Ok(self.allocate_term(SolverTerm {
+            kind: SolverTermKind::Ground(CompileTimeTerm::RigidParameter(declaration)),
             checked_type,
         }))
     }
@@ -1652,6 +1669,26 @@ pub(super) struct CandidateInferenceTerm(SolverTermID);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct CandidateInferenceTypeTerm(SolverTypeTerm);
 
+/// One checked type imported under a candidate-local telescope overlay.
+#[derive(Clone, Copy)]
+pub(super) struct CandidateImportedTypeValue {
+    pub(super) term: CandidateInferenceTerm,
+    pub(super) flexible: bool,
+}
+
+/// Why a checked type could not cross into a candidate solver world.
+#[derive(Debug)]
+pub(super) enum CandidateTypeImportFailure {
+    /// The current façade cannot structurally import this normal-form shape.
+    Unsupported,
+    /// Earlier recovery poisoned the checked type.
+    Poisoned,
+    /// Normalization rejected foreign, unknown, or malformed durable identity.
+    Normalization(Box<CheckedTypeNormalizationError>),
+    /// The solver rejected a foreign, unknown, or ill-typed candidate handle.
+    Solver(Box<SolverError>),
+}
+
 /// Result of adding one speculative requirement to a candidate world.
 pub(super) enum CandidateConstraintOutcome {
     /// The requirement is proved or has installed an isolated obligation.
@@ -1661,6 +1698,18 @@ pub(super) enum CandidateConstraintOutcome {
     /// The current solver vocabulary cannot express a decisive requirement.
     Indeterminate,
     /// Recovery knowledge prevents this requirement from carrying meaning.
+    Poisoned,
+}
+
+/// Whether one candidate-owned term was constructed with its required type.
+///
+/// This is a representation check, not a relation request: an API boundary
+/// must not add constraints merely to make an ill-typed semantic request look
+/// well formed. Flexible and dependent expected types are nevertheless
+/// supported because both sides retain their exact child-world identities.
+pub(super) enum CandidateTermTypeValidation {
+    Matches,
+    Mismatch,
     Poisoned,
 }
 
@@ -1735,6 +1784,144 @@ pub(super) enum CandidateTypeConvertibility {
 }
 
 impl CandidateInferenceWorld {
+    /// Maps one immediate-parent term into this isolated candidate owner.
+    ///
+    /// The child snapshot already contains every term that was visible when the
+    /// candidate forked. This proof-bearing projection preserves the term's
+    /// arena position while changing only its solver owner, so constraints can
+    /// flow back to inherited variables through the eventual transaction.
+    pub(super) fn import_parent_term(
+        &self,
+        term: InferenceTerm,
+    ) -> Result<CandidateInferenceTerm, SolverError> {
+        self.child.parent_term(term.0).map(CandidateInferenceTerm)
+    }
+
+    /// Checks the recorded type of a term against one expected type value.
+    ///
+    /// The expected term may be an earlier argument in a dependent telescope.
+    /// Projecting it in this exact child makes that dependency explicit while
+    /// keeping the parent world immutable. Different solver type identities
+    /// are a malformed request; this operation intentionally does not install
+    /// an equality constraint to repair one.
+    pub(super) fn validate_term_type(
+        &self,
+        types: &TypeStore,
+        term: CandidateInferenceTerm,
+        expected_type: CandidateInferenceTerm,
+    ) -> Result<CandidateTermTypeValidation, SolverError> {
+        let actual = self.child.checked_type(term.0)?;
+        let expected = self.child.project_type_term(types, expected_type.0)?;
+        if matches!(actual, SolverTypeTerm::Poisoned)
+            || matches!(expected, SolverTypeTerm::Poisoned)
+        {
+            Ok(CandidateTermTypeValidation::Poisoned)
+        } else if actual == expected {
+            Ok(CandidateTermTypeValidation::Matches)
+        } else {
+            Ok(CandidateTermTypeValidation::Mismatch)
+        }
+    }
+
+    /// Imports a rigid value using its immutable generic-signature proof.
+    ///
+    /// General rigid values cannot prove their type through [`TypeStore`]
+    /// alone. The declaration inventory proves that the requested reference is
+    /// the parameter described by `signature`, while the signature supplies
+    /// the checked value type established during telescope checking.
+    pub(super) fn import_rigid_parameter(
+        &mut self,
+        types: &TypeStore,
+        declarations: &DeclarationIndex,
+        declaration: DeclRef,
+        signature: GenericParameterSignature,
+    ) -> Result<CandidateInferenceTerm, SolverError> {
+        if !declarations.contains_reference(declaration)
+            || signature.declaration().content() != declaration.content()
+            || signature.binding()
+                != declarations
+                    .content(declaration.content())
+                    .filter(|content| {
+                        matches!(content.kind(), DeclContentKind::GenericParameter(_))
+                    })
+                    .map(|content| content.binding())
+                    .ok_or(SolverError::GroundTermRequiresProof)?
+        {
+            return Err(SolverError::GroundTermRequiresProof);
+        }
+
+        self.child
+            .ground_rigid_parameter(types, declaration, signature.declared_type())
+            .map(CandidateInferenceTerm)
+    }
+
+    /// Imports a checked type under an ordered candidate-telescope overlay.
+    ///
+    /// `overlay` pairs exact template or contextual parameter references with
+    /// the candidate terms introduced for earlier telescope slots. A direct
+    /// reference to one of those slots remains flexible; outer rigid and
+    /// concrete type values remain durable. Compound type structure is kept
+    /// outside this initial façade until its normal-form DAG can be imported
+    /// without erasing solver ownership.
+    pub(super) fn import_candidate_type_value(
+        &mut self,
+        types: &TypeStore,
+        normalizer: &CompileTimeNormalizer<'_>,
+        base_environment: &NormalizationEnvironment,
+        overlay: &[(DeclRef, CandidateInferenceTerm)],
+        checked_type: CheckedTypeTerm,
+    ) -> Result<CandidateImportedTypeValue, CandidateTypeImportFailure> {
+        let checked_type = normalizer
+            .normalize_checked_type(checked_type, base_environment)
+            .map_err(|source| match source {
+                CheckedTypeNormalizationError::UnsupportedNormalForm { .. } => {
+                    CandidateTypeImportFailure::Unsupported
+                }
+                source => CandidateTypeImportFailure::Normalization(Box::new(source)),
+            })?;
+        if checked_type.contains_error() {
+            return Err(CandidateTypeImportFailure::Poisoned);
+        }
+
+        if let CompileTimeTerm::RigidParameter(parameter) = checked_type.as_compile_time_term() {
+            if let Some((_, term)) = overlay
+                .iter()
+                .find(|(candidate, _)| *candidate == parameter)
+            {
+                self.validate_overlay_type_value(types, *term)?;
+                return Ok(CandidateImportedTypeValue {
+                    term: *term,
+                    flexible: true,
+                });
+            }
+        }
+        if matches!(
+            checked_type.as_compile_time_term(),
+            CompileTimeTerm::Compound(_)
+        ) {
+            return Err(CandidateTypeImportFailure::Unsupported);
+        }
+
+        let term = self
+            .import_type_value(types, checked_type)
+            .map_err(|source| CandidateTypeImportFailure::Solver(Box::new(source)))?;
+        Ok(CandidateImportedTypeValue {
+            term,
+            flexible: false,
+        })
+    }
+
+    /// Validates that one overlay handle is a type value in this exact child.
+    fn validate_overlay_type_value(
+        &self,
+        types: &TypeStore,
+        term: CandidateInferenceTerm,
+    ) -> Result<(), CandidateTypeImportFailure> {
+        self.project_type(types, term)
+            .map(|_| ())
+            .map_err(|source| CandidateTypeImportFailure::Solver(Box::new(source)))
+    }
+
     /// Imports one durable checked type as a candidate-local type value.
     pub(super) fn import_type_value(
         &mut self,
@@ -2298,6 +2485,29 @@ impl Solver {
         Ok(InferenceDraftOwner(active.owner))
     }
 
+    /// Validates one complete vector of terms at an open inference boundary.
+    ///
+    /// A relation provider must establish the semantic program, root, and term
+    /// ownership before it consults any semantic inventory. Otherwise an empty
+    /// or irrelevant inventory could turn a coherent foreign solver, a stale
+    /// root capability, or a foreign term into an apparently valid negative
+    /// relation answer. Performing the check as one boundary operation also
+    /// prevents candidate count from deciding how many inputs happen to
+    /// receive ownership validation.
+    pub(super) fn validate_open_terms(
+        &self,
+        types: &TypeStore,
+        active: &ActiveInferenceRoot,
+        terms: &[InferenceTerm],
+    ) -> Result<(), SolverError> {
+        self.validate_semantic_owner(types)?;
+        let world = self.open_world(active)?;
+        for term in terms {
+            world.checked_type(term.0)?;
+        }
+        Ok(())
+    }
+
     /// Imports one durable type value as a solver-local term.
     pub(super) fn import_type_value(
         &mut self,
@@ -2538,6 +2748,15 @@ impl Solver {
     ) -> Result<&InferenceWorldState, SolverError> {
         self.validate_active_capability(active)?;
         Ok(self.active_root.as_ref().expect("validated active root"))
+    }
+
+    /// Clones one open root for exact transactional-inertia assertions.
+    #[cfg(test)]
+    pub(super) fn snapshot_open_world(
+        &self,
+        active: &ActiveInferenceRoot,
+    ) -> Result<InferenceWorldState, SolverError> {
+        self.open_world(active).cloned()
     }
 
     /// Provides read access during the post-solve zonking window.
@@ -3029,11 +3248,13 @@ impl From<TypeStoreError> for SolverError {
 #[cfg(test)]
 mod tests {
     use lace_diagnostics::{Label, Severity};
+    use lace_literate::TokenRange;
     use lace_source::SourceManager;
 
     use super::*;
     use crate::{
-        CompileTimeIntrinsic, ConcreteValue, DeclContentID, DeclRef, SemanticProgramID,
+        check_module, CompileTimeIntrinsic, CompileTimeNormalizationError, CompileTimeTermStore,
+        ConcreteValue, DeclContentID, DeclRef, SemanticFact, SemanticProgramID, SemanticQuery,
         SubstitutionEnvironmentID, UniverseLevel,
     };
 
@@ -3064,6 +3285,133 @@ mod tests {
             .span(source, 0.into(), message.len().into())
             .expect("the diagnostic span is valid");
         Diagnostic::new(Severity::Error, message, Label::new(span, message))
+    }
+
+    #[test]
+    fn candidate_type_import_rejects_a_sibling_world_overlay_term() {
+        let checked = checked_program(
+            "interface Tagged<T: Type, N: T> {}\n\
+             implement<T: Type, N: T> Tagged<T, N> for Unit {}\n",
+        );
+        let [binding] = checked.declarations.implementation_bindings() else {
+            panic!("the fixture should retain one generic implementation")
+        };
+        let binding = checked
+            .declarations
+            .binding(*binding)
+            .expect("the generic implementation binding should remain indexed");
+        let generic = checked
+            .declarations
+            .reference_to_content(binding.outermost_content());
+        let record = checked
+            .semantic_database
+            .record(SemanticQuery::GenericSignature(generic))
+            .expect("Tagged should retain its checked telescope");
+        let SemanticFact::GenericSignature(signature) = record.fact() else {
+            panic!("the generic query should retain its matching fact")
+        };
+        let [type_parameter, value_parameter] = signature.parameters() else {
+            panic!("Tagged should retain T followed by dependent N")
+        };
+        let terms = CompileTimeTermStore::new();
+        let normalizer = checked.compile_time_normalizer(&terms);
+        let environment = normalizer
+            .environment_for(generic.substitutions())
+            .expect("the generic declaration should retain its base environment");
+        let mut solver = Solver::new(&checked.types);
+        let mut root = solver
+            .begin_inference_root(&checked.types, None, InferenceRootBoundary::Synthetic)
+            .expect("the ownership test should own one root");
+        let mut first = solver
+            .fork_candidate_world(&checked.types, &root)
+            .expect("the first sibling should fork");
+        let mut second = solver
+            .fork_candidate_world(&checked.types, &root)
+            .expect("the second sibling should fork from the unchanged root");
+        let first_term = first
+            .import_type_value(&checked.types, checked.types.int32())
+            .expect("Int32 should import into the first sibling");
+
+        let imported = second.import_candidate_type_value(
+            &checked.types,
+            &normalizer,
+            &environment,
+            &[(type_parameter.declaration(), first_term)],
+            value_parameter.declared_type(),
+        );
+        let Err(CandidateTypeImportFailure::Solver(source)) = &imported else {
+            panic!("a sibling overlay term should retain its solver ownership failure")
+        };
+        assert!(matches!(
+            source.as_ref(),
+            SolverError::ForeignSolverTerm { .. }
+        ));
+
+        drop(first);
+        drop(second);
+        solver
+            .abandon_inference_root(&mut root)
+            .expect("rejected sibling imports must leave their parent unchanged");
+    }
+
+    #[test]
+    fn candidate_type_import_preserves_a_foreign_semantic_owner_failure() {
+        let checked = checked_program("interface Marker {}\n");
+        let terms = CompileTimeTermStore::new();
+        let normalizer = checked.compile_time_normalizer(&terms);
+        let environment = normalizer.empty_environment();
+        let foreign_types = type_store();
+        let mut solver = Solver::new(&checked.types);
+        let mut root = solver
+            .begin_inference_root(&checked.types, None, InferenceRootBoundary::Synthetic)
+            .expect("the ownership test should own one root");
+        let mut candidate = solver
+            .fork_candidate_world(&checked.types, &root)
+            .expect("the candidate should fork from its parent");
+
+        let imported = candidate.import_candidate_type_value(
+            &checked.types,
+            &normalizer,
+            &environment,
+            &[],
+            foreign_types.int32(),
+        );
+        let Err(CandidateTypeImportFailure::Normalization(source)) = &imported else {
+            panic!("a foreign checked type should retain its normalization failure")
+        };
+        assert!(matches!(
+            source.as_ref(),
+            CheckedTypeNormalizationError::Normalization(
+                CompileTimeNormalizationError::ForeignType { .. }
+            )
+        ));
+        assert!(!matches!(
+            &imported,
+            Err(CandidateTypeImportFailure::Unsupported)
+        ));
+
+        drop(candidate);
+        solver
+            .abandon_inference_root(&mut root)
+            .expect("a foreign checked type must leave the parent unchanged");
+    }
+
+    fn checked_program(text: &str) -> crate::CheckedProgram {
+        let mut sources = SourceManager::new();
+        let source_id = sources.add_source("solver-candidate-import-test.lace", text);
+        let source = sources.source(source_id).expect("test source should exist");
+        let span = source
+            .span(0.into(), source.text().end_position())
+            .expect("the test source should form one span");
+        let lexed = lace_lex::lex_code_block(source, span).expect("test source should lex");
+        let chunks = lace_literate::chunk_code_block(&lexed);
+        let module_chunk = chunks
+            .module_chunk()
+            .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
+        let module = lace_syntax::parse_module_chunk(&lexed, module_chunk)
+            .expect("test source should parse");
+
+        check_module(&module).expect("candidate-import fixture should check")
     }
 
     #[test]
@@ -3645,7 +3993,10 @@ mod tests {
         let parent_before = solver.open_world(&root).unwrap().clone();
 
         let mut candidate = solver.fork_candidate_world(&types, &root).unwrap();
-        let child_outer = candidate.child.parent_term(outer_term).unwrap();
+        let child_outer = candidate
+            .import_parent_term(InferenceTerm(outer_term))
+            .unwrap()
+            .0;
         let (type_term, _) = candidate
             .child
             .ground_type_value(&types, types.type_classifier())

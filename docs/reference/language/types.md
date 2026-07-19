@@ -660,11 +660,13 @@ fully applied proposition represented schematically as
 `Collection<T, Element>`.
 
 An unnamed `implement Printable for Point` declaration introduces a conformance template that is eligible for automatic resolution.
-When checking a constraint, the compiler gathers the templates visible at that use site from a dedicated conformance inventory and must find a unique applicable template.
-Selecting and specializing that template yields the required witness; generic and conditional templates may therefore yield distinct witnesses for distinct applications.
+When checking a constraint, the compiler accumulates candidates from the dedicated conformance inventory of the use site's declaration scope and from the inventories of all its visible lexical ancestors.
+This accumulation is not ordinary name lookup: a candidate in a nearer scope neither shadows nor outranks a candidate in an outer scope.
+A generic conformance template is applicable only when matching its protocol-proposition pattern against the required proposition uniquely infers every generic parameter declared by the implementation.
+Selecting and specializing the unique applicable template yields the required witness; a generic template may therefore yield distinct witnesses for distinct applications.
 Implementation declarations have no ordinary lookup name, and a plain `implement Point` declaration does not enter the conformance inventory.
 Finding no applicable template leaves the constraint unsatisfied; finding more than one is an ambiguity.
-Neither source order nor a specificity preference manufactures a winner in the initial model.
+Overlap remains ambiguous even when the applicable templates come from different lexical scopes; neither source order, scope distance, nor a specificity preference manufactures a winner in the initial model.
 Named first-class witness declarations are deferred; if introduced, they are explicit-only by default rather than silently joining automatic resolution.
 
 Because an interface constructor or subject-awaiting specialization is not a

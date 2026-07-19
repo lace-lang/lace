@@ -287,22 +287,20 @@ impl ImplementationSignature {
 
 /// A parametrically checked map from requirements to satisfying declarations.
 ///
-/// The proposition may still contain rigid implementation parameters, so this
-/// map is a reusable conformance template rather than evidence for one concrete
-/// goal. Conformance selection can instantiate the pattern and its mapped
-/// declarations in one context without rechecking the implementation body.
+/// The proposition may still contain rigid implementation parameters, so this map is a reusable conformance template rather than evidence for one concrete goal.
+/// Conformance selection can instantiate the pattern and its mapped declarations in one context without rechecking the implementation body.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConformanceTemplate {
     declaration: DeclRef,
     proposition: ProtocolPropositionID,
-    requirement_implementations: Vec<RequirementImplementation>,
+    requirement_implementations: Vec<ConformanceTemplateMapping>,
 }
 
 impl ConformanceTemplate {
     pub(crate) fn new(
         declaration: DeclRef,
         proposition: ProtocolPropositionID,
-        requirement_implementations: Vec<RequirementImplementation>,
+        requirement_implementations: Vec<ConformanceTemplateMapping>,
     ) -> Self {
         Self {
             declaration,
@@ -322,9 +320,64 @@ impl ConformanceTemplate {
     }
 
     /// Returns mappings in protocol requirement order.
-    pub fn requirement_implementations(&self) -> &[RequirementImplementation] {
+    pub fn requirement_implementations(&self) -> &[ConformanceTemplateMapping] {
         &self.requirement_implementations
     }
+}
+
+/// One requirement-to-declaration entry in a parametric conformance template.
+///
+/// The enclosed [`RequirementImplementation`] records the same semantic pair that a concrete witness will eventually retain.
+/// Provenance belongs only to the template: it determines whether generic witness materialization applies the selected implementation frame or preserves the declaration's original lexical environment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConformanceTemplateMapping {
+    requirement_implementation: RequirementImplementation,
+    provenance: RequirementImplementationProvenance,
+}
+
+impl ConformanceTemplateMapping {
+    pub(crate) fn new(
+        requirement: DeclRef,
+        implementation: DeclRef,
+        provenance: RequirementImplementationProvenance,
+    ) -> Self {
+        Self {
+            requirement_implementation: RequirementImplementation::new(requirement, implementation),
+            provenance,
+        }
+    }
+
+    /// Returns the specialized protocol requirement being satisfied.
+    pub fn requirement(self) -> DeclRef {
+        self.requirement_implementation.requirement()
+    }
+
+    /// Returns the declaration selected to satisfy the requirement.
+    pub fn implementation(self) -> DeclRef {
+        self.requirement_implementation.implementation()
+    }
+
+    /// Returns how the satisfying declaration acquired its template context.
+    pub fn provenance(self) -> RequirementImplementationProvenance {
+        self.provenance
+    }
+}
+
+/// How a conformance template selected one requirement implementation.
+///
+/// This distinction does not affect whether the callable contract is exact; it records which declaration environment must be used later when the enclosing conformance implementation is specialized into a concrete witness.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RequirementImplementationProvenance {
+    /// The satisfying declaration is owned directly by the implementation body and therefore inherits the implementation's selected generic frame.
+    DirectMember,
+    /// The satisfying declaration came from ordinary lookup outside the body and retains the substitution environment already present on its `DeclRef`.
+    LexicalFallback,
+}
+
+#[derive(Clone, Copy)]
+struct SelectedRequirementImplementation {
+    declaration: DeclRef,
+    provenance: RequirementImplementationProvenance,
 }
 
 /// Healthy callable contracts found at one requirement-selection tier.
@@ -1340,11 +1393,12 @@ impl<'syntax> SemanticChecker<'syntax> {
         // conformance evidence.
         let mut mappings = Vec::with_capacity(protocol.requirements().len());
         for requirement in protocol.requirements() {
-            let implementation =
+            let selected =
                 self.select_requirement_implementation(inference_root, indexed, requirement)?;
-            mappings.push(RequirementImplementation::new(
+            mappings.push(ConformanceTemplateMapping::new(
                 requirement.contract().exposed_declaration(),
-                implementation,
+                selected.declaration,
+                selected.provenance,
             ));
         }
 
@@ -1370,7 +1424,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         inference_root: &ActiveInferenceRoot,
         implementation: crate::IndexedImplementation<'syntax>,
         requirement: &ProtocolRequirementSignature,
-    ) -> Option<DeclRef> {
+    ) -> Option<SelectedRequirementImplementation> {
         let name = self
             .declarations
             .binding_for_reference(requirement.contract().exposed_declaration())
@@ -1390,7 +1444,14 @@ impl<'syntax> SemanticChecker<'syntax> {
         );
         let direct_exact = self.exact_requirement_matches(&direct, &expected);
         match direct_exact.as_slice() {
-            [selected] => return self.validate_requirement_body(inference_root, *selected),
+            [selected] => {
+                return self
+                    .validate_requirement_body(inference_root, *selected)
+                    .map(|declaration| SelectedRequirementImplementation {
+                        declaration,
+                        provenance: RequirementImplementationProvenance::DirectMember,
+                    });
+            }
             [_, _, ..] => {
                 self.diagnose_ambiguous_requirement(
                     inference_root,
@@ -1415,7 +1476,12 @@ impl<'syntax> SemanticChecker<'syntax> {
         );
         let visible_exact = self.exact_requirement_matches(&visible, &expected);
         match visible_exact.as_slice() {
-            [selected] => self.validate_requirement_body(inference_root, *selected),
+            [selected] => self
+                .validate_requirement_body(inference_root, *selected)
+                .map(|declaration| SelectedRequirementImplementation {
+                    declaration,
+                    provenance: RequirementImplementationProvenance::LexicalFallback,
+                }),
             [_, _, ..] => {
                 self.diagnose_ambiguous_requirement(
                     inference_root,

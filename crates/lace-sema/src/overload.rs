@@ -37,17 +37,17 @@ use super::{
     compile_time::CompileTimeNormalizer,
     elaboration::{CoercionPreparation, PrecheckedExpression, PreparedCoercion},
     solver::{
-        ActiveInferenceRoot, CandidateConstraintOutcome, CandidateInferenceClosure,
-        CandidateInferenceTerm, CandidateInferenceTransaction, CandidateInferenceWorld,
-        CandidateLocalInferenceClosure, GroundCandidateInferenceWorld, InferenceOrigin,
-        SolutionPreference,
+        ActiveInferenceRoot, CandidateConstraintOutcome, CandidateImportedTypeValue,
+        CandidateInferenceClosure, CandidateInferenceTransaction, CandidateInferenceWorld,
+        CandidateLocalInferenceClosure, CandidateTypeImportFailure, GroundCandidateInferenceWorld,
+        InferenceOrigin, SolutionPreference,
     },
     specialization::{
         GenericSpecializationError, PreparedCallableSpecialization, SpecializationArgument,
     },
-    CallableSignature, CheckedTypeTerm, CompileTimeTerm, DeclContent, DeclContentKind, DeclRef,
-    GenericSignature, HIRCallExpression, HIRErrorExpression, HIRExpression, LookupCandidate,
-    NormalizationEnvironment, SemanticChecker, TypeConvertibilityWitness,
+    CallableSignature, CheckedTypeTerm, DeclContent, DeclContentKind, DeclRef, GenericSignature,
+    HIRCallExpression, HIRErrorExpression, HIRExpression, LookupCandidate, SemanticChecker,
+    TypeConvertibilityWitness,
 };
 
 /// A same-named declaration set preserved until contextual checking selects it.
@@ -383,16 +383,9 @@ enum PreparedCallee {
     Generic(Box<PreparedCallableSpecialization>),
 }
 
-/// One callable type before a candidate-local telescope has been solved.
-#[derive(Clone, Copy)]
-struct CandidateCallableType {
-    term: CandidateInferenceTerm,
-    flexible: bool,
-}
-
 struct CandidateCallablePattern {
-    parameter_types: Box<[CandidateCallableType]>,
-    return_type: CandidateCallableType,
+    parameter_types: Box<[CandidateImportedTypeValue]>,
+    return_type: CandidateImportedTypeValue,
 }
 
 enum InferredGenericPreparation {
@@ -402,11 +395,6 @@ enum InferredGenericPreparation {
     },
     Refuted(CandidateRejectionReason),
     Indeterminate,
-    Poisoned,
-}
-
-enum CandidateTypeImportFailure {
-    Unsupported,
     Poisoned,
 }
 
@@ -911,8 +899,8 @@ impl<'syntax> SemanticChecker<'syntax> {
         // earlier template or contextual parameter reference, but never a
         // later one.
         for parameter in generic_signature.parameters().iter().copied() {
-            let declared_type = match self.import_candidate_callable_type(
-                &mut candidate,
+            let declared_type = match candidate.import_candidate_type_value(
+                &self.types,
                 &normalizer,
                 &base_environment,
                 &overlay,
@@ -932,6 +920,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                     self.close_unselected_candidate(candidate);
                     return InferredGenericPreparation::Poisoned;
                 }
+                Err(
+                    error @ (CandidateTypeImportFailure::Normalization(_)
+                    | CandidateTypeImportFailure::Solver(_)),
+                ) => panic!("candidate telescope type import violated ownership: {error:?}"),
             };
             let declared_type = candidate
                 .project_type(&self.types, declared_type.term)
@@ -957,8 +949,8 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         let mut parameter_types = Vec::with_capacity(callable_signature.parameter_types().len());
         for parameter_type in callable_signature.parameter_types().iter().copied() {
-            match self.import_candidate_callable_type(
-                &mut candidate,
+            match candidate.import_candidate_type_value(
+                &self.types,
                 &normalizer,
                 &base_environment,
                 &overlay,
@@ -978,10 +970,14 @@ impl<'syntax> SemanticChecker<'syntax> {
                     self.close_unselected_candidate(candidate);
                     return InferredGenericPreparation::Poisoned;
                 }
+                Err(
+                    error @ (CandidateTypeImportFailure::Normalization(_)
+                    | CandidateTypeImportFailure::Solver(_)),
+                ) => panic!("candidate parameter type import violated ownership: {error:?}"),
             }
         }
-        let return_type = match self.import_candidate_callable_type(
-            &mut candidate,
+        let return_type = match candidate.import_candidate_type_value(
+            &self.types,
             &normalizer,
             &base_environment,
             &overlay,
@@ -1000,6 +996,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                 self.close_unselected_candidate(candidate);
                 return InferredGenericPreparation::Poisoned;
             }
+            Err(
+                error @ (CandidateTypeImportFailure::Normalization(_)
+                | CandidateTypeImportFailure::Solver(_)),
+            ) => panic!("candidate result type import violated ownership: {error:?}"),
         };
         let pattern = CandidateCallablePattern {
             parameter_types: parameter_types.into_boxed_slice(),
@@ -1145,55 +1145,6 @@ impl<'syntax> SemanticChecker<'syntax> {
             world: Box::new(GroundCandidateInferenceWorld::solved(world)),
             specialization,
         }
-    }
-
-    /// Imports one callable type after substituting the candidate's outer frame.
-    ///
-    /// The current source type model has atomic builtins and rigid parameter
-    /// types. A direct reference to this telescope becomes flexible; an outer
-    /// rigid parameter remains durable ground knowledge. Compound checked types
-    /// are rejected as an unsupported inference capability until their term DAG
-    /// can be imported structurally—never guessed or unwrapped with a panic.
-    fn import_candidate_callable_type(
-        &self,
-        candidate: &mut CandidateInferenceWorld,
-        normalizer: &CompileTimeNormalizer<'_>,
-        base_environment: &NormalizationEnvironment,
-        overlay: &[(DeclRef, CandidateInferenceTerm)],
-        checked_type: CheckedTypeTerm,
-    ) -> Result<CandidateCallableType, CandidateTypeImportFailure> {
-        let checked_type = normalizer
-            .normalize_checked_type(checked_type, base_environment)
-            .map_err(|_| CandidateTypeImportFailure::Unsupported)?;
-        if checked_type.contains_error() {
-            return Err(CandidateTypeImportFailure::Poisoned);
-        }
-
-        if let CompileTimeTerm::RigidParameter(parameter) = checked_type.as_compile_time_term() {
-            if let Some((_, term)) = overlay
-                .iter()
-                .find(|(candidate, _)| *candidate == parameter)
-            {
-                return Ok(CandidateCallableType {
-                    term: *term,
-                    flexible: true,
-                });
-            }
-        }
-        if matches!(
-            checked_type.as_compile_time_term(),
-            CompileTimeTerm::Compound(_)
-        ) {
-            return Err(CandidateTypeImportFailure::Unsupported);
-        }
-
-        let term = candidate
-            .import_type_value(&self.types, checked_type)
-            .expect("a normalized checked type belongs to this semantic program");
-        Ok(CandidateCallableType {
-            term,
-            flexible: false,
-        })
     }
 
     /// Closes a candidate scope whose policy outcome is already known.

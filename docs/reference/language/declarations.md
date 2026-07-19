@@ -574,6 +574,8 @@ Together they determine one fully applied protocol proposition.
 The unnamed `implement` declaration introduces a conformance template eligible for automatic resolution.
 Selecting an applicable template produces a conformance witness of the proposition.
 Conformance implementations are collected in a dedicated inventory associated with their containing declaration scope; ordinary name lookup does not discover them.
+Automatic resolution accumulates candidates from the use site's declaration scope and every visible lexical ancestor rather than stopping at the nearest non-empty inventory.
+A candidate from a nearer scope neither shadows nor outranks an applicable candidate from an outer scope, so overlap across those scopes is ambiguous.
 A plain implementation does not enter this inventory because it establishes no conformance.
 
 As in `interface` declarations, a `this` parameter inside an `implement` block may elide its type annotation.

@@ -4,6 +4,7 @@
 )]
 
 mod compile_time;
+mod conformance_resolution;
 mod convertibility;
 mod declarations;
 mod elaboration;
@@ -27,6 +28,10 @@ pub use compile_time::{
     CompoundCompileTimeTermID, ConcreteRecovery, ConcreteValue, DefinitionalEquality,
     NeutralCompileTimeTerm, NormalizationEnvironment,
 };
+pub use conformance_resolution::{
+    ConformanceResolution, ConformanceResolutionCapability, ConformanceResolutionError,
+    ConformanceVisibilityContext,
+};
 pub use convertibility::{TypeConvertibilityClassification, TypeConvertibilityWitness};
 pub use declarations::{
     AliasDeclContent, BuiltinTypeDeclContent, DeclBinding, DeclContent, DeclContentKind, DeclName,
@@ -44,7 +49,8 @@ pub use identity::{
     ProtocolPropositionID, ScopeID, SemanticProgramID, SubstitutionEnvironmentID, SyntaxID, TypeID,
 };
 pub use protocol_checking::{
-    ConformanceTemplate, ImplementationSignature, ProtocolRequirementSignature, ProtocolSignature,
+    ConformanceTemplate, ConformanceTemplateMapping, ImplementationSignature,
+    ProtocolRequirementSignature, ProtocolSignature, RequirementImplementationProvenance,
     SpecializedProtocolSignature,
 };
 pub use protocols::{
