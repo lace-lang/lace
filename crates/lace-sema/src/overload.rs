@@ -45,7 +45,7 @@ use super::{
     specialization::{
         GenericSpecializationError, PreparedCallableSpecialization, SpecializationArgument,
     },
-    CallableSignature, CheckedTypeTerm, CompileTimeTerm, DeclContentKind, DeclRef,
+    CallableSignature, CheckedTypeTerm, CompileTimeTerm, DeclContent, DeclContentKind, DeclRef,
     GenericSignature, HIRCallExpression, HIRErrorExpression, HIRExpression, LookupCandidate,
     NormalizationEnvironment, SemanticChecker, TypeConvertibilityWitness,
 };
@@ -579,7 +579,14 @@ impl<'syntax> SemanticChecker<'syntax> {
                     }
                 }
             }
-            DeclContentKind::Generic(_) => {
+            DeclContentKind::Generic(generic)
+                if matches!(
+                    self.declarations
+                        .content(generic.inner_content())
+                        .map(DeclContent::kind),
+                    Some(DeclContentKind::Function(_))
+                ) =>
+            {
                 let generic_signature =
                     self.query_generic_signature(Some(inference_root), declaration);
                 let callable_signature = self.query_callable_signature(
@@ -597,8 +604,13 @@ impl<'syntax> SemanticChecker<'syntax> {
                 }
             }
             DeclContentKind::Alias(_)
+            | DeclContentKind::Generic(_)
             | DeclContentKind::FunctionParameter(_)
             | DeclContentKind::GenericParameter(_)
+            | DeclContentKind::Protocol(_)
+            | DeclContentKind::FunctionRequirement(_)
+            | DeclContentKind::FunctionRequirementParameter(_)
+            | DeclContentKind::Implementation(_)
             | DeclContentKind::BuiltinType(_) => CandidateShape::NonCallable { declaration },
         }
     }

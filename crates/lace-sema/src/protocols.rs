@@ -368,6 +368,19 @@ impl ProtocolStore {
             .flatten()
     }
 
+    /// Returns the nominal constructor registered for an exact declaration.
+    ///
+    /// The declaration includes its substitution environment, so a nested or
+    /// otherwise specialized interface cannot alias the unspecialized source
+    /// binding. Foreign and unregistered references both return `None` rather
+    /// than being reinterpreted under this store's owner.
+    pub fn constructor_for_declaration(
+        &self,
+        declaration: DeclRef,
+    ) -> Option<ProtocolConstructorID> {
+        self.constructor_ids.get(&declaration).copied()
+    }
+
     /// Resolves a proposition without reinterpreting a foreign identity.
     pub fn proposition(&self, id: ProtocolPropositionID) -> Option<&ProtocolProposition> {
         id.belongs_to(self.program)
@@ -383,10 +396,6 @@ impl ProtocolStore {
     }
 
     /// Registers the one constructor denoted by an exact generic declaration.
-    #[allow(
-        dead_code,
-        reason = "later implementation establishes constructor interning before interface indexing consumes it"
-    )]
     pub(crate) fn intern_constructor(
         &mut self,
         declarations: &DeclarationIndex,

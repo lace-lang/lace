@@ -37,6 +37,56 @@ fn interface_and_implementation_declarations_report_their_capability_boundaries(
         implementation_diagnostic.message(),
         "implementation semantic checking is not implemented yet"
     );
+    assert_eq!(
+        implementation_diagnostic.primary().message(),
+        "the implementation and its direct members are indexed, but target and direct-member semantic checking are not available yet"
+    );
+
+    let plain_implementation = parse_module("implement Int32 {}\n");
+    let plain_implementation_error = check_module(&plain_implementation)
+        .expect_err("plain implementation targets are not elaborated yet");
+    let [plain_implementation_diagnostic] = plain_implementation_error.diagnostics() else {
+        panic!("one plain implementation should produce one focused diagnostic");
+    };
+    assert_eq!(
+        plain_implementation_diagnostic.primary().message(),
+        "the implementation and its direct members are indexed, but target and direct-member semantic checking are not available yet"
+    );
+}
+
+#[test]
+fn an_indexed_interface_cannot_enter_a_function_only_signature_query() {
+    let module = parse_module(
+        "interface Printable { func print(this) }\n\
+         func main() -> Int32 { return Printable() }\n",
+    );
+
+    let error = check_module(&module)
+        .expect_err("an interface constructor is not an ordinary callable generic");
+    assert!(error.diagnostics().iter().any(|diagnostic| {
+        diagnostic.message() == "interface semantic checking is not implemented yet"
+    }));
+    assert!(error.diagnostics().iter().any(|diagnostic| {
+        diagnostic.message() == "`Printable` is not a directly callable function"
+    }));
+}
+
+#[test]
+fn a_requirement_cannot_shadow_the_synthesized_interface_subject() {
+    let module = parse_module(
+        "interface Broken {\n\
+             func convert<This: Type>(value: This) -> This\n\
+         }\n",
+    );
+
+    let error = check_module(&module).expect_err("`This` is reserved throughout an interface");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("reserved `This` should produce one focused diagnostic");
+    };
+    assert_eq!(
+        diagnostic.message(),
+        "interface cannot shadow synthesized `This`"
+    );
 }
 
 #[test]

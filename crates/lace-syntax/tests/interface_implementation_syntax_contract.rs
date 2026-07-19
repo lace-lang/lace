@@ -132,6 +132,39 @@ fn generic_interface_preserves_constraints_and_bodyless_requirements() {
 }
 
 #[test]
+fn interface_without_written_parameters_can_constrain_synthesized_this() {
+    let module = parse_module(
+        "interface I where This: J\n\
+         {\n\
+             func combine(this, other: This) -> Bool\n\
+         }\n",
+    );
+    let interface = only_interface(&module);
+
+    assert!(
+        interface.generic_parameters().is_none(),
+        "the CST preserves the absence of a written generic telescope",
+    );
+    let where_clause = interface
+        .where_clause()
+        .expect("synthesized `This` gives every interface a generic context");
+    let [constraint] = where_clause.constraints() else {
+        panic!("I should retain its `This` conformance constraint");
+    };
+    assert_conformance_constraint(constraint, "This", "J");
+
+    let [InterfaceRequirementSyntax::Function(combine)] = interface.body().requirements() else {
+        panic!("I should contain its callable requirement");
+    };
+    assert_identifier(
+        combine.signature().parameters().parameters()[1]
+            .type_expression()
+            .expect("the explicit subject type should be preserved"),
+        "This",
+    );
+}
+
+#[test]
 fn ordinary_function_exposes_the_shared_signature_and_where_clause() {
     let module = parse_module(
         "func render<T: Type>(value: T) -> String\n\
@@ -323,7 +356,7 @@ fn malformed_implementation_and_where_headers_report_the_unexpected_source() {
         "implement<T: Type> Box<T> where T Printable {}\n",
         "Printable",
     );
-    assert_parse_error_at("interface I where T: Printable {}\n", "where");
+    assert_parse_error_at("interface I where This Printable {}\n", "Printable");
 }
 
 fn only_interface(module: &ModuleSyntax) -> &lace_syntax::InterfaceDeclarationSyntax {

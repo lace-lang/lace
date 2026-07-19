@@ -471,6 +471,19 @@ subject and written arguments produces the fully applied protocol proposition
 `protocol` and the `Protocol` classifier name internal semantic concepts; Lace
 does not currently provide either with a surface declaration or type spelling.
 
+The complete telescope order is semantic, not merely descriptive.
+`This` occupies position zero, and the written parameters follow it in source order.
+Consequently every written parameter annotation may refer to `This`, while retaining the ordinary rule that it may refer only to earlier written parameters.
+The interface's `where` clause and every requirement are checked under the completed telescope.
+Even an interface with no written generic parameters therefore has a generic context and may constrain `This` directly:
+
+```
+interface Ordered where This: Comparable
+{
+    func precedes(this, other: This) -> Bool
+}
+```
+
 The surface constructor and its specializations are compile-time generic
 values, not types. A constraint such as `T: I<A...>` or a conformance header
 such as `implement I<A...> for T` supplies the missing subject and requires or
@@ -487,6 +500,10 @@ definitions, including functions written inside an `implement` block, still
 require blocks. Interface inheritance, associated-type requirements, and
 default requirement bodies are deferred; the current requirement set consists
 exactly of the callables written in the interface body.
+
+Requirements form an interface-owned inventory rather than entering the enclosing ordinary declaration scope.
+Their names become available when a value is known to satisfy the interface; declaring a requirement does not introduce a module-level function of the same name.
+Source order is retained for source correspondence and diagnostics, but does not give one requirement priority over another.
 
 ### When Interface Functions Are Callable
 
@@ -530,6 +547,8 @@ Implementation Declarations
 
 An `implement` declaration associates declarations with a type's namespace.
 There are two forms: *conformance implementations* that provide an interface conformance for a type, and *plain implementations* that inject declarations into a type's namespace without establishing a conformance.
+Neither form binds a source-level name for the implementation declaration itself.
+Consequently an implementation declaration cannot be named or selected through ordinary name lookup.
 
 ### Interface Conformance
 
@@ -551,6 +570,8 @@ still awaits a subject. The expression after `for` supplies that subject.
 Together they determine one fully applied protocol proposition. The unnamed
 `implement` declaration introduces a conformance witness of that proposition
 which is eligible for automatic resolution.
+Conformance implementations are collected in a dedicated inventory associated with their containing declaration scope; ordinary name lookup does not discover them.
+A plain implementation does not enter this inventory because it establishes no conformance.
 
 As in `interface` declarations, a `this` parameter inside an `implement` block may elide its type annotation.
 The implicit type is the concrete type named in the `implement` declaration (here, `Point`).
@@ -619,8 +640,13 @@ checking and lowering consume that evidence rather than repeating the search.
 
 ### Visibility of Declarations Inside `implement`
 
-All declarations inside any `implement` block---whether a plain implementation or a conformance implementation---are visible for lookup on the type.
+The direct named declarations inside any `implement` block---whether a plain implementation or a conformance implementation---are visible for lookup on the type.
+The anonymous implementation declaration itself does not become a named member of that namespace.
 There is no distinction between "interface method" and "regular method" for dispatch or lookup purposes.
+
+The direct declarations form an unordered implementation-body declaration set under the implementation's completed generic telescope.
+Every implementation generic parameter is therefore visible throughout the body, but the source order of body declarations gives no declaration lookup or conformance-matching priority.
+Direct body membership remains semantically significant because a conformance applies the direct-body-first requirement rule described above.
 
 A function declared inside `implement Printable for Point { ... }` is callable via dot syntax on `Point` values, via qualified lookup as `Point.description(p)`, and via unqualified lookup as `description(p)`, following the same [lookup rules](#lookup-rules) as any other declaration in the type's namespace.
 

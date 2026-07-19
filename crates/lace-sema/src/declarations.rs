@@ -21,7 +21,10 @@ use std::error::Error;
 use std::fmt;
 
 use lace_source::Span;
-use lace_syntax::{AliasDeclarationSyntax, FunctionDeclarationSyntax};
+use lace_syntax::{
+    AliasDeclarationSyntax, FunctionDeclarationSyntax, FunctionRequirementSyntax,
+    ImplementationDeclarationSyntax, InterfaceDeclarationSyntax, InterfaceRequirementSyntax,
+};
 
 use crate::{
     CheckedTypeTerm, CompileTimeNormalForm, DeclBindingID, DeclContentID, ScopeID,
@@ -54,6 +57,14 @@ pub enum IndexedSyntaxKind {
     AliasDeclaration,
     /// A function declaration occurrence.
     FunctionDeclaration,
+    /// An interface declaration occurrence.
+    InterfaceDeclaration,
+    /// An anonymous plain or conformance implementation occurrence.
+    ImplementationDeclaration,
+    /// One bodyless callable requirement inside an interface.
+    FunctionRequirement,
+    /// One positional parameter occurrence in a function requirement.
+    FunctionRequirementParameter,
     /// One parameter occurrence in a generic declaration's telescope.
     GenericParameter,
     /// One runtime parameter occurrence in a function declaration.
@@ -83,21 +94,30 @@ impl IndexedSyntax {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SyntaxDeclarationSite {
     /// Syntax supplied by a checked source module.
-    Source { code_block_index: usize },
+    Source {
+        code_block_index: usize,
+        declaration_scope: ScopeID,
+    },
     /// Syntax supplied by the language prelude.
     #[allow(
         dead_code,
         reason = "the prelude indexing path is established before the embedded prelude is parsed"
     )]
-    Prelude { code_block_index: usize },
+    Prelude {
+        code_block_index: usize,
+        declaration_scope: ScopeID,
+    },
 }
 
 impl SyntaxDeclarationSite {
     fn code_block_index(self) -> usize {
         match self {
-            Self::Source { code_block_index } | Self::Prelude { code_block_index } => {
-                code_block_index
+            Self::Source {
+                code_block_index, ..
             }
+            | Self::Prelude {
+                code_block_index, ..
+            } => code_block_index,
         }
     }
 
@@ -108,10 +128,14 @@ impl SyntaxDeclarationSite {
         }
     }
 
-    fn declaration_scope(self, declarations: &DeclarationIndex) -> ScopeID {
+    fn declaration_scope(self) -> ScopeID {
         match self {
-            Self::Source { .. } => declarations.module_scope,
-            Self::Prelude { .. } => declarations.prelude_scope,
+            Self::Source {
+                declaration_scope, ..
+            }
+            | Self::Prelude {
+                declaration_scope, ..
+            } => declaration_scope,
         }
     }
 }
@@ -189,10 +213,6 @@ pub struct SynthesizedDeclOrigin {
 }
 
 impl SynthesizedDeclOrigin {
-    #[allow(
-        dead_code,
-        reason = "synthesis provenance is exercised before interface indexing calls it"
-    )]
     fn new(
         parent: DeclBindingID,
         role: SynthesizedDeclRole,
@@ -303,6 +323,14 @@ pub enum DeclContentKind {
     Generic(GenericDeclContent),
     /// One typed compile-time parameter introduced by generic content.
     GenericParameter(GenericParameterDeclContent),
+    /// The fully applied semantic content introduced by an interface.
+    Protocol(ProtocolDeclContent),
+    /// One bodyless callable requirement owned by protocol content.
+    FunctionRequirement(FunctionRequirementDeclContent),
+    /// One positional parameter introduced by a function requirement.
+    FunctionRequirementParameter(FunctionRequirementParameterDeclContent),
+    /// One anonymous plain or conformance implementation body.
+    Implementation(ImplementationDeclContent),
     /// A type supplied by the compiler's semantic kernel.
     BuiltinType(BuiltinTypeDeclContent),
 }
@@ -410,6 +438,206 @@ impl GenericParameterDeclContent {
     }
 }
 
+/// Concrete protocol content wrapped by an interface's complete telescope.
+///
+/// A source interface always has an outer [`GenericDeclContent`], even when it
+/// writes no generic parameters, because the internal telescope begins with
+/// synthesized `This`. This inner record makes the semantic role explicit: the
+/// first parameter is the conforming subject, and the ordered requirement list
+/// is the protocol contract used to construct witnesses.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProtocolDeclContent {
+    this_parameter: DeclBindingID,
+    requirement_scope: ScopeID,
+    requirements: Vec<DeclBindingID>,
+}
+
+impl ProtocolDeclContent {
+    /// Returns the synthesized subject parameter at telescope ordinal zero.
+    pub fn this_parameter(&self) -> DeclBindingID {
+        self.this_parameter
+    }
+
+    /// Returns the unordered lexical scope containing requirement names.
+    ///
+    /// The scope's parent is the completed interface telescope. Its name
+    /// buckets support deterministic lookup but confer no priority between
+    /// requirements with the same spelling.
+    pub fn requirement_scope(&self) -> ScopeID {
+        self.requirement_scope
+    }
+
+    /// Returns requirement bindings in source declaration order.
+    pub fn requirements(&self) -> &[DeclBindingID] {
+        &self.requirements
+    }
+}
+
+/// Bodyless callable content belonging to one protocol requirement.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FunctionRequirementDeclContent {
+    protocol_content: DeclContentID,
+    ordinal: usize,
+    parameters: Vec<DeclBindingID>,
+    parameter_scope: ScopeID,
+}
+
+impl FunctionRequirementDeclContent {
+    /// Returns the protocol that owns this requirement.
+    pub fn protocol_content(&self) -> DeclContentID {
+        self.protocol_content
+    }
+
+    /// Returns this requirement's zero-based source position.
+    pub fn ordinal(&self) -> usize {
+        self.ordinal
+    }
+
+    /// Returns positional parameter bindings in signature order.
+    pub fn parameters(&self) -> &[DeclBindingID] {
+        &self.parameters
+    }
+
+    /// Returns the scope containing all positional parameter bindings.
+    ///
+    /// This scope has the requirement's completed generic telescope as its
+    /// parent. It is retained for future checked requirement facts even though
+    /// a bodyless requirement has no executable body.
+    pub fn parameter_scope(&self) -> ScopeID {
+        self.parameter_scope
+    }
+}
+
+/// One positional parameter declared by a bodyless function requirement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FunctionRequirementParameterDeclContent {
+    requirement_content: DeclContentID,
+    ordinal: usize,
+}
+
+impl FunctionRequirementParameterDeclContent {
+    /// Returns the concrete requirement content that owns this parameter.
+    pub fn requirement_content(self) -> DeclContentID {
+        self.requirement_content
+    }
+
+    /// Returns this parameter's zero-based position in the requirement.
+    pub fn ordinal(self) -> usize {
+        self.ordinal
+    }
+}
+
+/// The source form represented by anonymous implementation content.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImplementationKind {
+    /// An organizational implementation that contributes target members only.
+    Plain,
+    /// An unnamed conformance candidate eligible for automatic resolution.
+    Conformance,
+}
+
+/// Concrete content for one anonymous implementation declaration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImplementationDeclContent {
+    kind: ImplementationKind,
+    telescope_scope: ScopeID,
+    member_scope: ScopeID,
+    direct_members: Vec<DeclBindingID>,
+}
+
+impl ImplementationDeclContent {
+    /// Returns whether the source wrote a plain or conformance implementation.
+    pub fn kind(&self) -> ImplementationKind {
+        self.kind
+    }
+
+    /// Returns the scope containing the implementation's complete telescope.
+    pub fn telescope_scope(&self) -> ScopeID {
+        self.telescope_scope
+    }
+
+    /// Returns the implementation-owned scope containing direct members.
+    ///
+    /// Requirement matching must inspect [`Self::direct_members`] rather than
+    /// walking outward from this scope. The enclosing lexical scopes form a
+    /// distinct fallback tier in the later semantic matching operation.
+    pub fn member_scope(&self) -> ScopeID {
+        self.member_scope
+    }
+
+    /// Returns direct member bindings in source declaration order.
+    ///
+    /// Source order is retained for diagnostics and deterministic dumps only;
+    /// it is never a requirement-selection priority.
+    pub fn direct_members(&self) -> &[DeclBindingID] {
+        &self.direct_members
+    }
+}
+
+/// A source binding illegally attempting to shadow an interface's synthesized `This`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReservedInterfaceThisBinding {
+    span: Span,
+}
+
+impl ReservedInterfaceThisBinding {
+    /// Returns the written binding span that violates the reservation.
+    pub fn span(self) -> Span {
+        self.span
+    }
+}
+
+impl fmt::Display for ReservedInterfaceThisBinding {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("interface declarations cannot shadow synthesized `This`")
+    }
+}
+
+impl Error for ReservedInterfaceThisBinding {}
+
+/// A direct implementation member that cannot enter its owner's inventory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImplementationMemberError {
+    /// The selected declaration content is absent or is not an implementation.
+    UnknownImplementation {
+        implementation_content: DeclContentID,
+    },
+    /// The prospective binding is absent from this declaration inventory.
+    UnknownMember { member: DeclBindingID },
+    /// Anonymous declarations have identity but are not direct named members.
+    AnonymousMember { member: DeclBindingID },
+    /// The binding belongs to a different lexical implementation body.
+    MemberOutsideImplementationScope {
+        member: DeclBindingID,
+        expected_scope: ScopeID,
+        actual_scope: ScopeID,
+    },
+    /// The same direct member was recorded more than once.
+    DuplicateMember { member: DeclBindingID },
+}
+
+impl fmt::Display for ImplementationMemberError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownImplementation { .. } => {
+                formatter.write_str("direct member owner is not indexed implementation content")
+            }
+            Self::UnknownMember { .. } => {
+                formatter.write_str("direct implementation member is not indexed")
+            }
+            Self::AnonymousMember { .. } => formatter
+                .write_str("an anonymous declaration cannot be a direct implementation member"),
+            Self::MemberOutsideImplementationScope { .. } => formatter
+                .write_str("direct member belongs to a different implementation member scope"),
+            Self::DuplicateMember { .. } => {
+                formatter.write_str("direct implementation member was recorded more than once")
+            }
+        }
+    }
+}
+
+impl Error for ImplementationMemberError {}
+
 /// Stable identities allocated for one indexed source function.
 ///
 /// A non-generic function exposes its function content directly. A generic
@@ -445,6 +673,151 @@ impl IndexedFunctionDeclaration {
 
     pub(crate) fn signature_scope(self) -> ScopeID {
         self.signature_scope
+    }
+}
+
+/// Stable identities allocated for one bodyless function requirement.
+///
+/// Requirements deliberately do not reuse [`FunctionDeclContent`]. Although
+/// both forms share callable signature syntax, only an ordinary function owns
+/// an executable body. The exposed content can nevertheless be generic, in
+/// which case `requirement_content` identifies the concrete callable contract
+/// wrapped by that generic layer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct IndexedFunctionRequirementDeclaration {
+    binding: DeclBindingID,
+    exposed_content: DeclContentID,
+    requirement_content: DeclContentID,
+    generic_content: Option<DeclContentID>,
+    signature_scope: ScopeID,
+}
+
+#[allow(
+    dead_code,
+    reason = "later implementation allocates requirement query keys before later implementation checks their signatures"
+)]
+impl IndexedFunctionRequirementDeclaration {
+    pub(crate) fn binding(self) -> DeclBindingID {
+        self.binding
+    }
+
+    pub(crate) fn exposed_content(self) -> DeclContentID {
+        self.exposed_content
+    }
+
+    pub(crate) fn requirement_content(self) -> DeclContentID {
+        self.requirement_content
+    }
+
+    pub(crate) fn generic_content(self) -> Option<DeclContentID> {
+        self.generic_content
+    }
+
+    pub(crate) fn signature_scope(self) -> ScopeID {
+        self.signature_scope
+    }
+}
+
+/// Complete declaration-graph identities allocated for one source interface.
+///
+/// The `generic_content` is always the content exposed by the named binding.
+/// Its first parameter is `this_parameter`; any written parameters follow in
+/// source order. `requirement_contents` similarly preserves source order and
+/// contains each requirement's exposed content, which is the exact identity
+/// consumed by the nominal protocol constructor.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct IndexedInterfaceDeclaration {
+    binding: DeclBindingID,
+    generic_content: DeclContentID,
+    protocol_content: DeclContentID,
+    this_parameter: DeclBindingID,
+    written_parameters: Vec<DeclBindingID>,
+    requirement_bindings: Vec<DeclBindingID>,
+    requirement_contents: Vec<DeclContentID>,
+    telescope_scope: ScopeID,
+    requirement_scope: ScopeID,
+}
+
+#[allow(
+    dead_code,
+    reason = "later implementation exposes the full indexing result before later implementation consumes every identity"
+)]
+impl IndexedInterfaceDeclaration {
+    pub(crate) fn binding(&self) -> DeclBindingID {
+        self.binding
+    }
+
+    pub(crate) fn generic_content(&self) -> DeclContentID {
+        self.generic_content
+    }
+
+    pub(crate) fn protocol_content(&self) -> DeclContentID {
+        self.protocol_content
+    }
+
+    pub(crate) fn this_parameter(&self) -> DeclBindingID {
+        self.this_parameter
+    }
+
+    pub(crate) fn written_parameters(&self) -> &[DeclBindingID] {
+        &self.written_parameters
+    }
+
+    pub(crate) fn requirement_bindings(&self) -> &[DeclBindingID] {
+        &self.requirement_bindings
+    }
+
+    pub(crate) fn requirement_contents(&self) -> &[DeclContentID] {
+        &self.requirement_contents
+    }
+
+    pub(crate) fn telescope_scope(&self) -> ScopeID {
+        self.telescope_scope
+    }
+
+    pub(crate) fn requirement_scope(&self) -> ScopeID {
+        self.requirement_scope
+    }
+}
+
+/// Stable shell identities allocated for one anonymous implementation.
+///
+/// Body declarations are indexed later into `member_scope`, after every
+/// top-level declaration shell exists. This separation lets the program build
+/// a complete identity graph before any semantic query attempts name lookup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct IndexedImplementationDeclaration {
+    binding: DeclBindingID,
+    exposed_content: DeclContentID,
+    implementation_content: DeclContentID,
+    generic_content: Option<DeclContentID>,
+    telescope_scope: ScopeID,
+    member_scope: ScopeID,
+}
+
+impl IndexedImplementationDeclaration {
+    pub(crate) fn binding(self) -> DeclBindingID {
+        self.binding
+    }
+
+    pub(crate) fn exposed_content(self) -> DeclContentID {
+        self.exposed_content
+    }
+
+    pub(crate) fn implementation_content(self) -> DeclContentID {
+        self.implementation_content
+    }
+
+    pub(crate) fn generic_content(self) -> Option<DeclContentID> {
+        self.generic_content
+    }
+
+    pub(crate) fn telescope_scope(self) -> ScopeID {
+        self.telescope_scope
+    }
+
+    pub(crate) fn member_scope(self) -> ScopeID {
+        self.member_scope
     }
 }
 
@@ -715,6 +1088,8 @@ pub struct DeclarationIndex {
     scopes: Vec<Scope>,
     bindings: Vec<DeclBinding>,
     contents: Vec<DeclContent>,
+    implementation_bindings: Vec<DeclBindingID>,
+    conformance_implementation_bindings: HashMap<ScopeID, Vec<DeclBindingID>>,
     substitution_environments: Vec<SubstitutionEnvironment>,
     substitution_environment_ids: HashMap<SubstitutionEnvironment, SubstitutionEnvironmentID>,
     kernel_scope: ScopeID,
@@ -737,6 +1112,8 @@ impl DeclarationIndex {
             scopes: Vec::new(),
             bindings: Vec::new(),
             contents: Vec::new(),
+            implementation_bindings: Vec::new(),
+            conformance_implementation_bindings: HashMap::new(),
             substitution_environments: vec![SubstitutionEnvironment::Empty],
             substitution_environment_ids,
             kernel_scope: ScopeID::new(program, 0),
@@ -776,6 +1153,31 @@ impl DeclarationIndex {
     /// Returns the unordered declaration scope shared by this program's chunks.
     pub fn module_scope(&self) -> ScopeID {
         self.module_scope
+    }
+
+    /// Returns every anonymous implementation binding in source index order.
+    ///
+    /// This program-wide inventory includes both plain implementation blocks
+    /// and conformance declarations. It exists for whole-program operations
+    /// that must not depend on anonymous declarations entering lexical lookup.
+    pub fn implementation_bindings(&self) -> &[DeclBindingID] {
+        &self.implementation_bindings
+    }
+
+    /// Returns conformance candidates declared directly in one lexical scope.
+    ///
+    /// Plain implementation blocks are intentionally absent. Later automatic
+    /// conformance search can walk lexical parents and inspect these explicit
+    /// tiers without confusing source order with semantic preference.
+    pub fn conformance_implementation_bindings_in_scope(&self, scope: ScopeID) -> &[DeclBindingID] {
+        if self.scope(scope).is_none() {
+            return &[];
+        }
+
+        self.conformance_implementation_bindings
+            .get(&scope)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
     /// Returns an indexed syntax occurrence, rejecting IDs from another owner.
@@ -1070,12 +1472,68 @@ impl DeclarationIndex {
         NameLookup::NotFound
     }
 
+    /// Looks up one name without consulting any enclosing lexical scope.
+    ///
+    /// Implementation requirement matching uses this operation to distinguish
+    /// declarations supplied by the implementation body from declarations
+    /// merely visible in its surrounding context. As with ordinary lookup,
+    /// bucket order is deterministic but carries no overload priority.
+    pub fn lookup_direct(&self, scope: ScopeID, name: &str) -> NameLookup {
+        let Some(scope_data) = self.scope(scope) else {
+            return NameLookup::NotFound;
+        };
+        let Some(bindings) = scope_data.names.get(name) else {
+            return NameLookup::NotFound;
+        };
+        let candidates = bindings
+            .iter()
+            .map(|binding_id| LookupCandidate {
+                declaration: self.reference_to_binding(*binding_id),
+                contributing_scope: scope,
+            })
+            .collect::<Vec<_>>();
+
+        match candidates.as_slice() {
+            [] => NameLookup::NotFound,
+            [candidate] => NameLookup::Unique(*candidate),
+            _ => NameLookup::Overloaded(OverloadSet { candidates }),
+        }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "module-scope convenience remains a focused declaration-index test seam"
+    )]
     pub(crate) fn index_function(
         &mut self,
         code_block_index: usize,
         function: &FunctionDeclarationSyntax,
     ) -> IndexedFunctionDeclaration {
-        self.index_function_at_site(SyntaxDeclarationSite::Source { code_block_index }, function)
+        self.index_function_in_scope(code_block_index, self.module_scope, function)
+    }
+
+    /// Indexes a source function directly into an explicit containing scope.
+    ///
+    /// Module declarations use [`Self::index_function`]. Implementation bodies
+    /// use this entry point so their members receive ordinary declaration
+    /// identities without being accidentally promoted to module scope.
+    pub(crate) fn index_function_in_scope(
+        &mut self,
+        code_block_index: usize,
+        declaration_scope: ScopeID,
+        function: &FunctionDeclarationSyntax,
+    ) -> IndexedFunctionDeclaration {
+        assert!(
+            self.scope(declaration_scope).is_some(),
+            "a function requires an indexed same-program containing scope"
+        );
+        self.index_function_at_site(
+            SyntaxDeclarationSite::Source {
+                code_block_index,
+                declaration_scope,
+            },
+            function,
+        )
     }
 
     fn index_function_at_site(
@@ -1084,7 +1542,7 @@ impl DeclarationIndex {
         function: &FunctionDeclarationSyntax,
     ) -> IndexedFunctionDeclaration {
         let code_block_index = site.code_block_index();
-        let declaration_scope = site.declaration_scope(self);
+        let declaration_scope = site.declaration_scope();
         let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
         self.syntaxes.push(IndexedSyntax {
             origin: SourceSyntaxOrigin {
@@ -1276,12 +1734,715 @@ impl DeclarationIndex {
         }
     }
 
+    /// Indexes a source interface in the program module scope.
+    #[allow(
+        dead_code,
+        reason = "module-scope convenience remains a focused declaration-index test seam"
+    )]
+    pub(crate) fn index_interface(
+        &mut self,
+        code_block_index: usize,
+        interface: &InterfaceDeclarationSyntax,
+    ) -> Result<IndexedInterfaceDeclaration, ReservedInterfaceThisBinding> {
+        self.index_interface_in_scope(code_block_index, self.module_scope, interface)
+    }
+
+    /// Indexes a source interface directly into an explicit containing scope.
+    pub(crate) fn index_interface_in_scope(
+        &mut self,
+        code_block_index: usize,
+        declaration_scope: ScopeID,
+        interface: &InterfaceDeclarationSyntax,
+    ) -> Result<IndexedInterfaceDeclaration, ReservedInterfaceThisBinding> {
+        assert!(
+            self.scope(declaration_scope).is_some(),
+            "an interface requires an indexed same-program containing scope"
+        );
+        self.index_interface_at_site(
+            SyntaxDeclarationSite::Source {
+                code_block_index,
+                declaration_scope,
+            },
+            interface,
+        )
+    }
+
+    fn index_interface_at_site(
+        &mut self,
+        site: SyntaxDeclarationSite,
+        interface: &InterfaceDeclarationSyntax,
+    ) -> Result<IndexedInterfaceDeclaration, ReservedInterfaceThisBinding> {
+        let written_parameter_syntax = interface
+            .generic_parameters()
+            .map(|parameters| parameters.parameters())
+            .unwrap_or_default();
+
+        // `This` names the synthesized protocol subject throughout the whole
+        // interface. Validate every source binding before extending any arena,
+        // so an invalid requirement cannot leave a partially visible interface
+        // or protocol constructor input behind.
+        if let Some(span) = Self::reserved_interface_this_binding(interface) {
+            return Err(ReservedInterfaceThisBinding { span });
+        }
+
+        let code_block_index = site.code_block_index();
+        let declaration_scope = site.declaration_scope();
+        let interface_syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+        self.syntaxes.push(IndexedSyntax {
+            origin: SourceSyntaxOrigin {
+                code_block_index,
+                span: interface.span(),
+            },
+            kind: IndexedSyntaxKind::InterfaceDeclaration,
+        });
+
+        // An interface is always internally generic. Its complete telescope is
+        // `This` followed by every written parameter, even when the source has
+        // no angle-bracket clause at all.
+        let interface_binding_id = DeclBindingID::new(self.program, self.bindings.len());
+        let this_parameter_binding_id = DeclBindingID::new(self.program, self.bindings.len() + 1);
+        let written_parameter_binding_start = self.bindings.len() + 2;
+        let written_parameter_bindings = (0..written_parameter_syntax.len())
+            .map(|ordinal| {
+                DeclBindingID::new(self.program, written_parameter_binding_start + ordinal)
+            })
+            .collect::<Vec<_>>();
+
+        let generic_content_id = DeclContentID::new(self.program, self.contents.len());
+        let this_parameter_content_id = DeclContentID::new(self.program, self.contents.len() + 1);
+        let written_parameter_content_start = self.contents.len() + 2;
+        let written_parameter_contents = (0..written_parameter_syntax.len())
+            .map(|ordinal| {
+                DeclContentID::new(self.program, written_parameter_content_start + ordinal)
+            })
+            .collect::<Vec<_>>();
+        let protocol_content_id = DeclContentID::new(
+            self.program,
+            written_parameter_content_start + written_parameter_syntax.len(),
+        );
+
+        let this_visible_scope = self.allocate_scope(Some(declaration_scope));
+        let mut annotation_scope = this_visible_scope;
+        let mut indexed_written_parameter_bindings =
+            Vec::with_capacity(written_parameter_syntax.len());
+        let mut indexed_written_parameter_contents =
+            Vec::with_capacity(written_parameter_syntax.len());
+
+        for (written_ordinal, parameter) in written_parameter_syntax.iter().enumerate() {
+            let parameter_syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+            let parameter_binding_id = written_parameter_bindings[written_ordinal];
+            let parameter_content_id = written_parameter_contents[written_ordinal];
+            let visible_scope = self.allocate_scope(Some(annotation_scope));
+
+            self.syntaxes.push(IndexedSyntax {
+                origin: SourceSyntaxOrigin {
+                    code_block_index,
+                    span: parameter.span(),
+                },
+                kind: IndexedSyntaxKind::GenericParameter,
+            });
+            indexed_written_parameter_bindings.push(DeclBinding {
+                origin: site.origin(parameter_syntax_id),
+                name: DeclName::named(parameter.name().text(), Some(parameter.name().span())),
+                containing_scope: visible_scope,
+                outermost_content: parameter_content_id,
+            });
+            indexed_written_parameter_contents.push(DeclContent {
+                binding: parameter_binding_id,
+                outer_content: None,
+                kind: DeclContentKind::GenericParameter(GenericParameterDeclContent {
+                    generic_content: generic_content_id,
+                    ordinal: written_ordinal + 1,
+                    annotation_scope,
+                }),
+            });
+            annotation_scope = visible_scope;
+        }
+
+        let telescope_scope = annotation_scope;
+        let requirement_scope = self.allocate_scope(Some(telescope_scope));
+        let mut complete_parameter_bindings =
+            Vec::with_capacity(written_parameter_bindings.len() + 1);
+        complete_parameter_bindings.push(this_parameter_binding_id);
+        complete_parameter_bindings.extend(written_parameter_bindings.iter().copied());
+
+        self.bindings.push(DeclBinding {
+            origin: site.origin(interface_syntax_id),
+            name: DeclName::named(interface.name().text(), Some(interface.name().span())),
+            containing_scope: declaration_scope,
+            outermost_content: generic_content_id,
+        });
+        self.bindings.push(DeclBinding {
+            origin: DeclOrigin::Synthesized(SynthesizedDeclOrigin::new(
+                interface_binding_id,
+                SynthesizedDeclRole::InterfaceThisParameter,
+                Some(interface.name().span()),
+            )),
+            name: DeclName::named("This", None),
+            containing_scope: this_visible_scope,
+            outermost_content: this_parameter_content_id,
+        });
+        self.bindings.extend(indexed_written_parameter_bindings);
+
+        self.contents.push(DeclContent {
+            binding: interface_binding_id,
+            outer_content: None,
+            kind: DeclContentKind::Generic(GenericDeclContent {
+                parameters: complete_parameter_bindings,
+                parameter_scope: telescope_scope,
+                inner_content: protocol_content_id,
+            }),
+        });
+        self.contents.push(DeclContent {
+            binding: this_parameter_binding_id,
+            outer_content: None,
+            kind: DeclContentKind::GenericParameter(GenericParameterDeclContent {
+                generic_content: generic_content_id,
+                ordinal: 0,
+                annotation_scope: declaration_scope,
+            }),
+        });
+        self.contents.extend(indexed_written_parameter_contents);
+        self.contents.push(DeclContent {
+            binding: interface_binding_id,
+            outer_content: Some(generic_content_id),
+            kind: DeclContentKind::Protocol(ProtocolDeclContent {
+                this_parameter: this_parameter_binding_id,
+                requirement_scope,
+                requirements: Vec::new(),
+            }),
+        });
+
+        debug_assert_eq!(
+            self.bindings.len() - 1,
+            this_parameter_binding_id.index() + written_parameter_bindings.len(),
+            "interface bindings should retain their preallocated identities"
+        );
+        debug_assert_eq!(
+            self.contents.len() - 1,
+            protocol_content_id.index(),
+            "protocol content should retain its preallocated identity"
+        );
+
+        self.insert_binding_into_scope(interface_binding_id);
+        self.insert_binding_into_scope(this_parameter_binding_id);
+        for parameter in &written_parameter_bindings {
+            self.insert_binding_into_scope(*parameter);
+        }
+
+        let mut requirement_bindings = Vec::with_capacity(interface.body().requirements().len());
+        let mut requirement_contents = Vec::with_capacity(interface.body().requirements().len());
+        for (ordinal, requirement) in interface.body().requirements().iter().enumerate() {
+            let InterfaceRequirementSyntax::Function(requirement) = requirement;
+            let indexed = self.index_function_requirement_at_site(
+                site,
+                requirement_scope,
+                protocol_content_id,
+                ordinal,
+                requirement,
+            );
+            requirement_bindings.push(indexed.binding());
+            requirement_contents.push(indexed.exposed_content());
+        }
+
+        let DeclContentKind::Protocol(protocol) =
+            &mut self.contents[protocol_content_id.index()].kind
+        else {
+            unreachable!("protocol content was installed before indexing its requirements");
+        };
+        protocol.requirements = requirement_bindings.clone();
+
+        Ok(IndexedInterfaceDeclaration {
+            binding: interface_binding_id,
+            generic_content: generic_content_id,
+            protocol_content: protocol_content_id,
+            this_parameter: this_parameter_binding_id,
+            written_parameters: written_parameter_bindings,
+            requirement_bindings,
+            requirement_contents,
+            telescope_scope,
+            requirement_scope,
+        })
+    }
+
+    fn reserved_interface_this_binding(interface: &InterfaceDeclarationSyntax) -> Option<Span> {
+        if let Some(parameter) = interface
+            .generic_parameters()
+            .into_iter()
+            .flat_map(|parameters| parameters.parameters())
+            .find(|parameter| parameter.name().text() == "This")
+        {
+            return Some(parameter.name().span());
+        }
+
+        interface
+            .body()
+            .requirements()
+            .iter()
+            .find_map(|requirement| {
+                let InterfaceRequirementSyntax::Function(requirement) = requirement;
+                let signature = requirement.signature();
+
+                if signature.name().text() == "This" {
+                    return Some(signature.name().span());
+                }
+                if let Some(parameter) = signature
+                    .generic_parameters()
+                    .into_iter()
+                    .flat_map(|parameters| parameters.parameters())
+                    .find(|parameter| parameter.name().text() == "This")
+                {
+                    return Some(parameter.name().span());
+                }
+
+                signature
+                    .parameters()
+                    .parameters()
+                    .iter()
+                    .find(|parameter| parameter.name().text() == "This")
+                    .map(|parameter| parameter.name().span())
+            })
+    }
+
+    fn index_function_requirement_at_site(
+        &mut self,
+        site: SyntaxDeclarationSite,
+        declaration_scope: ScopeID,
+        protocol_content: DeclContentID,
+        requirement_ordinal: usize,
+        requirement: &FunctionRequirementSyntax,
+    ) -> IndexedFunctionRequirementDeclaration {
+        let code_block_index = site.code_block_index();
+        let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+        self.syntaxes.push(IndexedSyntax {
+            origin: SourceSyntaxOrigin {
+                code_block_index,
+                span: requirement.span(),
+            },
+            kind: IndexedSyntaxKind::FunctionRequirement,
+        });
+
+        let signature = requirement.signature();
+        let generic_parameter_syntax = signature
+            .generic_parameters()
+            .map(|parameters| parameters.parameters())
+            .unwrap_or_default();
+        let positional_parameter_syntax = signature.parameters().parameters();
+        let generic_layer_count = usize::from(signature.generic_parameters().is_some());
+        let generic_parameter_count = generic_parameter_syntax.len();
+        let positional_parameter_count = positional_parameter_syntax.len();
+
+        let requirement_binding_id = DeclBindingID::new(self.program, self.bindings.len());
+        let generic_binding_start = self.bindings.len() + 1;
+        let positional_binding_start = generic_binding_start + generic_parameter_count;
+        let generic_parameter_bindings = (0..generic_parameter_count)
+            .map(|ordinal| DeclBindingID::new(self.program, generic_binding_start + ordinal))
+            .collect::<Vec<_>>();
+        let positional_parameter_bindings = (0..positional_parameter_count)
+            .map(|ordinal| DeclBindingID::new(self.program, positional_binding_start + ordinal))
+            .collect::<Vec<_>>();
+
+        let generic_content_id = signature
+            .generic_parameters()
+            .map(|_| DeclContentID::new(self.program, self.contents.len()));
+        let generic_parameter_content_start = self.contents.len() + generic_layer_count;
+        let generic_parameter_contents = (0..generic_parameter_count)
+            .map(|ordinal| {
+                DeclContentID::new(self.program, generic_parameter_content_start + ordinal)
+            })
+            .collect::<Vec<_>>();
+        let requirement_content_id = DeclContentID::new(
+            self.program,
+            generic_parameter_content_start + generic_parameter_count,
+        );
+        let positional_parameter_content_start = requirement_content_id.index() + 1;
+        let positional_parameter_contents = (0..positional_parameter_count)
+            .map(|ordinal| {
+                DeclContentID::new(self.program, positional_parameter_content_start + ordinal)
+            })
+            .collect::<Vec<_>>();
+
+        let mut annotation_scope = declaration_scope;
+        let mut indexed_generic_parameter_bindings = Vec::with_capacity(generic_parameter_count);
+        let mut indexed_generic_parameter_contents = Vec::with_capacity(generic_parameter_count);
+        for (ordinal, parameter) in generic_parameter_syntax.iter().enumerate() {
+            let parameter_syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+            let visible_scope = self.allocate_scope(Some(annotation_scope));
+            self.syntaxes.push(IndexedSyntax {
+                origin: SourceSyntaxOrigin {
+                    code_block_index,
+                    span: parameter.span(),
+                },
+                kind: IndexedSyntaxKind::GenericParameter,
+            });
+            indexed_generic_parameter_bindings.push(DeclBinding {
+                origin: site.origin(parameter_syntax_id),
+                name: DeclName::named(parameter.name().text(), Some(parameter.name().span())),
+                containing_scope: visible_scope,
+                outermost_content: generic_parameter_contents[ordinal],
+            });
+            indexed_generic_parameter_contents.push(DeclContent {
+                binding: generic_parameter_bindings[ordinal],
+                outer_content: None,
+                kind: DeclContentKind::GenericParameter(GenericParameterDeclContent {
+                    generic_content: generic_content_id
+                        .expect("generic requirement parameters require generic content"),
+                    ordinal,
+                    annotation_scope,
+                }),
+            });
+            annotation_scope = visible_scope;
+        }
+        let signature_scope = annotation_scope;
+        let parameter_scope = self.allocate_scope(Some(signature_scope));
+
+        let mut indexed_positional_parameter_bindings =
+            Vec::with_capacity(positional_parameter_count);
+        let mut indexed_positional_parameter_contents =
+            Vec::with_capacity(positional_parameter_count);
+        for (ordinal, parameter) in positional_parameter_syntax.iter().enumerate() {
+            let parameter_syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+            self.syntaxes.push(IndexedSyntax {
+                origin: SourceSyntaxOrigin {
+                    code_block_index,
+                    span: parameter.span(),
+                },
+                kind: IndexedSyntaxKind::FunctionRequirementParameter,
+            });
+            indexed_positional_parameter_bindings.push(DeclBinding {
+                origin: site.origin(parameter_syntax_id),
+                name: DeclName::named(parameter.name().text(), Some(parameter.name().span())),
+                containing_scope: parameter_scope,
+                outermost_content: positional_parameter_contents[ordinal],
+            });
+            indexed_positional_parameter_contents.push(DeclContent {
+                binding: positional_parameter_bindings[ordinal],
+                outer_content: None,
+                kind: DeclContentKind::FunctionRequirementParameter(
+                    FunctionRequirementParameterDeclContent {
+                        requirement_content: requirement_content_id,
+                        ordinal,
+                    },
+                ),
+            });
+        }
+
+        let exposed_content = generic_content_id.unwrap_or(requirement_content_id);
+        self.bindings.push(DeclBinding {
+            origin: site.origin(syntax_id),
+            name: DeclName::named(signature.name().text(), Some(signature.name().span())),
+            containing_scope: declaration_scope,
+            outermost_content: exposed_content,
+        });
+        self.bindings.extend(indexed_generic_parameter_bindings);
+        self.bindings.extend(indexed_positional_parameter_bindings);
+
+        if let Some(generic_content_id) = generic_content_id {
+            self.contents.push(DeclContent {
+                binding: requirement_binding_id,
+                outer_content: None,
+                kind: DeclContentKind::Generic(GenericDeclContent {
+                    parameters: generic_parameter_bindings.clone(),
+                    parameter_scope: signature_scope,
+                    inner_content: requirement_content_id,
+                }),
+            });
+            debug_assert_eq!(
+                self.contents.len() - 1,
+                generic_content_id.index(),
+                "generic requirement content should retain its preallocated identity"
+            );
+        }
+        self.contents.extend(indexed_generic_parameter_contents);
+        self.contents.push(DeclContent {
+            binding: requirement_binding_id,
+            outer_content: generic_content_id,
+            kind: DeclContentKind::FunctionRequirement(FunctionRequirementDeclContent {
+                protocol_content,
+                ordinal: requirement_ordinal,
+                parameters: positional_parameter_bindings.clone(),
+                parameter_scope,
+            }),
+        });
+        self.contents.extend(indexed_positional_parameter_contents);
+
+        self.insert_binding_into_scope(requirement_binding_id);
+        for parameter in &generic_parameter_bindings {
+            self.insert_binding_into_scope(*parameter);
+        }
+        for parameter in &positional_parameter_bindings {
+            self.insert_binding_into_scope(*parameter);
+        }
+
+        IndexedFunctionRequirementDeclaration {
+            binding: requirement_binding_id,
+            exposed_content,
+            requirement_content: requirement_content_id,
+            generic_content: generic_content_id,
+            signature_scope,
+        }
+    }
+
+    /// Indexes an anonymous source implementation in the module scope.
+    #[allow(
+        dead_code,
+        reason = "module-scope convenience remains a focused declaration-index test seam"
+    )]
+    pub(crate) fn index_implementation(
+        &mut self,
+        code_block_index: usize,
+        implementation: &ImplementationDeclarationSyntax,
+    ) -> IndexedImplementationDeclaration {
+        self.index_implementation_in_scope(code_block_index, self.module_scope, implementation)
+    }
+
+    /// Indexes an implementation shell into an explicit containing scope.
+    ///
+    /// This operation records the anonymous binding, optional generic
+    /// telescope, body scope, and conformance inventory. Body declarations are
+    /// subsequently indexed into the returned member scope and recorded with
+    /// [`Self::record_implementation_member`].
+    pub(crate) fn index_implementation_in_scope(
+        &mut self,
+        code_block_index: usize,
+        declaration_scope: ScopeID,
+        implementation: &ImplementationDeclarationSyntax,
+    ) -> IndexedImplementationDeclaration {
+        assert!(
+            self.scope(declaration_scope).is_some(),
+            "an implementation requires an indexed same-program containing scope"
+        );
+        self.index_implementation_at_site(
+            SyntaxDeclarationSite::Source {
+                code_block_index,
+                declaration_scope,
+            },
+            implementation,
+        )
+    }
+
+    fn index_implementation_at_site(
+        &mut self,
+        site: SyntaxDeclarationSite,
+        implementation: &ImplementationDeclarationSyntax,
+    ) -> IndexedImplementationDeclaration {
+        let code_block_index = site.code_block_index();
+        let declaration_scope = site.declaration_scope();
+        let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+        self.syntaxes.push(IndexedSyntax {
+            origin: SourceSyntaxOrigin {
+                code_block_index,
+                span: implementation.span(),
+            },
+            kind: IndexedSyntaxKind::ImplementationDeclaration,
+        });
+
+        let generic_parameter_syntax = implementation
+            .generic_parameters()
+            .map(|parameters| parameters.parameters())
+            .unwrap_or_default();
+        let generic_layer_count = usize::from(implementation.generic_parameters().is_some());
+        let implementation_binding_id = DeclBindingID::new(self.program, self.bindings.len());
+        let generic_binding_start = self.bindings.len() + 1;
+        let generic_parameter_bindings = (0..generic_parameter_syntax.len())
+            .map(|ordinal| DeclBindingID::new(self.program, generic_binding_start + ordinal))
+            .collect::<Vec<_>>();
+        let generic_content_id = implementation
+            .generic_parameters()
+            .map(|_| DeclContentID::new(self.program, self.contents.len()));
+        let generic_parameter_content_start = self.contents.len() + generic_layer_count;
+        let generic_parameter_contents = (0..generic_parameter_syntax.len())
+            .map(|ordinal| {
+                DeclContentID::new(self.program, generic_parameter_content_start + ordinal)
+            })
+            .collect::<Vec<_>>();
+        let implementation_content_id = DeclContentID::new(
+            self.program,
+            generic_parameter_content_start + generic_parameter_syntax.len(),
+        );
+
+        let mut annotation_scope = declaration_scope;
+        let mut indexed_generic_parameter_bindings =
+            Vec::with_capacity(generic_parameter_syntax.len());
+        let mut indexed_generic_parameter_contents =
+            Vec::with_capacity(generic_parameter_syntax.len());
+        for (ordinal, parameter) in generic_parameter_syntax.iter().enumerate() {
+            let parameter_syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+            let visible_scope = self.allocate_scope(Some(annotation_scope));
+            self.syntaxes.push(IndexedSyntax {
+                origin: SourceSyntaxOrigin {
+                    code_block_index,
+                    span: parameter.span(),
+                },
+                kind: IndexedSyntaxKind::GenericParameter,
+            });
+            indexed_generic_parameter_bindings.push(DeclBinding {
+                origin: site.origin(parameter_syntax_id),
+                name: DeclName::named(parameter.name().text(), Some(parameter.name().span())),
+                containing_scope: visible_scope,
+                outermost_content: generic_parameter_contents[ordinal],
+            });
+            indexed_generic_parameter_contents.push(DeclContent {
+                binding: generic_parameter_bindings[ordinal],
+                outer_content: None,
+                kind: DeclContentKind::GenericParameter(GenericParameterDeclContent {
+                    generic_content: generic_content_id
+                        .expect("generic implementation parameters require generic content"),
+                    ordinal,
+                    annotation_scope,
+                }),
+            });
+            annotation_scope = visible_scope;
+        }
+
+        let telescope_scope = annotation_scope;
+        let member_scope = self.allocate_scope(Some(telescope_scope));
+        let exposed_content = generic_content_id.unwrap_or(implementation_content_id);
+        let implementation_kind = if implementation.conformance().is_some() {
+            ImplementationKind::Conformance
+        } else {
+            ImplementationKind::Plain
+        };
+
+        self.bindings.push(DeclBinding {
+            origin: site.origin(syntax_id),
+            name: DeclName::Anonymous,
+            containing_scope: declaration_scope,
+            outermost_content: exposed_content,
+        });
+        self.bindings.extend(indexed_generic_parameter_bindings);
+        if let Some(generic_content_id) = generic_content_id {
+            self.contents.push(DeclContent {
+                binding: implementation_binding_id,
+                outer_content: None,
+                kind: DeclContentKind::Generic(GenericDeclContent {
+                    parameters: generic_parameter_bindings.clone(),
+                    parameter_scope: telescope_scope,
+                    inner_content: implementation_content_id,
+                }),
+            });
+            debug_assert_eq!(
+                self.contents.len() - 1,
+                generic_content_id.index(),
+                "generic implementation content should retain its preallocated identity"
+            );
+        }
+        self.contents.extend(indexed_generic_parameter_contents);
+        self.contents.push(DeclContent {
+            binding: implementation_binding_id,
+            outer_content: generic_content_id,
+            kind: DeclContentKind::Implementation(ImplementationDeclContent {
+                kind: implementation_kind,
+                telescope_scope,
+                member_scope,
+                direct_members: Vec::new(),
+            }),
+        });
+
+        self.insert_binding_into_scope(implementation_binding_id);
+        for parameter in &generic_parameter_bindings {
+            self.insert_binding_into_scope(*parameter);
+        }
+        self.implementation_bindings.push(implementation_binding_id);
+        if implementation_kind == ImplementationKind::Conformance {
+            self.conformance_implementation_bindings
+                .entry(declaration_scope)
+                .or_default()
+                .push(implementation_binding_id);
+        }
+
+        IndexedImplementationDeclaration {
+            binding: implementation_binding_id,
+            exposed_content,
+            implementation_content: implementation_content_id,
+            generic_content: generic_content_id,
+            telescope_scope,
+            member_scope,
+        }
+    }
+
+    /// Records one named declaration as a direct implementation-body member.
+    ///
+    /// Lexical insertion happens when the member itself is indexed. This
+    /// operation records direct ownership and rejects anonymous nested
+    /// implementations as members. The list retains source order for stable
+    /// diagnostics and dumps; later matching treats membership as unordered.
+    pub(crate) fn record_implementation_member(
+        &mut self,
+        implementation_content: DeclContentID,
+        member: DeclBindingID,
+    ) -> Result<(), ImplementationMemberError> {
+        let member_data = self
+            .binding(member)
+            .ok_or(ImplementationMemberError::UnknownMember { member })?;
+        if matches!(member_data.name(), DeclName::Anonymous) {
+            return Err(ImplementationMemberError::AnonymousMember { member });
+        }
+        let actual_scope = member_data.containing_scope();
+
+        let content = self.content(implementation_content).ok_or(
+            ImplementationMemberError::UnknownImplementation {
+                implementation_content,
+            },
+        )?;
+        let DeclContentKind::Implementation(implementation) = content.kind() else {
+            return Err(ImplementationMemberError::UnknownImplementation {
+                implementation_content,
+            });
+        };
+        let expected_scope = implementation.member_scope();
+        if actual_scope != expected_scope {
+            return Err(
+                ImplementationMemberError::MemberOutsideImplementationScope {
+                    member,
+                    expected_scope,
+                    actual_scope,
+                },
+            );
+        }
+        if implementation.direct_members().contains(&member) {
+            return Err(ImplementationMemberError::DuplicateMember { member });
+        }
+
+        let DeclContentKind::Implementation(implementation) =
+            &mut self.contents[implementation_content.index()].kind
+        else {
+            unreachable!("implementation content was validated before mutation");
+        };
+        implementation.direct_members.push(member);
+        Ok(())
+    }
+
+    #[allow(
+        dead_code,
+        reason = "module-scope convenience remains a focused declaration-index test seam"
+    )]
     pub(crate) fn index_alias(
         &mut self,
         code_block_index: usize,
         alias: &AliasDeclarationSyntax,
     ) -> (SyntaxID, DeclBindingID, DeclContentID) {
-        self.index_alias_at_site(SyntaxDeclarationSite::Source { code_block_index }, alias)
+        self.index_alias_in_scope(code_block_index, self.module_scope, alias)
+    }
+
+    /// Indexes a source alias directly into an explicit containing scope.
+    pub(crate) fn index_alias_in_scope(
+        &mut self,
+        code_block_index: usize,
+        declaration_scope: ScopeID,
+        alias: &AliasDeclarationSyntax,
+    ) -> (SyntaxID, DeclBindingID, DeclContentID) {
+        assert!(
+            self.scope(declaration_scope).is_some(),
+            "an alias requires an indexed same-program containing scope"
+        );
+        self.index_alias_at_site(
+            SyntaxDeclarationSite::Source {
+                code_block_index,
+                declaration_scope,
+            },
+            alias,
+        )
     }
 
     fn index_alias_at_site(
@@ -1290,7 +2451,7 @@ impl DeclarationIndex {
         alias: &AliasDeclarationSyntax,
     ) -> (SyntaxID, DeclBindingID, DeclContentID) {
         let code_block_index = site.code_block_index();
-        let declaration_scope = site.declaration_scope(self);
+        let declaration_scope = site.declaration_scope();
         let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
         self.syntaxes.push(IndexedSyntax {
             origin: SourceSyntaxOrigin {
@@ -1356,10 +2517,7 @@ impl DeclarationIndex {
         self.insert_binding_into_scope(binding_id);
     }
 
-    #[allow(
-        dead_code,
-        reason = "the interface telescope contract precedes interface semantic indexing"
-    )]
+    #[cfg(test)]
     fn append_synthesized_generic_parameter(
         &mut self,
         generic_content: DeclContentID,
@@ -1777,6 +2935,7 @@ mod tests {
         let indexed = declarations.index_function_at_site(
             SyntaxDeclarationSite::Prelude {
                 code_block_index: 17,
+                declaration_scope: declarations.prelude_scope(),
             },
             &function,
         );
@@ -2003,6 +3162,193 @@ mod tests {
     }
 
     #[test]
+    fn reserved_interface_telescope_this_is_rejected_before_any_inventory_mutation() {
+        let (_, mut declarations) = declaration_index();
+        let module = parse_module("interface Broken<This: Type> { func value(this) }\n");
+        let [DeclarationSyntax::Interface(interface)] = module.declarations() else {
+            panic!("test source should contain exactly one interface");
+        };
+        let written_this = interface
+            .generic_parameters()
+            .expect("the test interface should have a written telescope")
+            .parameters()[0]
+            .name()
+            .span();
+
+        assert_reserved_interface_this_rejection_is_atomic(
+            &mut declarations,
+            interface,
+            written_this,
+        );
+    }
+
+    #[test]
+    fn reserved_interface_requirement_name_is_rejected_atomically() {
+        let (_, mut declarations) = declaration_index();
+        let module = parse_module("interface Broken { func This(this) }\n");
+        let [DeclarationSyntax::Interface(interface)] = module.declarations() else {
+            panic!("test source should contain exactly one interface");
+        };
+        let [InterfaceRequirementSyntax::Function(requirement)] = interface.body().requirements()
+        else {
+            panic!("test interface should contain exactly one function requirement");
+        };
+
+        assert_reserved_interface_this_rejection_is_atomic(
+            &mut declarations,
+            interface,
+            requirement.signature().name().span(),
+        );
+    }
+
+    #[test]
+    fn reserved_interface_requirement_generic_parameter_is_rejected_atomically() {
+        let (_, mut declarations) = declaration_index();
+        let module = parse_module("interface Broken { func value<This: Type>(this) }\n");
+        let [DeclarationSyntax::Interface(interface)] = module.declarations() else {
+            panic!("test source should contain exactly one interface");
+        };
+        let [InterfaceRequirementSyntax::Function(requirement)] = interface.body().requirements()
+        else {
+            panic!("test interface should contain exactly one function requirement");
+        };
+        let written_this = requirement
+            .signature()
+            .generic_parameters()
+            .expect("test requirement should have a local telescope")
+            .parameters()[0]
+            .name()
+            .span();
+
+        assert_reserved_interface_this_rejection_is_atomic(
+            &mut declarations,
+            interface,
+            written_this,
+        );
+    }
+
+    #[test]
+    fn reserved_interface_requirement_parameter_is_rejected_atomically() {
+        let (_, mut declarations) = declaration_index();
+        let module = parse_module("interface Broken { func value(This: Type) }\n");
+        let [DeclarationSyntax::Interface(interface)] = module.declarations() else {
+            panic!("test source should contain exactly one interface");
+        };
+        let [InterfaceRequirementSyntax::Function(requirement)] = interface.body().requirements()
+        else {
+            panic!("test interface should contain exactly one function requirement");
+        };
+        let written_this = requirement.signature().parameters().parameters()[0]
+            .name()
+            .span();
+
+        assert_reserved_interface_this_rejection_is_atomic(
+            &mut declarations,
+            interface,
+            written_this,
+        );
+    }
+
+    #[test]
+    fn implementation_member_validation_mutates_only_once_for_a_valid_member() {
+        let (_, mut declarations) = declaration_index();
+        let owner_module = parse_module("implement Int32 {}\n");
+        let [DeclarationSyntax::Implementation(owner_syntax)] = owner_module.declarations() else {
+            panic!("test source should contain exactly one implementation");
+        };
+        let owner = declarations.index_implementation(0, owner_syntax);
+        let owner_content = owner.implementation_content();
+
+        let valid_member = declarations.index_function_in_scope(
+            1,
+            owner.member_scope(),
+            &parse_function("func member() -> Int32 { return 0 }\n"),
+        );
+        let outer_member =
+            declarations.index_function(2, &parse_function("func outer() -> Int32 { return 0 }\n"));
+        let nested_module = parse_module("implement Int32 {}\n");
+        let [DeclarationSyntax::Implementation(nested_syntax)] = nested_module.declarations()
+        else {
+            panic!("test source should contain exactly one nested implementation");
+        };
+        let nested =
+            declarations.index_implementation_in_scope(3, owner.member_scope(), nested_syntax);
+        let unknown_content = DeclContentID::new(declarations.program, declarations.contents.len());
+        let unknown_binding = DeclBindingID::new(declarations.program, declarations.bindings.len());
+
+        assert_eq!(implementation_members(&declarations, owner_content), &[]);
+
+        let error = declarations
+            .record_implementation_member(unknown_content, valid_member.binding())
+            .unwrap_err();
+        assert_eq!(
+            error,
+            ImplementationMemberError::UnknownImplementation {
+                implementation_content: unknown_content,
+            }
+        );
+        assert_eq!(implementation_members(&declarations, owner_content), &[]);
+
+        let error = declarations
+            .record_implementation_member(owner_content, unknown_binding)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            ImplementationMemberError::UnknownMember {
+                member: unknown_binding,
+            }
+        );
+        assert_eq!(implementation_members(&declarations, owner_content), &[]);
+
+        let error = declarations
+            .record_implementation_member(owner_content, outer_member.binding())
+            .unwrap_err();
+        assert_eq!(
+            error,
+            ImplementationMemberError::MemberOutsideImplementationScope {
+                member: outer_member.binding(),
+                expected_scope: owner.member_scope(),
+                actual_scope: declarations.module_scope(),
+            }
+        );
+        assert_eq!(implementation_members(&declarations, owner_content), &[]);
+
+        let error = declarations
+            .record_implementation_member(owner_content, nested.binding())
+            .unwrap_err();
+        assert_eq!(
+            error,
+            ImplementationMemberError::AnonymousMember {
+                member: nested.binding(),
+            }
+        );
+        assert_eq!(implementation_members(&declarations, owner_content), &[]);
+
+        declarations
+            .record_implementation_member(owner_content, valid_member.binding())
+            .expect("one named declaration in the member scope should be accepted");
+        assert_eq!(
+            implementation_members(&declarations, owner_content),
+            &[valid_member.binding()]
+        );
+
+        let error = declarations
+            .record_implementation_member(owner_content, valid_member.binding())
+            .unwrap_err();
+        assert_eq!(
+            error,
+            ImplementationMemberError::DuplicateMember {
+                member: valid_member.binding(),
+            }
+        );
+        assert_eq!(
+            implementation_members(&declarations, owner_content),
+            &[valid_member.binding()],
+            "duplicate recording must preserve the one valid ownership edge"
+        );
+    }
+
+    #[test]
     fn substitution_frames_are_structurally_interned_after_atomic_validation() {
         let (types, mut declarations) = declaration_index();
         let function =
@@ -2187,6 +3533,60 @@ mod tests {
             .binding(generic_kind.parameters()[ordinal])
             .unwrap();
         parameter_binding.outermost_content()
+    }
+
+    fn assert_reserved_interface_this_rejection_is_atomic(
+        declarations: &mut DeclarationIndex,
+        interface: &InterfaceDeclarationSyntax,
+        expected_span: Span,
+    ) {
+        let inventory_shape = (
+            declarations.syntaxes.len(),
+            declarations.scopes.len(),
+            declarations.bindings.len(),
+            declarations.contents.len(),
+            declarations.implementation_bindings.clone(),
+            declarations.conformance_implementation_bindings.clone(),
+        );
+
+        let error = declarations.index_interface(23, interface).unwrap_err();
+
+        assert_eq!(
+            error,
+            ReservedInterfaceThisBinding {
+                span: expected_span,
+            }
+        );
+        assert_eq!(
+            (
+                declarations.syntaxes.len(),
+                declarations.scopes.len(),
+                declarations.bindings.len(),
+                declarations.contents.len(),
+                declarations.implementation_bindings.clone(),
+                declarations.conformance_implementation_bindings.clone(),
+            ),
+            inventory_shape,
+            "a rejected interface must not leave any partially indexed identity or inventory entry"
+        );
+        assert_eq!(
+            declarations.lookup(declarations.module_scope(), "Broken"),
+            NameLookup::NotFound
+        );
+    }
+
+    fn implementation_members(
+        declarations: &DeclarationIndex,
+        implementation_content: DeclContentID,
+    ) -> &[DeclBindingID] {
+        let content = declarations
+            .content(implementation_content)
+            .expect("test implementation content should remain indexed");
+        let DeclContentKind::Implementation(implementation) = content.kind() else {
+            panic!("test content should remain an implementation");
+        };
+
+        implementation.direct_members()
     }
 
     fn wrap_function_in_empty_generic(

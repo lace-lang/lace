@@ -11,6 +11,8 @@ mod identity;
 mod overload;
 #[cfg(test)]
 mod protocol_contract_tests;
+#[cfg(test)]
+mod protocol_declaration_contract_tests;
 mod protocols;
 mod query;
 mod semantic_database;
@@ -28,10 +30,13 @@ pub use convertibility::{TypeConvertibilityClassification, TypeConvertibilityWit
 pub use declarations::{
     AliasDeclContent, BuiltinTypeDeclContent, DeclBinding, DeclContent, DeclContentKind, DeclName,
     DeclOrigin, DeclRef, DeclarationIndex, DeclarationSelectionError, FunctionDeclContent,
-    FunctionParameterDeclContent, GenericDeclContent, GenericParameterDeclContent, IndexedSyntax,
-    IndexedSyntaxKind, LookupCandidate, NameLookup, NamedDeclName, OverloadSet, Scope,
-    SourceSyntaxOrigin, SubstitutionEnvironment, SubstitutionEnvironmentError,
-    SynthesizedDeclOrigin, SynthesizedDeclRole,
+    FunctionParameterDeclContent, FunctionRequirementDeclContent,
+    FunctionRequirementParameterDeclContent, GenericDeclContent, GenericParameterDeclContent,
+    ImplementationDeclContent, ImplementationKind, ImplementationMemberError, IndexedSyntax,
+    IndexedSyntaxKind, LookupCandidate, NameLookup, NamedDeclName, OverloadSet,
+    ProtocolDeclContent, ReservedInterfaceThisBinding, Scope, SourceSyntaxOrigin,
+    SubstitutionEnvironment, SubstitutionEnvironmentError, SynthesizedDeclOrigin,
+    SynthesizedDeclRole,
 };
 pub use identity::{
     ConformanceWitnessID, DeclBindingID, DeclContentID, ProtocolConstructorID,
@@ -68,9 +73,10 @@ use lace_syntax::{
     AliasDeclarationSyntax, BlockSyntax, CallExpressionSyntax, DeclarationSyntax,
     DiscardBindingStatementSyntax, ExpressionSyntax, FunctionDeclarationSyntax,
     GenericApplicationExpressionSyntax, GenericParameterSyntax, IdentifierExpressionSyntax,
-    InfixOperatorSequenceExpressionSyntax, ModuleSyntax, ParameterSyntax,
-    ParsedDeclarationScrapReference, ParsedStatementScrapReference, ReturnStatementSyntax,
-    ScrapReferenceStatementSyntax, ScrapReferenceSyntax, StatementSequenceSyntax, StatementSyntax,
+    ImplementationDeclarationSyntax, InfixOperatorSequenceExpressionSyntax,
+    InterfaceDeclarationSyntax, ModuleSyntax, ParameterSyntax, ParsedDeclarationScrapReference,
+    ParsedStatementScrapReference, ReturnStatementSyntax, ScrapReferenceStatementSyntax,
+    ScrapReferenceSyntax, StatementSequenceSyntax, StatementSyntax,
 };
 
 /// Checks one parsed module and returns HIR with its declaration-identity owner.
@@ -855,6 +861,7 @@ impl Error for SemanticError {}
 #[derive(Clone, Copy)]
 struct IndexedAlias<'syntax> {
     content: DeclContentID,
+    implementation: Option<DeclContentID>,
     syntax: &'syntax AliasDeclarationSyntax,
 }
 
@@ -866,8 +873,49 @@ struct IndexedFunction<'syntax> {
     generic_content: Option<DeclContentID>,
     signature_scope: ScopeID,
     code_block_index: usize,
-    output_module_index: usize,
+    placement: IndexedFunctionPlacement,
     syntax: &'syntax FunctionDeclarationSyntax,
+}
+
+/// Where an indexed function definition belongs in the source declaration graph.
+///
+/// Implementation members need stable callable identity before later implementation checks
+/// their signatures, but they must not be checked or emitted as top-level HIR
+/// while their enclosing implementation remains at a capability boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IndexedFunctionPlacement {
+    Module(usize),
+    Implementation(DeclContentID),
+}
+
+/// Source and declaration identities retained for one indexed interface.
+#[derive(Clone, Copy)]
+#[allow(
+    dead_code,
+    reason = "later implementation records interface identity before later implementation consumes checked protocol facts"
+)]
+struct IndexedInterface<'syntax> {
+    binding: DeclBindingID,
+    generic_content: DeclContentID,
+    protocol_content: DeclContentID,
+    constructor: ProtocolConstructorID,
+    syntax: &'syntax InterfaceDeclarationSyntax,
+}
+
+/// Source and declaration identities retained for one indexed implementation.
+#[derive(Clone, Copy)]
+#[allow(
+    dead_code,
+    reason = "later implementation records implementation identity before later implementation checks conformance templates"
+)]
+struct IndexedImplementation<'syntax> {
+    binding: DeclBindingID,
+    exposed_content: DeclContentID,
+    implementation_content: DeclContentID,
+    generic_content: Option<DeclContentID>,
+    telescope_scope: ScopeID,
+    member_scope: ScopeID,
+    syntax: &'syntax ImplementationDeclarationSyntax,
 }
 
 /// The canonical callable information available before any function body is checked.
@@ -1147,6 +1195,8 @@ struct SemanticChecker<'syntax> {
     compile_time_terms: CompileTimeTermStore,
     indexed_aliases: Vec<IndexedAlias<'syntax>>,
     indexed_functions: Vec<IndexedFunction<'syntax>>,
+    indexed_interfaces: Vec<IndexedInterface<'syntax>>,
+    indexed_implementations: Vec<IndexedImplementation<'syntax>>,
     indexed_declaration_spans: HashSet<Span>,
     diagnostics: Vec<Diagnostic>,
     declaration_scrap_references: &'syntax [ParsedDeclarationScrapReference],
@@ -1237,6 +1287,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             compile_time_terms: CompileTimeTermStore::new(),
             indexed_aliases: Vec::new(),
             indexed_functions: Vec::new(),
+            indexed_interfaces: Vec::new(),
+            indexed_implementations: Vec::new(),
             indexed_declaration_spans: HashSet::new(),
             diagnostics: Vec::new(),
             declaration_scrap_references,
@@ -1276,6 +1328,9 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         for alias_index in 0..self.indexed_aliases.len() {
             let indexed_alias = self.indexed_aliases[alias_index];
+            if indexed_alias.implementation.is_some() {
+                continue;
+            }
             let declaration = self
                 .declarations
                 .reference_to_content(indexed_alias.content);
@@ -1287,6 +1342,10 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         for function_index in 0..self.indexed_functions.len() {
             let indexed_function = self.indexed_functions[function_index];
+            let IndexedFunctionPlacement::Module(output_module_index) = indexed_function.placement
+            else {
+                continue;
+            };
             let generic_signature = indexed_function.generic_content.map(|generic_content| {
                 let declaration = self.declarations.reference_to_content(generic_content);
                 self.query_generic_signature(None, declaration)
@@ -1302,7 +1361,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 HIRDeclaration::Function(function)
             };
 
-            hir_modules[indexed_function.output_module_index]
+            hir_modules[output_module_index]
                 .declarations
                 .push(declaration);
         }
@@ -1362,42 +1421,70 @@ impl<'syntax> SemanticChecker<'syntax> {
         code_block_index: usize,
         declarations: &'syntax [DeclarationSyntax],
     ) {
+        self.index_declarations_in_scope(
+            output_module_index,
+            code_block_index,
+            self.declarations.module_scope(),
+            None,
+            declarations,
+        );
+    }
+
+    /// Indexes one unordered declaration set under its exact lexical owner.
+    ///
+    /// `implementation_content` distinguishes named declarations written
+    /// directly in an implementation body from module declarations. The same
+    /// indexers allocate both forms; only placement controls later root
+    /// checking and HIR emission.
+    fn index_declarations_in_scope(
+        &mut self,
+        output_module_index: usize,
+        code_block_index: usize,
+        declaration_scope: ScopeID,
+        implementation_content: Option<DeclContentID>,
+        declarations: &'syntax [DeclarationSyntax],
+    ) {
         for declaration in declarations {
             match declaration {
                 DeclarationSyntax::Alias(alias) => {
-                    self.index_alias(code_block_index, alias);
+                    self.index_alias(
+                        code_block_index,
+                        declaration_scope,
+                        implementation_content,
+                        alias,
+                    );
                 }
                 DeclarationSyntax::Function(function) => {
-                    self.index_function(output_module_index, code_block_index, function);
+                    self.index_function(
+                        output_module_index,
+                        code_block_index,
+                        declaration_scope,
+                        implementation_content,
+                        function,
+                    );
                 }
                 DeclarationSyntax::Interface(interface) => {
-                    if self.indexed_declaration_spans.insert(interface.span()) {
-                        self.emit_diagnostic(Diagnostic::new(
-                            Severity::Error,
-                            "interface semantic checking is not implemented yet",
-                            Label::new(
-                                interface.name().span(),
-                                "the parser preserves this interface, but the prototype cannot elaborate its protocol proposition yet",
-                            ),
-                        ));
-                    }
+                    self.index_interface(
+                        code_block_index,
+                        declaration_scope,
+                        implementation_content,
+                        interface,
+                    );
                 }
                 DeclarationSyntax::Implementation(implementation) => {
-                    if self.indexed_declaration_spans.insert(implementation.span()) {
-                        self.emit_diagnostic(Diagnostic::new(
-                            Severity::Error,
-                            "implementation semantic checking is not implemented yet",
-                            Label::new(
-                                implementation.implement_token().span(),
-                                "the parser preserves this implementation, but conformance and member checking are not available yet",
-                            ),
-                        ));
-                    }
+                    self.index_implementation(
+                        output_module_index,
+                        code_block_index,
+                        declaration_scope,
+                        implementation,
+                    );
                 }
                 DeclarationSyntax::ScrapReference(reference) => {
                     self.index_declaration_scrap_reference(
                         output_module_index,
                         code_block_index,
+                        declaration_scope,
+                        implementation_content,
                         reference,
                     );
                 }
@@ -1405,22 +1492,34 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
     }
 
-    fn index_alias(&mut self, code_block_index: usize, alias: &'syntax AliasDeclarationSyntax) {
+    fn index_alias(
+        &mut self,
+        code_block_index: usize,
+        declaration_scope: ScopeID,
+        implementation_content: Option<DeclContentID>,
+        alias: &'syntax AliasDeclarationSyntax,
+    ) {
         if !self.indexed_declaration_spans.insert(alias.span()) {
             return;
         }
 
-        let (_, _, content) = self.declarations.index_alias(code_block_index, alias);
+        let (_, binding, content) =
+            self.declarations
+                .index_alias_in_scope(code_block_index, declaration_scope, alias);
         self.indexed_aliases.push(IndexedAlias {
             content,
+            implementation: implementation_content,
             syntax: alias,
         });
+        self.record_direct_implementation_member(implementation_content, binding);
     }
 
     fn index_function(
         &mut self,
         output_module_index: usize,
         code_block_index: usize,
+        declaration_scope: ScopeID,
+        implementation_content: Option<DeclContentID>,
         function: &'syntax FunctionDeclarationSyntax,
     ) {
         // A declaration scrap definition may be reached through more than one
@@ -1431,7 +1530,15 @@ impl<'syntax> SemanticChecker<'syntax> {
             return;
         }
 
-        let indexed = self.declarations.index_function(code_block_index, function);
+        let indexed = self.declarations.index_function_in_scope(
+            code_block_index,
+            declaration_scope,
+            function,
+        );
+        let placement = implementation_content.map_or(
+            IndexedFunctionPlacement::Module(output_module_index),
+            IndexedFunctionPlacement::Implementation,
+        );
         self.indexed_functions.push(IndexedFunction {
             binding: indexed.binding(),
             exposed_content: indexed.exposed_content(),
@@ -1439,9 +1546,127 @@ impl<'syntax> SemanticChecker<'syntax> {
             generic_content: indexed.generic_content(),
             signature_scope: indexed.signature_scope(),
             code_block_index,
-            output_module_index,
+            placement,
             syntax: function,
         });
+        self.record_direct_implementation_member(implementation_content, indexed.binding());
+    }
+
+    fn index_interface(
+        &mut self,
+        code_block_index: usize,
+        declaration_scope: ScopeID,
+        implementation_content: Option<DeclContentID>,
+        interface: &'syntax InterfaceDeclarationSyntax,
+    ) {
+        if !self.indexed_declaration_spans.insert(interface.span()) {
+            return;
+        }
+
+        let indexed = match self.declarations.index_interface_in_scope(
+            code_block_index,
+            declaration_scope,
+            interface,
+        ) {
+            Ok(indexed) => indexed,
+            Err(error) => {
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    "interface cannot shadow synthesized `This`",
+                    Label::new(
+                        error.span(),
+                        "this name is reserved for the leading conforming-type parameter",
+                    ),
+                ));
+                return;
+            }
+        };
+        let declaration = self
+            .declarations
+            .reference_to_content(indexed.generic_content());
+        let constructor = self
+            .protocols
+            .intern_constructor(
+                &self.declarations,
+                declaration,
+                indexed.written_parameters().len() + 1,
+                indexed.requirement_contents().to_vec().into_boxed_slice(),
+            )
+            .expect("a freshly indexed interface forms one valid protocol constructor");
+        self.indexed_interfaces.push(IndexedInterface {
+            binding: indexed.binding(),
+            generic_content: indexed.generic_content(),
+            protocol_content: indexed.protocol_content(),
+            constructor,
+            syntax: interface,
+        });
+        self.record_direct_implementation_member(implementation_content, indexed.binding());
+
+        self.emit_diagnostic(Diagnostic::new(
+            Severity::Error,
+            "interface semantic checking is not implemented yet",
+            Label::new(
+                interface.name().span(),
+                "the interface and its protocol constructor are indexed, but requirement signature checking is not available yet",
+            ),
+        ));
+    }
+
+    fn index_implementation(
+        &mut self,
+        output_module_index: usize,
+        code_block_index: usize,
+        declaration_scope: ScopeID,
+        implementation: &'syntax ImplementationDeclarationSyntax,
+    ) {
+        if !self.indexed_declaration_spans.insert(implementation.span()) {
+            return;
+        }
+
+        let indexed = self.declarations.index_implementation_in_scope(
+            code_block_index,
+            declaration_scope,
+            implementation,
+        );
+        self.indexed_implementations.push(IndexedImplementation {
+            binding: indexed.binding(),
+            exposed_content: indexed.exposed_content(),
+            implementation_content: indexed.implementation_content(),
+            generic_content: indexed.generic_content(),
+            telescope_scope: indexed.telescope_scope(),
+            member_scope: indexed.member_scope(),
+            syntax: implementation,
+        });
+
+        self.index_declarations_in_scope(
+            output_module_index,
+            code_block_index,
+            indexed.member_scope(),
+            Some(indexed.implementation_content()),
+            implementation.body().declarations(),
+        );
+
+        self.emit_diagnostic(Diagnostic::new(
+            Severity::Error,
+            "implementation semantic checking is not implemented yet",
+            Label::new(
+                implementation.implement_token().span(),
+                "the implementation and its direct members are indexed, but target and direct-member semantic checking are not available yet",
+            ),
+        ));
+    }
+
+    fn record_direct_implementation_member(
+        &mut self,
+        implementation_content: Option<DeclContentID>,
+        member: DeclBindingID,
+    ) {
+        let Some(implementation_content) = implementation_content else {
+            return;
+        };
+        self.declarations
+            .record_implementation_member(implementation_content, member)
+            .expect("a direct named declaration belongs to its indexed implementation scope");
     }
 
     /// Demands the normalized compile-time value of one transparent alias.
@@ -1518,7 +1743,12 @@ impl<'syntax> SemanticChecker<'syntax> {
             return CompileTimeTerm::error(self.types.type_classifier());
         }
 
-        self.evaluate_alias_initializer(inference_root, indexed.syntax)
+        let binding = self
+            .declarations
+            .content(indexed.content)
+            .and_then(|content| self.declarations.binding(content.binding()))
+            .expect("an indexed alias retains its containing declaration scope");
+        self.evaluate_alias_initializer(inference_root, indexed.syntax, binding.containing_scope())
     }
 
     /// Evaluates the deliberately narrow first alias-initializer subset.
@@ -1532,6 +1762,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         &mut self,
         inference_root: &ActiveInferenceRoot,
         alias: &AliasDeclarationSyntax,
+        starting_scope: ScopeID,
     ) -> CompileTimeTerm {
         let ExpressionSyntax::Identifier(identifier) = alias.value() else {
             self.emit_inference_diagnostic(
@@ -1552,9 +1783,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             return CompileTimeTerm::error(self.types.type_classifier());
         };
         let name = identifier.name().text();
-        let lookup = self
-            .declarations
-            .lookup(self.declarations.module_scope(), name);
+        let lookup = self.declarations.lookup(starting_scope, name);
 
         let declaration = match lookup {
             NameLookup::NotFound => {
@@ -1604,7 +1833,11 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::Function(_)
             | DeclContentKind::Generic(_)
             | DeclContentKind::GenericParameter(_)
-            | DeclContentKind::FunctionParameter(_) => {
+            | DeclContentKind::FunctionParameter(_)
+            | DeclContentKind::Protocol(_)
+            | DeclContentKind::FunctionRequirement(_)
+            | DeclContentKind::FunctionRequirementParameter(_)
+            | DeclContentKind::Implementation(_) => {
                 self.emit_inference_diagnostic(
                     inference_root,
                     Diagnostic::new(
@@ -1710,6 +1943,8 @@ impl<'syntax> SemanticChecker<'syntax> {
         &mut self,
         output_module_index: usize,
         code_block_index: usize,
+        declaration_scope: ScopeID,
+        implementation_content: Option<DeclContentID>,
         reference: &ScrapReferenceSyntax,
     ) {
         let Some(parsed_reference) =
@@ -1740,9 +1975,11 @@ impl<'syntax> SemanticChecker<'syntax> {
             .collect::<Vec<_>>();
 
         for (definition_code_block_index, definition_module) in definition_modules {
-            self.index_declarations(
+            self.index_declarations_in_scope(
                 output_module_index,
                 definition_code_block_index,
+                declaration_scope,
+                implementation_content,
                 definition_module.declarations(),
             );
         }
@@ -2882,7 +3119,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                 }
                 DeclContentKind::Function(_)
                 | DeclContentKind::Generic(_)
-                | DeclContentKind::FunctionParameter(_) => {}
+                | DeclContentKind::FunctionParameter(_)
+                | DeclContentKind::Protocol(_)
+                | DeclContentKind::FunctionRequirement(_)
+                | DeclContentKind::FunctionRequirementParameter(_)
+                | DeclContentKind::Implementation(_) => {}
             }
         }
 
@@ -3447,7 +3688,11 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::Alias(_)
             | DeclContentKind::BuiltinType(_)
             | DeclContentKind::Function(_)
-            | DeclContentKind::Generic(_) => None,
+            | DeclContentKind::Generic(_)
+            | DeclContentKind::Protocol(_)
+            | DeclContentKind::FunctionRequirement(_)
+            | DeclContentKind::FunctionRequirementParameter(_)
+            | DeclContentKind::Implementation(_) => None,
         };
         let Some((declaration, checked_type)) = selected else {
             self.diagnose_unknown_name(inference_root, expression);
@@ -3556,12 +3801,17 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .declarations
                     .lookup(environment.body_scope, callee_syntax.name().text())
                 {
-                    if matches!(
-                        self.declarations
-                            .content(candidate.declaration().content())
-                            .map(DeclContent::kind),
-                        Some(DeclContentKind::Generic(_))
-                    ) {
+                    let is_generic_function = self
+                        .declarations
+                        .content(candidate.declaration().content())
+                        .and_then(|content| match content.kind() {
+                            DeclContentKind::Generic(generic) => {
+                                self.declarations.content(generic.inner_content())
+                            }
+                            _ => None,
+                        })
+                        .is_some_and(|inner| matches!(inner.kind(), DeclContentKind::Function(_)));
+                    if is_generic_function {
                         let arguments = expression
                             .arguments()
                             .iter()
@@ -3782,15 +4032,22 @@ impl<'syntax> SemanticChecker<'syntax> {
             .declarations
             .content(generic.content())
             .expect("a lookup candidate should resolve in the declaration index");
-        if !matches!(content.kind(), DeclContentKind::Generic(_)) {
+        let is_generic_function = match content.kind() {
+            DeclContentKind::Generic(generic) => self
+                .declarations
+                .content(generic.inner_content())
+                .is_some_and(|inner| matches!(inner.kind(), DeclContentKind::Function(_))),
+            _ => false,
+        };
+        if !is_generic_function {
             self.emit_inference_diagnostic(
                 inference_root,
                 Diagnostic::new(
                     Severity::Error,
-                    format!("`{generic_name}` is not a generic declaration"),
+                    format!("`{generic_name}` is not a generic function"),
                     Label::new(
                         base.span(),
-                        "generic arguments cannot be applied to this value",
+                        "generic call arguments require callable generic content",
                     ),
                 ),
             );
@@ -3998,7 +4255,12 @@ impl<'syntax> SemanticChecker<'syntax> {
                     checked_type: parameter.checked_type(),
                 })
             }
-            DeclContentKind::Function(_) | DeclContentKind::Generic(_) => {
+            DeclContentKind::Function(_)
+            | DeclContentKind::Generic(_)
+            | DeclContentKind::Protocol(_)
+            | DeclContentKind::FunctionRequirement(_)
+            | DeclContentKind::FunctionRequirementParameter(_)
+            | DeclContentKind::Implementation(_) => {
                 self.emit_inference_diagnostic(
                     inference_root,
                     Diagnostic::new(
@@ -4261,12 +4523,14 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         match content.kind() {
             DeclContentKind::Function(_) => {}
-            DeclContentKind::Generic(_) => {
-                unreachable!("unique generic calls are deferred before direct-callee resolution")
-            }
             DeclContentKind::Alias(_)
+            | DeclContentKind::Generic(_)
             | DeclContentKind::GenericParameter(_)
             | DeclContentKind::FunctionParameter(_)
+            | DeclContentKind::Protocol(_)
+            | DeclContentKind::FunctionRequirement(_)
+            | DeclContentKind::FunctionRequirementParameter(_)
+            | DeclContentKind::Implementation(_)
             | DeclContentKind::BuiltinType(_) => {
                 self.emit_inference_diagnostic(
                     inference_root,

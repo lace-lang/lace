@@ -339,7 +339,9 @@ impl FunctionDeclarationSyntax {
 /// The CST preserves the written telescope of the surface interface
 /// constructor. Semantic elaboration adds the synthesized leading `This`
 /// binding to form the complete internal protocol-constructor telescope; a
-/// protocol proposition does not exist until a subject is also supplied.
+/// protocol proposition does not exist until a subject is also supplied. The
+/// synthesized binding gives even an interface without written parameters a
+/// generic context in which a `where` clause may constrain `This`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InterfaceDeclarationSyntax {
     span: Span,
@@ -455,6 +457,10 @@ impl FunctionRequirementSyntax {
 }
 
 /// Concrete syntax for a plain or conformance implementation declaration.
+///
+/// Neither form has a written declaration name. Semantic indexing gives the
+/// declaration anonymous identity; only the presence of the conformance prefix
+/// makes it a candidate for automatic conformance resolution.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ImplementationDeclarationSyntax {
     span: Span,
@@ -537,7 +543,9 @@ impl ConformanceImplementationPrefixSyntax {
 /// A brace-delimited collection of complete declarations.
 ///
 /// This node is intentionally different from [`BlockSyntax`]: implementation
-/// bodies contain declarations, not runtime statements.
+/// bodies contain declarations, not runtime statements. The CST retains their
+/// source order for fidelity, while semantic indexing treats the direct body as
+/// an unordered declaration set.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeclarationBlockSyntax {
     span: Span,
@@ -1922,7 +1930,10 @@ impl<'code> Parser<'code> {
             } else {
                 None
             };
-            let where_clause = self.parse_optional_where_clause(generic_parameters.is_some())?;
+            // Every interface has the synthesized leading `This` parameter, so
+            // even a declaration with no written parameters has a binder that
+            // its `where` clause may constrain.
+            let where_clause = self.parse_optional_where_clause(true)?;
             let body = self.parse_interface_requirement_block()?;
             let span = span_between(interface_token.span(), body.span());
 
@@ -2051,12 +2062,12 @@ impl<'code> Parser<'code> {
 
     fn parse_optional_where_clause(
         &mut self,
-        has_generic_parameters: bool,
+        has_constraint_scope: bool,
     ) -> Result<Option<WhereClauseSyntax>, ParseError> {
         if !self.current_token_is_contextual_identifier("where") {
             return Ok(None);
         }
-        if !has_generic_parameters {
+        if !has_constraint_scope {
             return Err(self.error_at_current(
                 "expected a generic parameter clause before `where`",
                 "a `where` clause constrains parameters introduced by the declaration",

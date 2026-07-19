@@ -657,14 +657,12 @@ arguments work the same way: `T: Collection<Element>` requires a witness of the
 fully applied proposition represented schematically as
 `Collection<T, Element>`.
 
-An unnamed `implement Printable for Point` declaration introduces a witness that
-is eligible for automatic conformance resolution. When checking a constraint,
-the compiler gathers the unnamed witnesses visible at that use site and must
-find a unique applicable witness. Finding none leaves the constraint
-unsatisfied; finding more than one is an ambiguity. Neither source order nor a
-specificity preference manufactures a winner in the initial model. Named
-first-class witness declarations are deferred; if introduced, they are
-explicit-only by default rather than silently joining automatic resolution.
+An unnamed `implement Printable for Point` declaration introduces a witness that is eligible for automatic conformance resolution.
+When checking a constraint, the compiler gathers the unnamed witnesses visible at that use site from a dedicated conformance inventory and must find a unique applicable witness.
+Implementation declarations have no ordinary lookup name, and a plain `implement Point` declaration does not enter the conformance inventory.
+Finding no applicable witness leaves the constraint unsatisfied; finding more than one is an ambiguity.
+Neither source order nor a specificity preference manufactures a winner in the initial model.
+Named first-class witness declarations are deferred; if introduced, they are explicit-only by default rather than silently joining automatic resolution.
 
 Because an interface constructor or subject-awaiting specialization is not a
 type, using one in a position where an ordinary type is expected (for example,
