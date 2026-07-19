@@ -8,6 +8,7 @@ mod declarations;
 mod identity;
 mod query;
 mod semantic_database;
+mod specialization;
 mod types;
 
 pub use compile_time::{
@@ -18,9 +19,10 @@ pub use compile_time::{
 };
 pub use declarations::{
     AliasDeclContent, BuiltinTypeDeclContent, DeclBinding, DeclContent, DeclContentKind,
-    DeclOrigin, DeclRef, DeclarationIndex, FunctionDeclContent, FunctionParameterDeclContent,
-    GenericDeclContent, GenericParameterDeclContent, IndexedSyntax, IndexedSyntaxKind,
-    LookupCandidate, NameLookup, OverloadSet, Scope, SourceSyntaxOrigin, SubstitutionEnvironment,
+    DeclOrigin, DeclRef, DeclarationIndex, DeclarationSelectionError, FunctionDeclContent,
+    FunctionParameterDeclContent, GenericDeclContent, GenericParameterDeclContent, IndexedSyntax,
+    IndexedSyntaxKind, LookupCandidate, NameLookup, OverloadSet, Scope, SourceSyntaxOrigin,
+    SubstitutionEnvironment, SubstitutionEnvironmentError,
 };
 pub use identity::{
     DeclBindingID, DeclContentID, ScopeID, SemanticProgramID, SubstitutionEnvironmentID, SyntaxID,
@@ -30,6 +32,7 @@ pub use semantic_database::{
     RedeclarationValidation, SemanticDatabase, SemanticFact, SemanticFactRecord, SemanticQuery,
     SemanticQueryCyclePolicy,
 };
+pub use specialization::{GenericSpecializationError, SpecializationArgument};
 pub use types::{
     BuiltinType, ForeignTypeID, TrueSubtypeRelation, TrueSubtypeWitness, TypeData,
     TypeIdentityWitness, TypeProjectionError, TypeStore, TypeStoreError, UniverseLevel,
@@ -109,7 +112,7 @@ pub fn check_modules_with_scraps(
 /// pipeline boundary, not a claim that a future Lace module must occupy one
 /// file: this owner already accepts multiple module chunks sharing one
 /// unordered declaration scope.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct CheckedProgram {
     types: TypeStore,
     declarations: DeclarationIndex,

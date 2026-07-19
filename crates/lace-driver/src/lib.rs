@@ -42,7 +42,7 @@ pub enum EmitKind {
 }
 
 /// Source state and higher-level input records accepted by the requested stage.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct CompileResult {
     source_manager: SourceManager,
     inputs: Vec<CompileInput>,

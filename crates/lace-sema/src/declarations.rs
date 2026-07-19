@@ -17,13 +17,15 @@
 //! by the adjacent semantic database.
 
 use std::collections::HashMap;
+use std::error::Error;
+use std::fmt;
 
 use lace_source::Span;
 use lace_syntax::{AliasDeclarationSyntax, FunctionDeclarationSyntax};
 
 use crate::{
-    CheckedTypeTerm, DeclBindingID, DeclContentID, ScopeID, SemanticProgramID,
-    SubstitutionEnvironmentID, SyntaxID, TypeStore,
+    CheckedTypeTerm, CompileTimeNormalForm, DeclBindingID, DeclContentID, ScopeID,
+    SemanticProgramID, SubstitutionEnvironmentID, SyntaxID, TypeStore,
 };
 
 /// Source information for an indexed syntax occurrence.
@@ -357,27 +359,165 @@ impl DeclRef {
     }
 }
 
-/// One interned generic-substitution environment.
+/// One canonical generic-substitution context owned by a checked program.
 ///
-/// later implementation needs only the canonical empty environment.  The identity and
-/// owner are established now so later implementation can add parent-linked argument layers
-/// without changing every declaration reference in HIR.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SubstitutionEnvironment {
-    parent: Option<SubstitutionEnvironmentID>,
+/// A frame records one application of an exact generic declaration reference.
+/// Its parent is both the environment in which that generic was selected and
+/// the context used to interpret every normalized argument. Consequently the
+/// pair `(generic content, parent environment)` identifies the binder being
+/// applied; neither its source name nor its unqualified content identity is a
+/// sufficient substitute.
+///
+/// Environments form persistent chains. Specializing nested declarations
+/// appends frames without copying or erasing substitutions for outer binders.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum SubstitutionEnvironment {
+    /// The unique context containing no generic applications.
+    Empty,
+    /// One generic application appended to an enclosing context.
+    Frame {
+        /// The enclosing specialization context.
+        parent: SubstitutionEnvironmentID,
+        /// The exact generic content reference being applied.
+        generic: DeclRef,
+        /// Canonical arguments in generic-parameter declaration order.
+        arguments: Box<[CompileTimeNormalForm]>,
+    },
 }
 
 impl SubstitutionEnvironment {
     /// Returns whether this environment supplies no specialization layers.
-    pub fn is_empty(self) -> bool {
-        self.parent.is_none()
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
     }
 
     /// Returns the less-specialized enclosing environment, when present.
-    pub fn parent(self) -> Option<SubstitutionEnvironmentID> {
-        self.parent
+    pub fn parent(&self) -> Option<SubstitutionEnvironmentID> {
+        match self {
+            Self::Empty => None,
+            Self::Frame { parent, .. } => Some(*parent),
+        }
+    }
+
+    /// Returns the exact generic declaration reference applied by this frame.
+    ///
+    /// The reference includes the frame's parent environment. It therefore
+    /// distinguishes two applications of the same content nested beneath
+    /// distinct outer specializations.
+    pub fn generic(&self) -> Option<DeclRef> {
+        match self {
+            Self::Empty => None,
+            Self::Frame { generic, .. } => Some(*generic),
+        }
+    }
+
+    /// Returns canonical arguments in generic-parameter declaration order.
+    ///
+    /// The empty environment has no arguments. For a frame, the slice length
+    /// is exactly the arity of [`Self::generic`].
+    pub fn arguments(&self) -> &[CompileTimeNormalForm] {
+        match self {
+            Self::Empty => &[],
+            Self::Frame { arguments, .. } => arguments,
+        }
+    }
+
+    /// Returns the number of generic arguments introduced by this frame.
+    pub fn argument_count(&self) -> usize {
+        self.arguments().len()
     }
 }
+
+/// Why declaration content could not be paired with a specialization context.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeclarationSelectionError {
+    /// The content ID is foreign to this declaration index or out of bounds.
+    UnknownContent { content: DeclContentID },
+    /// The environment ID is foreign to this declaration index or out of bounds.
+    UnknownSubstitutionEnvironment {
+        environment: SubstitutionEnvironmentID,
+    },
+}
+
+impl fmt::Display for DeclarationSelectionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownContent { content } => write!(
+                formatter,
+                "declaration content {content:?} does not belong to this program"
+            ),
+            Self::UnknownSubstitutionEnvironment { environment } => write!(
+                formatter,
+                "substitution environment {environment:?} does not belong to this program"
+            ),
+        }
+    }
+}
+
+impl Error for DeclarationSelectionError {}
+
+/// A violated precondition of specialization-environment construction or use.
+///
+/// The public specialization layer retains this representation-level failure
+/// as a structured source beneath its semantic error and diagnostic vocabulary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SubstitutionEnvironmentError {
+    /// A declaration reference does not resolve in this declaration index.
+    UnknownGenericReference { generic: DeclRef },
+    /// The referenced content is valid but is not a generic binder.
+    ExpectedGenericContent { generic: DeclRef },
+    /// The argument list does not match the binder's declared arity.
+    WrongArgumentCount {
+        generic: DeclRef,
+        expected: usize,
+        actual: usize,
+    },
+    /// The active environment does not resolve in this declaration index.
+    UnknownEnvironment {
+        environment: SubstitutionEnvironmentID,
+    },
+    /// A prospective parameter reference does not resolve in this index.
+    UnknownParameterReference { parameter: DeclRef },
+    /// The referenced content is valid but is not a generic parameter.
+    ExpectedGenericParameterContent { parameter: DeclRef },
+}
+
+impl fmt::Display for SubstitutionEnvironmentError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownGenericReference { generic } => write!(
+                formatter,
+                "generic declaration reference {generic:?} does not belong to this program"
+            ),
+            Self::ExpectedGenericContent { generic } => write!(
+                formatter,
+                "declaration reference {generic:?} does not select generic content"
+            ),
+            Self::WrongArgumentCount {
+                generic,
+                expected,
+                actual,
+            } => write!(
+                formatter,
+                "generic declaration reference {generic:?} expects {expected} arguments but received {actual}"
+            ),
+            Self::UnknownEnvironment { environment } => write!(
+                formatter,
+                "substitution environment {environment:?} does not belong to this program"
+            ),
+            Self::UnknownParameterReference { parameter } => write!(
+                formatter,
+                "generic-parameter reference {parameter:?} does not belong to this program"
+            ),
+            Self::ExpectedGenericParameterContent { parameter } => write!(
+                formatter,
+                "declaration reference {parameter:?} does not select generic-parameter content"
+            ),
+        }
+    }
+}
+
+impl Error for SubstitutionEnvironmentError {}
 
 /// One declaration found by a structured lookup operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -440,7 +580,7 @@ impl Scope {
 }
 
 /// Append-only program inventory that gives semantic IDs their meaning.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct DeclarationIndex {
     program: SemanticProgramID,
     syntaxes: Vec<IndexedSyntax>,
@@ -448,6 +588,7 @@ pub struct DeclarationIndex {
     bindings: Vec<DeclBinding>,
     contents: Vec<DeclContent>,
     substitution_environments: Vec<SubstitutionEnvironment>,
+    substitution_environment_ids: HashMap<SubstitutionEnvironment, SubstitutionEnvironmentID>,
     prelude_scope: ScopeID,
     module_scope: ScopeID,
     empty_substitutions: SubstitutionEnvironmentID,
@@ -455,16 +596,23 @@ pub struct DeclarationIndex {
 
 impl DeclarationIndex {
     pub(crate) fn new(program: SemanticProgramID, types: &TypeStore) -> Self {
+        let empty_substitutions = SubstitutionEnvironmentID::new(program, 0);
+        let mut substitution_environment_ids = HashMap::new();
+        let previous = substitution_environment_ids
+            .insert(SubstitutionEnvironment::Empty, empty_substitutions);
+        debug_assert!(previous.is_none(), "the empty environment is inserted once");
+
         let mut index = Self {
             program,
             syntaxes: Vec::new(),
             scopes: Vec::new(),
             bindings: Vec::new(),
             contents: Vec::new(),
-            substitution_environments: vec![SubstitutionEnvironment { parent: None }],
+            substitution_environments: vec![SubstitutionEnvironment::Empty],
+            substitution_environment_ids,
             prelude_scope: ScopeID::new(program, 0),
             module_scope: ScopeID::new(program, 0),
-            empty_substitutions: SubstitutionEnvironmentID::new(program, 0),
+            empty_substitutions,
         };
 
         let prelude_scope = index.allocate_scope(None);
@@ -526,6 +674,39 @@ impl DeclarationIndex {
             .flatten()
     }
 
+    /// Returns the number of canonical specialization environments allocated.
+    ///
+    /// The count includes the empty environment. It is primarily an observable
+    /// interning invariant: repeated construction of the same frame does not
+    /// increase this value.
+    pub fn substitution_environment_count(&self) -> usize {
+        self.substitution_environments.len()
+    }
+
+    /// Selects already-resolved declaration content under one environment.
+    ///
+    /// This operation only validates and records the two semantic identities.
+    /// In particular, it does not interpret [`DeclContent::outer_content`] as a
+    /// namespace relationship and does not search for members or wrapped
+    /// content. Callers must first resolve the exact content layer they intend
+    /// to select.
+    pub fn select_content_under_substitutions(
+        &self,
+        content: DeclContentID,
+        substitutions: SubstitutionEnvironmentID,
+    ) -> Result<DeclRef, DeclarationSelectionError> {
+        if self.content(content).is_none() {
+            return Err(DeclarationSelectionError::UnknownContent { content });
+        }
+        if self.substitution_environment(substitutions).is_none() {
+            return Err(DeclarationSelectionError::UnknownSubstitutionEnvironment {
+                environment: substitutions,
+            });
+        }
+
+        Ok(DeclRef::new(content, substitutions))
+    }
+
     /// Returns the canonical environment containing no generic substitutions.
     ///
     /// Compile-time normalization starts from this environment before later
@@ -546,6 +727,128 @@ impl DeclarationIndex {
             && self
                 .substitution_environment(declaration.substitutions())
                 .is_some()
+    }
+
+    /// Returns the canonical argument bound to an exact generic parameter.
+    ///
+    /// `parameter` identifies both the parameter content and the environment in
+    /// which its owning generic was selected. The search walks outward from
+    /// `active_environment` and matches that exact owner reference before using
+    /// the parameter's ordinal. Source names never participate. This makes an
+    /// outer parameter available beneath nested specializations without
+    /// allowing a same-named inner binder to capture it.
+    pub(crate) fn substitution_for_generic_parameter(
+        &self,
+        active_environment: SubstitutionEnvironmentID,
+        parameter: DeclRef,
+    ) -> Result<Option<&CompileTimeNormalForm>, SubstitutionEnvironmentError> {
+        if !self.contains_reference(parameter) {
+            return Err(SubstitutionEnvironmentError::UnknownParameterReference { parameter });
+        }
+
+        let parameter_content = self
+            .content(parameter.content())
+            .expect("contains_reference validated the parameter content");
+        let DeclContentKind::GenericParameter(parameter_kind) = parameter_content.kind() else {
+            return Err(
+                SubstitutionEnvironmentError::ExpectedGenericParameterContent { parameter },
+            );
+        };
+        let exact_generic =
+            DeclRef::new(parameter_kind.generic_content(), parameter.substitutions());
+
+        let mut current = active_environment;
+        loop {
+            let environment = self.substitution_environment(current).ok_or(
+                SubstitutionEnvironmentError::UnknownEnvironment {
+                    environment: current,
+                },
+            )?;
+
+            match environment {
+                SubstitutionEnvironment::Empty => return Ok(None),
+                SubstitutionEnvironment::Frame {
+                    parent,
+                    generic,
+                    arguments,
+                } => {
+                    // Every frame passes these checks before it reaches either
+                    // arena or interning map. Keep assertions near the lookup
+                    // that relies on them so representation drift fails loudly.
+                    debug_assert_eq!(generic.substitutions(), *parent);
+                    debug_assert!(matches!(
+                        self.content(generic.content()).map(DeclContent::kind),
+                        Some(DeclContentKind::Generic(_))
+                    ));
+
+                    if *generic == exact_generic {
+                        return Ok(Some(arguments.get(parameter_kind.ordinal()).expect(
+                            "an interned frame has one argument per generic parameter",
+                        )));
+                    }
+                    current = *parent;
+                }
+            }
+        }
+    }
+
+    /// Interns one fully validated generic application as a persistent frame.
+    ///
+    /// The semantic specialization layer must normalize arguments and verify
+    /// their parameter types before calling this final storage operation. This
+    /// method enforces the declaration-side invariants: `generic` must select a
+    /// generic content layer, its environment is the new frame's parent, and
+    /// the argument list must have exactly the binder's arity.
+    ///
+    /// Validation and the canonical-map lookup precede every mutation. A
+    /// rejected request therefore cannot leave either storage structure partly
+    /// updated, while an equivalent request returns the existing identity.
+    pub(crate) fn intern_substitution_environment(
+        &mut self,
+        generic: DeclRef,
+        arguments: Box<[CompileTimeNormalForm]>,
+    ) -> Result<SubstitutionEnvironmentID, SubstitutionEnvironmentError> {
+        if !self.contains_reference(generic) {
+            return Err(SubstitutionEnvironmentError::UnknownGenericReference { generic });
+        }
+
+        let generic_content = self
+            .content(generic.content())
+            .expect("contains_reference validated the generic content");
+        let DeclContentKind::Generic(generic_kind) = generic_content.kind() else {
+            return Err(SubstitutionEnvironmentError::ExpectedGenericContent { generic });
+        };
+        let expected = generic_kind.parameters().len();
+        let actual = arguments.len();
+        if actual != expected {
+            return Err(SubstitutionEnvironmentError::WrongArgumentCount {
+                generic,
+                expected,
+                actual,
+            });
+        }
+
+        let environment = SubstitutionEnvironment::Frame {
+            parent: generic.substitutions(),
+            generic,
+            arguments,
+        };
+        if let Some(existing) = self.substitution_environment_ids.get(&environment) {
+            return Ok(*existing);
+        }
+
+        // All fallible validation is complete. The append occurs first so an
+        // ID in the map always names an initialized arena element; insertion
+        // cannot fail and the absence of a prior key was checked above.
+        let id = SubstitutionEnvironmentID::new(self.program, self.substitution_environments.len());
+        self.substitution_environments.push(environment.clone());
+        let previous = self.substitution_environment_ids.insert(environment, id);
+        debug_assert!(
+            previous.is_none(),
+            "the canonical-map lookup found no frame"
+        );
+
+        Ok(id)
     }
 
     /// Looks up one name from a lexical scope.
@@ -1167,6 +1470,160 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn substitution_frames_are_structurally_interned_after_atomic_validation() {
+        let (types, mut declarations) = declaration_index();
+        let function =
+            parse_function("func pair<Left: Int32, Right: Int32>() -> Int32 { return 0 }\n");
+        let indexed = declarations.index_function(0, &function);
+        let generic = declarations.reference_to_content(indexed.generic_content().unwrap());
+        let left = CompileTimeNormalForm::Concrete(types.int32_value(1));
+        let right = CompileTimeNormalForm::Concrete(types.int32_value(2));
+
+        assert_eq!(declarations.substitution_environment_count(), 1);
+        assert!(declarations
+            .substitution_environment(declarations.empty_substitutions())
+            .unwrap()
+            .is_empty());
+
+        let error = declarations
+            .intern_substitution_environment(generic, vec![left.clone()].into_boxed_slice())
+            .unwrap_err();
+        assert_eq!(
+            error,
+            SubstitutionEnvironmentError::WrongArgumentCount {
+                generic,
+                expected: 2,
+                actual: 1,
+            }
+        );
+        assert_eq!(
+            declarations.substitution_environment_count(),
+            1,
+            "a rejected frame must not partially mutate either intern table"
+        );
+
+        let concrete_function = declarations.reference_to_content(indexed.function_content());
+        let error = declarations
+            .intern_substitution_environment(
+                concrete_function,
+                vec![left.clone(), right.clone()].into_boxed_slice(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            error,
+            SubstitutionEnvironmentError::ExpectedGenericContent {
+                generic: concrete_function,
+            }
+        );
+        assert_eq!(declarations.substitution_environment_count(), 1);
+
+        let foreign_environment = SubstitutionEnvironmentID::new(SemanticProgramID::fresh(), 0);
+        assert_eq!(
+            declarations.select_content_under_substitutions(
+                indexed.generic_content().unwrap(),
+                foreign_environment,
+            ),
+            Err(DeclarationSelectionError::UnknownSubstitutionEnvironment {
+                environment: foreign_environment,
+            })
+        );
+
+        let arguments = vec![left, right].into_boxed_slice();
+        let first = declarations
+            .intern_substitution_environment(generic, arguments.clone())
+            .unwrap();
+        let repeated = declarations
+            .intern_substitution_environment(generic, arguments.clone())
+            .unwrap();
+
+        assert_eq!(first, repeated);
+        assert_eq!(declarations.substitution_environment_count(), 2);
+        let frame = declarations.substitution_environment(first).unwrap();
+        assert!(!frame.is_empty());
+        assert_eq!(frame.parent(), Some(declarations.empty_substitutions()));
+        assert_eq!(frame.generic(), Some(generic));
+        assert_eq!(frame.arguments(), arguments.as_ref());
+        assert_eq!(frame.argument_count(), 2);
+    }
+
+    #[test]
+    fn nested_frames_substitute_parameters_by_exact_binder_and_ordinal() {
+        let (types, mut declarations) = declaration_index();
+        let outer = declarations.index_function(
+            0,
+            &parse_function("func outer<N: Int32>() -> Int32 { return 0 }\n"),
+        );
+        let inner = declarations.index_function(
+            1,
+            &parse_function("func inner<N: Int32>() -> Int32 { return 0 }\n"),
+        );
+        let outer_generic_id = outer.generic_content().unwrap();
+        let inner_generic_id = inner.generic_content().unwrap();
+        let outer_parameter_id = generic_parameter_content(&declarations, outer_generic_id, 0);
+        let inner_parameter_id = generic_parameter_content(&declarations, inner_generic_id, 0);
+        let outer_generic = declarations.reference_to_content(outer_generic_id);
+        let outer_parameter = declarations.reference_to_content(outer_parameter_id);
+        let outer_argument = CompileTimeNormalForm::Concrete(types.int32_value(4));
+        let inner_argument = CompileTimeNormalForm::Concrete(types.int32_value(8));
+
+        let outer_environment = declarations
+            .intern_substitution_environment(
+                outer_generic,
+                vec![outer_argument.clone()].into_boxed_slice(),
+            )
+            .unwrap();
+        let inner_generic = declarations
+            .select_content_under_substitutions(inner_generic_id, outer_environment)
+            .unwrap();
+        let inner_parameter = declarations
+            .select_content_under_substitutions(inner_parameter_id, outer_environment)
+            .unwrap();
+        let inner_environment = declarations
+            .intern_substitution_environment(
+                inner_generic,
+                vec![inner_argument.clone()].into_boxed_slice(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            declarations
+                .substitution_for_generic_parameter(inner_environment, inner_parameter)
+                .unwrap(),
+            Some(&inner_argument)
+        );
+        assert_eq!(
+            declarations
+                .substitution_for_generic_parameter(inner_environment, outer_parameter)
+                .unwrap(),
+            Some(&outer_argument),
+            "the parent chain must preserve substitutions for outer binders"
+        );
+        assert_eq!(
+            declarations
+                .substitution_for_generic_parameter(
+                    inner_environment,
+                    declarations.reference_to_content(inner_parameter_id),
+                )
+                .unwrap(),
+            None,
+            "the same content beneath a different environment is a different binder"
+        );
+
+        let selected_inner_content = declarations
+            .select_content_under_substitutions(inner.function_content(), inner_environment)
+            .unwrap();
+        assert_eq!(selected_inner_content.substitutions(), inner_environment);
+        assert_eq!(
+            declarations
+                .content(selected_inner_content.content())
+                .unwrap()
+                .outer_content(),
+            Some(inner_generic_id),
+            "selection must not reinterpret content wrapping as a namespace path"
+        );
+    }
+
     fn parse_function(text: &str) -> FunctionDeclarationSyntax {
         let module = parse_module(text);
         let [DeclarationSyntax::Function(function)] = module.declarations() else {
@@ -1183,6 +1640,21 @@ mod tests {
             .generic_parameters()
             .expect("test function should be generic")
             .parameters()
+    }
+
+    fn generic_parameter_content(
+        declarations: &DeclarationIndex,
+        generic_id: DeclContentID,
+        ordinal: usize,
+    ) -> DeclContentID {
+        let generic = declarations.content(generic_id).unwrap();
+        let DeclContentKind::Generic(generic_kind) = generic.kind() else {
+            panic!("test declaration should expose generic content");
+        };
+        let parameter_binding = declarations
+            .binding(generic_kind.parameters()[ordinal])
+            .unwrap();
+        parameter_binding.outermost_content()
     }
 
     fn parse_module(text: &str) -> ModuleSyntax {

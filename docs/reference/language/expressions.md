@@ -179,6 +179,14 @@ which arguments must denote types and which may denote other compile-time
 values. An argument list may be empty and, like other argument lists, may have
 a trailing comma.
 
+Arguments bind to generic parameters positionally and in telescope order. Each
+parameter must receive exactly one argument unless the declaration supplies a
+default; Lace does not currently provide default generic arguments. Every
+argument must be available as a compile-time term, and its type must be usable
+as the parameter's declared type after substituting all earlier arguments in
+the same application. These rules apply uniformly to type-valued and
+ordinary-value arguments.
+
 Generic application composes from left to right with member access, calls, and
 other postfix operations:
 

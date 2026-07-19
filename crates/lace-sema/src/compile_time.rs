@@ -20,8 +20,9 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
-    BuiltinType, DeclContentKind, DeclRef, DeclarationIndex, SemanticDatabase, SemanticFact,
-    SemanticQuery, SubstitutionEnvironmentID, TypeID, TypeStore,
+    BuiltinType, DeclContentKind, DeclRef, DeclarationIndex, GenericParameterSignature,
+    GenericSignature, SemanticDatabase, SemanticFact, SemanticQuery, SubstitutionEnvironmentError,
+    SubstitutionEnvironmentID, TypeID, TypeProjectionError, TypeStore, TypeStoreError,
 };
 
 /// One exact semantic value known during compilation.
@@ -485,6 +486,20 @@ pub enum CompileTimeNormalizationError {
     ConcreteSpecializationUnsupported {
         declaration: DeclRef,
     },
+    TypeClassification {
+        term: CompileTimeTerm,
+        source: TypeStoreError,
+    },
+    TypeProjection {
+        term: CompileTimeTerm,
+        source: TypeProjectionError,
+    },
+    TypeUnavailable {
+        term: CompileTimeTerm,
+    },
+    SubstitutionEnvironment {
+        source: SubstitutionEnvironmentError,
+    },
 }
 
 impl fmt::Display for CompileTimeNormalizationError {
@@ -533,11 +548,37 @@ impl fmt::Display for CompileTimeNormalizationError {
             Self::ConcreteSpecializationUnsupported { .. } => formatter.write_str(
                 "normalization of a fully concrete declaration specialization is not implemented",
             ),
+            Self::TypeClassification { source, .. } => source.fmt(formatter),
+            Self::TypeProjection { source, .. } => source.fmt(formatter),
+            Self::TypeUnavailable { .. } => {
+                formatter.write_str("the compile-time term's semantic type is unavailable")
+            }
+            Self::SubstitutionEnvironment { source } => source.fmt(formatter),
         }
     }
 }
 
-impl Error for CompileTimeNormalizationError {}
+impl Error for CompileTimeNormalizationError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::TypeClassification { source, .. } => Some(source),
+            Self::TypeProjection { source, .. } => Some(source),
+            Self::SubstitutionEnvironment { source } => Some(source),
+            Self::ForeignType { .. }
+            | Self::ForeignDeclaration { .. }
+            | Self::ForeignEnvironment { .. }
+            | Self::CompoundTermFromAnotherStore { .. }
+            | Self::UnknownCompoundTerm { .. }
+            | Self::WrongIntrinsicArity { .. }
+            | Self::WrongIntrinsicOperand { .. }
+            | Self::IncompatibleIntegerOperands { .. }
+            | Self::IntegerOverflow { .. }
+            | Self::InvalidSignedIntegerWidth { .. }
+            | Self::ConcreteSpecializationUnsupported { .. }
+            | Self::TypeUnavailable { .. } => None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum EvaluationValue {
@@ -571,10 +612,29 @@ impl<'a> CompileTimeNormalizer<'a> {
 
     /// Returns the environment for an unspecialized program context.
     pub fn empty_environment(&self) -> NormalizationEnvironment {
-        NormalizationEnvironment {
-            base: self.declarations.empty_substitutions(),
-            substitutions: HashMap::new(),
+        self.environment_for(self.declarations.empty_substitutions())
+            .expect("the declaration index must retain its canonical empty environment")
+    }
+
+    /// Creates a normalization overlay above one canonical specialization.
+    ///
+    /// The base is semantically active: rigid generic parameters first consult
+    /// explicit overlay entries and then walk the canonical parent-linked
+    /// frames represented by this identity. Keeping construction checked makes
+    /// a normalization environment safe to pass between independent semantic
+    /// services without exposing its substitution map.
+    pub fn environment_for(
+        &self,
+        base: SubstitutionEnvironmentID,
+    ) -> Result<NormalizationEnvironment, CompileTimeNormalizationError> {
+        if self.declarations.substitution_environment(base).is_none() {
+            return Err(CompileTimeNormalizationError::ForeignEnvironment { environment: base });
         }
+
+        Ok(NormalizationEnvironment {
+            base,
+            substitutions: HashMap::new(),
+        })
     }
 
     /// Normalizes one term under explicit declaration substitutions.
@@ -632,6 +692,14 @@ impl<'a> CompileTimeNormalizer<'a> {
             CompileTimeTerm::RigidParameter(declaration) => {
                 self.validate_declaration(declaration)?;
                 if let Some(replacement) = environment.replacement(declaration) {
+                    self.evaluate_normal_form(replacement)
+                } else if let Some(replacement) = self
+                    .declarations
+                    .substitution_for_generic_parameter(environment.base, declaration)
+                    .map_err(
+                        |source| CompileTimeNormalizationError::SubstitutionEnvironment { source },
+                    )?
+                {
                     self.evaluate_normal_form(replacement)
                 } else {
                     Ok(EvaluationValue::Neutral(
@@ -933,24 +1001,149 @@ impl<'a> CompileTimeNormalizer<'a> {
     }
 
     fn rigid_parameter_declared_type(&self, declaration: DeclRef) -> Option<CheckedTypeTerm> {
+        self.rigid_parameter_signature(declaration)
+            .map(|(_, parameter)| parameter.declared_type())
+    }
+
+    /// Finds the parametric signature slot behind one contextual parameter.
+    ///
+    /// Checked source stores one reusable signature template. Selecting that
+    /// generic below an outer specialization changes complete `DeclRef`s but
+    /// deliberately does not clone semantic facts. Content identity therefore
+    /// locates the stable slot, while the caller's environment supplies its
+    /// contextual substitutions.
+    fn rigid_parameter_signature(
+        &self,
+        declaration: DeclRef,
+    ) -> Option<(&GenericSignature, GenericParameterSignature)> {
         let parameter = self.declarations.content(declaration.content())?;
         let DeclContentKind::GenericParameter(parameter) = parameter.kind() else {
             return None;
         };
-        let generic = DeclRef::new(parameter.generic_content(), declaration.substitutions());
-        let record = self
-            .semantic_database
-            .record(SemanticQuery::GenericSignature(generic))?;
-        let SemanticFact::GenericSignature(signature) = record.fact() else {
-            return None;
+        let exact_generic = DeclRef::new(parameter.generic_content(), declaration.substitutions());
+        let template_generic = self
+            .declarations
+            .reference_to_content(parameter.generic_content());
+
+        [exact_generic, template_generic]
+            .into_iter()
+            .find_map(|generic| {
+                let record = self
+                    .semantic_database
+                    .record(SemanticQuery::GenericSignature(generic))?;
+                let SemanticFact::GenericSignature(signature) = record.fact() else {
+                    return None;
+                };
+
+                let parameter =
+                    signature.parameters().iter().copied().find(|candidate| {
+                        candidate.declaration().content() == declaration.content()
+                    })?;
+
+                Some((signature, parameter))
+            })
+    }
+
+    fn normalize_rigid_parameter_type(
+        &self,
+        declaration: DeclRef,
+        environment: &NormalizationEnvironment,
+    ) -> Result<CompileTimeNormalForm, CompileTimeNormalizationError> {
+        let (signature, parameter) = self.rigid_parameter_signature(declaration).ok_or(
+            CompileTimeNormalizationError::TypeUnavailable {
+                term: CompileTimeTerm::RigidParameter(declaration),
+            },
+        )?;
+        let mut type_environment = environment.clone();
+
+        // A contextual parameter such as `V@Foo<Int32>` is found through the
+        // reusable empty-context signature slot `V@Empty`. Rebind every slot
+        // to the selected generic's parent, obtain any argument supplied by the
+        // active canonical frame, and expose that value under the template key
+        // used inside dependent declared types such as `V: T`.
+        for template_parameter in signature.parameters().iter().copied() {
+            let contextual_parameter = DeclRef::new(
+                template_parameter.declaration().content(),
+                declaration.substitutions(),
+            );
+            let Some(argument) = self
+                .declarations
+                .substitution_for_generic_parameter(environment.base, contextual_parameter)
+                .map_err(
+                    |source| CompileTimeNormalizationError::SubstitutionEnvironment { source },
+                )?
+            else {
+                continue;
+            };
+
+            type_environment = type_environment
+                .with_substitution(template_parameter.declaration(), argument.clone());
+        }
+
+        self.normalize(
+            parameter.declared_type().as_compile_time_term(),
+            &type_environment,
+        )
+    }
+
+    /// Normalizes the semantic type of one already compile-time term.
+    ///
+    /// This is the typed boundary used by generic specialization. It does not
+    /// infer whether an arbitrary runtime expression can become compile-time;
+    /// callers must already have crossed that evaluation-category boundary.
+    /// The result is itself a normal compile-time term because parameter types
+    /// may depend on enclosing specialization arguments.
+    pub(crate) fn normalize_type_of(
+        &self,
+        term: CompileTimeTerm,
+        environment: &NormalizationEnvironment,
+    ) -> Result<CompileTimeNormalForm, CompileTimeNormalizationError> {
+        let normalized_value = self.normalize(term, environment)?;
+        if let CompileTimeNormalForm::Poisoned { type_id } = &normalized_value {
+            return Ok(CompileTimeNormalForm::Poisoned { type_id: *type_id });
+        }
+
+        let type_term = match term {
+            CompileTimeTerm::Concrete(value) => {
+                if let Some((type_id, _, _)) = value.as_signed_integer() {
+                    CheckedTypeTerm::new(
+                        CompileTimeTerm::Concrete(ConcreteValue::type_value(type_id)),
+                        type_id,
+                    )
+                } else {
+                    let denoted_type = self.types.project_type_term(term).map_err(|source| {
+                        CompileTimeNormalizationError::TypeProjection { term, source }
+                    })?;
+                    self.types
+                        .most_specific_type_of(denoted_type)
+                        .map_err(|source| CompileTimeNormalizationError::TypeClassification {
+                            term,
+                            source,
+                        })?
+                }
+            }
+            CompileTimeTerm::RigidParameter(declaration) => {
+                return self.normalize_rigid_parameter_type(declaration, environment);
+            }
+            CompileTimeTerm::Compound(id) => match self.terms.resolve(id)? {
+                CompoundCompileTimeTerm::IntrinsicApplication {
+                    intrinsic: CompileTimeIntrinsic::IntegerAdd,
+                    ..
+                } => self.types.int32(),
+                CompoundCompileTimeTerm::Specialization { declaration, .. } => {
+                    return Err(
+                        CompileTimeNormalizationError::ConcreteSpecializationUnsupported {
+                            declaration: *declaration,
+                        },
+                    );
+                }
+            },
+            CompileTimeTerm::Error { type_id } => {
+                return Ok(CompileTimeNormalForm::Poisoned { type_id });
+            }
         };
 
-        signature
-            .parameters()
-            .iter()
-            .copied()
-            .find(|parameter| parameter.declaration() == declaration)
-            .map(|parameter| parameter.declared_type())
+        self.normalize(type_term.as_compile_time_term(), environment)
     }
 
     fn validate_concrete(&self, value: ConcreteValue) -> Result<(), CompileTimeNormalizationError> {
