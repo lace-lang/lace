@@ -15,6 +15,12 @@
 //! transaction commits and those exact plans materialize the call. Rejections
 //! remain structured data used by one call-site diagnostic; they are never
 //! emitted as speculative standalone errors.
+//!
+//! An explicit generic clause follows the same ownership rule. Its source terms
+//! cross into the compile-time category once, but each generic candidate only
+//! prepares a sealed specialization plan in its child world. The selected plan
+//! is consumed to intern one environment and demand one specialized callable
+//! fact; every other plan disappears without rollback.
 
 use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_source::Span;
@@ -25,7 +31,10 @@ use super::{
         ActiveInferenceRoot, CandidateInferenceClosure, CandidateInferenceTransaction,
         CandidateInferenceWorld,
     },
-    CallableSignature, DeclContent, DeclContentKind, DeclRef, HIRCallExpression,
+    specialization::{
+        GenericSpecializationError, PreparedGenericSpecialization, SpecializationArgument,
+    },
+    CallableSignature, DeclContent, DeclContentKind, DeclRef, GenericSignature, HIRCallExpression,
     HIRErrorExpression, HIRExpression, LookupCandidate, SemanticChecker, TypeConvertibilityWitness,
 };
 
@@ -66,6 +75,7 @@ impl DeferredOverloadSet {
 pub(super) struct DeferredCall {
     span: Span,
     callee: DeferredOverloadSet,
+    explicit_generic_arguments: Option<DeferredExplicitGenericArguments>,
     arguments: Box<[PrecheckedExpression]>,
 }
 
@@ -73,11 +83,13 @@ impl DeferredCall {
     pub(super) fn new(
         span: Span,
         callee: DeferredOverloadSet,
+        explicit_generic_arguments: Option<DeferredExplicitGenericArguments>,
         arguments: impl Into<Box<[PrecheckedExpression]>>,
     ) -> Self {
         Self {
             span,
             callee,
+            explicit_generic_arguments,
             arguments: arguments.into(),
         }
     }
@@ -91,6 +103,53 @@ impl DeferredCall {
     }
 }
 
+/// Candidate-independent meaning of one explicit `<...>` clause.
+///
+/// Source expressions cross the compile-time boundary once, before candidate
+/// checking. Their semantic arguments can then be tested against every generic
+/// telescope without re-emitting syntax diagnostics. Spans remain attached so
+/// an aggregate no-match diagnostic can point back to the exact argument that
+/// rejected a particular candidate.
+pub(super) struct DeferredExplicitGenericArguments {
+    application_span: Span,
+    arguments: Box<[SpecializationArgument]>,
+    argument_spans: Box<[Span]>,
+}
+
+impl DeferredExplicitGenericArguments {
+    pub(super) fn new(
+        application_span: Span,
+        arguments: impl Into<Box<[SpecializationArgument]>>,
+        argument_spans: impl Into<Box<[Span]>>,
+    ) -> Self {
+        let arguments = arguments.into();
+        let argument_spans = argument_spans.into();
+        assert_eq!(
+            arguments.len(),
+            argument_spans.len(),
+            "each explicit generic argument retains its own source span",
+        );
+
+        Self {
+            application_span,
+            arguments,
+            argument_spans,
+        }
+    }
+
+    fn arguments(&self) -> &[SpecializationArgument] {
+        &self.arguments
+    }
+
+    fn application_span(&self) -> Span {
+        self.application_span
+    }
+
+    fn argument_span(&self, index: usize) -> Option<Span> {
+        self.argument_spans.get(index).copied()
+    }
+}
+
 /// Immutable declaration knowledge demanded before speculative work begins.
 enum CandidateShape {
     Ordinary {
@@ -99,6 +158,7 @@ enum CandidateShape {
     },
     Generic {
         declaration: DeclRef,
+        template_signature: GenericSignature,
     },
     NonCallable {
         declaration: DeclRef,
@@ -112,7 +172,7 @@ impl CandidateShape {
     fn declaration(&self) -> DeclRef {
         match self {
             Self::Ordinary { declaration, .. }
-            | Self::Generic { declaration }
+            | Self::Generic { declaration, .. }
             | Self::NonCallable { declaration }
             | Self::Poisoned { declaration } => *declaration,
         }
@@ -296,12 +356,18 @@ fn universal_dominator_index(evidence: &[&CandidateEvidence]) -> Option<usize> {
 }
 
 struct PreparedCandidate {
-    declaration: DeclRef,
+    source_declaration: DeclRef,
+    callee: PreparedCallee,
     signature: CallableSignature,
     argument_plans: Box<[PreparedCoercion]>,
     result_plan: Option<PreparedCoercion>,
     evidence: CandidateEvidence,
     transaction: Box<CandidateInferenceTransaction>,
+}
+
+enum PreparedCallee {
+    Ordinary(DeclRef),
+    ExplicitGeneric(PreparedGenericSpecialization),
 }
 
 struct CandidateRejection {
@@ -323,6 +389,13 @@ enum CandidateRejectionReason {
         actual: super::CheckedTypeTerm,
         expected: super::CheckedTypeTerm,
     },
+    ExplicitGenericArgumentsOnNonGeneric {
+        application_span: Span,
+    },
+    GenericSpecialization {
+        error: Box<GenericSpecializationError>,
+        argument_span: Option<Span>,
+    },
     ContradictoryRequirements,
     NonCallable,
 }
@@ -342,6 +415,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let DeferredCall {
             span,
             callee,
+            explicit_generic_arguments,
             arguments,
         } = call;
 
@@ -356,7 +430,13 @@ impl<'syntax> SemanticChecker<'syntax> {
         let dispositions = shapes
             .into_iter()
             .map(|shape| {
-                self.prepare_overload_candidate(inference_root, shape, &arguments, expected_result)
+                self.prepare_overload_candidate(
+                    inference_root,
+                    shape,
+                    explicit_generic_arguments.as_ref(),
+                    &arguments,
+                    expected_result,
+                )
             })
             .collect::<Vec<_>>();
 
@@ -445,7 +525,18 @@ impl<'syntax> SemanticChecker<'syntax> {
                     }
                 }
             }
-            DeclContentKind::Generic(_) => CandidateShape::Generic { declaration },
+            DeclContentKind::Generic(_) => {
+                let template_signature =
+                    self.query_generic_signature(Some(inference_root), declaration);
+                if template_signature.contains_error() {
+                    CandidateShape::Poisoned { declaration }
+                } else {
+                    CandidateShape::Generic {
+                        declaration,
+                        template_signature,
+                    }
+                }
+            }
             DeclContentKind::Alias(_)
             | DeclContentKind::FunctionParameter(_)
             | DeclContentKind::GenericParameter(_)
@@ -457,6 +548,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         &self,
         inference_root: &ActiveInferenceRoot,
         shape: CandidateShape,
+        explicit_generic_arguments: Option<&DeferredExplicitGenericArguments>,
         arguments: &[PrecheckedExpression],
         expected_result: Option<super::CheckedTypeTerm>,
     ) -> CandidateDisposition {
@@ -469,11 +561,63 @@ impl<'syntax> SemanticChecker<'syntax> {
             .solver
             .fork_candidate_world(&self.types, inference_root)
             .expect("an overload candidate forks from its active statement root");
-        let signature = match shape {
-            CandidateShape::Ordinary { signature, .. } => signature,
-            CandidateShape::Generic { .. } => {
-                self.close_unselected_candidate(candidate);
-                return CandidateDisposition::Indeterminate { generic: true };
+        let (callee, signature) = match shape {
+            CandidateShape::Ordinary {
+                declaration,
+                signature,
+            } => {
+                if let Some(explicit_generic_arguments) = explicit_generic_arguments {
+                    self.close_unselected_candidate(candidate);
+                    return CandidateDisposition::Refuted(Box::new(CandidateRejection {
+                        declaration,
+                        reason: CandidateRejectionReason::ExplicitGenericArgumentsOnNonGeneric {
+                            application_span: explicit_generic_arguments.application_span(),
+                        },
+                    }));
+                }
+
+                (PreparedCallee::Ordinary(declaration), signature)
+            }
+            CandidateShape::Generic {
+                declaration,
+                template_signature,
+            } => {
+                let Some(explicit_generic_arguments) = explicit_generic_arguments else {
+                    self.close_unselected_candidate(candidate);
+                    return CandidateDisposition::Indeterminate { generic: true };
+                };
+                let prepared =
+                    match super::specialization::prepare_generic_specialization_with_signature(
+                        &self.types,
+                        &self.declarations,
+                        &self.semantic_database,
+                        &self.compile_time_terms,
+                        declaration,
+                        &template_signature,
+                        explicit_generic_arguments.arguments().iter().copied(),
+                    ) {
+                        Ok(prepared) => prepared,
+                        Err(error) => {
+                            if error.is_poisoned() {
+                                self.close_unselected_candidate(candidate);
+                                return CandidateDisposition::Poisoned;
+                            }
+                            let argument_span = error
+                                .argument_index()
+                                .and_then(|index| explicit_generic_arguments.argument_span(index));
+                            self.close_unselected_candidate(candidate);
+                            return CandidateDisposition::Refuted(Box::new(CandidateRejection {
+                                declaration,
+                                reason: CandidateRejectionReason::GenericSpecialization {
+                                    error: Box::new(error),
+                                    argument_span,
+                                },
+                            }));
+                        }
+                    };
+                let signature = prepared.callable_signature().clone();
+
+                (PreparedCallee::ExplicitGeneric(prepared), signature)
             }
             CandidateShape::NonCallable { .. } => {
                 self.close_unselected_candidate(candidate);
@@ -583,7 +727,8 @@ impl<'syntax> SemanticChecker<'syntax> {
         {
             CandidateInferenceClosure::Viable(transaction) => {
                 CandidateDisposition::Viable(Box::new(PreparedCandidate {
-                    declaration,
+                    source_declaration: declaration,
+                    callee,
                     signature,
                     argument_plans: plans.into_boxed_slice(),
                     result_plan,
@@ -628,6 +773,38 @@ impl<'syntax> SemanticChecker<'syntax> {
         self.solver
             .commit_candidate_world(&self.types, inference_root, &mut selected.transaction)
             .expect("the selected candidate still targets the unchanged statement root");
+        let selected_declaration = match selected.callee {
+            PreparedCallee::Ordinary(declaration) => declaration,
+            PreparedCallee::ExplicitGeneric(prepared) => {
+                let generic = prepared.generic();
+                let inner_content = prepared.inner_content();
+                let prepared_signature = prepared.callable_signature().clone();
+                assert_eq!(
+                    generic, selected.source_declaration,
+                    "the prepared generic plan retains the source declaration used for ranking",
+                );
+                assert_eq!(
+                    prepared_signature, selected.signature,
+                    "candidate ranking uses the signature sealed into its specialization plan",
+                );
+                let declaration = prepared
+                    .commit(&mut self.declarations)
+                    .expect("a selected sealed specialization plan remains committable");
+                assert_eq!(
+                    declaration.content(),
+                    inner_content,
+                    "committing a generic plan selects its prepared inner content",
+                );
+                let durable_signature =
+                    self.query_callable_signature(Some(inference_root), declaration);
+                assert_eq!(
+                    durable_signature, selected.signature,
+                    "the durable specialized fact agrees with pure candidate preparation",
+                );
+
+                declaration
+            }
+        };
         let arguments = arguments
             .into_vec()
             .into_iter()
@@ -642,7 +819,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             span,
             callee_name: callee.name,
             callee_span: callee.span,
-            callee: selected.declaration,
+            callee: selected_declaration,
             arguments,
             checked_type: selected.signature.return_type(),
         });
@@ -713,6 +890,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                     self.candidate_rejection_message(&rejection.reason),
                 ));
             }
+            if let Some((label_span, message)) =
+                self.candidate_rejection_source_label(&rejection.reason)
+            {
+                diagnostic = diagnostic.with_secondary_label(Label::new(label_span, message));
+            }
         }
         self.emit_inference_diagnostic(inference_root, diagnostic);
     }
@@ -731,7 +913,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         )
         .with_note("no candidate is better on every available conversion criterion");
         for (ordinal, candidate) in viable.iter().enumerate() {
-            if let Some(label_span) = self.declaration_name_span(candidate.declaration) {
+            if let Some(label_span) = self.declaration_name_span(candidate.source_declaration) {
                 diagnostic = diagnostic
                     .with_secondary_label(Label::new(label_span, "viable candidate declared here"));
             }
@@ -800,12 +982,45 @@ impl<'syntax> SemanticChecker<'syntax> {
                 format_diagnostic_display(&self.types.display(*actual)),
                 format_diagnostic_display(&self.types.display(*expected))
             ),
+            CandidateRejectionReason::ExplicitGenericArgumentsOnNonGeneric { .. } => {
+                "candidate is not generic and cannot accept explicit generic arguments".to_owned()
+            }
+            CandidateRejectionReason::GenericSpecialization { error, .. } => {
+                format!("candidate generic arguments do not apply: {error}")
+            }
             CandidateRejectionReason::ContradictoryRequirements => {
                 "candidate requirements are contradictory".to_owned()
             }
             CandidateRejectionReason::NonCallable => {
                 "candidate is not a directly callable function".to_owned()
             }
+        }
+    }
+
+    fn candidate_rejection_source_label(
+        &self,
+        reason: &CandidateRejectionReason,
+    ) -> Option<(Span, String)> {
+        match reason {
+            CandidateRejectionReason::ExplicitGenericArgumentsOnNonGeneric { application_span } => {
+                Some((
+                    *application_span,
+                    "explicit generic arguments require a generic declaration".to_owned(),
+                ))
+            }
+            CandidateRejectionReason::GenericSpecialization {
+                error,
+                argument_span: Some(argument_span),
+            } => Some((*argument_span, error.to_string())),
+            CandidateRejectionReason::WrongArity { .. }
+            | CandidateRejectionReason::Argument { .. }
+            | CandidateRejectionReason::Result { .. }
+            | CandidateRejectionReason::GenericSpecialization {
+                argument_span: None,
+                ..
+            }
+            | CandidateRejectionReason::ContradictoryRequirements
+            | CandidateRejectionReason::NonCallable => None,
         }
     }
 }

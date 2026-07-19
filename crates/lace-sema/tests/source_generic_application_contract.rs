@@ -207,14 +207,29 @@ fn runtime_parameter_cannot_cross_the_generic_argument_boundary() {
 }
 
 #[test]
-fn overloaded_generic_base_retains_the_overload_resolution_boundary() {
-    assert_one_diagnostic(
+fn overloaded_generic_base_uses_explicit_argument_evidence() {
+    let checked = check(
         "func value<N: Int32>() -> Int32 { return N }\n\
          func value<T: Type>() -> Int32 { return 0 }\n\
          func main() -> Int32 { return value<4>() }\n",
-        "overload resolution for generic application `value` is not implemented yet",
-        "this generic base denotes more than one declaration candidate",
-        "value",
+    );
+    let value = generic_named(&checked, "value");
+    let call = returned_call(function_named(&checked, "main"));
+    let frame = checked
+        .declarations()
+        .substitution_environment(call.callee().substitutions())
+        .expect("the selected overload should retain its explicit argument frame");
+
+    assert_eq!(
+        call.callee().content(),
+        inner_function(value).declaration_content()
+    );
+    assert_eq!(frame.generic(), Some(value.declaration()));
+    assert_eq!(
+        frame.arguments(),
+        &[CompileTimeNormalForm::Concrete(
+            checked.types().int32_value(4)
+        )]
     );
 }
 

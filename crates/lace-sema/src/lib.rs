@@ -45,7 +45,7 @@ pub use types::{
 };
 
 use elaboration::{CheckedExpressionDraft, DeferredExpression, PrecheckedExpression};
-use overload::{DeferredCall, DeferredOverloadSet};
+use overload::{DeferredCall, DeferredExplicitGenericArguments, DeferredOverloadSet};
 use solver::{
     ActiveInferenceRoot, InferenceRootBoundary, InferenceRootClosureReason, SolvedInferenceRoot,
 };
@@ -68,15 +68,16 @@ use lace_syntax::{
 /// Checks one parsed module and returns HIR with its declaration-identity owner.
 ///
 /// The current semantic surface supports direct functions, argument-directed
-/// selection among non-generic overloads, dependent generic function
-/// signatures and bodies, explicit generic function calls, and unannotated
-/// transparent aliases whose initializer is an identifier naming a builtin
-/// type or another alias. Generic bodies are checked once under rigid
-/// parameters and remain wrapped explicitly in HIR; generic call inference is
-/// a later capability. Alias syntax already admits ordinary expressions;
-/// broader compile-time evaluation and contextual alias annotations also remain
-/// later capabilities. Literate scrap references should be resolved and parsed
-/// by a higher layer before this API is asked to check their contents.
+/// selection among ordinary and explicitly specialized generic overloads,
+/// dependent generic function signatures and bodies, explicit generic function
+/// calls, and unannotated transparent aliases whose initializer is an
+/// identifier naming a builtin type or another alias. Generic bodies are
+/// checked once under rigid parameters and remain wrapped explicitly in HIR;
+/// generic call inference is a later capability. Alias syntax already admits
+/// ordinary expressions; broader compile-time evaluation and contextual alias
+/// annotations also remain later capabilities. Literate scrap references should
+/// be resolved and parsed by a higher layer before this API is asked to check
+/// their contents.
 pub fn check_module(module: &ModuleSyntax) -> Result<CheckedProgram, SemanticError> {
     let input = ModuleSyntaxInput::new(0, module);
 
@@ -3357,7 +3358,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                         candidates,
                     );
                     return PrecheckedExpression::Deferred(DeferredExpression::Call(Box::new(
-                        DeferredCall::new(expression.span(), callee, arguments),
+                        DeferredCall::new(expression.span(), callee, None, arguments),
                     )));
                 }
 
@@ -3379,9 +3380,26 @@ impl<'syntax> SemanticChecker<'syntax> {
                 )
             }
             ExpressionSyntax::GenericApplication(application) => {
-                let Some(resolved) =
-                    self.resolve_explicit_generic_callee(inference_root, application, environment)
-                else {
+                if let ExpressionSyntax::Identifier(base) = application.base() {
+                    if let NameLookup::Overloaded(overloads) = self
+                        .declarations
+                        .lookup(environment.body_scope, base.name().text())
+                    {
+                        return self.precheck_overloaded_explicit_generic_call(
+                            inference_root,
+                            expression,
+                            application,
+                            base,
+                            &overloads,
+                            environment,
+                        );
+                    }
+                }
+                let Some(resolved) = self.resolve_unique_explicit_generic_callee(
+                    inference_root,
+                    application,
+                    environment,
+                ) else {
                     return PrecheckedExpression::Checked(HIRExpression::Error(
                         HIRErrorExpression::new(expression.span(), self.types.error()),
                     ));
@@ -3443,15 +3461,69 @@ impl<'syntax> SemanticChecker<'syntax> {
         }))
     }
 
-    /// Resolves one explicitly specialized identifier callee.
+    /// Preserves one overloaded explicit application for transactional selection.
+    ///
+    /// Translating source arguments into compile-time terms does not depend on a
+    /// candidate telescope, so it happens once here. Telescope validation and
+    /// specialization identity remain deferred with the runtime call: candidate
+    /// checking can discard every non-winner without interning an environment.
+    fn precheck_overloaded_explicit_generic_call(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        call: &CallExpressionSyntax,
+        application: &GenericApplicationExpressionSyntax,
+        base: &IdentifierExpressionSyntax,
+        overloads: &OverloadSet,
+        environment: &FunctionBodyEnvironment<'_>,
+    ) -> PrecheckedExpression {
+        let Some(candidates) = self.validated_overload_candidates(inference_root, overloads) else {
+            return PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
+                call.span(),
+                self.types.error(),
+            )));
+        };
+        let mut generic_arguments = Vec::with_capacity(application.arguments().len());
+        let mut generic_argument_spans = Vec::with_capacity(application.arguments().len());
+        for argument in application.arguments() {
+            generic_argument_spans.push(argument.span());
+            let Some(argument) =
+                self.pre_check_compile_time_argument(inference_root, argument, environment)
+            else {
+                return PrecheckedExpression::Checked(HIRExpression::Error(
+                    HIRErrorExpression::new(call.span(), self.types.error()),
+                ));
+            };
+            generic_arguments.push(argument);
+        }
+        let explicit_generic_arguments = DeferredExplicitGenericArguments::new(
+            application.span(),
+            generic_arguments,
+            generic_argument_spans,
+        );
+        let arguments = call
+            .arguments()
+            .iter()
+            .map(|argument| self.precheck_expression(inference_root, argument, environment))
+            .collect::<Vec<_>>();
+        let callee = DeferredOverloadSet::new(base.name().text(), application.span(), candidates);
+
+        PrecheckedExpression::Deferred(DeferredExpression::Call(Box::new(DeferredCall::new(
+            call.span(),
+            callee,
+            Some(explicit_generic_arguments),
+            arguments,
+        ))))
+    }
+
+    /// Resolves one uniquely named, explicitly specialized identifier callee.
     ///
     /// The generic signature is demanded before any argument is interpreted,
     /// so the source expressions cross the compile-time boundary against one
-    /// complete telescope. The shared specialization transaction then commits
-    /// at most one environment frame. No generic body is demanded here: the
-    /// selected inner declaration reuses the body checked parametrically at its
-    /// definition.
-    fn resolve_explicit_generic_callee(
+    /// complete telescope. Pure preparation instantiates its callable meaning,
+    /// and the uniquely named declaration then consumes that plan to intern one
+    /// environment frame. No generic body is demanded here: the selected inner
+    /// declaration reuses the body checked parametrically at its definition.
+    fn resolve_unique_explicit_generic_callee(
         &mut self,
         inference_root: &ActiveInferenceRoot,
         application: &GenericApplicationExpressionSyntax,
@@ -3482,25 +3554,9 @@ impl<'syntax> SemanticChecker<'syntax> {
 
                 return None;
             }
-            NameLookup::Overloaded(overloads) => {
-                self.validated_overload_candidates(inference_root, &overloads)?;
-
-                self.emit_inference_diagnostic(
-                    inference_root,
-                    Diagnostic::new(
-                        Severity::Error,
-                        format!(
-                            "overload resolution for generic application `{generic_name}` is not implemented yet"
-                        ),
-                        Label::new(
-                            base.span(),
-                            "this generic base denotes more than one declaration candidate",
-                        ),
-                    ),
-                );
-
-                return None;
-            }
+            NameLookup::Overloaded(_) => unreachable!(
+                "overloaded explicit generic callees are deferred before unique resolution"
+            ),
             NameLookup::Unique(candidate) => candidate.declaration(),
         };
         let content = self
@@ -3547,16 +3603,16 @@ impl<'syntax> SemanticChecker<'syntax> {
             )?);
         }
 
-        let specialized = match specialization::specialize_generic_with_signature(
+        let prepared = match specialization::prepare_generic_specialization_with_signature(
             &self.types,
-            &mut self.declarations,
+            &self.declarations,
             &self.semantic_database,
             &self.compile_time_terms,
             generic,
             &template_signature,
             arguments,
         ) {
-            Ok(specialized) => specialized,
+            Ok(prepared) => prepared,
             Err(error) => {
                 self.diagnose_generic_specialization_error(
                     inference_root,
@@ -3569,10 +3625,17 @@ impl<'syntax> SemanticChecker<'syntax> {
                 return None;
             }
         };
+        let prepared_inner = prepared.inner_content();
+        let prepared_signature = prepared.callable_signature().clone();
+        let specialized = prepared
+            .commit(&mut self.declarations)
+            .expect("a sealed direct specialization plan remains committable");
+        assert_eq!(specialized.content(), prepared_inner);
         let signature = self.query_callable_signature(Some(inference_root), specialized);
-        if signature.contains_error() {
-            return None;
-        }
+        assert_eq!(
+            signature, prepared_signature,
+            "the durable direct specialization fact agrees with pure preparation",
+        );
 
         Some((
             generic_name.to_owned(),

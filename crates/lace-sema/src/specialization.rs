@@ -17,10 +17,11 @@ use std::error::Error;
 use std::fmt;
 
 use crate::{
-    CheckedProgram, CheckedTypeTerm, CompileTimeNormalForm, CompileTimeNormalizationError,
-    CompileTimeNormalizer, CompileTimeTerm, CompileTimeTermStore, DeclContentKind, DeclRef,
-    DeclarationIndex, GenericSignature, SemanticDatabase, SemanticFact, SemanticQuery,
-    SubstitutionEnvironmentError, TrueSubtypeRelation, TypeID, TypeStore, TypeStoreError,
+    CallableSignature, CheckedProgram, CheckedTypeTerm, CompileTimeNormalForm,
+    CompileTimeNormalizationError, CompileTimeNormalizer, CompileTimeTerm, CompileTimeTermStore,
+    DeclContentID, DeclContentKind, DeclRef, DeclarationIndex, GenericSignature, SemanticDatabase,
+    SemanticFact, SemanticQuery, SubstitutionEnvironmentError, TrueSubtypeRelation, TypeID,
+    TypeStore, TypeStoreError,
 };
 
 /// One argument presented to explicit generic specialization.
@@ -40,6 +41,64 @@ pub enum SpecializationArgument {
     /// diagnostic without pretending that matching a parameter type makes a
     /// runtime term suitable for specialization.
     RuntimeOnly { checked_type: CheckedTypeTerm },
+}
+
+/// A fully checked generic application that has not acquired durable identity.
+///
+/// Preparation normalizes the complete telescope and instantiates the wrapped
+/// callable signature using immutable semantic stores. The private fields seal
+/// those proofs inside this module: clients can inspect the candidate meaning,
+/// but only consuming [`Self::commit`] can intern its substitution frame. This
+/// separation lets overload resolution discard any number of prepared plans
+/// without rollback or semantic-state leakage.
+pub(crate) struct PreparedGenericSpecialization {
+    generic: DeclRef,
+    inner_content: DeclContentID,
+    canonical_arguments: Box<[CompileTimeNormalForm]>,
+    callable_signature: CallableSignature,
+}
+
+impl PreparedGenericSpecialization {
+    /// Returns the generic declaration whose telescope was prepared.
+    pub(crate) fn generic(&self) -> DeclRef {
+        self.generic
+    }
+
+    /// Returns the wrapped declaration content selected by a successful commit.
+    pub(crate) fn inner_content(&self) -> DeclContentID {
+        self.inner_content
+    }
+
+    /// Returns callable meaning instantiated without a durable environment.
+    pub(crate) fn callable_signature(&self) -> &CallableSignature {
+        &self.callable_signature
+    }
+
+    /// Consumes this proof and interns its one canonical substitution frame.
+    ///
+    /// The declaration layer revalidates ownership and frame structure at the
+    /// mutation boundary. A prepared plan cannot be committed twice because
+    /// committing takes ownership of the only value that carries its canonical
+    /// arguments.
+    #[allow(
+        clippy::result_large_err,
+        reason = "the public specialization error retains normalized dependent types for diagnostics"
+    )]
+    pub(crate) fn commit(
+        self,
+        declarations: &mut DeclarationIndex,
+    ) -> Result<DeclRef, GenericSpecializationError> {
+        let substitutions = declarations
+            .intern_substitution_environment(self.generic, self.canonical_arguments)
+            .map_err(
+                |source| GenericSpecializationError::InvalidSpecializationEnvironment {
+                    generic: self.generic,
+                    source,
+                },
+            )?;
+
+        Ok(DeclRef::new(self.inner_content, substitutions))
+    }
 }
 
 /// Structured failure to apply explicit arguments to a generic declaration.
@@ -148,6 +207,49 @@ pub enum GenericSpecializationError {
         generic: DeclRef,
         source: SubstitutionEnvironmentError,
     },
+}
+
+impl GenericSpecializationError {
+    /// Returns whether this failure merely propagates earlier recovery knowledge.
+    ///
+    /// Poison is not evidence that a candidate's generic arguments are
+    /// inapplicable. It records that an earlier diagnostic already prevented a
+    /// meaningful answer. Overload resolution uses this distinction to recover
+    /// without adding a misleading no-match diagnostic at the call site.
+    pub(crate) fn is_poisoned(&self) -> bool {
+        matches!(
+            self,
+            Self::PoisonedParameterType { .. }
+                | Self::PoisonedArgument { .. }
+                | Self::PoisonedArgumentType { .. }
+        )
+    }
+
+    /// Returns the source argument position responsible for this failure.
+    ///
+    /// Whole-application and declaration-identity failures have no single
+    /// argument. Keeping this projection beside the error representation lets
+    /// overload diagnostics retain precise spans without duplicating an
+    /// exhaustive classification of specialization failures.
+    pub(crate) fn argument_index(&self) -> Option<usize> {
+        match self {
+            Self::RuntimeOnlyArgument { argument_index, .. }
+            | Self::ParameterTypeNormalization { argument_index, .. }
+            | Self::PoisonedParameterType { argument_index, .. }
+            | Self::ArgumentNormalization { argument_index, .. }
+            | Self::PoisonedArgument { argument_index, .. }
+            | Self::ArgumentTypeNormalization { argument_index, .. }
+            | Self::PoisonedArgumentType { argument_index, .. }
+            | Self::ArgumentTypeMismatch { argument_index, .. }
+            | Self::TypeRelationFailed { argument_index, .. } => Some(*argument_index),
+            Self::ForeignDeclaration { .. }
+            | Self::NotGeneric { .. }
+            | Self::MissingGenericSignature { .. }
+            | Self::WrongArgumentCount { .. }
+            | Self::EnvironmentNormalization { .. }
+            | Self::InvalidSpecializationEnvironment { .. } => None,
+        }
+    }
 }
 
 impl fmt::Display for GenericSpecializationError {
@@ -302,39 +404,43 @@ impl CheckedProgram {
         };
         let template_signature = template_signature.clone();
 
-        specialize_generic_with_signature(
+        let prepared = prepare_generic_specialization_with_signature(
             &self.types,
-            &mut self.declarations,
+            &self.declarations,
             &self.semantic_database,
             terms,
             generic,
             &template_signature,
             arguments,
-        )
+        )?;
+
+        prepared.commit(&mut self.declarations)
     }
 }
 
-/// Applies one complete generic telescope using separately borrowed program stores.
+/// Prepares one complete generic telescope using immutable program stores.
 ///
 /// Semantic checking owns the stores before it can construct a
 /// [`CheckedProgram`], while public semantic clients operate on that completed
-/// owner. Both paths use this one transaction so source checking cannot drift
-/// from the public specialization contract. The supplied signature is the
+/// owner. Both paths use this operation so source checking cannot drift from
+/// the public specialization contract. The supplied signature is the
 /// already-demanded empty-context template; obtaining it remains the caller's
-/// query dependency rather than an unrecorded database read here.
+/// query dependency rather than an unrecorded database read here. Success is a
+/// sealed plan rather than a declaration reference, so callers can still reject
+/// the application without allocating an environment.
 #[allow(
     clippy::result_large_err,
     reason = "the structured error deliberately retains both normalized dependent types for diagnostics"
 )]
-pub(crate) fn specialize_generic_with_signature(
+pub(crate) fn prepare_generic_specialization_with_signature(
     types: &TypeStore,
-    declarations: &mut DeclarationIndex,
+    declarations: &DeclarationIndex,
     semantic_database: &SemanticDatabase,
     terms: &CompileTimeTermStore,
     generic: DeclRef,
     template_signature: &GenericSignature,
     arguments: impl IntoIterator<Item = SpecializationArgument>,
-) -> Result<DeclRef, GenericSpecializationError> {
+) -> Result<PreparedGenericSpecialization, GenericSpecializationError> {
     if !declarations.contains_reference(generic) {
         return Err(GenericSpecializationError::ForeignDeclaration {
             declaration: generic,
@@ -519,19 +625,33 @@ pub(crate) fn specialize_generic_with_signature(
         canonical_arguments.push(canonical_argument);
     }
 
-    // This is the sole mutation in the operation. Non-lexical lifetimes end
-    // the normalizer's immutable declaration borrow after the loop; the
-    // declaration layer then rechecks frame structure and interns it atomically.
-    let substitutions = declarations
-        .intern_substitution_environment(generic, canonical_arguments.into_boxed_slice())
-        .map_err(
-            |source| GenericSpecializationError::InvalidSpecializationEnvironment {
-                generic,
-                source,
-            },
-        )?;
+    let parameter_types = template_signature
+        .callable_signature()
+        .parameter_types()
+        .iter()
+        .copied()
+        .map(|checked_type| {
+            normalizer
+                .normalize_checked_type(checked_type, &telescope_environment)
+                .expect("a validated specialization must instantiate its checked parameter types")
+        })
+        .collect::<Vec<_>>();
+    let return_type = normalizer
+        .normalize_checked_type(
+            template_signature.callable_signature().return_type(),
+            &telescope_environment,
+        )
+        .expect("a validated specialization must instantiate its checked result type");
 
-    Ok(DeclRef::new(generic_content.inner_content(), substitutions))
+    Ok(PreparedGenericSpecialization {
+        generic,
+        inner_content: generic_content.inner_content(),
+        canonical_arguments: canonical_arguments.into_boxed_slice(),
+        callable_signature: CallableSignature {
+            parameter_types,
+            return_type,
+        },
+    })
 }
 
 fn poison_type(normal: &CompileTimeNormalForm) -> Option<TypeID> {
