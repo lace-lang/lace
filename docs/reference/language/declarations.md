@@ -732,7 +732,7 @@ The value of a constant must be determinable at compile time.
 A `constant` may be generic:
 
 ```
-constant<T: Numeric> zero: T = T.zero
+constant ZERO<T: Numeric>: T = T.zero
 ```
 
 See [Generic Declarations](#generic-declarations) for details on generic parameter clauses and constraints.

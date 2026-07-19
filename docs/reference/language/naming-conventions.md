@@ -26,12 +26,12 @@ precedence MultiplicationPrecedence { ... }
 
 ### Acronyms and Initialisms
 
-A word that is conventionally written entirely in upper-case letters---most commonly an acronym or initialism---should be kept entirely in upper case within a name:
+A word that is conventionally written entirely in upper-case letters---most commonly an acronym or initialism---uses uppercase letters in an `UpperCamelCase` name and lowercase letters in a `snake_case` name:
 
 ```
 struct XMLNode { ... }
 alias UserID = Int
-func parse_HTTP_header(...) { ... }
+func parse_http_header(...) { ... }
 ```
 
 Lace favors names that look natural and right over the kind of mechanical consistency that would produce `XmlNode` or `UserId`.
@@ -98,7 +98,7 @@ Generic value parameters, associated constants, and values derived from them fol
 Single-character names are acceptable for generic value parameters when the scope is narrow:
 
 ```
-constant<N: Int> IDENTITY_MATRIX: Matrix<N, N> = ...
+constant IDENTITY_MATRIX<N: Int>: Matrix<N, N> = ...
 ```
 
 The built-in literals `true`, `false`, and `null` are syntax, not named constants, and are not subject to naming conventions.
