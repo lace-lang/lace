@@ -185,6 +185,28 @@ enum InferenceIsland {
     Synthetic,
 }
 
+/// Source boundary that owns one complete, independently solved inference root.
+///
+/// Candidate speculation is intentionally absent. A candidate is a child of an
+/// open root, while declarations and statements suspend any outer root and
+/// receive a structurally foreign arena of their own.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum InferenceRootBoundary {
+    Declaration(Span),
+    Statement(Span),
+    Synthetic,
+}
+
+impl InferenceRootBoundary {
+    fn scope_island(self) -> InferenceIsland {
+        match self {
+            Self::Declaration(span) => InferenceIsland::Declaration(span),
+            Self::Statement(span) => InferenceIsland::Statement(span),
+            Self::Synthetic => InferenceIsland::Synthetic,
+        }
+    }
+}
+
 /// How one existential enters its owning scope's explicit context order.
 ///
 /// Arena indexes remain append-only handles.  This separate placement record
@@ -224,9 +246,28 @@ struct SolverScope {
     open: bool,
 }
 
-/// Mutable owner of all ephemeral inference state for one checking request.
-#[derive(Clone, Debug)]
-pub(super) struct Solver {
+/// Lifecycle phase of the root scope retained in one world state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InferenceRootPhase {
+    Open,
+    Solved,
+}
+
+/// Internal evidence that a world is governed by the root lifecycle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct InferenceRootRecord {
+    scope: SolverScopeID,
+    boundary: InferenceRootBoundary,
+    phase: InferenceRootPhase,
+}
+
+/// Complete movable state of one root or speculative inference world.
+///
+/// This type is deliberately distinct from [`Solver`]. Child worlds clone and
+/// remap only this payload; they can never acquire the controller's suspended
+/// roots or its authority to change which root is active.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct InferenceWorldState {
     owner: SolverOwnerID,
     semantic_owner: TypeID,
     revision: u64,
@@ -235,9 +276,10 @@ pub(super) struct Solver {
     scopes: Vec<SolverScope>,
     active_scopes: Vec<SolverScopeID>,
     diagnostics: Vec<Diagnostic>,
+    root: Option<InferenceRootRecord>,
 }
 
-impl Solver {
+impl InferenceWorldState {
     /// Creates an inference owner tied to one program-owned semantic model.
     pub(super) fn new(types: &TypeStore) -> Self {
         Self {
@@ -249,6 +291,7 @@ impl Solver {
             scopes: Vec::new(),
             active_scopes: Vec::new(),
             diagnostics: Vec::new(),
+            root: None,
         }
     }
 
@@ -917,7 +960,7 @@ impl Solver {
 
     /// Proves that every arena edge is safe before semantic recursion begins.
     ///
-    /// Solver worlds are mutable implementation objects, and a transaction is
+    /// Inference worlds are mutable implementation objects, and a transaction is
     /// deliberately opaque rather than trusted.  Validation at that boundary
     /// must therefore establish the graph invariants on which normalization,
     /// prospective solving, and reference collection rely.  Keeping this pass
@@ -1011,6 +1054,34 @@ impl Solver {
         Ok(())
     }
 
+    /// Validates the lifecycle record in addition to ordinary arena structure.
+    fn validate_root_structure(
+        &self,
+        expected_phase: InferenceRootPhase,
+    ) -> Result<(), SolverError> {
+        self.validate_structure()?;
+        let root = self.root.ok_or(SolverError::MalformedInferenceRootState)?;
+        self.validate_scope(root.scope)?;
+        let scope = &self.scopes[root.scope.index];
+        if root.phase != expected_phase
+            || scope.parent.is_some()
+            || scope.island != root.boundary.scope_island()
+        {
+            return Err(SolverError::MalformedInferenceRootState);
+        }
+        match expected_phase {
+            InferenceRootPhase::Open
+                if !scope.open || self.active_scopes.first() != Some(&root.scope) =>
+            {
+                Err(SolverError::MalformedInferenceRootState)
+            }
+            InferenceRootPhase::Solved if scope.open || !self.active_scopes.is_empty() => {
+                Err(SolverError::MalformedInferenceRootState)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Reconstructs context order solely from persistent placement metadata.
     ///
     /// This is stronger than proving that an articulation is somewhere to an
@@ -1087,6 +1158,20 @@ impl Solver {
                 .map(|parent| self.active_scopes[parent]);
             if self.scopes[scope.index].parent != expected_parent {
                 return Err(SolverError::MalformedActiveScopeStack { scope });
+            }
+        }
+        for (index, scope) in self.scopes.iter().enumerate() {
+            let scope_id = SolverScopeID {
+                owner: self.owner,
+                index,
+            };
+            let active_count = self
+                .active_scopes
+                .iter()
+                .filter(|active| **active == scope_id)
+                .count();
+            if scope.open != (active_count == 1) {
+                return Err(SolverError::MalformedScopeActivity { scope: scope_id });
             }
         }
         Ok(())
@@ -1324,6 +1409,284 @@ impl Solver {
     }
 }
 
+/// Persistent controller for declaration- and statement-local inference.
+///
+/// At most one root is active. Beginning a nested root moves the complete outer
+/// state onto `suspended_roots`; finishing or abandoning restores that exact
+/// value without remapping handles or advancing its revision. The controller is
+/// intentionally not cloneable, because lifecycle authority must have a single
+/// owner.
+#[derive(Debug)]
+pub(super) struct Solver {
+    semantic_owner: TypeID,
+    active_root: Option<InferenceWorldState>,
+    suspended_roots: Vec<InferenceWorldState>,
+}
+
+/// Opaque permission to mutate and eventually solve one open inference root.
+#[derive(Debug)]
+pub(super) struct ActiveInferenceRoot {
+    owner: SolverOwnerID,
+    scope: SolverScopeID,
+    consumed: bool,
+}
+
+/// Opaque permission to read and finish one solved inference root.
+#[derive(Debug)]
+pub(super) struct SolvedInferenceRoot {
+    owner: SolverOwnerID,
+    scope: SolverScopeID,
+    consumed: bool,
+}
+
+impl Solver {
+    /// Creates a quiescent controller tied to one program-owned semantic model.
+    pub(super) fn new(types: &TypeStore) -> Self {
+        Self {
+            semantic_owner: types.type_classifier().type_id(),
+            active_root: None,
+            suspended_roots: Vec::new(),
+        }
+    }
+
+    /// Begins a fresh, parentless root after validating its nesting authority.
+    ///
+    /// A top-level root passes `None`. A nested root must present the capability
+    /// for the currently open root, preventing stale or suspended capabilities
+    /// from changing the controller stack.
+    pub(super) fn begin_inference_root(
+        &mut self,
+        types: &TypeStore,
+        parent: Option<&ActiveInferenceRoot>,
+        boundary: InferenceRootBoundary,
+    ) -> Result<ActiveInferenceRoot, SolverError> {
+        self.validate_semantic_owner(types)?;
+        match (&self.active_root, parent) {
+            (None, None) if self.suspended_roots.is_empty() => {}
+            (Some(_), Some(parent)) => {
+                self.validate_active_capability(parent)?;
+            }
+            (None, _) if !self.suspended_roots.is_empty() => {
+                return Err(SolverError::MalformedInferenceRootStack);
+            }
+            _ => return Err(SolverError::InferenceRootNestingAuthorityRequired),
+        }
+        if let Some(active) = &self.active_root {
+            active.validate_root_structure(InferenceRootPhase::Open)?;
+        }
+
+        let mut world = InferenceWorldState::new(types);
+        let scope = world.open_scope(types, boundary.scope_island())?;
+        debug_assert_eq!(world.scopes[scope.index].parent, None);
+        world.root = Some(InferenceRootRecord {
+            scope,
+            boundary,
+            phase: InferenceRootPhase::Open,
+        });
+
+        if let Some(outer) = self.active_root.take() {
+            self.suspended_roots.push(outer);
+        }
+        let owner = world.owner;
+        self.active_root = Some(world);
+        Ok(ActiveInferenceRoot {
+            owner,
+            scope,
+            consumed: false,
+        })
+    }
+
+    /// Atomically solves every lexical scope in the active root, inner first.
+    ///
+    /// Solving occurs in a clone. If any scope is malformed, contradictory, or
+    /// underconstrained, neither the live world nor the capability changes.
+    pub(super) fn solve_inference_root(
+        &mut self,
+        types: &TypeStore,
+        active: &mut ActiveInferenceRoot,
+    ) -> Result<SolvedInferenceRoot, SolverError> {
+        self.validate_semantic_owner(types)?;
+        self.validate_active_capability(active)?;
+
+        let mut solved = self
+            .active_root
+            .as_ref()
+            .expect("validated active inference root")
+            .clone();
+        solved.validate_root_structure(InferenceRootPhase::Open)?;
+        while let Some(scope) = solved.active_scopes.last().copied() {
+            solved.close_scope(types, scope)?;
+        }
+        solved.validate_structure()?;
+        solved.root.as_mut().expect("validated root record").phase = InferenceRootPhase::Solved;
+
+        self.active_root = Some(solved);
+        active.consumed = true;
+        Ok(SolvedInferenceRoot {
+            owner: active.owner,
+            scope: active.scope,
+            consumed: false,
+        })
+    }
+
+    /// Destroys a solved root, returns its diagnostics, and restores its parent.
+    pub(super) fn finish_inference_root(
+        &mut self,
+        solved: &mut SolvedInferenceRoot,
+    ) -> Result<Vec<Diagnostic>, SolverError> {
+        self.validate_solved_capability(solved)?;
+        self.active_root
+            .as_ref()
+            .expect("validated solved inference root")
+            .validate_root_structure(InferenceRootPhase::Solved)?;
+
+        let world = self.active_root.take().expect("validated active root");
+        let diagnostics = world.diagnostics;
+        self.active_root = self.suspended_roots.pop();
+        solved.consumed = true;
+        Ok(diagnostics)
+    }
+
+    /// Discards an open root and restores its parent without leaking state.
+    pub(super) fn abandon_inference_root(
+        &mut self,
+        active: &mut ActiveInferenceRoot,
+    ) -> Result<(), SolverError> {
+        self.validate_active_capability(active)?;
+        self.active_root
+            .as_ref()
+            .expect("validated active inference root")
+            .validate_root_structure(InferenceRootPhase::Open)?;
+
+        self.active_root = self.suspended_roots.pop();
+        active.consumed = true;
+        Ok(())
+    }
+
+    /// Provides mutable access only while the matching root is open.
+    fn open_world_mut(
+        &mut self,
+        active: &ActiveInferenceRoot,
+    ) -> Result<&mut InferenceWorldState, SolverError> {
+        self.validate_active_capability(active)?;
+        Ok(self.active_root.as_mut().expect("validated active root"))
+    }
+
+    /// Provides read access only while the matching root is open.
+    fn open_world(
+        &self,
+        active: &ActiveInferenceRoot,
+    ) -> Result<&InferenceWorldState, SolverError> {
+        self.validate_active_capability(active)?;
+        Ok(self.active_root.as_ref().expect("validated active root"))
+    }
+
+    /// Provides read access during the post-solve zonking window.
+    fn solved_world(
+        &self,
+        solved: &SolvedInferenceRoot,
+    ) -> Result<&InferenceWorldState, SolverError> {
+        self.validate_solved_capability(solved)?;
+        Ok(self.active_root.as_ref().expect("validated solved root"))
+    }
+
+    /// Forks candidate speculation from the matching open root only.
+    fn child_world(
+        &self,
+        active: &ActiveInferenceRoot,
+    ) -> Result<world::ChildSolverWorld, SolverError> {
+        Ok(self.open_world(active)?.child_world())
+    }
+
+    /// Commits candidate work only into the matching open root.
+    fn commit_world(
+        &mut self,
+        types: &TypeStore,
+        active: &ActiveInferenceRoot,
+        transaction: &mut world::WorldTransaction,
+    ) -> Result<(), SolverError> {
+        self.open_world_mut(active)?
+            .commit_world(types, transaction)
+    }
+
+    /// Enforces a checked ground relation even when no inference root is open.
+    pub(crate) fn enforce_checked_type_convertibility(
+        &self,
+        types: &TypeStore,
+        source: CheckedTypeTerm,
+        destination: CheckedTypeTerm,
+    ) -> Result<
+        RelationEnforcement<TypeConvertibilityEvidence, relations::TypeConvertibilityObligation>,
+        SolverError,
+    > {
+        self.validate_semantic_owner(types)?;
+        relations::enforce_checked_type_convertibility(types, source, destination)
+    }
+
+    /// Reports whether semantic checking owns no live or suspended root.
+    pub(super) fn is_quiescent(&self) -> bool {
+        self.active_root.is_none() && self.suspended_roots.is_empty()
+    }
+
+    fn validate_semantic_owner(&self, types: &TypeStore) -> Result<(), SolverError> {
+        if types.owns(self.semantic_owner) {
+            Ok(())
+        } else {
+            Err(SolverError::ForeignSemanticProgram)
+        }
+    }
+
+    fn validate_active_capability(
+        &self,
+        capability: &ActiveInferenceRoot,
+    ) -> Result<(), SolverError> {
+        if capability.consumed {
+            return Err(SolverError::InferenceRootCapabilityConsumed);
+        }
+        let Some(world) = &self.active_root else {
+            return Err(SolverError::NoActiveInferenceRoot);
+        };
+        if world.owner != capability.owner {
+            return Err(SolverError::ForeignInferenceRoot);
+        }
+        let Some(root) = world.root else {
+            return Err(SolverError::MalformedInferenceRootState);
+        };
+        if root.scope != capability.scope {
+            return Err(SolverError::MalformedInferenceRootCapability);
+        }
+        if root.phase != InferenceRootPhase::Open {
+            return Err(SolverError::InferenceRootNotOpen);
+        }
+        Ok(())
+    }
+
+    fn validate_solved_capability(
+        &self,
+        capability: &SolvedInferenceRoot,
+    ) -> Result<(), SolverError> {
+        if capability.consumed {
+            return Err(SolverError::InferenceRootCapabilityConsumed);
+        }
+        let Some(world) = &self.active_root else {
+            return Err(SolverError::NoActiveInferenceRoot);
+        };
+        if world.owner != capability.owner {
+            return Err(SolverError::ForeignInferenceRoot);
+        }
+        let Some(root) = world.root else {
+            return Err(SolverError::MalformedInferenceRootState);
+        };
+        if root.scope != capability.scope {
+            return Err(SolverError::MalformedInferenceRootCapability);
+        }
+        if root.phase != InferenceRootPhase::Solved {
+            return Err(SolverError::InferenceRootNotSolved);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TermVisitState {
     Unvisited,
@@ -1356,6 +1719,15 @@ enum UnsolvedExistentialReason {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum SolverError {
     ForeignSemanticProgram,
+    InferenceRootNestingAuthorityRequired,
+    NoActiveInferenceRoot,
+    ForeignInferenceRoot,
+    InferenceRootCapabilityConsumed,
+    InferenceRootNotOpen,
+    InferenceRootNotSolved,
+    MalformedInferenceRootCapability,
+    MalformedInferenceRootState,
+    MalformedInferenceRootStack,
     ForeignGroundType,
     ForeignGroundTerm,
     GroundTermRequiresProof,
@@ -1409,6 +1781,9 @@ pub(super) enum SolverError {
         scope: SolverScopeID,
     },
     MalformedActiveScopeStack {
+        scope: SolverScopeID,
+    },
+    MalformedScopeActivity {
         scope: SolverScopeID,
     },
     MalformedScopeOrder {
@@ -1494,6 +1869,26 @@ impl fmt::Display for SolverError {
             Self::ForeignSemanticProgram => {
                 formatter.write_str("type store belongs to another semantic program")
             }
+            Self::InferenceRootNestingAuthorityRequired => formatter
+                .write_str("beginning a nested inference root requires its active capability"),
+            Self::NoActiveInferenceRoot => formatter.write_str("no inference root is active"),
+            Self::ForeignInferenceRoot => {
+                formatter.write_str("inference root capability belongs to another active root")
+            }
+            Self::InferenceRootCapabilityConsumed => {
+                formatter.write_str("inference root capability has already been consumed")
+            }
+            Self::InferenceRootNotOpen => formatter.write_str("inference root is not open"),
+            Self::InferenceRootNotSolved => formatter.write_str("inference root is not solved"),
+            Self::MalformedInferenceRootCapability => {
+                formatter.write_str("inference root capability does not name its root scope")
+            }
+            Self::MalformedInferenceRootState => {
+                formatter.write_str("active inference root state is malformed")
+            }
+            Self::MalformedInferenceRootStack => {
+                formatter.write_str("suspended inference roots have no active descendant")
+            }
             Self::ForeignGroundType => {
                 formatter.write_str("ground solver type belongs to another semantic program")
             }
@@ -1545,6 +1940,9 @@ impl fmt::Display for SolverError {
             }
             Self::MalformedActiveScopeStack { .. } => {
                 formatter.write_str("active solver scopes do not form a nesting stack")
+            }
+            Self::MalformedScopeActivity { .. } => {
+                formatter.write_str("solver scope openness does not match the active scope stack")
             }
             Self::MalformedScopeOrder { .. } => {
                 formatter.write_str("solver scope order does not match variable placement")
@@ -1633,6 +2031,7 @@ impl From<TypeStoreError> for SolverError {
 
 #[cfg(test)]
 mod tests {
+    use lace_diagnostics::{Label, Severity};
     use lace_source::SourceManager;
 
     use super::*;
@@ -1661,10 +2060,516 @@ mod tests {
         InferenceOrigin { role, span: None }
     }
 
+    fn diagnostic(message: &str) -> Diagnostic {
+        let mut sources = SourceManager::new();
+        let source = sources.add_source("root-lifecycle-test.lace", message);
+        let span = sources
+            .span(source, 0.into(), message.len().into())
+            .expect("the diagnostic span is valid");
+        Diagnostic::new(Severity::Error, message, Label::new(span, message))
+    }
+
+    #[test]
+    fn nested_roots_are_structurally_foreign_and_restore_exact_outer_state() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let mut outer = solver
+            .begin_inference_root(&types, None, InferenceRootBoundary::Synthetic)
+            .expect("the top-level root begins");
+        let outer_scope = outer.scope;
+        let classifier = solver
+            .open_world_mut(&outer)
+            .unwrap()
+            .ground_type(&types, types.type_classifier())
+            .unwrap();
+        let outer_variable = solver
+            .open_world_mut(&outer)
+            .unwrap()
+            .introduce_existential(classifier, SolutionPreference::Least, synthetic_origin())
+            .unwrap();
+        let (outer_endpoint, _) = solver
+            .open_world_mut(&outer)
+            .unwrap()
+            .ground_type_value(&types, types.int())
+            .unwrap();
+        solver
+            .open_world_mut(&outer)
+            .unwrap()
+            .require_type_identity(&types, outer_variable, outer_endpoint, synthetic_origin())
+            .unwrap();
+        let outer_snapshot = solver.open_world(&outer).unwrap().clone();
+
+        let mut inner = solver
+            .begin_inference_root(&types, Some(&outer), InferenceRootBoundary::Synthetic)
+            .expect("the nested root suspends the outer root");
+        let inner_snapshot = solver.open_world(&inner).unwrap().clone();
+        assert!(matches!(
+            solver.open_world(&outer),
+            Err(SolverError::ForeignInferenceRoot)
+        ));
+        assert!(matches!(
+            solver.begin_inference_root(&types, Some(&outer), InferenceRootBoundary::Synthetic),
+            Err(SolverError::ForeignInferenceRoot)
+        ));
+        assert_eq!(solver.open_world(&inner).unwrap(), &inner_snapshot);
+        let inner_world = solver.open_world(&inner).unwrap();
+        assert_eq!(
+            inner_world.validate_term(outer_endpoint),
+            Err(SolverError::ForeignSolverTerm {
+                term: outer_endpoint
+            })
+        );
+        assert_eq!(
+            inner_world.validate_variable(outer_variable),
+            Err(SolverError::ForeignExistential {
+                variable: outer_variable
+            })
+        );
+        assert_eq!(
+            inner_world.validate_scope(outer_scope),
+            Err(SolverError::ForeignSolverScope { scope: outer_scope })
+        );
+        let inner_child = solver.child_world(&inner).unwrap();
+        assert_eq!(
+            inner_child.parent_variable(outer_variable),
+            Err(SolverError::ForeignExistential {
+                variable: outer_variable
+            })
+        );
+
+        let mut solved_inner = solver
+            .solve_inference_root(&types, &mut inner)
+            .expect("an empty nested root solves");
+        assert!(solver
+            .finish_inference_root(&mut solved_inner)
+            .expect("the nested root finishes")
+            .is_empty());
+        assert_eq!(solver.open_world(&outer).unwrap(), &outer_snapshot);
+        assert_eq!(
+            solver
+                .open_world(&outer)
+                .unwrap()
+                .existential_term(outer_variable)
+                .unwrap(),
+            outer_snapshot.existential_term(outer_variable).unwrap()
+        );
+
+        let mut solved_outer = solver
+            .solve_inference_root(&types, &mut outer)
+            .expect("restored constraints solve normally");
+        solver
+            .finish_inference_root(&mut solved_outer)
+            .expect("the outer root finishes");
+        assert!(solver.is_quiescent());
+    }
+
+    #[test]
+    fn sequential_roots_use_fresh_owners_and_ground_relations_are_quiescent() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        assert!(matches!(
+            solver.enforce_checked_type_convertibility(
+                &types,
+                types.type_classifier(),
+                types.type_classifier()
+            ),
+            Ok(RelationEnforcement::Proven(_))
+        ));
+        assert!(solver.is_quiescent());
+
+        let mut first = solver
+            .begin_inference_root(&types, None, InferenceRootBoundary::Synthetic)
+            .unwrap();
+        let first_term = solver
+            .open_world_mut(&first)
+            .unwrap()
+            .ground_type_value(&types, types.int())
+            .unwrap()
+            .0;
+        let mut first_solved = solver.solve_inference_root(&types, &mut first).unwrap();
+        solver.finish_inference_root(&mut first_solved).unwrap();
+
+        let mut second = solver
+            .begin_inference_root(&types, None, InferenceRootBoundary::Synthetic)
+            .unwrap();
+        let second_term = solver
+            .open_world_mut(&second)
+            .unwrap()
+            .ground_type_value(&types, types.int())
+            .unwrap()
+            .0;
+        assert_eq!(first_term.index, second_term.index);
+        assert_ne!(first_term.owner, second_term.owner);
+        assert_eq!(
+            solver
+                .open_world(&second)
+                .unwrap()
+                .validate_term(first_term),
+            Err(SolverError::ForeignSolverTerm { term: first_term })
+        );
+        let mut second_solved = solver.solve_inference_root(&types, &mut second).unwrap();
+        assert_eq!(
+            solver
+                .solved_world(&second_solved)
+                .unwrap()
+                .finalize_term(&types, second_term)
+                .unwrap(),
+            types.int().as_compile_time_term()
+        );
+        solver.finish_inference_root(&mut second_solved).unwrap();
+    }
+
+    #[test]
+    fn whole_root_solving_and_malformed_scope_detection_are_atomic() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let mut root = solver
+            .begin_inference_root(&types, None, InferenceRootBoundary::Synthetic)
+            .unwrap();
+        let classifier = solver
+            .open_world_mut(&root)
+            .unwrap()
+            .ground_type(&types, types.type_classifier())
+            .unwrap();
+        let outer_variable = solver
+            .open_world_mut(&root)
+            .unwrap()
+            .introduce_existential(classifier, SolutionPreference::Least, synthetic_origin())
+            .unwrap();
+        let nested_scope = solver
+            .open_world_mut(&root)
+            .unwrap()
+            .open_scope(&types, InferenceIsland::Synthetic)
+            .unwrap();
+        let nested_variable = solver
+            .open_world_mut(&root)
+            .unwrap()
+            .introduce_existential(classifier, SolutionPreference::Least, synthetic_origin())
+            .unwrap();
+        let (nested_endpoint, _) = solver
+            .open_world_mut(&root)
+            .unwrap()
+            .ground_type_value(&types, types.int())
+            .unwrap();
+        solver
+            .open_world_mut(&root)
+            .unwrap()
+            .require_type_identity(&types, nested_variable, nested_endpoint, synthetic_origin())
+            .unwrap();
+        let before_failure = solver.open_world(&root).unwrap().clone();
+        assert!(matches!(
+            solver.solve_inference_root(&types, &mut root),
+            Err(SolverError::UnsolvedExistentials {
+                scope,
+                ..
+            }) if scope == root.scope
+        ));
+        assert_eq!(solver.open_world(&root).unwrap(), &before_failure);
+        assert!(!root.consumed);
+        assert_eq!(
+            solver
+                .open_world(&root)
+                .unwrap()
+                .variable(nested_variable)
+                .unwrap()
+                .state,
+            ExistentialState::Unsolved,
+            "the solvable inner scope was closed only in the discarded clone"
+        );
+        assert_eq!(
+            solver
+                .open_world(&root)
+                .unwrap()
+                .variable(outer_variable)
+                .unwrap()
+                .state,
+            ExistentialState::Unsolved
+        );
+        assert!(solver.open_world(&root).unwrap().scopes[nested_scope.index].open);
+
+        solver
+            .open_world_mut(&root)
+            .unwrap()
+            .scopes
+            .push(SolverScope {
+                parent: None,
+                island: InferenceIsland::Synthetic,
+                variables: Vec::new(),
+                open: true,
+            });
+        let malformed = solver.open_world(&root).unwrap().clone();
+        assert!(matches!(
+            solver.solve_inference_root(&types, &mut root),
+            Err(SolverError::MalformedScopeActivity { .. })
+        ));
+        assert_eq!(solver.open_world(&root).unwrap(), &malformed);
+        assert!(!root.consumed);
+
+        *solver.open_world_mut(&root).unwrap() = before_failure;
+        solver
+            .abandon_inference_root(&mut root)
+            .expect("abandonment discards the unsolved root");
+        assert!(solver.is_quiescent());
+    }
+
+    #[test]
+    fn root_diagnostics_and_candidate_effects_follow_root_lifecycle() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let mut outer = solver
+            .begin_inference_root(&types, None, InferenceRootBoundary::Synthetic)
+            .unwrap();
+        let outer_diagnostic = diagnostic("outer diagnostic");
+        solver
+            .open_world_mut(&outer)
+            .unwrap()
+            .emit_diagnostic(outer_diagnostic.clone());
+
+        let mut dropped = solver.child_world(&outer).unwrap();
+        dropped.emit_diagnostic(diagnostic("dropped candidate"));
+        drop(dropped);
+        let mut selected = solver.child_world(&outer).unwrap();
+        let selected_diagnostic = diagnostic("selected candidate");
+        selected.emit_diagnostic(selected_diagnostic.clone());
+        let mut transaction = selected.finish(&types).unwrap();
+        solver
+            .commit_world(&types, &outer, &mut transaction)
+            .unwrap();
+
+        let mut inner = solver
+            .begin_inference_root(&types, Some(&outer), InferenceRootBoundary::Synthetic)
+            .unwrap();
+        let inner_diagnostic = diagnostic("inner diagnostic");
+        solver
+            .open_world_mut(&inner)
+            .unwrap()
+            .emit_diagnostic(inner_diagnostic.clone());
+        let mut inner_solved = solver.solve_inference_root(&types, &mut inner).unwrap();
+        assert_eq!(
+            solver.finish_inference_root(&mut inner_solved).unwrap(),
+            vec![inner_diagnostic]
+        );
+        assert_eq!(
+            solver.open_world(&outer).unwrap().diagnostics,
+            vec![outer_diagnostic.clone(), selected_diagnostic.clone()]
+        );
+
+        let outer_snapshot = solver.open_world(&outer).unwrap().clone();
+        let mut abandoned = solver
+            .begin_inference_root(&types, Some(&outer), InferenceRootBoundary::Synthetic)
+            .unwrap();
+        let abandoned_world = solver.open_world_mut(&abandoned).unwrap();
+        abandoned_world.emit_diagnostic(diagnostic("abandoned diagnostic"));
+        abandoned_world
+            .ground_type_value(&types, types.int())
+            .unwrap();
+        abandoned_world
+            .open_scope(&types, InferenceIsland::Synthetic)
+            .unwrap();
+        solver.abandon_inference_root(&mut abandoned).unwrap();
+        assert_eq!(solver.open_world(&outer).unwrap(), &outer_snapshot);
+
+        let mut outer_solved = solver.solve_inference_root(&types, &mut outer).unwrap();
+        assert_eq!(
+            solver.finish_inference_root(&mut outer_solved).unwrap(),
+            vec![outer_diagnostic, selected_diagnostic]
+        );
+    }
+
+    #[test]
+    fn candidate_transactions_are_confined_to_their_root_owner() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let mut outer = solver
+            .begin_inference_root(&types, None, InferenceRootBoundary::Synthetic)
+            .unwrap();
+        let child = solver.child_world(&outer).unwrap();
+        let mut restorable = child.finish(&types).unwrap();
+        let abandoned_child = solver.child_world(&outer).unwrap();
+        let mut permanently_foreign = abandoned_child.finish(&types).unwrap();
+
+        let mut inner = solver
+            .begin_inference_root(&types, Some(&outer), InferenceRootBoundary::Synthetic)
+            .unwrap();
+        let inner_snapshot = solver.open_world(&inner).unwrap().clone();
+        assert_eq!(
+            solver.commit_world(&types, &inner, &mut restorable),
+            Err(SolverError::WrongWorldTransactionParent)
+        );
+        assert_eq!(solver.open_world(&inner).unwrap(), &inner_snapshot);
+        let mut inner_solved = solver.solve_inference_root(&types, &mut inner).unwrap();
+        solver.finish_inference_root(&mut inner_solved).unwrap();
+        solver
+            .commit_world(&types, &outer, &mut restorable)
+            .expect("exact restoration revives an outer transaction");
+
+        solver.abandon_inference_root(&mut outer).unwrap();
+        let mut next = solver
+            .begin_inference_root(&types, None, InferenceRootBoundary::Synthetic)
+            .unwrap();
+        assert_eq!(
+            solver.commit_world(&types, &next, &mut permanently_foreign),
+            Err(SolverError::WrongWorldTransactionParent)
+        );
+        solver.abandon_inference_root(&mut next).unwrap();
+    }
+
+    #[test]
+    fn articulation_cannot_cross_a_suspended_root_boundary() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let mut outer = solver
+            .begin_inference_root(&types, None, InferenceRootBoundary::Synthetic)
+            .unwrap();
+        let classifier = solver
+            .open_world_mut(&outer)
+            .unwrap()
+            .ground_type(&types, types.type_classifier())
+            .unwrap();
+        let target = solver
+            .open_world_mut(&outer)
+            .unwrap()
+            .introduce_existential(classifier, SolutionPreference::Least, synthetic_origin())
+            .unwrap();
+        let (endpoint, _) = solver
+            .open_world_mut(&outer)
+            .unwrap()
+            .ground_type_value(&types, types.int())
+            .unwrap();
+        solver
+            .open_world_mut(&outer)
+            .unwrap()
+            .require_type_identity(&types, target, endpoint, synthetic_origin())
+            .unwrap();
+
+        let mut inner = solver
+            .begin_inference_root(&types, Some(&outer), InferenceRootBoundary::Synthetic)
+            .unwrap();
+        let before = solver.open_world(&inner).unwrap().clone();
+        assert_eq!(
+            solver
+                .open_world_mut(&inner)
+                .unwrap()
+                .introduce_articulation_before(
+                    target,
+                    classifier,
+                    SolutionPreference::Least,
+                    synthetic_origin()
+                ),
+            Err(SolverError::ForeignExistential { variable: target })
+        );
+        assert_eq!(solver.open_world(&inner).unwrap(), &before);
+        solver.abandon_inference_root(&mut inner).unwrap();
+
+        let mut child = solver.child_world(&outer).unwrap();
+        let child_target = child.parent_variable(target).unwrap();
+        let child_endpoint = child.parent_term(endpoint).unwrap();
+        let articulation = child
+            .introduce_articulation_before(
+                child_target,
+                classifier,
+                SolutionPreference::Least,
+                synthetic_origin(),
+            )
+            .unwrap();
+        child
+            .require_type_identity(&types, articulation, child_endpoint, synthetic_origin())
+            .unwrap();
+        let mut transaction = child.finish(&types).unwrap();
+        solver
+            .commit_world(&types, &outer, &mut transaction)
+            .unwrap();
+        let mut solved = solver.solve_inference_root(&types, &mut outer).unwrap();
+        solver.finish_inference_root(&mut solved).unwrap();
+    }
+
+    #[test]
+    fn capabilities_enforce_phase_wrong_owner_and_single_use_atomically() {
+        let types = type_store();
+        let mut first_solver = Solver::new(&types);
+        let mut second_solver = Solver::new(&types);
+        let mut first = first_solver
+            .begin_inference_root(&types, None, InferenceRootBoundary::Synthetic)
+            .unwrap();
+        let mut second = second_solver
+            .begin_inference_root(&types, None, InferenceRootBoundary::Synthetic)
+            .unwrap();
+        let second_snapshot = second_solver.open_world(&second).unwrap().clone();
+        let mut prematurely_solved = SolvedInferenceRoot {
+            owner: second.owner,
+            scope: second.scope,
+            consumed: false,
+        };
+        assert_eq!(
+            second_solver.finish_inference_root(&mut prematurely_solved),
+            Err(SolverError::InferenceRootNotSolved)
+        );
+        assert_eq!(second_solver.open_world(&second).unwrap(), &second_snapshot);
+        assert_eq!(
+            second_solver.abandon_inference_root(&mut first),
+            Err(SolverError::ForeignInferenceRoot)
+        );
+        assert_eq!(second_solver.open_world(&second).unwrap(), &second_snapshot);
+
+        let mut forged = ActiveInferenceRoot {
+            owner: second.owner,
+            scope: SolverScopeID {
+                owner: second.owner,
+                index: second.scope.index + 1,
+            },
+            consumed: false,
+        };
+        assert_eq!(
+            second_solver.abandon_inference_root(&mut forged),
+            Err(SolverError::MalformedInferenceRootCapability)
+        );
+        assert_eq!(second_solver.open_world(&second).unwrap(), &second_snapshot);
+
+        first_solver.abandon_inference_root(&mut first).unwrap();
+        assert_eq!(
+            first_solver.abandon_inference_root(&mut first),
+            Err(SolverError::InferenceRootCapabilityConsumed)
+        );
+
+        let mut solved = second_solver
+            .solve_inference_root(&types, &mut second)
+            .unwrap();
+        assert!(matches!(
+            second_solver.solve_inference_root(&types, &mut second),
+            Err(SolverError::InferenceRootCapabilityConsumed)
+        ));
+        let solved_snapshot = second_solver.solved_world(&solved).unwrap().clone();
+        let open_phase_forgery = ActiveInferenceRoot {
+            owner: solved.owner,
+            scope: solved.scope,
+            consumed: false,
+        };
+        assert!(matches!(
+            second_solver.child_world(&open_phase_forgery),
+            Err(SolverError::InferenceRootNotOpen)
+        ));
+        assert!(matches!(
+            second_solver.open_world_mut(&open_phase_forgery),
+            Err(SolverError::InferenceRootNotOpen)
+        ));
+        assert_eq!(
+            second_solver.solved_world(&solved).unwrap(),
+            &solved_snapshot
+        );
+        assert!(second_solver
+            .finish_inference_root(&mut solved)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            second_solver.finish_inference_root(&mut solved),
+            Err(SolverError::InferenceRootCapabilityConsumed)
+        );
+    }
+
     #[test]
     fn typed_existentials_distinguish_type_and_value_terms() {
         let types = type_store();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .expect("the semantic owner matches");
@@ -1728,7 +2633,7 @@ mod tests {
     #[test]
     fn dependent_declared_type_can_name_a_leftward_type_existential() {
         let types = type_store();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .expect("the semantic owner matches");
@@ -1803,7 +2708,7 @@ mod tests {
     #[test]
     fn articulation_uses_context_order_and_accepts_a_dependent_telescope() {
         let types = type_store();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .expect("the inference island opens");
@@ -1894,7 +2799,7 @@ mod tests {
     #[test]
     fn solver_intrinsic_application_is_typed_and_checks_arity_atomically() {
         let types = type_store();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -1944,7 +2849,7 @@ mod tests {
         assert_eq!(solver.revision(), baseline_revision);
         assert_eq!(solver.terms.len(), baseline_terms);
 
-        let mut foreign = Solver::new(&types);
+        let mut foreign = InferenceWorldState::new(&types);
         let foreign_scope = foreign
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -1974,7 +2879,7 @@ mod tests {
     #[test]
     fn explicit_solutions_enforce_occurs_type_and_left_visibility() {
         let types = type_store();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .expect("the semantic owner matches");
@@ -2045,7 +2950,7 @@ mod tests {
     #[test]
     fn nested_scopes_enforce_ancestor_only_visibility() {
         let types = type_store();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let outer = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .expect("the outer scope opens");
@@ -2106,8 +3011,8 @@ mod tests {
     fn foreign_solver_and_program_owners_are_rejected_atomically() {
         let local_types = type_store();
         let foreign_types = type_store();
-        let mut local = Solver::new(&local_types);
-        let mut foreign = Solver::new(&local_types);
+        let mut local = InferenceWorldState::new(&local_types);
+        let mut foreign = InferenceWorldState::new(&local_types);
         let local_scope = local
             .open_scope(&local_types, InferenceIsland::Synthetic)
             .expect("local scope opens");
@@ -2170,7 +3075,7 @@ mod tests {
     fn ground_import_validates_term_owner_type_and_solver_type_atomically() {
         let local_types = type_store();
         let foreign_types = type_store();
-        let mut solver = Solver::new(&local_types);
+        let mut solver = InferenceWorldState::new(&local_types);
         let scope = solver
             .open_scope(&local_types, InferenceIsland::Synthetic)
             .expect("scope opens");
@@ -2227,7 +3132,7 @@ mod tests {
     #[test]
     fn ground_value_equality_solves_at_scope_exit() {
         let types = type_store();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .expect("scope opens");
@@ -2273,7 +3178,7 @@ mod tests {
     #[test]
     fn ground_type_identity_solves_at_scope_exit() {
         let types = type_store();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .expect("scope opens");
@@ -2312,7 +3217,7 @@ mod tests {
         let value_origin = role_origin(InferenceRole::Declaration);
         let identity_origin = role_origin(InferenceRole::Statement);
         for identity_first in [true, false] {
-            let mut solver = Solver::new(&types);
+            let mut solver = InferenceWorldState::new(&types);
             let scope = solver
                 .open_scope(&types, InferenceIsland::Synthetic)
                 .expect("scope opens");
@@ -2369,7 +3274,7 @@ mod tests {
         let value_origin = role_origin(InferenceRole::Declaration);
         let identity_origin = role_origin(InferenceRole::Statement);
         for identity_first in [true, false] {
-            let mut solver = Solver::new(&types);
+            let mut solver = InferenceWorldState::new(&types);
             let scope = solver
                 .open_scope(&types, InferenceIsland::Synthetic)
                 .expect("scope opens");
@@ -2434,7 +3339,7 @@ mod tests {
     #[test]
     fn conflicting_exact_constraints_are_atomic_and_retain_origins() {
         let types = type_store();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .expect("scope opens");
@@ -2494,7 +3399,7 @@ mod tests {
     #[test]
     fn indeterminate_exact_constraint_does_not_hide_ground_conflict() {
         let types = type_store();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .expect("scope opens");
@@ -2560,7 +3465,7 @@ mod tests {
             .expect("T is registered as a rigid type parameter");
 
         for symbolic_first in [true, false] {
-            let mut solver = Solver::new(&types);
+            let mut solver = InferenceWorldState::new(&types);
             let scope = solver
                 .open_scope(&types, InferenceIsland::Synthetic)
                 .expect("scope opens");
@@ -2617,7 +3522,7 @@ mod tests {
     #[test]
     fn compound_exact_equality_waits_for_normalization() {
         let types = type_store();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .expect("scope opens");
@@ -2675,7 +3580,7 @@ mod tests {
     #[test]
     fn exact_answer_refuted_by_ground_bound_is_contradictory() {
         let types = type_store();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .expect("scope opens");
@@ -2734,7 +3639,7 @@ mod tests {
     #[test]
     fn universe_bounds_select_least_and_greatest_admissible_endpoints() {
         let types = type_store();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .expect("scope opens");
@@ -2793,7 +3698,7 @@ mod tests {
     #[test]
     fn preference_does_not_invent_a_candidate_from_the_wrong_polarity() {
         let types = type_store();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .expect("scope opens");
@@ -2844,7 +3749,7 @@ mod tests {
     #[test]
     fn crossed_true_subtype_bounds_are_contradictory() {
         let types = type_store();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .expect("scope opens");
@@ -2893,7 +3798,7 @@ mod tests {
     fn poisoned_directional_endpoint_dominates_indeterminate_in_either_order() {
         let types = type_store();
         for poison_first in [true, false] {
-            let mut solver = Solver::new(&types);
+            let mut solver = InferenceWorldState::new(&types);
             let scope = solver
                 .open_scope(&types, InferenceIsland::Synthetic)
                 .expect("scope opens");
@@ -2946,7 +3851,7 @@ mod tests {
     fn poisoned_crossed_bound_dominates_refutation_in_either_order() {
         let types = type_store();
         for poison_first in [true, false] {
-            let mut solver = Solver::new(&types);
+            let mut solver = InferenceWorldState::new(&types);
             let scope = solver
                 .open_scope(&types, InferenceIsland::Synthetic)
                 .expect("scope opens");
@@ -3001,7 +3906,7 @@ mod tests {
     #[test]
     fn poisoned_noncandidate_constraints_recover_without_a_preferred_endpoint() {
         let types = type_store();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .expect("scope opens");
@@ -3060,7 +3965,7 @@ mod tests {
     #[test]
     fn cross_lane_poison_suppresses_crossed_subtype_refutation() {
         let types = type_store();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .expect("scope opens");
@@ -3105,7 +4010,7 @@ mod tests {
     #[test]
     fn cross_lane_poison_suppresses_conflicting_exacts() {
         let types = type_store();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .expect("scope opens");
@@ -3151,7 +4056,7 @@ mod tests {
     fn poisoned_classifier_recovers_with_or_without_conflicting_exacts() {
         let types = type_store();
         for add_conflict in [false, true] {
-            let mut solver = Solver::new(&types);
+            let mut solver = InferenceWorldState::new(&types);
             let scope = solver
                 .open_scope(&types, InferenceIsland::Synthetic)
                 .expect("scope opens");
@@ -3199,7 +4104,7 @@ mod tests {
     #[test]
     fn conformance_and_direct_convertibility_gaps_remain_indeterminate() {
         let types = type_store();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .expect("scope opens");
@@ -3277,7 +4182,7 @@ mod tests {
     #[test]
     fn prospective_earlier_solutions_zonk_dependent_later_constraints() {
         let types = type_store();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .expect("scope opens");
@@ -3339,7 +4244,7 @@ mod tests {
     #[test]
     fn prospective_poisoned_classifier_recovers_a_dependent_variable() {
         let types = type_store();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .expect("scope opens");
@@ -3392,7 +4297,7 @@ mod tests {
     #[test]
     fn prospective_answer_supplies_a_later_candidates_checked_type() {
         let types = type_store();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .expect("scope opens");
@@ -3444,7 +4349,7 @@ mod tests {
     #[test]
     fn failed_scope_plan_never_commits_earlier_solutions() {
         let types = type_store();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .expect("scope opens");
@@ -3500,7 +4405,7 @@ mod tests {
     #[test]
     fn relation_lanes_remain_distinct_and_reject_non_type_variables() {
         let types = type_store();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .expect("scope opens");
@@ -3577,7 +4482,7 @@ mod tests {
             .type_identities
             .is_empty());
 
-        let mut foreign = Solver::new(&types);
+        let mut foreign = InferenceWorldState::new(&types);
         let (foreign_int_term, _) = foreign
             .ground_type_value(&types, types.int())
             .expect("the foreign solver can own the same semantic type");
@@ -3631,7 +4536,7 @@ mod tests {
     #[test]
     fn universe_zero_does_not_admit_a_type_relation_lane() {
         let types = type_store();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .expect("scope opens");
@@ -3664,7 +4569,7 @@ mod tests {
     #[test]
     fn scope_close_reports_unresolved_variables_in_context_order() {
         let types = type_store();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let span = test_span("let _ = []");
         let scope = solver
             .open_scope(&types, InferenceIsland::Statement(span))
@@ -3715,7 +4620,7 @@ mod tests {
     #[test]
     fn ground_finalization_rejects_nested_solver_identity() {
         let types = type_store();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .expect("scope opens");
@@ -3756,7 +4661,7 @@ mod tests {
     #[test]
     fn solution_preference_and_origin_are_preserved() {
         let types = type_store();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let span = test_span("value");
         let scope = solver
             .open_scope(&types, InferenceIsland::Declaration(span))

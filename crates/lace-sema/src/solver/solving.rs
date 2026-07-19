@@ -17,8 +17,8 @@ use crate::{
 
 use super::{
     ExistentialState, ExistentialVariable, ExistentialVariableID, InferenceOrigin,
-    SolutionPreference, Solver, SolverError, SolverScope, SolverScopeID, SolverTerm, SolverTermID,
-    SolverTermKind, SolverTypeTerm, UnsolvedExistential, UnsolvedExistentialReason,
+    InferenceWorldState, SolutionPreference, SolverError, SolverScope, SolverScopeID, SolverTerm,
+    SolverTermID, SolverTermKind, SolverTypeTerm, UnsolvedExistential, UnsolvedExistentialReason,
 };
 
 /// One relation endpoint together with the source context that required it.
@@ -211,20 +211,20 @@ trait SolverStateView {
     fn resolution(&self, variable: ExistentialVariableID) -> Option<PlannedResolution>;
 }
 
-impl SolverStateView for Solver {
+impl SolverStateView for InferenceWorldState {
     fn variable_count(&self) -> usize {
         self.variables.len()
     }
 
     fn term(&self, term: SolverTermID) -> Result<&SolverTerm, SolverError> {
-        Solver::term(self, term)
+        InferenceWorldState::term(self, term)
     }
 
     fn variable(
         &self,
         variable: ExistentialVariableID,
     ) -> Result<&ExistentialVariable, SolverError> {
-        Solver::variable(self, variable)
+        InferenceWorldState::variable(self, variable)
     }
 
     fn scope(&self, scope: SolverScopeID) -> Result<&SolverScope, SolverError> {
@@ -285,7 +285,7 @@ impl<View: SolverStateView + ?Sized> SolverStateView for ProspectiveState<'_, Vi
     }
 }
 
-impl Solver {
+impl InferenceWorldState {
     /// Returns current durable or recovery knowledge for one solver term.
     pub(super) fn current_ground_term_knowledge(
         &self,

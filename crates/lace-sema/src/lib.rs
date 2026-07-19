@@ -2036,6 +2036,10 @@ impl<'syntax> SemanticChecker<'syntax> {
     }
 
     fn finish(mut self, modules: Vec<HIRModule>) -> Result<CheckedProgram, SemanticError> {
+        assert!(
+            self.solver.is_quiescent(),
+            "semantic checking cannot finish with an active or suspended inference root"
+        );
         self.diagnostics
             .extend(self.semantic_database.aggregate_diagnostics());
 
@@ -4171,6 +4175,60 @@ mod tests {
             format_diagnostic_display(&checker.types.display(checker.types.int32())),
             "Int32"
         );
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "semantic checking cannot finish with an active or suspended inference root"
+    )]
+    fn semantic_checker_cannot_finish_successfully_with_an_active_inference_root() {
+        let mut checker = SemanticChecker::new(&[], &[]);
+        let _root = checker
+            .solver
+            .begin_inference_root(
+                &checker.types,
+                None,
+                solver::InferenceRootBoundary::Synthetic,
+            )
+            .unwrap();
+
+        let _ = checker.finish(Vec::new());
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "semantic checking cannot finish with an active or suspended inference root"
+    )]
+    fn semantic_checker_cannot_finish_with_nested_inference_roots() {
+        let mut checker = SemanticChecker::new(&[], &[]);
+        let mut sources = SourceManager::new();
+        let source = sources.add_source("unfinished-root.lace", "already erroneous");
+        let span = sources
+            .span(source, 0.into(), "already erroneous".len().into())
+            .unwrap();
+        checker.diagnostics.push(Diagnostic::new(
+            Severity::Error,
+            "pre-existing source error",
+            Label::new(span, "source checking already failed"),
+        ));
+        let outer = checker
+            .solver
+            .begin_inference_root(
+                &checker.types,
+                None,
+                solver::InferenceRootBoundary::Synthetic,
+            )
+            .unwrap();
+        let _inner = checker
+            .solver
+            .begin_inference_root(
+                &checker.types,
+                Some(&outer),
+                solver::InferenceRootBoundary::Synthetic,
+            )
+            .unwrap();
+
+        let _ = checker.finish(Vec::new());
     }
 
     #[test]

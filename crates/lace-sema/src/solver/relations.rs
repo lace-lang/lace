@@ -30,9 +30,41 @@ use crate::{
 use super::solving::{GroundTermKnowledge, GroundTypeKnowledge};
 use super::world::WorldTransaction;
 use super::{
-    ExistentialState, ExistentialVariableID, InferenceOrigin, Solver, SolverError, SolverTermID,
-    SolverTermKind,
+    ExistentialState, ExistentialVariableID, InferenceOrigin, InferenceWorldState, SolverError,
+    SolverTermID, SolverTermKind,
 };
+
+/// Classifies checked ground convertibility without requiring a live world.
+pub(super) fn enforce_checked_type_convertibility(
+    types: &TypeStore,
+    source: CheckedTypeTerm,
+    destination: CheckedTypeTerm,
+) -> Result<
+    RelationEnforcement<TypeConvertibilityEvidence, TypeConvertibilityObligation>,
+    SolverError,
+> {
+    Ok(
+        match types.classify_type_convertibility(source, destination)? {
+            TypeConvertibilityClassification::Convertible(witness) => {
+                RelationEnforcement::Proven(TypeConvertibilityEvidence::Ground(witness))
+            }
+            TypeConvertibilityClassification::Unrelated
+                if checked_type_is_symbolic(source) || checked_type_is_symbolic(destination) =>
+            {
+                RelationEnforcement::Indeterminate
+            }
+            TypeConvertibilityClassification::Unrelated => RelationEnforcement::Refuted,
+            TypeConvertibilityClassification::Poisoned => RelationEnforcement::Poisoned,
+        },
+    )
+}
+
+fn checked_type_is_symbolic(type_term: CheckedTypeTerm) -> bool {
+    matches!(
+        type_term.as_compile_time_term(),
+        CompileTimeTerm::RigidParameter(_) | CompileTimeTerm::Compound(_)
+    )
+}
 
 /// The result of requiring one semantic relation in the current world.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -146,7 +178,7 @@ impl<Proven, Deferred> ViableRelationProbe<Proven, Deferred> {
 
     pub(crate) fn commit(
         &mut self,
-        parent: &mut Solver,
+        parent: &mut InferenceWorldState,
         types: &TypeStore,
     ) -> Result<CommittedRelationEvidence<Proven, Deferred>, SolverError> {
         parent.commit_world(types, &mut self.transaction)?;
@@ -486,7 +518,7 @@ impl RelationTypePairKnowledge {
     }
 }
 
-impl Solver {
+impl InferenceWorldState {
     pub(crate) fn conformance_proposition(
         &self,
         types: &TypeStore,
@@ -691,8 +723,7 @@ impl Solver {
                     RelationEnforcement::Proven(TrueSubtypingEvidence::ProperSubtype(witness))
                 }
                 TrueSubtypeRelation::Unrelated
-                    if Self::checked_type_is_symbolic(subtype)
-                        || Self::checked_type_is_symbolic(supertype) =>
+                    if checked_type_is_symbolic(subtype) || checked_type_is_symbolic(supertype) =>
                 {
                     RelationEnforcement::Indeterminate
                 }
@@ -814,21 +845,7 @@ impl Solver {
         SolverError,
     > {
         self.validate_semantic_owner(types)?;
-        Ok(
-            match types.classify_type_convertibility(source, destination)? {
-                TypeConvertibilityClassification::Convertible(witness) => {
-                    RelationEnforcement::Proven(TypeConvertibilityEvidence::Ground(witness))
-                }
-                TypeConvertibilityClassification::Unrelated
-                    if Self::checked_type_is_symbolic(source)
-                        || Self::checked_type_is_symbolic(destination) =>
-                {
-                    RelationEnforcement::Indeterminate
-                }
-                TypeConvertibilityClassification::Unrelated => RelationEnforcement::Refuted,
-                TypeConvertibilityClassification::Poisoned => RelationEnforcement::Poisoned,
-            },
-        )
+        enforce_checked_type_convertibility(types, source, destination)
     }
 
     pub(crate) fn probe_type_convertibility(
@@ -1005,13 +1022,6 @@ impl Solver {
     fn type_pair_is_poisoned(left: GroundTypeKnowledge, right: GroundTypeKnowledge) -> bool {
         matches!(left, GroundTypeKnowledge::Poisoned)
             || matches!(right, GroundTypeKnowledge::Poisoned)
-    }
-
-    fn checked_type_is_symbolic(type_term: CheckedTypeTerm) -> bool {
-        matches!(
-            type_term.as_compile_time_term(),
-            CompileTimeTerm::RigidParameter(_) | CompileTimeTerm::Compound(_)
-        )
     }
 
     fn unresolved_direct_variable(
@@ -1204,7 +1214,7 @@ impl Solver {
         left: SolverTermID,
         right: SolverTermID,
         enforce: impl FnOnce(
-            &mut Solver,
+            &mut InferenceWorldState,
             SolverTermID,
             SolverTermID,
         ) -> Result<RelationEnforcement<Proven, Deferred>, SolverError>,
@@ -1269,7 +1279,10 @@ mod tests {
         InferenceOrigin::synthetic()
     }
 
-    fn constraint_count(solver: &Solver, variable: super::super::ExistentialVariableID) -> usize {
+    fn constraint_count(
+        solver: &InferenceWorldState,
+        variable: super::super::ExistentialVariableID,
+    ) -> usize {
         let bounds = &solver.variable(variable).unwrap().bounds;
         bounds.value_equalities.len()
             + bounds.type_identities.len()
@@ -1288,7 +1301,7 @@ mod tests {
     }
 
     fn introduce_mixed_category_pair(
-        solver: &mut Solver,
+        solver: &mut InferenceWorldState,
         types: &TypeStore,
         definite_first: bool,
     ) -> MixedCategoryPair {
@@ -1296,12 +1309,12 @@ mod tests {
         let admissible_classifier = solver
             .ground_type(types, types.universe(UniverseLevel::new(2)))
             .unwrap();
-        let introduce_definite = |solver: &mut Solver| {
+        let introduce_definite = |solver: &mut InferenceWorldState| {
             solver
                 .introduce_existential(definite_classifier, SolutionPreference::Least, origin())
                 .unwrap()
         };
-        let introduce_admissible = |solver: &mut Solver| {
+        let introduce_admissible = |solver: &mut InferenceWorldState| {
             solver
                 .introduce_existential(admissible_classifier, SolutionPreference::Least, origin())
                 .unwrap()
@@ -1325,7 +1338,7 @@ mod tests {
     #[test]
     fn ground_relations_preserve_typed_evidence_and_five_way_outcomes() {
         let types = types();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let one = solver
             .ground_term(
                 &types,
@@ -1505,7 +1518,7 @@ mod tests {
         types
             .rigid_parameter_type(second_parameter, "U")
             .expect("U is registered as a type-valued rigid parameter");
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let first = solver
             .ground_term(
                 &types,
@@ -1549,7 +1562,7 @@ mod tests {
     #[test]
     fn flexible_enforcement_uses_only_the_exact_relation_lane_and_polarity() {
         let types = types();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -1760,7 +1773,7 @@ mod tests {
     #[test]
     fn poisoned_enforcement_recovers_but_poisoned_probe_has_no_parent_effect() {
         let types = types();
-        let mut parent = Solver::new(&types);
+        let mut parent = InferenceWorldState::new(&types);
         let scope = parent
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -1801,7 +1814,7 @@ mod tests {
     #[test]
     fn viable_probe_is_isolated_until_its_evidence_and_transaction_commit_together() {
         let types = types();
-        let mut parent = Solver::new(&types);
+        let mut parent = InferenceWorldState::new(&types);
         let scope = parent
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -1827,7 +1840,7 @@ mod tests {
             .type_identities
             .is_empty());
 
-        let mut wrong_parent = Solver::new(&types);
+        let mut wrong_parent = InferenceWorldState::new(&types);
         let wrong_parent_revision = wrong_parent.revision;
         assert_eq!(
             probe.commit(&mut wrong_parent, &types),
@@ -1868,9 +1881,9 @@ mod tests {
     #[test]
     fn relation_validation_is_atomic_for_foreign_and_wrong_category_terms() {
         let types = types();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let baseline_revision = solver.revision;
-        let mut foreign = Solver::new(&types);
+        let mut foreign = InferenceWorldState::new(&types);
         let foreign_term = foreign
             .ground_term(
                 &types,
@@ -1907,7 +1920,7 @@ mod tests {
     #[test]
     fn flexible_value_category_rejects_every_type_relation_atomically() {
         let types = types();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -1956,7 +1969,7 @@ mod tests {
     #[test]
     fn unresolved_classifier_withholds_reflexive_type_evidence_and_propositions() {
         let types = types();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -2021,7 +2034,7 @@ mod tests {
     #[test]
     fn universe_classifier_admits_flexible_type_relations_and_conformance() {
         let types = types();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -2108,7 +2121,7 @@ mod tests {
     #[test]
     fn universe_two_target_accepts_ground_obligations_but_not_flexible_reflexivity() {
         let types = types();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -2260,7 +2273,7 @@ mod tests {
     #[test]
     fn mixed_type_categories_orient_only_toward_an_admissible_later_target() {
         let types = types();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -2746,7 +2759,7 @@ mod tests {
     #[test]
     fn checked_ground_convertibility_is_typed_and_allocates_no_solver_state() {
         let types = types();
-        let solver = Solver::new(&types);
+        let solver = InferenceWorldState::new(&types);
         let revision = solver.revision;
         let term_count = solver.terms.len();
 
@@ -2796,7 +2809,7 @@ mod tests {
     #[test]
     fn two_flexible_endpoints_constrain_the_later_visible_operand() {
         let types = types();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -3020,7 +3033,7 @@ mod tests {
     #[test]
     fn poison_recovery_is_relation_specific_and_probes_discard_it() {
         let types = types();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -3115,7 +3128,7 @@ mod tests {
     #[test]
     fn contradictory_relation_probe_is_refuted_without_parent_effects() {
         let types = types();
-        let mut parent = Solver::new(&types);
+        let mut parent = InferenceWorldState::new(&types);
         let scope = parent
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -3149,7 +3162,7 @@ mod tests {
     #[test]
     fn stale_probe_cannot_publish_evidence_or_constraints() {
         let types = types();
-        let mut parent = Solver::new(&types);
+        let mut parent = InferenceWorldState::new(&types);
         let scope = parent
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -3208,7 +3221,7 @@ mod tests {
     #[test]
     fn flexible_reflexivity_is_proven_without_installing_an_obligation() {
         let types = types();
-        let mut solver = Solver::new(&types);
+        let mut solver = InferenceWorldState::new(&types);
         let scope = solver
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -3245,7 +3258,7 @@ mod tests {
     }
 
     fn parent_cleanup(
-        solver: &mut Solver,
+        solver: &mut InferenceWorldState,
         types: &TypeStore,
         scope: super::super::SolverScopeID,
         variable: super::super::ExistentialVariableID,

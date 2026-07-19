@@ -29,9 +29,9 @@ use crate::TypeStore;
 
 use super::solving::{Bound, ConformanceGoal, DirectedBounds, ExistentialBounds};
 use super::{
-    ExistentialPlacement, ExistentialState, ExistentialVariable, ExistentialVariableID, Solver,
-    SolverCompoundTerm, SolverError, SolverOwnerID, SolverScope, SolverScopeID, SolverTerm,
-    SolverTermID, SolverTermKind, SolverTypeTerm,
+    ExistentialPlacement, ExistentialState, ExistentialVariable, ExistentialVariableID,
+    InferenceRootRecord, InferenceWorldState, SolverCompoundTerm, SolverError, SolverOwnerID,
+    SolverScope, SolverScopeID, SolverTerm, SolverTermID, SolverTermKind, SolverTypeTerm,
 };
 
 /// One speculative world with a uniquely owned view of its immediate parent.
@@ -41,7 +41,7 @@ use super::{
 /// consumes the child and returns the only object that can request a commit.
 #[derive(Debug)]
 pub(super) struct ChildSolverWorld {
-    solver: Solver,
+    solver: InferenceWorldState,
     baseline: ChildBaseline,
 }
 
@@ -51,6 +51,8 @@ struct ChildBaseline {
     parent_owner: SolverOwnerID,
     parent_revision: u64,
     parent_active_scopes: Vec<SolverScopeID>,
+    parent_root: Option<InferenceRootRecord>,
+    child_root: Option<InferenceRootRecord>,
     term_count: usize,
     variable_count: usize,
     scope_count: usize,
@@ -68,7 +70,7 @@ struct ChildBaseline {
 /// wrong-parent and stale failures leave both parent and transaction unchanged.
 #[derive(Debug)]
 pub(super) struct WorldTransaction {
-    child: Solver,
+    child: InferenceWorldState,
     baseline: ChildBaseline,
     committed: bool,
 }
@@ -93,7 +95,7 @@ impl WorldApplyPlan {
     }
 }
 
-impl Solver {
+impl InferenceWorldState {
     /// Forks an isolated child whose handles cannot alias this world's handles.
     pub(super) fn child_world(&self) -> ChildSolverWorld {
         ChildSolverWorld::from_parent(self)
@@ -112,7 +114,9 @@ impl Solver {
         if self.owner != transaction.baseline.parent_owner {
             return Err(SolverError::WrongWorldTransactionParent);
         }
-        if self.active_scopes != transaction.baseline.parent_active_scopes {
+        if self.active_scopes != transaction.baseline.parent_active_scopes
+            || self.root != transaction.baseline.parent_root
+        {
             return Err(SolverError::WorldTransactionParentScopesChanged);
         }
         if self.revision != transaction.baseline.parent_revision {
@@ -147,7 +151,7 @@ impl Solver {
 }
 
 impl ChildSolverWorld {
-    fn from_parent(parent: &Solver) -> Self {
+    fn from_parent(parent: &InferenceWorldState) -> Self {
         let child_owner = SolverOwnerID::fresh();
         let remap = OwnerRemap {
             source: parent.owner,
@@ -174,10 +178,13 @@ impl ChildSolverWorld {
             .copied()
             .map(|scope| remap.scope_id(scope))
             .collect();
+        let child_root = parent.root.map(|root| remap.root(root));
         let baseline = ChildBaseline {
             parent_owner: parent.owner,
             parent_revision: parent.revision,
             parent_active_scopes: parent.active_scopes.clone(),
+            parent_root: parent.root,
+            child_root,
             term_count: parent.terms.len(),
             variable_count: parent.variables.len(),
             scope_count: parent.scopes.len(),
@@ -189,7 +196,7 @@ impl ChildSolverWorld {
         };
 
         Self {
-            solver: Solver {
+            solver: InferenceWorldState {
                 owner: child_owner,
                 semantic_owner: parent.semantic_owner,
                 revision: 0,
@@ -198,6 +205,7 @@ impl ChildSolverWorld {
                 scopes,
                 active_scopes,
                 diagnostics: parent.diagnostics.clone(),
+                root: child_root,
             },
             baseline,
         }
@@ -331,6 +339,7 @@ impl ChildSolverWorld {
         let expected_scopes = self.expected_inherited_scopes(&exported)?;
         if self.solver.scopes.len() < self.baseline.scope_count
             || self.solver.scopes[..self.baseline.scope_count] != expected_scopes
+            || self.solver.root != self.baseline.child_root
         {
             return Err(SolverError::ChildWorldModifiedParentScopes);
         }
@@ -425,7 +434,7 @@ impl ChildSolverWorld {
 }
 
 impl Deref for ChildSolverWorld {
-    type Target = Solver;
+    type Target = InferenceWorldState;
 
     fn deref(&self) -> &Self::Target {
         &self.solver
@@ -445,6 +454,13 @@ struct OwnerRemap {
 }
 
 impl OwnerRemap {
+    fn root(&self, root: InferenceRootRecord) -> InferenceRootRecord {
+        InferenceRootRecord {
+            scope: self.scope_id(root.scope),
+            boundary: root.boundary,
+            phase: root.phase,
+        }
+    }
     fn term_id(&self, term: SolverTermID) -> SolverTermID {
         debug_assert_eq!(term.owner, self.source);
         SolverTermID {
@@ -598,7 +614,7 @@ impl OwnerRemap {
 
 /// Compacts a finished child into parent-owned terms and variable records.
 struct WorldPlanBuilder<'world> {
-    parent: &'world Solver,
+    parent: &'world InferenceWorldState,
     transaction: &'world WorldTransaction,
     term_map: Vec<Option<SolverTermID>>,
     variable_map: Vec<Option<ExistentialVariableID>>,
@@ -608,7 +624,7 @@ struct WorldPlanBuilder<'world> {
 }
 
 impl<'world> WorldPlanBuilder<'world> {
-    fn new(parent: &'world Solver, transaction: &'world WorldTransaction) -> Self {
+    fn new(parent: &'world InferenceWorldState, transaction: &'world WorldTransaction) -> Self {
         let term_count = transaction.child.terms.len();
         let variable_count = transaction.child.variables.len();
         Self {
@@ -1268,7 +1284,7 @@ mod tests {
     #[test]
     fn successful_world_is_inert_until_commit_and_diagnostics_transfer_once() {
         let types = types();
-        let mut parent = Solver::new(&types);
+        let mut parent = InferenceWorldState::new(&types);
         let scope = parent
             .open_scope(&types, InferenceIsland::Synthetic)
             .expect("the parent scope opens");
@@ -1321,7 +1337,7 @@ mod tests {
     #[test]
     fn local_variables_are_eliminated_and_only_reachable_terms_commit() {
         let types = types();
-        let mut parent = Solver::new(&types);
+        let mut parent = InferenceWorldState::new(&types);
         let parent_scope = parent
             .open_scope(&types, InferenceIsland::Synthetic)
             .expect("the parent scope opens");
@@ -1390,7 +1406,7 @@ mod tests {
     #[test]
     fn inherited_solution_to_child_ground_knowledge_is_isolated_remapped_and_finalizable() {
         let types = types();
-        let mut parent = Solver::new(&types);
+        let mut parent = InferenceWorldState::new(&types);
         let scope = parent
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -1451,7 +1467,7 @@ mod tests {
     #[test]
     fn reachable_compounds_are_remapped_once_and_preserve_repeated_aliases() {
         let types = types();
-        let mut parent = Solver::new(&types);
+        let mut parent = InferenceWorldState::new(&types);
         let scope = parent
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -1499,7 +1515,7 @@ mod tests {
     #[test]
     fn poisoned_local_existentials_make_the_child_nonviable() {
         let types = types();
-        let mut parent = Solver::new(&types);
+        let mut parent = InferenceWorldState::new(&types);
         let parent_scope = parent
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -1528,7 +1544,7 @@ mod tests {
     #[test]
     fn solved_local_recovery_answers_are_rejected_transitively() {
         let types = types();
-        let mut parent = Solver::new(&types);
+        let mut parent = InferenceWorldState::new(&types);
         let parent_scope = parent
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -1611,7 +1627,7 @@ mod tests {
     #[test]
     fn direct_and_compound_local_occurrences_cannot_escape_to_parent_patches() {
         let types = types();
-        let mut parent = Solver::new(&types);
+        let mut parent = InferenceWorldState::new(&types);
         let parent_scope = parent
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -1670,7 +1686,7 @@ mod tests {
     #[test]
     fn earlier_tentative_answers_validate_unchanged_later_variables_atomically() {
         let types = types();
-        let mut parent = Solver::new(&types);
+        let mut parent = InferenceWorldState::new(&types);
         let scope = parent
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -1694,7 +1710,7 @@ mod tests {
         let baseline_revision = parent.revision;
         let baseline_later = parent.variable(later).unwrap().clone();
 
-        let make_candidate = |parent: &Solver| {
+        let make_candidate = |parent: &InferenceWorldState| {
             let mut child = parent.child_world();
             let child_earlier = child.parent_variable(earlier).unwrap();
             let child_int = child.parent_term(int).unwrap();
@@ -1743,7 +1759,7 @@ mod tests {
     #[test]
     fn sibling_handles_never_alias_and_dropped_work_is_inert() {
         let types = types();
-        let mut parent = Solver::new(&types);
+        let mut parent = InferenceWorldState::new(&types);
         let scope = parent
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -1805,7 +1821,7 @@ mod tests {
     #[test]
     fn nested_worlds_transfer_state_only_through_each_explicit_commit() {
         let types = types();
-        let mut parent = Solver::new(&types);
+        let mut parent = InferenceWorldState::new(&types);
         let scope = parent
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -1866,7 +1882,7 @@ mod tests {
     #[test]
     fn type_shape_articulation_is_isolated_and_commits_in_context_order() {
         let types = types();
-        let mut parent = Solver::new(&types);
+        let mut parent = InferenceWorldState::new(&types);
         let scope = parent
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -1967,7 +1983,7 @@ mod tests {
     #[test]
     fn value_shape_articulation_uses_the_same_transaction_path() {
         let types = types();
-        let mut parent = Solver::new(&types);
+        let mut parent = InferenceWorldState::new(&types);
         let scope = parent
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -2043,7 +2059,7 @@ mod tests {
     #[test]
     fn exported_articulation_survives_candidate_local_elimination() {
         let types = types();
-        let mut parent = Solver::new(&types);
+        let mut parent = InferenceWorldState::new(&types);
         let scope = parent
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -2125,7 +2141,7 @@ mod tests {
     #[test]
     fn nested_articulations_preserve_provenance_and_dependent_order() {
         let types = types();
-        let mut parent = Solver::new(&types);
+        let mut parent = InferenceWorldState::new(&types);
         let scope = parent
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -2194,7 +2210,7 @@ mod tests {
     #[test]
     fn same_child_articulations_export_their_transitive_placement_chain() {
         let types = types();
-        let mut parent = Solver::new(&types);
+        let mut parent = InferenceWorldState::new(&types);
         let scope = parent
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -2242,7 +2258,7 @@ mod tests {
     #[test]
     fn malformed_occurrences_visibility_and_resolutions_fail_before_oracles() {
         let types = types();
-        let mut parent = Solver::new(&types);
+        let mut parent = InferenceWorldState::new(&types);
         let scope = parent
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -2358,7 +2374,7 @@ mod tests {
     #[test]
     fn malformed_conformance_subject_is_a_structured_non_panicking_error() {
         let types = types();
-        let mut parent = Solver::new(&types);
+        let mut parent = InferenceWorldState::new(&types);
         let scope = parent
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -2396,7 +2412,7 @@ mod tests {
     #[test]
     fn malformed_intrinsics_fail_finish_and_opaque_commit_atomically() {
         let types = types();
-        let mut parent = Solver::new(&types);
+        let mut parent = InferenceWorldState::new(&types);
         let scope = parent
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -2415,7 +2431,7 @@ mod tests {
         let baseline_terms = parent.terms.clone();
         let baseline_variables = parent.variables.clone();
 
-        let make_malformed_child = |parent: &Solver| {
+        let make_malformed_child = |parent: &InferenceWorldState| {
             let mut child = parent.child_world();
             let child_one = child.parent_term(one).unwrap();
             let application = child
@@ -2473,7 +2489,7 @@ mod tests {
     #[test]
     fn articulation_cannot_export_through_a_closed_inherited_scope() {
         let types = types();
-        let mut parent = Solver::new(&types);
+        let mut parent = InferenceWorldState::new(&types);
         let scope = parent
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -2485,7 +2501,7 @@ mod tests {
         let baseline_terms = parent.terms.clone();
         let baseline_variables = parent.variables.clone();
 
-        let make_closed_child = |parent: &Solver| {
+        let make_closed_child = |parent: &InferenceWorldState| {
             let mut child = parent.child_world();
             let child_target = child.parent_variable(target).unwrap();
             child
@@ -2530,7 +2546,7 @@ mod tests {
     #[test]
     fn contradictory_exported_articulation_is_rejected_atomically() {
         let types = types();
-        let mut parent = Solver::new(&types);
+        let mut parent = InferenceWorldState::new(&types);
         let scope = parent
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -2583,7 +2599,7 @@ mod tests {
     #[test]
     fn articulation_staleness_and_malformed_scope_edits_are_atomic() {
         let types = types();
-        let mut parent = Solver::new(&types);
+        let mut parent = InferenceWorldState::new(&types);
         let scope = parent
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -2695,7 +2711,7 @@ mod tests {
     #[test]
     fn contradiction_open_locals_wrong_parent_and_staleness_are_atomic() {
         let types = types();
-        let mut parent = Solver::new(&types);
+        let mut parent = InferenceWorldState::new(&types);
         let scope = parent
             .open_scope(&types, InferenceIsland::Synthetic)
             .unwrap();
@@ -2756,7 +2772,7 @@ mod tests {
             .unwrap();
         nonempty.emit_diagnostic(diagnostic("selected candidate"));
         let mut nonempty_transaction = nonempty.finish(&types).unwrap();
-        let mut wrong_parent = Solver::new(&types);
+        let mut wrong_parent = InferenceWorldState::new(&types);
         let wrong_revision = wrong_parent.revision();
         let wrong_terms = wrong_parent.terms.clone();
         let wrong_variables = wrong_parent.variables.clone();
@@ -2781,7 +2797,7 @@ mod tests {
         let expected_bounds = parent.variable(variable).unwrap().bounds.clone();
         let child = parent.child_world();
         let mut transaction = child.finish(&types).unwrap();
-        let mut wrong_parent = Solver::new(&types);
+        let mut wrong_parent = InferenceWorldState::new(&types);
         assert_eq!(
             wrong_parent.commit_world(&types, &mut transaction),
             Err(SolverError::WrongWorldTransactionParent)
