@@ -32,7 +32,7 @@ fn source_generic_function_has_one_binding_with_generic_outer_and_function_inner
         .binding(generic_content.binding())
         .expect("the generic content should retain its logical binding");
 
-    assert_eq!(binding.name(), "identity");
+    assert_eq!(binding.name().text(), Some("identity"));
     assert_eq!(binding.outermost_content(), generic_declaration.content());
     assert_eq!(generic.parameters().len(), 1);
 
@@ -60,7 +60,7 @@ fn source_generic_function_has_one_binding_with_generic_outer_and_function_inner
     assert_eq!(parameter.annotation_scope(), checked.module_scope());
     assert_eq!(parameter_content.outer_content(), None);
 
-    let DeclOrigin::Syntax(parameter_syntax_id) = parameter_content.origin() else {
+    let DeclOrigin::Source(parameter_syntax_id) = parameter_binding.origin() else {
         panic!("a source parameter should retain a source syntax origin");
     };
     let parameter_syntax = declarations
@@ -69,7 +69,9 @@ fn source_generic_function_has_one_binding_with_generic_outer_and_function_inner
     assert_eq!(parameter_syntax.kind(), IndexedSyntaxKind::GenericParameter);
     assert_eq!(
         parameter_syntax.origin().span(),
-        parameter_binding.declaration_span().unwrap()
+        declarations
+            .declaration_span_for_binding(parameter_content.binding())
+            .unwrap()
     );
 
     let [HIRDeclaration::Generic(hir_generic)] = checked.modules()[0].declarations() else {
@@ -109,7 +111,7 @@ fn source_generic_function_has_one_binding_with_generic_outer_and_function_inner
     let parameter_binding = declarations
         .binding(parameter_content.binding())
         .expect("the HIR runtime parameter should have stable binding identity");
-    assert_eq!(parameter_binding.name(), "value");
+    assert_eq!(parameter_binding.name().text(), Some("value"));
 
     let [HIRStatement::Return(return_statement)] = function.body().statements() else {
         panic!("identity should contain one checked return statement");

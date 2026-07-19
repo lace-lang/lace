@@ -41,7 +41,7 @@ fn forward_alias_chains_canonicalize_function_signatures() {
         .binding(public_content.binding())
         .expect("the alias content should belong to one logical binding");
     assert_eq!(public_binding.outermost_content(), public_number.content());
-    let DeclOrigin::Syntax(public_syntax_id) = public_binding.origin() else {
+    let DeclOrigin::Source(public_syntax_id) = public_binding.origin() else {
         panic!("the public alias should retain its source syntax identity");
     };
     assert_eq!(

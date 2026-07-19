@@ -45,7 +45,7 @@ use super::{
     specialization::{
         GenericSpecializationError, PreparedCallableSpecialization, SpecializationArgument,
     },
-    CallableSignature, CheckedTypeTerm, CompileTimeTerm, DeclContent, DeclContentKind, DeclRef,
+    CallableSignature, CheckedTypeTerm, CompileTimeTerm, DeclContentKind, DeclRef,
     GenericSignature, HIRCallExpression, HIRErrorExpression, HIRExpression, LookupCandidate,
     NormalizationEnvironment, SemanticChecker, TypeConvertibilityWitness,
 };
@@ -1451,18 +1451,20 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     fn declaration_name_span(&self, declaration: DeclRef) -> Option<Span> {
         self.declarations
-            .content(declaration.content())
-            .map(DeclContent::binding)
-            .and_then(|binding| self.declarations.binding(binding))
-            .and_then(|binding| binding.name_span())
+            .binding_for_reference(declaration)
+            .and_then(|binding| binding.name().written_span())
     }
 
     fn declaration_name(&self, declaration: DeclRef) -> String {
         self.declarations
-            .content(declaration.content())
-            .map(DeclContent::binding)
-            .and_then(|binding| self.declarations.binding(binding))
-            .map(|binding| binding.name().to_owned())
+            .binding_for_reference(declaration)
+            .map(|binding| {
+                binding
+                    .name()
+                    .text()
+                    .unwrap_or("<anonymous declaration>")
+                    .to_owned()
+            })
             .unwrap_or_else(|| "<unknown>".to_owned())
     }
 

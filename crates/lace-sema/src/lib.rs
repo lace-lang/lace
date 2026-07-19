@@ -23,11 +23,12 @@ pub use compile_time::{
 };
 pub use convertibility::{TypeConvertibilityClassification, TypeConvertibilityWitness};
 pub use declarations::{
-    AliasDeclContent, BuiltinTypeDeclContent, DeclBinding, DeclContent, DeclContentKind,
+    AliasDeclContent, BuiltinTypeDeclContent, DeclBinding, DeclContent, DeclContentKind, DeclName,
     DeclOrigin, DeclRef, DeclarationIndex, DeclarationSelectionError, FunctionDeclContent,
     FunctionParameterDeclContent, GenericDeclContent, GenericParameterDeclContent, IndexedSyntax,
-    IndexedSyntaxKind, LookupCandidate, NameLookup, OverloadSet, Scope, SourceSyntaxOrigin,
-    SubstitutionEnvironment, SubstitutionEnvironmentError,
+    IndexedSyntaxKind, LookupCandidate, NameLookup, NamedDeclName, OverloadSet, Scope,
+    SourceSyntaxOrigin, SubstitutionEnvironment, SubstitutionEnvironmentError,
+    SynthesizedDeclOrigin, SynthesizedDeclRole,
 };
 pub use identity::{
     DeclBindingID, DeclContentID, ScopeID, SemanticProgramID, SubstitutionEnvironmentID, SyntaxID,
@@ -1618,14 +1619,21 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         let names = members
             .iter()
-            .map(|declaration| self.alias_binding(*declaration).name().to_owned())
+            .map(|declaration| {
+                let (_, binding) = self.alias_binding(*declaration);
+                binding
+                    .name()
+                    .text()
+                    .unwrap_or("<anonymous alias>")
+                    .to_owned()
+            })
             .collect::<Vec<_>>();
         let mut closed_names = names.clone();
         closed_names.push(names[0].clone());
-        let primary_binding = self.alias_binding(members[0]);
-        let primary_span = primary_binding
-            .name_span()
-            .or(primary_binding.declaration_span())
+        let (primary_binding, _) = self.alias_binding(members[0]);
+        let primary_span = self
+            .declarations
+            .diagnostic_span_for_binding(primary_binding)
             .expect("source aliases should retain a diagnostic span");
         let mut diagnostic = Diagnostic::new(
             Severity::Error,
@@ -1634,10 +1642,10 @@ impl<'syntax> SemanticChecker<'syntax> {
         );
 
         for declaration in members.iter().skip(1) {
-            let binding = self.alias_binding(*declaration);
-            let span = binding
-                .name_span()
-                .or(binding.declaration_span())
+            let (binding, _) = self.alias_binding(*declaration);
+            let span = self
+                .declarations
+                .diagnostic_span_for_binding(binding)
                 .expect("source aliases should retain a diagnostic span");
             diagnostic = diagnostic.with_secondary_label(Label::new(
                 span,
@@ -1652,7 +1660,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         CompileTimeTerm::error(self.types.type_classifier())
     }
 
-    fn alias_binding(&self, declaration: DeclRef) -> &DeclBinding {
+    fn alias_binding(&self, declaration: DeclRef) -> (DeclBindingID, &DeclBinding) {
         let content = self
             .declarations
             .content(declaration.content())
@@ -1662,9 +1670,13 @@ impl<'syntax> SemanticChecker<'syntax> {
             "an alias-value cycle should contain only alias content"
         );
 
-        self.declarations
-            .binding(content.binding())
-            .expect("alias content should retain its logical binding")
+        let binding = content.binding();
+        let binding_record = self
+            .declarations
+            .binding_for_reference(declaration)
+            .expect("alias content should retain its logical binding");
+
+        (binding, binding_record)
     }
 
     fn index_declaration_scrap_reference(
@@ -2327,20 +2339,18 @@ impl<'syntax> SemanticChecker<'syntax> {
             .expect("a queried declaration should belong to this semantic program");
         let binding = self
             .declarations
-            .binding(content.binding())
+            .binding_for_reference(declaration)
             .expect("declaration content should retain its logical binding");
-        let span = binding
-            .name_span()
-            .or(binding.declaration_span())
+        let span = self
+            .declarations
+            .diagnostic_span_for_binding(content.binding())
             .expect("source function declarations should retain a diagnostic span");
+        let name = binding.name().text().unwrap_or("<anonymous function>");
 
         self.semantic_database.emit_diagnostic(
             Diagnostic::new(
                 Severity::Error,
-                format!(
-                    "cyclic dependency while computing signature of `{}`",
-                    binding.name()
-                ),
+                format!("cyclic dependency while computing signature of `{name}`"),
                 Label::new(span, "signature depends on itself"),
             )
             .with_note(format!(
@@ -2476,8 +2486,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .content(content)
             .expect("a semantic query targets indexed declaration content");
         self.declarations
-            .binding(content.binding())
-            .and_then(DeclBinding::declaration_span)
+            .declaration_span_for_binding(content.binding())
     }
 
     fn diagnostic_checkpoint(&self) -> SemanticDiagnosticCheckpoint {
@@ -2588,13 +2597,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             .copied()
             .find(|function| function.function_content == content)
             .expect("checked-function queries must target indexed function content");
-        let declaration_content = self
-            .declarations
-            .content(content)
-            .expect("indexed function content should remain in the declaration inventory");
         let binding = self
             .declarations
-            .binding(declaration_content.binding())
+            .binding_for_content(content)
             .expect("indexed function content should retain its logical binding");
         let redeclarations =
             self.query_redeclaration_validation(Some(inference_root), binding.containing_scope());
@@ -2834,7 +2839,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                             format!("this parameter denotes a value of type `{declared_type}`"),
                         ),
                     );
-                    let diagnostic = if let Some(name_span) = binding.name_span() {
+                    let diagnostic = if let Some(name_span) = binding.name().written_span() {
                         diagnostic.with_secondary_label(Label::new(
                             name_span,
                             "the value parameter is declared here",
@@ -4162,7 +4167,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .declarations
                     .binding(parameter.binding())
                     .expect("a checked generic parameter should retain its binding");
-                let parameter_name = parameter_binding.name();
+                let parameter_name = parameter_binding
+                    .name()
+                    .text()
+                    .unwrap_or("<anonymous parameter>");
                 let expected =
                     format_diagnostic_display(&self.types.display(parameter.declared_type()));
                 let actual = self.display_normalized_type(actual);
@@ -4284,16 +4292,12 @@ impl<'syntax> SemanticChecker<'syntax> {
             ),
             Label::new(expression.span(), "call has the wrong number of arguments"),
         );
-        let content = self
-            .declarations
-            .content(callee.content())
-            .expect("a checked declaration reference should resolve in its owning program");
         let binding = self
             .declarations
-            .binding(content.binding())
+            .binding_for_reference(callee)
             .expect("declaration content should refer back to an indexed binding");
 
-        if let Some(name_span) = binding.name_span() {
+        if let Some(name_span) = binding.name().written_span() {
             diagnostic =
                 diagnostic.with_secondary_label(Label::new(name_span, "function declared here"));
         }
@@ -4534,11 +4538,16 @@ impl<'program> HIRTreeDumper<'program> {
             }
             CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(declaration)) => {
                 self.declarations
-                    .content(declaration.content())
-                    .and_then(|content| self.declarations.binding(content.binding()))
+                    .binding_for_reference(*declaration)
                     .map_or_else(
                         || "<parameter>".to_owned(),
-                        |binding| binding.name().to_owned(),
+                        |binding| {
+                            binding
+                                .name()
+                                .text()
+                                .unwrap_or("<anonymous parameter>")
+                                .to_owned()
+                        },
                     )
             }
             CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::IntrinsicApplication {
@@ -4555,9 +4564,10 @@ impl<'program> HIRTreeDumper<'program> {
             }) => {
                 let name = self
                     .declarations
-                    .content(declaration.content())
-                    .and_then(|content| self.declarations.binding(content.binding()))
-                    .map_or("<specialization>", DeclBinding::name);
+                    .binding_for_reference(*declaration)
+                    .map_or("<specialization>", |binding| {
+                        binding.name().text().unwrap_or("<anonymous declaration>")
+                    });
                 let arguments = arguments
                     .iter()
                     .map(|argument| self.format_compile_time_normal_form(argument))

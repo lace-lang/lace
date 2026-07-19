@@ -6,7 +6,10 @@
 //! checked HIR uses to identify one declaration.
 
 use lace_literate::TokenRange;
-use lace_sema::{check_module, HIRDeclaration, HIRFunction, NameLookup};
+use lace_sema::{
+    check_module, CompileTimeTermStore, DeclOrigin, HIRDeclaration, HIRFunction, NameLookup,
+    SpecializationArgument,
+};
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
 
@@ -154,6 +157,130 @@ fn declaration_ids_cannot_resolve_in_a_different_program_owner() {
     let foreign_content = first_ordinary_function(&second).declaration_content();
 
     assert!(first.declarations().content(foreign_content).is_none());
+}
+
+#[test]
+fn source_bindings_authoritatively_recover_names_locations_and_provenance() {
+    let module = parse_module("func identity(value: Int32) -> Int32 { return value }\n");
+    let checked = check_module(&module).expect("the source function should check");
+    let function = first_ordinary_function(&checked);
+    let declarations = checked.declarations();
+    let binding_id = declarations
+        .content(function.declaration_content())
+        .expect("the source function content should remain indexed")
+        .binding();
+    let binding = declarations
+        .binding_for_reference(function.declaration())
+        .expect("a declaration reference should recover its authoritative binding");
+
+    assert_eq!(
+        declarations.binding_for_content(function.declaration_content()),
+        Some(binding)
+    );
+    assert_eq!(binding.name().text(), Some("identity"));
+    assert_eq!(binding.name().written_span(), Some(function.name_span()));
+    assert_eq!(binding.containing_scope(), checked.module_scope());
+
+    let DeclOrigin::Source(syntax_id) = binding.origin() else {
+        panic!("a source function should retain source provenance");
+    };
+    let syntax = declarations
+        .syntax(syntax_id)
+        .expect("source provenance should resolve to indexed syntax");
+    assert_eq!(syntax.origin().span(), function.span());
+    assert_eq!(
+        declarations.declaration_span_for_binding(binding_id),
+        Some(function.span())
+    );
+    assert_eq!(
+        declarations.diagnostic_span_for_binding(binding_id),
+        Some(function.name_span())
+    );
+}
+
+#[test]
+fn kernel_bindings_are_named_without_written_spans_and_enclose_user_scopes() {
+    let module = parse_module("func main() -> Int32 { return 0 }\n");
+    let checked = check_module(&module).expect("kernel types should be visible to source code");
+    let declarations = checked.declarations();
+    let NameLookup::Unique(candidate) = declarations.lookup(checked.module_scope(), "Int32") else {
+        panic!("the module should inherit the kernel `Int32` declaration");
+    };
+    let binding = declarations
+        .binding_for_reference(candidate.declaration())
+        .expect("the kernel reference should recover its binding");
+    let binding_id = declarations
+        .content(candidate.declaration().content())
+        .expect("the kernel content should remain indexed")
+        .binding();
+
+    assert_eq!(binding.name().text(), Some("Int32"));
+    assert_eq!(binding.name().written_span(), None);
+    assert_eq!(binding.origin(), DeclOrigin::Kernel);
+    assert_eq!(binding.containing_scope(), declarations.kernel_scope());
+    assert_eq!(declarations.declaration_span_for_binding(binding_id), None);
+    assert_eq!(declarations.diagnostic_span_for_binding(binding_id), None);
+    assert_eq!(
+        declarations
+            .scope(declarations.prelude_scope())
+            .expect("the prelude scope should exist")
+            .parent(),
+        Some(declarations.kernel_scope())
+    );
+    assert_eq!(
+        declarations
+            .scope(checked.module_scope())
+            .expect("the module scope should exist")
+            .parent(),
+        Some(declarations.prelude_scope())
+    );
+}
+
+#[test]
+fn specialization_changes_content_selection_without_changing_binding_provenance() {
+    let module = parse_module("func identity<T>(value: T) -> T { return value }\n");
+    let mut checked = check_module(&module).expect("the generic function should check");
+    let Some(HIRDeclaration::Generic(generic)) = checked.modules()[0].declarations().first() else {
+        panic!("identity should retain an explicit generic wrapper");
+    };
+    let HIRDeclaration::Function(function) = generic.inner_declaration() else {
+        panic!("the generic wrapper should contain function content");
+    };
+    let generic_declaration = generic.declaration();
+    let function_content = function.declaration_content();
+    let binding_id = checked
+        .declarations()
+        .content(function_content)
+        .expect("the generic function content should remain indexed")
+        .binding();
+    let source_origin = checked
+        .declarations()
+        .binding(binding_id)
+        .expect("the source binding should resolve")
+        .origin();
+    let int32 = checked.types().int32().as_compile_time_term();
+    let terms = CompileTimeTermStore::new();
+
+    let specialized = checked
+        .specialize_generic(
+            &terms,
+            generic_declaration,
+            [SpecializationArgument::CompileTime(int32)],
+        )
+        .expect("identity<Int32> should specialize");
+
+    assert_eq!(specialized.content(), function_content);
+    let specialized_content = checked
+        .declarations()
+        .content(specialized.content())
+        .expect("specialized content should remain indexed");
+    assert_eq!(specialized_content.binding(), binding_id);
+    let specialized_binding = checked
+        .declarations()
+        .binding_for_reference(specialized)
+        .expect("specialization should recover the original logical binding");
+    assert_eq!(specialized_binding.origin(), source_origin);
+    assert_eq!(specialized_binding.name().text(), Some("identity"));
 }
 
 #[test]
