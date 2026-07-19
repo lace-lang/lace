@@ -336,6 +336,9 @@ fn elided_this_context_is_deferred_but_other_missing_annotations_are_malformed()
     assert_contextual_token(parameter.name(), "this");
 
     assert_parse_error_at("func omitted(value) {}\n", ")");
+    assert_ordinary_parameter_requires_an_annotation(
+        "interface Required { func apply(value) -> Int32 }\n",
+    );
 }
 
 #[test]
@@ -453,6 +456,32 @@ fn assert_parse_error_at_offset(text: &str, unexpected: &str, expected_start: us
         error.diagnostic().primary().span().end().offset(),
         expected_start + unexpected.len()
     );
+}
+
+fn assert_ordinary_parameter_requires_an_annotation(text: &str) {
+    let mut sources = SourceManager::new();
+    let source_id = sources.add_source("missing-parameter-annotation.lace", text);
+    let source = sources.source(source_id).expect("test source should exist");
+    let whole_file_span = source
+        .span(BytePosition::new(0), source.text().end_position())
+        .expect("the whole test source should form a valid span");
+    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
+    let chunks = lace_literate::chunk_code_block(&lexed);
+    let error = lace_syntax::parse_module_chunk(
+        &lexed,
+        chunks
+            .module_chunk()
+            .unwrap_or(TokenRange::new(0, lexed.tokens().len())),
+    )
+    .expect_err("an ordinary parameter without a type annotation should be rejected");
+    let diagnostic = error.diagnostic();
+
+    assert_eq!(diagnostic.message(), "expected `:` after parameter name");
+    assert_eq!(
+        diagnostic.primary().message(),
+        "only the contextual `this` parameter may omit its annotation"
+    );
+    assert!(!diagnostic.message().contains("elided `this`"));
 }
 
 fn parse_module(text: &str) -> ModuleSyntax {

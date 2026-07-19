@@ -21,8 +21,9 @@ use lace_diagnostics::Diagnostic;
 
 use crate::query::{QueryCycle, QueryEvaluation, QueryMemo, QueryRuntime};
 use crate::{
-    CallableSignature, CompileTimeTerm, DeclContentID, DeclRef, GenericSignature, HIRFunction,
-    ScopeID,
+    CallableSignature, CompileTimeTerm, ConformanceTemplate, DeclContentID, DeclRef,
+    GenericSignature, HIRFunction, ImplementationSignature, ProtocolConstructorID,
+    ProtocolPropositionID, ProtocolSignature, ScopeID, SpecializedProtocolSignature,
 };
 
 /// One demand that can be memoized by the initial semantic database.
@@ -34,6 +35,14 @@ pub enum SemanticQuery {
     CallableSignature(DeclRef),
     /// Obtain one dependent telescope and wrapped declaration identity.
     GenericSignature(DeclRef),
+    /// Check one nominal protocol once under its rigid internal telescope.
+    ProtocolSignature(ProtocolConstructorID),
+    /// Instantiate a checked protocol signature for one canonical proposition.
+    SpecializedProtocolSignature(ProtocolPropositionID),
+    /// Check one implementation header without inspecting its members.
+    ImplementationSignature(DeclRef),
+    /// Match one conformance implementation against its protocol requirements.
+    ConformanceTemplate(DeclRef),
     /// Validate same-scope function declarations after signatures are known.
     RedeclarationValidation(ScopeID),
     /// Check one source body under its unspecialized inner function content.
@@ -60,6 +69,22 @@ impl SemanticQuery {
             // a finite ordered telescope. Re-entry would expose an invalid
             // provider dependency rather than legal recursive source.
             SemanticQuery::GenericSignature(_) => SemanticQueryCyclePolicy::AcyclicByConstruction,
+            // Protocol signatures can depend on aliases and other declaration
+            // signatures. Re-entry denotes invalid recursive semantic source,
+            // not a protocol fixed point.
+            SemanticQuery::ProtocolSignature(_) => SemanticQueryCyclePolicy::Reject,
+            // Specialization only substitutes into an already checked rigid
+            // template. A recurrence would be an invalid provider edge.
+            SemanticQuery::SpecializedProtocolSignature(_) => {
+                SemanticQueryCyclePolicy::AcyclicByConstruction
+            }
+            // Implementation targets and interface applications can depend on
+            // recursively defined semantic facts and recover with poison.
+            SemanticQuery::ImplementationSignature(_) => SemanticQueryCyclePolicy::Reject,
+            // Requirement matching may traverse callable facts. Recursive
+            // conformance completion is rejected until a fixed-point contract
+            // is deliberately specified.
+            SemanticQuery::ConformanceTemplate(_) => SemanticQueryCyclePolicy::Reject,
             // Redeclaration validation requests signatures only.  A recurrence
             // would reveal a compiler dependency mistake, not legal recursion.
             SemanticQuery::RedeclarationValidation(_) => {
@@ -90,6 +115,14 @@ pub enum SemanticFact {
     CallableSignature(CallableSignature),
     /// A dependent generic telescope and its exact wrapped declaration.
     GenericSignature(GenericSignature),
+    /// Canonical protocol requirements checked under rigid interface binders.
+    ProtocolSignature(ProtocolSignature),
+    /// A checked protocol signature instantiated for one proposition.
+    SpecializedProtocolSignature(SpecializedProtocolSignature),
+    /// Checked target and optional proposition for one implementation header.
+    ImplementationSignature(ImplementationSignature),
+    /// A complete conformance template, or no template after recovery.
+    ConformanceTemplate(Option<ConformanceTemplate>),
     /// The duplicate declarations discovered for one lexical scope.
     RedeclarationValidation(RedeclarationValidation),
     /// Parametrically checked HIR for one inner function definition, or no HIR

@@ -16,7 +16,7 @@ use std::fmt;
 use crate::{
     CheckedTypeTerm, CompileTimeNormalForm, ConcreteValue, ConformanceWitnessID, DeclContentID,
     DeclContentKind, DeclRef, DeclarationIndex, NeutralCompileTimeTerm, ProtocolConstructorID,
-    ProtocolPropositionID, SemanticProgramID, TypeID, TypeStore,
+    ProtocolPropositionID, SemanticProgramID, SubstitutionEnvironment, TypeID, TypeStore,
 };
 
 /// One nominal protocol proposition constructor.
@@ -48,6 +48,7 @@ impl ProtocolConstructor {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ProtocolProposition {
     constructor: ProtocolConstructorID,
+    declaration: DeclRef,
     arguments: Box<[CompileTimeNormalForm]>,
     checked_type: CheckedTypeTerm,
 }
@@ -56,6 +57,16 @@ impl ProtocolProposition {
     /// Returns the nominal constructor being applied.
     pub fn constructor(&self) -> ProtocolConstructorID {
         self.constructor
+    }
+
+    /// Returns the inner protocol declaration under its exact specialization.
+    ///
+    /// This reference carries the substitution frame that binds the
+    /// constructor's complete telescope. Selecting a requirement under the
+    /// same environment therefore preserves the proposition's subject and
+    /// every written interface argument.
+    pub fn declaration(&self) -> DeclRef {
+        self.declaration
     }
 
     /// Returns canonical arguments in full internal telescope order.
@@ -77,10 +88,6 @@ pub struct RequirementImplementation {
 }
 
 impl RequirementImplementation {
-    #[allow(
-        dead_code,
-        reason = "later implementation establishes requirement evidence before implementation checking consumes it"
-    )]
     pub(crate) fn new(requirement: DeclRef, implementation: DeclRef) -> Self {
         Self {
             requirement,
@@ -163,6 +170,23 @@ pub enum ProtocolStoreError {
         constructor: ProtocolConstructorID,
     },
     UnknownProtocolConstructor {
+        constructor: ProtocolConstructorID,
+    },
+    ForeignPropositionDeclaration {
+        declaration: DeclRef,
+    },
+    UnknownPropositionDeclaration {
+        declaration: DeclRef,
+    },
+    ExpectedProtocolPropositionDeclaration {
+        declaration: DeclRef,
+    },
+    PropositionDeclarationConstructorMismatch {
+        declaration: DeclRef,
+        constructor: ProtocolConstructorID,
+    },
+    PropositionDeclarationArgumentsMismatch {
+        declaration: DeclRef,
         constructor: ProtocolConstructorID,
     },
     PropositionArgumentCountMismatch {
@@ -253,6 +277,7 @@ impl fmt::Display for ProtocolStoreError {
                 formatter.write_str("protocol operation crossed checked-program owners")
             }
             Self::ForeignConstructorDeclaration { .. }
+            | Self::ForeignPropositionDeclaration { .. }
             | Self::ForeignRequirement { .. }
             | Self::ForeignProtocolConstructor { .. }
             | Self::ForeignPropositionArgumentType { .. }
@@ -267,6 +292,7 @@ impl fmt::Display for ProtocolStoreError {
                 formatter.write_str("protocol identity belongs to another checked program")
             }
             Self::UnknownConstructorDeclaration { .. }
+            | Self::UnknownPropositionDeclaration { .. }
             | Self::UnknownRequirement { .. }
             | Self::UnknownPropositionArgumentType { .. }
             | Self::UnknownPropositionArgumentDeclaration { .. }
@@ -283,6 +309,14 @@ impl fmt::Display for ProtocolStoreError {
             Self::ExpectedGenericConstructor { .. } => {
                 formatter.write_str("protocol constructor declaration is not generic")
             }
+            Self::ExpectedProtocolPropositionDeclaration { .. } => {
+                formatter.write_str("protocol proposition declaration is not protocol content")
+            }
+            Self::PropositionDeclarationConstructorMismatch { .. } => formatter
+                .write_str("protocol proposition declaration belongs to another constructor"),
+            Self::PropositionDeclarationArgumentsMismatch { .. } => formatter.write_str(
+                "protocol proposition declaration does not carry its canonical arguments",
+            ),
             Self::ConstructorParameterCountMismatch {
                 expected, actual, ..
             }
@@ -462,15 +496,12 @@ impl ProtocolStore {
     }
 
     /// Interns one constructor application after validating every argument.
-    #[allow(
-        dead_code,
-        reason = "later implementation establishes proposition interning before conformance checking consumes it"
-    )]
     pub(crate) fn intern_proposition(
         &mut self,
         types: &mut TypeStore,
         declarations: &DeclarationIndex,
         constructor: ProtocolConstructorID,
+        declaration: DeclRef,
         arguments: Box<[CompileTimeNormalForm]>,
     ) -> Result<ProtocolPropositionID, ProtocolStoreError> {
         if !self.shares_program_with(types, declarations) {
@@ -488,6 +519,13 @@ impl ProtocolStore {
         for (argument_index, argument) in arguments.iter().enumerate() {
             self.validate_normal_form(types, declarations, argument_index, argument)?;
         }
+        self.validate_proposition_declaration(
+            declarations,
+            constructor,
+            constructor_data,
+            declaration,
+            &arguments,
+        )?;
 
         let key = (constructor, arguments);
         if let Some(existing) = self.proposition_ids.get(&key) {
@@ -498,6 +536,7 @@ impl ProtocolStore {
         let checked_type = types.intern_protocol_proposition(id);
         let proposition = ProtocolProposition {
             constructor,
+            declaration,
             arguments: key.1.clone(),
             checked_type,
         };
@@ -510,7 +549,7 @@ impl ProtocolStore {
     /// Interns one complete proof after canonicalizing its requirement map.
     #[allow(
         dead_code,
-        reason = "later implementation establishes witness interning before implementation checking consumes it"
+        reason = "witness construction precedes automatic conformance resolution in the semantic pipeline"
     )]
     pub(crate) fn intern_witness(
         &mut self,
@@ -672,6 +711,69 @@ impl ProtocolStore {
         } else {
             Err(())
         }
+    }
+
+    fn validate_proposition_declaration(
+        &self,
+        declarations: &DeclarationIndex,
+        constructor: ProtocolConstructorID,
+        constructor_data: &ProtocolConstructor,
+        declaration: DeclRef,
+        arguments: &[CompileTimeNormalForm],
+    ) -> Result<(), ProtocolStoreError> {
+        self.validate_declaration_owner(declaration)
+            .map_err(|()| ProtocolStoreError::ForeignPropositionDeclaration { declaration })?;
+        let declaration_content = declarations
+            .content(declaration.content())
+            .ok_or(ProtocolStoreError::UnknownPropositionDeclaration { declaration })?;
+        let environment = declarations
+            .substitution_environment(declaration.substitutions())
+            .ok_or(ProtocolStoreError::UnknownPropositionDeclaration { declaration })?;
+
+        if !matches!(declaration_content.kind(), DeclContentKind::Protocol(_)) {
+            return Err(ProtocolStoreError::ExpectedProtocolPropositionDeclaration { declaration });
+        }
+
+        let constructor_content = declarations
+            .content(constructor_data.declaration().content())
+            .expect("an interned constructor retains generic content");
+        let DeclContentKind::Generic(constructor_generic) = constructor_content.kind() else {
+            unreachable!("an interned constructor retains generic content");
+        };
+        let SubstitutionEnvironment::Frame {
+            generic,
+            arguments: specialized_arguments,
+            ..
+        } = environment
+        else {
+            return Err(
+                ProtocolStoreError::PropositionDeclarationConstructorMismatch {
+                    declaration,
+                    constructor,
+                },
+            );
+        };
+
+        if declaration.content() != constructor_generic.inner_content()
+            || *generic != constructor_data.declaration()
+        {
+            return Err(
+                ProtocolStoreError::PropositionDeclarationConstructorMismatch {
+                    declaration,
+                    constructor,
+                },
+            );
+        }
+        if specialized_arguments.as_ref() != arguments {
+            return Err(
+                ProtocolStoreError::PropositionDeclarationArgumentsMismatch {
+                    declaration,
+                    constructor,
+                },
+            );
+        }
+
+        Ok(())
     }
 
     /// Returns `Err(true)` for a foreign owner and `Err(false)` for an unknown ID.

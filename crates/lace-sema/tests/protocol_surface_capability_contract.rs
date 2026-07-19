@@ -1,9 +1,11 @@
-//! Semantic capability boundaries for newly preserved protocol-first syntax.
+//! Supported and deliberately deferred boundaries of protocol-first syntax.
 //!
-//! The CST admits this surface before protocol propositions and conformance
-//! evidence exist in HIR. These tests ensure that semantic analysis reports
-//! that staged implementation boundary instead of ignoring valid syntax or
-//! mistaking an unsupported node for an established invariant.
+//! Interfaces and implementation declarations now produce checked protocol
+//! and implementation facts. Contextual interface types and function `where`
+//! constraints remain later capabilities. These tests keep that line visible:
+//! accepted declarations must pass semantic analysis, while deferred uses must
+//! fail at their precise boundary rather than reviving a declaration-wide
+//! capability diagnostic.
 
 use lace_literate::TokenRange;
 use lace_sema::check_module;
@@ -11,51 +13,72 @@ use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
 
 #[test]
-fn interface_and_implementation_declarations_report_their_capability_boundaries() {
+fn an_interface_is_checked_without_requiring_a_conformance() {
     let interface = parse_module("interface Printable { func print(this) }\n");
-    let interface_error =
-        check_module(&interface).expect_err("protocol propositions are not elaborated yet");
-    let [interface_diagnostic] = interface_error.diagnostics() else {
-        panic!("one interface declaration should produce one focused diagnostic");
-    };
-    assert_eq!(
-        interface_diagnostic.message(),
-        "interface semantic checking is not implemented yet"
-    );
+    let checked = check_module(&interface).expect("the protocol signature should be checked");
 
-    let implementation = parse_module(
-        "implement Printable for Int32 {\n\
-             func print(this) -> Int32 { return 0 }\n\
-         }\n",
-    );
-    let implementation_error = check_module(&implementation)
-        .expect_err("conformance implementations are not elaborated yet");
-    let [implementation_diagnostic] = implementation_error.diagnostics() else {
-        panic!("one implementation declaration should produce one focused diagnostic");
-    };
-    assert_eq!(
-        implementation_diagnostic.message(),
-        "implementation semantic checking is not implemented yet"
-    );
-    assert_eq!(
-        implementation_diagnostic.primary().message(),
-        "the implementation and its direct members are indexed, but target and direct-member semantic checking are not available yet"
-    );
-
-    let plain_implementation = parse_module("implement Int32 {}\n");
-    let plain_implementation_error = check_module(&plain_implementation)
-        .expect_err("plain implementation targets are not elaborated yet");
-    let [plain_implementation_diagnostic] = plain_implementation_error.diagnostics() else {
-        panic!("one plain implementation should produce one focused diagnostic");
-    };
-    assert_eq!(
-        plain_implementation_diagnostic.primary().message(),
-        "the implementation and its direct members are indexed, but target and direct-member semantic checking are not available yet"
-    );
+    assert_eq!(checked.protocols().constructor_count(), 1);
+    assert_eq!(checked.protocols().proposition_count(), 0);
+    assert_eq!(checked.protocols().witness_count(), 0);
 }
 
 #[test]
-fn an_indexed_interface_cannot_enter_a_function_only_signature_query() {
+fn a_conformance_implementation_checks_its_header_requirement_and_body() {
+    let implementation = parse_module(
+        "interface Printable { func print(this) -> Int32 }\n\
+         implement Printable for Int32 {\n\
+             func print(this) -> Int32 { return 0 }\n\
+         }\n",
+    );
+    let checked = check_module(&implementation)
+        .expect("the exact direct member should complete the conformance template");
+
+    assert_eq!(checked.protocols().constructor_count(), 1);
+    assert_eq!(checked.protocols().proposition_count(), 1);
+    assert_eq!(checked.declarations().implementation_bindings().len(), 1);
+}
+
+#[test]
+fn a_plain_implementation_is_a_supported_semantic_root() {
+    let implementation = parse_module(
+        "implement Int32 {\n\
+             func identity(this) -> Int32 { return this }\n\
+         }\n",
+    );
+    let checked = check_module(&implementation)
+        .expect("a plain implementation should check without conformance evidence");
+
+    assert_eq!(checked.protocols().constructor_count(), 0);
+    assert_eq!(checked.protocols().proposition_count(), 0);
+    assert_eq!(checked.declarations().implementation_bindings().len(), 1);
+}
+
+#[test]
+fn an_implementation_owned_alias_reports_its_capability_boundary() {
+    let text = "implement Int32 { alias Broken = Missing }\n";
+    let implementation = parse_module(text);
+
+    let error = check_module(&implementation)
+        .expect_err("implementation-owned aliases are not checked yet");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("the unsupported alias should produce one focused diagnostic");
+    };
+    assert_eq!(
+        diagnostic.message(),
+        "alias declarations inside implementations are not checked yet"
+    );
+
+    let alias_start = text
+        .find("alias")
+        .expect("the fixture should contain an alias");
+    let alias_range = alias_start..alias_start + "alias".len();
+    let primary = diagnostic.primary().span();
+    assert!(primary.start().offset() <= alias_range.start);
+    assert!(primary.end().offset() >= alias_range.end);
+}
+
+#[test]
+fn a_checked_interface_cannot_enter_a_function_only_signature_query() {
     let module = parse_module(
         "interface Printable { func print(this) }\n\
          func main() -> Int32 { return Printable() }\n",
@@ -63,12 +86,13 @@ fn an_indexed_interface_cannot_enter_a_function_only_signature_query() {
 
     let error = check_module(&module)
         .expect_err("an interface constructor is not an ordinary callable generic");
-    assert!(error.diagnostics().iter().any(|diagnostic| {
-        diagnostic.message() == "interface semantic checking is not implemented yet"
-    }));
-    assert!(error.diagnostics().iter().any(|diagnostic| {
-        diagnostic.message() == "`Printable` is not a directly callable function"
-    }));
+    let [diagnostic] = error.diagnostics() else {
+        panic!("the checked interface should leave only the invalid call diagnostic");
+    };
+    assert_eq!(
+        diagnostic.message(),
+        "`Printable` is not a directly callable function"
+    );
 }
 
 #[test]
@@ -92,7 +116,8 @@ fn a_requirement_cannot_shadow_the_synthesized_interface_subject() {
 #[test]
 fn contextual_some_reports_a_semantic_capability_boundary() {
     let module = parse_module(
-        "func inspect(value: some Printable) -> Int32 {\n\
+        "interface Printable {}\n\
+         func inspect(value: some Printable) -> Int32 {\n\
              return 0\n\
          }\n",
     );
@@ -110,7 +135,8 @@ fn contextual_some_reports_a_semantic_capability_boundary() {
 #[test]
 fn elided_this_and_where_constraints_are_not_silently_accepted_in_functions() {
     let module = parse_module(
-        "func inspect<T: Type>(this) -> Int32\n\
+        "interface Printable {}\n\
+         func inspect<T: Type>(this) -> Int32\n\
              where T: Printable\n\
          { return 0 }\n",
     );
@@ -122,7 +148,7 @@ fn elided_this_and_where_constraints_are_not_silently_accepted_in_functions() {
             == "an elided `this` type requires an interface or implementation context"
     }));
     assert!(error.diagnostics().iter().any(|diagnostic| {
-        diagnostic.message() == "function `where` constraints are not checked yet"
+        diagnostic.message() == "callable `where` constraints are not checked yet"
     }));
 }
 

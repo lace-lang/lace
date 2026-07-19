@@ -112,6 +112,15 @@ impl PreparedGenericSpecialization {
         self.inner_content
     }
 
+    /// Returns the fully validated canonical telescope arguments.
+    ///
+    /// Protocol proposition interning uses the same values as the declaration
+    /// specialization frame. Exposing the immutable slice keeps those two
+    /// identities aligned without re-normalizing source expressions.
+    pub(crate) fn canonical_arguments(&self) -> &[CompileTimeNormalForm] {
+        &self.canonical_arguments
+    }
+
     /// Instantiates a separately checked callable fact under this telescope.
     ///
     /// Consuming the generic plan makes the resulting wrapper the sole owner
@@ -136,6 +145,7 @@ impl PreparedGenericSpecialization {
                 .map(instantiate)
                 .collect(),
             return_type: instantiate(template.return_type()),
+            poisoned: template.contains_error(),
         };
 
         PreparedCallableSpecialization {

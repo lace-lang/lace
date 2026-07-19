@@ -1,11 +1,9 @@
 //! Index-phase contracts for protocol-first declaration identity.
 //!
-//! Interface and implementation checking intentionally remains a capability
-//! boundary until later implementation. Consequently `check_module` cannot expose a
-//! [`CheckedProgram`] for these declarations yet. These tests stop after the
-//! declaration-indexing phase and inspect only the durable graph that later
-//! checking will consume. They deliberately avoid resolving interface, target,
-//! constraint, or callable-signature expressions.
+//! Semantic checking consumes this identity graph through separate demand-driven
+//! facts. These tests deliberately stop after declaration indexing so they can
+//! state the graph's invariants without coupling them to protocol signatures,
+//! implementation headers, or conformance templates.
 
 use super::*;
 

@@ -34,6 +34,8 @@ pub enum BuiltinType {
     /// This classifier belongs to the semantic kernel but has no source-level
     /// declaration. Interface names denote constructors, not this classifier.
     Protocol,
+    /// The type containing Lace's unique no-information value.
+    Unit,
     /// Lace's platform-default signed integer type.
     Int,
     /// The fixed-width signed 32-bit integer type.
@@ -45,6 +47,7 @@ impl BuiltinType {
         match self {
             Self::Type => "Type",
             Self::Protocol => "Protocol",
+            Self::Unit => "Unit",
             Self::Int => "Int",
             Self::Int32 => "Int32",
         }
@@ -302,6 +305,11 @@ impl TypeStore {
         self.builtin(BuiltinType::Protocol)
     }
 
+    /// Returns the built-in `Unit` type as a checked type term.
+    pub fn unit(&self) -> CheckedTypeTerm {
+        self.builtin(BuiltinType::Unit)
+    }
+
     /// Returns the built-in `Int` type as a checked type term.
     pub fn int(&self) -> CheckedTypeTerm {
         self.builtin(BuiltinType::Int)
@@ -420,7 +428,9 @@ impl TypeStore {
             TypeData::Builtin(BuiltinType::Type | BuiltinType::Protocol) => {
                 Ok(self.universe(UniverseLevel::new(2)))
             }
-            TypeData::Builtin(BuiltinType::Int | BuiltinType::Int32) => Ok(self.type_classifier()),
+            TypeData::Builtin(BuiltinType::Unit | BuiltinType::Int | BuiltinType::Int32) => {
+                Ok(self.type_classifier())
+            }
             TypeData::Universe(level) => Ok(self.universe(level.successor()?)),
             TypeData::ProtocolProposition(_) => Ok(self.protocol_classifier()),
             TypeData::RigidParameterType(_) => Ok(self.type_classifier()),
@@ -681,7 +691,26 @@ mod tests {
     use crate::declarations::DeclRef;
     use crate::identity::{DeclContentID, SemanticProgramID, SubstitutionEnvironmentID};
 
-    use super::{CompileTimeTerm, TypeData, TypeProjectionError, TypeStore};
+    use super::{BuiltinType, CompileTimeTerm, TypeData, TypeProjectionError, TypeStore};
+
+    #[test]
+    fn unit_is_a_named_bootstrap_type_classified_by_type() {
+        let program = SemanticProgramID::fresh();
+        let store = TypeStore::new(program);
+        let unit = store.unit();
+
+        assert_eq!(
+            store.data(unit.type_id()),
+            Some(TypeData::Builtin(BuiltinType::Unit))
+        );
+        assert_eq!(
+            store
+                .most_specific_type_of(unit)
+                .expect("a bootstrap type has a finite classifier"),
+            store.type_classifier()
+        );
+        assert_eq!(format!("{}", store.display(unit)), "Unit");
+    }
 
     #[test]
     fn proven_rigid_type_parameters_are_canonical_and_projectable() {

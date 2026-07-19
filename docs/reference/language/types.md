@@ -618,7 +618,7 @@ bodies are deferred.
 A type conforms to an interface through an explicit `implement` declaration.
 All declarations inside an `implement` block---whether a plain implementation or a conformance implementation---are visible for lookup on the type (see [Implementation Declarations](./declarations.md#implementation-declarations)).
 
-The semantic model distinguishes four related concepts:
+The semantic model distinguishes five related concepts:
 
 * A **surface interface constructor** is the compile-time generic value named by
   an interface declaration `I<P...>`. Applying its written arguments produces
@@ -634,9 +634,11 @@ The semantic model distinguishes four related concepts:
 * A **protocol proposition** is the fully applied result `I<T, A...>` after the
   conforming subject `T` has been supplied. It is a type classified by the
   kernel-only `Protocol` classifier, not an ordinary type classified by `Type`.
-* A **conformance witness** is a value of a protocol proposition. It identifies
-  the conformance implementation and the distinct satisfying declaration chosen
-  for each requirement, under the substitutions that specialize both.
+* A **conformance template** is introduced by an unnamed conformance `implement` declaration.
+  It is checked once, parametrically, and maps every specialized interface requirement to its exact satisfying declaration.
+  A generic template describes a family of possible conformances rather than a single witness value.
+* A **conformance witness** is a value of a protocol proposition.
+  It identifies a selected application of a conformance template, including the substitutions and the distinct satisfying declaration chosen for each specialized requirement.
 
 A constructor or subject-awaiting specialization is a compile-time generic
 value, not a type. Its precise type is a dependent generic-arrow type. A
@@ -657,10 +659,11 @@ arguments work the same way: `T: Collection<Element>` requires a witness of the
 fully applied proposition represented schematically as
 `Collection<T, Element>`.
 
-An unnamed `implement Printable for Point` declaration introduces a witness that is eligible for automatic conformance resolution.
-When checking a constraint, the compiler gathers the unnamed witnesses visible at that use site from a dedicated conformance inventory and must find a unique applicable witness.
+An unnamed `implement Printable for Point` declaration introduces a conformance template that is eligible for automatic resolution.
+When checking a constraint, the compiler gathers the templates visible at that use site from a dedicated conformance inventory and must find a unique applicable template.
+Selecting and specializing that template yields the required witness; generic and conditional templates may therefore yield distinct witnesses for distinct applications.
 Implementation declarations have no ordinary lookup name, and a plain `implement Point` declaration does not enter the conformance inventory.
-Finding no applicable witness leaves the constraint unsatisfied; finding more than one is an ambiguity.
+Finding no applicable template leaves the constraint unsatisfied; finding more than one is an ambiguity.
 Neither source order nor a specificity preference manufactures a winner in the initial model.
 Named first-class witness declarations are deferred; if introduced, they are explicit-only by default rather than silently joining automatic resolution.
 

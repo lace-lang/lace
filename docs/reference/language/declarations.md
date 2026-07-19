@@ -474,7 +474,9 @@ does not currently provide either with a surface declaration or type spelling.
 The complete telescope order is semantic, not merely descriptive.
 `This` occupies position zero, and the written parameters follow it in source order.
 Consequently every written parameter annotation may refer to `This`, while retaining the ordinary rule that it may refer only to earlier written parameters.
-The interface's `where` clause and every requirement are checked under the completed telescope.
+The interface's `where` clause and requirement inventory are checked exactly once, parametrically, under the completed telescope.
+Its parameters are rigid: checking a requirement cannot choose particular values for `This` or the written parameters.
+A generic requirement introduces a local telescope that extends this interface telescope; specializing the interface substitutes only the interface parameters and leaves those local parameters rigid, modulo alpha-renaming.
 Even an interface with no written generic parameters therefore has a generic context and may constrain `This` directly:
 
 ```
@@ -504,6 +506,8 @@ exactly of the callables written in the interface body.
 Requirements form an interface-owned inventory rather than entering the enclosing ordinary declaration scope.
 Their names become available when a value is known to satisfy the interface; declaring a requirement does not introduce a module-level function of the same name.
 Source order is retained for source correspondence and diagnostics, but does not give one requirement priority over another.
+An interface with no requirements is a *marker interface*.
+It is satisfied by an otherwise valid conformance whose requirement map is empty; no member declarations are required merely because the interface is a marker.
 
 ### When Interface Functions Are Callable
 
@@ -564,12 +568,11 @@ implement Printable for Point
 }
 ```
 
-The expression before `for` must denote a surface interface constructor or an
-interface specialization that has received all of its written arguments and
-still awaits a subject. The expression after `for` supplies that subject.
-Together they determine one fully applied protocol proposition. The unnamed
-`implement` declaration introduces a conformance witness of that proposition
-which is eligible for automatic resolution.
+The expression before `for` must denote a surface interface constructor or an interface specialization that has received all of its written arguments and still awaits a subject.
+The expression after `for` supplies that subject.
+Together they determine one fully applied protocol proposition.
+The unnamed `implement` declaration introduces a conformance template eligible for automatic resolution.
+Selecting an applicable template produces a conformance witness of the proposition.
 Conformance implementations are collected in a dedicated inventory associated with their containing declaration scope; ordinary name lookup does not discover them.
 A plain implementation does not enter this inventory because it establishes no conformance.
 
@@ -604,20 +607,28 @@ Plain `implement` blocks serve the same organizational role as `impl` blocks in 
 
 ### Satisfying Requirements
 
-An `implement Interface for Type` declaration must provide a satisfying
-definition for every callable requirement. The current interface surface has no
-default requirement bodies, so every requirement is resolved explicitly.
+An `implement Interface for Type` declaration must provide a satisfying definition for every callable requirement.
+The current interface surface has no default requirement bodies, so every requirement is resolved explicitly.
+A satisfying declaration is a declaration in its own right, distinct from the requirement declaration whose contract it fulfills.
 
-For each requirement, semantic checking substitutes the conformance subject and
-the interface's written arguments into its signature. It first searches the
-implementation body for one exact canonical callable-signature match. If the
-body contains no exact match, it then searches the visible enclosing
-declarations. A satisfying declaration is a declaration in its own right,
-distinct from the requirement declaration whose contract it fulfills. Implicit
-conversions, overload ranking, source order, and specialization preferences do
-not turn an inexact or ambiguous set into a match. No match in either tier
-leaves the conformance incomplete; more than one exact match within the selected
-tier is an ambiguity.
+Semantic checking constructs the template's requirement map once, parametrically, under the implementation's rigid generic telescope.
+For each requirement it substitutes the conformance subject and written interface arguments, leaves any requirement-local generic parameters rigid, and applies these tiers in order:
+
+1. Consider direct named callable declarations in the implementation body with the requirement's name.
+   One exact match is selected; multiple exact matches are ambiguous.
+   If there is no exact match, including when the body contains only inexact declarations with that name, continue to the fallback tier.
+2. Starting immediately outside the implementation body, perform ordinary lexical lookup for the requirement's name.
+   Consider only the nearest visible same-name declaration set.
+   One exact match is selected; multiple exact matches are ambiguous; no exact match leaves the requirement unsatisfied.
+
+Once the direct tier selects an exact match, the fallback tier is not examined.
+Conversely, an inexact direct declaration does not hide an exact fallback declaration.
+Nested anonymous `implement` declarations are not direct named callable declarations for this purpose.
+
+Two callable signatures match exactly when their normalized local generic telescopes have the same arity, parameter types, and constraints modulo alpha-renaming, and their positional parameter and result types are definitionally identical.
+Parameter names do not participate in this comparison; an implicit `this` parameter is an ordinary positional parameter after elaboration.
+Implicit conversions, subtyping, conformance, default arguments, overload ranking, source order, and specialization preferences do not make signatures exact or select among matches.
+If neither tier contains a callable with the required name, the requirement is missing; if same-name callables exist but none is exact, their signatures are mismatched.
 
 For example, if a module-scope function already provides the right signature:
 
@@ -634,9 +645,9 @@ then the `implement` body can be empty, because the existing function satisfies 
 implement Printable for Point {}
 ```
 
-The resulting witness records the conformance implementation, its substitutions,
-and the exact satisfying declaration selected for every requirement. Later
-checking and lowering consume that evidence rather than repeating the search.
+The resulting conformance template records the exact satisfying declaration selected for every requirement.
+When automatic resolution selects and specializes that template, the resulting witness records the conformance implementation, its substitutions, and the specialized requirement-to-declaration map.
+Later checking and lowering consume that evidence rather than repeating the search.
 
 ### Visibility of Declarations Inside `implement`
 
@@ -679,6 +690,8 @@ implement<N: Int, T: Type> Array<N, T>
 ```
 
 The applicability of a generic `implement` block is resolved at the **call site** by solving for the generic parameters, `where` constraints, and callee signature together, rather than by pre-computing which extensions apply to a given type instantiation.
+Its requirement map is nevertheless checked once under the rigid generic telescope of the implementation.
+Applying the template specializes the stored map; it does not repeat requirement lookup or matching for each instantiation.
 
 See [Generic Declarations](#generic-declarations) for details on generic parameter clauses and constraints.
 

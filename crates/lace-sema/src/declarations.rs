@@ -694,7 +694,7 @@ pub(crate) struct IndexedFunctionRequirementDeclaration {
 
 #[allow(
     dead_code,
-    reason = "later implementation allocates requirement query keys before later implementation checks their signatures"
+    reason = "the complete indexing result retains accessors used by focused graph-invariant tests"
 )]
 impl IndexedFunctionRequirementDeclaration {
     pub(crate) fn binding(self) -> DeclBindingID {
@@ -740,7 +740,7 @@ pub(crate) struct IndexedInterfaceDeclaration {
 
 #[allow(
     dead_code,
-    reason = "later implementation exposes the full indexing result before later implementation consumes every identity"
+    reason = "the complete indexing result retains accessors used by focused graph-invariant tests"
 )]
 impl IndexedInterfaceDeclaration {
     pub(crate) fn binding(&self) -> DeclBindingID {
@@ -796,6 +796,10 @@ pub(crate) struct IndexedImplementationDeclaration {
 }
 
 impl IndexedImplementationDeclaration {
+    #[allow(
+        dead_code,
+        reason = "the binding accessor is a focused declaration-index contract seam"
+    )]
     pub(crate) fn binding(self) -> DeclBindingID {
         self.binding
     }
@@ -1129,6 +1133,7 @@ impl DeclarationIndex {
         index.prelude_scope = prelude_scope;
         index.module_scope = module_scope;
         index.allocate_kernel_type("Type", types.type_classifier());
+        index.allocate_kernel_type("Unit", types.unit());
         index.allocate_kernel_type("Int", types.int());
         index.allocate_kernel_type("Int32", types.int32());
 
@@ -2925,6 +2930,18 @@ mod tests {
         assert!(matches!(
             content.kind(),
             DeclContentKind::BuiltinType(kind) if kind.checked_type() == types.int32()
+        ));
+
+        let NameLookup::Unique(unit_candidate) =
+            declarations.lookup(declarations.module_scope(), "Unit")
+        else {
+            panic!("Unit should be inherited from the compiler kernel");
+        };
+        assert!(matches!(
+            declarations
+                .content(unit_candidate.declaration().content())
+                .map(DeclContent::kind),
+            Some(DeclContentKind::BuiltinType(kind)) if kind.checked_type() == types.unit()
         ));
     }
 
