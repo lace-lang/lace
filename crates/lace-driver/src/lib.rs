@@ -8,7 +8,7 @@ use lace_codegen_llvm::{
     generate_target_artifact_with_llvm, LLVMCodeGenerationError, Target, TargetArtifact,
     TargetArtifactFormat,
 };
-use lace_ir::{LIRModule, LoweringError};
+use lace_ir::{LIRProgram, LoweringError};
 use lace_lex::{LexError, LexedCodeBlock};
 use lace_link::LinkError;
 use lace_literate::{CodeBlockChunks, DocumentCodeBlock, ResolvedScrapGraph, ScrapResolutionError};
@@ -55,7 +55,7 @@ pub struct CompileResult {
     parsed_declaration_scrap_references: Vec<ParsedInputDeclarationScrapReferences>,
     parsed_statement_scrap_references: Vec<ParsedInputStatementScrapReferences>,
     checked_programs: Vec<CheckedProgram>,
-    lowered_modules: Option<Vec<LIRModule>>,
+    lowered_programs: Option<Vec<LIRProgram>>,
     llvm_ir: Option<String>,
     object: Option<Vec<u8>>,
     executable_path: Option<PathBuf>,
@@ -123,9 +123,13 @@ impl CompileResult {
         &self.checked_programs
     }
 
-    /// Returns lowered LIR modules when the requested emit stage required lowering.
-    pub fn lowered_modules(&self) -> Option<&[LIRModule]> {
-        self.lowered_modules.as_deref()
+    /// Returns input-local LIR programs when the requested stage required lowering.
+    ///
+    /// Each entry corresponds to the checked program and explicit input at the
+    /// same index. Retaining the program boundary keeps function identities in
+    /// the arena that owns and resolves them.
+    pub fn lowered_programs(&self) -> Option<&[LIRProgram]> {
+        self.lowered_programs.as_deref()
     }
 
     /// Formats checked HIR modules as the textual `--emit hir` dump.
@@ -138,11 +142,13 @@ impl CompileResult {
             .collect()
     }
 
-    /// Formats lowered LIR modules as the textual `--emit lir` dump, when present.
+    /// Formats lowered LIR programs as the textual `--emit lir` dump, when present.
+    ///
+    /// Programs and their modules are concatenated in compile-input order.
     pub fn lir_dump(&self) -> Option<String> {
-        self.lowered_modules
-            .as_deref()
-            .map(lace_ir::dump_lir_modules)
+        self.lowered_programs
+            .as_ref()
+            .map(|programs| programs.iter().map(lace_ir::dump_lir_program).collect())
     }
 
     /// Returns generated LLVM IR when the requested emit stage produced it.
@@ -835,10 +841,10 @@ where
         &parsed_scrap_references,
     )?;
     validate_executable_entry_point(emit, &checked_programs)?;
-    let lowered_modules =
+    let lowered_programs =
         lower_checked_programs(&source_manager, &inputs, emit, &checked_programs)?;
-    let llvm_ir = emit_llvm_ir(&source_manager, &inputs, emit, lowered_modules.as_deref())?;
-    let object = emit_object_code(&source_manager, &inputs, emit, lowered_modules.as_deref())?;
+    let llvm_ir = emit_llvm_ir(&source_manager, &inputs, emit, lowered_programs.as_deref())?;
+    let object = emit_object_code(&source_manager, &inputs, emit, lowered_programs.as_deref())?;
     let executable_path = link_executable(emit, object.as_deref(), options.output_path())?;
     let object = if emit == EmitKind::Object {
         object
@@ -856,7 +862,7 @@ where
         parsed_declaration_scrap_references: parsed_scrap_references.declarations,
         parsed_statement_scrap_references: parsed_scrap_references.statements,
         checked_programs,
-        lowered_modules,
+        lowered_programs,
         llvm_ir,
         object,
         executable_path,
@@ -1444,7 +1450,7 @@ fn lower_checked_programs(
     inputs: &[CompileInput],
     emit: EmitKind,
     checked_programs: &[CheckedProgram],
-) -> Result<Option<Vec<LIRModule>>, CompileError> {
+) -> Result<Option<Vec<LIRProgram>>, CompileError> {
     if !matches!(
         emit,
         EmitKind::LIR | EmitKind::LLVMIR | EmitKind::Object | EmitKind::Executable
@@ -1452,30 +1458,33 @@ fn lower_checked_programs(
         return Ok(None);
     }
 
-    let mut lowered_modules = Vec::new();
+    let mut lowered_programs = Vec::with_capacity(checked_programs.len());
 
     for program in checked_programs {
-        let mut program_modules = lace_ir::lower_checked_program(program)
+        let lowered_program = lace_ir::lower_checked_program(program)
             .map_err(|source| lowering_compile_error(source_manager, inputs, source))?;
-        lowered_modules.append(&mut program_modules);
+        lowered_programs.push(lowered_program);
     }
 
-    Ok(Some(lowered_modules))
+    Ok(Some(lowered_programs))
 }
 
 fn emit_llvm_ir(
     source_manager: &SourceManager,
     inputs: &[CompileInput],
     emit: EmitKind,
-    lowered_modules: Option<&[LIRModule]>,
+    lowered_programs: Option<&[LIRProgram]>,
 ) -> Result<Option<String>, CompileError> {
     if emit != EmitKind::LLVMIR {
         return Ok(None);
     }
 
-    let lowered_modules = lowered_modules.expect("LLVM IR emit should lower modules first");
+    let [lowered_program] = lowered_programs.expect("LLVM IR emit should lower programs first")
+    else {
+        unreachable!("LLVM IR emit validates exactly one input program")
+    };
     let artifact = generate_target_artifact_with_llvm(
-        lowered_modules,
+        lowered_program,
         Target::Host,
         TargetArtifactFormat::TextualLLVMIR,
     )
@@ -1492,15 +1501,18 @@ fn emit_object_code(
     source_manager: &SourceManager,
     inputs: &[CompileInput],
     emit: EmitKind,
-    lowered_modules: Option<&[LIRModule]>,
+    lowered_programs: Option<&[LIRProgram]>,
 ) -> Result<Option<Vec<u8>>, CompileError> {
     if !matches!(emit, EmitKind::Object | EmitKind::Executable) {
         return Ok(None);
     }
 
-    let lowered_modules = lowered_modules.expect("object emit should lower modules first");
+    let [lowered_program] = lowered_programs.expect("object emit should lower programs first")
+    else {
+        unreachable!("object emit validates exactly one input program")
+    };
     let artifact = generate_target_artifact_with_llvm(
-        lowered_modules,
+        lowered_program,
         Target::Host,
         TargetArtifactFormat::ObjectCode,
     )
@@ -2002,7 +2014,7 @@ mod tests {
                 .name(),
             "second"
         );
-        assert_eq!(compiled.lowered_modules(), None);
+        assert_eq!(compiled.lowered_programs(), None);
     }
 
     #[test]
@@ -2121,7 +2133,7 @@ mod tests {
     }
 
     #[test]
-    fn compile_lir_lowers_modules_and_dumps_in_input_order() {
+    fn compile_lir_retains_program_owners_and_dumps_in_input_order() {
         let first_path = temporary_path("first.lace");
         let second_path = temporary_path("second.lace");
         fs::write(&first_path, "func first() -> Int32\n{\n    return 0\n}\n").unwrap();
@@ -2134,13 +2146,31 @@ mod tests {
         fs::remove_file(&first_path).unwrap();
         fs::remove_file(&second_path).unwrap();
 
-        let lowered_modules = compiled
-            .lowered_modules()
-            .expect("LIR emit should lower modules");
+        let lowered_programs = compiled
+            .lowered_programs()
+            .expect("LIR emit should lower one program per input");
+        let [first_program, second_program] = lowered_programs else {
+            panic!("the two compile inputs should retain two LIR program owners")
+        };
+        let [first_function] = first_program.functions() else {
+            panic!("the first LIR program should own one function")
+        };
+        let [second_function] = second_program.functions() else {
+            panic!("the second LIR program should own one function")
+        };
 
-        assert_eq!(lowered_modules.len(), 2);
-        assert_eq!(lowered_modules[0].functions()[0].name(), "first");
-        assert_eq!(lowered_modules[1].functions()[0].name(), "second");
+        assert_eq!(first_function.display_name(), "first");
+        assert_eq!(second_function.display_name(), "second");
+        assert_eq!(
+            first_program.modules()[0].function_ids(),
+            &[first_function.id()]
+        );
+        assert_eq!(
+            second_program.modules()[0].function_ids(),
+            &[second_function.id()]
+        );
+        assert!(second_program.function(first_function.id()).is_none());
+        assert!(first_program.function(second_function.id()).is_none());
         assert_eq!(
             compiled.lir_dump().expect("LIR dump should be available"),
             "module\n  function first -> Int32\n    block entry\n      %0 = integer 0 : Int32\n      return %0\n\
@@ -2163,7 +2193,7 @@ mod tests {
             .expect("LLVM IR emit should produce textual output");
 
         assert_eq!(compiled.inputs().len(), 1);
-        assert!(compiled.lowered_modules().is_some());
+        assert!(compiled.lowered_programs().is_some());
         assert!(llvm_ir.contains("define i32 @main()"));
         assert!(llvm_ir.contains("ret i32 0"));
     }
@@ -2230,7 +2260,7 @@ mod tests {
         let object = compiled.object().expect("object emit should produce bytes");
 
         assert_eq!(compiled.inputs().len(), 1);
-        assert!(compiled.lowered_modules().is_some());
+        assert!(compiled.lowered_programs().is_some());
         assert!(!object.is_empty());
         assert_eq!(compiled.llvm_ir(), None);
     }
@@ -2603,7 +2633,7 @@ mod tests {
 
         assert_eq!(compiled.checked_programs().len(), 1);
         assert_eq!(compiled.checked_programs()[0].modules().len(), 1);
-        assert_eq!(compiled.lowered_modules(), None);
+        assert_eq!(compiled.lowered_programs(), None);
     }
 
     #[test]

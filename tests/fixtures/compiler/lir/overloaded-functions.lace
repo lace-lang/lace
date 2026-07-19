@@ -1,0 +1,21 @@
+// RUN: %{lace} compile %s --emit lir | %{filecheck} %s
+
+func choose() -> Int32
+{
+    return 0
+}
+
+func choose(value: Int32) -> Int32
+{
+    return 1
+}
+
+// CHECK-LABEL: module
+// CHECK-NEXT: function choose -> Int32
+// CHECK-NEXT: block entry
+// CHECK-NEXT: %0 = integer 0 : Int32
+// CHECK-NEXT: return %0
+// CHECK-NEXT: function choose(value: Int32) -> Int32
+// CHECK-NEXT: block entry
+// CHECK-NEXT: %1 = integer 1 : Int32
+// CHECK-NEXT: return %1

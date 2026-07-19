@@ -9,8 +9,9 @@
 // ## Dependencies
 //
 // Lowering needs LLVM builders and values from Inkwell, a block-local value map
-// for LIR value IDs, Lace diagnostics for unsupported code-generation
-// capabilities, and LIR declarations as the input representation.
+// for the instruction results LLVM can currently materialize, Lace diagnostics
+// for unsupported code-generation capabilities, and the LIR program owner that
+// gives function and value IDs their meaning.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -23,8 +24,8 @@ use inkwell::values::{BasicValue, BasicValueEnum, FunctionValue};
 
 use lace_diagnostics::{Diagnostic, Label, Severity};
 use lace_ir::{
-    LIRBlock, LIRFunction, LIRInstruction, LIRIntegerConstantInstruction, LIRModule, LIRTerminator,
-    LIRType, LIRValueID,
+    LIRBlock, LIRCallInstruction, LIRFunction, LIRInstruction, LIRIntegerConstantInstruction,
+    LIRProgram, LIRTerminator, LIRType, LIRValueID,
 };
 
 use crate::LLVMCodeGenerationError;
@@ -33,19 +34,19 @@ use crate::LLVMCodeGenerationError;
 //
 // The caller owns the LLVM context for the whole target-artifact request. This
 // function creates the LLVM module and builder inside that context, lowers every
-// input LIR module into the same LLVM module, and returns the finished module
-// while the context is still alive in the caller.
+// function owned by the input LIR program, and returns the finished module while
+// the context is still alive in the caller.
 
 pub(super) fn lower_lir_to_llvm<'ctx>(
     context: &'ctx Context,
-    lir_modules: &[LIRModule],
+    lir_program: &LIRProgram,
 ) -> Result<Module<'ctx>, LLVMCodeGenerationError> {
     let llvm_module = context.create_module("lace");
     let builder = context.create_builder();
     let mut lowerer = LIRToLLVMLowerer::new(context, &llvm_module, &builder);
 
-    for lir_module in lir_modules {
-        lowerer.lower_module(lir_module);
+    for function in lir_program.functions() {
+        lowerer.lower_function(function);
     }
 
     lowerer.finish()?;
@@ -80,12 +81,6 @@ impl<'ctx, 'request> LIRToLLVMLowerer<'ctx, 'request> {
         }
     }
 
-    fn lower_module(&mut self, module: &LIRModule) {
-        for function in module.functions() {
-            self.lower_function(function);
-        }
-    }
-
     // ## Functions
     //
     // LLVM module symbols are flat, and the current code-generation slice lowers
@@ -108,7 +103,7 @@ impl<'ctx, 'request> LIRToLLVMLowerer<'ctx, 'request> {
             return;
         };
 
-        self.lower_block(function_value, &function.blocks()[0]);
+        self.lower_block(function, function_value, &function.blocks()[0]);
     }
 
     fn declare_function(&mut self, function: &LIRFunction) -> Option<FunctionValue<'ctx>> {
@@ -116,12 +111,12 @@ impl<'ctx, 'request> LIRToLLVMLowerer<'ctx, 'request> {
         // lowers the LIR signature into an LLVM function type, and creates the
         // corresponding LLVM function value.
         //
-        if self.module.get_function(function.name()).is_some() {
+        if self.module.get_function(function.linkage_name()).is_some() {
             self.diagnostics.push(Diagnostic::new(
                 Severity::Error,
                 format!(
                     "LLVM code generator cannot create duplicate LLVM symbol `{}`",
-                    function.name()
+                    function.linkage_name()
                 ),
                 Label::new(
                     function.span(),
@@ -134,7 +129,7 @@ impl<'ctx, 'request> LIRToLLVMLowerer<'ctx, 'request> {
         let function_type = self.llvm_function_type(function);
         let function_value = self
             .module
-            .add_function(function.name(), function_type, None);
+            .add_function(function.linkage_name(), function_type, None);
 
         // LLVM creates unnamed positional parameters from the function type.
         // Naming them from LIR preserves source-facing parameter names in
@@ -175,7 +170,12 @@ impl<'ctx, 'request> LIRToLLVMLowerer<'ctx, 'request> {
     // terminator is skipped so derivative missing-value panics do not hide the
     // original code-generation error.
 
-    fn lower_block(&mut self, function_value: FunctionValue<'ctx>, block: &LIRBlock) {
+    fn lower_block(
+        &mut self,
+        function: &LIRFunction,
+        function_value: FunctionValue<'ctx>,
+        block: &LIRBlock,
+    ) {
         let llvm_block = self
             .context
             .append_basic_block(function_value, block.name());
@@ -190,7 +190,7 @@ impl<'ctx, 'request> LIRToLLVMLowerer<'ctx, 'request> {
         }
 
         if self.diagnostics.len() == diagnostics_before {
-            self.lower_terminator(block.terminator(), &values);
+            self.lower_terminator(function, block.terminator(), &values);
         }
     }
 
@@ -203,7 +203,24 @@ impl<'ctx, 'request> LIRToLLVMLowerer<'ctx, 'request> {
             LIRInstruction::IntegerConstant(instruction) => {
                 self.lower_integer_constant(instruction, values);
             }
+            LIRInstruction::Call(instruction) => self.lower_call(instruction),
         }
+    }
+
+    fn lower_call(&mut self, instruction: &LIRCallInstruction) {
+        // Direct calls are valid LIR, but the LLVM phase does not acquire its
+        // function predeclaration and ID-to-value map until the monomorphic
+        // boundary is sealed. Diagnose that deliberate capability gap here;
+        // erasing the call or manufacturing an undefined result would change
+        // the checked program's meaning.
+        self.diagnostics.push(Diagnostic::new(
+            Severity::Error,
+            "LLVM code generator cannot lower direct LIR calls yet",
+            Label::new(
+                instruction.span(),
+                "direct call lowering requires the monomorphic LIR boundary",
+            ),
+        ));
     }
 
     fn lower_integer_constant(
@@ -251,24 +268,43 @@ impl<'ctx, 'request> LIRToLLVMLowerer<'ctx, 'request> {
 
     // ## Terminators
     //
-    // A return terminator must name an instruction result from the same LIR
-    // block. Missing values and LLVM builder rejection both violate compiler
-    // invariants, so this code reports them as internal compiler errors.
+    // A return terminator names either an instruction result or a positional
+    // parameter from the same LIR function. Instruction results must already be
+    // present in the block map. Parameters are valid LIR but remain an explicit
+    // backend capability boundary until monomorphic lowering seeds their LLVM
+    // values.
 
     fn lower_terminator(
-        &self,
+        &mut self,
+        function: &LIRFunction,
         terminator: &LIRTerminator,
         values: &HashMap<LIRValueID, BasicValueEnum<'ctx>>,
     ) {
         match terminator {
             LIRTerminator::Return(terminator) => {
                 let value_id = terminator.value();
-                let value = values.get(&value_id).unwrap_or_else(|| {
+                let Some(value) = values.get(&value_id) else {
+                    if function
+                        .parameters()
+                        .iter()
+                        .any(|parameter| parameter.value() == value_id)
+                    {
+                        self.diagnostics.push(Diagnostic::new(
+                            Severity::Error,
+                            "LLVM code generator cannot lower LIR parameter values yet",
+                            Label::new(
+                                terminator.span(),
+                                "parameter value lowering requires the monomorphic LIR boundary",
+                            ),
+                        ));
+                        return;
+                    }
+
                     panic!(
                         "internal compiler error: LIR return references undefined value `%{}`",
                         value_id.index()
                     )
-                });
+                };
 
                 expect_llvm_builder_result(
                     "return terminator",

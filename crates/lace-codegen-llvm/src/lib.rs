@@ -5,8 +5,8 @@
 
 //! LLVM code generation for the Lace compiler.
 //!
-//! This crate consumes lowered LIR modules and produces target artifacts through
-//! LLVM.
+//! This crate consumes one program-owned LIR graph and produces target artifacts
+//! through LLVM.
 //!
 
 // # Generating Target Artifacts With LLVM
@@ -26,22 +26,22 @@
 //
 // The core operation of this create is encapsulated in the `generate_target_artifact_with_llvm` function:
 
-/// Generates the requested target artifact from lowered LIR modules using LLVM.
+/// Generates the requested target artifact from one lowered LIR program using LLVM.
 ///
 pub fn generate_target_artifact_with_llvm(
-    lir_modules: &[LIRModule],
+    lir_program: &LIRProgram,
     target: Target,
     target_artifact_format: TargetArtifactFormat,
 ) -> Result<TargetArtifact, LLVMCodeGenerationError> {
-    // We receive as input a collection of LIR modules, along with a representation
-    // of a request to materialize a particular target artifact.
+    // We receive the owner that gives function and value IDs their meaning,
+    // along with a request to materialize a particular target artifact.
 
     // We can decompose the process of generating the requested artifact into two steps:
     //
-    // - Generating a module of LLVM IR from the LIR modules, using LLVM via the Inkwell library:
+    // - Generating a module of LLVM IR from the LIR program, using LLVM via the Inkwell library:
 
     let context = Context::create();
-    let llvm_module = lower_lir_to_llvm::lower_lir_to_llvm(&context, lir_modules)?;
+    let llvm_module = lower_lir_to_llvm::lower_lir_to_llvm(&context, lir_program)?;
 
     // - Materializing the requested target artifact from the generated LLVM module:
 
@@ -59,7 +59,7 @@ pub use target_artifact::{Target, TargetArtifact, TargetArtifactFormat};
 // and relies on an Inkwell code-generation context in its implementation:
 
 use inkwell::context::Context;
-use lace_ir::LIRModule;
+use lace_ir::LIRProgram;
 
 // ## Error Handling
 //

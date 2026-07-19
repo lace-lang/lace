@@ -18,9 +18,10 @@
 //! Representation-preserving coercions are different: semantic analysis has
 //! already selected their evidence, so lowering erases their HIR wrapper and
 //! preserves the operand value without rediscovering the type relation. A
-//! user-defined conversion instead denotes an executable call. Until LIR can
-//! represent that call, lowering diagnoses the missing capability at the
-//! coercion rather than silently erasing it.
+//! user-defined conversion instead denotes an executable call carrying selected
+//! conformance evidence and generic substitutions. Until those semantic values
+//! have program-owned LIR encodings, lowering diagnoses the missing capability
+//! at the coercion rather than silently erasing it.
 //!
 
 // Lowering sits between semantic analysis and backend code generation. Its
@@ -30,15 +31,16 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::{self, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use lace_diagnostics::{
     format_diagnostic_display, Diagnostic, DiagnosticDisplay, DiagnosticFormatter, Label, Severity,
 };
 use lace_sema::{
-    BuiltinType, CheckedProgram, CheckedTypeTerm, HIRBlock, HIRDeclaration, HIRDiscardStatement,
-    HIRExpression, HIRFunction, HIRIntegerLiteralExpression, HIRModule, HIRParameter,
-    HIRReturnStatement, HIRStatement, HIRStatementScrapReference, TypeConvertibilityWitness,
-    TypeData, TypeStore,
+    BuiltinType, CheckedProgram, CheckedTypeTerm, DeclRef, HIRBlock, HIRDeclaration,
+    HIRDiscardStatement, HIRExpression, HIRFunction, HIRIntegerLiteralExpression, HIRModule,
+    HIRParameter, HIRReturnStatement, HIRStatement, HIRStatementScrapReference,
+    TypeConvertibilityWitness, TypeData, TypeStore,
 };
 use lace_source::Span;
 
@@ -57,7 +59,7 @@ use lace_source::Span;
 // either every chunk lowered or the diagnostics for the chunks that cannot cross
 // this phase boundary.
 
-/// Lowers one checked semantic program into backend-facing LIR modules.
+/// Lowers one checked semantic program into one backend-facing LIR program.
 ///
 /// Successful semantic analysis is a precondition for this function. In
 /// particular, HIR error expressions and poisoned checked types are compiler
@@ -69,45 +71,53 @@ use lace_source::Span;
 /// modules here would let a caller accidentally pair HIR from one program with
 /// a matching structural address or interned index from another.
 ///
-pub fn lower_checked_program(program: &CheckedProgram) -> Result<Vec<LIRModule>, LoweringError> {
-    let mut lowerer = HIRToLIRLowerer::new(program.types());
+pub fn lower_checked_program(program: &CheckedProgram) -> Result<LIRProgram, LoweringError> {
+    let program_id = LIRProgramID::fresh();
+    let mut lowerer = HIRToLIRLowerer::new(program_id, program.types());
 
-    // Lowering accumulates diagnostics across the whole request so clients can
-    // show every backend-facing limitation they hit, while each malformed module
-    // or function is omitted from the partial result that will be discarded on
-    // error.
+    // Function identity is fixed before any body is visited. Calls can therefore
+    // select a later declaration or return to a body already being lowered
+    // without depending on source order or recursive Rust references.
     //
-    let modules = program
-        .modules()
+    let preindexed = lowerer.preindex_program(program.modules());
+    let functions = preindexed
+        .functions
         .iter()
-        .filter_map(|module| lowerer.lower_module(module))
+        .filter_map(|function| lowerer.lower_function(function))
         .collect();
 
-    lowerer.finish(modules)
+    lowerer.finish(LIRProgram {
+        id: program_id,
+        modules: preindexed.modules,
+        functions,
+    })
 }
 
-/// Formats one LIR module as a simple debug tree.
+/// Formats one complete LIR program as a simple debug tree.
 ///
 /// The dump is intended for tests and early compiler debugging, not as a stable
 /// interchange format.
 ///
-pub fn dump_lir_module(module: &LIRModule) -> String {
-    dump_lir_modules(std::slice::from_ref(module))
+pub fn dump_lir_program(program: &LIRProgram) -> String {
+    let mut dumper = LIRTreeDumper::new(program);
+
+    for module in program.modules() {
+        dumper.dump_module(module);
+    }
+
+    dumper.finish()
 }
 
-/// Formats LIR modules as a simple debug tree.
+/// Formats one module through the program that owns its function definitions.
 ///
 /// The textual form follows LIR structure rather than source syntax. It is a
 /// cheap observation point for behavior tests; it is not part of the Lace
 /// language surface.
 ///
-pub fn dump_lir_modules(modules: &[LIRModule]) -> String {
-    let mut dumper = LIRTreeDumper::new();
+pub fn dump_lir_module(program: &LIRProgram, module: &LIRModule) -> String {
+    let mut dumper = LIRTreeDumper::new(program);
 
-    for module in modules {
-        dumper.dump_module(module);
-    }
-
+    dumper.dump_module(module);
     dumper.finish()
 }
 
@@ -118,16 +128,91 @@ pub fn dump_lir_modules(modules: &[LIRModule]) -> String {
 // and exactly one terminator, while signatures use concrete lowered types
 // instead of semantic handles.
 
-/// LIR for one checked module chunk after lowering from HIR.
+/// Complete LIR owned by one lowering request.
 ///
-/// A module preserves the source span and function ordering of its HIR input.
-/// It does not own name-resolution context; all semantic information needed by
-/// later phases should be represented directly in the lowered functions.
+/// Function definitions live once in this arena. Modules and call instructions
+/// carry program-owned IDs into that arena, which makes forward references and
+/// recursion ordinary graph edges rather than borrowed Rust structure.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LIRProgram {
+    id: LIRProgramID,
+    modules: Vec<LIRModule>,
+    functions: Vec<LIRFunction>,
+}
+
+impl LIRProgram {
+    /// Returns lowered modules in source chunk order.
+    ///
+    pub fn modules(&self) -> &[LIRModule] {
+        &self.modules
+    }
+
+    /// Returns program-owned function definitions in source order.
+    ///
+    pub fn functions(&self) -> &[LIRFunction] {
+        &self.functions
+    }
+
+    /// Resolves a function identity owned by this exact LIR program.
+    ///
+    /// IDs from another lowering request and unknown indexes return `None`.
+    ///
+    pub fn function(&self, id: LIRFunctionID) -> Option<&LIRFunction> {
+        if id.program != self.id {
+            return None;
+        }
+
+        self.functions.get(id.index)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct LIRProgramID(u64);
+
+impl LIRProgramID {
+    fn fresh() -> Self {
+        static NEXT_PROGRAM_ID: AtomicU64 = AtomicU64::new(1);
+
+        let id = NEXT_PROGRAM_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                next.checked_add(1)
+            })
+            .expect("LIR program identity space exhausted");
+
+        Self(id)
+    }
+}
+
+/// Stable identity of one function definition in an [`LIRProgram`].
+///
+/// The owner component prevents a function selected from one compile request
+/// from accidentally resolving to the same arena index in another request.
+///
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct LIRFunctionID {
+    program: LIRProgramID,
+    index: usize,
+}
+
+impl LIRFunctionID {
+    /// Returns the zero-based function index within the owning program.
+    ///
+    pub fn index(self) -> usize {
+        self.index
+    }
+}
+
+/// LIR membership for one checked module chunk.
+///
+/// A module preserves its source span and ordered function IDs. Definitions
+/// remain in the enclosing program so calls across module chunks use the same
+/// identity and lookup operation as calls within one chunk.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LIRModule {
     span: Span,
-    functions: Vec<LIRFunction>,
+    function_ids: Vec<LIRFunctionID>,
 }
 
 impl LIRModule {
@@ -137,10 +222,10 @@ impl LIRModule {
         self.span
     }
 
-    /// Returns lowered functions in source order.
+    /// Returns member functions in source declaration order.
     ///
-    pub fn functions(&self) -> &[LIRFunction] {
-        &self.functions
+    pub fn function_ids(&self) -> &[LIRFunctionID] {
+        &self.function_ids
     }
 }
 
@@ -152,24 +237,38 @@ impl LIRModule {
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LIRFunction {
+    id: LIRFunctionID,
     span: Span,
-    name: String,
+    display_name: String,
+    linkage_name: String,
     parameters: Vec<LIRParameter>,
     return_type: LIRType,
     blocks: Vec<LIRBlock>,
 }
 
 impl LIRFunction {
+    /// Returns this definition's stable identity in its owning program.
+    ///
+    pub fn id(&self) -> LIRFunctionID {
+        self.id
+    }
+
     /// Returns the source span covered by this function.
     ///
     pub fn span(&self) -> Span {
         self.span
     }
 
-    /// Returns the function name.
+    /// Returns the source-facing function name used in diagnostics and dumps.
     ///
-    pub fn name(&self) -> &str {
-        &self.name
+    pub fn display_name(&self) -> &str {
+        &self.display_name
+    }
+
+    /// Returns the collision-free symbol used for backend linkage.
+    ///
+    pub fn linkage_name(&self) -> &str {
+        &self.linkage_name
     }
 
     /// Returns lowered positional parameters in declaration order.
@@ -196,13 +295,15 @@ impl LIRFunction {
 /// LIR for a lowered positional function parameter.
 ///
 /// Parameters are part of the backend-facing function signature. The early
-/// language slice has positional, unlabeled parameters, so LIR keeps only the
-/// internal name and concrete lowered type.
+/// language slice has positional, unlabeled parameters, so LIR records the
+/// source-facing internal name, its function-owned value, and its concrete
+/// lowered type.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LIRParameter {
     span: Span,
     name: String,
+    value: LIRValueID,
     parameter_type: LIRType,
 }
 
@@ -217,6 +318,12 @@ impl LIRParameter {
     ///
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Returns the function-local value supplied for this parameter.
+    ///
+    pub fn value(&self) -> LIRValueID {
+        self.value
     }
 
     /// Returns the lowered parameter type.
@@ -248,18 +355,27 @@ impl DiagnosticDisplay for LIRType {
 
 /// Stable handle for an SSA-like LIR value inside one function.
 ///
-/// Value IDs are local to a function body. They identify instruction results
-/// and can be used by terminators or later instructions without carrying Rust
-/// references through the IR.
+/// Value IDs are local to one function. They identify both incoming parameter
+/// values and instruction results, allowing instructions and terminators to use
+/// either kind without carrying Rust references through the IR.
 ///
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct LIRValueID(usize);
+pub struct LIRValueID {
+    function: LIRFunctionID,
+    index: usize,
+}
 
 impl LIRValueID {
+    /// Returns the function whose value namespace owns this identity.
+    ///
+    pub fn function(self) -> LIRFunctionID {
+        self.function
+    }
+
     /// Returns the zero-based value index inside its function.
     ///
     pub fn index(self) -> usize {
-        self.0
+        self.index
     }
 }
 
@@ -314,6 +430,9 @@ pub enum LIRInstruction {
     /// Defines an integer constant value.
     ///
     IntegerConstant(LIRIntegerConstantInstruction),
+    /// Calls one directly selected function with ordered runtime operands.
+    ///
+    Call(LIRCallInstruction),
 }
 
 impl LIRInstruction {
@@ -322,6 +441,7 @@ impl LIRInstruction {
     pub fn result(&self) -> LIRValueID {
         match self {
             LIRInstruction::IntegerConstant(instruction) => instruction.result(),
+            LIRInstruction::Call(instruction) => instruction.result(),
         }
     }
 }
@@ -360,6 +480,53 @@ impl LIRIntegerConstantInstruction {
     }
 
     /// Returns the lowered type of the produced integer value.
+    ///
+    pub fn value_type(&self) -> LIRType {
+        self.value_type
+    }
+}
+
+/// LIR instruction for a direct call selected by semantic analysis.
+///
+/// The callee is a program-owned function identity rather than source text.
+/// Arguments and the result are function-local value identities, so nested
+/// calls preserve evaluation order and data flow without embedding HIR nodes.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LIRCallInstruction {
+    span: Span,
+    result: LIRValueID,
+    callee: LIRFunctionID,
+    arguments: Vec<LIRValueID>,
+    value_type: LIRType,
+}
+
+impl LIRCallInstruction {
+    /// Returns the source span covered by the call expression.
+    ///
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the value defined by this call.
+    ///
+    pub fn result(&self) -> LIRValueID {
+        self.result
+    }
+
+    /// Returns the selected program-owned callee.
+    ///
+    pub fn callee(&self) -> LIRFunctionID {
+        self.callee
+    }
+
+    /// Returns runtime argument values in parameter order.
+    ///
+    pub fn arguments(&self) -> &[LIRValueID] {
+        &self.arguments
+    }
+
+    /// Returns the lowered type of the call result.
     ///
     pub fn value_type(&self) -> LIRType {
         self.value_type
@@ -451,102 +618,190 @@ impl Error for LoweringError {}
 
 // ## Lowering HIR Into LIR
 //
-// The lowerer walks source order and records diagnostics for the whole request.
-// A module or function is returned only when its own lowering succeeds, so
-// partial LIR cannot escape, but callers still see every unsupported construct
-// discovered during the pass.
+// The lowerer preindexes program structure, then walks function bodies in source
+// order and records diagnostics for the whole request. Its transient arenas may
+// be incomplete after a failed body, but `finish` publishes only an entirely
+// successful program; callers otherwise receive every unsupported construct
+// discovered during the pass and no partial LIR.
 //
 
+struct PreindexedProgram<'hir> {
+    modules: Vec<LIRModule>,
+    functions: Vec<PreindexedFunction<'hir>>,
+}
+
+struct PreindexedFunction<'hir> {
+    id: LIRFunctionID,
+    linkage_name: String,
+    hir: &'hir HIRFunction,
+}
+
+struct LoweredParameters {
+    parameters: Vec<LIRParameter>,
+    values_by_declaration: HashMap<DeclRef, LIRValueID>,
+}
+
+/// Allocates every value identity in one function-wide namespace.
+///
+/// Parameters and instruction results draw from the same allocator so their
+/// numbering cannot collide when a body starts emitting executable values.
+struct FunctionValueAllocator {
+    function: LIRFunctionID,
+    next_index: usize,
+}
+
+impl FunctionValueAllocator {
+    fn new(function: LIRFunctionID) -> Self {
+        Self {
+            function,
+            next_index: 0,
+        }
+    }
+
+    fn next(&mut self) -> LIRValueID {
+        let value = LIRValueID {
+            function: self.function,
+            index: self.next_index,
+        };
+        self.next_index += 1;
+        value
+    }
+}
+
 struct HIRToLIRLowerer<'program> {
+    program_id: LIRProgramID,
     types: &'program TypeStore,
     diagnostics: Vec<Diagnostic>,
-    function_symbols: HashMap<String, Span>,
+    function_ids: HashMap<DeclRef, LIRFunctionID>,
 }
 
 impl<'program> HIRToLIRLowerer<'program> {
-    fn new(types: &'program TypeStore) -> Self {
+    fn new(program_id: LIRProgramID, types: &'program TypeStore) -> Self {
         Self {
+            program_id,
             types,
             diagnostics: Vec::new(),
-            function_symbols: HashMap::new(),
+            function_ids: HashMap::new(),
         }
     }
 
-    fn lower_module(&mut self, module: &HIRModule) -> Option<LIRModule> {
-        let diagnostics_before = self.diagnostics.len();
-
-        let functions = module
-            .declarations()
-            .iter()
-            .filter_map(|declaration| self.lower_declaration(declaration))
-            .collect();
-
-        if self.diagnostics.len() == diagnostics_before {
-            Some(LIRModule {
-                span: module.span(),
-                functions,
-            })
-        } else {
-            None
-        }
-    }
-
-    /// Lowers one outer HIR declaration without discarding semantic wrappers.
+    /// Allocates identities for every ordinary definition before lowering bodies.
     ///
-    /// An ordinary function already has the concrete shape understood by this
-    /// LIR. A generic declaration does not: its binders must survive into a
-    /// future generic LIR and then reach an explicit monomorphization pass.
-    /// Diagnose that missing capability at the wrapper, before examining the
-    /// symbolic signature or body, so one source declaration produces one
-    /// useful error rather than a cascade of unsupported-type diagnostics.
-    fn lower_declaration(&mut self, declaration: &HIRDeclaration) -> Option<LIRFunction> {
-        match declaration {
-            HIRDeclaration::Function(function) => self.lower_function(function),
-            HIRDeclaration::Generic(generic) => {
-                self.diagnostics.push(Diagnostic::new(
-                    Severity::Error,
-                    format!(
+    /// Module membership and call targets share this identity allocation.
+    /// Generic wrappers remain outside the ordinary arena until generic LIR can
+    /// preserve their binders.
+    fn preindex_program<'hir>(&mut self, modules: &'hir [HIRModule]) -> PreindexedProgram<'hir> {
+        let mut name_counts = HashMap::<String, usize>::new();
+        let mut valid_entries = Vec::new();
+        for declaration in modules.iter().flat_map(HIRModule::declarations) {
+            if let HIRDeclaration::Function(function) = declaration {
+                *name_counts.entry(function.name().to_owned()).or_default() += 1;
+                if self.is_valid_entry_function(function) {
+                    valid_entries.push(function.declaration());
+                }
+            }
+        }
+        let unique_entry = valid_entries.as_slice();
+
+        let mut overload_ordinals = HashMap::<String, usize>::new();
+        let mut preindexed_functions = Vec::new();
+        let mut lir_modules = Vec::with_capacity(modules.len());
+
+        for module in modules {
+            let mut function_ids = Vec::new();
+
+            for declaration in module.declarations() {
+                let HIRDeclaration::Function(function) = declaration else {
+                    let HIRDeclaration::Generic(generic) = declaration else {
+                        unreachable!("HIR declarations have two exhaustive variants")
+                    };
+
+                    // Generic HIR cannot be flattened into an ordinary
+                    // function identity. Preserve the established capability
+                    // diagnostic at the wrapper without inspecting its body.
+                    //
+                    self.diagnostics.push(Diagnostic::new(
+                        Severity::Error,
+                        format!(
                         "generic declaration `{}` cannot be lowered until monomorphization is implemented",
                         generic.name()
                     ),
                     Label::new(
                         generic.name_span(),
                         "generic HIR cannot cross the LIR boundary yet",
-                    ),
-                ));
+                        ),
+                    ));
 
-                None
+                    continue;
+                };
+
+                let id = LIRFunctionID {
+                    program: self.program_id,
+                    index: preindexed_functions.len(),
+                };
+                let display_name = function.name().to_owned();
+                let overload_ordinal = overload_ordinals.entry(display_name.clone()).or_default();
+                let is_unique_entry =
+                    matches!(unique_entry, [entry] if *entry == function.declaration());
+                let linkage_name = if is_unique_entry {
+                    // Only the unique ABI-compatible entry declaration owns
+                    // the process symbol. Other `main` overloads remain
+                    // ordinary, mangled Lace functions.
+                    "main".to_owned()
+                } else if display_name != "main" && name_counts[&display_name] == 1 {
+                    display_name.clone()
+                } else {
+                    format!("{display_name}.overload.{overload_ordinal}")
+                };
+                *overload_ordinal += 1;
+
+                let previous = self.function_ids.insert(function.declaration(), id);
+                assert!(
+                    previous.is_none(),
+                    "one exact HIR function declaration receives one LIR identity"
+                );
+                function_ids.push(id);
+                preindexed_functions.push(PreindexedFunction {
+                    id,
+                    linkage_name,
+                    hir: function,
+                });
             }
+
+            lir_modules.push(LIRModule {
+                span: module.span(),
+                function_ids,
+            });
+        }
+
+        PreindexedProgram {
+            modules: lir_modules,
+            functions: preindexed_functions,
         }
     }
 
-    fn lower_function(&mut self, function: &HIRFunction) -> Option<LIRFunction> {
-        if let Some(previous_span) = self.function_symbols.get(function.name()).copied() {
-            self.diagnostics.push(
-                Diagnostic::new(
-                    Severity::Error,
-                    format!(
-                        "overloaded function `{}` cannot be lowered yet",
-                        function.name()
-                    ),
-                    Label::new(
-                        function.name_span(),
-                        "backend symbol identity for overloads is not implemented",
-                    ),
-                )
-                .with_secondary_label(Label::new(previous_span, "first overload declared here")),
-            );
+    fn is_valid_entry_function(&self, function: &HIRFunction) -> bool {
+        function.name() == "main"
+            && function.parameters().is_empty()
+            && function.return_type() == self.types.int32()
+    }
 
+    fn lower_function(&mut self, preindexed: &PreindexedFunction<'_>) -> Option<LIRFunction> {
+        let function = preindexed.hir;
+        let diagnostics_before = self.diagnostics.len();
+        let mut values = FunctionValueAllocator::new(preindexed.id);
+        let parameters = self.lower_parameters(&mut values, function.parameters());
+        let return_type = self.lower_semantic_type(function.return_type(), function.name_span())?;
+
+        if self.diagnostics.len() != diagnostics_before {
             return None;
         }
 
-        self.function_symbols
-            .insert(function.name().to_owned(), function.name_span());
-
-        let diagnostics_before = self.diagnostics.len();
-        let parameters = self.lower_parameters(function.parameters());
-        let return_type = self.lower_semantic_type(function.return_type(), function.name_span())?;
-        let mut entry_block = EntryBlockBuilder::new(function.body().span());
+        let mut entry_block = EntryBlockBuilder::new(
+            function.body().span(),
+            parameters.values_by_declaration,
+            &mut values,
+        );
 
         // The statement subset has no branches or storage-producing local
         // bindings, so every checked body contributes to one `entry` block.
@@ -563,9 +818,11 @@ impl<'program> HIRToLIRLowerer<'program> {
 
         if self.diagnostics.len() == diagnostics_before {
             Some(LIRFunction {
+                id: preindexed.id,
                 span: function.span(),
-                name: function.name().to_owned(),
-                parameters,
+                display_name: function.name().to_owned(),
+                linkage_name: preindexed.linkage_name.clone(),
+                parameters: parameters.parameters,
                 return_type,
                 blocks: vec![block],
             })
@@ -574,22 +831,39 @@ impl<'program> HIRToLIRLowerer<'program> {
         }
     }
 
-    fn lower_parameters(&mut self, parameters: &[HIRParameter]) -> Vec<LIRParameter> {
-        parameters
-            .iter()
-            .filter_map(|parameter| self.lower_parameter(parameter))
-            .collect()
-    }
+    fn lower_parameters(
+        &mut self,
+        values: &mut FunctionValueAllocator,
+        parameters: &[HIRParameter],
+    ) -> LoweredParameters {
+        let mut lowered = Vec::with_capacity(parameters.len());
+        let mut values_by_declaration = HashMap::with_capacity(parameters.len());
 
-    fn lower_parameter(&mut self, parameter: &HIRParameter) -> Option<LIRParameter> {
-        let parameter_type =
-            self.lower_semantic_type(parameter.checked_type(), parameter.name_span())?;
+        for parameter in parameters {
+            let Some(parameter_type) =
+                self.lower_semantic_type(parameter.checked_type(), parameter.name_span())
+            else {
+                continue;
+            };
+            let value = values.next();
+            let previous = values_by_declaration.insert(parameter.declaration(), value);
+            assert!(
+                previous.is_none(),
+                "one HIR parameter declaration receives one LIR value"
+            );
 
-        Some(LIRParameter {
-            span: parameter.span(),
-            name: parameter.name().to_owned(),
-            parameter_type,
-        })
+            lowered.push(LIRParameter {
+                span: parameter.span(),
+                name: parameter.name().to_owned(),
+                value,
+                parameter_type,
+            });
+        }
+
+        LoweredParameters {
+            parameters: lowered,
+            values_by_declaration,
+        }
     }
 
     fn lower_semantic_type(
@@ -633,20 +907,26 @@ impl<'program> HIRToLIRLowerer<'program> {
     }
 }
 
-struct EntryBlockBuilder {
+struct EntryBlockBuilder<'values> {
     block_span: Span,
+    parameter_values: HashMap<DeclRef, LIRValueID>,
+    values: &'values mut FunctionValueAllocator,
     instructions: Vec<LIRInstruction>,
     terminator: Option<LIRTerminator>,
-    next_value_index: usize,
 }
 
-impl EntryBlockBuilder {
-    fn new(block_span: Span) -> Self {
+impl<'values> EntryBlockBuilder<'values> {
+    fn new(
+        block_span: Span,
+        parameter_values: HashMap<DeclRef, LIRValueID>,
+        values: &'values mut FunctionValueAllocator,
+    ) -> Self {
         Self {
             block_span,
+            parameter_values,
+            values,
             instructions: Vec::new(),
             terminator: None,
-            next_value_index: 0,
         }
     }
 
@@ -748,8 +1028,9 @@ impl EntryBlockBuilder {
                 // preservation before HIR reaches this phase, so their wrappers
                 // erase to the recursively lowered operand. A user-defined
                 // witness instead names executable conversion evidence. It must
-                // become an explicit call once LIR supports calls; recursing into
-                // only its operand would silently change program meaning.
+                // become an explicit call once generic substitutions and their
+                // conversion evidence cross the LIR boundary; recursing into only
+                // its operand would silently change program meaning.
                 match expression.witness() {
                     TypeConvertibilityWitness::Identity(_)
                     | TypeConvertibilityWitness::TrueSubtype(_) => {
@@ -769,29 +1050,46 @@ impl EntryBlockBuilder {
                     }
                 }
             }
-            HIRExpression::ParameterReference(expression) => {
-                lowerer.diagnostics.push(Diagnostic::new(
-                    Severity::Error,
-                    "parameter reference cannot be lowered yet",
-                    Label::new(
-                        expression.span(),
-                        "LIR parameter values are not implemented yet",
-                    ),
-                ));
-
-                None
-            }
+            HIRExpression::ParameterReference(expression) => Some(
+                *self
+                    .parameter_values
+                    .get(&expression.declaration())
+                    .expect("checked parameter references resolve in their function values"),
+            ),
             HIRExpression::Call(expression) => {
-                lowerer.diagnostics.push(Diagnostic::new(
-                    Severity::Error,
-                    "function call cannot be lowered yet",
-                    Label::new(
-                        expression.span(),
-                        "LIR call representation and calling convention are not implemented",
-                    ),
-                ));
+                let Some(callee) = lowerer.function_ids.get(&expression.callee()).copied() else {
+                    lowerer.diagnostics.push(Diagnostic::new(
+                        Severity::Error,
+                        format!(
+                            "call target `{}` does not have an ordinary LIR definition",
+                            expression.callee_name()
+                        ),
+                        Label::new(
+                            expression.callee_span(),
+                            "the selected declaration requires generic lowering",
+                        ),
+                    ));
 
-                None
+                    return None;
+                };
+                let mut arguments = Vec::with_capacity(expression.arguments().len());
+                for argument in expression.arguments() {
+                    arguments.push(self.lower_expression(argument, lowerer)?);
+                }
+                let value_type =
+                    lowerer.lower_semantic_type(expression.checked_type(), expression.span())?;
+                let result = self.next_value();
+
+                self.instructions
+                    .push(LIRInstruction::Call(LIRCallInstruction {
+                        span: expression.span(),
+                        result,
+                        callee,
+                        arguments,
+                        value_type,
+                    }));
+
+                Some(result)
             }
         }
     }
@@ -818,11 +1116,7 @@ impl EntryBlockBuilder {
     }
 
     fn next_value(&mut self) -> LIRValueID {
-        let value = LIRValueID(self.next_value_index);
-
-        self.next_value_index += 1;
-
-        value
+        self.values.next()
     }
 
     fn require_open_terminator(&mut self, span: Span, lowerer: &mut HIRToLIRLowerer<'_>) -> bool {
@@ -870,14 +1164,16 @@ impl EntryBlockBuilder {
 // close to accessors and avoids exposing private lowering state.
 //
 
-struct LIRTreeDumper {
+struct LIRTreeDumper<'program> {
+    program: &'program LIRProgram,
     output: String,
     indent: usize,
 }
 
-impl LIRTreeDumper {
-    fn new() -> Self {
+impl<'program> LIRTreeDumper<'program> {
+    fn new(program: &'program LIRProgram) -> Self {
         Self {
+            program,
             output: String::new(),
             indent: 0,
         }
@@ -890,7 +1186,11 @@ impl LIRTreeDumper {
     fn dump_module(&mut self, module: &LIRModule) {
         self.line("module");
         self.indented(|dumper| {
-            for function in module.functions() {
+            for id in module.function_ids() {
+                let function = dumper
+                    .program
+                    .function(*id)
+                    .expect("module function IDs belong to their LIR program");
                 dumper.dump_function(function);
             }
         });
@@ -900,7 +1200,7 @@ impl LIRTreeDumper {
         if function.parameters().is_empty() {
             self.line(format_args!(
                 "function {} -> {}",
-                function.name(),
+                function.display_name(),
                 format_diagnostic_display(&function.return_type())
             ));
         } else {
@@ -919,7 +1219,7 @@ impl LIRTreeDumper {
 
             self.line(format_args!(
                 "function {}({parameters}) -> {}",
-                function.name(),
+                function.display_name(),
                 format_diagnostic_display(&function.return_type())
             ));
         }
@@ -949,6 +1249,24 @@ impl LIRTreeDumper {
                 instruction.text(),
                 format_diagnostic_display(&instruction.value_type())
             )),
+            LIRInstruction::Call(instruction) => {
+                let callee = self
+                    .program
+                    .function(instruction.callee())
+                    .expect("call target IDs belong to their LIR program");
+                let arguments = instruction
+                    .arguments()
+                    .iter()
+                    .map(|argument| value_name(*argument))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.line(format_args!(
+                    "{} = call {}({arguments}) : {}",
+                    value_name(instruction.result()),
+                    callee.display_name(),
+                    format_diagnostic_display(&instruction.value_type()),
+                ));
+            }
         }
     }
 
@@ -1001,14 +1319,12 @@ mod tests {
     fn lowers_return_zero_to_entry_block_with_return_terminator() {
         let checked = checked_program("func main() -> Int32\n{\n    return 0\n}\n");
 
-        let lir_module =
-            lower_single_module(&checked).expect("checked program should lower to LIR");
+        let lir_program = lower_checked_program(&checked).expect("checked program should lower");
+        let lir_module = only_module(&lir_program);
+        let function = only_function(&lir_program, lir_module);
 
-        assert_eq!(lir_module.functions().len(), 1);
-
-        let function = &lir_module.functions()[0];
-
-        assert_eq!(function.name(), "main");
+        assert_eq!(function.display_name(), "main");
+        assert_eq!(function.linkage_name(), "main");
         assert!(function.parameters().is_empty());
         assert_eq!(function.return_type(), LIRType::Int32);
         assert_eq!(function.blocks().len(), 1);
@@ -1018,17 +1334,19 @@ mod tests {
         assert_eq!(block.name(), "entry");
         assert_eq!(block.instructions().len(), 1);
 
-        let LIRInstruction::IntegerConstant(instruction) = &block.instructions()[0];
+        let LIRInstruction::IntegerConstant(instruction) = &block.instructions()[0] else {
+            panic!("return zero should lower to an integer constant")
+        };
 
-        assert_eq!(instruction.result(), LIRValueID(0));
+        assert_eq!(instruction.result().index(), 0);
         assert_eq!(instruction.text(), "0");
         assert_eq!(instruction.value_type(), LIRType::Int32);
 
         let LIRTerminator::Return(terminator) = block.terminator();
 
-        assert_eq!(terminator.value(), LIRValueID(0));
+        assert_eq!(terminator.value(), instruction.result());
         assert_eq!(
-            dump_lir_module(&lir_module),
+            dump_lir_module(&lir_program, lir_module),
             "module\n  function main -> Int32\n    block entry\n      %0 = integer 0 : Int32\n      return %0\n"
         );
     }
@@ -1042,20 +1360,20 @@ mod tests {
              }\n",
         );
 
-        let lir_module =
-            lower_single_module(&checked).expect("checked program should lower to LIR");
-        let function = &lir_module.functions()[0];
+        let lir_program = lower_checked_program(&checked).expect("checked program should lower");
+        let function = only_function(&lir_program, only_module(&lir_program));
 
         assert_eq!(function.parameters().len(), 1);
 
         let parameter = &function.parameters()[0];
 
         assert_eq!(parameter.name(), "value");
+        assert_eq!(parameter.value().index(), 0);
         assert_eq!(parameter.parameter_type(), LIRType::Int32);
     }
 
     #[test]
-    fn reports_the_parameter_reference_capability_boundary() {
+    fn lowers_parameter_references_to_their_signature_values() {
         let checked = checked_program(
             "func identity(value: Int32) -> Int32\n\
              {\n\
@@ -1063,25 +1381,26 @@ mod tests {
              }\n",
         );
 
-        let error = lower_single_module(&checked)
-            .expect_err("LIR does not yet map parameter declarations to value IDs");
+        let lir_program =
+            lower_checked_program(&checked).expect("parameter reference should lower");
+        let function = only_function(&lir_program, only_module(&lir_program));
+        let [parameter] = function.parameters() else {
+            panic!("identity should have one parameter")
+        };
+        let [block] = function.blocks() else {
+            panic!("identity should have one entry block")
+        };
+        let LIRTerminator::Return(returned) = block.terminator();
 
-        assert_eq!(error.diagnostics().len(), 1);
-        assert_eq!(
-            error.diagnostics()[0].message(),
-            "parameter reference cannot be lowered yet"
-        );
-        assert_eq!(
-            error.diagnostics()[0].primary().message(),
-            "LIR parameter values are not implemented yet"
-        );
+        assert!(block.instructions().is_empty());
+        assert_eq!(returned.value(), parameter.value());
     }
 
     #[test]
     fn reports_the_program_owned_name_of_an_unsupported_semantic_type() {
         let checked = checked_program("func value() -> Int\n{\n}\n");
 
-        let error = lower_single_module(&checked)
+        let error = lower_checked_program(&checked)
             .expect_err("the current LIR should reject the platform-default Int type");
 
         assert_eq!(error.diagnostics().len(), 1);
@@ -1099,7 +1418,7 @@ mod tests {
     #[should_panic(expected = "poisoned checked types must not reach LIR lowering")]
     fn rejects_poisoned_types_as_a_phase_invariant() {
         let checked = checked_program("func main() -> Int32\n{\n    return 0\n}\n");
-        let mut lowerer = HIRToLIRLowerer::new(checked.types());
+        let mut lowerer = HIRToLIRLowerer::new(LIRProgramID::fresh(), checked.types());
 
         lowerer.lower_semantic_type(checked.types().error(), checked.modules()[0].span());
     }
@@ -1115,13 +1434,13 @@ mod tests {
         else {
             panic!("the ordinary source function should remain an ordinary HIR declaration");
         };
-        let mut lowerer = HIRToLIRLowerer::new(owner.types());
+        let mut lowerer = HIRToLIRLowerer::new(LIRProgramID::fresh(), owner.types());
 
         lowerer.lower_semantic_type(foreign_function.return_type(), foreign_function.name_span());
     }
 
     #[test]
-    fn reports_one_capability_diagnostic_for_a_checked_function_call() {
+    fn lowers_a_checked_function_call_to_a_direct_call_instruction() {
         let checked = checked_program(
             "func answer() -> Int32\n\
              {\n\
@@ -1133,18 +1452,21 @@ mod tests {
              }\n",
         );
 
-        let error = lower_single_module(&checked)
-            .expect_err("the current LIR should reject checked function calls");
+        let lir_program = lower_checked_program(&checked).expect("ordinary calls should lower");
+        let [answer, main] = lir_program.functions() else {
+            panic!("answer and main should both lower")
+        };
+        let [block] = main.blocks() else {
+            panic!("main should have one entry block")
+        };
+        let [LIRInstruction::Call(call)] = block.instructions() else {
+            panic!("main should contain one call")
+        };
+        let LIRTerminator::Return(returned) = block.terminator();
 
-        assert_eq!(error.diagnostics().len(), 1);
-        assert_eq!(
-            error.diagnostics()[0].message(),
-            "function call cannot be lowered yet"
-        );
-        assert_eq!(
-            error.diagnostics()[0].primary().message(),
-            "LIR call representation and calling convention are not implemented"
-        );
+        assert_eq!(call.callee(), answer.id());
+        assert!(call.arguments().is_empty());
+        assert_eq!(returned.value(), call.result());
     }
 
     #[test]
@@ -1158,9 +1480,9 @@ mod tests {
                  return 0\n",
         );
 
-        let lir_module =
-            lower_single_module(&checked).expect("checked scrap program should lower to LIR");
-        let function = &lir_module.functions()[0];
+        let lir_program =
+            lower_checked_program(&checked).expect("checked scrap program should lower to LIR");
+        let function = only_function(&lir_program, only_module(&lir_program));
 
         assert_eq!(function.blocks().len(), 1);
 
@@ -1170,14 +1492,14 @@ mod tests {
 
         let LIRTerminator::Return(terminator) = block.terminator();
 
-        assert_eq!(terminator.value(), LIRValueID(0));
+        assert_eq!(terminator.value(), block.instructions()[0].result());
     }
 
     #[test]
     fn rejects_function_body_without_return_terminator() {
         let checked = checked_program("func main() -> Int32\n{\n}\n");
 
-        let error = lower_single_module(&checked).expect_err("missing terminator should fail");
+        let error = lower_checked_program(&checked).expect_err("missing terminator should fail");
 
         assert_eq!(error.diagnostics().len(), 1);
         assert_eq!(
@@ -1194,7 +1516,7 @@ mod tests {
     fn rejects_statements_after_a_return_terminator() {
         let checked = checked_program("func main() -> Int32\n{\n    return 0\n    return 1\n}\n");
 
-        let error = lower_single_module(&checked).expect_err("unreachable return should fail");
+        let error = lower_checked_program(&checked).expect_err("unreachable return should fail");
 
         assert_eq!(error.diagnostics().len(), 1);
         assert_eq!(
@@ -1207,12 +1529,25 @@ mod tests {
         );
     }
 
-    fn lower_single_module(program: &CheckedProgram) -> Result<LIRModule, LoweringError> {
-        let mut modules = lower_checked_program(program)?;
+    fn only_module(program: &LIRProgram) -> &LIRModule {
+        let [module] = program.modules() else {
+            panic!("a checked program with one module should lower one module")
+        };
 
-        Ok(modules
-            .pop()
-            .expect("a checked program with one module should lower one module"))
+        module
+    }
+
+    fn only_function<'program>(
+        program: &'program LIRProgram,
+        module: &LIRModule,
+    ) -> &'program LIRFunction {
+        let [function_id] = module.function_ids() else {
+            panic!("the module should contain one function")
+        };
+
+        program
+            .function(*function_id)
+            .expect("module function identity should resolve in its program")
     }
 
     fn checked_program(text: &str) -> CheckedProgram {

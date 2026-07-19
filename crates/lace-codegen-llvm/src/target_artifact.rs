@@ -29,7 +29,7 @@ pub enum TargetArtifact {
 ///
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TargetArtifactFormat {
-    /// Textual LLVM IR for the lowered LIR modules.
+    /// Textual LLVM IR for the lowered LIR program.
     ///
     TextualLLVMIR,
     /// Target-specific relocatable object code.

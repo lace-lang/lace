@@ -5,6 +5,7 @@
 //! relation search or obscuring diagnostics owned by the expression inside the
 //! coercion.
 
+use lace_ir::LIRTerminator;
 use lace_literate::TokenRange;
 use lace_sema::{
     check_modules_with_prelude_and_scraps, HIRDeclaration, HIRExpression, HIRStatement,
@@ -15,7 +16,7 @@ use lace_source::{BytePosition, SourceID, SourceManager};
 use lace_syntax::ModuleSyntax;
 
 #[test]
-fn identity_coercion_lowering_reaches_the_parameter_capability_boundary_once() {
+fn identity_coercion_lowering_preserves_the_parameter_value() {
     let text = "func keep(value: Int32) -> Int32 { return value }\n";
     let returned_value_start = text
         .rfind("value")
@@ -51,28 +52,21 @@ fn identity_coercion_lowering_reaches_the_parameter_capability_boundary_once() {
     );
     assert_eq!(parameter_reference.span().len(), "value".len());
 
-    let error = lace_ir::lower_checked_program(&checked)
-        .expect_err("LIR does not yet map parameter declarations to value IDs");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("identity coercion lowering should preserve exactly one inner diagnostic");
+    let lir = lace_ir::lower_checked_program(&checked)
+        .expect("identity coercion and its parameter operand should lower");
+    let [function] = lir.functions() else {
+        panic!("keep should lower to one function");
     };
+    let [parameter] = function.parameters() else {
+        panic!("keep should retain one parameter");
+    };
+    let [block] = function.blocks() else {
+        panic!("keep should lower to one entry block");
+    };
+    let LIRTerminator::Return(returned) = block.terminator();
 
-    assert_eq!(
-        diagnostic.message(),
-        "parameter reference cannot be lowered yet"
-    );
-    assert_eq!(
-        diagnostic.primary().message(),
-        "LIR parameter values are not implemented yet"
-    );
-    assert_eq!(
-        diagnostic.primary().span().start().offset(),
-        returned_value_start
-    );
-    assert_eq!(diagnostic.primary().span().len(), "value".len());
-    assert!(!diagnostic.message().contains("coercion"));
-    assert!(diagnostic.secondary_labels().is_empty());
-    assert!(diagnostic.notes().is_empty());
+    assert!(block.instructions().is_empty());
+    assert_eq!(returned.value(), parameter.value());
 }
 
 #[test]

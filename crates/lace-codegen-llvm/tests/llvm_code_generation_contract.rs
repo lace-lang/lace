@@ -1,9 +1,10 @@
 // # LLVM Code Generation Contract Tests
 //
-// These tests exercise the crate as a backend client sees it: LIR modules go in,
-// one target-artifact request goes in, and either the requested artifact or a
-// classified code-generation error comes out. The assertions use public
-// artifacts and error kinds instead of private lowering structure.
+// These tests exercise the crate as a backend client sees it: one program-owned
+// LIR graph goes in, one target-artifact request goes in, and either the
+// requested artifact or a classified code-generation error comes out. The
+// assertions use public artifacts and error kinds instead of private lowering
+// structure.
 
 // ## Dependencies
 //
@@ -17,10 +18,10 @@ use lace_codegen_llvm::{
 
 #[test]
 fn generates_textual_llvm_ir_for_a_returning_function() {
-    let module = lowered_module("func main() -> Int32\n{\n    return 0\n}\n");
+    let program = lowered_program("func main() -> Int32\n{\n    return 0\n}\n");
 
     let artifact = generate_target_artifact_with_llvm(
-        std::slice::from_ref(&module),
+        &program,
         Target::Host,
         TargetArtifactFormat::TextualLLVMIR,
     )
@@ -36,10 +37,10 @@ fn generates_textual_llvm_ir_for_a_returning_function() {
 
 #[test]
 fn generates_host_object_code_for_a_returning_function() {
-    let module = lowered_module("func main() -> Int32\n{\n    return 0\n}\n");
+    let program = lowered_program("func main() -> Int32\n{\n    return 0\n}\n");
 
     let artifact = generate_target_artifact_with_llvm(
-        std::slice::from_ref(&module),
+        &program,
         Target::Host,
         TargetArtifactFormat::ObjectCode,
     )
@@ -54,38 +55,47 @@ fn generates_host_object_code_for_a_returning_function() {
 
 #[test]
 fn textual_llvm_ir_preserves_lowered_function_parameters() {
-    let module = lowered_module("func ignored(value: Int32) -> Int32\n{\n    return 0\n}\n");
+    let program = lowered_program("func ignored(value: Int32) -> Int32\n{\n    return 0\n}\n");
 
-    let llvm_ir = generate_llvm_ir(&[module]).expect("parameterized function should generate");
+    let llvm_ir = generate_llvm_ir(&program).expect("parameterized function should generate");
 
     assert!(llvm_ir.contains("define i32 @ignored(i32 %value)"));
     assert!(llvm_ir.contains("ret i32 0"));
 }
 
 #[test]
-fn duplicate_llvm_symbols_are_code_generation_capability_errors() {
-    let first_module = lowered_module("func main() -> Int32\n{\n    return 0\n}\n");
-    let second_module = lowered_module("func main() -> Int32\n{\n    return 0\n}\n");
-
-    let error = generate_llvm_ir(&[first_module, second_module])
-        .expect_err("duplicate LLVM symbols should be rejected by code generation");
-
-    assert_eq!(
-        error.kind(),
-        LLVMCodeGenerationErrorKind::UnsupportedCodeGenerationCapability
+fn code_generation_uses_distinct_linkage_names_from_one_program_owner() {
+    let program = lowered_program(
+        "func select() -> Int32 { return 0 }\n\
+         func select(value: Int32) -> Int32 { return 1 }\n",
     );
-    assert_eq!(error.diagnostics().len(), 1);
-    assert_eq!(
-        error.diagnostics()[0].message(),
-        "LLVM code generator cannot create duplicate LLVM symbol `main`"
+    let [first, second] = program.functions() else {
+        panic!("the overload set should lower to two program-owned functions")
+    };
+
+    assert_eq!(first.display_name(), second.display_name());
+    assert_ne!(first.linkage_name(), second.linkage_name());
+
+    let llvm_ir = generate_llvm_ir(&program)
+        .expect("same-spelled definitions should generate through distinct linkage names");
+    assert!(
+        llvm_ir.contains(&format!("define i32 @{}()", first.linkage_name())),
+        "the first function should use its LIR linkage identity"
+    );
+    assert!(
+        llvm_ir.contains(&format!(
+            "define i32 @{}(i32 %value)",
+            second.linkage_name()
+        )),
+        "the second function should use its distinct LIR linkage identity"
     );
 }
 
 #[test]
 fn unencodable_int32_literals_are_code_generation_capability_errors() {
-    let module = lowered_module("func main() -> Int32\n{\n    return 2147483648\n}\n");
+    let program = lowered_program("func main() -> Int32\n{\n    return 2147483648\n}\n");
 
-    let error = generate_llvm_ir(&[module]).expect_err("literal should exceed Int32 range");
+    let error = generate_llvm_ir(&program).expect_err("literal should exceed Int32 range");
 
     assert_eq!(
         error.kind(),
@@ -102,9 +112,60 @@ fn unencodable_int32_literals_are_code_generation_capability_errors() {
     );
 }
 
-fn generate_llvm_ir(modules: &[lace_ir::LIRModule]) -> Result<String, LLVMCodeGenerationError> {
+#[test]
+fn direct_calls_are_structured_capability_errors_until_monomorphic_lowering() {
+    let program = lowered_program(
+        "func caller() -> Int32 { return target() }\n\
+         func target() -> Int32 { return 0 }\n",
+    );
+
+    let error = generate_llvm_ir(&program)
+        .expect_err("direct calls should stop at the current LLVM capability boundary");
+
+    assert_eq!(
+        error.kind(),
+        LLVMCodeGenerationErrorKind::UnsupportedCodeGenerationCapability
+    );
+    let [diagnostic] = error.diagnostics() else {
+        panic!("one direct call should produce one focused capability diagnostic")
+    };
+    assert_eq!(
+        diagnostic.message(),
+        "LLVM code generator cannot lower direct LIR calls yet"
+    );
+    assert_eq!(
+        diagnostic.primary().message(),
+        "direct call lowering requires the monomorphic LIR boundary"
+    );
+}
+
+#[test]
+fn returned_parameters_are_structured_capability_errors_until_value_seeding() {
+    let program = lowered_program("func forward(value: Int32) -> Int32 { return value }\n");
+
+    let error = generate_llvm_ir(&program)
+        .expect_err("parameter forwarding should not become an undefined-value panic");
+
+    assert_eq!(
+        error.kind(),
+        LLVMCodeGenerationErrorKind::UnsupportedCodeGenerationCapability
+    );
+    let [diagnostic] = error.diagnostics() else {
+        panic!("one returned parameter should produce one focused capability diagnostic")
+    };
+    assert_eq!(
+        diagnostic.message(),
+        "LLVM code generator cannot lower LIR parameter values yet"
+    );
+    assert_eq!(
+        diagnostic.primary().message(),
+        "parameter value lowering requires the monomorphic LIR boundary"
+    );
+}
+
+fn generate_llvm_ir(program: &lace_ir::LIRProgram) -> Result<String, LLVMCodeGenerationError> {
     let artifact = generate_target_artifact_with_llvm(
-        modules,
+        program,
         Target::Host,
         TargetArtifactFormat::TextualLLVMIR,
     )?;
@@ -116,7 +177,7 @@ fn generate_llvm_ir(modules: &[lace_ir::LIRModule]) -> Result<String, LLVMCodeGe
     Ok(llvm_ir)
 }
 
-fn lowered_module(text: &str) -> lace_ir::LIRModule {
+fn lowered_program(text: &str) -> lace_ir::LIRProgram {
     use lace_ir::lower_checked_program;
     use lace_literate::TokenRange;
     use lace_sema::check_module;
@@ -135,9 +196,5 @@ fn lowered_module(text: &str) -> lace_ir::LIRModule {
         .unwrap_or(TokenRange::new(0, lexed_code_block.tokens().len()));
     let syntax_module = lace_syntax::parse_module_chunk(&lexed_code_block, module_chunk).unwrap();
     let checked = check_module(&syntax_module).expect("source should check");
-    let mut lowered = lower_checked_program(&checked).expect("checked program should lower");
-
-    lowered
-        .pop()
-        .expect("a checked program with one module should lower one module")
+    lower_checked_program(&checked).expect("checked program should lower")
 }
