@@ -2,3 +2,11 @@ interface ImplicitlyConvertibleTo<Destination: Type>
 {
     func convert_implicitly(this) -> Destination
 }
+
+implement ImplicitlyConvertibleTo<Int> for Int32
+{
+    func convert_implicitly(this) -> Int
+    {
+        return __lace_widen_int32_to_int(this)
+    }
+}

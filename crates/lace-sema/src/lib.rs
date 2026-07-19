@@ -34,17 +34,19 @@ pub use conformance_resolution::{
     ConformanceResolution, ConformanceResolutionCapability, ConformanceResolutionError,
     ConformanceVisibilityContext,
 };
-pub use convertibility::{TypeConvertibilityClassification, TypeConvertibilityWitness};
+pub use convertibility::{
+    TypeConvertibilityClassification, TypeConvertibilityWitness, UserDefinedTypeConversionWitness,
+};
 pub use declarations::{
     AliasDeclContent, BuiltinTypeDeclContent, DeclBinding, DeclContent, DeclContentKind, DeclName,
     DeclOrigin, DeclRef, DeclarationIndex, DeclarationSelectionError, FunctionDeclContent,
     FunctionParameterDeclContent, FunctionRequirementDeclContent,
     FunctionRequirementParameterDeclContent, GenericDeclContent, GenericParameterDeclContent,
     ImplementationDeclContent, ImplementationKind, ImplementationMemberError, IndexedSyntax,
-    IndexedSyntaxKind, LookupCandidate, NameLookup, NamedDeclName, OverloadSet,
-    ProtocolDeclContent, ReservedInterfaceThisBinding, Scope, SourceSyntaxOrigin,
-    SubstitutionEnvironment, SubstitutionEnvironmentError, SynthesizedDeclOrigin,
-    SynthesizedDeclRole,
+    IndexedSyntaxKind, KernelIntrinsic, KernelIntrinsicDeclContent, LookupCandidate, NameLookup,
+    NamedDeclName, OverloadSet, ProtocolDeclContent, ReservedInterfaceThisBinding, Scope,
+    SourceSyntaxOrigin, SubstitutionEnvironment, SubstitutionEnvironmentError,
+    SynthesizedDeclOrigin, SynthesizedDeclRole,
 };
 pub use generic_constraints::{
     ConformanceEvidence, GenericConformanceRequirement, GenericConformanceRequirementRef,
@@ -768,10 +770,13 @@ impl HIRExpression {
 /// HIR for applying proven type convertibility to an already-checked operand.
 ///
 /// The witness is the sole record of the source and destination types. The
-/// wrapper derives its span from the operand and its result type from the
-/// witness, so later phases cannot observe contradictory duplicate metadata.
+/// wrapper records the source extent of the coercion expression and derives its
+/// result type from the witness. Implicit coercions use the operand's extent;
+/// an explicit type ascription instead retains the complete `operand as Type`
+/// extent for diagnostics in later phases.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRCoercionExpression {
+    span: Span,
     operand: HIRExpression,
     witness: TypeConvertibilityWitness,
 }
@@ -782,13 +787,51 @@ impl HIRCoercionExpression {
     /// Semantic checking is the only producer. A disagreement is therefore a
     /// compiler invariant violation rather than invalid user source.
     fn new(operand: HIRExpression, witness: TypeConvertibilityWitness) -> Self {
+        let span = operand.span();
+        Self::new_with_span(span, operand, witness)
+    }
+
+    /// Constructs coercion HIR with an explicit source extent.
+    ///
+    /// This path belongs to syntax that denotes the coercion itself, currently
+    /// type ascription. Ordinary contextual coercions continue to use
+    /// [`Self::new`] so their extent remains exactly the operand's extent.
+    fn new_with_span(
+        span: Span,
+        operand: HIRExpression,
+        witness: TypeConvertibilityWitness,
+    ) -> Self {
+        Self::assert_span_covers_operand(span, operand.span());
         assert_eq!(
             operand.checked_type(),
             witness.source_type(),
             "coercion witness source type must match the checked operand type"
         );
 
-        Self { operand, witness }
+        Self {
+            span,
+            operand,
+            witness,
+        }
+    }
+
+    /// Replaces the implicit operand extent with syntax that names a coercion.
+    fn with_explicit_span(mut self, span: Span) -> Self {
+        Self::assert_span_covers_operand(span, self.operand.span());
+        self.span = span;
+        self
+    }
+
+    fn assert_span_covers_operand(span: Span, operand_span: Span) {
+        assert_eq!(
+            span.source_id(),
+            operand_span.source_id(),
+            "a coercion and its operand must belong to the same source"
+        );
+        assert!(
+            span.start() <= operand_span.start() && span.end() >= operand_span.end(),
+            "a coercion source extent must cover its operand"
+        );
     }
 
     /// Returns the already-checked expression to which the witness applies.
@@ -801,9 +844,9 @@ impl HIRCoercionExpression {
         &self.witness
     }
 
-    /// Returns the source span covered by the operand.
+    /// Returns the source span covered by this coercion expression.
     pub fn span(&self) -> Span {
-        self.operand.span()
+        self.span
     }
 
     /// Returns the destination type proven by the witness.
@@ -1625,6 +1668,12 @@ struct SemanticChecker<'syntax> {
     protocols: ProtocolStore,
     semantic_database: SemanticDatabase,
     compile_time_terms: CompileTimeTermStore,
+    /// Compiler-bound prelude identities available to source elaboration.
+    ///
+    /// Role validation precedes implementation and function checking. Keeping
+    /// the result on the checker lets coercion use exact declaration identity
+    /// without reaching forward to the not-yet-assembled `CheckedPrelude`.
+    compiler_prelude_roles: Option<CompilerPreludeRoles>,
     indexed_aliases: Vec<IndexedAlias<'syntax>>,
     indexed_functions: Vec<IndexedFunction<'syntax>>,
     indexed_interfaces: Vec<IndexedInterface<'syntax>>,
@@ -1718,6 +1767,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             protocols,
             semantic_database: SemanticDatabase::new(),
             compile_time_terms: CompileTimeTermStore::new(),
+            compiler_prelude_roles: None,
             indexed_aliases: Vec::new(),
             indexed_functions: Vec::new(),
             indexed_interfaces: Vec::new(),
@@ -1806,6 +1856,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
         let prelude_roles = prelude
             .and_then(|prelude| self.validate_compiler_prelude_roles(prelude.module().span()));
+        self.compiler_prelude_roles = prelude_roles;
 
         for implementation_index in 0..self.indexed_implementations.len() {
             let implementation = self.indexed_implementations[implementation_index];
@@ -2402,6 +2453,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
             DeclContentKind::Alias(_) => self.query_alias_value(Some(inference_root), declaration),
             DeclContentKind::Function(_)
+            | DeclContentKind::KernelIntrinsic(_)
             | DeclContentKind::Generic(_)
             | DeclContentKind::GenericParameter(_)
             | DeclContentKind::FunctionParameter(_)
@@ -2587,8 +2639,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .begin_inference_root(
                         &self.types,
                         parent_root,
-                        InferenceRootBoundary::Declaration(
-                            query_span.expect("a callable query retains its declaration span"),
+                        query_span.map_or(
+                            InferenceRootBoundary::Synthetic,
+                            InferenceRootBoundary::Declaration,
                         ),
                     )
                     .expect("a cold callable-signature query begins one declaration root");
@@ -3189,6 +3242,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     && parameter.type_term().is_some()
             }),
             DeclContentKind::Function(_)
+            | DeclContentKind::KernelIntrinsic(_)
             | DeclContentKind::Generic(_)
             | DeclContentKind::FunctionParameter(_)
             | DeclContentKind::Protocol(_)
@@ -3350,6 +3404,18 @@ impl<'syntax> SemanticChecker<'syntax> {
     ) -> CallableSignature {
         if declaration.substitutions() != self.declarations.empty_substitutions() {
             return self.compute_specialized_callable_signature(inference_root, declaration);
+        }
+
+        if let Some(DeclContentKind::KernelIntrinsic(intrinsic)) = self
+            .declarations
+            .content(declaration.content())
+            .map(DeclContent::kind)
+        {
+            return CallableSignature {
+                parameter_types: intrinsic.parameter_types().to_vec(),
+                return_type: intrinsic.return_type(),
+                poisoned: false,
+            };
         }
 
         let indexed = self
@@ -4349,6 +4415,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     return self.types.error();
                 }
                 DeclContentKind::Function(_)
+                | DeclContentKind::KernelIntrinsic(_)
                 | DeclContentKind::Generic(_)
                 | DeclContentKind::FunctionParameter(_)
                 | DeclContentKind::Protocol(_)
@@ -4410,6 +4477,10 @@ impl<'syntax> SemanticChecker<'syntax> {
             ExpressionSyntax::Any(_) => (
                 "`any` interface types are not implemented yet",
                 "the syntax is valid, but existential interface values are not checked yet",
+            ),
+            ExpressionSyntax::TypeAscription(_) => (
+                "a type ascription cannot itself be used as a type expression",
+                "use the destination type written after `as`",
             ),
             ExpressionSyntax::InfixOperatorSequence(_) => (
                 "operator expressions in type annotations are not implemented yet",
@@ -4905,6 +4976,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::Alias(_)
             | DeclContentKind::BuiltinType(_)
             | DeclContentKind::Function(_)
+            | DeclContentKind::KernelIntrinsic(_)
             | DeclContentKind::Generic(_)
             | DeclContentKind::Protocol(_)
             | DeclContentKind::FunctionRequirement(_)
@@ -5451,7 +5523,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             | ExpressionSyntax::GenericApplication(_)
             | ExpressionSyntax::MemberAccess(_)
             | ExpressionSyntax::Some(_)
-            | ExpressionSyntax::Any(_) => {
+            | ExpressionSyntax::Any(_)
+            | ExpressionSyntax::TypeAscription(_) => {
                 self.emit_inference_diagnostic(
                     inference_root,
                     Diagnostic::new(
@@ -5534,6 +5607,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 })
             }
             DeclContentKind::Function(_)
+            | DeclContentKind::KernelIntrinsic(_)
             | DeclContentKind::Generic(_)
             | DeclContentKind::Protocol(_)
             | DeclContentKind::FunctionRequirement(_)
@@ -5809,7 +5883,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .expect("lookup candidates should refer to indexed declaration content");
 
         match content.kind() {
-            DeclContentKind::Function(_) => {}
+            DeclContentKind::Function(_) | DeclContentKind::KernelIntrinsic(_) => {}
             DeclContentKind::Alias(_)
             | DeclContentKind::Generic(_)
             | DeclContentKind::GenericParameter(_)
@@ -6077,6 +6151,12 @@ impl<'program> HIRTreeDumper<'program> {
                 "coercion true-subtype : {} -> {}",
                 format_diagnostic_display(&self.types.display(witness.subtype())),
                 format_diagnostic_display(&self.types.display(witness.supertype()))
+            )),
+            TypeConvertibilityWitness::UserDefined(witness) => self.line(format_args!(
+                "coercion user-defined : {} -> {} via {:?}",
+                format_diagnostic_display(&self.types.display(witness.source_type())),
+                format_diagnostic_display(&self.types.display(witness.destination_type())),
+                witness.requirement_implementation().implementation(),
             )),
         }
         self.indented(|dumper| dumper.dump_expression(expression.operand()));

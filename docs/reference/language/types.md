@@ -179,6 +179,13 @@ The following containment relationships are guaranteed:
 
 Containment in the other direction is not guaranteed for the platform-dependent types.
 
+The standard prelude defines a direct, lossless implicit conversion from
+`Int32` to `Int`, reflecting the guaranteed containment above. This edge is an
+operation, not a declaration that `Int32` is a true subtype of `Int`; applying
+it produces an `Int` value. No implicit conversion in the reverse direction is
+inferred. Other containment relationships likewise do not create conversion
+edges unless the standard library declares them explicitly.
+
 The default type for integer literals is `Int`.
 
 Operations on integer values panic on overflow or underflow.
@@ -884,10 +891,19 @@ that realizes it. A conversion may be used implicitly in assignments,
 arguments, returns, type ascriptions, and other contexts that check a term
 against an expected type.
 
-A single coercion may use identity and built-in subtype or conversion steps, but
-it applies at most one user-defined conversion edge. The compiler does not chain
+For source type `Source` and required type `Destination`, user-defined
+conversion lookup asks only for the exact proposition
+`Source: ImplicitlyConvertibleTo<Destination>`. A unique conformance witness
+selects the corresponding `convert_implicitly` implementation, and the
+coercion applies that implementation to the source value. Lookup does not
+search for a similarly named free function, infer a reverse edge, or substitute
+a conformance to a different specialization of the interface.
+
+A single coercion selects either identity or built-in subtype/conversion
+evidence, or one exact user-defined conversion edge. It does not compose a
+user-defined edge with a built-in subtype/conversion step, and it does not chain
 two user-defined conversions merely because `A` converts to `B` and `B` converts
-to `C`; code that needs that composition must make an intermediate conversion
+to `C`. Code that needs either composition must make an intermediate conversion
 explicit or declare a direct conversion from `A` to `C`.
 
 Visible user-declared conversion edges must form a directed acyclic graph.

@@ -17,7 +17,10 @@
 //! rejects checked HIR that has no backend-facing encoding yet.
 //! Representation-preserving coercions are different: semantic analysis has
 //! already selected their evidence, so lowering erases their HIR wrapper and
-//! preserves the operand value without rediscovering the type relation.
+//! preserves the operand value without rediscovering the type relation. A
+//! user-defined conversion instead denotes an executable call. Until LIR can
+//! represent that call, lowering diagnoses the missing capability at the
+//! coercion rather than silently erasing it.
 //!
 
 // Lowering sits between semantic analysis and backend code generation. Its
@@ -741,14 +744,28 @@ impl EntryBlockBuilder {
                 self.lower_integer_literal_expression(expression, lowerer)
             }
             HIRExpression::Coercion(expression) => {
-                // These witnesses prove representation preservation before HIR
-                // reaches this phase. Matching them exhaustively makes a future
-                // conversion kind choose its LIR representation here, while the
-                // current plans simply preserve the recursively lowered value.
+                // Identity and true-subtype witnesses prove representation
+                // preservation before HIR reaches this phase, so their wrappers
+                // erase to the recursively lowered operand. A user-defined
+                // witness instead names executable conversion evidence. It must
+                // become an explicit call once LIR supports calls; recursing into
+                // only its operand would silently change program meaning.
                 match expression.witness() {
                     TypeConvertibilityWitness::Identity(_)
                     | TypeConvertibilityWitness::TrueSubtype(_) => {
                         self.lower_expression(expression.operand(), lowerer)
+                    }
+                    TypeConvertibilityWitness::UserDefined(_) => {
+                        lowerer.diagnostics.push(Diagnostic::new(
+                            Severity::Error,
+                            "user-defined implicit conversion cannot be lowered yet",
+                            Label::new(
+                                expression.span(),
+                                "LIR conversion calls are not implemented yet",
+                            ),
+                        ));
+
+                        None
                     }
                 }
             }

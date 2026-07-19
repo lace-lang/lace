@@ -29,15 +29,21 @@ use lace_source::Span;
 use lace_syntax::ExpressionSyntax;
 
 use super::{
+    compile_time::CompileTimeNormalizer,
+    conformance_resolution::{
+        PreparedGroundConformanceResolution, PreparedGroundConformanceWitness,
+        StructuralProtocolProposition,
+    },
     overload::{DeferredCall, DeferredOverloadSet},
     solver::{
         ActiveInferenceRoot, CandidateTypeConvertibility, GroundCandidateInferenceWorld,
         InferenceDraftOwner, InferenceOrigin, InferenceTerm, RelationEnforcement,
         SolutionPreference, SolvedInferenceRoot, SolverError, TypeConvertibilityEvidence,
     },
-    BuiltinType, CheckedTypeTerm, FunctionBodyEnvironment, HIRCoercionExpression,
-    HIRErrorExpression, HIRExpression, HIRIntegerLiteralExpression, SemanticChecker,
-    TypeConvertibilityWitness,
+    BuiltinType, CheckedTypeTerm, ConformanceResolutionError, ConformanceVisibilityContext,
+    DeclRef, FunctionBodyEnvironment, HIRCoercionExpression, HIRErrorExpression, HIRExpression,
+    HIRIntegerLiteralExpression, SemanticChecker, TypeConvertibilityClassification,
+    TypeConvertibilityWitness, UserDefinedTypeConversionWitness,
 };
 
 /// Checked expression meaning retained until its inference island is solved.
@@ -176,13 +182,28 @@ impl DeferredExpression {
 pub(super) enum PreparedCoercion {
     /// Adapt an already-checked operand using durable convertibility evidence.
     Checked(TypeConvertibilityWitness),
+    /// Apply one exact language-defined conversion after committing its proof.
+    UserDefined(PreparedUserDefinedConversion),
     /// Materialize a contextual integer literal directly at this type.
     IntegerLiteral(CheckedTypeTerm),
+}
+
+/// Solver-free recipe for one exact prelude-defined conversion edge.
+///
+/// The conformance resolver has selected a unique provider, but no proposition,
+/// specialization frame, or witness has entered the append-only semantic
+/// stores. A direct coercion consumes this plan immediately; an overload
+/// candidate owns it until that candidate wins.
+pub(super) struct PreparedUserDefinedConversion {
+    source_type: CheckedTypeTerm,
+    destination_type: CheckedTypeTerm,
+    conformance: Box<PreparedGroundConformanceWitness>,
 }
 
 /// Applicability of one prechecked argument to a required parameter type.
 pub(super) enum CoercionPreparation {
     Ready(PreparedCoercion),
+    AmbiguousUserConversion { implementations: Box<[DeclRef]> },
     Refuted,
     Indeterminate,
     Poisoned,
@@ -203,7 +224,12 @@ impl<'syntax> SemanticChecker<'syntax> {
     ) -> CheckedExpressionDraft {
         let expression = self.precheck_expression(inference_root, expression, environment);
 
-        self.coerce_expression(inference_root, expression, expected_type)
+        self.coerce_expression(
+            inference_root,
+            expression,
+            expected_type,
+            ConformanceVisibilityContext::new(environment.body_scope),
+        )
     }
 
     /// Performs context-independent work and preserves contextual syntax.
@@ -302,6 +328,26 @@ impl<'syntax> SemanticChecker<'syntax> {
                     self.types.error(),
                 )))
             }
+            ExpressionSyntax::TypeAscription(ascription) => {
+                let destination_type = self.resolve_rigid_type_expression(
+                    inference_root,
+                    ascription.type_expression(),
+                    environment.body_scope,
+                    environment.generic_parameters,
+                );
+                let operand =
+                    self.precheck_expression(inference_root, ascription.operand(), environment);
+                let checked = self.coerce_expression(
+                    inference_root,
+                    operand,
+                    destination_type,
+                    ConformanceVisibilityContext::new(environment.body_scope),
+                );
+                let checked = checked.into_subexpression(self, inference_root);
+                PrecheckedExpression::Checked(
+                    self.record_explicit_ascription_span(checked, ascription.span()),
+                )
+            }
             ExpressionSyntax::InfixOperatorSequence(_) => {
                 self.emit_inference_diagnostic(
                     inference_root,
@@ -334,6 +380,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         inference_root: &ActiveInferenceRoot,
         expression: PrecheckedExpression,
         expected_type: CheckedTypeTerm,
+        visibility: ConformanceVisibilityContext,
     ) -> CheckedExpressionDraft {
         let owner = self
             .solver
@@ -384,17 +431,66 @@ impl<'syntax> SemanticChecker<'syntax> {
                 })
             })
             .expect("checked coercion endpoints belong to this semantic program");
+        let preparation = self.prepare_user_defined_fallback(
+            Some(inference_root),
+            visibility,
+            &expression,
+            expected_type,
+            preparation,
+        );
 
         match preparation {
             CoercionPreparation::Ready(plan) => {
                 self.apply_prepared_coercion(inference_root, expression, plan)
             }
+            CoercionPreparation::AmbiguousUserConversion { implementations } => self
+                .diagnose_ambiguous_user_conversion(
+                    inference_root,
+                    expression,
+                    expected_type,
+                    &implementations,
+                ),
             CoercionPreparation::Poisoned => CheckedExpressionDraft::durable(
                 owner,
                 HIRExpression::Error(HIRErrorExpression::new(expression.span(), expected_type)),
             ),
             CoercionPreparation::Refuted | CoercionPreparation::Indeterminate => {
                 self.diagnose_failed_coercion(inference_root, expression, expected_type)
+            }
+        }
+    }
+
+    /// Retains syntax that explicitly denotes a coercion in the checked HIR.
+    ///
+    /// Checked coercions already have the needed semantic witness, so only
+    /// their source extent changes. Contextual literal materialization has no
+    /// wrapper of its own; an identity witness supplies one without changing
+    /// the resulting value or type. Error recovery likewise keeps its poisoned
+    /// type while covering the complete ascription for downstream consumers.
+    fn record_explicit_ascription_span(
+        &self,
+        expression: HIRExpression,
+        span: Span,
+    ) -> HIRExpression {
+        match expression {
+            HIRExpression::Coercion(coercion) => {
+                HIRExpression::Coercion(Box::new((*coercion).with_explicit_span(span)))
+            }
+            HIRExpression::Error(expression) => {
+                HIRExpression::Error(HIRErrorExpression::new(span, expression.checked_type()))
+            }
+            expression => {
+                let checked_type = expression.checked_type();
+                let TypeConvertibilityClassification::Convertible(witness) = self
+                    .types
+                    .classify_type_convertibility(checked_type, checked_type)
+                    .expect("an ascription result belongs to the active semantic program")
+                else {
+                    unreachable!("every valid checked type is identical to itself")
+                };
+                HIRExpression::Coercion(Box::new(HIRCoercionExpression::new_with_span(
+                    span, expression, witness,
+                )))
             }
         }
     }
@@ -448,14 +544,24 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     /// Tests one candidate argument without diagnostics or parent mutation.
     pub(super) fn prepare_candidate_coercion(
-        &self,
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
         candidate: &GroundCandidateInferenceWorld,
         expression: &PrecheckedExpression,
         expected_type: CheckedTypeTerm,
+        visibility: ConformanceVisibilityContext,
     ) -> Result<CoercionPreparation, SolverError> {
-        self.prepare_coercion_with(expression, expected_type, |source, destination| {
-            candidate.prepare_checked_type_convertibility(&self.types, source, destination)
-        })
+        let preparation =
+            self.prepare_coercion_with(expression, expected_type, |source, destination| {
+                candidate.prepare_checked_type_convertibility(&self.types, source, destination)
+            })?;
+        Ok(self.prepare_user_defined_fallback(
+            Some(inference_root),
+            visibility,
+            expression,
+            expected_type,
+            preparation,
+        ))
     }
 
     /// Prepares a ground type-to-type coercion inside one candidate world.
@@ -464,25 +570,141 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// the same four-way applicability contract and produces the same durable
     /// witness plan as a checked argument.
     pub(super) fn prepare_candidate_checked_type_coercion(
-        &self,
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
         candidate: &GroundCandidateInferenceWorld,
         source_type: CheckedTypeTerm,
         expected_type: CheckedTypeTerm,
+        visibility: ConformanceVisibilityContext,
     ) -> Result<CoercionPreparation, SolverError> {
-        Ok(
-            match candidate.prepare_checked_type_convertibility(
-                &self.types,
+        let preparation = match candidate.prepare_checked_type_convertibility(
+            &self.types,
+            source_type,
+            expected_type,
+        )? {
+            CandidateTypeConvertibility::Proven(witness) => {
+                CoercionPreparation::Ready(PreparedCoercion::Checked(witness))
+            }
+            CandidateTypeConvertibility::Refuted => CoercionPreparation::Refuted,
+            CandidateTypeConvertibility::Indeterminate => CoercionPreparation::Indeterminate,
+            CandidateTypeConvertibility::Poisoned => CoercionPreparation::Poisoned,
+        };
+        Ok(if matches!(preparation, CoercionPreparation::Refuted) {
+            self.prepare_user_defined_checked_types(
+                Some(inference_root),
+                visibility,
                 source_type,
                 expected_type,
-            )? {
-                CandidateTypeConvertibility::Proven(witness) => {
-                    CoercionPreparation::Ready(PreparedCoercion::Checked(witness))
-                }
-                CandidateTypeConvertibility::Refuted => CoercionPreparation::Refuted,
-                CandidateTypeConvertibility::Indeterminate => CoercionPreparation::Indeterminate,
-                CandidateTypeConvertibility::Poisoned => CoercionPreparation::Poisoned,
-            },
+            )
+        } else {
+            preparation
+        })
+    }
+
+    /// Extends a definite built-in refutation with one exact prelude query.
+    fn prepare_user_defined_fallback(
+        &mut self,
+        parent_root: Option<&ActiveInferenceRoot>,
+        visibility: ConformanceVisibilityContext,
+        expression: &PrecheckedExpression,
+        expected_type: CheckedTypeTerm,
+        preparation: CoercionPreparation,
+    ) -> CoercionPreparation {
+        if !matches!(preparation, CoercionPreparation::Refuted) {
+            return preparation;
+        }
+        let PrecheckedExpression::Checked(expression) = expression else {
+            return preparation;
+        };
+
+        self.prepare_user_defined_checked_types(
+            parent_root,
+            visibility,
+            expression.checked_type(),
+            expected_type,
         )
+    }
+
+    /// Probes only `Source: ImplicitlyConvertibleTo<Destination>`.
+    ///
+    /// Normalization and conformance preparation are allocation-free with
+    /// respect to durable propositions and witnesses. The returned unique plan
+    /// can therefore cross an overload-candidate boundary safely.
+    fn prepare_user_defined_checked_types(
+        &mut self,
+        parent_root: Option<&ActiveInferenceRoot>,
+        visibility: ConformanceVisibilityContext,
+        source_type: CheckedTypeTerm,
+        destination_type: CheckedTypeTerm,
+    ) -> CoercionPreparation {
+        let Some(roles) = self.compiler_prelude_roles else {
+            return CoercionPreparation::Refuted;
+        };
+        for argument in [source_type, destination_type] {
+            let Ok(classifier) = self.types.most_specific_type_of(argument) else {
+                return CoercionPreparation::Indeterminate;
+            };
+            if self.types.is_error(classifier) {
+                return CoercionPreparation::Poisoned;
+            }
+            if !self.types.is_builtin(classifier, BuiltinType::Type) {
+                // `ImplicitlyConvertibleTo` currently quantifies over `Type`.
+                // Conversion probing must therefore refute (rather than form)
+                // an ill-kinded proposition for higher-meta-level values such
+                // as `Type` itself.
+                return CoercionPreparation::Refuted;
+            }
+        }
+        let conversion_role = roles.implicit_conversion();
+        let normalized_arguments = {
+            let normalizer = CompileTimeNormalizer::new(
+                &self.types,
+                &self.declarations,
+                &self.protocols,
+                &self.semantic_database,
+                &self.compile_time_terms,
+            );
+            let environment = normalizer.empty_environment();
+            let source = normalizer.normalize(source_type.as_compile_time_term(), &environment);
+            let destination =
+                normalizer.normalize(destination_type.as_compile_time_term(), &environment);
+            match (source, destination) {
+                (Ok(source), Ok(destination)) => [source, destination],
+                (Err(_), _) | (_, Err(_)) => return CoercionPreparation::Indeterminate,
+            }
+        };
+        if normalized_arguments
+            .iter()
+            .any(|argument| matches!(argument, super::CompileTimeNormalForm::Poisoned { .. }))
+        {
+            return CoercionPreparation::Poisoned;
+        }
+        let proposition =
+            StructuralProtocolProposition::new(conversion_role.constructor(), normalized_arguments);
+
+        match self.prepare_structural_conformance_resolution(parent_root, visibility, proposition) {
+            Ok(PreparedGroundConformanceResolution::Unique(conformance)) => {
+                CoercionPreparation::Ready(PreparedCoercion::UserDefined(
+                    PreparedUserDefinedConversion {
+                        source_type,
+                        destination_type,
+                        conformance,
+                    },
+                ))
+            }
+            Ok(PreparedGroundConformanceResolution::Unsatisfied) => CoercionPreparation::Refuted,
+            Ok(PreparedGroundConformanceResolution::Ambiguous { implementations }) => {
+                CoercionPreparation::AmbiguousUserConversion { implementations }
+            }
+            Err(ConformanceResolutionError::PoisonedPrerequisite) => CoercionPreparation::Poisoned,
+            Err(
+                ConformanceResolutionError::UnsupportedCapability { .. }
+                | ConformanceResolutionError::IndeterminateCandidate { .. },
+            ) => CoercionPreparation::Indeterminate,
+            Err(error) => panic!(
+                "checked implicit-conversion lookup formed an invalid conformance request: {error}"
+            ),
+        }
     }
 
     fn prepare_coercion_with(
@@ -547,6 +769,45 @@ impl<'syntax> SemanticChecker<'syntax> {
                 apply_type_convertibility_witness(expression, witness)
             }
             (
+                PrecheckedExpression::Checked(expression),
+                PreparedCoercion::UserDefined(prepared),
+            ) => {
+                assert_eq!(expression.checked_type(), prepared.source_type);
+                let conformance = self.commit_prepared_ground_conformance(*prepared.conformance);
+                let role = self
+                    .compiler_prelude_roles
+                    .expect("a prepared user conversion retains validated prelude roles")
+                    .implicit_conversion();
+                let conformance_data = self
+                    .protocols
+                    .witness(conformance)
+                    .expect("a committed conversion witness immediately resolves");
+                let mut matching = conformance_data
+                    .requirement_implementations()
+                    .iter()
+                    .copied()
+                    .filter(|mapping| {
+                        mapping.requirement().content() == role.conversion_requirement().content()
+                    });
+                let requirement = matching
+                    .next()
+                    .expect("the validated conversion conformance implements its role requirement");
+                assert!(
+                    matching.next().is_none(),
+                    "one conformance cannot implement the conversion requirement twice"
+                );
+                let witness = UserDefinedTypeConversionWitness::new(
+                    prepared.source_type,
+                    prepared.destination_type,
+                    conformance,
+                    requirement,
+                );
+                apply_type_convertibility_witness(
+                    expression,
+                    TypeConvertibilityWitness::UserDefined(Box::new(witness)),
+                )
+            }
+            (
                 PrecheckedExpression::Deferred(DeferredExpression::Integer { span, text }),
                 PreparedCoercion::IntegerLiteral(checked_type),
             ) => HIRExpression::IntegerLiteral(HIRIntegerLiteralExpression {
@@ -557,6 +818,59 @@ impl<'syntax> SemanticChecker<'syntax> {
             _ => unreachable!("a prepared coercion is applied to the expression that produced it"),
         };
         CheckedExpressionDraft::durable(owner, expression)
+    }
+
+    fn diagnose_ambiguous_user_conversion(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        expression: PrecheckedExpression,
+        expected_type: CheckedTypeTerm,
+        implementations: &[DeclRef],
+    ) -> CheckedExpressionDraft {
+        let span = expression.span();
+        let source_type = match &expression {
+            PrecheckedExpression::Checked(expression) => expression.checked_type(),
+            _ => unreachable!(
+                "only a checked ground expression can have ambiguous conversion evidence"
+            ),
+        };
+        let source_display = format_diagnostic_display(&self.types.display(source_type));
+        let destination_display = format_diagnostic_display(&self.types.display(expected_type));
+        let mut diagnostic = Diagnostic::new(
+            Severity::Error,
+            format!(
+                "implicit conversion from `{source_display}` to `{destination_display}` is ambiguous"
+            ),
+            Label::new(
+                span,
+                format!(
+                    "more than one visible conformance proves `{source_display}: ImplicitlyConvertibleTo<{destination_display}>`"
+                ),
+            ),
+        );
+        for implementation in implementations {
+            let binding = self
+                .declarations
+                .content(implementation.content())
+                .map(|content| content.binding());
+            if let Some(implementation_span) =
+                binding.and_then(|binding| self.declarations.diagnostic_span_for_binding(binding))
+            {
+                diagnostic = diagnostic.with_secondary_label(Label::new(
+                    implementation_span,
+                    "this conformance supplies the same direct conversion",
+                ));
+            }
+        }
+        self.emit_inference_diagnostic(inference_root, diagnostic);
+        let owner = self
+            .solver
+            .draft_owner(inference_root)
+            .expect("ambiguous coercion recovery belongs to the active root");
+        CheckedExpressionDraft::durable(
+            owner,
+            HIRExpression::Error(HIRErrorExpression::new(span, expected_type)),
+        )
     }
 
     fn diagnose_failed_coercion(
@@ -834,11 +1148,13 @@ mod tests {
         let span = test_span("missing");
         let poisoned = HIRExpression::Error(HIRErrorExpression::new(span, checker.types.error()));
         let expected_type = checker.types.int32();
+        let visibility = ConformanceVisibilityContext::new(checker.declarations.module_scope());
         let root = begin_test_root(&mut checker);
         let draft = checker.coerce_expression(
             &root,
             PrecheckedExpression::Checked(poisoned),
             expected_type,
+            visibility,
         );
         let recovered = finish_test_expression(&mut checker, root, draft);
 

@@ -358,6 +358,9 @@ impl ProvenRelationRanking for TypeConvertibilityEvidence {
             Self::Ground(TypeConvertibilityWitness::TrueSubtype(_)) => {
                 RelationRankingClassification::TrueSubtypeConvertibility
             }
+            Self::Ground(TypeConvertibilityWitness::UserDefined(_)) => {
+                unreachable!("user-defined conversion evidence never enters solver relations")
+            }
         }
     }
 }

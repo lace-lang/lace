@@ -325,6 +325,14 @@ call must supply omitted parameters from default arguments. An expected result
 type may eliminate or distinguish candidates when the surrounding expression
 provides one.
 
+At one argument or result site, identity evidence is better than a proper,
+representation-preserving true-subtype conversion or a compiler-defined
+built-in conversion, and either of those is better than a user-defined
+conversion. Equivalent evidence has equal quality. This ordering is applied
+per site; it is not summed across a call. Thus a candidate that uses identity
+for one argument and a user conversion for another does not automatically beat
+one with those qualities reversed.
+
 When every other comparison is tied, a candidate that avoids a default another
 candidate needs is the better match. No single advantage is sufficient if that
 candidate is worse by another applicable comparison. If each candidate is
@@ -337,8 +345,9 @@ Generic inference and conformance selection obey the same candidate boundary.
 Each overload candidate infers its compile-time arguments, instantiates its
 requirements, and tests the required witnesses in isolated inference state.
 Only the selected candidate contributes constraints or publishes concrete
-conformance evidence. Consequently a rejected candidate cannot change the
-meaning or specialization identity of the winning call.
+conformance or conversion evidence. Consequently a rejected candidate cannot
+change the meaning, specialization identity, or conversion-witness inventory
+of the winning call.
 
 ### Parameter-Passing Modes
 
@@ -648,6 +657,11 @@ Arms that use predicates the compiler cannot reason about for exhaustiveness (su
 ### As Expressions (Type Ascription)
 
 The `as` operator is a *type ascription*: the expression `x as T` checks `x` against the type `T`, and the resulting expression has type `T`.
+
+Type ascription has lower precedence than user-defined symbolic infix
+operators: `a + b as T` ascribes the result of `a + b`. It is
+non-associative, so `value as T as U` is an error; separate conversions must be
+written as separate, explicitly grouped expressions or statements.
 
 ```
 let value = 42 as Int64

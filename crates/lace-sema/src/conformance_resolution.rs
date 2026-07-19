@@ -264,19 +264,27 @@ impl SemanticChecker<'_> {
         }
     }
 
-    /// Demands visible declaration facts, then prepares one structural ground request.
+    /// Demands the declaration facts shared by structural conformance requests.
     ///
-    /// Query evaluation happens before the resolver creates its private root or
-    /// forks any candidate worlds. The resulting read phase therefore sees a
-    /// declaration-order-independent snapshot and cannot discover a missing
-    /// fact midway through speculative matching.
-    pub(super) fn prepare_structural_conformance_resolution(
+    /// Visibility and the nominal constructor determine the complete fact set;
+    /// a particular source/destination argument tuple does not. Overload
+    /// resolution can therefore call this operation once before it forks any
+    /// candidate world. Direct coercion uses the composed preparation operation
+    /// below, preserving the same demand-before-probe ordering without needing
+    /// a separate caller protocol.
+    ///
+    /// Repeated demands are deliberately cheap and inert. The memoized query
+    /// runtime still records the current semantic owner's dependency, but it
+    /// does not re-enter a provider or publish another fact. Candidate-local
+    /// preparation after an overload preflight therefore cannot mutate the
+    /// shared semantic database or append declaration-level propositions,
+    /// while a direct coercion retains its complete query dependency graph.
+    pub(super) fn demand_structural_conformance_facts(
         &mut self,
         parent_root: Option<&ActiveInferenceRoot>,
         visibility: ConformanceVisibilityContext,
-        proposition: StructuralProtocolProposition,
-    ) -> Result<PreparedGroundConformanceResolution, ConformanceResolutionError> {
-        let constructor = proposition.constructor();
+        constructor: ProtocolConstructorID,
+    ) -> Result<(), ConformanceResolutionError> {
         let declarations = self
             .conformance_resolution_context()
             .visible_conformance_declarations(visibility)?;
@@ -304,12 +312,47 @@ impl SemanticChecker<'_> {
             self.query_conformance_template(parent_root, declaration);
         }
 
+        Ok(())
+    }
+
+    /// Prepares one structural request from already-demanded immutable facts.
+    ///
+    /// The conformance matcher creates its own ephemeral solver root and child
+    /// worlds, while this checker-facing boundary borrows every semantic store
+    /// immutably. It can therefore run inside an enclosing overload candidate
+    /// without publishing queries, propositions, substitutions, or witnesses.
+    fn prepare_structural_conformance_resolution_from_demanded_facts(
+        &self,
+        visibility: ConformanceVisibilityContext,
+        proposition: StructuralProtocolProposition,
+    ) -> Result<PreparedGroundConformanceResolution, ConformanceResolutionError> {
         self.conformance_resolution_context()
             .prepare_structural_conformance_resolution(
                 &self.compile_time_terms,
                 visibility,
                 proposition,
             )
+    }
+
+    /// Demands visible declaration facts, then prepares one structural request.
+    ///
+    /// This composed entry point serves direct coercions and other
+    /// non-speculative clients. Overload resolution separately preflights the
+    /// same constructor and visibility before opening any candidate world;
+    /// repeated demand here then takes the inert memoized path above.
+    pub(super) fn prepare_structural_conformance_resolution(
+        &mut self,
+        parent_root: Option<&ActiveInferenceRoot>,
+        visibility: ConformanceVisibilityContext,
+        proposition: StructuralProtocolProposition,
+    ) -> Result<PreparedGroundConformanceResolution, ConformanceResolutionError> {
+        self.demand_structural_conformance_facts(
+            parent_root,
+            visibility,
+            proposition.constructor(),
+        )?;
+
+        self.prepare_structural_conformance_resolution_from_demanded_facts(visibility, proposition)
     }
 
     /// Commits one unique checker-owned recipe after its enclosing choice wins.
@@ -3341,6 +3384,99 @@ mod tests {
             "selected commitment publishes the requested ground proposition",
         );
         assert_eq!(checker.protocols.witness_count(), witnesses_before + 1);
+    }
+
+    #[test]
+    fn preflight_makes_ordered_and_rejected_structural_probes_inventory_inert() {
+        let mut sources = SourceManager::new();
+        let source_id = sources.add_source(
+            "cold-conversion-preflight-test.lace",
+            "implement ConvertsTo<Int> for Int32 {}\n\
+             implement ConvertsTo<Int32> for Int {}\n\
+             interface ConvertsTo<Destination: Type> {}\n",
+        );
+        let source = sources.source(source_id).expect("test source should exist");
+        let span = source
+            .span(BytePosition::new(0), source.text().end_position())
+            .expect("test source should form one span");
+        let lexed = lace_lex::lex_code_block(source, span).expect("test source should lex");
+        let chunks = lace_literate::chunk_code_block(&lexed);
+        let module_chunk = chunks
+            .module_chunk()
+            .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
+        let module = lace_syntax::parse_module_chunk(&lexed, module_chunk)
+            .expect("test source should parse");
+        let mut checker = SemanticChecker::new(&[], &[]);
+        checker.index_declarations(0, 0, module.declarations());
+
+        let constructor = checker.indexed_interfaces[0].constructor;
+        let implementations = checker
+            .indexed_implementations
+            .iter()
+            .map(|implementation| {
+                checker
+                    .declarations
+                    .reference_to_content(implementation.exposed_content)
+            })
+            .collect::<Vec<_>>();
+        let visibility = ConformanceVisibilityContext::new(checker.declarations.module_scope());
+        assert!(checker
+            .semantic_database
+            .record(SemanticQuery::ProtocolSignature(constructor))
+            .is_none());
+        for implementation in &implementations {
+            assert!(checker
+                .semantic_database
+                .record(SemanticQuery::ImplementationSignature(*implementation))
+                .is_none());
+            assert!(checker
+                .semantic_database
+                .record(SemanticQuery::ConformanceTemplate(*implementation))
+                .is_none());
+        }
+
+        checker
+            .demand_structural_conformance_facts(None, visibility, constructor)
+            .expect("the cold preflight should demand every visible conversion-provider fact");
+        let semantic_snapshot = checker.semantic_database.clone();
+        let proposition_count = checker.protocols.proposition_count();
+        let witness_count = checker.protocols.witness_count();
+        let int32 = checker.types.int32().type_id();
+        let int = checker.types.int().type_id();
+        let unit = checker.types.unit().type_id();
+        let request = |source, destination| {
+            StructuralProtocolProposition::new(
+                constructor,
+                [
+                    CompileTimeNormalForm::Concrete(ConcreteValue::type_value(source)),
+                    CompileTimeNormalForm::Concrete(ConcreteValue::type_value(destination)),
+                ],
+            )
+        };
+
+        for (proposition, expect_unique) in [
+            (request(int32, int), true),
+            (request(unit, int), false),
+            (request(int, int32), true),
+        ] {
+            let prepared = checker
+                .prepare_structural_conformance_resolution_from_demanded_facts(
+                    visibility,
+                    proposition,
+                )
+                .expect("a preflighted structural request should remain decidable");
+            assert_eq!(
+                matches!(prepared, PreparedGroundConformanceResolution::Unique(_)),
+                expect_unique,
+                "moving the viable provider before or after a rejected candidate must preserve the answer",
+            );
+            assert_eq!(
+                checker.semantic_database, semantic_snapshot,
+                "candidate order and rejection must not demand shared semantic facts",
+            );
+            assert_eq!(checker.protocols.proposition_count(), proposition_count);
+            assert_eq!(checker.protocols.witness_count(), witness_count);
+        }
     }
 
     #[test]

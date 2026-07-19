@@ -1174,6 +1174,8 @@ pub enum ExpressionSyntax {
     Some(Box<SomeExpressionSyntax>),
     /// A contextual `any` prefix whose operand is a complete postfix expression.
     Any(Box<AnyExpressionSyntax>),
+    /// A contextual type ascription with language-defined precedence.
+    TypeAscription(Box<TypeAscriptionExpressionSyntax>),
     /// An unresolved, flat sequence of infix operators and their operands.
     InfixOperatorSequence(Box<InfixOperatorSequenceExpressionSyntax>),
 }
@@ -1191,6 +1193,7 @@ impl ExpressionSyntax {
             ExpressionSyntax::MemberAccess(expression) => expression.span(),
             ExpressionSyntax::Some(expression) => expression.span(),
             ExpressionSyntax::Any(expression) => expression.span(),
+            ExpressionSyntax::TypeAscription(expression) => expression.span(),
             ExpressionSyntax::InfixOperatorSequence(expression) => expression.span(),
         }
     }
@@ -1252,6 +1255,44 @@ impl AnyExpressionSyntax {
     /// Returns the complete postfix operand owned by the prefix.
     pub fn operand(&self) -> &ExpressionSyntax {
         &self.operand
+    }
+}
+
+/// Concrete syntax for the contextual type ascription `operand as Type`.
+///
+/// Symbolic operators remain a flat, unresolved sequence because their
+/// declarations determine precedence.  The language instead fixes `as` below
+/// that sequence and makes it non-associative, so this dedicated node owns one
+/// complete infix operand and one postfix destination expression.  Semantic
+/// checking, rather than parsing, decides whether the destination denotes a
+/// type and whether the operand can be converted to it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TypeAscriptionExpressionSyntax {
+    span: Span,
+    operand: ExpressionSyntax,
+    as_token: SyntaxToken,
+    type_expression: ExpressionSyntax,
+}
+
+impl TypeAscriptionExpressionSyntax {
+    /// Returns the source span from the operand through the destination type.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the complete unresolved-infix expression being ascribed.
+    pub fn operand(&self) -> &ExpressionSyntax {
+        &self.operand
+    }
+
+    /// Returns the contextual `as` token.
+    pub fn as_token(&self) -> &SyntaxToken {
+        &self.as_token
+    }
+
+    /// Returns the postfix expression written as the destination type.
+    pub fn type_expression(&self) -> &ExpressionSyntax {
+        &self.type_expression
     }
 }
 
@@ -2421,11 +2462,54 @@ impl<'code> Parser<'code> {
     }
 
     fn parse_expression(&mut self) -> Result<ExpressionSyntax, ParseError> {
-        self.parse_infix_operator_sequence(ExpressionBoundary::Ordinary)
+        self.parse_type_ascription(ExpressionBoundary::Ordinary)
     }
 
     fn parse_expression_before_closing_angle(&mut self) -> Result<ExpressionSyntax, ParseError> {
-        self.parse_infix_operator_sequence(ExpressionBoundary::ClosingAngle)
+        self.parse_type_ascription(ExpressionBoundary::ClosingAngle)
+    }
+
+    /// Parses the one language-defined infix form above symbolic operators.
+    ///
+    /// The left side first collects its complete unresolved symbolic sequence.
+    /// The destination remains postfix syntax so a specialization such as
+    /// `Wrapper<Int>` stays intact without allowing another low-precedence
+    /// operation to associate through this non-associative boundary.
+    fn parse_type_ascription(
+        &mut self,
+        boundary: ExpressionBoundary,
+    ) -> Result<ExpressionSyntax, ParseError> {
+        let operand = self.parse_infix_operator_sequence(boundary)?;
+        if !self.current_token_is_contextual_identifier("as") {
+            return Ok(operand);
+        }
+
+        let as_token = self.consume_current_token()?;
+        if !self.current_token_can_start_primary_expression() {
+            return Err(self.error_at_span(
+                as_token.span(),
+                "expected a type expression after `as`",
+                "this ascription has no destination type",
+            ));
+        }
+
+        let type_expression = self.parse_postfix_expression()?;
+        if self.current_token_is_contextual_identifier("as") {
+            return Err(self.error_at_current(
+                "chained type ascriptions are not allowed",
+                "a second `as` cannot follow a type ascription",
+            ));
+        }
+
+        let span = span_between(operand.span(), type_expression.span());
+        Ok(ExpressionSyntax::TypeAscription(Box::new(
+            TypeAscriptionExpressionSyntax {
+                span,
+                operand,
+                as_token,
+                type_expression,
+            },
+        )))
     }
 
     /// Parses the postfix operands of one unresolved infix sequence.

@@ -259,6 +259,7 @@ impl ConversionSite {
 enum ConversionQuality {
     Identity,
     ProperTrueSubtype,
+    UserDefined,
     ContextualMaterialization,
     /// Positive evidence whose final ground witness is not yet known.
     ///
@@ -287,22 +288,29 @@ impl ConversionQuality {
             PreparedCoercion::Checked(TypeConvertibilityWitness::TrueSubtype(_)) => {
                 Self::ProperTrueSubtype
             }
+            PreparedCoercion::Checked(TypeConvertibilityWitness::UserDefined(_))
+            | PreparedCoercion::UserDefined(_) => Self::UserDefined,
             PreparedCoercion::IntegerLiteral(_) => Self::ContextualMaterialization,
         }
     }
 
     fn compare(self, other: Self) -> CriterionOrdering {
-        use ConversionQuality::{ContextualMaterialization, Deferred, Identity, ProperTrueSubtype};
+        use ConversionQuality::{
+            ContextualMaterialization, Deferred, Identity, ProperTrueSubtype, UserDefined,
+        };
 
         match (self, other) {
             (Deferred, _) | (_, Deferred) => CriterionOrdering::Unordered,
             (Identity, ProperTrueSubtype) => CriterionOrdering::Better,
             (ProperTrueSubtype, Identity) => CriterionOrdering::Worse,
+            (Identity | ProperTrueSubtype, UserDefined) => CriterionOrdering::Better,
+            (UserDefined, Identity | ProperTrueSubtype) => CriterionOrdering::Worse,
             (Identity, Identity)
             | (ProperTrueSubtype, ProperTrueSubtype)
+            | (UserDefined, UserDefined)
             | (ContextualMaterialization, ContextualMaterialization) => CriterionOrdering::Equal,
-            (ContextualMaterialization, Identity | ProperTrueSubtype)
-            | (Identity | ProperTrueSubtype, ContextualMaterialization) => {
+            (ContextualMaterialization, Identity | ProperTrueSubtype | UserDefined)
+            | (Identity | ProperTrueSubtype | UserDefined, ContextualMaterialization) => {
                 CriterionOrdering::Unordered
             }
         }
@@ -312,6 +320,7 @@ impl ConversionQuality {
         match self {
             Self::Identity => "identity",
             Self::ProperTrueSubtype => "proper true-subtype conversion",
+            Self::UserDefined => "user-defined conversion",
             Self::ContextualMaterialization => "contextual materialization",
             Self::Deferred => "deferred evidence",
         }
@@ -432,6 +441,7 @@ enum PreparedConformanceArgument {
 #[derive(Clone, Copy)]
 struct CandidateCallContext<'call> {
     inference_root: &'call ActiveInferenceRoot,
+    call_span: Span,
     explicit_generic_arguments: Option<&'call DeferredExplicitGenericArguments>,
     arguments: &'call [PrecheckedExpression],
     expected_result: Option<CheckedTypeTerm>,
@@ -481,6 +491,14 @@ struct CandidateRejection {
     reason: CandidateRejectionReason,
 }
 
+struct AmbiguousUserConversionRejection {
+    site: ConversionSite,
+    span: Span,
+    source: CheckedTypeTerm,
+    destination: CheckedTypeTerm,
+    implementations: Box<[DeclRef]>,
+}
+
 enum CandidateRejectionReason {
     WrongArity {
         expected: usize,
@@ -495,6 +513,7 @@ enum CandidateRejectionReason {
         actual: super::CheckedTypeTerm,
         expected: super::CheckedTypeTerm,
     },
+    AmbiguousUserConversion(Box<AmbiguousUserConversionRejection>),
     ExplicitGenericArgumentsOnNonGeneric {
         application_span: Span,
     },
@@ -540,15 +559,31 @@ impl<'syntax> SemanticChecker<'syntax> {
         } = call;
 
         // Semantic queries are declaration-owned, not candidate-owned. Demand
-        // all immutable shapes before forking so every candidate transaction is
-        // based on the exact same root revision.
+        // all immutable callable and conversion-provider shapes before forking
+        // so every candidate transaction is based on the exact same root
+        // revision. Conversion applicability varies with each candidate's
+        // ground endpoint types, but its visible provider inventory depends
+        // only on this call's lexical scope and the compiler-known prelude
+        // constructor.
         let shapes = callee
             .candidates()
             .iter()
             .map(|candidate| self.overload_candidate_shape(inference_root, *candidate))
             .collect::<Vec<_>>();
+        if let Some(roles) = self.compiler_prelude_roles {
+            let conversion_constructor = roles.implicit_conversion().constructor();
+            self.demand_structural_conformance_facts(
+                Some(inference_root),
+                visibility,
+                conversion_constructor,
+            )
+            .unwrap_or_else(|error| {
+                panic!("an overload call formed an invalid implicit-conversion preflight: {error}")
+            });
+        }
         let candidate_context = CandidateCallContext {
             inference_root,
+            call_span: span,
             explicit_generic_arguments: explicit_generic_arguments.as_ref(),
             arguments: &arguments,
             expected_result,
@@ -590,6 +625,15 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .pop()
                 .expect("one viable candidate remains after cardinality checking"),
             0 => {
+                if let [CandidateRejection {
+                    reason: reason @ CandidateRejectionReason::AmbiguousUserConversion(_),
+                    ..
+                }] = rejected.as_slice()
+                {
+                    self.diagnose_ambiguous_candidate_conversion(inference_root, reason);
+                    self.recover_deferred_argument_questions(inference_root, &arguments);
+                    return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
+                }
                 if callee.candidates().len() == 1 {
                     if let (
                         [CandidateRejection {
@@ -665,7 +709,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .content(declaration.content())
             .expect("lookup candidates resolve in the declaration index");
         match content.kind() {
-            DeclContentKind::Function(_) => {
+            DeclContentKind::Function(_) | DeclContentKind::KernelIntrinsic(_) => {
                 let signature = self.query_callable_signature(Some(inference_root), declaration);
                 if signature.contains_error() {
                     CandidateShape::Poisoned { declaration }
@@ -719,6 +763,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     ) -> CandidateDisposition {
         let CandidateCallContext {
             inference_root,
+            call_span,
             explicit_generic_arguments,
             arguments,
             expected_result,
@@ -988,7 +1033,13 @@ impl<'syntax> SemanticChecker<'syntax> {
             .enumerate()
         {
             let preparation = self
-                .prepare_candidate_coercion(&candidate, argument, parameter_type)
+                .prepare_candidate_coercion(
+                    inference_root,
+                    &candidate,
+                    argument,
+                    parameter_type,
+                    visibility,
+                )
                 .expect("candidate endpoints belong to this semantic program");
             match preparation {
                 CoercionPreparation::Ready(plan) => {
@@ -997,6 +1048,27 @@ impl<'syntax> SemanticChecker<'syntax> {
                         ConversionQuality::from_prepared_coercion(&plan),
                     ));
                     plans.push(plan);
+                }
+                CoercionPreparation::AmbiguousUserConversion { implementations } => {
+                    let source = match argument {
+                        PrecheckedExpression::Checked(expression) => expression.checked_type(),
+                        PrecheckedExpression::Deferred(_) => unreachable!(
+                            "ambiguous conversion evidence requires a checked argument"
+                        ),
+                    };
+                    self.close_unselected_ground_candidate(candidate);
+                    return CandidateDisposition::Refuted(Box::new(CandidateRejection {
+                        declaration,
+                        reason: CandidateRejectionReason::AmbiguousUserConversion(Box::new(
+                            AmbiguousUserConversionRejection {
+                                site: ConversionSite::Argument(ordinal),
+                                span: argument.span(),
+                                source,
+                                destination: parameter_type,
+                                implementations,
+                            },
+                        )),
+                    }));
                 }
                 CoercionPreparation::Refuted => {
                     self.close_unselected_ground_candidate(candidate);
@@ -1023,9 +1095,11 @@ impl<'syntax> SemanticChecker<'syntax> {
         let result_plan = if let Some(expected_result) = expected_result {
             let preparation = self
                 .prepare_candidate_checked_type_coercion(
+                    inference_root,
                     &candidate,
                     signature.return_type(),
                     expected_result,
+                    visibility,
                 )
                 .expect("candidate result endpoints belong to this semantic program");
             match preparation {
@@ -1035,6 +1109,21 @@ impl<'syntax> SemanticChecker<'syntax> {
                         ConversionQuality::from_prepared_coercion(&plan),
                     ));
                     Some(plan)
+                }
+                CoercionPreparation::AmbiguousUserConversion { implementations } => {
+                    self.close_unselected_ground_candidate(candidate);
+                    return CandidateDisposition::Refuted(Box::new(CandidateRejection {
+                        declaration,
+                        reason: CandidateRejectionReason::AmbiguousUserConversion(Box::new(
+                            AmbiguousUserConversionRejection {
+                                site: ConversionSite::Result,
+                                span: call_span,
+                                source: signature.return_type(),
+                                destination: expected_result,
+                                implementations,
+                            },
+                        )),
+                    }));
                 }
                 CoercionPreparation::Refuted => {
                     self.close_unselected_ground_candidate(candidate);
@@ -1684,9 +1773,14 @@ impl<'syntax> SemanticChecker<'syntax> {
         expected_result: Option<super::CheckedTypeTerm>,
         rejected: &[CandidateRejection],
     ) {
-        let rejected_on_result = rejected
-            .iter()
-            .any(|rejection| matches!(&rejection.reason, CandidateRejectionReason::Result { .. }));
+        let rejected_on_result = rejected.iter().any(|rejection| {
+            matches!(&rejection.reason, CandidateRejectionReason::Result { .. })
+                || matches!(
+                    &rejection.reason,
+                    CandidateRejectionReason::AmbiguousUserConversion(ambiguity)
+                        if ambiguity.site == ConversionSite::Result
+                )
+        });
         let (message, primary) = if let (Some(expected_result), true) =
             (expected_result, rejected_on_result)
         {
@@ -1714,8 +1808,72 @@ impl<'syntax> SemanticChecker<'syntax> {
             {
                 diagnostic = diagnostic.with_secondary_label(Label::new(label_span, message));
             }
+            if let CandidateRejectionReason::AmbiguousUserConversion(ambiguity) = &rejection.reason
+            {
+                diagnostic = self.add_ambiguous_conversion_provider_labels(
+                    diagnostic,
+                    &ambiguity.implementations,
+                );
+            }
         }
         self.emit_inference_diagnostic(inference_root, diagnostic);
+    }
+
+    /// Reports the exact failed relation when one call candidate had multiple proofs.
+    ///
+    /// Candidate preparation is diagnostic-free, but ambiguity is not a
+    /// negative convertibility answer. When this is the sole rejection, the
+    /// call boundary therefore restores the same proposition and provider
+    /// evidence that a direct coercion would have diagnosed.
+    fn diagnose_ambiguous_candidate_conversion(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        reason: &CandidateRejectionReason,
+    ) {
+        let CandidateRejectionReason::AmbiguousUserConversion(ambiguity) = reason else {
+            unreachable!("this diagnostic requires ambiguous conversion evidence")
+        };
+        let source_display = format_diagnostic_display(&self.types.display(ambiguity.source));
+        let destination_display =
+            format_diagnostic_display(&self.types.display(ambiguity.destination));
+        let diagnostic = Diagnostic::new(
+            Severity::Error,
+            format!(
+                "implicit conversion from `{source_display}` to `{destination_display}` is ambiguous"
+            ),
+            Label::new(
+                ambiguity.span,
+                format!(
+                    "more than one visible conformance proves `{source_display}: ImplicitlyConvertibleTo<{destination_display}>`"
+                ),
+            ),
+        );
+        let diagnostic =
+            self.add_ambiguous_conversion_provider_labels(diagnostic, &ambiguity.implementations);
+        self.emit_inference_diagnostic(inference_root, diagnostic);
+    }
+
+    fn add_ambiguous_conversion_provider_labels(
+        &self,
+        mut diagnostic: Diagnostic,
+        implementations: &[DeclRef],
+    ) -> Diagnostic {
+        for implementation in implementations {
+            let binding = self
+                .declarations
+                .content(implementation.content())
+                .map(|content| content.binding());
+            if let Some(implementation_span) =
+                binding.and_then(|binding| self.declarations.diagnostic_span_for_binding(binding))
+            {
+                diagnostic = diagnostic.with_secondary_label(Label::new(
+                    implementation_span,
+                    "this conformance supplies the same direct conversion",
+                ));
+            }
+        }
+
+        diagnostic
     }
 
     fn diagnose_uninferred_generic_call(
@@ -2094,6 +2252,12 @@ impl<'syntax> SemanticChecker<'syntax> {
                 format_diagnostic_display(&self.types.display(*actual)),
                 format_diagnostic_display(&self.types.display(*expected))
             ),
+            CandidateRejectionReason::AmbiguousUserConversion(ambiguity) => format!(
+                "{} conversion from `{}` to `{}` is ambiguous",
+                ambiguity.site.description(),
+                format_diagnostic_display(&self.types.display(ambiguity.source)),
+                format_diagnostic_display(&self.types.display(ambiguity.destination))
+            ),
             CandidateRejectionReason::ExplicitGenericArgumentsOnNonGeneric { .. } => {
                 "candidate is not generic and cannot accept explicit generic arguments".to_owned()
             }
@@ -2153,6 +2317,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             CandidateRejectionReason::WrongArity { .. }
             | CandidateRejectionReason::Argument { .. }
             | CandidateRejectionReason::Result { .. }
+            | CandidateRejectionReason::AmbiguousUserConversion(_)
             | CandidateRejectionReason::GenericSpecialization {
                 argument_span: None,
                 ..
@@ -2243,6 +2408,22 @@ mod tests {
         assert_eq!(
             ConversionQuality::ProperTrueSubtype.compare(ConversionQuality::Identity),
             CriterionOrdering::Worse
+        );
+    }
+
+    #[test]
+    fn proper_true_subtyping_is_better_than_user_conversion() {
+        assert_eq!(
+            ConversionQuality::ProperTrueSubtype.compare(ConversionQuality::UserDefined),
+            CriterionOrdering::Better
+        );
+        assert_eq!(
+            ConversionQuality::UserDefined.compare(ConversionQuality::ProperTrueSubtype),
+            CriterionOrdering::Worse
+        );
+        assert_eq!(
+            ConversionQuality::UserDefined.compare(ConversionQuality::UserDefined),
+            CriterionOrdering::Equal
         );
     }
 

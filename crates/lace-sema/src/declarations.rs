@@ -339,6 +339,8 @@ pub enum DeclContentKind {
     Implementation(ImplementationDeclContent),
     /// A type supplied by the compiler's semantic kernel.
     BuiltinType(BuiltinTypeDeclContent),
+    /// A runtime operation supplied by the compiler's semantic kernel.
+    KernelIntrinsic(KernelIntrinsicDeclContent),
 }
 
 /// Concrete content for a transparent compile-time alias.
@@ -856,6 +858,42 @@ impl BuiltinTypeDeclContent {
     }
 }
 
+/// Identifies one irreducible runtime operation exposed to embedded prelude source.
+///
+/// Kernel intrinsics are deliberately narrow. The prelude builds ordinary
+/// language abstractions over them rather than asking later compiler phases to
+/// recognize those abstractions by source spelling.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum KernelIntrinsic {
+    /// Widens a fixed-width `Int32` value to the platform-default `Int` type.
+    WidenInt32ToInt,
+}
+
+/// Compiler-known callable content introduced through the declaration graph.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KernelIntrinsicDeclContent {
+    intrinsic: KernelIntrinsic,
+    parameter_types: Vec<CheckedTypeTerm>,
+    return_type: CheckedTypeTerm,
+}
+
+impl KernelIntrinsicDeclContent {
+    /// Returns the irreducible runtime operation denoted by this declaration.
+    pub fn intrinsic(&self) -> KernelIntrinsic {
+        self.intrinsic
+    }
+
+    /// Returns the exact positional parameter types accepted by the operation.
+    pub fn parameter_types(&self) -> &[CheckedTypeTerm] {
+        &self.parameter_types
+    }
+
+    /// Returns the exact result type produced by the operation.
+    pub fn return_type(&self) -> CheckedTypeTerm {
+        self.return_type
+    }
+}
+
 /// A declaration-content selection under an interned specialization context.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct DeclRef {
@@ -1188,6 +1226,12 @@ impl DeclarationIndex {
         index.allocate_kernel_type("Unit", types.unit());
         index.allocate_kernel_type("Int", types.int());
         index.allocate_kernel_type("Int32", types.int32());
+        index.allocate_kernel_intrinsic(
+            "__lace_widen_int32_to_int",
+            KernelIntrinsic::WidenInt32ToInt,
+            vec![types.int32()],
+            types.int(),
+        );
 
         index
     }
@@ -1561,8 +1605,12 @@ impl DeclarationIndex {
     ///
     /// Lookup stops at the nearest scope containing the name.  Scope distance
     /// therefore controls visibility, not overload ranking.  All declarations
-    /// in the selected bucket remain explicit candidates.
+    /// in the selected visible bucket remain explicit candidates. Compiler
+    /// kernel intrinsics are visible only to kernel and embedded-prelude
+    /// scopes; crossing the user-module boundary hides them without hiding the
+    /// kernel's ordinary language declarations.
     pub fn lookup(&self, starting_scope: ScopeID, name: &str) -> NameLookup {
+        let kernel_intrinsics_are_visible = self.kernel_intrinsics_are_visible_from(starting_scope);
         let mut scope_id = Some(starting_scope);
 
         while let Some(current_scope_id) = scope_id {
@@ -1573,23 +1621,64 @@ impl DeclarationIndex {
             if let Some(bindings) = scope.names.get(name) {
                 let candidates = bindings
                     .iter()
+                    .filter(|binding_id| {
+                        kernel_intrinsics_are_visible
+                            || !self.binding_is_kernel_intrinsic(**binding_id)
+                    })
                     .map(|binding_id| LookupCandidate {
                         declaration: self.reference_to_binding(*binding_id),
                         contributing_scope: current_scope_id,
                     })
                     .collect::<Vec<_>>();
 
-                return match candidates.as_slice() {
-                    [] => NameLookup::NotFound,
-                    [candidate] => NameLookup::Unique(*candidate),
-                    _ => NameLookup::Overloaded(OverloadSet { candidates }),
-                };
+                if !candidates.is_empty() {
+                    return match candidates.as_slice() {
+                        [] => unreachable!("the visible candidate bucket is nonempty"),
+                        [candidate] => NameLookup::Unique(*candidate),
+                        _ => NameLookup::Overloaded(OverloadSet { candidates }),
+                    };
+                }
             }
 
             scope_id = scope.parent;
         }
 
         NameLookup::NotFound
+    }
+
+    /// Reports whether lexical lookup begins inside the trusted source domain.
+    ///
+    /// Prelude declaration bodies descend from `prelude_scope`, while user
+    /// declaration bodies descend from `module_scope`. The scopes share normal
+    /// lexical inheritance, so this boundary is deliberately about declaration
+    /// identity rather than an identifier prefix such as `__`.
+    fn kernel_intrinsics_are_visible_from(&self, starting_scope: ScopeID) -> bool {
+        let mut scope_id = Some(starting_scope);
+
+        while let Some(current_scope_id) = scope_id {
+            if current_scope_id == self.module_scope {
+                return false;
+            }
+            if current_scope_id == self.prelude_scope || current_scope_id == self.kernel_scope {
+                return true;
+            }
+            let Some(scope) = self.scope(current_scope_id) else {
+                return false;
+            };
+            scope_id = scope.parent;
+        }
+
+        false
+    }
+
+    fn binding_is_kernel_intrinsic(&self, binding: DeclBindingID) -> bool {
+        let Some(binding) = self.binding(binding) else {
+            return false;
+        };
+        let Some(content) = self.content(binding.outermost_content()) else {
+            return false;
+        };
+        matches!(content.kind(), DeclContentKind::KernelIntrinsic(_))
     }
 
     /// Looks up one name without consulting any enclosing lexical scope.
@@ -2751,6 +2840,34 @@ impl DeclarationIndex {
         self.insert_binding_into_scope(binding_id);
     }
 
+    fn allocate_kernel_intrinsic(
+        &mut self,
+        name: &str,
+        intrinsic: KernelIntrinsic,
+        parameter_types: Vec<CheckedTypeTerm>,
+        return_type: CheckedTypeTerm,
+    ) {
+        let binding_id = DeclBindingID::new(self.program, self.bindings.len());
+        let content_id = DeclContentID::new(self.program, self.contents.len());
+
+        self.bindings.push(DeclBinding {
+            origin: DeclOrigin::Kernel,
+            name: DeclName::named(name, None),
+            containing_scope: self.kernel_scope,
+            outermost_content: content_id,
+        });
+        self.contents.push(DeclContent {
+            binding: binding_id,
+            outer_content: None,
+            kind: DeclContentKind::KernelIntrinsic(KernelIntrinsicDeclContent {
+                intrinsic,
+                parameter_types,
+                return_type,
+            }),
+        });
+        self.insert_binding_into_scope(binding_id);
+    }
+
     #[cfg(test)]
     fn append_synthesized_generic_parameter(
         &mut self,
@@ -3313,6 +3430,44 @@ mod tests {
                 .map(DeclContent::kind),
             Some(DeclContentKind::BuiltinType(kind)) if kind.checked_type() == types.unit()
         ));
+    }
+
+    #[test]
+    fn kernel_intrinsics_use_ordinary_callable_identity_and_exact_types() {
+        let (types, declarations) = declaration_index();
+        let NameLookup::Unique(candidate) =
+            declarations.lookup(declarations.prelude_scope(), "__lace_widen_int32_to_int")
+        else {
+            panic!("the widening intrinsic should be inherited by the embedded prelude");
+        };
+        let content = declarations
+            .content(candidate.declaration().content())
+            .unwrap();
+        let binding = declarations.binding(content.binding()).unwrap();
+
+        assert_eq!(candidate.contributing_scope(), declarations.kernel_scope());
+        assert_eq!(binding.origin(), DeclOrigin::Kernel);
+        assert_eq!(binding.containing_scope(), declarations.kernel_scope());
+        assert_eq!(binding.name().text(), Some("__lace_widen_int32_to_int"));
+        assert_eq!(binding.name().written_span(), None);
+        assert_eq!(
+            binding.outermost_content(),
+            candidate.declaration().content()
+        );
+        assert_eq!(content.outer_content(), None);
+
+        let DeclContentKind::KernelIntrinsic(kind) = content.kind() else {
+            panic!("the kernel binding should expose intrinsic callable content");
+        };
+        assert_eq!(kind.intrinsic(), KernelIntrinsic::WidenInt32ToInt);
+        assert_eq!(kind.parameter_types(), &[types.int32()]);
+        assert_eq!(kind.return_type(), types.int());
+
+        assert_eq!(
+            declarations.lookup(declarations.module_scope(), "__lace_widen_int32_to_int"),
+            NameLookup::NotFound,
+            "kernel intrinsics must not enter user-source lookup"
+        );
     }
 
     #[test]

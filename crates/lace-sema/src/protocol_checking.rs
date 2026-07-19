@@ -1723,7 +1723,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .kind()
             .clone();
         match content {
-            DeclContentKind::Function(_) => {
+            DeclContentKind::Function(_) | DeclContentKind::KernelIntrinsic(_) => {
                 let signature = self.query_callable_signature(Some(inference_root), declaration);
                 Some(CallableContract::new(
                     declaration,
