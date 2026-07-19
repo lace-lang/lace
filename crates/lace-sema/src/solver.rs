@@ -22,15 +22,17 @@
 
 #![allow(
     dead_code,
-    reason = "later implementation steps establish the solver kernel before later implementation integrates it into elaboration"
+    reason = "the relevant implementation steps establish the solver kernel before later implementation integrates it into elaboration"
 )]
 
 mod solving;
+mod world;
 
 use std::error::Error;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use lace_diagnostics::Diagnostic;
 use lace_source::Span;
 
 use crate::{
@@ -41,7 +43,7 @@ use self::solving::{BoundContradiction, ExistentialBounds};
 
 static NEXT_SOLVER_OWNER_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Identifies one mutable inference session within the compiler process.
+/// Identifies one root or speculative solver world within the compiler process.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct SolverOwnerID(u64);
 
@@ -197,14 +199,16 @@ struct SolverScope {
 }
 
 /// Mutable owner of all ephemeral inference state for one checking request.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Solver {
     owner: SolverOwnerID,
     semantic_owner: TypeID,
+    revision: u64,
     terms: Vec<SolverTerm>,
     variables: Vec<ExistentialVariable>,
     scopes: Vec<SolverScope>,
     active_scopes: Vec<SolverScopeID>,
+    diagnostics: Vec<Diagnostic>,
 }
 
 impl Solver {
@@ -213,10 +217,12 @@ impl Solver {
         Self {
             owner: SolverOwnerID::fresh(),
             semantic_owner: types.type_classifier().type_id(),
+            revision: 0,
             terms: Vec::new(),
             variables: Vec::new(),
             scopes: Vec::new(),
             active_scopes: Vec::new(),
+            diagnostics: Vec::new(),
         }
     }
 
@@ -239,6 +245,7 @@ impl Solver {
             open: true,
         });
         self.active_scopes.push(scope);
+        self.bump_revision();
 
         Ok(scope)
     }
@@ -357,6 +364,7 @@ impl Solver {
             checked_type: declared_type,
         });
         self.scopes[scope.index].variables.push(variable);
+        self.bump_revision();
 
         Ok(variable)
     }
@@ -493,6 +501,7 @@ impl Solver {
         }
 
         self.variables[variable.index].state = ExistentialState::Solved(solution);
+        self.bump_revision();
         Ok(())
     }
 
@@ -530,6 +539,7 @@ impl Solver {
             return Err(SolverError::VariableAlreadyResolved { variable });
         }
         record.state = ExistentialState::Poisoned;
+        self.bump_revision();
         Ok(())
     }
 
@@ -602,7 +612,21 @@ impl Solver {
             index: self.terms.len(),
         };
         self.terms.push(term);
+        self.bump_revision();
         id
+    }
+
+    /// Buffers one diagnostic in this world until its owning transaction commits.
+    fn emit_diagnostic(&mut self, diagnostic: Diagnostic) {
+        self.diagnostics.push(diagnostic);
+        self.bump_revision();
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .expect("a solver world revision cannot overflow in one compiler request");
     }
 
     fn validate_semantic_owner(&self, types: &TypeStore) -> Result<(), SolverError> {
@@ -950,6 +974,22 @@ enum SolverError {
         term: SolverTermID,
     },
     PoisonedTerm,
+    WrongWorldTransactionParent,
+    StaleWorldTransaction {
+        expected_revision: u64,
+        actual_revision: u64,
+    },
+    WorldTransactionAlreadyCommitted,
+    WorldTransactionParentScopesChanged,
+    ChildWorldModifiedParentScopes,
+    ChildWorldModifiedParentState,
+    ChildWorldHasOpenLocalScopes,
+    EscapingChildVariable {
+        variable: ExistentialVariableID,
+    },
+    PoisonedChildVariable {
+        variable: ExistentialVariableID,
+    },
     TypeStore(TypeStoreError),
 }
 
@@ -1028,6 +1068,32 @@ impl fmt::Display for SolverError {
                 formatter.write_str("compound solver term has not been reified")
             }
             Self::PoisonedTerm => formatter.write_str("solver term is poisoned"),
+            Self::WrongWorldTransactionParent => {
+                formatter.write_str("world transaction belongs to another parent world")
+            }
+            Self::StaleWorldTransaction { .. } => {
+                formatter.write_str("world transaction was built from an older parent revision")
+            }
+            Self::WorldTransactionAlreadyCommitted => {
+                formatter.write_str("world transaction has already committed")
+            }
+            Self::WorldTransactionParentScopesChanged => {
+                formatter.write_str("world transaction parent changed its active scope stack")
+            }
+            Self::ChildWorldModifiedParentScopes => {
+                formatter.write_str("child world changed the structure of a parent-owned scope")
+            }
+            Self::ChildWorldModifiedParentState => {
+                formatter.write_str("child world changed immutable parent-owned solver state")
+            }
+            Self::ChildWorldHasOpenLocalScopes => {
+                formatter.write_str("child world contains an open local scope")
+            }
+            Self::EscapingChildVariable { .. } => {
+                formatter.write_str("candidate-local existential escapes its child world")
+            }
+            Self::PoisonedChildVariable { .. } => formatter
+                .write_str("poisoned candidate-local existential makes its child nonviable"),
             Self::TypeStore(error) => error.fmt(formatter),
         }
     }

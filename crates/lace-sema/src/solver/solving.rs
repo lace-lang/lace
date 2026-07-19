@@ -298,6 +298,7 @@ impl Solver {
             .bounds
             .value_equalities
             .push(Bound { endpoint, origin });
+        self.bump_revision();
         Ok(())
     }
 
@@ -313,6 +314,7 @@ impl Solver {
             .bounds
             .type_identities
             .push(Bound { endpoint, origin });
+        self.bump_revision();
         Ok(())
     }
 
@@ -329,6 +331,7 @@ impl Solver {
             .true_subtyping
             .lower
             .push(Bound { endpoint, origin });
+        self.bump_revision();
         Ok(())
     }
 
@@ -345,6 +348,7 @@ impl Solver {
             .true_subtyping
             .upper
             .push(Bound { endpoint, origin });
+        self.bump_revision();
         Ok(())
     }
 
@@ -361,6 +365,7 @@ impl Solver {
             .convertibility
             .lower
             .push(Bound { endpoint, origin });
+        self.bump_revision();
         Ok(())
     }
 
@@ -377,6 +382,7 @@ impl Solver {
             .convertibility
             .upper
             .push(Bound { endpoint, origin });
+        self.bump_revision();
         Ok(())
     }
 
@@ -400,6 +406,7 @@ impl Solver {
                 protocol,
                 origin,
             });
+        self.bump_revision();
         Ok(())
     }
 
@@ -416,6 +423,58 @@ impl Solver {
         self.apply_scope_solution_plan(plan);
         self.scopes[scope.index].open = false;
         self.active_scopes.pop();
+        self.bump_revision();
+        Ok(())
+    }
+
+    /// Proves that a complete speculative world contains no known failure.
+    ///
+    /// Active inherited variables are planned together in context order, just
+    /// as they would be at scope exit. Recording each earlier tentative answer
+    /// is essential: a patch to an earlier variable can make the unchanged
+    /// bounds of a later variable contradictory. Open inherited scopes may
+    /// remain underconstrained because validation is not scope closure.
+    ///
+    /// Candidate-local variables have already left their scopes, so their
+    /// answers must also be free of recovery knowledge. This check deliberately
+    /// uses the same transitive ground oracle as ordinary solving, including
+    /// prospective answers for inherited variables.
+    pub(super) fn validate_world_candidate(
+        &self,
+        types: &TypeStore,
+        active_inherited_scopes: &[SolverScopeID],
+        inherited_variable_count: usize,
+    ) -> Result<(), SolverError> {
+        let mut prospective = ProspectiveState::new(self);
+        for scope in active_inherited_scopes {
+            let variables = prospective.scope(*scope)?.variables.clone();
+            for variable in variables {
+                if variable.index >= inherited_variable_count
+                    || prospective.resolution(variable).is_some()
+                {
+                    continue;
+                }
+                if let VariablePlan::Resolution(resolution) =
+                    self.plan_variable(types, variable, &prospective)?
+                {
+                    prospective.record(variable, resolution);
+                }
+            }
+        }
+
+        for index in inherited_variable_count..self.variables.len() {
+            let variable = ExistentialVariableID {
+                owner: self.owner,
+                index,
+            };
+            if let ExistentialState::Solved(solution) = prospective.variable(variable)?.state {
+                if self.ground_term_knowledge(types, solution, &prospective)?
+                    == GroundTermKnowledge::Poisoned
+                {
+                    return Err(SolverError::PoisonedChildVariable { variable });
+                }
+            }
+        }
         Ok(())
     }
 
