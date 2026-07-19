@@ -1,9 +1,8 @@
 //! Semantic capability boundaries for newly accepted generic syntax.
 //!
-//! Explicit generic calls have their own source-to-specialization contract.
-//! These tests retain the adjacent boundaries that remain deliberately
-//! unsupported: generic applications in type annotations and inference of
-//! omitted generic arguments.
+//! Explicit and inferred generic calls have their own source-to-specialization
+//! contracts. These tests retain the adjacent boundary that remains
+//! deliberately unsupported: generic applications in type annotations.
 
 use lace_literate::TokenRange;
 use lace_sema::check_module;
@@ -27,22 +26,12 @@ fn compound_annotation_is_rejected_at_its_semantic_capability_boundary() {
 }
 
 #[test]
-fn direct_generic_call_reports_the_inference_capability_boundary() {
+fn direct_generic_call_reaches_candidate_local_inference() {
     let module = parse_module(
         "func identity<T>(value: T) -> T { return value }\n\
          func main() -> Int32 { return identity(0) }\n",
     );
-    let error = check_module(&module).expect_err("generic call inference is not checked yet");
-
-    assert_eq!(error.diagnostics().len(), 1);
-    assert_eq!(
-        error.diagnostics()[0].message(),
-        "generic call inference for `identity` is not implemented yet"
-    );
-    assert_eq!(
-        error.diagnostics()[0].primary().message(),
-        "the generic declaration is valid, but its arguments cannot be inferred yet"
-    );
+    check_module(&module).expect("the expected result should infer identity<Int32>");
 }
 
 fn parse_module(text: &str) -> ModuleSyntax {

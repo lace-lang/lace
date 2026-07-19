@@ -3,7 +3,7 @@
 //! Lookup retains every same-named declaration until a call supplies evidence.
 //! These tests observe selection only after semantic checking has committed one
 //! candidate: checked HIR carries that declaration's stable identity, while
-//! rejection, ambiguity, and unsupported generic alternatives produce one
+//! rejection and ambiguity produce one
 //! call-site diagnostic without exposing speculative candidate failures.
 
 use lace_literate::TokenRange;
@@ -226,24 +226,11 @@ fn duplicate_overloads_suppress_bare_reference_ambiguity() {
 }
 
 #[test]
-fn an_indeterminate_generic_candidate_prevents_premature_nongeneric_selection() {
-    let error = check_module(&parse_module(
-        "func choose<T>(value: T) -> T { return value }\n\
+fn an_unsolved_generic_candidate_does_not_mask_a_nongeneric_selection() {
+    check(
+        "func choose<T>(value: Int32) -> Int32 { return value }\n\
          func choose(value: Int32) -> Int32 { return value }\n\
-         func caller() -> Int32 { return choose(0) }\n",
-    ))
-    .expect_err("generic inference must not be treated as candidate rejection");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("one indeterminate candidate set should produce one diagnostic");
-    };
-
-    assert_eq!(
-        diagnostic.message(),
-        "overload resolution for `choose` requires generic inference"
-    );
-    assert_eq!(
-        diagnostic.primary().message(),
-        "a generic candidate remains indeterminate"
+         func caller(value: Int32) -> Int32 { return choose(value) }\n",
     );
 }
 

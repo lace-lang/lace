@@ -1627,6 +1627,72 @@ pub(super) struct CandidateInferenceWorld {
     scope: SolverScopeID,
 }
 
+/// One candidate-owned compile-time term that may still contain local questions.
+///
+/// This handle is intentionally distinct from [`InferenceTerm`]. A candidate
+/// world is not the active root, and importing its handle into ordinary
+/// elaboration would bypass the child transaction that owns every constraint
+/// attached to it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct CandidateInferenceTerm(SolverTermID);
+
+/// Candidate-owned evidence that one solver term denotes a type.
+///
+/// A ground type proof is portable because it contains only durable semantic
+/// identity. Flexible and compound proofs retain their world owner, and every
+/// operation that accepts this wrapper validates that owner before mutation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct CandidateInferenceTypeTerm(SolverTypeTerm);
+
+/// Result of adding one speculative requirement to a candidate world.
+pub(super) enum CandidateConstraintOutcome {
+    /// The requirement is proved or has installed an isolated obligation.
+    Accepted,
+    /// Ground knowledge proves that the requirement cannot hold.
+    Refuted,
+    /// The current solver vocabulary cannot express a decisive requirement.
+    Indeterminate,
+    /// Recovery knowledge prevents this requirement from carrying meaning.
+    Poisoned,
+}
+
+/// A candidate whose local scope has closed and whose delta is validated.
+///
+/// The contained transaction has already passed child-world finish planning.
+/// Candidate answers may therefore be zonked without risking that a malformed
+/// or escaping local variable later invalidates the transaction paired with
+/// them.
+pub(super) struct SolvedCandidateInferenceWorld {
+    transaction: world::WorldTransaction,
+}
+
+/// Candidate-local closure before ordinary ground applicability checking.
+pub(super) enum CandidateLocalInferenceClosure {
+    /// Every requested telescope argument is candidate-ground.
+    Solved {
+        world: Box<SolvedCandidateInferenceWorld>,
+        inferred_arguments: Box<[CompileTimeTerm]>,
+    },
+    /// These requested arguments still name unsolved local variables.
+    Unsolved { argument_indexes: Box<[usize]> },
+    /// The candidate's accumulated requirements are contradictory.
+    Refuted,
+    /// Recovery knowledge prevents the candidate from carrying meaning.
+    Poisoned,
+}
+
+/// Candidate state used only after every generic-local question has closed.
+///
+/// Ordinary and explicitly specialized declarations need no local telescope,
+/// so they retain an open empty scope until ground applicability is complete.
+/// Inferred generics enter through [`Self::Solved`], whose transaction is
+/// already sealed. Both variants expose exactly the same ground classifier;
+/// inference itself never fabricates a conversion witness or ranking quality.
+pub(super) enum GroundCandidateInferenceWorld {
+    Open(CandidateInferenceWorld),
+    Solved(SolvedCandidateInferenceWorld),
+}
+
 /// Opaque authority to apply one successfully closed candidate to its parent.
 ///
 /// Prepared overload meaning remains separate from this value. The overload
@@ -1661,6 +1727,112 @@ pub(super) enum CandidateTypeConvertibility {
 }
 
 impl CandidateInferenceWorld {
+    /// Imports one durable checked type as a candidate-local type value.
+    pub(super) fn import_type_value(
+        &mut self,
+        types: &TypeStore,
+        checked_type: CheckedTypeTerm,
+    ) -> Result<CandidateInferenceTerm, SolverError> {
+        self.child
+            .ground_type_value(types, checked_type)
+            .map(|(term, _)| CandidateInferenceTerm(term))
+    }
+
+    /// Imports one durable compile-time term with its already-checked type.
+    pub(super) fn import_compile_time_term(
+        &mut self,
+        types: &TypeStore,
+        term: CompileTimeTerm,
+        checked_type: CheckedTypeTerm,
+    ) -> Result<CandidateInferenceTerm, SolverError> {
+        self.child
+            .ground_term(types, term, checked_type)
+            .map(CandidateInferenceTerm)
+    }
+
+    /// Imports a durable type for use as an existential's declared type.
+    pub(super) fn import_checked_type(
+        &self,
+        types: &TypeStore,
+        checked_type: CheckedTypeTerm,
+    ) -> Result<CandidateInferenceTypeTerm, SolverError> {
+        self.child
+            .ground_type(types, checked_type)
+            .map(CandidateInferenceTypeTerm)
+    }
+
+    /// Proves that a candidate-owned term may itself be used as a type.
+    pub(super) fn project_type(
+        &self,
+        types: &TypeStore,
+        term: CandidateInferenceTerm,
+    ) -> Result<CandidateInferenceTypeTerm, SolverError> {
+        self.child
+            .project_type_term(types, term.0)
+            .map(CandidateInferenceTypeTerm)
+    }
+
+    /// Introduces one typed telescope question at the candidate scope edge.
+    pub(super) fn introduce_existential(
+        &mut self,
+        declared_type: CandidateInferenceTypeTerm,
+        preference: SolutionPreference,
+        origin: InferenceOrigin,
+    ) -> Result<CandidateInferenceTerm, SolverError> {
+        let variable = self
+            .child
+            .introduce_existential(declared_type.0, preference, origin)?;
+        self.child
+            .existential_term(variable)
+            .map(CandidateInferenceTerm)
+    }
+
+    /// Constrains two candidate terms to denote the same compile-time value.
+    ///
+    /// This relation is intentionally category-general. Source generic-call
+    /// inference currently uses directional type convertibility, while
+    /// indexed value structure can later use this exact lane without adding a
+    /// second kind of generic parameter.
+    pub(super) fn enforce_term_identity(
+        &mut self,
+        types: &TypeStore,
+        left: CandidateInferenceTerm,
+        right: CandidateInferenceTerm,
+        origin: InferenceOrigin,
+    ) -> Result<CandidateConstraintOutcome, SolverError> {
+        let enforcement = self
+            .child
+            .enforce_term_identity(types, left.0, right.0, origin)?;
+        Ok(Self::constraint_outcome(enforcement))
+    }
+
+    /// Constrains one candidate-local type value to convert to another.
+    pub(super) fn enforce_type_convertibility(
+        &mut self,
+        types: &TypeStore,
+        source: CandidateInferenceTerm,
+        destination: CandidateInferenceTerm,
+        origin: InferenceOrigin,
+    ) -> Result<CandidateConstraintOutcome, SolverError> {
+        let enforcement =
+            self.child
+                .enforce_type_convertibility(types, source.0, destination.0, origin)?;
+        Ok(Self::constraint_outcome(enforcement))
+    }
+
+    fn constraint_outcome<Proven, Deferred>(
+        enforcement: RelationEnforcement<Proven, Deferred>,
+    ) -> CandidateConstraintOutcome {
+        match enforcement {
+            RelationEnforcement::Proven(_) | RelationEnforcement::Deferred(_) => {
+                CandidateConstraintOutcome::Accepted
+            }
+            RelationEnforcement::Refuted => CandidateConstraintOutcome::Refuted,
+            RelationEnforcement::Indeterminate => CandidateConstraintOutcome::Indeterminate,
+            RelationEnforcement::Poisoned => CandidateConstraintOutcome::Poisoned,
+        }
+    }
+
     /// Classifies one already-checked argument against a parameter type.
     ///
     /// Both endpoints are durable ground types. Classification still runs
@@ -1738,6 +1910,149 @@ impl CandidateInferenceWorld {
                 Ok(CandidateInferenceClosure::Poisoned)
             }
             Err(error) => Err(error),
+        }
+    }
+
+    /// Solves this candidate's local telescope and validates its transaction.
+    ///
+    /// Requested terms are zonked only after child-world finish has proved that
+    /// no local identity escapes into the parent delta. Unsolved variables are
+    /// reported by requested argument position so overload policy can name the
+    /// corresponding generic binders instead of turning one failed candidate
+    /// into a global indeterminate result.
+    pub(super) fn solve_local_scope(
+        mut self,
+        types: &TypeStore,
+        requested: &[CandidateInferenceTerm],
+    ) -> Result<CandidateLocalInferenceClosure, SolverError> {
+        for term in requested {
+            self.child.validate_term(term.0)?;
+        }
+
+        if let Err(error) = self.child.close_scope(types, self.scope) {
+            return match error {
+                SolverError::UnsolvedExistentials { unresolved, .. } => {
+                    let unresolved = unresolved
+                        .iter()
+                        .map(|entry| entry.variable)
+                        .collect::<Vec<_>>();
+                    let argument_indexes = requested
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, term)| {
+                            let SolverTermKind::Existential(variable) =
+                                self.child.term(term.0).ok()?.kind
+                            else {
+                                return None;
+                            };
+                            unresolved.contains(&variable).then_some(index)
+                        })
+                        .collect::<Vec<_>>();
+                    if argument_indexes.len() != unresolved.len() {
+                        // Candidate callers request every telescope
+                        // existential. An additional unresolved local can only
+                        // arise from future articulation or structural
+                        // inference work; reject it without pretending that an
+                        // unrelated parameter position explains the failure.
+                        return Ok(CandidateLocalInferenceClosure::Refuted);
+                    }
+                    Ok(CandidateLocalInferenceClosure::Unsolved {
+                        argument_indexes: argument_indexes.into_boxed_slice(),
+                    })
+                }
+                SolverError::ContradictoryBounds(_)
+                | SolverError::ResolvedVariableViolatesConstraints { .. } => {
+                    Ok(CandidateLocalInferenceClosure::Refuted)
+                }
+                SolverError::PoisonedTerm | SolverError::PoisonedChildVariable { .. } => {
+                    Ok(CandidateLocalInferenceClosure::Poisoned)
+                }
+                error => Err(error),
+            };
+        }
+
+        let transaction = match self.child.finish(types) {
+            Ok(transaction) => transaction,
+            Err(
+                SolverError::ContradictoryBounds(_)
+                | SolverError::ResolvedVariableViolatesConstraints { .. },
+            ) => return Ok(CandidateLocalInferenceClosure::Refuted),
+            Err(SolverError::PoisonedTerm | SolverError::PoisonedChildVariable { .. }) => {
+                return Ok(CandidateLocalInferenceClosure::Poisoned);
+            }
+            Err(error) => return Err(error),
+        };
+        let inferred_arguments = requested
+            .iter()
+            .map(|term| transaction.finalize_candidate_term(types, term.0))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_boxed_slice();
+
+        Ok(CandidateLocalInferenceClosure::Solved {
+            world: Box::new(SolvedCandidateInferenceWorld { transaction }),
+            inferred_arguments,
+        })
+    }
+}
+
+impl GroundCandidateInferenceWorld {
+    /// Wraps a candidate that has no local telescope to solve.
+    pub(super) fn open(candidate: CandidateInferenceWorld) -> Self {
+        Self::Open(candidate)
+    }
+
+    /// Wraps a candidate whose local telescope has already been solved.
+    pub(super) fn solved(candidate: Box<SolvedCandidateInferenceWorld>) -> Self {
+        Self::Solved(*candidate)
+    }
+
+    /// Classifies durable endpoints without retaining inference-pass evidence.
+    pub(super) fn prepare_checked_type_convertibility(
+        &self,
+        types: &TypeStore,
+        source: CheckedTypeTerm,
+        destination: CheckedTypeTerm,
+    ) -> Result<CandidateTypeConvertibility, SolverError> {
+        let enforcement =
+            match self {
+                Self::Open(candidate) => candidate.child.enforce_checked_type_convertibility(
+                    types,
+                    source,
+                    destination,
+                )?,
+                Self::Solved(candidate) => candidate
+                    .transaction
+                    .enforce_checked_type_convertibility(types, source, destination)?,
+            };
+
+        Ok(match enforcement {
+            RelationEnforcement::Proven(TypeConvertibilityEvidence::Ground(witness)) => {
+                CandidateTypeConvertibility::Proven(witness)
+            }
+            RelationEnforcement::Proven(TypeConvertibilityEvidence::Reflexive) => {
+                unreachable!("checked ground endpoints produce durable relation evidence")
+            }
+            RelationEnforcement::Deferred(_) => {
+                unreachable!("checked ground endpoints cannot install a deferred obligation")
+            }
+            RelationEnforcement::Refuted => CandidateTypeConvertibility::Refuted,
+            RelationEnforcement::Indeterminate => CandidateTypeConvertibility::Indeterminate,
+            RelationEnforcement::Poisoned => CandidateTypeConvertibility::Poisoned,
+        })
+    }
+
+    /// Finishes an empty open scope or releases an already validated delta.
+    pub(super) fn finish(
+        self,
+        types: &TypeStore,
+    ) -> Result<CandidateInferenceClosure, SolverError> {
+        match self {
+            Self::Open(candidate) => candidate.finish(types),
+            Self::Solved(candidate) => Ok(CandidateInferenceClosure::Viable(Box::new(
+                CandidateInferenceTransaction {
+                    transaction: candidate.transaction,
+                },
+            ))),
         }
     }
 }
@@ -2710,8 +3025,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        CompileTimeIntrinsic, DeclContentID, DeclRef, SemanticProgramID, SubstitutionEnvironmentID,
-        UniverseLevel,
+        CompileTimeIntrinsic, ConcreteValue, DeclContentID, DeclRef, SemanticProgramID,
+        SubstitutionEnvironmentID, UniverseLevel,
     };
 
     fn type_store() -> TypeStore {
@@ -3103,6 +3418,300 @@ mod tests {
                 .expect("the selected root finishes"),
             vec![selected_diagnostic]
         );
+    }
+
+    #[test]
+    fn candidate_type_parameter_solves_from_argument_or_expected_result_convertibility() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let mut root = solver
+            .begin_inference_root(&types, None, InferenceRootBoundary::Synthetic)
+            .unwrap();
+
+        for argument_supplies_lower_bound in [true, false] {
+            let mut candidate = solver.fork_candidate_world(&types, &root).unwrap();
+            let classifier = candidate
+                .import_checked_type(&types, types.type_classifier())
+                .unwrap();
+            let question = candidate
+                .introduce_existential(
+                    classifier,
+                    SolutionPreference::Least,
+                    InferenceOrigin::candidate(None),
+                )
+                .unwrap();
+            let int32 = candidate.import_type_value(&types, types.int32()).unwrap();
+            let (source, destination) = if argument_supplies_lower_bound {
+                (int32, question)
+            } else {
+                (question, int32)
+            };
+
+            assert!(matches!(
+                candidate
+                    .enforce_type_convertibility(
+                        &types,
+                        source,
+                        destination,
+                        InferenceOrigin::candidate(None),
+                    )
+                    .unwrap(),
+                CandidateConstraintOutcome::Accepted
+            ));
+            let CandidateLocalInferenceClosure::Solved {
+                world,
+                inferred_arguments,
+            } = candidate.solve_local_scope(&types, &[question]).unwrap()
+            else {
+                panic!("one ground directional endpoint should solve T");
+            };
+            assert_eq!(
+                inferred_arguments.as_ref(),
+                [types.int32().as_compile_time_term()]
+            );
+
+            // The flexible pass retained no ranking evidence. Once T is
+            // ground, the ordinary classifier produces the durable identity
+            // witness that a selected call may retain.
+            let ground = GroundCandidateInferenceWorld::solved(world);
+            let CandidateTypeConvertibility::Proven(witness) = ground
+                .prepare_checked_type_convertibility(&types, types.int32(), types.int32())
+                .unwrap()
+            else {
+                panic!("zonked endpoints should classify by identity");
+            };
+            assert!(matches!(witness, TypeConvertibilityWitness::Identity(_)));
+            let CandidateInferenceClosure::Viable(_) = ground.finish(&types).unwrap() else {
+                panic!("the validated ground candidate should remain viable");
+            };
+        }
+
+        let mut solved = solver.solve_inference_root(&types, &mut root).unwrap();
+        solver.finish_inference_root(&mut solved).unwrap();
+    }
+
+    #[test]
+    fn candidate_value_parameter_solves_only_from_term_identity_evidence() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let mut root = solver
+            .begin_inference_root(&types, None, InferenceRootBoundary::Synthetic)
+            .unwrap();
+        let mut candidate = solver.fork_candidate_world(&types, &root).unwrap();
+        let int32_type = candidate
+            .import_checked_type(&types, types.int32())
+            .unwrap();
+        let question = candidate
+            .introduce_existential(
+                int32_type,
+                SolutionPreference::Least,
+                InferenceOrigin::candidate(None),
+            )
+            .unwrap();
+        let four =
+            CompileTimeTerm::Concrete(ConcreteValue::signed_integer_32(types.int32().type_id(), 4));
+        let four = candidate
+            .import_compile_time_term(&types, four, types.int32())
+            .unwrap();
+
+        assert!(matches!(
+            candidate
+                .enforce_term_identity(&types, question, four, InferenceOrigin::candidate(None))
+                .unwrap(),
+            CandidateConstraintOutcome::Accepted
+        ));
+        let CandidateLocalInferenceClosure::Solved {
+            inferred_arguments, ..
+        } = candidate.solve_local_scope(&types, &[question]).unwrap()
+        else {
+            panic!("exact compile-time evidence should solve N");
+        };
+        let [CompileTimeTerm::Concrete(value)] = inferred_arguments.as_ref() else {
+            panic!("N should zonk to one concrete integer");
+        };
+        assert_eq!(
+            value.as_signed_integer(),
+            Some((types.int32().type_id(), 32, 4))
+        );
+
+        let mut solved = solver.solve_inference_root(&types, &mut root).unwrap();
+        solver.finish_inference_root(&mut solved).unwrap();
+    }
+
+    #[test]
+    fn unsolved_candidate_locals_are_structured_and_never_mutate_the_parent() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let mut root = solver
+            .begin_inference_root(&types, None, InferenceRootBoundary::Synthetic)
+            .unwrap();
+        let parent_before = solver.open_world(&root).unwrap().clone();
+        let mut candidate = solver.fork_candidate_world(&types, &root).unwrap();
+        let classifier = candidate
+            .import_checked_type(&types, types.type_classifier())
+            .unwrap();
+        let question = candidate
+            .introduce_existential(
+                classifier,
+                SolutionPreference::Least,
+                InferenceOrigin::candidate(None),
+            )
+            .unwrap();
+
+        let CandidateLocalInferenceClosure::Unsolved { argument_indexes } =
+            candidate.solve_local_scope(&types, &[question]).unwrap()
+        else {
+            panic!("an unconstrained telescope parameter should be reported as unsolved");
+        };
+        assert_eq!(argument_indexes.as_ref(), [0]);
+        assert_eq!(solver.open_world(&root).unwrap(), &parent_before);
+
+        let mut solved = solver.solve_inference_root(&types, &mut root).unwrap();
+        solver.finish_inference_root(&mut solved).unwrap();
+    }
+
+    #[test]
+    fn candidate_requested_terms_reject_sibling_world_handles() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let mut root = solver
+            .begin_inference_root(&types, None, InferenceRootBoundary::Synthetic)
+            .unwrap();
+        let mut first = solver.fork_candidate_world(&types, &root).unwrap();
+        let mut sibling = solver.fork_candidate_world(&types, &root).unwrap();
+        let first_classifier = first
+            .import_checked_type(&types, types.type_classifier())
+            .unwrap();
+        let sibling_classifier = sibling
+            .import_checked_type(&types, types.type_classifier())
+            .unwrap();
+        let _first_question = first
+            .introduce_existential(
+                first_classifier,
+                SolutionPreference::Least,
+                InferenceOrigin::candidate(None),
+            )
+            .unwrap();
+        let sibling_question = sibling
+            .introduce_existential(
+                sibling_classifier,
+                SolutionPreference::Least,
+                InferenceOrigin::candidate(None),
+            )
+            .unwrap();
+
+        assert!(matches!(
+            first.solve_local_scope(&types, &[sibling_question]),
+            Err(SolverError::ForeignSolverTerm { .. })
+        ));
+        assert!(matches!(
+            sibling.solve_local_scope(&types, &[sibling_question]),
+            Ok(CandidateLocalInferenceClosure::Unsolved { .. })
+        ));
+
+        let mut solved = solver.solve_inference_root(&types, &mut root).unwrap();
+        solver.finish_inference_root(&mut solved).unwrap();
+    }
+
+    #[test]
+    fn candidate_finish_refutes_a_contradictory_inherited_patch() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let mut root = solver
+            .begin_inference_root(&types, None, InferenceRootBoundary::Synthetic)
+            .unwrap();
+        let root_world = solver.open_world_mut(&root).unwrap();
+        let universe_two = root_world
+            .ground_type(&types, types.universe(UniverseLevel::new(2)))
+            .unwrap();
+        let outer = root_world
+            .introduce_existential(universe_two, SolutionPreference::Least, synthetic_origin())
+            .unwrap();
+        let outer_term = root_world.existential_term(outer).unwrap();
+        let (universe_one, _) = root_world
+            .ground_type_value(&types, types.universe(UniverseLevel::new(1)))
+            .unwrap();
+        root_world
+            .require_true_subtype_lower_bound(&types, outer, universe_one, synthetic_origin())
+            .unwrap();
+        let parent_before = solver.open_world(&root).unwrap().clone();
+
+        let mut candidate = solver.fork_candidate_world(&types, &root).unwrap();
+        let child_outer = candidate.child.parent_term(outer_term).unwrap();
+        let (type_term, _) = candidate
+            .child
+            .ground_type_value(&types, types.type_classifier())
+            .unwrap();
+        assert!(matches!(
+            candidate
+                .child
+                .enforce_true_subtyping(
+                    &types,
+                    child_outer,
+                    type_term,
+                    InferenceOrigin::candidate(None),
+                )
+                .unwrap(),
+            RelationEnforcement::Deferred(_)
+        ));
+
+        assert!(matches!(
+            candidate.solve_local_scope(&types, &[]).unwrap(),
+            CandidateLocalInferenceClosure::Refuted
+        ));
+        assert_eq!(solver.open_world(&root).unwrap(), &parent_before);
+
+        let mut solved = solver.solve_inference_root(&types, &mut root).unwrap();
+        solver.finish_inference_root(&mut solved).unwrap();
+    }
+
+    #[test]
+    fn selected_candidate_commit_exports_no_local_solver_identity() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let mut root = solver
+            .begin_inference_root(&types, None, InferenceRootBoundary::Synthetic)
+            .unwrap();
+        let parent_before = solver.open_world(&root).unwrap().clone();
+        let mut candidate = solver.fork_candidate_world(&types, &root).unwrap();
+        let classifier = candidate
+            .import_checked_type(&types, types.type_classifier())
+            .unwrap();
+        let question = candidate
+            .introduce_existential(
+                classifier,
+                SolutionPreference::Least,
+                InferenceOrigin::candidate(None),
+            )
+            .unwrap();
+        let int32 = candidate.import_type_value(&types, types.int32()).unwrap();
+        candidate
+            .enforce_type_convertibility(&types, int32, question, InferenceOrigin::candidate(None))
+            .unwrap();
+        let CandidateLocalInferenceClosure::Solved { world, .. } =
+            candidate.solve_local_scope(&types, &[question]).unwrap()
+        else {
+            panic!("the candidate should solve before commit");
+        };
+        let CandidateInferenceClosure::Viable(mut transaction) =
+            GroundCandidateInferenceWorld::solved(world)
+                .finish(&types)
+                .unwrap()
+        else {
+            panic!("the solved candidate should carry a transaction");
+        };
+
+        solver
+            .commit_candidate_world(&types, &root, &mut transaction)
+            .unwrap();
+        assert_eq!(
+            solver.open_world(&root).unwrap(),
+            &parent_before,
+            "candidate-local terms and variables must disappear from an empty delta"
+        );
+
+        let mut solved = solver.solve_inference_root(&types, &mut root).unwrap();
+        solver.finish_inference_root(&mut solved).unwrap();
     }
 
     #[test]
@@ -4675,7 +5284,7 @@ mod tests {
     }
 
     #[test]
-    fn preference_does_not_invent_a_candidate_from_the_wrong_polarity() {
+    fn preference_falls_back_to_the_only_available_opposite_polarity_endpoint() {
         let types = type_store();
         let mut solver = InferenceWorldState::new(&types);
         let scope = solver
@@ -4708,21 +5317,68 @@ mod tests {
             .require_true_subtype_lower_bound(&types, greatest, type_term, synthetic_origin())
             .expect("the lower bound records");
 
+        solver
+            .close_scope(&types, scope)
+            .expect("one available endpoint solves despite opposite preference");
+        assert_eq!(
+            solver
+                .finalize_type_term(&types, SolverTypeTerm::Existential(least))
+                .unwrap(),
+            types.universe(UniverseLevel::new(1))
+        );
+        assert_eq!(
+            solver
+                .finalize_type_term(&types, SolverTypeTerm::Existential(greatest))
+                .unwrap(),
+            types.type_classifier()
+        );
+    }
+
+    #[test]
+    fn fallback_does_not_hide_existing_indeterminate_preferred_evidence() {
+        let types = type_store();
+        let mut solver = InferenceWorldState::new(&types);
+        let scope = solver
+            .open_scope(&types, InferenceIsland::Synthetic)
+            .unwrap();
+        let universe_two = solver
+            .ground_type(&types, types.universe(UniverseLevel::new(2)))
+            .unwrap();
+        let type_classifier = solver.ground_type(&types, types.type_classifier()).unwrap();
+        let unknown_lower = solver
+            .introduce_existential(
+                type_classifier,
+                SolutionPreference::Least,
+                synthetic_origin(),
+            )
+            .unwrap();
+        let target = solver
+            .introduce_existential(universe_two, SolutionPreference::Least, synthetic_origin())
+            .unwrap();
+        let unknown_lower_term = solver.existential_term(unknown_lower).unwrap();
+        let (fallback_upper, _) = solver
+            .ground_type_value(&types, types.universe(UniverseLevel::new(1)))
+            .unwrap();
+        solver
+            .require_true_subtype_lower_bound(
+                &types,
+                target,
+                unknown_lower_term,
+                synthetic_origin(),
+            )
+            .unwrap();
+        solver
+            .require_true_subtype_upper_bound(&types, target, fallback_upper, synthetic_origin())
+            .unwrap();
+
         let Err(SolverError::UnsolvedExistentials { unresolved, .. }) =
             solver.close_scope(&types, scope)
         else {
-            panic!("one-sided opposite-polarity bounds must remain unsolved");
+            panic!("an existing indeterminate lower bound must block upper fallback");
         };
-        assert_eq!(
-            unresolved
-                .iter()
-                .map(|entry| (entry.variable, entry.reason))
-                .collect::<Vec<_>>(),
-            vec![
-                (least, UnsolvedExistentialReason::Indeterminate),
-                (greatest, UnsolvedExistentialReason::Indeterminate),
-            ]
-        );
+        assert!(unresolved.iter().any(|entry| {
+            entry.variable == target && entry.reason == UnsolvedExistentialReason::Indeterminate
+        }));
     }
 
     #[test]

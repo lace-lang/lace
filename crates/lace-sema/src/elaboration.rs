@@ -31,7 +31,7 @@ use lace_syntax::ExpressionSyntax;
 use super::{
     overload::{DeferredCall, DeferredOverloadSet},
     solver::{
-        ActiveInferenceRoot, CandidateInferenceWorld, CandidateTypeConvertibility,
+        ActiveInferenceRoot, CandidateTypeConvertibility, GroundCandidateInferenceWorld,
         InferenceDraftOwner, InferenceOrigin, InferenceTerm, RelationEnforcement,
         SolutionPreference, SolvedInferenceRoot, SolverError, TypeConvertibilityEvidence,
     },
@@ -415,7 +415,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// Tests one candidate argument without diagnostics or parent mutation.
     pub(super) fn prepare_candidate_coercion(
         &self,
-        candidate: &CandidateInferenceWorld,
+        candidate: &GroundCandidateInferenceWorld,
         expression: &PrecheckedExpression,
         expected_type: CheckedTypeTerm,
     ) -> Result<CoercionPreparation, SolverError> {
@@ -431,7 +431,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// witness plan as a checked argument.
     pub(super) fn prepare_candidate_checked_type_coercion(
         &self,
-        candidate: &CandidateInferenceWorld,
+        candidate: &GroundCandidateInferenceWorld,
         source_type: CheckedTypeTerm,
         expected_type: CheckedTypeTerm,
     ) -> Result<CoercionPreparation, SolverError> {

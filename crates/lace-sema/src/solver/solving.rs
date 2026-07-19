@@ -763,19 +763,62 @@ impl InferenceWorldState {
         bounds: &ExistentialBounds,
         preference: SolutionPreference,
     ) -> Vec<(SolverTermID, ConstraintSite)> {
+        let (preferred_true_subtyping, preferred_convertibility, preferred_direction) =
+            match preference {
+                SolutionPreference::Least => (
+                    &bounds.true_subtyping.lower,
+                    &bounds.convertibility.lower,
+                    ConstraintDirection::Lower,
+                ),
+                SolutionPreference::Greatest => (
+                    &bounds.true_subtyping.upper,
+                    &bounds.convertibility.upper,
+                    ConstraintDirection::Upper,
+                ),
+            };
+        let mut candidates = Self::directional_constraints(
+            preferred_true_subtyping,
+            preferred_convertibility,
+            preferred_direction,
+        );
+        if !candidates.is_empty() {
+            return candidates;
+        }
+
+        // Preference selects an extremum when both polarities offer possible
+        // answers; it does not make the opposite polarity unusable. A result
+        // constraint such as `T -> Int32` supplies only an upper endpoint, yet
+        // that endpoint is still the unique available answer for a
+        // least-preferring variable. Fall back only when the preferred
+        // collection is structurally empty. Existing but indeterminate or
+        // conflicting preferred evidence must retain its own solver outcome.
+        let (fallback_true_subtyping, fallback_convertibility, fallback_direction) =
+            match preference {
+                SolutionPreference::Least => (
+                    &bounds.true_subtyping.upper,
+                    &bounds.convertibility.upper,
+                    ConstraintDirection::Upper,
+                ),
+                SolutionPreference::Greatest => (
+                    &bounds.true_subtyping.lower,
+                    &bounds.convertibility.lower,
+                    ConstraintDirection::Lower,
+                ),
+            };
+        candidates = Self::directional_constraints(
+            fallback_true_subtyping,
+            fallback_convertibility,
+            fallback_direction,
+        );
+        candidates
+    }
+
+    fn directional_constraints(
+        true_subtyping: &[Bound<SolverTermID>],
+        convertibility: &[Bound<SolverTermID>],
+        direction: ConstraintDirection,
+    ) -> Vec<(SolverTermID, ConstraintSite)> {
         let mut candidates = Vec::new();
-        let (true_subtyping, convertibility, direction) = match preference {
-            SolutionPreference::Least => (
-                &bounds.true_subtyping.lower,
-                &bounds.convertibility.lower,
-                ConstraintDirection::Lower,
-            ),
-            SolutionPreference::Greatest => (
-                &bounds.true_subtyping.upper,
-                &bounds.convertibility.upper,
-                ConstraintDirection::Upper,
-            ),
-        };
         candidates.extend(true_subtyping.iter().map(|bound| {
             (
                 bound.endpoint,

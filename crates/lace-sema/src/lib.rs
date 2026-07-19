@@ -68,16 +68,15 @@ use lace_syntax::{
 /// Checks one parsed module and returns HIR with its declaration-identity owner.
 ///
 /// The current semantic surface supports direct functions, argument-directed
-/// selection among ordinary and explicitly specialized generic overloads,
-/// dependent generic function signatures and bodies, explicit generic function
-/// calls, and unannotated transparent aliases whose initializer is an
-/// identifier naming a builtin type or another alias. Generic bodies are
-/// checked once under rigid parameters and remain wrapped explicitly in HIR;
-/// generic call inference is a later capability. Alias syntax already admits
-/// ordinary expressions; broader compile-time evaluation and contextual alias
-/// annotations also remain later capabilities. Literate scrap references should
-/// be resolved and parsed by a higher layer before this API is asked to check
-/// their contents.
+/// selection among ordinary and generic overloads, dependent generic function
+/// signatures and bodies, explicit generic function calls, inference of
+/// structurally evidenced generic type arguments, and unannotated transparent
+/// aliases whose initializer is an identifier naming a builtin type or another
+/// alias. Generic bodies are checked once under rigid parameters and remain
+/// wrapped explicitly in HIR. Alias syntax already admits ordinary expressions;
+/// broader compile-time evaluation and contextual alias annotations also remain
+/// later capabilities. Literate scrap references should be resolved and parsed
+/// by a higher layer before this API is asked to check their contents.
 pub fn check_module(module: &ModuleSyntax) -> Result<CheckedProgram, SemanticError> {
     let input = ModuleSyntaxInput::new(0, module);
 
@@ -3362,6 +3361,39 @@ impl<'syntax> SemanticChecker<'syntax> {
                     )));
                 }
 
+                // A uniquely named generic still needs the same contextual
+                // inference transaction as one member of an overload set.
+                // Preserve it as a one-candidate deferred call so argument and
+                // result evidence reach candidate-local telescope solving
+                // before any specialization environment becomes durable.
+                if let NameLookup::Unique(candidate) = self
+                    .declarations
+                    .lookup(environment.body_scope, callee_syntax.name().text())
+                {
+                    if matches!(
+                        self.declarations
+                            .content(candidate.declaration().content())
+                            .map(DeclContent::kind),
+                        Some(DeclContentKind::Generic(_))
+                    ) {
+                        let arguments = expression
+                            .arguments()
+                            .iter()
+                            .map(|argument| {
+                                self.precheck_expression(inference_root, argument, environment)
+                            })
+                            .collect::<Vec<_>>();
+                        let callee = DeferredOverloadSet::new(
+                            callee_syntax.name().text(),
+                            callee_syntax.span(),
+                            [candidate],
+                        );
+                        return PrecheckedExpression::Deferred(DeferredExpression::Call(Box::new(
+                            DeferredCall::new(expression.span(), callee, None, arguments),
+                        )));
+                    }
+                }
+
                 let Some((callee, signature)) = self.resolve_direct_function_callee(
                     inference_root,
                     callee_syntax,
@@ -4035,21 +4067,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         match content.kind() {
             DeclContentKind::Function(_) => {}
             DeclContentKind::Generic(_) => {
-                self.emit_inference_diagnostic(
-                    inference_root,
-                    Diagnostic::new(
-                        Severity::Error,
-                        format!(
-                            "generic call inference for `{callee_name}` is not implemented yet"
-                        ),
-                        Label::new(
-                            callee_syntax.span(),
-                            "the generic declaration is valid, but its arguments cannot be inferred yet",
-                        ),
-                    ),
-                );
-
-                return None;
+                unreachable!("unique generic calls are deferred before direct-callee resolution")
             }
             DeclContentKind::Alias(_)
             | DeclContentKind::GenericParameter(_)

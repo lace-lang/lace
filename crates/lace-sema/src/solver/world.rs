@@ -150,6 +150,34 @@ impl InferenceWorldState {
     }
 }
 
+impl WorldTransaction {
+    /// Zonk one term only after this transaction has passed finish validation.
+    pub(super) fn finalize_candidate_term(
+        &self,
+        types: &TypeStore,
+        term: SolverTermID,
+    ) -> Result<super::CompileTimeTerm, SolverError> {
+        self.child.finalize_term(types, term)
+    }
+
+    /// Runs the ordinary ground classifier against a sealed candidate world.
+    pub(super) fn enforce_checked_type_convertibility(
+        &self,
+        types: &TypeStore,
+        source: super::CheckedTypeTerm,
+        destination: super::CheckedTypeTerm,
+    ) -> Result<
+        super::RelationEnforcement<
+            super::TypeConvertibilityEvidence,
+            super::relations::TypeConvertibilityObligation,
+        >,
+        SolverError,
+    > {
+        self.child
+            .enforce_checked_type_convertibility(types, source, destination)
+    }
+}
+
 impl ChildSolverWorld {
     fn from_parent(parent: &InferenceWorldState) -> Self {
         let child_owner = SolverOwnerID::fresh();
