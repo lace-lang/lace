@@ -47,7 +47,8 @@ use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_source::Span;
 use lace_syntax::{
     AliasDeclarationSyntax, BlockSyntax, CallExpressionSyntax, DeclarationSyntax, ExpressionSyntax,
-    FunctionDeclarationSyntax, GenericParameterSyntax, IdentifierExpressionSyntax, ModuleSyntax,
+    FunctionDeclarationSyntax, GenericApplicationExpressionSyntax, GenericParameterSyntax,
+    IdentifierExpressionSyntax, InfixOperatorSequenceExpressionSyntax, ModuleSyntax,
     ParsedDeclarationScrapReference, ParsedStatementScrapReference, ReturnStatementSyntax,
     ScrapReferenceStatementSyntax, ScrapReferenceSyntax, StatementSequenceSyntax, StatementSyntax,
 };
@@ -55,11 +56,11 @@ use lace_syntax::{
 /// Checks one parsed module and returns HIR with its declaration-identity owner.
 ///
 /// The current semantic surface supports direct functions, dependent generic
-/// function signatures and bodies, and unannotated transparent aliases whose
-/// initializer is an identifier naming a builtin type or another alias.
-/// Generic bodies are checked once under rigid parameters and remain wrapped
-/// explicitly in HIR; generic application and call inference are later
-/// capabilities. Alias syntax already admits ordinary expressions; broader
+/// function signatures and bodies, explicit generic function calls, and
+/// unannotated transparent aliases whose initializer is an identifier naming a
+/// builtin type or another alias. Generic bodies are checked once under rigid
+/// parameters and remain wrapped explicitly in HIR; generic call inference is
+/// a later capability. Alias syntax already admits ordinary expressions; broader
 /// compile-time evaluation and contextual alias annotations also remain later
 /// capabilities. Literate scrap references should be resolved and parsed by a
 /// higher layer before this API is asked to check their contents.
@@ -170,17 +171,9 @@ impl CheckedProgram {
 /// The dump is intended for tests and early compiler debugging, not as a stable
 /// interchange format.
 pub fn dump_hir_program(program: &CheckedProgram) -> String {
-    dump_hir_modules(program.types(), program.modules())
-}
+    let mut dumper = HIRTreeDumper::new(program.types(), program.declarations());
 
-/// Formats HIR modules as a simple debug tree.
-///
-/// The dump is intentionally compact and follows HIR structure rather than
-/// concrete syntax.
-fn dump_hir_modules(types: &TypeStore, modules: &[HIRModule]) -> String {
-    let mut dumper = HIRTreeDumper::new(types);
-
-    for module in modules {
+    for module in program.modules() {
         dumper.dump_module(module);
     }
 
@@ -980,6 +973,7 @@ struct SemanticChecker<'syntax> {
     types: TypeStore,
     declarations: DeclarationIndex,
     semantic_database: SemanticDatabase,
+    compile_time_terms: CompileTimeTermStore,
     indexed_aliases: Vec<IndexedAlias<'syntax>>,
     indexed_functions: Vec<IndexedFunction<'syntax>>,
     indexed_declaration_spans: HashSet<Span>,
@@ -1010,6 +1004,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             types,
             declarations,
             semantic_database: SemanticDatabase::new(),
+            compile_time_terms: CompileTimeTermStore::new(),
             indexed_aliases: Vec::new(),
             indexed_functions: Vec::new(),
             indexed_declaration_spans: HashSet::new(),
@@ -1440,10 +1435,10 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     /// Demands canonical callable information without forcing a function body.
     ///
-    /// The full declaration reference is the query key because later generic
-    /// substitutions may change a callable's signature.  The current provider
-    /// accepts only the empty environment, but that is a capability boundary
-    /// rather than a second identity model.
+    /// The full declaration reference is the query key because generic
+    /// substitutions can change every type in a callable signature. A
+    /// specialized query instantiates the one parametric generic template; it
+    /// never rechecks the wrapped function's source signature or body.
     fn query_callable_signature(&mut self, declaration: DeclRef) -> CallableSignature {
         let query = SemanticQuery::CallableSignature(declaration);
 
@@ -1676,6 +1671,10 @@ impl<'syntax> SemanticChecker<'syntax> {
     }
 
     fn compute_callable_signature(&mut self, declaration: DeclRef) -> CallableSignature {
+        if declaration.substitutions() != self.declarations.empty_substitutions() {
+            return self.compute_specialized_callable_signature(declaration);
+        }
+
         let indexed = self
             .indexed_functions
             .iter()
@@ -1684,6 +1683,78 @@ impl<'syntax> SemanticChecker<'syntax> {
             .expect("callable-signature queries must target indexed function content");
 
         self.check_function_signature(indexed.syntax)
+    }
+
+    /// Instantiates a generic callable template under one canonical frame.
+    ///
+    /// The frame contains normalized arguments, while the template retains the
+    /// empty-context identities of its rigid parameters. Overlaying those exact
+    /// identities makes nested selection safe: an outer environment may have
+    /// recontextualized the applied generic, but cannot change which template
+    /// binder each callable type denotes.
+    fn compute_specialized_callable_signature(
+        &mut self,
+        declaration: DeclRef,
+    ) -> CallableSignature {
+        let frame = self
+            .declarations
+            .substitution_environment(declaration.substitutions())
+            .expect("a checked declaration reference should retain a valid environment")
+            .clone();
+        let generic = frame
+            .generic()
+            .expect("a non-empty specialization environment should have a generic frame");
+        let generic_content = self
+            .declarations
+            .content(generic.content())
+            .expect("a specialization frame should name valid generic content");
+        let DeclContentKind::Generic(generic_kind) = generic_content.kind() else {
+            panic!("a specialization frame must name generic declaration content");
+        };
+        assert_eq!(
+            generic_kind.inner_content(),
+            declaration.content(),
+            "a specialized callable frame must apply the generic wrapping its function content",
+        );
+        let template_declaration =
+            DeclRef::new(generic.content(), self.declarations.empty_substitutions());
+        let template = self.query_generic_signature(template_declaration);
+        assert_eq!(
+            template.parameters().len(),
+            frame.arguments().len(),
+            "a canonical specialization frame must parallel its generic telescope",
+        );
+
+        let normalizer = CompileTimeNormalizer::new(
+            &self.types,
+            &self.declarations,
+            &self.semantic_database,
+            &self.compile_time_terms,
+        );
+        let mut environment = normalizer
+            .environment_for(declaration.substitutions())
+            .expect("a checked specialization frame should normalize");
+        for (parameter, argument) in template.parameters().iter().zip(frame.arguments()) {
+            environment = environment.with_substitution(parameter.declaration(), argument.clone());
+        }
+        let instantiate = |checked_type| {
+            normalizer
+                .normalize_checked_type(checked_type, &environment)
+                .expect("a successfully checked generic argument must instantiate callable types")
+        };
+        let return_type = instantiate(template.callable_signature().return_type());
+        let parameter_types = template
+            .callable_signature()
+            .parameter_types()
+            .iter()
+            .copied()
+            .map(instantiate)
+            .collect();
+
+        CallableSignature {
+            parameter_types,
+            return_type,
+        }
     }
 
     fn check_function_signature(
@@ -2200,11 +2271,15 @@ impl<'syntax> SemanticChecker<'syntax> {
             ),
             ExpressionSyntax::GenericApplication(_) => (
                 "generic applications in type annotations are not implemented yet",
-                "the syntax is valid, but generic specialization is not checked yet",
+                "generic applications in type annotations remain a later capability",
             ),
             ExpressionSyntax::MemberAccess(_) => (
                 "member access in type annotations is not implemented yet",
                 "the syntax is valid, but compile-time member lookup is not checked yet",
+            ),
+            ExpressionSyntax::InfixOperatorSequence(_) => (
+                "operator expressions in type annotations are not implemented yet",
+                "the syntax is valid, but compile-time operator resolution is not available here yet",
             ),
             ExpressionSyntax::Identifier(_) => unreachable!("identifier resolution is separate"),
         };
@@ -2546,6 +2621,20 @@ impl<'syntax> SemanticChecker<'syntax> {
                     self.types.error(),
                 ))
             }
+            ExpressionSyntax::InfixOperatorSequence(_) => {
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    "runtime operator expressions are not implemented yet",
+                    Label::new(
+                        expression.span(),
+                        "the prototype resolves `+` only while checking compile-time generic arguments",
+                    ),
+                ));
+                IntermediateExpression::Error(HIRErrorExpression::new(
+                    expression.span(),
+                    self.types.error(),
+                ))
+            }
         }
     }
 
@@ -2633,22 +2722,34 @@ impl<'syntax> SemanticChecker<'syntax> {
         expression: &CallExpressionSyntax,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> IntermediateExpression {
-        let callee_syntax = match expression.callee() {
-            ExpressionSyntax::Identifier(callee) => callee,
-            ExpressionSyntax::GenericApplication(_) => {
-                self.emit_diagnostic(Diagnostic::new(
-                    Severity::Error,
-                    "generic function application is not implemented yet",
-                    Label::new(
-                        expression.callee().span(),
-                        "the specialized callee is preserved instead of being reduced to its base name",
-                    ),
-                ));
+        let (callee_name, callee_span, callee, signature) = match expression.callee() {
+            ExpressionSyntax::Identifier(callee_syntax) => {
+                let Some((callee, signature)) =
+                    self.resolve_direct_function_callee(callee_syntax, environment.body_scope)
+                else {
+                    return IntermediateExpression::Error(HIRErrorExpression::new(
+                        expression.span(),
+                        self.types.error(),
+                    ));
+                };
 
-                return IntermediateExpression::Error(HIRErrorExpression::new(
-                    expression.span(),
-                    self.types.error(),
-                ));
+                (
+                    callee_syntax.name().text().to_owned(),
+                    callee_syntax.span(),
+                    callee,
+                    signature,
+                )
+            }
+            ExpressionSyntax::GenericApplication(application) => {
+                let Some(resolved) = self.resolve_explicit_generic_callee(application, environment)
+                else {
+                    return IntermediateExpression::Error(HIRErrorExpression::new(
+                        expression.span(),
+                        self.types.error(),
+                    ));
+                };
+
+                resolved
             }
             _ => {
                 self.emit_diagnostic(Diagnostic::new(
@@ -2666,21 +2767,12 @@ impl<'syntax> SemanticChecker<'syntax> {
                 ));
             }
         };
-        let callee_name = callee_syntax.name().text();
-        let Some((callee, signature)) =
-            self.resolve_direct_function_callee(callee_syntax, environment.body_scope)
-        else {
-            return IntermediateExpression::Error(HIRErrorExpression::new(
-                expression.span(),
-                self.types.error(),
-            ));
-        };
 
         if expression.arguments().len() != signature.parameter_types.len() {
             self.diagnose_wrong_argument_count(
                 expression,
                 callee,
-                callee_name,
+                &callee_name,
                 signature.parameter_types.len(),
             );
 
@@ -2701,12 +2793,474 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         IntermediateExpression::Checked(HIRExpression::Call(HIRCallExpression {
             span: expression.span(),
-            callee_name: callee_name.to_owned(),
-            callee_span: callee_syntax.span(),
+            callee_name,
+            callee_span,
             callee,
             arguments,
             checked_type: signature.return_type,
         }))
+    }
+
+    /// Resolves one explicitly specialized identifier callee.
+    ///
+    /// The generic signature is demanded before any argument is interpreted,
+    /// so the source expressions cross the compile-time boundary against one
+    /// complete telescope. The shared specialization transaction then commits
+    /// at most one environment frame. No generic body is demanded here: the
+    /// selected inner declaration reuses the body checked parametrically at its
+    /// definition.
+    fn resolve_explicit_generic_callee(
+        &mut self,
+        application: &GenericApplicationExpressionSyntax,
+        environment: &FunctionBodyEnvironment<'_>,
+    ) -> Option<(String, Span, DeclRef, CallableSignature)> {
+        let ExpressionSyntax::Identifier(base) = application.base() else {
+            self.emit_diagnostic(Diagnostic::new(
+                Severity::Error,
+                "this generic-application base is not implemented yet",
+                Label::new(
+                    application.base().span(),
+                    "the prototype currently requires a direct identifier generic base",
+                ),
+            ));
+
+            return None;
+        };
+        let generic_name = base.name().text();
+        let generic = match self
+            .declarations
+            .lookup(environment.body_scope, generic_name)
+        {
+            NameLookup::NotFound => {
+                self.diagnose_unknown_name(base);
+
+                return None;
+            }
+            NameLookup::Overloaded(overloads) => {
+                let redeclarations =
+                    self.query_redeclaration_validation(self.declarations.module_scope());
+                if overloads
+                    .candidates()
+                    .iter()
+                    .any(|candidate| redeclarations.is_duplicate(candidate.declaration().content()))
+                {
+                    return None;
+                }
+
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "overload resolution for generic application `{generic_name}` is not implemented yet"
+                    ),
+                    Label::new(
+                        base.span(),
+                        "this generic base denotes more than one declaration candidate",
+                    ),
+                ));
+
+                return None;
+            }
+            NameLookup::Unique(candidate) => candidate.declaration(),
+        };
+        let content = self
+            .declarations
+            .content(generic.content())
+            .expect("a lookup candidate should resolve in the declaration index");
+        if !matches!(content.kind(), DeclContentKind::Generic(_)) {
+            self.emit_diagnostic(Diagnostic::new(
+                Severity::Error,
+                format!("`{generic_name}` is not a generic declaration"),
+                Label::new(
+                    base.span(),
+                    "generic arguments cannot be applied to this value",
+                ),
+            ));
+
+            return None;
+        }
+
+        let template_signature = self.query_generic_signature(generic);
+        if template_signature.contains_error() {
+            return None;
+        }
+        if application.arguments().len() != template_signature.parameters().len() {
+            self.diagnose_wrong_generic_argument_count(
+                application,
+                generic_name,
+                template_signature.parameters().len(),
+            );
+
+            return None;
+        }
+
+        let mut arguments = Vec::with_capacity(application.arguments().len());
+        for argument in application.arguments() {
+            arguments.push(self.pre_check_compile_time_argument(argument, environment)?);
+        }
+
+        let specialized = match specialization::specialize_generic_with_signature(
+            &self.types,
+            &mut self.declarations,
+            &self.semantic_database,
+            &self.compile_time_terms,
+            generic,
+            &template_signature,
+            arguments,
+        ) {
+            Ok(specialized) => specialized,
+            Err(error) => {
+                self.diagnose_generic_specialization_error(
+                    application,
+                    generic_name,
+                    &template_signature,
+                    error,
+                );
+
+                return None;
+            }
+        };
+        let signature = self.query_callable_signature(specialized);
+        if signature.contains_error() {
+            return None;
+        }
+
+        Some((
+            generic_name.to_owned(),
+            application.span(),
+            specialized,
+            signature,
+        ))
+    }
+
+    /// Crosses one ordinary source expression into the compile-time category.
+    ///
+    /// This operation recognizes syntax and declaration meaning, while the
+    /// normalizer remains deliberately ignorant of source spellings. In
+    /// particular, the sole supported infix form becomes an explicit
+    /// `IntegerAdd` intrinsic before it reaches specialization.
+    fn pre_check_compile_time_argument(
+        &mut self,
+        expression: &ExpressionSyntax,
+        environment: &FunctionBodyEnvironment<'_>,
+    ) -> Option<SpecializationArgument> {
+        match expression {
+            ExpressionSyntax::IntegerLiteral(literal) => {
+                let value = match literal.token().text().parse::<i32>() {
+                    Ok(value) => value,
+                    Err(_) => {
+                        self.emit_diagnostic(Diagnostic::new(
+                            Severity::Error,
+                            "integer generic argument is outside the prototype `Int32` range",
+                            Label::new(
+                                literal.span(),
+                                "this integer cannot be represented as `Int32`",
+                            ),
+                        ));
+
+                        return None;
+                    }
+                };
+
+                Some(SpecializationArgument::CompileTime(
+                    CompileTimeTerm::Concrete(self.types.int32_value(value)),
+                ))
+            }
+            ExpressionSyntax::Identifier(identifier) => {
+                self.pre_check_compile_time_identifier(identifier, environment)
+            }
+            ExpressionSyntax::InfixOperatorSequence(sequence) => {
+                self.pre_check_compile_time_infix_sequence(sequence, environment)
+            }
+            ExpressionSyntax::StringLiteral(_)
+            | ExpressionSyntax::Call(_)
+            | ExpressionSyntax::GenericApplication(_)
+            | ExpressionSyntax::MemberAccess(_) => {
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    "this expression is not available as a compile-time generic argument",
+                    Label::new(
+                        expression.span(),
+                        "the prototype cannot evaluate this expression during compilation",
+                    ),
+                ));
+
+                None
+            }
+        }
+    }
+
+    fn pre_check_compile_time_identifier(
+        &mut self,
+        identifier: &IdentifierExpressionSyntax,
+        environment: &FunctionBodyEnvironment<'_>,
+    ) -> Option<SpecializationArgument> {
+        let name = identifier.name().text();
+        let declaration = match self.declarations.lookup(environment.body_scope, name) {
+            NameLookup::NotFound => {
+                self.diagnose_unknown_name(identifier);
+
+                return None;
+            }
+            NameLookup::Overloaded(_) => {
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    format!("ambiguous compile-time generic argument `{name}`"),
+                    Label::new(
+                        identifier.span(),
+                        "this name denotes more than one declaration candidate",
+                    ),
+                ));
+
+                return None;
+            }
+            NameLookup::Unique(candidate) => candidate.declaration(),
+        };
+        let kind = self
+            .declarations
+            .content(declaration.content())
+            .expect("a lookup candidate should resolve in the declaration index")
+            .kind()
+            .clone();
+
+        match kind {
+            DeclContentKind::BuiltinType(builtin) => Some(SpecializationArgument::CompileTime(
+                builtin.checked_type().as_compile_time_term(),
+            )),
+            DeclContentKind::Alias(_) => Some(SpecializationArgument::CompileTime(
+                self.query_alias_value(declaration),
+            )),
+            DeclContentKind::GenericParameter(_) => {
+                let parameter = environment
+                    .generic_parameters
+                    .iter()
+                    .find(|parameter| parameter.declaration.content() == declaration.content())
+                    .expect("a visible generic parameter should belong to the body environment");
+
+                Some(SpecializationArgument::CompileTime(parameter.term()))
+            }
+            DeclContentKind::FunctionParameter(_) => {
+                let parameter = environment
+                    .function_parameters
+                    .iter()
+                    .find(|parameter| parameter.declaration.content() == declaration.content())
+                    .expect("a visible function parameter should belong to the body environment");
+
+                Some(SpecializationArgument::RuntimeOnly {
+                    checked_type: parameter.checked_type(),
+                })
+            }
+            DeclContentKind::Function(_) | DeclContentKind::Generic(_) => {
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    format!("`{name}` is not a compile-time value"),
+                    Label::new(
+                        identifier.span(),
+                        "this declaration cannot be used as a generic argument",
+                    ),
+                ));
+
+                None
+            }
+        }
+    }
+
+    fn pre_check_compile_time_infix_sequence(
+        &mut self,
+        sequence: &InfixOperatorSequenceExpressionSyntax,
+        environment: &FunctionBodyEnvironment<'_>,
+    ) -> Option<SpecializationArgument> {
+        if sequence.operators().len() != 1 {
+            self.emit_diagnostic(Diagnostic::new(
+                Severity::Error,
+                "compile-time infix sequences with more than one operator are not implemented yet",
+                Label::new(
+                    sequence.span(),
+                    "operator precedence resolution is a later capability",
+                ),
+            ));
+
+            return None;
+        }
+        let operator = &sequence.operators()[0];
+        if operator.text() != "+" {
+            self.emit_diagnostic(Diagnostic::new(
+                Severity::Error,
+                format!(
+                    "compile-time operator `{}` is not implemented yet",
+                    operator.text()
+                ),
+                Label::new(
+                    operator.span(),
+                    "the prototype currently supports only `+` in compile-time infix expressions",
+                ),
+            ));
+
+            return None;
+        }
+        let [left, right] = sequence.operands() else {
+            unreachable!("one operator in a valid infix CST has exactly two operands")
+        };
+        let left = self.pre_check_compile_time_argument(left, environment)?;
+        let right = self.pre_check_compile_time_argument(right, environment)?;
+        let (SpecializationArgument::CompileTime(left), SpecializationArgument::CompileTime(right)) =
+            (left, right)
+        else {
+            let checked_type = match (left, right) {
+                (SpecializationArgument::RuntimeOnly { checked_type }, _)
+                | (_, SpecializationArgument::RuntimeOnly { checked_type }) => checked_type,
+                _ => unreachable!("compile-time addition operands have two exhaustive categories"),
+            };
+
+            return Some(SpecializationArgument::RuntimeOnly { checked_type });
+        };
+        let term = self
+            .compile_time_terms
+            .intrinsic_application(CompileTimeIntrinsic::IntegerAdd, [left, right])
+            .expect("the source checker supplies the intrinsic's exact arity");
+
+        Some(SpecializationArgument::CompileTime(term))
+    }
+
+    fn diagnose_wrong_generic_argument_count(
+        &mut self,
+        application: &GenericApplicationExpressionSyntax,
+        generic_name: &str,
+        expected: usize,
+    ) {
+        let actual = application.arguments().len();
+        let expected_noun = if expected == 1 {
+            "argument"
+        } else {
+            "arguments"
+        };
+        let actual_verb = if actual == 1 { "was" } else { "were" };
+        let clause_span = Span::new(
+            application.left_angle().span().source_id(),
+            application.left_angle().span().start(),
+            application.right_angle().span().end(),
+        )
+        .expect("one generic argument clause should form a valid source span");
+
+        self.emit_diagnostic(Diagnostic::new(
+            Severity::Error,
+            format!(
+                "generic `{generic_name}` expects {expected} {expected_noun}, but {actual} {actual_verb} provided"
+            ),
+            Label::new(clause_span, "generic application has the wrong number of arguments"),
+        ));
+    }
+
+    fn diagnose_generic_specialization_error(
+        &mut self,
+        application: &GenericApplicationExpressionSyntax,
+        generic_name: &str,
+        signature: &GenericSignature,
+        error: GenericSpecializationError,
+    ) {
+        let argument_index = match &error {
+            GenericSpecializationError::RuntimeOnlyArgument { argument_index, .. }
+            | GenericSpecializationError::ParameterTypeNormalization { argument_index, .. }
+            | GenericSpecializationError::PoisonedParameterType { argument_index, .. }
+            | GenericSpecializationError::ArgumentNormalization { argument_index, .. }
+            | GenericSpecializationError::PoisonedArgument { argument_index, .. }
+            | GenericSpecializationError::ArgumentTypeNormalization { argument_index, .. }
+            | GenericSpecializationError::PoisonedArgumentType { argument_index, .. }
+            | GenericSpecializationError::ArgumentTypeMismatch { argument_index, .. }
+            | GenericSpecializationError::TypeRelationFailed { argument_index, .. } => {
+                Some(*argument_index)
+            }
+            GenericSpecializationError::ForeignDeclaration { .. }
+            | GenericSpecializationError::NotGeneric { .. }
+            | GenericSpecializationError::MissingGenericSignature { .. }
+            | GenericSpecializationError::WrongArgumentCount { .. }
+            | GenericSpecializationError::EnvironmentNormalization { .. }
+            | GenericSpecializationError::InvalidSpecializationEnvironment { .. } => None,
+        };
+        let argument = argument_index.and_then(|index| application.arguments().get(index));
+
+        let diagnostic = match &error {
+            GenericSpecializationError::RuntimeOnlyArgument { argument_index, .. } => {
+                let argument = argument.expect("runtime-only errors identify an argument");
+                let label = if let ExpressionSyntax::Identifier(identifier) = argument {
+                    format!(
+                        "runtime parameter `{}` cannot be used as a generic argument",
+                        identifier.name().text()
+                    )
+                } else {
+                    "this expression requires runtime evaluation".to_owned()
+                };
+
+                Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "generic argument {} to `{generic_name}` is not available at compile time",
+                        argument_index + 1
+                    ),
+                    Label::new(argument.span(), label),
+                )
+            }
+            GenericSpecializationError::ArgumentNormalization {
+                argument_index,
+                source: CompileTimeNormalizationError::IntegerOverflow { .. },
+                ..
+            } => Diagnostic::new(
+                Severity::Error,
+                format!(
+                    "compile-time evaluation of generic argument {} to `{generic_name}` overflowed `Int32`",
+                    argument_index + 1
+                ),
+                Label::new(
+                    argument.expect("overflow errors identify an argument").span(),
+                    "this addition is outside the range of `Int32`",
+                ),
+            ),
+            GenericSpecializationError::ArgumentTypeMismatch {
+                argument_index,
+                actual,
+                ..
+            } => {
+                let parameter = signature.parameters()[*argument_index];
+                let parameter_binding = self
+                    .declarations
+                    .binding(parameter.binding())
+                    .expect("a checked generic parameter should retain its binding");
+                let parameter_name = parameter_binding.name();
+                let expected =
+                    format_diagnostic_display(&self.types.display(parameter.declared_type()));
+                let actual = self.display_normalized_type(actual);
+
+                Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "generic argument {} to `{generic_name}` has type `{actual}`, but `{parameter_name}` expects `{expected}`",
+                        argument_index + 1
+                    ),
+                    Label::new(
+                        argument.expect("type mismatch errors identify an argument").span(),
+                        format!("this argument does not satisfy `{parameter_name}: {expected}`"),
+                    ),
+                )
+            }
+            _ => Diagnostic::new(
+                Severity::Error,
+                format!("could not specialize generic `{generic_name}`"),
+                Label::new(application.span(), error.to_string()),
+            ),
+        };
+
+        self.emit_diagnostic(diagnostic);
+    }
+
+    fn display_normalized_type(&self, normal: &CompileTimeNormalForm) -> String {
+        let CompileTimeNormalForm::Concrete(value) = normal else {
+            return "<symbolic>".to_owned();
+        };
+        let Some(type_id) = value.as_type_value() else {
+            return "<non-type>".to_owned();
+        };
+        let checked = CheckedTypeTerm::new(CompileTimeTerm::Concrete(*value), type_id);
+
+        format_diagnostic_display(&self.types.display(checked))
     }
 
     /// Resolves the declaration and signature needed to check a direct call.
@@ -2949,16 +3503,18 @@ impl IntermediateExpression {
     }
 }
 
-struct HIRTreeDumper<'types> {
-    types: &'types TypeStore,
+struct HIRTreeDumper<'program> {
+    types: &'program TypeStore,
+    declarations: &'program DeclarationIndex,
     output: String,
     indent: usize,
 }
 
-impl<'types> HIRTreeDumper<'types> {
-    fn new(types: &'types TypeStore) -> Self {
+impl<'program> HIRTreeDumper<'program> {
+    fn new(types: &'program TypeStore, declarations: &'program DeclarationIndex) -> Self {
         Self {
             types,
+            declarations,
             output: String::new(),
             indent: 0,
         }
@@ -3079,9 +3635,9 @@ impl<'types> HIRTreeDumper<'types> {
                 format_diagnostic_display(&self.types.display(expression.checked_type()))
             )),
             HIRExpression::Call(expression) => {
+                let callee = self.format_call_callee(expression);
                 self.line(format_args!(
-                    "call {} : {}",
-                    expression.callee_name(),
+                    "call {callee} : {}",
                     format_diagnostic_display(&self.types.display(expression.checked_type()))
                 ));
                 self.indented(|dumper| {
@@ -3090,6 +3646,91 @@ impl<'types> HIRTreeDumper<'types> {
                     }
                 });
             }
+        }
+    }
+
+    /// Formats the canonical arguments carried by a specialized callee.
+    ///
+    /// HIR preserves source spelling for diagnostics, but debug output should
+    /// expose semantic identity. Definitionally equal source arguments thus
+    /// render identically after specialization interning.
+    fn format_call_callee(&self, expression: &HIRCallExpression) -> String {
+        let Some(environment) = self
+            .declarations
+            .substitution_environment(expression.callee().substitutions())
+        else {
+            return expression.callee_name().to_owned();
+        };
+        let Some(generic) = environment.generic() else {
+            return expression.callee_name().to_owned();
+        };
+        let Some(content) = self.declarations.content(generic.content()) else {
+            return expression.callee_name().to_owned();
+        };
+        let DeclContentKind::Generic(generic_kind) = content.kind() else {
+            return expression.callee_name().to_owned();
+        };
+        if generic_kind.inner_content() != expression.callee().content() {
+            return expression.callee_name().to_owned();
+        }
+        let arguments = environment
+            .arguments()
+            .iter()
+            .map(|argument| self.format_compile_time_normal_form(argument))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        format!("{}<{arguments}>", expression.callee_name())
+    }
+
+    fn format_compile_time_normal_form(&self, normal: &CompileTimeNormalForm) -> String {
+        match normal {
+            CompileTimeNormalForm::Concrete(value) => {
+                if let Some(type_id) = value.as_type_value() {
+                    let checked = CheckedTypeTerm::new(CompileTimeTerm::Concrete(*value), type_id);
+
+                    format_diagnostic_display(&self.types.display(checked))
+                } else if let Some((_, _, value)) = value.as_signed_integer() {
+                    value.to_string()
+                } else {
+                    "<concrete>".to_owned()
+                }
+            }
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(declaration)) => {
+                self.declarations
+                    .content(declaration.content())
+                    .and_then(|content| self.declarations.binding(content.binding()))
+                    .map_or_else(
+                        || "<parameter>".to_owned(),
+                        |binding| binding.name().to_owned(),
+                    )
+            }
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::IntrinsicApplication {
+                intrinsic: CompileTimeIntrinsic::IntegerAdd,
+                arguments,
+            }) => arguments
+                .iter()
+                .map(|argument| self.format_compile_time_normal_form(argument))
+                .collect::<Vec<_>>()
+                .join(" + "),
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
+                declaration,
+                arguments,
+            }) => {
+                let name = self
+                    .declarations
+                    .content(declaration.content())
+                    .and_then(|content| self.declarations.binding(content.binding()))
+                    .map_or("<specialization>", DeclBinding::name);
+                let arguments = arguments
+                    .iter()
+                    .map(|argument| self.format_compile_time_normal_form(argument))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+
+                format!("{name}<{arguments}>")
+            }
+            CompileTimeNormalForm::Poisoned { .. } => "<error>".to_owned(),
         }
     }
 

@@ -724,6 +724,8 @@ pub enum ExpressionSyntax {
     GenericApplication(Box<GenericApplicationExpressionSyntax>),
     /// A postfix member selection.
     MemberAccess(Box<MemberAccessExpressionSyntax>),
+    /// An unresolved, flat sequence of infix operators and their operands.
+    InfixOperatorSequence(Box<InfixOperatorSequenceExpressionSyntax>),
 }
 
 impl ExpressionSyntax {
@@ -736,7 +738,39 @@ impl ExpressionSyntax {
             ExpressionSyntax::Call(expression) => expression.span(),
             ExpressionSyntax::GenericApplication(expression) => expression.span(),
             ExpressionSyntax::MemberAccess(expression) => expression.span(),
+            ExpressionSyntax::InfixOperatorSequence(expression) => expression.span(),
         }
+    }
+}
+
+/// Concrete syntax for a sequence of unresolved infix operations.
+///
+/// Operator declarations, rather than a parser-owned precedence table,
+/// determine how Lace operators associate.  The syntax tree therefore keeps
+/// every source operand and operator in one flat sequence for semantic
+/// resolution.  The parser guarantees that a sequence has at least two
+/// operands and that `operators().len() + 1 == operands().len()`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InfixOperatorSequenceExpressionSyntax {
+    span: Span,
+    operands: Vec<ExpressionSyntax>,
+    operators: Vec<SyntaxToken>,
+}
+
+impl InfixOperatorSequenceExpressionSyntax {
+    /// Returns the source span from the first operand through the last.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns postfix operands in source order.
+    pub fn operands(&self) -> &[ExpressionSyntax] {
+        &self.operands
+    }
+
+    /// Returns the exact unresolved operator tokens in source order.
+    pub fn operators(&self) -> &[SyntaxToken] {
+        &self.operators
     }
 }
 
@@ -1105,6 +1139,20 @@ enum SyntaxConstruct {
     ReturnStatement,
 }
 
+/// A context-sensitive token that delimits an expression without belonging to
+/// the ordinary expression grammar.
+///
+/// A closing generic angle is lexed as an operator, so an expression parser
+/// that merely collects operator tokens would otherwise absorb `>` (or the
+/// leading angle of `>>`) as an infix operation.  Keeping this boundary as an
+/// explicit parser input confines that exception to angle-delimited lists;
+/// ordinary expressions remain free to use `>` as an operator.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExpressionBoundary {
+    Ordinary,
+    ClosingAngle,
+}
+
 impl SyntaxConstruct {
     fn category(self) -> SyntaxCategory {
         match self {
@@ -1364,7 +1412,7 @@ impl<'code> Parser<'code> {
         let name = self.expect_token_kind(TokenKind::Identifier, "generic parameter name")?;
         let annotation = if self.current_token_kind() == Some(&TokenKind::Colon) {
             let colon = self.consume_current_token()?;
-            let type_expression = self.parse_expression()?;
+            let type_expression = self.parse_expression_before_closing_angle()?;
             let span = span_between(colon.span(), type_expression.span());
 
             Some(ColonAnnotationSyntax {
@@ -1545,6 +1593,61 @@ impl<'code> Parser<'code> {
     }
 
     fn parse_expression(&mut self) -> Result<ExpressionSyntax, ParseError> {
+        self.parse_infix_operator_sequence(ExpressionBoundary::Ordinary)
+    }
+
+    fn parse_expression_before_closing_angle(&mut self) -> Result<ExpressionSyntax, ParseError> {
+        self.parse_infix_operator_sequence(ExpressionBoundary::ClosingAngle)
+    }
+
+    /// Parses the postfix operands of one unresolved infix sequence.
+    ///
+    /// Keeping postfix construction below infix collection ensures that a
+    /// source form such as `f<T>(x) + y.member` exposes two complete operands,
+    /// while leaving precedence and associativity entirely unresolved.
+    fn parse_infix_operator_sequence(
+        &mut self,
+        boundary: ExpressionBoundary,
+    ) -> Result<ExpressionSyntax, ParseError> {
+        let first_operand = self.parse_postfix_expression()?;
+        if self.infix_sequence_ends_at(boundary)
+            || self.current_token_kind() != Some(&TokenKind::Operator)
+        {
+            return Ok(first_operand);
+        }
+
+        let first_span = first_operand.span();
+        let mut operands = vec![first_operand];
+        let mut operators = Vec::new();
+        let last_span = loop {
+            operators.push(self.consume_current_token()?);
+            let operand = self.parse_postfix_expression()?;
+            let operand_span = operand.span();
+            operands.push(operand);
+
+            if self.infix_sequence_ends_at(boundary)
+                || self.current_token_kind() != Some(&TokenKind::Operator)
+            {
+                break operand_span;
+            }
+        };
+
+        debug_assert_eq!(operators.len() + 1, operands.len());
+        Ok(ExpressionSyntax::InfixOperatorSequence(Box::new(
+            InfixOperatorSequenceExpressionSyntax {
+                span: span_between(first_span, last_span),
+                operands,
+                operators,
+            },
+        )))
+    }
+
+    fn infix_sequence_ends_at(&self, boundary: ExpressionBoundary) -> bool {
+        boundary == ExpressionBoundary::ClosingAngle
+            && self.current_token_starts_with_closing_angle()
+    }
+
+    fn parse_postfix_expression(&mut self) -> Result<ExpressionSyntax, ParseError> {
         let mut expression = self.parse_primary_expression()?;
 
         loop {
@@ -1638,7 +1741,7 @@ impl<'code> Parser<'code> {
 
         if !self.current_token_starts_with_closing_angle() {
             loop {
-                arguments.push(self.parse_expression()?);
+                arguments.push(self.parse_expression_before_closing_angle()?);
 
                 if self.current_token_kind() != Some(&TokenKind::Comma) {
                     break;

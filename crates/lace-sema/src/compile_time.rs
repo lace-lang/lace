@@ -580,6 +580,49 @@ impl Error for CompileTimeNormalizationError {
     }
 }
 
+/// Failure to instantiate one already-checked type under substitutions.
+///
+/// Normalization and type projection are intentionally separate boundaries.
+/// A normal form may be valid compile-time knowledge without being one of the
+/// type forms the current [`TypeStore`] can represent. Keeping that capability
+/// failure distinct lets callable-signature instantiation recover without
+/// treating an unsupported neutral type computation as malformed evaluation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum CheckedTypeNormalizationError {
+    /// Evaluation of the checked type term itself failed.
+    Normalization(CompileTimeNormalizationError),
+    /// A concrete or rigid normal form did not denote a type in this owner.
+    TypeProjection {
+        normal: CompileTimeNormalForm,
+        source: TypeProjectionError,
+    },
+    /// The normal form may denote a type, but the current type store cannot
+    /// project this structural compile-time form into a checked type term.
+    UnsupportedNormalForm { normal: CompileTimeNormalForm },
+}
+
+impl fmt::Display for CheckedTypeNormalizationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Normalization(source) => source.fmt(formatter),
+            Self::TypeProjection { source, .. } => source.fmt(formatter),
+            Self::UnsupportedNormalForm { .. } => formatter.write_str(
+                "normalized compile-time structure cannot yet be represented as a checked type",
+            ),
+        }
+    }
+}
+
+impl Error for CheckedTypeNormalizationError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Normalization(source) => Some(source),
+            Self::TypeProjection { source, .. } => Some(source),
+            Self::UnsupportedNormalForm { .. } => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum EvaluationValue {
     Concrete(ConcreteValue),
@@ -645,6 +688,52 @@ impl<'a> CompileTimeNormalizer<'a> {
     ) -> Result<CompileTimeNormalForm, CompileTimeNormalizationError> {
         self.validate_environment(environment)?;
         self.evaluate(term, environment).map(Self::reify)
+    }
+
+    /// Instantiates a checked type under one normalization environment.
+    ///
+    /// Concrete type values and rigid type parameters already have canonical
+    /// representatives in [`TypeStore`] and can therefore cross back from
+    /// normal-form knowledge to [`CheckedTypeTerm`]. Poison preserves the
+    /// program's ordinary error type. Compound neutral structure remains a
+    /// deliberate capability boundary until type identity can represent such
+    /// applications without discarding their semantic arguments.
+    pub(crate) fn normalize_checked_type(
+        &self,
+        checked_type: CheckedTypeTerm,
+        environment: &NormalizationEnvironment,
+    ) -> Result<CheckedTypeTerm, CheckedTypeNormalizationError> {
+        let normal = self
+            .normalize(checked_type.as_compile_time_term(), environment)
+            .map_err(CheckedTypeNormalizationError::Normalization)?;
+
+        let term = match normal {
+            CompileTimeNormalForm::Concrete(value) => CompileTimeTerm::Concrete(value),
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(declaration)) => {
+                CompileTimeTerm::RigidParameter(declaration)
+            }
+            CompileTimeNormalForm::Poisoned { .. } => return Ok(self.types.error()),
+            normal @ CompileTimeNormalForm::Neutral(
+                NeutralCompileTimeTerm::IntrinsicApplication { .. }
+                | NeutralCompileTimeTerm::Specialization { .. },
+            ) => {
+                return Err(CheckedTypeNormalizationError::UnsupportedNormalForm { normal });
+            }
+        };
+
+        self.types.project_type_term(term).map_err(|source| {
+            let normal = match term {
+                CompileTimeTerm::Concrete(value) => CompileTimeNormalForm::Concrete(value),
+                CompileTimeTerm::RigidParameter(declaration) => CompileTimeNormalForm::Neutral(
+                    NeutralCompileTimeTerm::RigidParameter(declaration),
+                ),
+                CompileTimeTerm::Compound(_) | CompileTimeTerm::Error { .. } => {
+                    unreachable!("only projectable normal-form cases reach type projection")
+                }
+            };
+
+            CheckedTypeNormalizationError::TypeProjection { normal, source }
+        })
     }
 
     /// Compares normalized structure without invoking any other type relation.

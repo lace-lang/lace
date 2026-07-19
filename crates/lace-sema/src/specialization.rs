@@ -18,8 +18,9 @@ use std::fmt;
 
 use crate::{
     CheckedProgram, CheckedTypeTerm, CompileTimeNormalForm, CompileTimeNormalizationError,
-    CompileTimeTerm, CompileTimeTermStore, DeclContentKind, DeclRef, SemanticFact, SemanticQuery,
-    SubstitutionEnvironmentError, TrueSubtypeRelation, TypeID, TypeStoreError,
+    CompileTimeNormalizer, CompileTimeTerm, CompileTimeTermStore, DeclContentKind, DeclRef,
+    DeclarationIndex, GenericSignature, SemanticDatabase, SemanticFact, SemanticQuery,
+    SubstitutionEnvironmentError, TrueSubtypeRelation, TypeID, TypeStore, TypeStoreError,
 };
 
 /// One argument presented to explicit generic specialization.
@@ -276,23 +277,18 @@ impl CheckedProgram {
                 declaration: generic,
             });
         }
-
-        let generic_content = self
-            .declarations
-            .content(generic.content())
-            .expect("a validated declaration reference should resolve")
-            .kind()
-            .clone();
-        let DeclContentKind::Generic(generic_content) = generic_content else {
+        if !matches!(
+            self.declarations
+                .content(generic.content())
+                .expect("a validated declaration reference should resolve")
+                .kind(),
+            DeclContentKind::Generic(_)
+        ) {
             return Err(GenericSpecializationError::NotGeneric {
                 declaration: generic,
             });
-        };
+        }
 
-        // Semantic checking records one source-level parametric template.  A
-        // nested selection changes the complete DeclRefs of its parameters,
-        // not the parameter content or telescope structure stored by that
-        // template.
         let template_declaration =
             DeclRef::new(generic.content(), self.declarations.empty_substitutions());
         let Some(template_record) = self
@@ -305,174 +301,237 @@ impl CheckedProgram {
             unreachable!("a generic-signature query must store a generic signature fact")
         };
         let template_signature = template_signature.clone();
-        let arguments = arguments.into_iter().collect::<Vec<_>>();
-        let expected_count = template_signature.parameters().len();
 
-        if arguments.len() != expected_count {
-            return Err(GenericSpecializationError::WrongArgumentCount {
-                generic,
-                expected: expected_count,
-                actual: arguments.len(),
-            });
-        }
+        specialize_generic_with_signature(
+            &self.types,
+            &mut self.declarations,
+            &self.semantic_database,
+            terms,
+            generic,
+            &template_signature,
+            arguments,
+        )
+    }
+}
 
-        debug_assert_eq!(
-            generic_content.parameters().len(),
-            expected_count,
-            "indexed generic content and its checked signature must describe one telescope",
-        );
+/// Applies one complete generic telescope using separately borrowed program stores.
+///
+/// Semantic checking owns the stores before it can construct a
+/// [`CheckedProgram`], while public semantic clients operate on that completed
+/// owner. Both paths use this one transaction so source checking cannot drift
+/// from the public specialization contract. The supplied signature is the
+/// already-demanded empty-context template; obtaining it remains the caller's
+/// query dependency rather than an unrecorded database read here.
+#[allow(
+    clippy::result_large_err,
+    reason = "the structured error deliberately retains both normalized dependent types for diagnostics"
+)]
+pub(crate) fn specialize_generic_with_signature(
+    types: &TypeStore,
+    declarations: &mut DeclarationIndex,
+    semantic_database: &SemanticDatabase,
+    terms: &CompileTimeTermStore,
+    generic: DeclRef,
+    template_signature: &GenericSignature,
+    arguments: impl IntoIterator<Item = SpecializationArgument>,
+) -> Result<DeclRef, GenericSpecializationError> {
+    if !declarations.contains_reference(generic) {
+        return Err(GenericSpecializationError::ForeignDeclaration {
+            declaration: generic,
+        });
+    }
 
-        let normalizer = self.compile_time_normalizer(terms);
-        let base_environment = normalizer
-            .environment_for(generic.substitutions())
-            .map_err(
-                |source| GenericSpecializationError::EnvironmentNormalization { generic, source },
-            )?;
-        let mut telescope_environment = base_environment.clone();
-        let mut canonical_arguments = Vec::with_capacity(expected_count);
+    let generic_content = declarations
+        .content(generic.content())
+        .expect("a validated declaration reference should resolve")
+        .kind()
+        .clone();
+    let DeclContentKind::Generic(generic_content) = generic_content else {
+        return Err(GenericSpecializationError::NotGeneric {
+            declaration: generic,
+        });
+    };
 
-        for (argument_index, (parameter, argument)) in template_signature
-            .parameters()
-            .iter()
-            .copied()
-            .zip(arguments)
-            .enumerate()
-        {
-            let template_parameter = parameter.declaration();
-            let contextual_parameter =
-                DeclRef::new(template_parameter.content(), generic.substitutions());
+    // Semantic checking records one source-level parametric template. A
+    // nested selection changes the complete DeclRefs of its parameters, not
+    // the parameter content or telescope structure stored by that template.
+    // This crate-private boundary trusts its caller to pass the signature fact
+    // it demanded for this exact content, and keeps assertions close to the
+    // identity assumptions used below.
+    debug_assert_eq!(
+        template_signature.declaration().content(),
+        generic.content()
+    );
+    debug_assert_eq!(
+        template_signature.declaration().substitutions(),
+        declarations.empty_substitutions(),
+        "specialization must instantiate the canonical empty-context signature",
+    );
+    let arguments = arguments.into_iter().collect::<Vec<_>>();
+    let expected_count = template_signature.parameters().len();
 
-            let SpecializationArgument::CompileTime(argument) = argument else {
-                let SpecializationArgument::RuntimeOnly { checked_type } = argument else {
-                    unreachable!("specialization arguments have two exhaustive categories")
-                };
+    if arguments.len() != expected_count {
+        return Err(GenericSpecializationError::WrongArgumentCount {
+            generic,
+            expected: expected_count,
+            actual: arguments.len(),
+        });
+    }
 
-                return Err(GenericSpecializationError::RuntimeOnlyArgument {
-                    generic,
-                    parameter: contextual_parameter,
-                    argument_index,
-                    checked_type,
-                });
+    debug_assert_eq!(
+        generic_content.parameters().len(),
+        expected_count,
+        "indexed generic content and its checked signature must describe one telescope",
+    );
+
+    let normalizer = CompileTimeNormalizer::new(types, declarations, semantic_database, terms);
+    let base_environment = normalizer
+        .environment_for(generic.substitutions())
+        .map_err(
+            |source| GenericSpecializationError::EnvironmentNormalization { generic, source },
+        )?;
+    let mut telescope_environment = base_environment.clone();
+    let mut canonical_arguments = Vec::with_capacity(expected_count);
+
+    for (argument_index, (parameter, argument)) in template_signature
+        .parameters()
+        .iter()
+        .copied()
+        .zip(arguments)
+        .enumerate()
+    {
+        let template_parameter = parameter.declaration();
+        let contextual_parameter =
+            DeclRef::new(template_parameter.content(), generic.substitutions());
+
+        let SpecializationArgument::CompileTime(argument) = argument else {
+            let SpecializationArgument::RuntimeOnly { checked_type } = argument else {
+                unreachable!("specialization arguments have two exhaustive categories")
             };
 
-            // A later parameter may mention an earlier binder.  The expected
-            // type therefore uses the evolving telescope overlay, while the
-            // argument itself is evaluated solely in the caller's base
-            // environment: target parameters are not in scope at a use site.
-            let expected_type = normalizer
-                .normalize(
-                    parameter.declared_type().as_compile_time_term(),
-                    &telescope_environment,
-                )
-                .map_err(
-                    |source| GenericSpecializationError::ParameterTypeNormalization {
-                        generic,
-                        parameter: contextual_parameter,
-                        argument_index,
-                        source,
-                    },
-                )?;
-            if let Some(type_id) = poison_type(&expected_type) {
-                return Err(GenericSpecializationError::PoisonedParameterType {
-                    generic,
-                    parameter: contextual_parameter,
-                    argument_index,
-                    type_id,
-                });
-            }
+            return Err(GenericSpecializationError::RuntimeOnlyArgument {
+                generic,
+                parameter: contextual_parameter,
+                argument_index,
+                checked_type,
+            });
+        };
 
-            let canonical_argument =
-                normalizer
-                    .normalize(argument, &base_environment)
-                    .map_err(|source| GenericSpecializationError::ArgumentNormalization {
-                        generic,
-                        parameter: contextual_parameter,
-                        argument_index,
-                        source,
-                    })?;
-            if let Some(type_id) = poison_type(&canonical_argument) {
-                return Err(GenericSpecializationError::PoisonedArgument {
-                    generic,
-                    parameter: contextual_parameter,
-                    argument_index,
-                    type_id,
-                });
-            }
-
-            let actual_type = normalizer
-                .normalize_type_of(argument, &base_environment)
-                .map_err(
-                    |source| GenericSpecializationError::ArgumentTypeNormalization {
-                        generic,
-                        parameter: contextual_parameter,
-                        argument_index,
-                        source,
-                    },
-                )?;
-            if let Some(type_id) = poison_type(&actual_type) {
-                return Err(GenericSpecializationError::PoisonedArgumentType {
-                    generic,
-                    parameter: contextual_parameter,
-                    argument_index,
-                    type_id,
-                });
-            }
-
-            if actual_type != expected_type {
-                let relation = concrete_type_terms(&actual_type, &expected_type)
-                    .map(|(actual_type, expected_type)| {
-                        self.types
-                            .classify_true_subtyping(actual_type, expected_type)
-                            .map_err(|source| GenericSpecializationError::TypeRelationFailed {
-                                generic,
-                                parameter: contextual_parameter,
-                                argument_index,
-                                source,
-                            })
-                    })
-                    .transpose()?;
-
-                if !matches!(
-                    relation,
-                    Some(TrueSubtypeRelation::Identity(_) | TrueSubtypeRelation::ProperSubtype(_))
-                ) {
-                    return Err(GenericSpecializationError::ArgumentTypeMismatch {
-                        generic,
-                        parameter: contextual_parameter,
-                        argument_index,
-                        expected: expected_type,
-                        actual: actual_type,
-                    });
-                }
-            }
-
-            // The canonical template may mention its empty-context parameter
-            // identities, while a selected inner generic must expose the same
-            // slots under its actual parent.  Supplying both exact keys lets
-            // dependent template types normalize correctly and ensures that
-            // subsequent checked terms use the contextually correct identity.
-            telescope_environment = telescope_environment
-                .with_substitution(template_parameter, canonical_argument.clone())
-                .with_substitution(contextual_parameter, canonical_argument.clone());
-            canonical_arguments.push(canonical_argument);
-        }
-
-        // This is the sole mutation in the operation. Non-lexical lifetimes
-        // end the normalizer's immutable program borrow after the loop; the
-        // declaration layer then rechecks frame structure and interns it
-        // atomically.
-        let substitutions = self
-            .declarations
-            .intern_substitution_environment(generic, canonical_arguments.into_boxed_slice())
+        // A later parameter may mention an earlier binder.  The expected type
+        // therefore uses the evolving telescope overlay, while the argument
+        // itself is evaluated solely in the caller's base environment: target
+        // parameters are not in scope at a use site.
+        let expected_type = normalizer
+            .normalize(
+                parameter.declared_type().as_compile_time_term(),
+                &telescope_environment,
+            )
             .map_err(
-                |source| GenericSpecializationError::InvalidSpecializationEnvironment {
+                |source| GenericSpecializationError::ParameterTypeNormalization {
                     generic,
+                    parameter: contextual_parameter,
+                    argument_index,
                     source,
                 },
             )?;
+        if let Some(type_id) = poison_type(&expected_type) {
+            return Err(GenericSpecializationError::PoisonedParameterType {
+                generic,
+                parameter: contextual_parameter,
+                argument_index,
+                type_id,
+            });
+        }
 
-        Ok(DeclRef::new(generic_content.inner_content(), substitutions))
+        let canonical_argument =
+            normalizer
+                .normalize(argument, &base_environment)
+                .map_err(|source| GenericSpecializationError::ArgumentNormalization {
+                    generic,
+                    parameter: contextual_parameter,
+                    argument_index,
+                    source,
+                })?;
+        if let Some(type_id) = poison_type(&canonical_argument) {
+            return Err(GenericSpecializationError::PoisonedArgument {
+                generic,
+                parameter: contextual_parameter,
+                argument_index,
+                type_id,
+            });
+        }
+
+        let actual_type = normalizer
+            .normalize_type_of(argument, &base_environment)
+            .map_err(
+                |source| GenericSpecializationError::ArgumentTypeNormalization {
+                    generic,
+                    parameter: contextual_parameter,
+                    argument_index,
+                    source,
+                },
+            )?;
+        if let Some(type_id) = poison_type(&actual_type) {
+            return Err(GenericSpecializationError::PoisonedArgumentType {
+                generic,
+                parameter: contextual_parameter,
+                argument_index,
+                type_id,
+            });
+        }
+
+        if actual_type != expected_type {
+            let relation = concrete_type_terms(&actual_type, &expected_type)
+                .map(|(actual_type, expected_type)| {
+                    types
+                        .classify_true_subtyping(actual_type, expected_type)
+                        .map_err(|source| GenericSpecializationError::TypeRelationFailed {
+                            generic,
+                            parameter: contextual_parameter,
+                            argument_index,
+                            source,
+                        })
+                })
+                .transpose()?;
+
+            if !matches!(
+                relation,
+                Some(TrueSubtypeRelation::Identity(_) | TrueSubtypeRelation::ProperSubtype(_))
+            ) {
+                return Err(GenericSpecializationError::ArgumentTypeMismatch {
+                    generic,
+                    parameter: contextual_parameter,
+                    argument_index,
+                    expected: expected_type,
+                    actual: actual_type,
+                });
+            }
+        }
+
+        // The canonical template may mention its empty-context parameter
+        // identities, while a selected inner generic must expose the same
+        // slots under its actual parent.  Supplying both exact keys lets
+        // dependent template types normalize correctly and ensures that
+        // subsequent checked terms use the contextually correct identity.
+        telescope_environment = telescope_environment
+            .with_substitution(template_parameter, canonical_argument.clone())
+            .with_substitution(contextual_parameter, canonical_argument.clone());
+        canonical_arguments.push(canonical_argument);
     }
+
+    // This is the sole mutation in the operation. Non-lexical lifetimes end
+    // the normalizer's immutable declaration borrow after the loop; the
+    // declaration layer then rechecks frame structure and interns it atomically.
+    let substitutions = declarations
+        .intern_substitution_environment(generic, canonical_arguments.into_boxed_slice())
+        .map_err(
+            |source| GenericSpecializationError::InvalidSpecializationEnvironment {
+                generic,
+                source,
+            },
+        )?;
+
+    Ok(DeclRef::new(generic_content.inner_content(), substitutions))
 }
 
 fn poison_type(normal: &CompileTimeNormalForm) -> Option<TypeID> {

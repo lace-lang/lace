@@ -1,9 +1,9 @@
 //! Semantic capability boundaries for newly accepted generic syntax.
 //!
-//! Syntax support must not silently erase generic binders or postfix
-//! specialization structure when the corresponding semantic representations
-//! are unavailable. These diagnostics define the safe failure behavior at the
-//! current capability boundary.
+//! Explicit generic calls have their own source-to-specialization contract.
+//! These tests retain the adjacent boundaries that remain deliberately
+//! unsupported: generic applications in type annotations and inference of
+//! omitted generic arguments.
 
 use lace_literate::TokenRange;
 use lace_sema::check_module;
@@ -22,26 +22,7 @@ fn compound_annotation_is_rejected_at_its_semantic_capability_boundary() {
     );
     assert_eq!(
         error.diagnostics()[0].primary().message(),
-        "the syntax is valid, but generic specialization is not checked yet"
-    );
-}
-
-#[test]
-fn specialized_callee_is_not_reduced_to_its_base_identifier() {
-    let module = parse_module(
-        "func make() -> Int32 { return 0 }\n\
-         func main() -> Int32 { return make<Int32>() }\n",
-    );
-    let error = check_module(&module).expect_err("specialized calls are not checked yet");
-
-    assert_eq!(error.diagnostics().len(), 1);
-    assert_eq!(
-        error.diagnostics()[0].message(),
-        "generic function application is not implemented yet"
-    );
-    assert_eq!(
-        error.diagnostics()[0].primary().message(),
-        "the specialized callee is preserved instead of being reduced to its base name"
+        "generic applications in type annotations remain a later capability"
     );
 }
 

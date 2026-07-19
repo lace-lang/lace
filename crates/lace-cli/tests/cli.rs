@@ -133,6 +133,42 @@ fn compile_hir_exposes_a_parametrically_checked_generic_body() {
 }
 
 #[test]
+fn compile_hir_renders_definitionally_equal_generic_arguments_canonically() {
+    let path = temporary_path("lace");
+    fs::write(
+        &path,
+        "func value<N: Int32>() -> Int32 { return N }\n\
+         func from_sum() -> Int32 { return value<3 + 1>() }\n\
+         func from_literal() -> Int32 { return value<4>() }\n",
+    )
+    .unwrap();
+
+    lace()
+        .args(["compile", path.to_str().unwrap(), "--emit", "hir"])
+        .assert()
+        .success()
+        .stdout(concat!(
+            "module\n",
+            "  generic value<N: Int32>\n",
+            "    function value -> Int32\n",
+            "      block\n",
+            "        return\n",
+            "          parameter N : Int32\n",
+            "  function from_sum -> Int32\n",
+            "    block\n",
+            "      return\n",
+            "        call value<4> : Int32\n",
+            "  function from_literal -> Int32\n",
+            "    block\n",
+            "      return\n",
+            "        call value<4> : Int32\n",
+        ))
+        .stderr("");
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn compile_requires_emit_option() {
     lace()
         .args(["compile", "input.lace"])

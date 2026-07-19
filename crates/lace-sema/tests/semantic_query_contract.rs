@@ -6,7 +6,10 @@
 //! depended on, and diagnostics owned by that query.
 
 use lace_literate::TokenRange;
-use lace_sema::{check_module, CheckedProgram, DeclRef, NameLookup, SemanticFact, SemanticQuery};
+use lace_sema::{
+    check_module, CheckedProgram, DeclRef, HIRDeclaration, HIRExpression, HIRStatement, NameLookup,
+    SemanticFact, SemanticQuery,
+};
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
 
@@ -90,6 +93,84 @@ fn callable_signature_records_use_the_complete_declaration_reference_as_their_ke
         declaration.substitutions(),
         "the query key must retain the declaration's specialization environment"
     );
+}
+
+#[test]
+fn specialized_callable_signature_instantiates_one_parametric_body() {
+    let module = parse_module(
+        "func identity<T>(value: T) -> T { return value }\n\
+         func main() -> Int32 { return identity<Int32>(0) }\n",
+    );
+    let checked = check_module(&module).expect("the explicit generic call should check");
+    let identity = unique_declaration_named(&checked, "identity");
+    let [HIRDeclaration::Generic(generic), HIRDeclaration::Function(main)] =
+        checked.modules()[0].declarations()
+    else {
+        panic!("the module should retain generic identity followed by ordinary main");
+    };
+    let HIRDeclaration::Function(parametric_identity) = generic.inner_declaration() else {
+        panic!("identity's generic wrapper should retain its one parametric body");
+    };
+    let [HIRStatement::Return(return_statement)] = main.body().statements() else {
+        panic!("main should contain one return statement");
+    };
+    let HIRExpression::Call(call) = return_statement.expression() else {
+        panic!("main should return the explicitly specialized call");
+    };
+    let specialized = call.callee();
+    let database = checked.semantic_database();
+
+    assert_eq!(
+        specialized.content(),
+        parametric_identity.declaration().content(),
+        "specialization selects the existing inner function content",
+    );
+    assert_ne!(
+        specialized,
+        parametric_identity.declaration(),
+        "the call must retain its non-empty substitution environment",
+    );
+
+    let specialized_signature_query = SemanticQuery::CallableSignature(specialized);
+    let specialized_signature_record = database
+        .record(specialized_signature_query)
+        .expect("checking the call should instantiate its callable signature");
+    assert_eq!(
+        specialized_signature_record.dependencies(),
+        &[SemanticQuery::GenericSignature(identity)],
+        "signature instantiation should consume the generic template, not its body",
+    );
+    let SemanticFact::CallableSignature(signature) = specialized_signature_record.fact() else {
+        panic!("the specialized query should retain callable-signature knowledge");
+    };
+    assert_eq!(signature.parameter_types(), &[checked.types().int32()]);
+    assert_eq!(signature.return_type(), checked.types().int32());
+
+    let parametric_body_query =
+        SemanticQuery::CheckedFunction(parametric_identity.declaration().content());
+    let body_from_template_content = database
+        .record(parametric_body_query)
+        .expect("program checking should retain the parametric body root");
+    let body_from_specialized_content = database
+        .record(SemanticQuery::CheckedFunction(specialized.content()))
+        .expect("the specialized reference should resolve to that same content-keyed body root");
+    assert!(std::ptr::eq(
+        body_from_template_content,
+        body_from_specialized_content,
+    ));
+    let SemanticFact::CheckedFunction(Some(queried_body)) = body_from_template_content.fact()
+    else {
+        panic!("the single body query should retain checked parametric HIR");
+    };
+    assert_eq!(queried_body, parametric_identity);
+    assert_eq!(
+        queried_body.declaration(),
+        parametric_identity.declaration(),
+        "body checking must not rewrite the parametric HIR for one specialization",
+    );
+    // The `CheckedFunction` query key accepts only `DeclContentID`. A
+    // substitution-specific body query is therefore unrepresentable; the two
+    // observations above reach the same memo through the shared inner content.
 }
 
 #[test]
