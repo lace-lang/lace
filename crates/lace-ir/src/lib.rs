@@ -22,8 +22,14 @@ mod generic;
 mod generic_dump;
 mod generic_lowering;
 mod lowering_error;
+mod monomorphization_error;
+mod specialization_plan;
+mod specialization_plan_dump;
 
 pub use generic::*;
 pub use generic_dump::dump_lir_program;
 pub use generic_lowering::lower_checked_program;
 pub use lowering_error::LoweringError;
+pub use monomorphization_error::MonomorphizationPlanningError;
+pub use specialization_plan::*;
+pub use specialization_plan_dump::dump_monomorphization_plan;

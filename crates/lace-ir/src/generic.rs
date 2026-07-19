@@ -210,6 +210,24 @@ impl GenericLIRProgram {
         program
     }
 
+    /// Appends one validated source environment for planner white-box tests.
+    ///
+    /// Surface Lace cannot yet invoke a generic declaration nested in another
+    /// generic declaration, so ordinary lowering contracts cannot construct a
+    /// two-frame call occurrence. Keeping this hook test-only lets the planner
+    /// exercise parent-frame closure without widening the production builder.
+    #[cfg(test)]
+    pub(crate) fn append_test_environment(
+        &mut self,
+        kind: GenericLIRSubstitutionEnvironmentKind,
+    ) -> GenericLIRSubstitutionEnvironmentID {
+        let id = GenericLIRSubstitutionEnvironmentID::new(self.id, self.environments.len());
+        self.environments
+            .push(GenericLIRSubstitutionEnvironment { id, kind });
+        self.assert_structural_invariants();
+        id
+    }
+
     /// Checks the cross-arena facts that make substitution and evidence
     /// consumption deterministic for every later phase.
     ///
