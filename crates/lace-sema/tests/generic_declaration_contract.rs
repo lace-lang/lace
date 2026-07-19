@@ -98,7 +98,7 @@ fn source_generic_function_has_one_binding_with_generic_outer_and_function_inner
     let HIRDeclaration::Function(function) = hir_generic.inner_declaration() else {
         panic!("the generic wrapper should contain its inner function declaration");
     };
-    assert_eq!(function.declaration(), signature.inner_function());
+    assert_eq!(function.declaration(), signature.inner_declaration());
 
     let [value_parameter] = function.parameters() else {
         panic!("identity should retain its runtime parameter");
@@ -396,11 +396,9 @@ fn typed_parameters_form_one_ordered_dependent_telescope() {
     );
     assert_eq!(format!("{}", checked.types().display(symbolic_type)), "T");
 
-    assert_eq!(
-        signature.callable_signature().parameter_types(),
-        &[symbolic_type]
-    );
-    assert_eq!(signature.callable_signature().return_type(), symbolic_type);
+    let callable_signature = callable_signature(&checked, signature.inner_declaration());
+    assert_eq!(callable_signature.parameter_types(), &[symbolic_type]);
+    assert_eq!(callable_signature.return_type(), symbolic_type);
 
     let outer_content = checked
         .declarations()
@@ -408,7 +406,7 @@ fn typed_parameters_form_one_ordered_dependent_telescope() {
         .expect("the generic declaration should resolve");
     let inner_content = checked
         .declarations()
-        .content(signature.inner_function().content())
+        .content(signature.inner_declaration().content())
         .expect("the inner function should resolve deliberately");
     assert_eq!(outer_content.binding(), inner_content.binding());
 }
@@ -589,6 +587,21 @@ fn generic_signature(
         .expect("checking should preserve a generic-signature query");
     let SemanticFact::GenericSignature(signature) = record.fact() else {
         panic!("the query should retain a generic-signature fact");
+    };
+
+    signature
+}
+
+fn callable_signature(
+    program: &CheckedProgram,
+    declaration: DeclRef,
+) -> &lace_sema::CallableSignature {
+    let record = program
+        .semantic_database()
+        .record(SemanticQuery::CallableSignature(declaration))
+        .expect("checking should preserve a callable-signature query");
+    let SemanticFact::CallableSignature(signature) = record.fact() else {
+        panic!("the query should retain a callable-signature fact");
     };
 
     signature

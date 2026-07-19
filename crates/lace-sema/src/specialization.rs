@@ -19,9 +19,9 @@ use std::fmt;
 use crate::{
     CallableSignature, CheckedProgram, CheckedTypeTerm, CompileTimeNormalForm,
     CompileTimeNormalizationError, CompileTimeNormalizer, CompileTimeTerm, CompileTimeTermStore,
-    DeclContentID, DeclContentKind, DeclRef, DeclarationIndex, GenericSignature, SemanticDatabase,
-    SemanticFact, SemanticQuery, SubstitutionEnvironmentError, TrueSubtypeRelation, TypeID,
-    TypeStore, TypeStoreError,
+    DeclContentID, DeclContentKind, DeclRef, DeclarationIndex, GenericSignature,
+    NormalizationEnvironment, SemanticDatabase, SemanticFact, SemanticQuery,
+    SubstitutionEnvironmentError, TrueSubtypeRelation, TypeID, TypeStore, TypeStoreError,
 };
 
 /// One argument presented to explicit generic specialization.
@@ -45,17 +45,18 @@ pub enum SpecializationArgument {
 
 /// A fully checked generic application that has not acquired durable identity.
 ///
-/// Preparation normalizes the complete telescope and instantiates the wrapped
-/// callable signature using immutable semantic stores. The private fields seal
-/// those proofs inside this module: clients can inspect the candidate meaning,
-/// but only consuming [`Self::commit`] can intern its substitution frame. This
-/// separation lets overload resolution discard any number of prepared plans
-/// without rollback or semantic-state leakage.
+/// Preparation normalizes the complete telescope without interpreting the
+/// declaration kind wrapped by it. The private fields seal those proofs inside
+/// this module: clients can instantiate an appropriate inner fact or consume
+/// [`Self::commit`] to intern its substitution frame. This separation lets
+/// overload resolution discard any number of prepared plans without rollback
+/// or semantic-state leakage, while protocol and later declaration kinds use
+/// the same specialization core without pretending to be callable.
 pub(crate) struct PreparedGenericSpecialization {
     generic: DeclRef,
     inner_content: DeclContentID,
     canonical_arguments: Box<[CompileTimeNormalForm]>,
-    callable_signature: CallableSignature,
+    telescope_environment: NormalizationEnvironment,
 }
 
 impl PreparedGenericSpecialization {
@@ -69,9 +70,39 @@ impl PreparedGenericSpecialization {
         self.inner_content
     }
 
-    /// Returns callable meaning instantiated without a durable environment.
-    pub(crate) fn callable_signature(&self) -> &CallableSignature {
-        &self.callable_signature
+    /// Instantiates a separately checked callable fact under this telescope.
+    ///
+    /// Consuming the generic plan makes the resulting wrapper the sole owner
+    /// of the eventual commit. Candidate ranking can inspect the instantiated
+    /// signature while the declaration inventory remains unchanged.
+    pub(crate) fn instantiate_callable(
+        self,
+        types: &TypeStore,
+        declarations: &DeclarationIndex,
+        semantic_database: &SemanticDatabase,
+        terms: &CompileTimeTermStore,
+        template: &CallableSignature,
+    ) -> PreparedCallableSpecialization {
+        let normalizer = CompileTimeNormalizer::new(types, declarations, semantic_database, terms);
+        let instantiate = |checked_type| {
+            normalizer
+                .normalize_checked_type(checked_type, &self.telescope_environment)
+                .expect("a validated specialization must instantiate its inner callable types")
+        };
+        let callable_signature = CallableSignature {
+            parameter_types: template
+                .parameter_types()
+                .iter()
+                .copied()
+                .map(instantiate)
+                .collect(),
+            return_type: instantiate(template.return_type()),
+        };
+
+        PreparedCallableSpecialization {
+            specialization: self,
+            callable_signature,
+        }
     }
 
     /// Consumes this proof and interns its one canonical substitution frame.
@@ -98,6 +129,42 @@ impl PreparedGenericSpecialization {
             )?;
 
         Ok(DeclRef::new(self.inner_content, substitutions))
+    }
+}
+
+/// A callable fact instantiated by one still-uncommitted generic application.
+///
+/// This is deliberately a composition rather than a field on
+/// [`PreparedGenericSpecialization`]. It records that the selected inner
+/// declaration happens to be callable while preserving the content-neutral
+/// specialization boundary.
+pub(crate) struct PreparedCallableSpecialization {
+    specialization: PreparedGenericSpecialization,
+    callable_signature: CallableSignature,
+}
+
+impl PreparedCallableSpecialization {
+    pub(crate) fn generic(&self) -> DeclRef {
+        self.specialization.generic()
+    }
+
+    pub(crate) fn inner_content(&self) -> DeclContentID {
+        self.specialization.inner_content()
+    }
+
+    pub(crate) fn callable_signature(&self) -> &CallableSignature {
+        &self.callable_signature
+    }
+
+    #[allow(
+        clippy::result_large_err,
+        reason = "the public specialization error retains normalized dependent types for diagnostics"
+    )]
+    pub(crate) fn commit(
+        self,
+        declarations: &mut DeclarationIndex,
+    ) -> Result<DeclRef, GenericSpecializationError> {
+        self.specialization.commit(declarations)
     }
 }
 
@@ -625,32 +692,11 @@ pub(crate) fn prepare_generic_specialization_with_signature(
         canonical_arguments.push(canonical_argument);
     }
 
-    let parameter_types = template_signature
-        .callable_signature()
-        .parameter_types()
-        .iter()
-        .copied()
-        .map(|checked_type| {
-            normalizer
-                .normalize_checked_type(checked_type, &telescope_environment)
-                .expect("a validated specialization must instantiate its checked parameter types")
-        })
-        .collect::<Vec<_>>();
-    let return_type = normalizer
-        .normalize_checked_type(
-            template_signature.callable_signature().return_type(),
-            &telescope_environment,
-        )
-        .expect("a validated specialization must instantiate its checked result type");
-
     Ok(PreparedGenericSpecialization {
         generic,
         inner_content: generic_content.inner_content(),
         canonical_arguments: canonical_arguments.into_boxed_slice(),
-        callable_signature: CallableSignature {
-            parameter_types,
-            return_type,
-        },
+        telescope_environment,
     })
 }
 

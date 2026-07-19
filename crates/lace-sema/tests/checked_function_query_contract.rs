@@ -86,8 +86,9 @@ fn one_unspecialized_inner_query_owns_a_generic_body_and_depends_on_its_signatur
         &[
             SemanticQuery::RedeclarationValidation(checked.module_scope()),
             SemanticQuery::GenericSignature(outer),
+            SemanticQuery::CallableSignature(inner),
         ],
-        "a generic body should consume its dependent signature, not recompute an ordinary one"
+        "a generic body should consume the telescope and the separate inner callable signature"
     );
     assert!(std::ptr::eq(
         record,
@@ -105,12 +106,14 @@ fn one_unspecialized_inner_query_owns_a_generic_body_and_depends_on_its_signatur
             .is_none(),
         "the generic wrapper is not a second body-checking root"
     );
-    assert!(
-        checked
-            .semantic_database()
-            .record(SemanticQuery::CallableSignature(inner))
-            .is_none(),
-        "the inner callable must use the signature checked under the generic telescope"
+    let callable_record = checked
+        .semantic_database()
+        .record(SemanticQuery::CallableSignature(inner))
+        .expect("the inner callable should retain its own signature fact");
+    assert_eq!(
+        callable_record.dependencies(),
+        &[SemanticQuery::GenericSignature(outer)],
+        "checking the inner callable should first establish its enclosing telescope",
     );
     // `CheckedFunction` accepts only `DeclContentID`, not a substituted
     // `DeclRef`; the public query shape therefore excludes per-specialization
@@ -122,6 +125,8 @@ fn poisoned_parameter_references_do_not_create_return_mismatch_cascades() {
     for text in [
         "func ordinary(value: Missing) -> Int32 { return value }\n",
         "func generic<T: Missing>() -> Int32 { return T }\n",
+        "func generic<T>(value: Missing) -> T { return value }\n",
+        "func generic<T>(value: T) -> Missing { return value }\n",
     ] {
         let module = parse_module(text);
         let error = check_module(&module).expect_err("Missing should remain the only root error");

@@ -43,7 +43,7 @@ use super::{
         SolutionPreference,
     },
     specialization::{
-        GenericSpecializationError, PreparedGenericSpecialization, SpecializationArgument,
+        GenericSpecializationError, PreparedCallableSpecialization, SpecializationArgument,
     },
     CallableSignature, CheckedTypeTerm, CompileTimeTerm, DeclContent, DeclContentKind, DeclRef,
     GenericSignature, HIRCallExpression, HIRErrorExpression, HIRExpression, LookupCandidate,
@@ -170,7 +170,8 @@ enum CandidateShape {
     },
     Generic {
         declaration: DeclRef,
-        template_signature: GenericSignature,
+        generic_signature: GenericSignature,
+        callable_signature: CallableSignature,
     },
     NonCallable {
         declaration: DeclRef,
@@ -379,7 +380,7 @@ struct PreparedCandidate {
 
 enum PreparedCallee {
     Ordinary(DeclRef),
-    Generic(PreparedGenericSpecialization),
+    Generic(Box<PreparedCallableSpecialization>),
 }
 
 /// One callable type before a candidate-local telescope has been solved.
@@ -397,7 +398,7 @@ struct CandidateCallablePattern {
 enum InferredGenericPreparation {
     Ready {
         world: Box<GroundCandidateInferenceWorld>,
-        specialization: PreparedGenericSpecialization,
+        specialization: PreparedCallableSpecialization,
     },
     Refuted(CandidateRejectionReason),
     Indeterminate,
@@ -579,14 +580,19 @@ impl<'syntax> SemanticChecker<'syntax> {
                 }
             }
             DeclContentKind::Generic(_) => {
-                let template_signature =
+                let generic_signature =
                     self.query_generic_signature(Some(inference_root), declaration);
-                if template_signature.contains_error() {
+                let callable_signature = self.query_callable_signature(
+                    Some(inference_root),
+                    generic_signature.inner_declaration(),
+                );
+                if generic_signature.contains_error() || callable_signature.contains_error() {
                     CandidateShape::Poisoned { declaration }
                 } else {
                     CandidateShape::Generic {
                         declaration,
-                        template_signature,
+                        generic_signature,
+                        callable_signature,
                     }
                 }
             }
@@ -637,17 +643,18 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
             CandidateShape::Generic {
                 declaration,
-                template_signature,
+                generic_signature,
+                callable_signature,
             } => {
                 if let Some(explicit_generic_arguments) = explicit_generic_arguments {
-                    let prepared =
+                    let prepared_generic =
                         match super::specialization::prepare_generic_specialization_with_signature(
                             &self.types,
                             &self.declarations,
                             &self.semantic_database,
                             &self.compile_time_terms,
                             declaration,
-                            &template_signature,
+                            &generic_signature,
                             explicit_generic_arguments.arguments().iter().copied(),
                         ) {
                             Ok(prepared) => prepared,
@@ -671,18 +678,22 @@ impl<'syntax> SemanticChecker<'syntax> {
                                 ));
                             }
                         };
+                    let prepared = prepared_generic.instantiate_callable(
+                        &self.types,
+                        &self.declarations,
+                        &self.semantic_database,
+                        &self.compile_time_terms,
+                        &callable_signature,
+                    );
                     let signature = prepared.callable_signature().clone();
 
                     (
                         GroundCandidateInferenceWorld::open(candidate),
-                        PreparedCallee::Generic(prepared),
+                        PreparedCallee::Generic(Box::new(prepared)),
                         signature,
                     )
                 } else {
-                    let expected_arity = template_signature
-                        .callable_signature()
-                        .parameter_types()
-                        .len();
+                    let expected_arity = callable_signature.parameter_types().len();
                     if arguments.len() != expected_arity {
                         self.close_unselected_candidate(candidate);
                         return CandidateDisposition::Refuted(Box::new(CandidateRejection {
@@ -696,7 +707,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                     match self.prepare_inferred_generic_candidate(
                         candidate,
                         declaration,
-                        &template_signature,
+                        &generic_signature,
+                        &callable_signature,
                         arguments,
                         expected_result,
                     ) {
@@ -705,7 +717,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                             specialization,
                         } => {
                             let signature = specialization.callable_signature().clone();
-                            (*world, PreparedCallee::Generic(specialization), signature)
+                            (
+                                *world,
+                                PreparedCallee::Generic(Box::new(specialization)),
+                                signature,
+                            )
                         }
                         InferredGenericPreparation::Refuted(reason) => {
                             return CandidateDisposition::Refuted(Box::new(CandidateRejection {
@@ -863,7 +879,8 @@ impl<'syntax> SemanticChecker<'syntax> {
         &self,
         mut candidate: CandidateInferenceWorld,
         declaration: DeclRef,
-        template_signature: &GenericSignature,
+        generic_signature: &GenericSignature,
+        callable_signature: &CallableSignature,
         arguments: &[PrecheckedExpression],
         expected_result: Option<CheckedTypeTerm>,
     ) -> InferredGenericPreparation {
@@ -881,14 +898,14 @@ impl<'syntax> SemanticChecker<'syntax> {
                 },
             );
         };
-        let mut overlay = Vec::with_capacity(template_signature.parameters().len() * 2);
-        let mut inferred_terms = Vec::with_capacity(template_signature.parameters().len());
+        let mut overlay = Vec::with_capacity(generic_signature.parameters().len() * 2);
+        let mut inferred_terms = Vec::with_capacity(generic_signature.parameters().len());
 
         // A telescope is introduced in dependency order. Each declared type
         // can therefore use the exact candidate-local term associated with an
         // earlier template or contextual parameter reference, but never a
         // later one.
-        for parameter in template_signature.parameters().iter().copied() {
+        for parameter in generic_signature.parameters().iter().copied() {
             let declared_type = match self.import_candidate_callable_type(
                 &mut candidate,
                 &normalizer,
@@ -933,18 +950,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             inferred_terms.push(inferred);
         }
 
-        let mut parameter_types = Vec::with_capacity(
-            template_signature
-                .callable_signature()
-                .parameter_types()
-                .len(),
-        );
-        for parameter_type in template_signature
-            .callable_signature()
-            .parameter_types()
-            .iter()
-            .copied()
-        {
+        let mut parameter_types = Vec::with_capacity(callable_signature.parameter_types().len());
+        for parameter_type in callable_signature.parameter_types().iter().copied() {
             match self.import_candidate_callable_type(
                 &mut candidate,
                 &normalizer,
@@ -973,7 +980,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             &normalizer,
             &base_environment,
             &overlay,
-            template_signature.callable_signature().return_type(),
+            callable_signature.return_type(),
         ) {
             Ok(return_type) => return_type,
             Err(CandidateTypeImportFailure::Unsupported) => {
@@ -1084,7 +1091,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             CandidateLocalInferenceClosure::Unsolved { argument_indexes } => {
                 let parameters = argument_indexes
                     .iter()
-                    .map(|index| template_signature.parameters()[*index].declaration())
+                    .map(|index| generic_signature.parameters()[*index].declaration())
                     .collect::<Vec<_>>()
                     .into_boxed_slice();
                 return InferredGenericPreparation::Refuted(
@@ -1105,14 +1112,14 @@ impl<'syntax> SemanticChecker<'syntax> {
         // transaction. These terms are therefore ground with respect to the
         // candidate even when one is a rigid parameter from an enclosing
         // generic declaration.
-        let specialization =
+        let generic_specialization =
             match super::specialization::prepare_generic_specialization_with_signature(
                 &self.types,
                 &self.declarations,
                 &self.semantic_database,
                 &self.compile_time_terms,
                 declaration,
-                template_signature,
+                generic_signature,
                 inferred_arguments
                     .iter()
                     .copied()
@@ -1129,6 +1136,13 @@ impl<'syntax> SemanticChecker<'syntax> {
                     );
                 }
             };
+        let specialization = generic_specialization.instantiate_callable(
+            &self.types,
+            &self.declarations,
+            &self.semantic_database,
+            &self.compile_time_terms,
+            callable_signature,
+        );
 
         InferredGenericPreparation::Ready {
             world: Box::new(GroundCandidateInferenceWorld::solved(world)),

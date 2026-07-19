@@ -96,6 +96,52 @@ fn callable_signature_records_use_the_complete_declaration_reference_as_their_ke
 }
 
 #[test]
+fn generic_telescope_and_inner_callable_are_separate_semantic_facts() {
+    let module = parse_module("func identity<T>(value: T) -> T { return value }\n");
+    let checked = check_module(&module).expect("identity should check under its rigid parameter");
+    let outer = unique_declaration_named(&checked, "identity");
+    let [HIRDeclaration::Generic(generic)] = checked.modules()[0].declarations() else {
+        panic!("identity should retain one generic HIR wrapper");
+    };
+    let HIRDeclaration::Function(function) = generic.inner_declaration() else {
+        panic!("identity's generic wrapper should contain its function body");
+    };
+    let inner = function.declaration();
+    let database = checked.semantic_database();
+
+    let generic_query = SemanticQuery::GenericSignature(outer);
+    let generic_record = database
+        .record(generic_query)
+        .expect("checking should preserve the generic telescope fact");
+    assert!(
+        generic_record.dependencies().is_empty(),
+        "checking a telescope must not demand the wrapped callable"
+    );
+    assert!(generic_record.diagnostics().is_empty());
+    let SemanticFact::GenericSignature(generic_signature) = generic_record.fact() else {
+        panic!("the outer query should retain generic-signature knowledge");
+    };
+    assert_eq!(generic_signature.declaration(), outer);
+    assert_eq!(generic_signature.inner_declaration(), inner);
+    assert_eq!(generic_signature.parameters().len(), 1);
+
+    let callable_query = SemanticQuery::CallableSignature(inner);
+    let callable_record = database
+        .record(callable_query)
+        .expect("the wrapped function should retain a separate callable fact");
+    assert_eq!(callable_record.dependencies(), &[generic_query]);
+    assert!(callable_record.diagnostics().is_empty());
+    let SemanticFact::CallableSignature(callable_signature) = callable_record.fact() else {
+        panic!("the inner query should retain callable-signature knowledge");
+    };
+    let symbolic_type = generic_signature.parameters()[0]
+        .type_term()
+        .expect("T should denote one rigid type");
+    assert_eq!(callable_signature.parameter_types(), &[symbolic_type]);
+    assert_eq!(callable_signature.return_type(), symbolic_type);
+}
+
+#[test]
 fn specialized_callable_signature_instantiates_one_parametric_body() {
     let module = parse_module(
         "func identity<T>(value: T) -> T { return value }\n\
@@ -137,8 +183,11 @@ fn specialized_callable_signature_instantiates_one_parametric_body() {
         .expect("checking the call should instantiate its callable signature");
     assert_eq!(
         specialized_signature_record.dependencies(),
-        &[SemanticQuery::GenericSignature(identity)],
-        "signature instantiation should consume the generic template, not its body",
+        &[
+            SemanticQuery::GenericSignature(identity),
+            SemanticQuery::CallableSignature(parametric_identity.declaration()),
+        ],
+        "signature instantiation should consume the telescope and callable template, not its body",
     );
     let SemanticFact::CallableSignature(signature) = specialized_signature_record.fact() else {
         panic!("the specialized query should retain callable-signature knowledge");
@@ -185,10 +234,13 @@ fn a_cold_signature_query_inside_one_statement_restores_later_statement_inferenc
     let checked = check_module(&module).expect("both statement islands should close");
     let identity = unique_declaration_named(&checked, "identity");
     let main = unique_declaration_named(&checked, "main");
-    let [HIRDeclaration::Generic(_), HIRDeclaration::Function(main_hir)] =
+    let [HIRDeclaration::Generic(generic), HIRDeclaration::Function(main_hir)] =
         checked.modules()[0].declarations()
     else {
         panic!("the module should retain identity followed by main");
+    };
+    let HIRDeclaration::Function(parametric_identity) = generic.inner_declaration() else {
+        panic!("identity's generic wrapper should retain its one parametric body");
     };
     let [HIRStatement::Discard(discard), HIRStatement::Return(return_statement)] =
         main_hir.body().statements()
@@ -224,7 +276,10 @@ fn a_cold_signature_query_inside_one_statement_restores_later_statement_inferenc
         .expect("the first statement should create the specialized signature fact");
     assert_eq!(
         specialized_record.dependencies(),
-        &[SemanticQuery::GenericSignature(identity)]
+        &[
+            SemanticQuery::GenericSignature(identity),
+            SemanticQuery::CallableSignature(parametric_identity.declaration()),
+        ]
     );
 }
 

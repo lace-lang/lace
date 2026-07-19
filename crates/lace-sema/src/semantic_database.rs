@@ -32,7 +32,7 @@ pub enum SemanticQuery {
     AliasValue(DeclRef),
     /// Obtain the canonical callable signature under a specialization.
     CallableSignature(DeclRef),
-    /// Obtain one dependent signature from an outer generic declaration.
+    /// Obtain one dependent telescope and wrapped declaration identity.
     GenericSignature(DeclRef),
     /// Validate same-scope function declarations after signatures are known.
     RedeclarationValidation(ScopeID),
@@ -88,7 +88,7 @@ pub enum SemanticFact {
     AliasValue(CompileTimeTerm),
     /// Canonical callable information available before checking a body.
     CallableSignature(CallableSignature),
-    /// A dependent generic telescope and its wrapped callable signature.
+    /// A dependent generic telescope and its exact wrapped declaration.
     GenericSignature(GenericSignature),
     /// The duplicate declarations discovered for one lexical scope.
     RedeclarationValidation(RedeclarationValidation),

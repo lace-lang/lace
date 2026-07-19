@@ -911,14 +911,14 @@ impl GenericParameterSignature {
 /// The checked dependent signature of one source generic declaration.
 ///
 /// The outer and inner references are both explicit so clients never infer
-/// declaration structure from arena adjacency. The wrapped callable is
-/// checked under the complete ordered parameter telescope.
+/// declaration structure from arena adjacency. This fact deliberately stops
+/// at the generic boundary: callable, protocol, and later declaration kinds
+/// retain their own semantic facts, checked under this ordered telescope.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GenericSignature {
     declaration: DeclRef,
     parameters: Vec<GenericParameterSignature>,
-    inner_function: DeclRef,
-    callable_signature: CallableSignature,
+    inner_declaration: DeclRef,
 }
 
 impl GenericSignature {
@@ -932,21 +932,15 @@ impl GenericSignature {
         &self.parameters
     }
 
-    /// Returns the wrapped function content under the same substitutions.
-    pub fn inner_function(&self) -> DeclRef {
-        self.inner_function
-    }
-
-    /// Returns the callable signature checked under the parameter telescope.
-    pub fn callable_signature(&self) -> &CallableSignature {
-        &self.callable_signature
+    /// Returns the wrapped declaration content under the same substitutions.
+    pub fn inner_declaration(&self) -> DeclRef {
+        self.inner_declaration
     }
 
     fn contains_error(&self) -> bool {
         self.parameters
             .iter()
             .any(|parameter| parameter.declared_type.contains_error())
-            || self.callable_signature.contains_error()
     }
 }
 
@@ -978,14 +972,19 @@ struct GenericTelescopeTypeEnvironment<'signature> {
 #[derive(Clone, Debug)]
 enum DeclarationSignature {
     Ordinary(CallableSignature),
-    Generic(GenericSignature),
+    Generic {
+        generic: GenericSignature,
+        callable: CallableSignature,
+    },
 }
 
 impl DeclarationSignature {
     fn contains_error(&self) -> bool {
         match self {
             Self::Ordinary(signature) => signature.contains_error(),
-            Self::Generic(signature) => signature.contains_error(),
+            Self::Generic { generic, callable } => {
+                generic.contains_error() || callable.contains_error()
+            }
         }
     }
 
@@ -995,55 +994,82 @@ impl DeclarationSignature {
     fn equivalent_to(&self, other: &Self, types: &TypeStore) -> bool {
         match (self, other) {
             (Self::Ordinary(left), Self::Ordinary(right)) => left == right,
-            (Self::Generic(left), Self::Generic(right)) => {
-                generic_signatures_are_alpha_equivalent(left, right, types)
-            }
-            (Self::Ordinary(_), Self::Generic(_)) | (Self::Generic(_), Self::Ordinary(_)) => false,
+            (
+                Self::Generic {
+                    generic: left_generic,
+                    callable: left_callable,
+                },
+                Self::Generic {
+                    generic: right_generic,
+                    callable: right_callable,
+                },
+            ) => generic_callable_signatures_are_alpha_equivalent(
+                left_generic,
+                left_callable,
+                right_generic,
+                right_callable,
+                types,
+            ),
+            (Self::Ordinary(_), Self::Generic { .. })
+            | (Self::Generic { .. }, Self::Ordinary(_)) => false,
         }
     }
 }
 
-fn generic_signatures_are_alpha_equivalent(
-    left: &GenericSignature,
-    right: &GenericSignature,
+fn generic_callable_signatures_are_alpha_equivalent(
+    left_generic: &GenericSignature,
+    left_callable: &CallableSignature,
+    right_generic: &GenericSignature,
+    right_callable: &CallableSignature,
     types: &TypeStore,
 ) -> bool {
-    if left.parameters.len() != right.parameters.len()
-        || left.callable_signature.parameter_types.len()
-            != right.callable_signature.parameter_types.len()
+    if left_generic.parameters.len() != right_generic.parameters.len()
+        || left_callable.parameter_types.len() != right_callable.parameter_types.len()
     {
         return false;
     }
 
-    left.parameters
+    left_generic
+        .parameters
         .iter()
-        .zip(&right.parameters)
+        .zip(&right_generic.parameters)
         .all(|(left_parameter, right_parameter)| {
             generic_type_terms_are_alpha_equivalent(
                 left_parameter.declared_type,
                 right_parameter.declared_type,
-                left,
-                right,
+                left_generic,
+                right_generic,
                 types,
             )
         })
-        && left
-            .callable_signature
+        && left_callable
             .parameter_types
             .iter()
-            .zip(&right.callable_signature.parameter_types)
+            .zip(&right_callable.parameter_types)
             .all(|(left_type, right_type)| {
-                generic_type_terms_are_alpha_equivalent(*left_type, *right_type, left, right, types)
+                generic_type_terms_are_alpha_equivalent(
+                    *left_type,
+                    *right_type,
+                    left_generic,
+                    right_generic,
+                    types,
+                )
             })
         && generic_type_terms_are_alpha_equivalent(
-            left.callable_signature.return_type,
-            right.callable_signature.return_type,
-            left,
-            right,
+            left_callable.return_type,
+            right_callable.return_type,
+            left_generic,
+            right_generic,
             types,
         )
 }
 
+/// Compares the atomic type forms supported by the current source checker.
+///
+/// Direct rigid parameters are remapped by telescope ordinal. Once callable
+/// types admit compound compile-time DAGs, this operation must recurse through
+/// that structure under the same binder correspondence rather than falling
+/// back to raw `TypeID` equality.
 fn generic_type_terms_are_alpha_equivalent(
     left_type: CheckedTypeTerm,
     right_type: CheckedTypeTerm,
@@ -1274,8 +1300,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             "generic HIR must preserve every checked telescope binder",
         );
         assert_eq!(
-            function.declaration, signature.inner_function,
-            "the checked body must define the signature's inner function content",
+            function.declaration, signature.inner_declaration,
+            "the checked body must define the signature's inner declaration content",
         );
         let parameters = parameter_syntax
             .iter()
@@ -1687,8 +1713,9 @@ impl<'syntax> SemanticChecker<'syntax> {
     ///
     /// The full declaration reference is the query key because generic
     /// substitutions can change every type in a callable signature. A
-    /// specialized query instantiates the one parametric generic template; it
-    /// never rechecks the wrapped function's source signature or body.
+    /// specialized query combines the generic telescope with the separately
+    /// checked unspecialized callable fact; it never rechecks source syntax or
+    /// the wrapped function body.
     fn query_callable_signature(
         &mut self,
         parent_root: Option<&ActiveInferenceRoot>,
@@ -1871,22 +1898,13 @@ impl<'syntax> SemanticChecker<'syntax> {
             });
         }
 
-        let callable_signature = self.check_generic_callable_signature(
-            inference_root,
-            function,
-            generic_content.parameter_scope(),
-            parameter_syntax,
-            &parameters,
-            &duplicate_names,
-        );
-        let inner_function =
+        let inner_declaration =
             DeclRef::new(generic_content.inner_content(), declaration.substitutions());
 
         GenericSignature {
             declaration,
             parameters,
-            inner_function,
-            callable_signature,
+            inner_declaration,
         }
     }
 
@@ -1944,13 +1962,12 @@ impl<'syntax> SemanticChecker<'syntax> {
         inference_root: &ActiveInferenceRoot,
         parameters: &[GenericParameterSyntax],
     ) -> HashSet<String> {
+        let duplicate_names = Self::duplicate_generic_parameter_names(parameters);
         let mut first_bindings = HashMap::<String, Span>::new();
-        let mut duplicate_names = HashSet::new();
 
         for parameter in parameters {
             let name = parameter.name().text();
             if let Some(first_span) = first_bindings.get(name) {
-                duplicate_names.insert(name.to_owned());
                 self.emit_inference_diagnostic(
                     inference_root,
                     Diagnostic::new(
@@ -1966,6 +1983,25 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
 
         duplicate_names
+    }
+
+    /// Collects duplicate telescope spellings without producing diagnostics.
+    ///
+    /// Generic-signature checking owns the one source diagnostic. The separate
+    /// callable-signature fact still needs the same recovery classification,
+    /// but demanding it must not emit a duplicate error for the same binder.
+    fn duplicate_generic_parameter_names(parameters: &[GenericParameterSyntax]) -> HashSet<String> {
+        let mut seen = HashSet::new();
+        let mut duplicates = HashSet::new();
+
+        for parameter in parameters {
+            let name = parameter.name().text();
+            if !seen.insert(name) {
+                duplicates.insert(name.to_owned());
+            }
+        }
+
+        duplicates
     }
 
     fn compute_callable_signature(
@@ -1984,7 +2020,32 @@ impl<'syntax> SemanticChecker<'syntax> {
             .find(|function| function.function_content == declaration.content())
             .expect("callable-signature queries must target indexed function content");
 
-        self.check_function_signature(inference_root, indexed.syntax)
+        let Some(generic_content) = indexed.generic_content else {
+            return self.check_function_signature(inference_root, indexed.syntax);
+        };
+        let outer_declaration = self.declarations.reference_to_content(generic_content);
+        let generic_signature =
+            self.query_generic_signature(Some(inference_root), outer_declaration);
+        assert_eq!(
+            generic_signature.inner_declaration(),
+            declaration,
+            "an inner callable signature must be checked beneath its indexed generic",
+        );
+        let parameter_syntax = indexed
+            .syntax
+            .generic_parameters()
+            .expect("indexed generic function content retains its telescope")
+            .parameters();
+        let duplicate_names = Self::duplicate_generic_parameter_names(parameter_syntax);
+
+        self.check_generic_callable_signature(
+            inference_root,
+            indexed.syntax,
+            indexed.signature_scope,
+            parameter_syntax,
+            generic_signature.parameters(),
+            &duplicate_names,
+        )
     }
 
     /// Instantiates a generic callable template under one canonical frame.
@@ -2027,6 +2088,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             frame.arguments().len(),
             "a canonical specialization frame must parallel its generic telescope",
         );
+        let template_callable =
+            self.query_callable_signature(Some(inference_root), template.inner_declaration());
 
         let normalizer = CompileTimeNormalizer::new(
             &self.types,
@@ -2045,9 +2108,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .normalize_checked_type(checked_type, &environment)
                 .expect("a successfully checked generic argument must instantiate callable types")
         };
-        let return_type = instantiate(template.callable_signature().return_type());
-        let parameter_types = template
-            .callable_signature()
+        let return_type = instantiate(template_callable.return_type());
+        let parameter_types = template_callable
             .parameter_types()
             .iter()
             .copied()
@@ -2210,9 +2272,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .declarations
                 .reference_to_content(function.exposed_content);
             let signature = if function.generic_content.is_some() {
-                DeclarationSignature::Generic(
-                    self.query_generic_signature(Some(inference_root), declaration),
-                )
+                let generic = self.query_generic_signature(Some(inference_root), declaration);
+                let callable = self
+                    .query_callable_signature(Some(inference_root), generic.inner_declaration());
+                DeclarationSignature::Generic { generic, callable }
             } else {
                 let function_declaration = self
                     .declarations
@@ -2540,11 +2603,14 @@ impl<'syntax> SemanticChecker<'syntax> {
                 let outer_declaration = self.declarations.reference_to_content(generic_content);
                 let generic_signature =
                     self.query_generic_signature(Some(inference_root), outer_declaration);
-                let signature_contains_error = generic_signature.contains_error();
+                let declaration = generic_signature.inner_declaration();
+                let signature = self.query_callable_signature(Some(inference_root), declaration);
+                let signature_contains_error =
+                    generic_signature.contains_error() || signature.contains_error();
 
                 (
-                    generic_signature.inner_function,
-                    generic_signature.callable_signature.clone(),
+                    declaration,
+                    signature,
                     generic_signature.parameters,
                     signature_contains_error,
                 )
@@ -3635,12 +3701,13 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     /// Resolves one uniquely named, explicitly specialized identifier callee.
     ///
-    /// The generic signature is demanded before any argument is interpreted,
-    /// so the source expressions cross the compile-time boundary against one
-    /// complete telescope. Pure preparation instantiates its callable meaning,
-    /// and the uniquely named declaration then consumes that plan to intern one
-    /// environment frame. No generic body is demanded here: the selected inner
-    /// declaration reuses the body checked parametrically at its definition.
+    /// The generic signature and inner callable fact are demanded before any
+    /// argument is interpreted, so source expressions cross the compile-time
+    /// boundary against one complete telescope. Pure preparation instantiates
+    /// the callable fact, and the uniquely named declaration then consumes that
+    /// plan to intern one environment frame. No generic body is demanded here:
+    /// the selected inner declaration reuses the body checked parametrically at
+    /// its definition.
     fn resolve_unique_explicit_generic_callee(
         &mut self,
         inference_root: &ActiveInferenceRoot,
@@ -3701,6 +3768,11 @@ impl<'syntax> SemanticChecker<'syntax> {
         if template_signature.contains_error() {
             return None;
         }
+        let template_callable = self
+            .query_callable_signature(Some(inference_root), template_signature.inner_declaration());
+        if template_callable.contains_error() {
+            return None;
+        }
         if application.arguments().len() != template_signature.parameters().len() {
             self.diagnose_wrong_generic_argument_count(
                 inference_root,
@@ -3721,7 +3793,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             )?);
         }
 
-        let prepared = match specialization::prepare_generic_specialization_with_signature(
+        let prepared_generic = match specialization::prepare_generic_specialization_with_signature(
             &self.types,
             &self.declarations,
             &self.semantic_database,
@@ -3743,6 +3815,13 @@ impl<'syntax> SemanticChecker<'syntax> {
                 return None;
             }
         };
+        let prepared = prepared_generic.instantiate_callable(
+            &self.types,
+            &self.declarations,
+            &self.semantic_database,
+            &self.compile_time_terms,
+            &template_callable,
+        );
         let prepared_inner = prepared.inner_content();
         let prepared_signature = prepared.callable_signature().clone();
         let specialized = prepared
@@ -4909,6 +4988,66 @@ mod tests {
         assert_eq!(
             signature_record.diagnostics()[0].message(),
             "unknown type `Missing`"
+        );
+
+        let function_record = checker
+            .semantic_database
+            .record(SemanticQuery::CheckedFunction(indexed.function_content))
+            .expect("the withheld body should still complete its query");
+        assert!(function_record.diagnostics().is_empty());
+        assert!(matches!(
+            function_record.fact(),
+            SemanticFact::CheckedFunction(None)
+        ));
+    }
+
+    #[test]
+    fn generic_telescope_and_callable_queries_own_distinct_diagnostics() {
+        let module =
+            parse_module("func generic<T: Missing>(value: Other) -> Result { return value }\n");
+        let mut checker = SemanticChecker::new(&[], &[]);
+
+        checker.index_declarations(0, 0, module.declarations());
+        let indexed = checker.indexed_functions[0];
+        let outer = checker.declarations.reference_to_content(
+            indexed
+                .generic_content
+                .expect("the source declaration should retain its generic wrapper"),
+        );
+        let inner = checker
+            .declarations
+            .reference_to_content(indexed.function_content);
+
+        assert!(checker
+            .query_checked_function(None, indexed.function_content)
+            .is_none());
+
+        let generic_record = checker
+            .semantic_database
+            .record(SemanticQuery::GenericSignature(outer))
+            .expect("the poisoned telescope should still complete");
+        assert_eq!(generic_record.diagnostics().len(), 1);
+        assert_eq!(
+            generic_record.diagnostics()[0].message(),
+            "unknown type `Missing`"
+        );
+
+        let callable_record = checker
+            .semantic_database
+            .record(SemanticQuery::CallableSignature(inner))
+            .expect("the poisoned inner callable should still complete");
+        assert_eq!(
+            callable_record.dependencies(),
+            &[SemanticQuery::GenericSignature(outer)]
+        );
+        assert_eq!(callable_record.diagnostics().len(), 2);
+        assert_eq!(
+            callable_record.diagnostics()[0].message(),
+            "unknown type `Other`"
+        );
+        assert_eq!(
+            callable_record.diagnostics()[1].message(),
+            "unknown type `Result`"
         );
 
         let function_record = checker
