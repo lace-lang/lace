@@ -106,7 +106,7 @@ fn format_instance_name(
     format!("{name}{environment}")
 }
 
-fn format_environment(
+pub(crate) fn format_environment(
     program: &GenericLIRProgram,
     plan: &MonomorphizationPlan,
     environment: CanonicalSpecializationEnvironmentID,
@@ -167,7 +167,7 @@ fn format_environment(
         .collect()
 }
 
-fn format_term(
+pub(crate) fn format_term(
     program: &GenericLIRProgram,
     plan: &MonomorphizationPlan,
     id: CanonicalSpecializationTermID,

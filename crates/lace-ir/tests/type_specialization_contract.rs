@@ -1,0 +1,329 @@
+//! Public contracts for materializing planned type specializations.
+//!
+//! Planning identifies the exact generic instances that native lowering needs.
+//! Type specialization then clones each planned template once, replaces its
+//! symbolic runtime types, remaps its local values, and rewrites calls to the
+//! linkage identity of the planned target. The partial representation remains
+//! internal until the fully monomorphic boundary is sealed, so these contracts
+//! inspect its deterministic public dump.
+
+use std::collections::HashSet;
+
+use lace_ir::{dump_type_specialized_lir, plan_monomorphic_specializations, GenericLIRProgram};
+use lace_literate::TokenRange;
+use lace_source::{BytePosition, SourceManager};
+use lace_syntax::ModuleSyntax;
+
+#[test]
+fn a_direct_type_application_specializes_signatures_values_and_call_results() {
+    let dump = specialized_dump(
+        "func identity<T>(value: T) -> T { return value }\n\
+         func caller(value: Int32) -> Int32 { return identity<Int32>(value) }\n",
+    );
+    let functions = parse_functions(&dump);
+    let identity = only_function_named(&functions, "identity");
+    let caller = only_function_named(&functions, "caller");
+
+    assert_eq!(identity.signature, "(%0: Int32) -> Int32");
+    assert_body_line(identity, "return %0");
+    assert_eq!(caller.signature, "(%0: Int32) -> Int32");
+    assert_single_returned_call(caller, &identity.linkage, "%0", "Int32");
+}
+
+#[test]
+fn a_concrete_type_forwards_through_a_generic_calling_a_generic() {
+    let dump = specialized_dump(
+        "func identity<T>(value: T) -> T { return value }\n\
+         func relay<U>(value: U) -> U { return identity<U>(value) }\n\
+         func caller(value: Int32) -> Int32 { return relay<Int32>(value) }\n",
+    );
+    let functions = parse_functions(&dump);
+    let identity = only_function_named(&functions, "identity");
+    let relay = only_function_named(&functions, "relay");
+    let caller = only_function_named(&functions, "caller");
+
+    assert_eq!(identity.signature, "(%0: Int32) -> Int32");
+    assert_eq!(relay.signature, "(%0: Int32) -> Int32");
+    assert_single_returned_call(relay, &identity.linkage, "%0", "Int32");
+    assert_single_returned_call(caller, &relay.linkage, "%0", "Int32");
+    assert!(
+        !dump.contains(": T") && !dump.contains(": U"),
+        "specialized runtime type positions must not retain source binders:\n{dump}"
+    );
+}
+
+#[test]
+fn inferred_and_explicit_equal_requests_materialize_one_shared_instance() {
+    let dump = specialized_dump(
+        "func identity<T>(value: T) -> T { return value }\n\
+         func inferred(value: Int32) -> Int32 { return identity(value) }\n\
+         func explicit(value: Int32) -> Int32 { return identity<Int32>(value) }\n",
+    );
+    let functions = parse_functions(&dump);
+    let identity = only_function_named(&functions, "identity");
+    let inferred = only_function_named(&functions, "inferred");
+    let explicit = only_function_named(&functions, "explicit");
+
+    assert_eq!(identity.signature, "(%0: Int32) -> Int32");
+    assert_single_returned_call(inferred, &identity.linkage, "%0", "Int32");
+    assert_single_returned_call(explicit, &identity.linkage, "%0", "Int32");
+}
+
+#[test]
+fn int32_and_int_requests_materialize_distinct_typed_instances() {
+    let dump = specialized_dump(
+        "func identity<T>(value: T) -> T { return value }\n\
+         func use_i32(value: Int32) -> Int32 { return identity(value) }\n\
+         func use_int(value: Int) -> Int { return identity(value) }\n",
+    );
+    let functions = parse_functions(&dump);
+    let identities = functions_named(&functions, "identity");
+    assert_eq!(
+        identities.len(),
+        2,
+        "Int32 and Int require separate identity instances:\n{dump}"
+    );
+    let identity_i32 = only_function_with_signature(&identities, "(%0: Int32) -> Int32");
+    let identity_int = only_function_with_signature(&identities, "(%0: Int) -> Int");
+
+    assert_ne!(
+        identity_i32.linkage, identity_int.linkage,
+        "distinct canonical keys require distinct linkage identities"
+    );
+    assert_single_returned_call(
+        only_function_named(&functions, "use_i32"),
+        &identity_i32.linkage,
+        "%0",
+        "Int32",
+    );
+    assert_single_returned_call(
+        only_function_named(&functions, "use_int"),
+        &identity_int.linkage,
+        "%0",
+        "Int",
+    );
+}
+
+#[test]
+fn same_key_recursion_targets_the_one_materialized_instance() {
+    let dump = specialized_dump(
+        "func loop<T>(value: T) -> T { return loop<T>(value) }\n\
+         func caller(value: Int32) -> Int32 { return loop<Int32>(value) }\n",
+    );
+    let functions = parse_functions(&dump);
+    let loop_ = only_function_named(&functions, "loop");
+    let caller = only_function_named(&functions, "caller");
+
+    assert_eq!(loop_.signature, "(%0: Int32) -> Int32");
+    assert_single_returned_call(loop_, &loop_.linkage, "%0", "Int32");
+    assert_single_returned_call(caller, &loop_.linkage, "%0", "Int32");
+}
+
+#[test]
+fn display_and_linkage_are_deterministic_across_independent_lowerings() {
+    let source = "func identity<T>(value: T) -> T { return value }\n\
+                  func use_i32(value: Int32) -> Int32 { return identity(value) }\n\
+                  func use_int(value: Int) -> Int { return identity(value) }\n\
+                  func main() -> Int32 { return identity<Int32>(0) }\n";
+    let first = specialized_dump(source);
+    let second = specialized_dump(source);
+
+    assert_eq!(
+        first, second,
+        "display and linkage must not contain program or plan-owner identity"
+    );
+    let functions = parse_functions(&first);
+    let linkage_names = functions
+        .iter()
+        .map(|function| function.linkage.as_str())
+        .collect::<HashSet<_>>();
+    assert_eq!(
+        linkage_names.len(),
+        functions.len(),
+        "every materialized instance needs one distinct linkage symbol:\n{first}"
+    );
+
+    let main = only_function_named(&functions, "main");
+    assert_eq!(main.linkage, "main");
+    assert_eq!(main.signature, "() -> Int32");
+    let identity_i32 = only_function_with_signature(
+        &functions_named(&functions, "identity"),
+        "(%0: Int32) -> Int32",
+    );
+    assert_single_returned_call(main, &identity_i32.linkage, "%0", "Int32");
+}
+
+#[test]
+fn unrelated_declaration_order_does_not_rename_a_specialization() {
+    let helper = "func helper<T>(value: T) -> T { return value }\n";
+    let identity = "func identity<T>(value: T) -> T { return value }\n";
+    let caller = "func caller(value: Int32) -> Int32 { return identity(value) }\n";
+    let helper_first = specialized_dump(&format!("{helper}{identity}{caller}"));
+    let helper_last = specialized_dump(&format!("{identity}{caller}{helper}"));
+
+    let helper_first_functions = parse_functions(&helper_first);
+    let helper_last_functions = parse_functions(&helper_last);
+    let helper_first_identity = only_function_named(&helper_first_functions, "identity");
+    let helper_last_identity = only_function_named(&helper_last_functions, "identity");
+
+    assert_eq!(
+        helper_first_identity.linkage, helper_last_identity.linkage,
+        "linkage must describe the specialization, not source-arena positions"
+    );
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct DumpFunction {
+    name: String,
+    linkage: String,
+    signature: String,
+    body: Vec<String>,
+}
+
+fn parse_functions(dump: &str) -> Vec<DumpFunction> {
+    let mut functions = Vec::new();
+    let mut current = None;
+
+    for line in dump.lines() {
+        if let Some(header) = line.strip_prefix("function ") {
+            if let Some(function) = current.take() {
+                functions.push(function);
+            }
+            let (name, linkage_and_signature) = header
+                .split_once(" [linkage: ")
+                .unwrap_or_else(|| panic!("function heading should identify its linkage: {line}"));
+            let (linkage, signature) = linkage_and_signature
+                .split_once(']')
+                .unwrap_or_else(|| panic!("function heading should close its linkage: {line}"));
+            current = Some(DumpFunction {
+                name: name.to_owned(),
+                linkage: linkage.to_owned(),
+                signature: signature.trim().trim_end_matches(" {").to_owned(),
+                body: Vec::new(),
+            });
+        } else if let Some(function) = current.as_mut() {
+            let line = line.trim();
+            if !line.is_empty() && line != "}" {
+                function.body.push(line.to_owned());
+            }
+        } else if !line.trim().is_empty() {
+            panic!("type-specialized dump should begin with a function heading: {line}");
+        }
+    }
+    if let Some(function) = current {
+        functions.push(function);
+    }
+    assert!(
+        !functions.is_empty(),
+        "the specialized dump should contain functions"
+    );
+    functions
+}
+
+fn functions_named<'functions>(
+    functions: &'functions [DumpFunction],
+    expected_name: &str,
+) -> Vec<&'functions DumpFunction> {
+    functions
+        .iter()
+        .filter(|function| function.name == expected_name)
+        .collect()
+}
+
+fn only_function_named<'functions>(
+    functions: &'functions [DumpFunction],
+    expected_name: &str,
+) -> &'functions DumpFunction {
+    let matching = functions_named(functions, expected_name);
+    let [function] = matching.as_slice() else {
+        panic!("expected one `{expected_name}` function, found {matching:#?}")
+    };
+    function
+}
+
+fn only_function_with_signature<'functions>(
+    functions: &[&'functions DumpFunction],
+    expected_signature: &str,
+) -> &'functions DumpFunction {
+    let matching = functions
+        .iter()
+        .copied()
+        .filter(|function| function.signature == expected_signature)
+        .collect::<Vec<_>>();
+    let [function] = matching.as_slice() else {
+        panic!("expected one function with signature `{expected_signature}`, found {matching:#?}")
+    };
+    function
+}
+
+fn assert_body_line(function: &DumpFunction, expected: &str) {
+    assert!(
+        function.body.iter().any(|line| line == expected),
+        "`{}` should contain `{expected}`, found {:#?}",
+        function.name,
+        function.body
+    );
+}
+
+fn assert_single_returned_call(
+    function: &DumpFunction,
+    expected_target: &str,
+    expected_arguments: &str,
+    expected_result_type: &str,
+) {
+    let calls = function
+        .body
+        .iter()
+        .filter(|line| line.contains(" = call "))
+        .collect::<Vec<_>>();
+    let [call] = calls.as_slice() else {
+        panic!(
+            "`{}` should contain one call, found {calls:#?}",
+            function.name
+        )
+    };
+    let (result, invocation) = call
+        .split_once(" = call ")
+        .expect("the selected body line should be a call");
+    assert_eq!(
+        invocation,
+        format!("{expected_target}({expected_arguments}) : {expected_result_type}")
+    );
+    assert_body_line(function, &format!("return {result}"));
+}
+
+fn specialized_dump(text: &str) -> String {
+    let program = lower(text);
+    let plan = plan_monomorphic_specializations(&program)
+        .expect("the type-specialization contract source should have a finite concrete plan");
+    let dump = dump_type_specialized_lir(&program, &plan);
+    assert_eq!(
+        parse_functions(&dump).len(),
+        plan.instances().len(),
+        "every planned instance should be materialized exactly once:\n{dump}"
+    );
+    dump
+}
+
+fn lower(text: &str) -> GenericLIRProgram {
+    let module = parse_module(text);
+    let checked = lace_sema::check_module(&module)
+        .expect("the type-specialization contract source should pass semantic analysis");
+    lace_ir::lower_checked_program(&checked)
+        .expect("checked source should lower to generic LIR before type specialization")
+}
+
+fn parse_module(text: &str) -> ModuleSyntax {
+    let mut sources = SourceManager::new();
+    let source_id = sources.add_source("type-specialization-contract.lace", text);
+    let source = sources.source(source_id).expect("test source should exist");
+    let whole_file_span = source
+        .span(BytePosition::new(0), source.text().end_position())
+        .expect("the whole test source should form a valid span");
+    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
+    let chunks = lace_literate::chunk_code_block(&lexed);
+    let module_chunk = chunks
+        .module_chunk()
+        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
+    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("test source should parse")
+}

@@ -143,6 +143,7 @@ pub struct PlannedFunctionInstance {
     key: MonomorphicSpecializationKey,
     origin: PlannedFunctionOrigin,
     calls: Vec<PlannedCall>,
+    closure: Option<PlannedFunctionClosure>,
 }
 
 impl PlannedFunctionInstance {
@@ -161,6 +162,35 @@ impl PlannedFunctionInstance {
     pub fn calls(&self) -> &[PlannedCall] {
         &self.calls
     }
+
+    pub(crate) fn closure(&self) -> &PlannedFunctionClosure {
+        self.closure
+            .as_ref()
+            .expect("every published planned instance has closed body facts")
+    }
+}
+
+/// Planner-closed facts aligned with one source template body.
+///
+/// Materialization consumes these answers instead of rebuilding a substitution
+/// context and risking a second, divergent notion of normalization.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PlannedFunctionClosure {
+    pub(crate) parameter_types: Vec<CanonicalSpecializationTermID>,
+    pub(crate) return_type: CanonicalSpecializationTermID,
+    pub(crate) blocks: Vec<PlannedBlockClosure>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PlannedBlockClosure {
+    pub(crate) instructions: Vec<PlannedInstructionClosure>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PlannedInstructionClosure {
+    pub(crate) source_result: GenericLIRValueID,
+    pub(crate) result_type: CanonicalSpecializationTermID,
+    pub(crate) materialized_term: Option<CanonicalSpecializationTermID>,
 }
 
 /// The type descriptor of a closed compile-time term.
@@ -573,6 +603,7 @@ impl<'program> Planner<'program> {
             key,
             origin,
             calls: Vec::new(),
+            closure: None,
         });
         self.edges.push(Vec::new());
         self.keys.insert(key, id);
@@ -591,19 +622,25 @@ impl<'program> Planner<'program> {
         let context = self.context_for_environment(key.environment);
         let declaration_span = function.source_span();
 
-        for parameter in function.parameters() {
-            self.close_term(parameter.type_().term(), &context, declaration_span)?;
-        }
-        self.close_term(function.return_type().term(), &context, declaration_span)?;
+        let parameter_types = function
+            .parameters()
+            .iter()
+            .map(|parameter| self.close_term(parameter.type_().term(), &context, declaration_span))
+            .collect::<Result<Vec<_>, _>>()?;
+        let return_type =
+            self.close_term(function.return_type().term(), &context, declaration_span)?;
 
         let mut calls = Vec::new();
+        let mut closed_blocks = Vec::with_capacity(function.blocks().len());
         for block in function.blocks() {
+            let mut closed_instructions = Vec::with_capacity(block.instructions().len());
             for instruction in block.instructions() {
-                self.close_term(
+                let result_type = self.close_term(
                     instruction.result_type().term(),
                     &context,
                     instruction.source_span().or(declaration_span),
                 )?;
+                let mut materialized_term = None;
                 match instruction.kind() {
                     GenericLIRInstructionKind::Call { callable, .. } => {
                         let target = match callable {
@@ -646,17 +683,30 @@ impl<'program> Planner<'program> {
                         });
                     }
                     GenericLIRInstructionKind::MaterializeCompileTimeTerm { term } => {
-                        self.close_term(
+                        materialized_term = Some(self.close_term(
                             *term,
                             &context,
                             instruction.source_span().or(declaration_span),
-                        )?;
+                        )?);
                     }
                     GenericLIRInstructionKind::IntegerConstant(_) => {}
                 }
+                closed_instructions.push(PlannedInstructionClosure {
+                    source_result: instruction.result(),
+                    result_type,
+                    materialized_term,
+                });
             }
+            closed_blocks.push(PlannedBlockClosure {
+                instructions: closed_instructions,
+            });
         }
         self.instances[instance_id.index].calls = calls;
+        self.instances[instance_id.index].closure = Some(PlannedFunctionClosure {
+            parameter_types,
+            return_type,
+            blocks: closed_blocks,
+        });
         Ok(())
     }
 
@@ -1188,6 +1238,27 @@ impl MonomorphizationPlan {
                 if let PlannedCallable::Function(target) = call.target {
                     self.instance(target)
                         .expect("a planned call target belongs to the same plan");
+                }
+            }
+            let closure = instance
+                .closure
+                .as_ref()
+                .expect("every planned instance was traversed before publication");
+            let function = program
+                .function(instance.key.template)
+                .expect("a specialization key names a program-owned template");
+            assert_eq!(closure.parameter_types.len(), function.parameters().len());
+            assert_eq!(closure.blocks.len(), function.blocks().len());
+            for (closed, source) in closure.blocks.iter().zip(function.blocks()) {
+                assert_eq!(closed.instructions.len(), source.instructions().len());
+                for (closed, source) in closed.instructions.iter().zip(source.instructions()) {
+                    assert_eq!(closed.source_result, source.result());
+                    self.term(closed.result_type)
+                        .expect("a closed result type belongs to its plan");
+                    if let Some(term) = closed.materialized_term {
+                        self.term(term)
+                            .expect("a closed materialized term belongs to its plan");
+                    }
                 }
             }
         }
