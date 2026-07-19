@@ -35,6 +35,10 @@ use lace_source::Span;
 
 use super::{
     compile_time::CompileTimeNormalizer,
+    conformance_resolution::{
+        PreparedGroundConformanceResolution, PreparedGroundConformanceWitness,
+        StructuralProtocolProposition,
+    },
     elaboration::{CoercionPreparation, PrecheckedExpression, PreparedCoercion},
     solver::{
         ActiveInferenceRoot, CandidateConstraintOutcome, CandidateImportedTypeValue,
@@ -45,8 +49,10 @@ use super::{
     specialization::{
         GenericSpecializationError, PreparedCallableSpecialization, SpecializationArgument,
     },
-    CallableSignature, CheckedTypeTerm, DeclContent, DeclContentKind, DeclRef, GenericSignature,
-    HIRCallExpression, HIRErrorExpression, HIRExpression, LookupCandidate, SemanticChecker,
+    CallableSignature, CheckedTypeTerm, ConformanceEvidence, ConformanceResolutionError,
+    ConformanceVisibilityContext, DeclContent, DeclContentKind, DeclRef,
+    GenericConformanceRequirement, GenericSignature, HIRCallExpression, HIRErrorExpression,
+    HIRExpression, LookupCandidate, ProtocolConstructorID, SemanticChecker,
     TypeConvertibilityWitness,
 };
 
@@ -89,6 +95,8 @@ pub(super) struct DeferredCall {
     callee: DeferredOverloadSet,
     explicit_generic_arguments: Option<DeferredExplicitGenericArguments>,
     arguments: Box<[PrecheckedExpression]>,
+    visibility: ConformanceVisibilityContext,
+    available_requirements: Box<[GenericConformanceRequirement]>,
 }
 
 impl DeferredCall {
@@ -97,12 +105,16 @@ impl DeferredCall {
         callee: DeferredOverloadSet,
         explicit_generic_arguments: Option<DeferredExplicitGenericArguments>,
         arguments: impl Into<Box<[PrecheckedExpression]>>,
+        visibility: ConformanceVisibilityContext,
+        available_requirements: impl Into<Box<[GenericConformanceRequirement]>>,
     ) -> Self {
         Self {
             span,
             callee,
             explicit_generic_arguments,
             arguments: arguments.into(),
+            visibility,
+            available_requirements: available_requirements.into(),
         }
     }
 
@@ -124,28 +136,40 @@ impl DeferredCall {
 /// rejected a particular candidate.
 pub(super) struct DeferredExplicitGenericArguments {
     application_span: Span,
+    argument_clause_span: Span,
     arguments: Box<[SpecializationArgument]>,
     argument_spans: Box<[Span]>,
+    identifier_names: Box<[Option<String>]>,
 }
 
 impl DeferredExplicitGenericArguments {
     pub(super) fn new(
         application_span: Span,
+        argument_clause_span: Span,
         arguments: impl Into<Box<[SpecializationArgument]>>,
         argument_spans: impl Into<Box<[Span]>>,
+        identifier_names: impl Into<Box<[Option<String>]>>,
     ) -> Self {
         let arguments = arguments.into();
         let argument_spans = argument_spans.into();
+        let identifier_names = identifier_names.into();
         assert_eq!(
             arguments.len(),
             argument_spans.len(),
             "each explicit generic argument retains its own source span",
         );
+        assert_eq!(
+            arguments.len(),
+            identifier_names.len(),
+            "each explicit generic argument retains its diagnostic source shape",
+        );
 
         Self {
             application_span,
+            argument_clause_span,
             arguments,
             argument_spans,
+            identifier_names,
         }
     }
 
@@ -159,6 +183,14 @@ impl DeferredExplicitGenericArguments {
 
     fn argument_span(&self, index: usize) -> Option<Span> {
         self.argument_spans.get(index).copied()
+    }
+
+    fn argument_clause_span(&self) -> Span {
+        self.argument_clause_span
+    }
+
+    fn identifier_name(&self, index: usize) -> Option<&str> {
+        self.identifier_names.get(index)?.as_deref()
     }
 }
 
@@ -380,7 +412,30 @@ struct PreparedCandidate {
 
 enum PreparedCallee {
     Ordinary(DeclRef),
-    Generic(Box<PreparedCallableSpecialization>),
+    Generic {
+        specialization: Box<PreparedCallableSpecialization>,
+        evidence: Box<[PreparedConformanceArgument]>,
+    },
+}
+
+/// One implicit proof retained without making speculative state durable.
+///
+/// An enclosing generic requirement is already stable semantic knowledge and
+/// can be copied directly. A concrete use-site proof remains a solver-free
+/// recipe until overload ranking selects the candidate that requested it.
+enum PreparedConformanceArgument {
+    Abstract(super::GenericConformanceRequirementRef),
+    Concrete(Box<PreparedGroundConformanceWitness>),
+}
+
+#[derive(Clone, Copy)]
+struct CandidateCallContext<'call> {
+    inference_root: &'call ActiveInferenceRoot,
+    explicit_generic_arguments: Option<&'call DeferredExplicitGenericArguments>,
+    arguments: &'call [PrecheckedExpression],
+    expected_result: Option<CheckedTypeTerm>,
+    visibility: ConformanceVisibilityContext,
+    available_requirements: &'call [GenericConformanceRequirement],
 }
 
 struct CandidateCallablePattern {
@@ -393,6 +448,13 @@ enum InferredGenericPreparation {
         world: Box<GroundCandidateInferenceWorld>,
         specialization: PreparedCallableSpecialization,
     },
+    Refuted(CandidateRejectionReason),
+    Indeterminate,
+    Poisoned,
+}
+
+enum GenericConformancePreparation {
+    Ready(Box<[PreparedConformanceArgument]>),
     Refuted(CandidateRejectionReason),
     Indeterminate,
     Poisoned,
@@ -431,6 +493,12 @@ enum CandidateRejectionReason {
         detail: &'static str,
     },
     ContradictoryRequirements,
+    MissingConformance {
+        constructor: ProtocolConstructorID,
+    },
+    AmbiguousConformance {
+        constructor: ProtocolConstructorID,
+    },
     NonCallable,
 }
 
@@ -451,6 +519,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             callee,
             explicit_generic_arguments,
             arguments,
+            visibility,
+            available_requirements,
         } = call;
 
         // Semantic queries are declaration-owned, not candidate-owned. Demand
@@ -461,17 +531,17 @@ impl<'syntax> SemanticChecker<'syntax> {
             .iter()
             .map(|candidate| self.overload_candidate_shape(inference_root, *candidate))
             .collect::<Vec<_>>();
+        let candidate_context = CandidateCallContext {
+            inference_root,
+            explicit_generic_arguments: explicit_generic_arguments.as_ref(),
+            arguments: &arguments,
+            expected_result,
+            visibility,
+            available_requirements: &available_requirements,
+        };
         let dispositions = shapes
             .into_iter()
-            .map(|shape| {
-                self.prepare_overload_candidate(
-                    inference_root,
-                    shape,
-                    explicit_generic_arguments.as_ref(),
-                    &arguments,
-                    expected_result,
-                )
-            })
+            .map(|shape| self.prepare_overload_candidate(shape, candidate_context))
             .collect::<Vec<_>>();
 
         let mut viable = Vec::new();
@@ -504,6 +574,28 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .pop()
                 .expect("one viable candidate remains after cardinality checking"),
             0 => {
+                if callee.candidates().len() == 1 {
+                    if let (
+                        [CandidateRejection {
+                            reason: CandidateRejectionReason::GenericSpecialization { error, .. },
+                            ..
+                        }],
+                        Some(explicit),
+                    ) = (rejected.as_slice(), explicit_generic_arguments.as_ref())
+                    {
+                        self.diagnose_unique_generic_specialization_error(
+                            inference_root,
+                            &callee,
+                            explicit,
+                            error,
+                        );
+                        self.recover_deferred_argument_questions(inference_root, &arguments);
+                        return HIRExpression::Error(HIRErrorExpression::new(
+                            span,
+                            self.types.error(),
+                        ));
+                    }
+                }
                 if let [CandidateRejection {
                     reason: CandidateRejectionReason::CouldNotInferGenericArguments { parameters },
                     ..
@@ -604,13 +696,18 @@ impl<'syntax> SemanticChecker<'syntax> {
     }
 
     fn prepare_overload_candidate(
-        &self,
-        inference_root: &ActiveInferenceRoot,
+        &mut self,
         shape: CandidateShape,
-        explicit_generic_arguments: Option<&DeferredExplicitGenericArguments>,
-        arguments: &[PrecheckedExpression],
-        expected_result: Option<super::CheckedTypeTerm>,
+        context: CandidateCallContext<'_>,
     ) -> CandidateDisposition {
+        let CandidateCallContext {
+            inference_root,
+            explicit_generic_arguments,
+            arguments,
+            expected_result,
+            visibility,
+            available_requirements,
+        } = context;
         let declaration = shape.declaration();
         // Every declaration receives a world, including candidates that the
         // selector can classify structurally. This makes rejection uniformly
@@ -678,10 +775,37 @@ impl<'syntax> SemanticChecker<'syntax> {
                     let prepared = prepared_generic
                         .instantiate_callable(self.specialization_context(), &callable_signature);
                     let signature = prepared.callable_signature().clone();
+                    let evidence = match self.prepare_generic_conformance_arguments(
+                        inference_root,
+                        visibility,
+                        available_requirements,
+                        &generic_signature,
+                        &prepared,
+                    ) {
+                        GenericConformancePreparation::Ready(evidence) => evidence,
+                        GenericConformancePreparation::Refuted(reason) => {
+                            self.close_unselected_candidate(candidate);
+                            return CandidateDisposition::Refuted(Box::new(CandidateRejection {
+                                declaration,
+                                reason,
+                            }));
+                        }
+                        GenericConformancePreparation::Indeterminate => {
+                            self.close_unselected_candidate(candidate);
+                            return CandidateDisposition::Indeterminate;
+                        }
+                        GenericConformancePreparation::Poisoned => {
+                            self.close_unselected_candidate(candidate);
+                            return CandidateDisposition::Poisoned;
+                        }
+                    };
 
                     (
                         GroundCandidateInferenceWorld::open(candidate),
-                        PreparedCallee::Generic(Box::new(prepared)),
+                        PreparedCallee::Generic {
+                            specialization: Box::new(prepared),
+                            evidence,
+                        },
                         signature,
                     )
                 } else {
@@ -709,9 +833,38 @@ impl<'syntax> SemanticChecker<'syntax> {
                             specialization,
                         } => {
                             let signature = specialization.callable_signature().clone();
+                            let evidence = match self.prepare_generic_conformance_arguments(
+                                inference_root,
+                                visibility,
+                                available_requirements,
+                                &generic_signature,
+                                &specialization,
+                            ) {
+                                GenericConformancePreparation::Ready(evidence) => evidence,
+                                GenericConformancePreparation::Refuted(reason) => {
+                                    self.close_unselected_ground_candidate(*world);
+                                    return CandidateDisposition::Refuted(Box::new(
+                                        CandidateRejection {
+                                            declaration,
+                                            reason,
+                                        },
+                                    ));
+                                }
+                                GenericConformancePreparation::Indeterminate => {
+                                    self.close_unselected_ground_candidate(*world);
+                                    return CandidateDisposition::Indeterminate;
+                                }
+                                GenericConformancePreparation::Poisoned => {
+                                    self.close_unselected_ground_candidate(*world);
+                                    return CandidateDisposition::Poisoned;
+                                }
+                            };
                             (
                                 *world,
-                                PreparedCallee::Generic(Box::new(specialization)),
+                                PreparedCallee::Generic {
+                                    specialization: Box::new(specialization),
+                                    evidence,
+                                },
                                 signature,
                             )
                         }
@@ -856,6 +1009,105 @@ impl<'syntax> SemanticChecker<'syntax> {
             CandidateInferenceClosure::Indeterminate => CandidateDisposition::Indeterminate,
             CandidateInferenceClosure::Poisoned => CandidateDisposition::Poisoned,
         }
+    }
+
+    /// Instantiates and proves every implicit requirement of one candidate.
+    ///
+    /// The operation deliberately runs after the candidate's generic
+    /// arguments are ground but before overload selection. Abstract evidence
+    /// is forwarded by exact structural identity. Concrete evidence is only a
+    /// prepared recipe here; publishing its proposition, implementation frame,
+    /// and witness belongs to selected-candidate materialization.
+    fn prepare_generic_conformance_arguments(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        visibility: ConformanceVisibilityContext,
+        available_requirements: &[GenericConformanceRequirement],
+        signature: &GenericSignature,
+        specialization: &PreparedCallableSpecialization,
+    ) -> GenericConformancePreparation {
+        let mut evidence = Vec::with_capacity(signature.requirements().len());
+        for requirement in signature.requirements() {
+            let template = self
+                .protocols
+                .proposition(requirement.proposition())
+                .expect("a checked generic requirement retains its protocol proposition");
+            let constructor = template.constructor();
+            let template_arguments = template.arguments().to_vec();
+            let mut arguments = Vec::with_capacity(template_arguments.len());
+            for argument in &template_arguments {
+                let instantiated = match specialization
+                    .instantiate_normal_form(self.specialization_context(), argument)
+                {
+                    Ok(instantiated) => instantiated,
+                    Err(
+                        super::CompileTimeNormalizationError::ConcreteSpecializationUnsupported {
+                            ..
+                        }
+                        | super::CompileTimeNormalizationError::TypeUnavailable { .. },
+                    ) => return GenericConformancePreparation::Indeterminate,
+                    Err(error) => panic!(
+                        "a checked generic requirement must remain valid during substitution: {error}"
+                    ),
+                };
+                if matches!(instantiated, super::CompileTimeNormalForm::Poisoned { .. }) {
+                    return GenericConformancePreparation::Poisoned;
+                }
+                arguments.push(instantiated);
+            }
+
+            // Requirements are accumulated outermost-to-innermost. If a
+            // nested binder repeats a proposition already assumed outside it,
+            // the nearest assumption is the evidence naturally in scope.
+            let abstract_requirement = available_requirements.iter().rev().find_map(|available| {
+                let proposition = self.protocols.proposition(available.proposition())?;
+                (proposition.constructor() == constructor
+                    && proposition.arguments() == arguments.as_slice())
+                .then_some(available.reference())
+            });
+            if let Some(requirement) = abstract_requirement {
+                evidence.push(PreparedConformanceArgument::Abstract(requirement));
+                continue;
+            }
+
+            let proposition =
+                StructuralProtocolProposition::new(constructor, arguments.into_boxed_slice());
+            match self.prepare_structural_conformance_resolution(
+                Some(inference_root),
+                visibility,
+                proposition,
+            ) {
+                Ok(PreparedGroundConformanceResolution::Unique(witness)) => {
+                    evidence.push(PreparedConformanceArgument::Concrete(witness));
+                }
+                Ok(PreparedGroundConformanceResolution::Unsatisfied) => {
+                    return GenericConformancePreparation::Refuted(
+                        CandidateRejectionReason::MissingConformance { constructor },
+                    );
+                }
+                Ok(PreparedGroundConformanceResolution::Ambiguous { .. }) => {
+                    return GenericConformancePreparation::Refuted(
+                        CandidateRejectionReason::AmbiguousConformance { constructor },
+                    );
+                }
+                Err(ConformanceResolutionError::PoisonedPrerequisite) => {
+                    return GenericConformancePreparation::Poisoned;
+                }
+                Err(
+                    ConformanceResolutionError::UnsupportedCapability { .. }
+                    | ConformanceResolutionError::IndeterminateCandidate { .. },
+                ) => return GenericConformancePreparation::Indeterminate,
+                Err(
+                    error @ (ConformanceResolutionError::UnknownVisibilityScope { .. }
+                    | ConformanceResolutionError::UnknownProtocolProposition { .. }
+                    | ConformanceResolutionError::CompilerInvariant { .. }),
+                ) => panic!(
+                    "a checked call formed an invalid structural conformance request: {error}"
+                ),
+            }
+        }
+
+        GenericConformancePreparation::Ready(evidence.into_boxed_slice())
     }
 
     /// Infers one omitted generic clause without retaining provisional evidence.
@@ -1177,12 +1429,15 @@ impl<'syntax> SemanticChecker<'syntax> {
         self.solver
             .commit_candidate_world(&self.types, inference_root, &mut selected.transaction)
             .expect("the selected candidate still targets the unchanged statement root");
-        let selected_declaration = match selected.callee {
-            PreparedCallee::Ordinary(declaration) => declaration,
-            PreparedCallee::Generic(prepared) => {
-                let generic = prepared.generic();
-                let inner_content = prepared.inner_content();
-                let prepared_signature = prepared.callable_signature().clone();
+        let (selected_declaration, evidence_arguments) = match selected.callee {
+            PreparedCallee::Ordinary(declaration) => (declaration, Vec::new()),
+            PreparedCallee::Generic {
+                specialization,
+                evidence,
+            } => {
+                let generic = specialization.generic();
+                let inner_content = specialization.inner_content();
+                let prepared_signature = specialization.callable_signature().clone();
                 assert_eq!(
                     generic, selected.source_declaration,
                     "the prepared generic plan retains the source declaration used for ranking",
@@ -1191,9 +1446,37 @@ impl<'syntax> SemanticChecker<'syntax> {
                     prepared_signature, selected.signature,
                     "candidate ranking uses the signature sealed into its specialization plan",
                 );
-                let declaration = prepared
+                let mut evidence_arguments = Vec::with_capacity(evidence.len());
+                for argument in evidence.into_vec() {
+                    evidence_arguments.push(match argument {
+                        PreparedConformanceArgument::Abstract(requirement) => {
+                            ConformanceEvidence::Abstract(requirement)
+                        }
+                        PreparedConformanceArgument::Concrete(witness) => {
+                            ConformanceEvidence::Concrete(
+                                self.commit_prepared_ground_conformance(*witness),
+                            )
+                        }
+                    });
+                }
+                let specialization = specialization
+                    .with_evidence(
+                        self.specialization_context(),
+                        evidence_arguments.clone().into_boxed_slice(),
+                    )
+                    .expect("selected conformance evidence proves the prepared requirements");
+                let declaration = specialization
                     .commit(&mut self.declarations)
                     .expect("a selected sealed specialization plan remains committable");
+                let durable_frame = self
+                    .declarations
+                    .substitution_environment(declaration.substitutions())
+                    .expect("a committed generic callee retains its substitution frame");
+                assert_eq!(
+                    durable_frame.evidence(),
+                    evidence_arguments,
+                    "checked-call evidence must equal the selected specialization frame",
+                );
                 assert_eq!(
                     declaration.content(),
                     inner_content,
@@ -1206,7 +1489,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     "the durable specialized fact agrees with pure candidate preparation",
                 );
 
-                declaration
+                (declaration, evidence_arguments)
             }
         };
         let arguments = arguments
@@ -1219,14 +1502,15 @@ impl<'syntax> SemanticChecker<'syntax> {
             })
             .collect();
 
-        let call = HIRExpression::Call(HIRCallExpression {
+        let call = HIRExpression::Call(Box::new(HIRCallExpression {
             span,
             callee_name: callee.name,
             callee_span: callee.span,
             callee: selected_declaration,
             arguments,
+            evidence_arguments,
             checked_type: selected.signature.return_type(),
-        });
+        }));
         let Some(result_plan) = selected.result_plan else {
             return call;
         };
@@ -1349,6 +1633,119 @@ impl<'syntax> SemanticChecker<'syntax> {
         self.emit_inference_diagnostic(inference_root, diagnostic);
     }
 
+    /// Restores source-precise diagnostics when an explicit application names
+    /// one generic declaration.
+    ///
+    /// A singleton still travels through candidate preparation so constrained
+    /// and unconstrained calls share transactional semantics. There is no
+    /// competing declaration to summarize, however, so replacing the exact
+    /// telescope failure with a generic "no overload" message would discard
+    /// useful source and parameter evidence.
+    fn diagnose_unique_generic_specialization_error(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        callee: &DeferredOverloadSet,
+        explicit: &DeferredExplicitGenericArguments,
+        error: &GenericSpecializationError,
+    ) {
+        let diagnostic = match error {
+            GenericSpecializationError::WrongArgumentCount {
+                expected, actual, ..
+            } => {
+                let expected_noun = if *expected == 1 {
+                    "argument"
+                } else {
+                    "arguments"
+                };
+                let actual_verb = if *actual == 1 { "was" } else { "were" };
+                Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "generic `{}` expects {expected} {expected_noun}, but {actual} {actual_verb} provided",
+                        callee.name()
+                    ),
+                    Label::new(
+                        explicit.argument_clause_span(),
+                        "generic application has the wrong number of arguments",
+                    ),
+                )
+            }
+            GenericSpecializationError::RuntimeOnlyArgument { argument_index, .. } => {
+                let label = explicit
+                    .identifier_name(*argument_index)
+                    .map(|name| {
+                        format!("runtime parameter `{name}` cannot be used as a generic argument")
+                    })
+                    .unwrap_or_else(|| "this expression requires runtime evaluation".to_owned());
+                Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "generic argument {} to `{}` is not available at compile time",
+                        argument_index + 1,
+                        callee.name()
+                    ),
+                    Label::new(
+                        explicit
+                            .argument_span(*argument_index)
+                            .expect("runtime-only failures identify an argument"),
+                        label,
+                    ),
+                )
+            }
+            GenericSpecializationError::ArgumentNormalization {
+                argument_index,
+                source: super::CompileTimeNormalizationError::IntegerOverflow { .. },
+                ..
+            } => Diagnostic::new(
+                Severity::Error,
+                format!(
+                    "compile-time evaluation of generic argument {} to `{}` overflowed `Int32`",
+                    argument_index + 1,
+                    callee.name()
+                ),
+                Label::new(
+                    explicit
+                        .argument_span(*argument_index)
+                        .expect("overflow failures identify an argument"),
+                    "this addition is outside the range of `Int32`",
+                ),
+            ),
+            GenericSpecializationError::ArgumentTypeMismatch {
+                parameter,
+                argument_index,
+                expected,
+                actual,
+                ..
+            } => {
+                let parameter_name = self.declaration_name(*parameter);
+                let expected = self.display_normalized_type(expected);
+                let actual = self.display_normalized_type(actual);
+                Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "generic argument {} to `{}` has type `{actual}`, but `{parameter_name}` expects `{expected}`",
+                        argument_index + 1,
+                        callee.name()
+                    ),
+                    Label::new(
+                        explicit
+                            .argument_span(*argument_index)
+                            .expect("type mismatches identify an argument"),
+                        format!(
+                            "this argument does not satisfy `{parameter_name}: {expected}`"
+                        ),
+                    ),
+                )
+            }
+            _ => Diagnostic::new(
+                Severity::Error,
+                format!("could not specialize generic `{}`", callee.name()),
+                Label::new(explicit.application_span(), error.to_string()),
+            ),
+        };
+        self.emit_inference_diagnostic(inference_root, diagnostic);
+    }
+
     fn diagnose_ambiguous_overload(
         &mut self,
         inference_root: &ActiveInferenceRoot,
@@ -1416,6 +1813,13 @@ impl<'syntax> SemanticChecker<'syntax> {
             .unwrap_or_else(|| "<unknown>".to_owned())
     }
 
+    fn protocol_constructor_name(&self, constructor: ProtocolConstructorID) -> String {
+        self.protocols
+            .constructor(constructor)
+            .map(|constructor| self.declaration_name(constructor.declaration()))
+            .unwrap_or_else(|| "<unknown interface>".to_owned())
+    }
+
     fn candidate_rejection_message(&self, reason: &CandidateRejectionReason) -> String {
         match reason {
             CandidateRejectionReason::WrongArity { expected, provided } => {
@@ -1455,6 +1859,14 @@ impl<'syntax> SemanticChecker<'syntax> {
             CandidateRejectionReason::ContradictoryRequirements => {
                 "candidate requirements are contradictory".to_owned()
             }
+            CandidateRejectionReason::MissingConformance { constructor } => format!(
+                "candidate is missing conformance to `{}`",
+                self.protocol_constructor_name(*constructor)
+            ),
+            CandidateRejectionReason::AmbiguousConformance { constructor } => format!(
+                "candidate has ambiguous conformance to `{}`",
+                self.protocol_constructor_name(*constructor)
+            ),
             CandidateRejectionReason::NonCallable => {
                 "candidate is not a directly callable function".to_owned()
             }
@@ -1486,6 +1898,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             | CandidateRejectionReason::CouldNotInferGenericArguments { .. }
             | CandidateRejectionReason::GenericInferenceCapability { .. }
             | CandidateRejectionReason::ContradictoryRequirements
+            | CandidateRejectionReason::MissingConformance { .. }
+            | CandidateRejectionReason::AmbiguousConformance { .. }
             | CandidateRejectionReason::NonCallable => None,
         }
     }

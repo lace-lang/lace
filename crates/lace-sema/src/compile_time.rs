@@ -744,6 +744,24 @@ impl<'a> CompileTimeNormalizer<'a> {
         self.evaluate(term, environment).map(Self::reify)
     }
 
+    /// Re-normalizes canonical knowledge beneath an additional environment.
+    ///
+    /// Protocol requirements are stored as normal forms because their generic
+    /// declaration has already been checked parametrically. Applying that
+    /// declaration must nevertheless replace its rigid telescope parameters
+    /// before conformance lookup. Keeping that operation in the normalization
+    /// kernel ensures nested neutral structure receives the same validation and
+    /// reduction rules as an ordinary compile-time term.
+    pub(crate) fn normalize_normal_form(
+        &self,
+        normal: &CompileTimeNormalForm,
+        environment: &NormalizationEnvironment,
+    ) -> Result<CompileTimeNormalForm, CompileTimeNormalizationError> {
+        self.validate_environment(environment)?;
+        self.evaluate_normal_form_in_environment(normal, environment)
+            .map(Self::reify)
+    }
+
     /// Instantiates a checked type under one normalization environment.
     ///
     /// Concrete type values and rigid type parameters already have canonical
@@ -1077,6 +1095,76 @@ impl<'a> CompileTimeNormalizer<'a> {
                     canonical_arguments.push(Self::reify(value));
                 }
 
+                self.evaluate_normal_specialization(
+                    *declaration,
+                    canonical_arguments.into_boxed_slice(),
+                )
+            }
+        }
+    }
+
+    /// Evaluates externally representable knowledge while honoring one
+    /// specialization environment.
+    ///
+    /// Values stored in an environment are already canonical in their parent
+    /// context. We therefore validate and re-evaluate a replacement, but do not
+    /// recursively reinterpret it through the child's telescope map. This is
+    /// the same capture-avoiding boundary used when [`Self::evaluate`] replaces
+    /// a rigid term.
+    fn evaluate_normal_form_in_environment(
+        &self,
+        normal: &CompileTimeNormalForm,
+        environment: &NormalizationEnvironment,
+    ) -> Result<EvaluationValue, CompileTimeNormalizationError> {
+        match normal {
+            CompileTimeNormalForm::Concrete(_) | CompileTimeNormalForm::Poisoned { .. } => {
+                self.evaluate_normal_form(normal)
+            }
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(declaration)) => {
+                self.validate_declaration(*declaration)?;
+                if let Some(replacement) = environment.replacement(*declaration) {
+                    self.evaluate_normal_form(replacement)
+                } else if let Some(replacement) = self
+                    .declarations
+                    .substitution_for_generic_parameter(environment.base, *declaration)
+                    .map_err(
+                        |source| CompileTimeNormalizationError::SubstitutionEnvironment { source },
+                    )?
+                {
+                    self.evaluate_normal_form(replacement)
+                } else {
+                    Ok(EvaluationValue::Neutral(
+                        NeutralCompileTimeTerm::RigidParameter(*declaration),
+                    ))
+                }
+            }
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::IntrinsicApplication {
+                intrinsic,
+                arguments,
+            }) => {
+                let mut canonical_arguments = Vec::with_capacity(arguments.len());
+                for argument in arguments {
+                    let value = self.evaluate_normal_form_in_environment(argument, environment)?;
+                    if let EvaluationValue::Poisoned { type_id } = value {
+                        return Ok(EvaluationValue::Poisoned { type_id });
+                    }
+                    canonical_arguments.push(Self::reify(value));
+                }
+                self.evaluate_normal_intrinsic(*intrinsic, canonical_arguments.into_boxed_slice())
+            }
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
+                declaration,
+                arguments,
+            }) => {
+                self.validate_declaration(*declaration)?;
+                let mut canonical_arguments = Vec::with_capacity(arguments.len());
+                for argument in arguments {
+                    let value = self.evaluate_normal_form_in_environment(argument, environment)?;
+                    if let EvaluationValue::Poisoned { type_id } = value {
+                        return Ok(EvaluationValue::Poisoned { type_id });
+                    }
+                    canonical_arguments.push(Self::reify(value));
+                }
                 self.evaluate_normal_specialization(
                     *declaration,
                     canonical_arguments.into_boxed_slice(),

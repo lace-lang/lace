@@ -94,7 +94,11 @@ impl ProtocolFixture {
         };
         let substitutions = self
             .declarations
-            .intern_substitution_environment(generic, arguments.to_vec().into_boxed_slice())
+            .intern_substitution_environment(
+                generic,
+                arguments.to_vec().into_boxed_slice(),
+                Box::new([]),
+            )
             .expect("fixture arguments should form a representation-valid frame");
         self.declarations
             .select_content_under_substitutions(protocol_content, substitutions)
@@ -735,6 +739,7 @@ fn witnesses_intern_exact_implementations_and_canonicalize_requirement_entries()
         .intern_substitution_environment(
             implementation_generic,
             Box::new([normal_type(fixture.types.int())]),
+            Box::new([]),
         )
         .unwrap();
     let implementation = fixture
@@ -1361,7 +1366,7 @@ fn intern_int32_proposition(
     let arguments = Box::new([normal_type(checker.types.int32())]);
     let substitutions = checker
         .declarations
-        .intern_substitution_environment(generic, arguments.clone())
+        .intern_substitution_environment(generic, arguments.clone(), Box::new([]))
         .expect("the marker protocol should accept its concrete `This` argument");
     let specialized_protocol = checker
         .declarations

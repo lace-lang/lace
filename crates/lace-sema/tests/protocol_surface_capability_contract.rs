@@ -133,7 +133,7 @@ fn contextual_some_reports_a_semantic_capability_boundary() {
 }
 
 #[test]
-fn elided_this_and_where_constraints_are_not_silently_accepted_in_functions() {
+fn elided_this_is_not_silently_accepted_when_a_generic_where_clause_is_valid() {
     let module = parse_module(
         "interface Printable {}\n\
          func inspect<T: Type>(this) -> Int32\n\
@@ -142,12 +142,12 @@ fn elided_this_and_where_constraints_are_not_silently_accepted_in_functions() {
     );
 
     let error = check_module(&module)
-        .expect_err("neither contextual feature has semantic support in ordinary functions");
+        .expect_err("an elided this parameter still requires a contextual declaration");
     assert!(error.diagnostics().iter().any(|diagnostic| {
         diagnostic.message()
             == "an elided `this` type requires an interface or implementation context"
     }));
-    assert!(error.diagnostics().iter().any(|diagnostic| {
+    assert!(!error.diagnostics().iter().any(|diagnostic| {
         diagnostic.message() == "callable `where` constraints are not checked yet"
     }));
 }

@@ -27,8 +27,8 @@ use lace_syntax::{
 };
 
 use crate::{
-    CheckedTypeTerm, CompileTimeNormalForm, DeclBindingID, DeclContentID, ScopeID,
-    SemanticProgramID, SubstitutionEnvironmentID, SyntaxID, TypeStore,
+    CheckedTypeTerm, CompileTimeNormalForm, ConformanceEvidence, DeclBindingID, DeclContentID,
+    ScopeID, SemanticProgramID, SubstitutionEnvironmentID, SyntaxID, TypeStore,
 };
 
 /// Source information for an indexed syntax occurrence.
@@ -887,6 +887,8 @@ pub enum SubstitutionEnvironment {
         generic: DeclRef,
         /// Canonical arguments in generic-parameter declaration order.
         arguments: Box<[CompileTimeNormalForm]>,
+        /// Implicit proofs in generic-requirement declaration order.
+        evidence: Box<[ConformanceEvidence]>,
     },
 }
 
@@ -924,6 +926,14 @@ impl SubstitutionEnvironment {
         match self {
             Self::Empty => &[],
             Self::Frame { arguments, .. } => arguments,
+        }
+    }
+
+    /// Returns implicit conformance proofs in generic-requirement order.
+    pub fn evidence(&self) -> &[ConformanceEvidence] {
+        match self {
+            Self::Empty => &[],
+            Self::Frame { evidence, .. } => evidence,
         }
     }
 
@@ -985,6 +995,16 @@ pub enum SubstitutionEnvironmentError {
     UnknownParameterReference { parameter: DeclRef },
     /// The referenced content is valid but is not a generic parameter.
     ExpectedGenericParameterContent { parameter: DeclRef },
+    /// An evidence identity belongs to another checked semantic program.
+    ForeignConformanceEvidence { evidence_index: usize },
+    /// An abstract requirement names a declaration absent from this inventory.
+    UnknownAbstractRequirementGeneric {
+        requirement: crate::GenericConformanceRequirementRef,
+    },
+    /// An abstract requirement's owner does not select generic content.
+    ExpectedAbstractRequirementGeneric {
+        requirement: crate::GenericConformanceRequirementRef,
+    },
 }
 
 impl fmt::Display for SubstitutionEnvironmentError {
@@ -1017,6 +1037,20 @@ impl fmt::Display for SubstitutionEnvironmentError {
             Self::ExpectedGenericParameterContent { parameter } => write!(
                 formatter,
                 "declaration reference {parameter:?} does not select generic-parameter content"
+            ),
+            Self::ForeignConformanceEvidence { evidence_index } => write!(
+                formatter,
+                "conformance evidence {evidence_index} belongs to another checked program"
+            ),
+            Self::UnknownAbstractRequirementGeneric { requirement } => write!(
+                formatter,
+                "abstract requirement owner {:?} does not belong to this program",
+                requirement.generic()
+            ),
+            Self::ExpectedAbstractRequirementGeneric { requirement } => write!(
+                formatter,
+                "abstract requirement owner {:?} does not select generic content",
+                requirement.generic()
             ),
         }
     }
@@ -1362,6 +1396,7 @@ impl DeclarationIndex {
                     parent,
                     generic,
                     arguments,
+                    ..
                 } => {
                     // Every frame passes these checks before it reaches either
                     // arena or interning map. Keep assertions near the lookup
@@ -1398,6 +1433,7 @@ impl DeclarationIndex {
         &mut self,
         generic: DeclRef,
         arguments: Box<[CompileTimeNormalForm]>,
+        evidence: Box<[ConformanceEvidence]>,
     ) -> Result<SubstitutionEnvironmentID, SubstitutionEnvironmentError> {
         if !self.contains_reference(generic) {
             return Err(SubstitutionEnvironmentError::UnknownGenericReference { generic });
@@ -1418,11 +1454,13 @@ impl DeclarationIndex {
                 actual,
             });
         }
+        self.validate_substitution_evidence(&evidence)?;
 
         let environment = SubstitutionEnvironment::Frame {
             parent: generic.substitutions(),
             generic,
             arguments,
+            evidence,
         };
         if let Some(existing) = self.substitution_environment_ids.get(&environment) {
             return Ok(*existing);
@@ -1440,6 +1478,65 @@ impl DeclarationIndex {
         );
 
         Ok(id)
+    }
+
+    /// Validates evidence identities without allocating a specialization frame.
+    ///
+    /// Requirement arity and proposition agreement belong to the semantic
+    /// specialization plan. This declaration-side boundary checks the facts it
+    /// owns: every identity comes from this program, and an abstract slot names
+    /// actual generic content rather than an arbitrary declaration reference.
+    pub(crate) fn validate_substitution_evidence(
+        &self,
+        evidence: &[ConformanceEvidence],
+    ) -> Result<(), SubstitutionEnvironmentError> {
+        for (evidence_index, evidence) in evidence.iter().copied().enumerate() {
+            match evidence {
+                ConformanceEvidence::Abstract(requirement) => {
+                    let generic = requirement.generic();
+                    if !generic.content().belongs_to(self.program)
+                        || !generic.substitutions().belongs_to(self.program)
+                    {
+                        return Err(SubstitutionEnvironmentError::ForeignConformanceEvidence {
+                            evidence_index,
+                        });
+                    }
+                    let Some(content) = self.content(generic.content()) else {
+                        return Err(
+                            SubstitutionEnvironmentError::UnknownAbstractRequirementGeneric {
+                                requirement,
+                            },
+                        );
+                    };
+                    if self
+                        .substitution_environment(generic.substitutions())
+                        .is_none()
+                    {
+                        return Err(
+                            SubstitutionEnvironmentError::UnknownAbstractRequirementGeneric {
+                                requirement,
+                            },
+                        );
+                    }
+                    if !matches!(content.kind(), DeclContentKind::Generic(_)) {
+                        return Err(
+                            SubstitutionEnvironmentError::ExpectedAbstractRequirementGeneric {
+                                requirement,
+                            },
+                        );
+                    }
+                }
+                ConformanceEvidence::Concrete(witness) => {
+                    if !witness.belongs_to(self.program) {
+                        return Err(SubstitutionEnvironmentError::ForeignConformanceEvidence {
+                            evidence_index,
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// Looks up one name from a lexical scope.
@@ -2633,6 +2730,7 @@ impl DeclarationIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ConcreteValue, ConformanceWitnessID, GenericConformanceRequirementRef};
     use lace_literate::TokenRange;
     use lace_source::{BytePosition, SourceManager};
     use lace_syntax::{DeclarationSyntax, ModuleSyntax};
@@ -3382,7 +3480,11 @@ mod tests {
             .is_empty());
 
         let error = declarations
-            .intern_substitution_environment(generic, vec![left.clone()].into_boxed_slice())
+            .intern_substitution_environment(
+                generic,
+                vec![left.clone()].into_boxed_slice(),
+                Box::new([]),
+            )
             .unwrap_err();
         assert_eq!(
             error,
@@ -3403,6 +3505,7 @@ mod tests {
             .intern_substitution_environment(
                 concrete_function,
                 vec![left.clone(), right.clone()].into_boxed_slice(),
+                Box::new([]),
             )
             .unwrap_err();
         assert_eq!(
@@ -3426,10 +3529,10 @@ mod tests {
 
         let arguments = vec![left, right].into_boxed_slice();
         let first = declarations
-            .intern_substitution_environment(generic, arguments.clone())
+            .intern_substitution_environment(generic, arguments.clone(), Box::new([]))
             .unwrap();
         let repeated = declarations
-            .intern_substitution_environment(generic, arguments.clone())
+            .intern_substitution_environment(generic, arguments.clone(), Box::new([]))
             .unwrap();
 
         assert_eq!(first, repeated);
@@ -3440,6 +3543,88 @@ mod tests {
         assert_eq!(frame.generic(), Some(generic));
         assert_eq!(frame.arguments(), arguments.as_ref());
         assert_eq!(frame.argument_count(), 2);
+        assert!(frame.evidence().is_empty());
+    }
+
+    #[test]
+    fn substitution_frame_identity_includes_semantically_validated_evidence_tokens() {
+        let (types, mut declarations) = declaration_index();
+        let indexed = declarations.index_function(
+            0,
+            &parse_function("func value<T: Type>() -> Int32 { return 0 }\n"),
+        );
+        let other_indexed = declarations.index_function(
+            0,
+            &parse_function("func other<U: Type>() -> Int32 { return 0 }\n"),
+        );
+        let generic = declarations.reference_to_content(indexed.generic_content().unwrap());
+        let other_generic =
+            declarations.reference_to_content(other_indexed.generic_content().unwrap());
+        let arguments = Box::new([CompileTimeNormalForm::Concrete(ConcreteValue::type_value(
+            types.int32().type_id(),
+        ))]);
+        let first_requirement = GenericConformanceRequirementRef::new(generic, 0);
+        let second_requirement = GenericConformanceRequirementRef::new(other_generic, 0);
+        let first_evidence = Box::new([ConformanceEvidence::Abstract(first_requirement)]);
+        let second_evidence = Box::new([ConformanceEvidence::Abstract(second_requirement)]);
+
+        // Proposition agreement is established by the specialization layer;
+        // this lower-level test deliberately treats the resulting proof tokens
+        // as opaque key material and tests only canonical frame identity.
+        let first = declarations
+            .intern_substitution_environment(generic, arguments.clone(), first_evidence.clone())
+            .unwrap();
+        let repeated = declarations
+            .intern_substitution_environment(generic, arguments.clone(), first_evidence.clone())
+            .unwrap();
+        let distinct = declarations
+            .intern_substitution_environment(generic, arguments.clone(), second_evidence.clone())
+            .unwrap();
+
+        assert_eq!(first, repeated);
+        assert_ne!(first, distinct);
+        assert_eq!(declarations.substitution_environment_count(), 3);
+        assert_eq!(
+            declarations
+                .substitution_environment(first)
+                .unwrap()
+                .evidence(),
+            first_evidence.as_ref()
+        );
+        assert_eq!(
+            declarations
+                .substitution_environment(distinct)
+                .unwrap()
+                .evidence(),
+            second_evidence.as_ref()
+        );
+
+        let count_before_rejection = declarations.substitution_environment_count();
+        let foreign =
+            ConformanceEvidence::Concrete(ConformanceWitnessID::new(SemanticProgramID::fresh(), 0));
+        assert_eq!(
+            declarations
+                .intern_substitution_environment(generic, arguments.clone(), Box::new([foreign]))
+                .unwrap_err(),
+            SubstitutionEnvironmentError::ForeignConformanceEvidence { evidence_index: 0 }
+        );
+
+        let ordinary = declarations.reference_to_content(indexed.function_content());
+        let malformed =
+            ConformanceEvidence::Abstract(GenericConformanceRequirementRef::new(ordinary, 0));
+        assert_eq!(
+            declarations
+                .intern_substitution_environment(generic, arguments, Box::new([malformed]))
+                .unwrap_err(),
+            SubstitutionEnvironmentError::ExpectedAbstractRequirementGeneric {
+                requirement: GenericConformanceRequirementRef::new(ordinary, 0),
+            }
+        );
+        assert_eq!(
+            declarations.substitution_environment_count(),
+            count_before_rejection,
+            "foreign and malformed evidence must be rejected before arena mutation"
+        );
     }
 
     #[test]
@@ -3466,6 +3651,7 @@ mod tests {
             .intern_substitution_environment(
                 outer_generic,
                 vec![outer_argument.clone()].into_boxed_slice(),
+                Box::new([]),
             )
             .unwrap();
         let inner_generic = declarations
@@ -3478,6 +3664,7 @@ mod tests {
             .intern_substitution_environment(
                 inner_generic,
                 vec![inner_argument.clone()].into_boxed_slice(),
+                Box::new([]),
             )
             .unwrap();
 

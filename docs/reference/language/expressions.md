@@ -206,6 +206,13 @@ as the parameter's declared type after substituting all earlier arguments in
 the same application. These rules apply uniformly to type-valued and
 ordinary-value arguments.
 
+Requirements declared by the generic are not additional source arguments.
+After checking the written arguments, semantic checking instantiates every
+required proposition and supplies its conformance witness implicitly. A call
+inside another generic body may forward an abstract witness already assumed by
+that body; a concrete call selects a visible conformance implementation. A
+missing or ambiguous witness makes the application invalid.
+
 Generic application composes from left to right with member access, calls, and
 other postfix operations:
 
@@ -325,6 +332,13 @@ better by a different comparison, neither wins: the call is ambiguous. The
 compiler does not combine unrelated comparisons into a scalar score, use source
 declaration order as a tie-breaker, or otherwise choose without contextual
 evidence that a reader could recognize.
+
+Generic inference and conformance selection obey the same candidate boundary.
+Each overload candidate infers its compile-time arguments, instantiates its
+requirements, and tests the required witnesses in isolated inference state.
+Only the selected candidate contributes constraints or publishes concrete
+conformance evidence. Consequently a rejected candidate cannot change the
+meaning or specialization identity of the winning call.
 
 ### Parameter-Passing Modes
 

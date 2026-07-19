@@ -42,7 +42,10 @@ use lace_diagnostics::{Diagnostic, Label, Severity};
 use lace_syntax::ExpressionSyntax;
 
 use crate::semantic_database::SemanticQueryEvaluation;
-use crate::specialization::prepare_generic_specialization_with_signature;
+use crate::specialization::{
+    prepare_generic_specialization_with_known_argument_types,
+    prepare_generic_specialization_with_signature,
+};
 use crate::{
     ActiveInferenceRoot, CallableContract, CallableSignature, CheckedTypeTerm,
     CompileTimeNormalizer, CompileTimeTerm, DeclContentKind, DeclRef, FunctionBodyEnvironment,
@@ -490,18 +493,22 @@ impl<'syntax> SemanticChecker<'syntax> {
             .generic_parameters()
             .map(|clause| clause.parameters())
             .unwrap_or_default();
-        let written_ambient = outer.extend(&[this_parameter]);
+        let written_ambient = outer.extend(&[this_parameter], &[]);
         let written = self.check_written_generic_parameters(
             inference_root,
-            declaration,
-            written_syntax,
-            &indexed.written_parameters,
-            &written_ambient,
+            crate::WrittenGenericTelescopeInput {
+                generic_declaration: declaration,
+                parameter_syntax: written_syntax,
+                parameter_bindings: &indexed.written_parameters,
+                ambient: &written_ambient,
+                where_clause: None,
+                supports_requirements: false,
+            },
         );
-        let mut parameters = Vec::with_capacity(written.len() + 1);
+        let mut parameters = Vec::with_capacity(written.parameters.len() + 1);
         parameters.push(this_parameter);
-        parameters.extend(written);
-        let complete_environment = outer.extend(&parameters);
+        parameters.extend(written.parameters);
+        let complete_environment = outer.extend(&parameters, &[]);
 
         // Constraints have semantic force, so an unchecked `where` clause must
         // poison this protocol fact instead of being silently discarded. The
@@ -590,16 +597,22 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .generic_parameters()
                 .expect("generic requirement identity retains syntax")
                 .parameters();
-            let parameters = self.check_written_generic_parameters(
+            let telescope = self.check_written_generic_parameters(
                 inference_root,
-                declaration,
-                syntax,
-                generic.parameters(),
-                interface_environment,
+                crate::WrittenGenericTelescopeInput {
+                    generic_declaration: declaration,
+                    parameter_syntax: syntax,
+                    parameter_bindings: generic.parameters(),
+                    ambient: interface_environment,
+                    where_clause: None,
+                    supports_requirements: false,
+                },
             );
             GenericSignature {
                 declaration,
-                parameters,
+                parameters: telescope.parameters,
+                requirements: Vec::new(),
+                poisoned: telescope.poisoned,
                 inner_declaration: DeclRef::new(
                     generic.inner_content(),
                     declaration.substitutions(),
@@ -620,7 +633,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         );
         let visible = local_generic.as_ref().map_or_else(
             || interface_environment.clone(),
-            |generic| interface_environment.extend(generic.parameters()),
+            |generic| interface_environment.extend(generic.parameters(), generic.requirements()),
         );
         let signature = self.check_callable_signature_syntax(
             inference_root,
@@ -857,6 +870,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             GenericSignature {
                 declaration: DeclRef::new(generic.declaration().content(), substitutions),
                 parameters,
+                requirements: Vec::new(),
+                poisoned: false,
                 inner_declaration: DeclRef::new(
                     generic.inner_declaration().content(),
                     substitutions,
@@ -982,7 +997,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .parameters()
                 .to_vec()
         });
-        let complete = outer.extend(&own_parameters);
+        let complete = outer.extend(&own_parameters, &[]);
         let target_type = self.resolve_rigid_type_expression(
             inference_root,
             indexed.syntax.implemented_type(),
@@ -1136,6 +1151,8 @@ impl<'syntax> SemanticChecker<'syntax> {
         let generic_signature = GenericSignature {
             declaration: protocol.declaration(),
             parameters: protocol.parameters().to_vec(),
+            requirements: Vec::new(),
+            poisoned: false,
             inner_declaration: DeclRef::new(
                 generic.inner_content(),
                 protocol.declaration().substitutions(),
@@ -1242,6 +1259,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let environment = FunctionBodyEnvironment {
             body_scope: scope,
             generic_parameters: parameters,
+            generic_requirements: &[],
             function_parameters: &[],
         };
         let mut checked_arguments = Vec::with_capacity(arguments.len());
@@ -1254,6 +1272,122 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
 
         Some((*constructor, checked_arguments))
+    }
+
+    /// Elaborates one generic conformance constraint into the same canonical
+    /// proposition representation used by implementation headers.
+    pub(super) fn check_generic_conformance_proposition(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        subject: SpecializationArgument,
+        expression: &ExpressionSyntax,
+        scope: crate::ScopeID,
+        parameters: &[GenericParameterSignature],
+    ) -> Option<ProtocolPropositionID> {
+        let (constructor, written_arguments) =
+            self.resolve_interface_application(inference_root, expression, scope, parameters)?;
+        let protocol = self.query_protocol_signature(Some(inference_root), constructor);
+        if protocol.contains_error() {
+            return None;
+        }
+        if written_arguments.len() + 1 != protocol.parameters().len() {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "wrong number of interface arguments in generic constraint",
+                    Label::new(
+                        expression.span(),
+                        format!(
+                            "expected {} written arguments but found {}",
+                            protocol.parameters().len().saturating_sub(1),
+                            written_arguments.len()
+                        ),
+                    ),
+                ),
+            );
+            return None;
+        }
+        let constructor_data = self
+            .protocols
+            .constructor(constructor)
+            .expect("a resolved protocol constructor remains interned");
+        let generic_content = self
+            .declarations
+            .content(protocol.declaration().content())
+            .expect("a protocol constructor declaration resolves");
+        let DeclContentKind::Generic(generic) = generic_content.kind() else {
+            unreachable!("protocol constructors are generic content");
+        };
+        let constructor_declaration = constructor_data.declaration();
+        let generic_signature = GenericSignature {
+            declaration: protocol.declaration(),
+            parameters: protocol.parameters().to_vec(),
+            requirements: Vec::new(),
+            poisoned: false,
+            inner_declaration: DeclRef::new(
+                generic.inner_content(),
+                protocol.declaration().substitutions(),
+            ),
+        };
+        let mut arguments = Vec::with_capacity(written_arguments.len() + 1);
+        arguments.push(subject);
+        arguments.extend(written_arguments);
+        let arguments = arguments.into_iter().map(|argument| {
+            let known_type = match argument {
+                SpecializationArgument::CompileTime(CompileTimeTerm::RigidParameter(
+                    declaration,
+                )) => parameters
+                    .iter()
+                    .find(|parameter| parameter.declaration() == declaration)
+                    .map(|parameter| parameter.declared_type()),
+                SpecializationArgument::CompileTime(_)
+                | SpecializationArgument::RuntimeOnly { .. } => None,
+            };
+            (argument, known_type)
+        });
+        let prepared = match prepare_generic_specialization_with_known_argument_types(
+            self.specialization_context(),
+            constructor_declaration,
+            &generic_signature,
+            arguments,
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "could not specialize interface in generic constraint",
+                        Label::new(expression.span(), error.to_string()),
+                    ),
+                );
+                return None;
+            }
+        };
+        let canonical_arguments = prepared.canonical_arguments().to_vec().into_boxed_slice();
+        let specialized_protocol = prepared
+            .commit(&mut self.declarations)
+            .expect("a validated generic constraint remains committable");
+        self.protocols
+            .intern_proposition(
+                &mut self.types,
+                &self.declarations,
+                constructor,
+                specialized_protocol,
+                canonical_arguments,
+            )
+            .map_err(|error| {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "could not form generic conformance proposition",
+                        Label::new(expression.span(), error.to_string()),
+                    ),
+                );
+            })
+            .ok()
     }
 
     fn diagnose_interface_expression(
@@ -1530,9 +1664,11 @@ impl<'syntax> SemanticChecker<'syntax> {
             .contracts
             .iter()
             .filter(|(_, contract)| {
-                contract
-                    .declaration_signature()
-                    .equivalent_to(expected, &self.types)
+                contract.declaration_signature().equivalent_to(
+                    expected,
+                    &self.types,
+                    &self.protocols,
+                )
             })
             .map(|(declaration, _)| *declaration)
             .collect()

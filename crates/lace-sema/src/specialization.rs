@@ -19,9 +19,10 @@ use std::fmt;
 use crate::{
     CallableSignature, CheckedProgram, CheckedTypeTerm, CompileTimeNormalForm,
     CompileTimeNormalizationError, CompileTimeNormalizer, CompileTimeTerm, CompileTimeTermStore,
-    DeclContentID, DeclContentKind, DeclRef, DeclarationIndex, GenericSignature,
-    NormalizationEnvironment, ProtocolStore, SemanticDatabase, SemanticFact, SemanticQuery,
-    SubstitutionEnvironmentError, TrueSubtypeRelation, TypeID, TypeStore, TypeStoreError,
+    ConformanceEvidence, DeclContentID, DeclContentKind, DeclRef, DeclarationIndex,
+    GenericSignature, NormalizationEnvironment, ProtocolStore, SemanticDatabase, SemanticFact,
+    SemanticQuery, SubstitutionEnvironmentError, TrueSubtypeRelation, TypeID, TypeStore,
+    TypeStoreError,
 };
 
 /// Read-only semantic services needed to prepare one generic specialization.
@@ -99,6 +100,8 @@ pub(crate) struct PreparedGenericSpecialization {
     inner_content: DeclContentID,
     canonical_arguments: Box<[CompileTimeNormalForm]>,
     telescope_environment: NormalizationEnvironment,
+    requirements: Box<[crate::GenericConformanceRequirement]>,
+    evidence: Box<[ConformanceEvidence]>,
 }
 
 impl PreparedGenericSpecialization {
@@ -119,6 +122,157 @@ impl PreparedGenericSpecialization {
     /// identities aligned without re-normalizing source expressions.
     pub(crate) fn canonical_arguments(&self) -> &[CompileTimeNormalForm] {
         &self.canonical_arguments
+    }
+
+    /// Instantiates canonical requirement knowledge through this uncommitted
+    /// telescope without publishing a substitution frame.
+    ///
+    /// Conformance selection is speculative whenever this plan belongs to an
+    /// overload candidate. Exposing only this pure projection lets the caller
+    /// form structural protocol goals while preserving the rule that rejected
+    /// candidates leave every append-only semantic store unchanged.
+    pub(crate) fn instantiate_normal_form(
+        &self,
+        context: SpecializationContext<'_>,
+        normal: &CompileTimeNormalForm,
+    ) -> Result<CompileTimeNormalForm, CompileTimeNormalizationError> {
+        context
+            .normalizer()
+            .normalize_normal_form(normal, &self.telescope_environment)
+    }
+
+    /// Attaches the complete implicit proof tuple after validating its shape.
+    ///
+    /// Consuming `self` prevents a caller from retaining both an evidenced and
+    /// evidence-free version of one plan. Validation happens against the same
+    /// declaration inventory that will own the frame and precedes every arena
+    /// mutation performed by [`Self::commit`].
+    #[allow(
+        clippy::result_large_err,
+        reason = "the public specialization error retains normalized dependent types for diagnostics"
+    )]
+    pub(crate) fn with_evidence(
+        mut self,
+        context: SpecializationContext<'_>,
+        evidence: Box<[ConformanceEvidence]>,
+    ) -> Result<Self, GenericSpecializationError> {
+        self.validate_evidence(context, &evidence)?;
+        self.evidence = evidence;
+        Ok(self)
+    }
+
+    #[allow(
+        clippy::result_large_err,
+        reason = "the structured specialization error retains normalized terms needed by public diagnostics"
+    )]
+    fn validate_evidence(
+        &self,
+        context: SpecializationContext<'_>,
+        evidence: &[ConformanceEvidence],
+    ) -> Result<(), GenericSpecializationError> {
+        if evidence.len() != self.requirements.len() {
+            return Err(GenericSpecializationError::WrongEvidenceCount {
+                generic: self.generic,
+                expected: self.requirements.len(),
+                actual: evidence.len(),
+            });
+        }
+        context
+            .declarations
+            .validate_substitution_evidence(evidence)
+            .map_err(
+                |source| GenericSpecializationError::InvalidSpecializationEnvironment {
+                    generic: self.generic,
+                    source,
+                },
+            )?;
+
+        let normalizer = context.normalizer();
+        for (evidence_index, (requirement, evidence)) in self
+            .requirements
+            .iter()
+            .zip(evidence.iter().copied())
+            .enumerate()
+        {
+            let expected = context
+                .protocols
+                .proposition(requirement.proposition())
+                .ok_or(GenericSpecializationError::InvalidRequirementProposition {
+                    generic: self.generic,
+                    requirement_index: evidence_index,
+                })?;
+            let expected_constructor = expected.constructor();
+            let expected_arguments = expected
+                .arguments()
+                .iter()
+                .map(|argument| {
+                    normalizer
+                        .normalize_normal_form(argument, &self.telescope_environment)
+                        .map_err(
+                            |source| GenericSpecializationError::RequirementNormalization {
+                                generic: self.generic,
+                                requirement_index: evidence_index,
+                                source,
+                            },
+                        )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let actual_proposition = match evidence {
+                ConformanceEvidence::Abstract(requirement) => {
+                    let record = context
+                        .semantic_database
+                        .record(SemanticQuery::GenericSignature(requirement.generic()));
+                    let Some(SemanticFact::GenericSignature(signature)) =
+                        record.map(|record| record.fact())
+                    else {
+                        return Err(GenericSpecializationError::InvalidConformanceEvidence {
+                            generic: self.generic,
+                            evidence_index,
+                        });
+                    };
+                    let Some(actual_requirement) =
+                        signature.requirements().get(requirement.ordinal())
+                    else {
+                        return Err(GenericSpecializationError::InvalidConformanceEvidence {
+                            generic: self.generic,
+                            evidence_index,
+                        });
+                    };
+                    if actual_requirement.reference() != requirement {
+                        return Err(GenericSpecializationError::InvalidConformanceEvidence {
+                            generic: self.generic,
+                            evidence_index,
+                        });
+                    }
+                    actual_requirement.proposition()
+                }
+                ConformanceEvidence::Concrete(witness) => context
+                    .protocols
+                    .witness(witness)
+                    .ok_or(GenericSpecializationError::InvalidConformanceEvidence {
+                        generic: self.generic,
+                        evidence_index,
+                    })?
+                    .proposition(),
+            };
+            let actual = context.protocols.proposition(actual_proposition).ok_or(
+                GenericSpecializationError::InvalidConformanceEvidence {
+                    generic: self.generic,
+                    evidence_index,
+                },
+            )?;
+            if actual.constructor() != expected_constructor
+                || actual.arguments() != expected_arguments
+            {
+                return Err(GenericSpecializationError::MismatchedConformanceEvidence {
+                    generic: self.generic,
+                    evidence_index,
+                });
+            }
+        }
+
+        Ok(())
     }
 
     /// Instantiates a separately checked callable fact under this telescope.
@@ -168,8 +322,15 @@ impl PreparedGenericSpecialization {
         self,
         declarations: &mut DeclarationIndex,
     ) -> Result<DeclRef, GenericSpecializationError> {
+        if self.evidence.len() != self.requirements.len() {
+            return Err(GenericSpecializationError::WrongEvidenceCount {
+                generic: self.generic,
+                expected: self.requirements.len(),
+                actual: self.evidence.len(),
+            });
+        }
         let substitutions = declarations
-            .intern_substitution_environment(self.generic, self.canonical_arguments)
+            .intern_substitution_environment(self.generic, self.canonical_arguments, self.evidence)
             .map_err(
                 |source| GenericSpecializationError::InvalidSpecializationEnvironment {
                     generic: self.generic,
@@ -205,6 +366,29 @@ impl PreparedCallableSpecialization {
         &self.callable_signature
     }
 
+    pub(crate) fn instantiate_normal_form(
+        &self,
+        context: SpecializationContext<'_>,
+        normal: &CompileTimeNormalForm,
+    ) -> Result<CompileTimeNormalForm, CompileTimeNormalizationError> {
+        self.specialization.instantiate_normal_form(context, normal)
+    }
+
+    #[allow(
+        clippy::result_large_err,
+        reason = "the public specialization error retains normalized dependent types for diagnostics"
+    )]
+    pub(crate) fn with_evidence(
+        self,
+        context: SpecializationContext<'_>,
+        evidence: Box<[ConformanceEvidence]>,
+    ) -> Result<Self, GenericSpecializationError> {
+        Ok(Self {
+            specialization: self.specialization.with_evidence(context, evidence)?,
+            callable_signature: self.callable_signature,
+        })
+    }
+
     #[allow(
         clippy::result_large_err,
         reason = "the public specialization error retains normalized dependent types for diagnostics"
@@ -237,6 +421,37 @@ pub enum GenericSpecializationError {
         generic: DeclRef,
         expected: usize,
         actual: usize,
+    },
+    /// The implicit proof list does not parallel the generic requirements.
+    WrongEvidenceCount {
+        generic: DeclRef,
+        expected: usize,
+        actual: usize,
+    },
+    /// A requirement retained by the checked generic signature no longer
+    /// resolves to protocol knowledge in the active semantic program.
+    InvalidRequirementProposition {
+        generic: DeclRef,
+        requirement_index: usize,
+    },
+    /// Instantiating a requirement through the validated explicit telescope
+    /// failed before evidence comparison could begin.
+    RequirementNormalization {
+        generic: DeclRef,
+        requirement_index: usize,
+        source: CompileTimeNormalizationError,
+    },
+    /// An implicit proof does not name an existing abstract requirement slot
+    /// or concrete witness in the active semantic program.
+    InvalidConformanceEvidence {
+        generic: DeclRef,
+        evidence_index: usize,
+    },
+    /// An existing implicit proof establishes a proposition other than the
+    /// corresponding instantiated generic requirement.
+    MismatchedConformanceEvidence {
+        generic: DeclRef,
+        evidence_index: usize,
     },
     /// One argument requires runtime evaluation even though all generic
     /// arguments must belong to the compile-time category.
@@ -362,6 +577,11 @@ impl GenericSpecializationError {
             | Self::NotGeneric { .. }
             | Self::MissingGenericSignature { .. }
             | Self::WrongArgumentCount { .. }
+            | Self::WrongEvidenceCount { .. }
+            | Self::InvalidRequirementProposition { .. }
+            | Self::RequirementNormalization { .. }
+            | Self::InvalidConformanceEvidence { .. }
+            | Self::MismatchedConformanceEvidence { .. }
             | Self::EnvironmentNormalization { .. }
             | Self::InvalidSpecializationEnvironment { .. } => None,
         }
@@ -384,6 +604,36 @@ impl fmt::Display for GenericSpecializationError {
             } => write!(
                 formatter,
                 "generic declaration expects {expected} arguments but received {actual}"
+            ),
+            Self::WrongEvidenceCount {
+                expected, actual, ..
+            } => write!(
+                formatter,
+                "generic declaration expects {expected} conformance proofs but received {actual}"
+            ),
+            Self::InvalidRequirementProposition {
+                requirement_index, ..
+            } => write!(
+                formatter,
+                "generic requirement {} has no valid protocol proposition",
+                requirement_index + 1
+            ),
+            Self::RequirementNormalization {
+                requirement_index, ..
+            } => write!(
+                formatter,
+                "could not instantiate generic requirement {}",
+                requirement_index + 1
+            ),
+            Self::InvalidConformanceEvidence { evidence_index, .. } => write!(
+                formatter,
+                "conformance proof {} does not resolve in this program",
+                evidence_index + 1
+            ),
+            Self::MismatchedConformanceEvidence { evidence_index, .. } => write!(
+                formatter,
+                "conformance proof {} establishes the wrong proposition",
+                evidence_index + 1
             ),
             Self::RuntimeOnlyArgument { argument_index, .. } => write!(
                 formatter,
@@ -444,6 +694,7 @@ impl Error for GenericSpecializationError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::EnvironmentNormalization { source, .. }
+            | Self::RequirementNormalization { source, .. }
             | Self::ParameterTypeNormalization { source, .. }
             | Self::ArgumentNormalization { source, .. }
             | Self::ArgumentTypeNormalization { source, .. } => Some(source),
@@ -453,6 +704,10 @@ impl Error for GenericSpecializationError {
             | Self::NotGeneric { .. }
             | Self::MissingGenericSignature { .. }
             | Self::WrongArgumentCount { .. }
+            | Self::WrongEvidenceCount { .. }
+            | Self::InvalidRequirementProposition { .. }
+            | Self::InvalidConformanceEvidence { .. }
+            | Self::MismatchedConformanceEvidence { .. }
             | Self::RuntimeOnlyArgument { .. }
             | Self::PoisonedParameterType { .. }
             | Self::PoisonedArgument { .. }
@@ -557,6 +812,32 @@ pub(crate) fn prepare_generic_specialization_with_signature(
     template_signature: &GenericSignature,
     arguments: impl IntoIterator<Item = SpecializationArgument>,
 ) -> Result<PreparedGenericSpecialization, GenericSpecializationError> {
+    prepare_generic_specialization_with_known_argument_types(
+        context,
+        generic,
+        template_signature,
+        arguments.into_iter().map(|argument| (argument, None)),
+    )
+}
+
+/// Prepares a telescope while accepting already-checked argument types.
+///
+/// Most callers can recover a compile-time term's type from durable semantic
+/// facts. A generic signature provider is the important exception: its newly
+/// introduced rigid parameters are valid checked terms before that same
+/// signature can be published in the query database. The optional type beside
+/// an argument carries that local judgment across the specialization boundary
+/// without weakening any ordinary telescope validation.
+#[allow(
+    clippy::result_large_err,
+    reason = "the structured error deliberately retains both normalized dependent types for diagnostics"
+)]
+pub(crate) fn prepare_generic_specialization_with_known_argument_types(
+    context: SpecializationContext<'_>,
+    generic: DeclRef,
+    template_signature: &GenericSignature,
+    arguments: impl IntoIterator<Item = (SpecializationArgument, Option<CheckedTypeTerm>)>,
+) -> Result<PreparedGenericSpecialization, GenericSpecializationError> {
     let types = context.types;
     let declarations = context.declarations;
     if !declarations.contains_reference(generic) {
@@ -591,7 +872,7 @@ pub(crate) fn prepare_generic_specialization_with_signature(
         declarations.empty_substitutions(),
         "specialization must instantiate the canonical empty-context signature",
     );
-    let arguments = arguments.into_iter().collect::<Vec<_>>();
+    let (arguments, known_argument_types): (Vec<_>, Vec<_>) = arguments.into_iter().unzip();
     let expected_count = template_signature.parameters().len();
 
     if arguments.len() != expected_count {
@@ -621,9 +902,10 @@ pub(crate) fn prepare_generic_specialization_with_signature(
         .parameters()
         .iter()
         .copied()
-        .zip(arguments)
+        .zip(arguments.into_iter().zip(known_argument_types))
         .enumerate()
     {
+        let (argument, known_argument_type) = argument;
         let template_parameter = parameter.declaration();
         let contextual_parameter =
             DeclRef::new(template_parameter.content(), generic.substitutions());
@@ -685,16 +967,32 @@ pub(crate) fn prepare_generic_specialization_with_signature(
             });
         }
 
-        let actual_type = normalizer
-            .normalize_type_of(argument, &base_environment)
-            .map_err(
-                |source| GenericSpecializationError::ArgumentTypeNormalization {
-                    generic,
-                    parameter: contextual_parameter,
-                    argument_index,
-                    source,
-                },
-            )?;
+        let actual_type = if let Some(known_argument_type) = known_argument_type {
+            normalizer
+                .normalize(
+                    known_argument_type.as_compile_time_term(),
+                    &base_environment,
+                )
+                .map_err(
+                    |source| GenericSpecializationError::ArgumentTypeNormalization {
+                        generic,
+                        parameter: contextual_parameter,
+                        argument_index,
+                        source,
+                    },
+                )?
+        } else {
+            normalizer
+                .normalize_type_of(argument, &base_environment)
+                .map_err(
+                    |source| GenericSpecializationError::ArgumentTypeNormalization {
+                        generic,
+                        parameter: contextual_parameter,
+                        argument_index,
+                        source,
+                    },
+                )?
+        };
         if let Some(type_id) = poison_type(&actual_type) {
             return Err(GenericSpecializationError::PoisonedArgumentType {
                 generic,
@@ -748,6 +1046,11 @@ pub(crate) fn prepare_generic_specialization_with_signature(
         inner_content: generic_content.inner_content(),
         canonical_arguments: canonical_arguments.into_boxed_slice(),
         telescope_environment,
+        requirements: template_signature
+            .requirements()
+            .to_vec()
+            .into_boxed_slice(),
+        evidence: Box::new([]),
     })
 }
 
@@ -783,4 +1086,287 @@ fn concrete_type_terms(
         CheckedTypeTerm::new(CompileTimeTerm::Concrete(*actual_value), actual_type_id),
         CheckedTypeTerm::new(CompileTimeTerm::Concrete(*expected_value), expected_type_id),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lace_literate::TokenRange;
+    use lace_source::{BytePosition, SourceManager};
+
+    use crate::{
+        check_module, ConformanceResolution, ConformanceVisibilityContext,
+        GenericConformanceRequirement, GenericConformanceRequirementRef, ImplementationSignature,
+        NameLookup, SemanticProgramID,
+    };
+
+    #[test]
+    fn prepared_specialization_rejects_bad_evidence_before_committing_a_frame() {
+        let module = parse_module(
+            "interface Marker {}\n\
+             implement Marker for Int32 {}\n\
+             func value<T: Type>(input: T) -> T { return input }\n",
+        );
+        let mut checked = check_module(&module).expect("the foundation fixture should check");
+        let generic = unique_declaration_named(&checked, "value");
+        let mut signature = generic_signature(&checked, generic).clone();
+        let proposition = only_implementation_signature(&checked)
+            .proposition()
+            .expect("the conformance header should retain its proposition");
+        signature.requirements = vec![GenericConformanceRequirement::new(
+            GenericConformanceRequirementRef::new(generic, 0),
+            proposition,
+            module.declarations()[2].span(),
+        )];
+        let terms = CompileTimeTermStore::new();
+        let argument =
+            SpecializationArgument::CompileTime(checked.types().int32().as_compile_time_term());
+        let count_before = checked.declarations().substitution_environment_count();
+
+        let wrong_count = match prepare(&checked, &terms, generic, &signature, argument)
+            .with_evidence(test_context(&checked, &terms), Box::new([]))
+        {
+            Err(error) => error,
+            Ok(_) => panic!("an absent proof must not satisfy one requirement"),
+        };
+        assert_eq!(
+            wrong_count,
+            GenericSpecializationError::WrongEvidenceCount {
+                generic,
+                expected: 1,
+                actual: 0,
+            }
+        );
+
+        let unknown_abstract =
+            ConformanceEvidence::Abstract(GenericConformanceRequirementRef::new(generic, 0));
+        let abstract_error = match prepare(&checked, &terms, generic, &signature, argument)
+            .with_evidence(test_context(&checked, &terms), Box::new([unknown_abstract]))
+        {
+            Err(error) => error,
+            Ok(_) => panic!("a nonexistent abstract slot must not satisfy a requirement"),
+        };
+        assert_eq!(
+            abstract_error,
+            GenericSpecializationError::InvalidConformanceEvidence {
+                generic,
+                evidence_index: 0,
+            }
+        );
+
+        let foreign = ConformanceEvidence::Concrete(crate::ConformanceWitnessID::new(
+            SemanticProgramID::fresh(),
+            0,
+        ));
+        let foreign_error = match prepare(&checked, &terms, generic, &signature, argument)
+            .with_evidence(test_context(&checked, &terms), Box::new([foreign]))
+        {
+            Err(error) => error,
+            Ok(_) => panic!("foreign evidence must not enter a prepared specialization"),
+        };
+        assert!(matches!(
+            foreign_error,
+            GenericSpecializationError::InvalidSpecializationEnvironment {
+                source: SubstitutionEnvironmentError::ForeignConformanceEvidence {
+                    evidence_index: 0
+                },
+                ..
+            }
+        ));
+        assert_eq!(
+            checked.declarations().substitution_environment_count(),
+            count_before,
+            "evidence validation must finish before specialization identity is allocated"
+        );
+
+        let scope = checked.module_scope();
+        let witness = match checked
+            .resolve_conformance(
+                &terms,
+                ConformanceVisibilityContext::new(scope),
+                proposition,
+            )
+            .expect("the concrete proposition should be resolvable")
+        {
+            ConformanceResolution::Unique(witness) => witness,
+            resolution => panic!("expected one concrete witness, got {resolution:?}"),
+        };
+        let selected = prepare(&checked, &terms, generic, &signature, argument)
+            .with_evidence(
+                test_context(&checked, &terms),
+                Box::new([ConformanceEvidence::Concrete(witness)]),
+            )
+            .expect("valid evidence should attach to the prepared specialization")
+            .commit(&mut checked.declarations)
+            .expect("valid evidence should commit the prepared specialization");
+        assert_eq!(
+            checked
+                .declarations()
+                .substitution_environment(selected.substitutions())
+                .unwrap()
+                .evidence(),
+            &[ConformanceEvidence::Concrete(witness)]
+        );
+    }
+
+    #[test]
+    fn prepared_specialization_rejects_a_witness_for_another_proposition() {
+        let module = parse_module(
+            "interface Marker {}\n\
+             interface Other {}\n\
+             implement Marker for Int32 {}\n\
+             implement Other for Int32 {}\n\
+             func value<T: Type>(input: T) -> T { return input }\n",
+        );
+        let mut checked = check_module(&module).expect("the evidence fixture should check");
+        let generic = unique_declaration_named(&checked, "value");
+        let mut signature = generic_signature(&checked, generic).clone();
+        let marker = implementation_signature(&checked, 0)
+            .proposition()
+            .expect("the Marker implementation should retain its proposition");
+        let other = implementation_signature(&checked, 1)
+            .proposition()
+            .expect("the Other implementation should retain its proposition");
+        signature.requirements = vec![GenericConformanceRequirement::new(
+            GenericConformanceRequirementRef::new(generic, 0),
+            marker,
+            module.declarations()[4].span(),
+        )];
+        let terms = CompileTimeTermStore::new();
+        let argument =
+            SpecializationArgument::CompileTime(checked.types().int32().as_compile_time_term());
+        let frame_count = checked.declarations().substitution_environment_count();
+        let other_witness = match checked
+            .resolve_conformance(
+                &terms,
+                ConformanceVisibilityContext::new(checked.module_scope()),
+                other,
+            )
+            .expect("the Other proposition should be resolvable")
+        {
+            ConformanceResolution::Unique(witness) => witness,
+            resolution => panic!("expected one Other witness, got {resolution:?}"),
+        };
+
+        let error = match prepare(&checked, &terms, generic, &signature, argument).with_evidence(
+            test_context(&checked, &terms),
+            Box::new([ConformanceEvidence::Concrete(other_witness)]),
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("a witness for Other must not satisfy Marker"),
+        };
+        assert_eq!(
+            error,
+            GenericSpecializationError::MismatchedConformanceEvidence {
+                generic,
+                evidence_index: 0,
+            }
+        );
+        assert_eq!(
+            checked.declarations().substitution_environment_count(),
+            frame_count,
+            "evidence mismatch must be detected before the callee frame is allocated",
+        );
+    }
+
+    fn prepare(
+        checked: &CheckedProgram,
+        terms: &CompileTimeTermStore,
+        generic: DeclRef,
+        signature: &GenericSignature,
+        argument: SpecializationArgument,
+    ) -> PreparedGenericSpecialization {
+        prepare_generic_specialization_with_signature(
+            SpecializationContext::new(
+                checked.types(),
+                checked.declarations(),
+                checked.protocols(),
+                checked.semantic_database(),
+                terms,
+            ),
+            generic,
+            signature,
+            [argument],
+        )
+        .expect("the ordinary generic argument should prepare")
+    }
+
+    fn test_context<'a>(
+        checked: &'a CheckedProgram,
+        terms: &'a CompileTimeTermStore,
+    ) -> SpecializationContext<'a> {
+        SpecializationContext::new(
+            checked.types(),
+            checked.declarations(),
+            checked.protocols(),
+            checked.semantic_database(),
+            terms,
+        )
+    }
+
+    fn generic_signature(checked: &CheckedProgram, generic: DeclRef) -> &GenericSignature {
+        let record = checked
+            .semantic_database()
+            .record(SemanticQuery::GenericSignature(generic))
+            .unwrap();
+        let SemanticFact::GenericSignature(signature) = record.fact() else {
+            panic!("the generic query should retain its signature");
+        };
+        signature
+    }
+
+    fn implementation_signature(
+        checked: &CheckedProgram,
+        index: usize,
+    ) -> &ImplementationSignature {
+        let binding = *checked
+            .declarations()
+            .implementation_bindings()
+            .get(index)
+            .unwrap_or_else(|| panic!("the fixture should contain implementation {index}"));
+        let declaration = checked.declarations().reference_to_content(
+            checked
+                .declarations()
+                .binding(binding)
+                .unwrap()
+                .outermost_content(),
+        );
+        let record = checked
+            .semantic_database()
+            .record(SemanticQuery::ImplementationSignature(declaration))
+            .unwrap();
+        let SemanticFact::ImplementationSignature(signature) = record.fact() else {
+            panic!("the implementation query should retain its signature");
+        };
+        signature
+    }
+
+    fn only_implementation_signature(checked: &CheckedProgram) -> &ImplementationSignature {
+        assert_eq!(checked.declarations().implementation_bindings().len(), 1);
+        implementation_signature(checked, 0)
+    }
+
+    fn unique_declaration_named(checked: &CheckedProgram, name: &str) -> DeclRef {
+        let NameLookup::Unique(candidate) =
+            checked.declarations().lookup(checked.module_scope(), name)
+        else {
+            panic!("`{name}` should resolve uniquely");
+        };
+        candidate.declaration()
+    }
+
+    fn parse_module(text: &str) -> lace_syntax::ModuleSyntax {
+        let mut sources = SourceManager::new();
+        let source_id = sources.add_source("specialization-evidence-test.lace", text);
+        let source = sources.source(source_id).unwrap();
+        let span = source
+            .span(BytePosition::new(0), source.text().end_position())
+            .unwrap();
+        let lexed = lace_lex::lex_code_block(source, span).unwrap();
+        let chunks = lace_literate::chunk_code_block(&lexed);
+        let module_chunk = chunks
+            .module_chunk()
+            .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
+        lace_syntax::parse_module_chunk(&lexed, module_chunk).unwrap()
+    }
 }

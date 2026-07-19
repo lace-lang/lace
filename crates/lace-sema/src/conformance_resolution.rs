@@ -40,11 +40,11 @@ use crate::specialization::{
 use crate::{
     CheckedProgram, CheckedTypeTerm, CompileTimeNormalForm, CompileTimeNormalizationError,
     CompileTimeNormalizer, CompileTimeTerm, CompileTimeTermStore, ConcreteValue,
-    ConformanceTemplate, ConformanceTemplateMapping, ConformanceWitnessID, DeclContentKind,
-    DeclRef, GenericParameterSignature, GenericSignature, ImplementationKind,
+    ConformanceTemplate, ConformanceTemplateMapping, ConformanceWitnessID, DeclContentID,
+    DeclContentKind, DeclRef, GenericParameterSignature, GenericSignature, ImplementationKind,
     ImplementationSignature, NeutralCompileTimeTerm, ProtocolConstructorID, ProtocolPropositionID,
-    RequirementImplementation, RequirementImplementationProvenance, ScopeID, SemanticFact,
-    SemanticQuery, SpecializationArgument,
+    RequirementImplementation, RequirementImplementationProvenance, ScopeID, SemanticChecker,
+    SemanticFact, SemanticQuery, SpecializationArgument,
 };
 
 /// The declaration visibility from which unnamed conformance search begins.
@@ -55,6 +55,38 @@ use crate::{
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ConformanceVisibilityContext {
     lexical_scope: ScopeID,
+}
+
+/// One fully normalized protocol application that does not yet have durable identity.
+///
+/// The constructor and full internal argument tuple—including the leading
+/// conformance subject—are sufficient for exact candidate matching. Keeping
+/// this value distinct from [`ProtocolPropositionID`] lets an overload
+/// candidate ask whether evidence exists without publishing a proposition or
+/// its declaration-specialization frame into either append-only arena.
+pub(crate) struct StructuralProtocolProposition {
+    constructor: ProtocolConstructorID,
+    arguments: Box<[CompileTimeNormalForm]>,
+}
+
+impl StructuralProtocolProposition {
+    /// Forms one structural request for canonical arguments in constructor order.
+    ///
+    /// The consuming preparation operation validates ownership, arity, and
+    /// telescope typing before the value can participate in candidate search.
+    pub(crate) fn new(
+        constructor: ProtocolConstructorID,
+        arguments: impl Into<Box<[CompileTimeNormalForm]>>,
+    ) -> Self {
+        Self {
+            constructor,
+            arguments: arguments.into(),
+        }
+    }
+
+    pub(crate) fn constructor(&self) -> ProtocolConstructorID {
+        self.constructor
+    }
 }
 
 impl ConformanceVisibilityContext {
@@ -158,6 +190,138 @@ impl fmt::Display for ConformanceResolutionError {
 
 impl Error for ConformanceResolutionError {}
 
+/// The immutable semantic stores used by conformance matching.
+///
+/// A completed [`CheckedProgram`] and an in-progress [`SemanticChecker`] own
+/// the same identity graph at different pipeline moments. Resolution depends
+/// only on already-demanded facts, so this view keeps the matcher independent
+/// of either owner and makes the checker bridge an explicit demand-then-read
+/// boundary.
+struct ConformanceResolutionContext<'program> {
+    types: &'program crate::TypeStore,
+    declarations: &'program crate::DeclarationIndex,
+    protocols: &'program crate::ProtocolStore,
+    semantic_database: &'program crate::SemanticDatabase,
+}
+
+impl<'program> ConformanceResolutionContext<'program> {
+    fn new(
+        types: &'program crate::TypeStore,
+        declarations: &'program crate::DeclarationIndex,
+        protocols: &'program crate::ProtocolStore,
+        semantic_database: &'program crate::SemanticDatabase,
+    ) -> Self {
+        Self {
+            types,
+            declarations,
+            protocols,
+            semantic_database,
+        }
+    }
+}
+
+/// The mutable stores touched only after a unique recipe has been selected.
+struct ConformanceCommitContext<'program> {
+    types: &'program mut crate::TypeStore,
+    declarations: &'program mut crate::DeclarationIndex,
+    protocols: &'program mut crate::ProtocolStore,
+}
+
+impl CheckedProgram {
+    fn conformance_resolution_context(&self) -> ConformanceResolutionContext<'_> {
+        ConformanceResolutionContext::new(
+            &self.types,
+            &self.declarations,
+            &self.protocols,
+            &self.semantic_database,
+        )
+    }
+
+    fn conformance_commit_context(&mut self) -> ConformanceCommitContext<'_> {
+        ConformanceCommitContext {
+            types: &mut self.types,
+            declarations: &mut self.declarations,
+            protocols: &mut self.protocols,
+        }
+    }
+}
+
+impl SemanticChecker<'_> {
+    fn conformance_resolution_context(&self) -> ConformanceResolutionContext<'_> {
+        ConformanceResolutionContext::new(
+            &self.types,
+            &self.declarations,
+            &self.protocols,
+            &self.semantic_database,
+        )
+    }
+
+    fn conformance_commit_context(&mut self) -> ConformanceCommitContext<'_> {
+        ConformanceCommitContext {
+            types: &mut self.types,
+            declarations: &mut self.declarations,
+            protocols: &mut self.protocols,
+        }
+    }
+
+    /// Demands visible declaration facts, then prepares one structural ground request.
+    ///
+    /// Query evaluation happens before the resolver creates its private root or
+    /// forks any candidate worlds. The resulting read phase therefore sees a
+    /// declaration-order-independent snapshot and cannot discover a missing
+    /// fact midway through speculative matching.
+    pub(super) fn prepare_structural_conformance_resolution(
+        &mut self,
+        parent_root: Option<&ActiveInferenceRoot>,
+        visibility: ConformanceVisibilityContext,
+        proposition: StructuralProtocolProposition,
+    ) -> Result<PreparedGroundConformanceResolution, ConformanceResolutionError> {
+        let constructor = proposition.constructor();
+        let declarations = self
+            .conformance_resolution_context()
+            .visible_conformance_declarations(visibility)?;
+        if self.protocols.constructor(constructor).is_none() {
+            return Err(ConformanceResolutionError::CompilerInvariant {
+                detail: format!(
+                    "structural protocol constructor {constructor:?} does not resolve in this checker"
+                )
+                .into_boxed_str(),
+            });
+        }
+
+        self.query_protocol_signature(parent_root, constructor);
+        for declaration in declarations {
+            let is_generic = matches!(
+                self.declarations
+                    .content(declaration.content())
+                    .map(|content| content.kind()),
+                Some(DeclContentKind::Generic(_))
+            );
+            self.query_implementation_signature(parent_root, declaration);
+            if is_generic {
+                self.query_generic_signature(parent_root, declaration);
+            }
+            self.query_conformance_template(parent_root, declaration);
+        }
+
+        self.conformance_resolution_context()
+            .prepare_structural_conformance_resolution(
+                &self.compile_time_terms,
+                visibility,
+                proposition,
+            )
+    }
+
+    /// Commits one unique checker-owned recipe after its enclosing choice wins.
+    pub(super) fn commit_prepared_ground_conformance(
+        &mut self,
+        witness: PreparedGroundConformanceWitness,
+    ) -> ConformanceWitnessID {
+        self.conformance_commit_context()
+            .commit_prepared_conformance(witness)
+    }
+}
+
 impl CheckedProgram {
     /// Resolves and commits one ground protocol proposition from a use site.
     ///
@@ -195,29 +359,36 @@ impl CheckedProgram {
     /// travel inside a larger overload candidate. Preparation neither interns
     /// a generic substitution environment nor allocates a conformance witness.
     ///
-    /// later implementation accepts an already interned proposition as its ground input.
-    /// The compositional constraint path introduced by later implementation will first retain
-    /// an uninterned proposition recipe and ask this operation only after its
-    /// arguments have been zonked.
+    /// Ground clients may start from either an interned proposition or an
+    /// uninterned structural recipe. Call-site constraint integration closes
+    /// candidate-local inference before using the latter path, so the durable
+    /// proposition is still published only with a selected witness.
     pub(crate) fn prepare_ground_conformance_resolution(
         &self,
         terms: &CompileTimeTermStore,
         visibility: ConformanceVisibilityContext,
         proposition: ProtocolPropositionID,
     ) -> Result<PreparedGroundConformanceResolution, ConformanceResolutionError> {
-        let goal = self.prepare_ground_conformance_goal(visibility, proposition)?;
-        let candidates = self.gather_visible_conformance_candidates(goal.visibility);
-        let mut solver = Solver::new(&self.types);
-        let mut root = solver
-            .begin_inference_root(&self.types, None, InferenceRootBoundary::Synthetic)
-            .expect("ground preparation owns a fresh, quiescent inference root");
-        let probed =
-            self.probe_visible_conformance_candidates(terms, &solver, &root, &goal, candidates);
-        let prepared = probed.and_then(ProbedConformanceResolution::into_ground);
-        solver
-            .abandon_inference_root(&mut root)
-            .expect("ground probing never mutates its ephemeral parent root");
-        prepared
+        self.conformance_resolution_context()
+            .prepare_ground_conformance_resolution(terms, visibility, proposition)
+    }
+
+    /// Prepares conformance evidence for one uninterned canonical proposition.
+    ///
+    /// This is the overload-facing counterpart of
+    /// [`Self::prepare_ground_conformance_resolution`]. The complete protocol
+    /// application is validated and probed without interning its declaration
+    /// frame, proposition, or witness. Only a returned unique recipe owns the
+    /// structural proposition and can subsequently commit it.
+    #[cfg(test)]
+    pub(crate) fn prepare_structural_conformance_resolution(
+        &self,
+        terms: &CompileTimeTermStore,
+        visibility: ConformanceVisibilityContext,
+        proposition: StructuralProtocolProposition,
+    ) -> Result<PreparedGroundConformanceResolution, ConformanceResolutionError> {
+        self.conformance_resolution_context()
+            .prepare_structural_conformance_resolution(terms, visibility, proposition)
     }
 
     /// Materializes one selected, solver-free ground recipe as canonical evidence.
@@ -225,7 +396,8 @@ impl CheckedProgram {
         &mut self,
         witness: PreparedGroundConformanceWitness,
     ) -> ConformanceWitnessID {
-        self.commit_prepared_conformance(witness)
+        self.conformance_commit_context()
+            .commit_prepared_conformance(witness)
     }
 
     /// Probes a flexible demand against one exact live inference root.
@@ -236,7 +408,7 @@ impl CheckedProgram {
     /// zonk the demand and repeat ground preparation to obtain durable evidence.
     #[allow(
         dead_code,
-        reason = "later implementation will call the live-root provider after integrating conformance constraints"
+        reason = "future interleaved conformance inference may need a live-root provider before arguments become ground"
     )]
     pub(crate) fn provide_flexible_conformance_constraints(
         &self,
@@ -245,18 +417,8 @@ impl CheckedProgram {
         root: &ActiveInferenceRoot,
         goal: FlexibleConformanceGoal,
     ) -> Result<FlexibleConformanceConstraintResolution, ConformanceResolutionError> {
-        // Ownership is a precondition of the relation request, not a fact to
-        // discover opportunistically while probing candidates. In particular,
-        // visibility must never let an empty inventory disguise a foreign root
-        // or argument as an unsatisfied conformance.
-        solver
-            .validate_open_terms(&self.types, root, &goal.arguments)
-            .map_err(|source| Self::flexible_goal_invariant_error(&source))?;
-        let goal = self.prepare_flexible_conformance_goal(goal)?;
-        self.validate_flexible_goal_telescope(terms, solver, root, &goal)?;
-        let candidates = self.gather_visible_conformance_candidates(goal.visibility);
-        self.probe_visible_conformance_candidates(terms, solver, root, &goal, candidates)
-            .and_then(ProbedConformanceResolution::into_flexible)
+        self.conformance_resolution_context()
+            .provide_flexible_conformance_constraints(terms, solver, root, goal)
     }
 
     /// Commits the constraints from a uniquely selected flexible provider.
@@ -265,7 +427,7 @@ impl CheckedProgram {
     /// not yet have stable ground identity; the caller must zonk and re-resolve.
     #[allow(
         dead_code,
-        reason = "constraint elaboration will commit unique flexible providers in later implementation"
+        reason = "future interleaved conformance inference may commit a selected flexible provider"
     )]
     pub(crate) fn commit_flexible_conformance_constraints(
         &self,
@@ -277,12 +439,87 @@ impl CheckedProgram {
         solver
             .commit_candidate_world(&self.types, root, &mut candidate.transaction)
             .map_err(|source| {
-                Self::conformance_invariant_error(
+                ConformanceResolutionContext::conformance_invariant_error(
                     implementation,
                     "committing flexible candidate constraints",
                     &source,
                 )
             })
+    }
+}
+
+impl ConformanceResolutionContext<'_> {
+    fn prepare_ground_conformance_resolution(
+        &self,
+        terms: &CompileTimeTermStore,
+        visibility: ConformanceVisibilityContext,
+        proposition: ProtocolPropositionID,
+    ) -> Result<PreparedGroundConformanceResolution, ConformanceResolutionError> {
+        let goal = self.prepare_ground_conformance_goal(visibility, proposition)?;
+        self.prepare_ground_conformance_resolution_for_goal(terms, goal)
+    }
+
+    fn prepare_structural_conformance_resolution(
+        &self,
+        terms: &CompileTimeTermStore,
+        visibility: ConformanceVisibilityContext,
+        proposition: StructuralProtocolProposition,
+    ) -> Result<PreparedGroundConformanceResolution, ConformanceResolutionError> {
+        let goal = self.prepare_structural_conformance_goal(visibility, proposition)?;
+        self.prepare_ground_conformance_resolution_for_goal(terms, goal)
+    }
+
+    fn prepare_ground_conformance_resolution_for_goal(
+        &self,
+        terms: &CompileTimeTermStore,
+        goal: PreparedConformanceGoal,
+    ) -> Result<PreparedGroundConformanceResolution, ConformanceResolutionError> {
+        let candidates = self.gather_visible_conformance_candidates(goal.visibility)?;
+        let mut solver = Solver::new(self.types);
+        let mut root = solver
+            .begin_inference_root(self.types, None, InferenceRootBoundary::Synthetic)
+            .expect("ground preparation owns a fresh, quiescent inference root");
+        let validation =
+            self.validate_structural_ground_goal_telescope(terms, &solver, &root, &goal);
+        if let Err(error) = validation {
+            solver
+                .abandon_inference_root(&mut root)
+                .expect("structural goal validation leaves its parent root unchanged");
+            return Err(error);
+        }
+        let probed =
+            self.probe_visible_conformance_candidates(terms, &solver, &root, &goal, candidates);
+        let prepared = probed.and_then(|probed| {
+            probed.into_ground(
+                goal.into_ground_proposition()
+                    .expect("ground preparation retains its proposition plan"),
+            )
+        });
+        solver
+            .abandon_inference_root(&mut root)
+            .expect("ground probing never mutates its ephemeral parent root");
+        prepared
+    }
+
+    fn provide_flexible_conformance_constraints(
+        &self,
+        terms: &CompileTimeTermStore,
+        solver: &Solver,
+        root: &ActiveInferenceRoot,
+        goal: FlexibleConformanceGoal,
+    ) -> Result<FlexibleConformanceConstraintResolution, ConformanceResolutionError> {
+        // Ownership is a precondition of the relation request, not a fact to
+        // discover opportunistically while probing candidates. In particular,
+        // visibility must never let an empty inventory disguise a foreign root
+        // or argument as an unsatisfied conformance.
+        solver
+            .validate_open_terms(self.types, root, &goal.arguments)
+            .map_err(|source| Self::flexible_goal_invariant_error(&source))?;
+        let goal = self.prepare_flexible_conformance_goal(goal)?;
+        self.validate_flexible_goal_telescope(terms, solver, root, &goal)?;
+        let candidates = self.gather_visible_conformance_candidates(goal.visibility)?;
+        self.probe_visible_conformance_candidates(terms, solver, root, &goal, candidates)
+            .and_then(ProbedConformanceResolution::into_flexible)
     }
 
     fn prepare_ground_conformance_goal(
@@ -305,8 +542,34 @@ impl CheckedProgram {
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             ground_evidence: Some(GroundConformanceEvidence {
-                proposition,
-                requirements: self.requested_conformance_requirements(proposition)?,
+                proposition: PreparedProtocolProposition::Existing(proposition),
+                requirement_contents: self
+                    .requested_conformance_requirement_contents(proposition_data.constructor())?,
+            }),
+        };
+        self.validate_conformance_goal(goal)
+    }
+
+    fn prepare_structural_conformance_goal(
+        &self,
+        visibility: ConformanceVisibilityContext,
+        proposition: StructuralProtocolProposition,
+    ) -> Result<PreparedConformanceGoal, ConformanceResolutionError> {
+        let requirement_contents =
+            self.requested_conformance_requirement_contents(proposition.constructor)?;
+        let goal = PreparedConformanceGoal {
+            visibility,
+            constructor: proposition.constructor,
+            arguments: proposition
+                .arguments
+                .iter()
+                .cloned()
+                .map(ConformanceGoalArgument::Ground)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            ground_evidence: Some(GroundConformanceEvidence {
+                proposition: PreparedProtocolProposition::Structural(proposition),
+                requirement_contents,
             }),
         };
         self.validate_conformance_goal(goal)
@@ -314,7 +577,7 @@ impl CheckedProgram {
 
     #[allow(
         dead_code,
-        reason = "the live-root goal builder is retained with its later implementation provider"
+        reason = "the live-root goal builder is reserved for future interleaved conformance inference"
     )]
     fn prepare_flexible_conformance_goal(
         &self,
@@ -372,6 +635,145 @@ impl CheckedProgram {
         Ok(goal)
     }
 
+    /// Proves that an uninterned ground application inhabits its constructor telescope.
+    ///
+    /// An existing proposition already crossed the protocol store's complete
+    /// validation boundary. Structural input instead comes from speculative
+    /// elaboration, so this disposable child checks every canonical argument
+    /// before an empty candidate inventory could misclassify malformed input
+    /// as an unsatisfied relation.
+    fn validate_structural_ground_goal_telescope(
+        &self,
+        terms: &CompileTimeTermStore,
+        solver: &Solver,
+        root: &ActiveInferenceRoot,
+        goal: &PreparedConformanceGoal,
+    ) -> Result<(), ConformanceResolutionError> {
+        let Some(ground) = &goal.ground_evidence else {
+            return Ok(());
+        };
+        if matches!(ground.proposition, PreparedProtocolProposition::Existing(_)) {
+            return Ok(());
+        }
+        let Some(record) = self
+            .semantic_database
+            .record(SemanticQuery::ProtocolSignature(goal.constructor))
+        else {
+            return Err(ConformanceResolutionError::CompilerInvariant {
+                detail: format!(
+                    "protocol constructor {:?} has no checked signature for structural-goal validation",
+                    goal.constructor
+                )
+                .into_boxed_str(),
+            });
+        };
+        let SemanticFact::ProtocolSignature(signature) = record.fact() else {
+            unreachable!("a protocol-signature query stores a protocol signature")
+        };
+        if signature.contains_error() {
+            return Err(ConformanceResolutionError::PoisonedPrerequisite);
+        }
+
+        let normalizer = CompileTimeNormalizer::new(
+            self.types,
+            self.declarations,
+            self.protocols,
+            self.semantic_database,
+            terms,
+        );
+        let base_environment = normalizer
+            .environment_for(signature.declaration().substitutions())
+            .map_err(|source| Self::flexible_goal_invariant_error(&source))?;
+        let mut world = solver
+            .fork_candidate_world(self.types, root)
+            .map_err(|source| Self::flexible_goal_invariant_error(&source))?;
+        let mut overlay = Vec::with_capacity(signature.parameters().len() * 2);
+
+        for (parameter_index, (parameter, argument)) in signature
+            .parameters()
+            .iter()
+            .zip(goal.arguments.iter())
+            .enumerate()
+        {
+            let ConformanceGoalArgument::Ground(argument) = argument else {
+                return Err(ConformanceResolutionError::CompilerInvariant {
+                    detail: "flexible term entered structural telescope validation".into(),
+                });
+            };
+            match Self::classify_atomic_argument(argument, parameter_index) {
+                AtomicArgumentComparison::Equal => {}
+                AtomicArgumentComparison::Poisoned => {
+                    return Err(ConformanceResolutionError::PoisonedPrerequisite);
+                }
+                AtomicArgumentComparison::Unsupported(capability) => {
+                    return Err(ConformanceResolutionError::UnsupportedCapability { capability });
+                }
+                AtomicArgumentComparison::Different => {
+                    unreachable!("classifying one argument does not compare two values")
+                }
+            }
+            let candidate_argument = self
+                .import_atomic_argument(&mut world, argument, None)
+                .map_err(|source| Self::flexible_goal_invariant_error(&source))?;
+            let expected = match world.import_candidate_type_value(
+                self.types,
+                &normalizer,
+                &base_environment,
+                &overlay,
+                parameter.declared_type(),
+            ) {
+                Ok(expected) => expected.term,
+                Err(CandidateTypeImportFailure::Unsupported) => {
+                    return Err(ConformanceResolutionError::UnsupportedCapability {
+                        capability: ConformanceResolutionCapability::GenericParameterDeclaredType {
+                            parameter_index,
+                        },
+                    });
+                }
+                Err(CandidateTypeImportFailure::Poisoned) => {
+                    return Err(ConformanceResolutionError::PoisonedPrerequisite);
+                }
+                Err(
+                    error @ (CandidateTypeImportFailure::Normalization(_)
+                    | CandidateTypeImportFailure::Solver(_)),
+                ) => {
+                    return Err(ConformanceResolutionError::CompilerInvariant {
+                        detail: format!(
+                            "validating structural protocol parameter {parameter_index}: {error:?}"
+                        )
+                        .into_boxed_str(),
+                    });
+                }
+            };
+            match world
+                .validate_term_type(self.types, candidate_argument, expected)
+                .map_err(|source| Self::flexible_goal_invariant_error(&source))?
+            {
+                CandidateTermTypeValidation::Matches => {}
+                CandidateTermTypeValidation::Poisoned => {
+                    return Err(ConformanceResolutionError::PoisonedPrerequisite);
+                }
+                CandidateTermTypeValidation::Mismatch => {
+                    return Err(ConformanceResolutionError::CompilerInvariant {
+                        detail: format!(
+                            "structural protocol argument {parameter_index} does not have its telescope parameter's declared type"
+                        )
+                        .into_boxed_str(),
+                    });
+                }
+            }
+
+            let template = parameter.declaration();
+            let contextual =
+                DeclRef::new(template.content(), signature.declaration().substitutions());
+            overlay.push((template, candidate_argument));
+            if contextual != template {
+                overlay.push((contextual, candidate_argument));
+            }
+        }
+        Ok(())
+    }
+
     /// Proves that a live-root goal inhabits its constructor's telescope.
     ///
     /// Ownership and arity alone do not make a semantic request meaningful: a
@@ -405,17 +807,17 @@ impl CheckedProgram {
         }
 
         let normalizer = CompileTimeNormalizer::new(
-            &self.types,
-            &self.declarations,
-            &self.protocols,
-            &self.semantic_database,
+            self.types,
+            self.declarations,
+            self.protocols,
+            self.semantic_database,
             terms,
         );
         let base_environment = normalizer
             .environment_for(signature.declaration().substitutions())
             .map_err(|source| Self::flexible_goal_invariant_error(&source))?;
         let mut world = solver
-            .fork_candidate_world(&self.types, root)
+            .fork_candidate_world(self.types, root)
             .map_err(|source| Self::flexible_goal_invariant_error(&source))?;
         let mut overlay = Vec::with_capacity(signature.parameters().len() * 2);
 
@@ -434,7 +836,7 @@ impl CheckedProgram {
                 .import_parent_term(*argument)
                 .map_err(|source| Self::flexible_goal_invariant_error(&source))?;
             let expected = match world.import_candidate_type_value(
-                &self.types,
+                self.types,
                 &normalizer,
                 &base_environment,
                 &overlay,
@@ -464,7 +866,7 @@ impl CheckedProgram {
                 }
             };
             match world
-                .validate_term_type(&self.types, candidate_argument, expected)
+                .validate_term_type(self.types, candidate_argument, expected)
                 .map_err(|source| Self::flexible_goal_invariant_error(&source))?
             {
                 CandidateTermTypeValidation::Matches => {}
@@ -505,7 +907,7 @@ impl CheckedProgram {
         for candidate in candidates {
             let implementation = candidate.source_implementation();
             let child = solver
-                .fork_candidate_world(&self.types, root)
+                .fork_candidate_world(self.types, root)
                 .map_err(|source| {
                     Self::conformance_invariant_error(
                         implementation,
@@ -636,40 +1038,73 @@ impl CheckedProgram {
         }
     }
 
-    /// Reads the exact requirement references already specialized for the goal.
-    fn requested_conformance_requirements(
+    /// Reads the constructor's healthy requirement contents in declaration order.
+    ///
+    /// A structural proposition has no declaration frame from which exact
+    /// requirement references could be formed. Candidate preparation needs
+    /// only content identity and order; commitment contextualizes those
+    /// contents after the selected proposition acquires its canonical frame.
+    fn requested_conformance_requirement_contents(
         &self,
-        proposition: ProtocolPropositionID,
-    ) -> Result<Box<[DeclRef]>, ConformanceResolutionError> {
+        constructor: ProtocolConstructorID,
+    ) -> Result<Box<[DeclContentID]>, ConformanceResolutionError> {
         let Some(record) = self
             .semantic_database
-            .record(SemanticQuery::SpecializedProtocolSignature(proposition))
+            .record(SemanticQuery::ProtocolSignature(constructor))
         else {
             return Err(ConformanceResolutionError::PoisonedPrerequisite);
         };
-        let SemanticFact::SpecializedProtocolSignature(signature) = record.fact() else {
-            unreachable!("a specialized-protocol query stores its matching fact")
+        let SemanticFact::ProtocolSignature(signature) = record.fact() else {
+            unreachable!("a protocol-signature query stores its matching fact")
         };
         if signature.contains_error() {
             return Err(ConformanceResolutionError::PoisonedPrerequisite);
         }
+        let Some(constructor_data) = self.protocols.constructor(constructor) else {
+            return Err(ConformanceResolutionError::CompilerInvariant {
+                detail: format!(
+                    "protocol constructor {constructor:?} disappeared while reading its requirements"
+                )
+                .into_boxed_str(),
+            });
+        };
+        debug_assert_eq!(
+            constructor_data.requirements().len(),
+            signature.requirements().len(),
+            "the constructor inventory and checked protocol signature retain one requirement order",
+        );
 
-        Ok(signature
-            .requirements()
-            .iter()
-            .map(|requirement| requirement.contract().exposed_declaration())
-            .collect::<Vec<_>>()
-            .into_boxed_slice())
+        Ok(constructor_data.requirements().to_vec().into_boxed_slice())
     }
 
     /// Accumulates the dedicated conformance inventories of every lexical ancestor.
     fn gather_visible_conformance_candidates(
         &self,
         visibility: ConformanceVisibilityContext,
-    ) -> Vec<GatheredConformanceCandidate> {
-        let mut candidates = Vec::new();
+    ) -> Result<Vec<GatheredConformanceCandidate>, ConformanceResolutionError> {
+        Ok(self
+            .visible_conformance_declarations(visibility)?
+            .into_iter()
+            .map(|declaration| self.gather_conformance_candidate(declaration))
+            .collect())
+    }
+
+    /// Enumerates exactly the declarations whose facts resolution must demand.
+    ///
+    /// The semantic checker uses this read-only inventory before it starts the
+    /// shared matcher. Keeping enumeration here prevents demand loading and
+    /// candidate probing from developing subtly different visibility rules.
+    fn visible_conformance_declarations(
+        &self,
+        visibility: ConformanceVisibilityContext,
+    ) -> Result<Vec<DeclRef>, ConformanceResolutionError> {
+        let mut declarations = Vec::new();
         let mut current_scope = Some(visibility.lexical_scope());
         while let Some(scope) = current_scope {
+            let scope_data = self
+                .declarations
+                .scope(scope)
+                .ok_or(ConformanceResolutionError::UnknownVisibilityScope { scope })?;
             for binding in self
                 .declarations
                 .conformance_implementation_bindings_in_scope(scope)
@@ -681,15 +1116,11 @@ impl CheckedProgram {
                 let declaration = self
                     .declarations
                     .reference_to_content(binding.outermost_content());
-                candidates.push(self.gather_conformance_candidate(declaration));
+                declarations.push(declaration);
             }
-            current_scope = self
-                .declarations
-                .scope(scope)
-                .expect("the visibility chain contains indexed scopes")
-                .parent();
+            current_scope = scope_data.parent();
         }
-        candidates
+        Ok(declarations)
     }
 
     /// Joins the immutable header, template, and own-telescope facts for one candidate.
@@ -805,7 +1236,7 @@ impl CheckedProgram {
 /// until those terms have been zonked and ground resolution has run again.
 #[allow(
     dead_code,
-    reason = "later implementation will construct flexible demands owned by active inference roots"
+    reason = "future conformance solving may construct flexible demands owned by active inference roots"
 )]
 pub(crate) struct FlexibleConformanceGoal {
     visibility: ConformanceVisibilityContext,
@@ -839,18 +1270,35 @@ struct PreparedConformanceGoal {
     ground_evidence: Option<GroundConformanceEvidence>,
 }
 
+impl PreparedConformanceGoal {
+    fn into_ground_proposition(self) -> Option<PreparedProtocolProposition> {
+        self.ground_evidence.map(|evidence| evidence.proposition)
+    }
+}
+
 enum ConformanceGoalArgument {
     Ground(CompileTimeNormalForm),
     #[allow(
         dead_code,
-        reason = "later implementation will route parent-owned terms through the flexible provider"
+        reason = "future interleaved conformance inference may route parent-owned terms through the provider"
     )]
     Parent(InferenceTerm),
 }
 
 struct GroundConformanceEvidence {
-    proposition: ProtocolPropositionID,
-    requirements: Box<[DeclRef]>,
+    proposition: PreparedProtocolProposition,
+    requirement_contents: Box<[DeclContentID]>,
+}
+
+/// How selected evidence obtains the proposition it proves.
+///
+/// Existing propositions retain their canonical identity. Structural
+/// propositions own no append-only state; only the unique aggregate carries
+/// them into commitment, where their declaration frame and proposition are
+/// interned together.
+enum PreparedProtocolProposition {
+    Existing(ProtocolPropositionID),
+    Structural(StructuralProtocolProposition),
 }
 
 /// Immutable declaration knowledge gathered before any candidate world forks.
@@ -912,22 +1360,26 @@ enum ConformanceProbeError {
 impl ConformanceProbeError {
     fn into_public_error(self, implementation: DeclRef) -> ConformanceResolutionError {
         match self {
-            Self::Normalization(source) => CheckedProgram::conformance_invariant_error(
-                implementation,
-                "recovering candidate substitution environment",
-                &source,
-            ),
-            Self::Solver(source) => CheckedProgram::conformance_invariant_error(
+            Self::Normalization(source) => {
+                ConformanceResolutionContext::conformance_invariant_error(
+                    implementation,
+                    "recovering candidate substitution environment",
+                    &source,
+                )
+            }
+            Self::Solver(source) => ConformanceResolutionContext::conformance_invariant_error(
                 implementation,
                 "probing candidate constraints",
                 &source,
             ),
-            Self::Specialization(source) => CheckedProgram::conformance_invariant_error(
-                implementation,
-                "materializing solved generic conformance arguments",
-                &source,
-            ),
-            Self::TypeImport(source) => CheckedProgram::conformance_invariant_error(
+            Self::Specialization(source) => {
+                ConformanceResolutionContext::conformance_invariant_error(
+                    implementation,
+                    "materializing solved generic conformance arguments",
+                    &source,
+                )
+            }
+            Self::TypeImport(source) => ConformanceResolutionContext::conformance_invariant_error(
                 implementation,
                 "importing candidate telescope type",
                 &format_args!("{source:?}"),
@@ -1005,8 +1457,20 @@ struct ProbedConformanceCandidate {
 
 /// Durable evidence is possible only after every goal argument is ground.
 enum ProbedConformanceEvidence {
-    Ground(PreparedGroundConformanceWitness),
+    Ground(PreparedGroundConformanceProvider),
     Flexible,
+}
+
+/// The selected implementation side of a ground witness recipe.
+///
+/// Candidate worlds may each own one provider without owning or publishing the
+/// requested proposition. The aggregate resolution attaches the single
+/// proposition plan only after it has proved that exactly one provider is
+/// viable.
+struct PreparedGroundConformanceProvider {
+    source_template: DeclRef,
+    implementation: PreparedConformanceImplementation,
+    requirements: Box<[ConformanceTemplateMapping]>,
 }
 
 /// A complete witness recipe without durable witness identity.
@@ -1014,7 +1478,7 @@ enum ProbedConformanceEvidence {
 /// Interning a witness during probing would make rejected and ambiguous candidates observable in the append-only protocol store.
 /// This recipe instead retains exactly what unique commitment will need.
 pub(crate) struct PreparedGroundConformanceWitness {
-    proposition: ProtocolPropositionID,
+    proposition: PreparedProtocolProposition,
     source_template: DeclRef,
     implementation: PreparedConformanceImplementation,
     requirements: Box<[ConformanceTemplateMapping]>,
@@ -1048,7 +1512,7 @@ pub(crate) struct PreparedFlexibleConformanceCandidate {
 /// Classification of a flexible demand at one live inference boundary.
 #[allow(
     dead_code,
-    reason = "later implementation will consume live-root constraint-provider classifications"
+    reason = "future interleaved conformance inference may consume live-root provider classifications"
 )]
 pub(crate) enum FlexibleConformanceConstraintResolution {
     Unsatisfied,
@@ -1112,6 +1576,7 @@ impl ProbedConformanceResolution {
     /// Discharges every ephemeral transaction and retains only ground recipes.
     fn into_ground(
         self,
+        proposition: PreparedProtocolProposition,
     ) -> Result<PreparedGroundConformanceResolution, ConformanceResolutionError> {
         match self {
             Self::Unsatisfied => Ok(PreparedGroundConformanceResolution::Unsatisfied),
@@ -1122,11 +1587,16 @@ impl ProbedConformanceResolution {
                     ..
                 } = *candidate;
                 drop(transaction);
-                let ProbedConformanceEvidence::Ground(witness) = evidence else {
+                let ProbedConformanceEvidence::Ground(provider) = evidence else {
                     unreachable!("ground probing produces ground witness recipes")
                 };
                 Ok(PreparedGroundConformanceResolution::Unique(Box::new(
-                    witness,
+                    PreparedGroundConformanceWitness {
+                        proposition,
+                        source_template: provider.source_template,
+                        implementation: provider.implementation,
+                        requirements: provider.requirements,
+                    },
                 )))
             }
             Self::Ambiguous { candidates } => {
@@ -1152,7 +1622,7 @@ impl ProbedConformanceResolution {
     /// Retains root-bound deltas while proving they carry no durable evidence.
     #[allow(
         dead_code,
-        reason = "later implementation will project probe transactions into live-root provider answers"
+        reason = "future interleaved conformance inference may project probes into live-root provider answers"
     )]
     fn into_flexible(
         self,
@@ -1187,7 +1657,7 @@ impl ProbedConformanceResolution {
     }
 }
 
-impl CheckedProgram {
+impl ConformanceResolutionContext<'_> {
     /// Probes one template entirely inside its already-forked candidate world.
     fn probe_conformance_candidate(
         &self,
@@ -1218,7 +1688,17 @@ impl CheckedProgram {
             ));
         }
         if let Some(evidence) = &goal.ground_evidence {
-            if candidate.template.requirement_implementations().len() != evidence.requirements.len()
+            if candidate.template.requirement_implementations().len()
+                != evidence.requirement_contents.len()
+            {
+                return Ok(ConformanceCandidateDisposition::Poisoned);
+            }
+            if candidate
+                .template
+                .requirement_implementations()
+                .iter()
+                .zip(evidence.requirement_contents.iter())
+                .any(|(mapping, expected)| mapping.requirement().content() != *expected)
             {
                 return Ok(ConformanceCandidateDisposition::Poisoned);
             }
@@ -1300,10 +1780,10 @@ impl CheckedProgram {
         let mut requested_locals = Vec::new();
         if let Some(signature) = &own_signature {
             let normalizer = CompileTimeNormalizer::new(
-                &self.types,
-                &self.declarations,
-                &self.protocols,
-                &self.semantic_database,
+                self.types,
+                self.declarations,
+                self.protocols,
+                self.semantic_database,
                 terms,
             );
             let base_environment = match normalizer.environment_for(implementation.substitutions())
@@ -1316,13 +1796,13 @@ impl CheckedProgram {
             let mut overlay = Vec::with_capacity(signature.parameters().len() * 2);
             for (parameter_index, parameter) in signature.parameters().iter().enumerate() {
                 let candidate_type = match world.import_candidate_type_value(
-                    &self.types,
+                    self.types,
                     &normalizer,
                     &base_environment,
                     &overlay,
                     parameter.declared_type(),
                 ) {
-                    Ok(declared_type) => world.project_type(&self.types, declared_type.term)?,
+                    Ok(declared_type) => world.project_type(self.types, declared_type.term)?,
                     Err(CandidateTypeImportFailure::Unsupported) => {
                         return Ok(ConformanceCandidateDisposition::Indeterminate(
                             ConformanceCandidateIndeterminacy::UnsupportedCapability {
@@ -1390,7 +1870,7 @@ impl CheckedProgram {
                     (pattern, parent)
                 }
             };
-            match world.enforce_term_identity(&self.types, left, right, origin)? {
+            match world.enforce_term_identity(self.types, left, right, origin)? {
                 CandidateConstraintOutcome::Accepted => {}
                 CandidateConstraintOutcome::Refuted => {
                     return Ok(Self::refuted_candidate(
@@ -1410,7 +1890,7 @@ impl CheckedProgram {
         }
 
         if goal.ground_evidence.is_none() {
-            let transaction = match world.finish(&self.types)? {
+            let transaction = match world.finish(self.types)? {
                 CandidateInferenceClosure::Viable(transaction) => transaction,
                 CandidateInferenceClosure::Refuted => {
                     return Ok(Self::refuted_candidate(
@@ -1454,7 +1934,7 @@ impl CheckedProgram {
 
         let (implementation_plan, transaction) = if let Some(signature) = own_signature {
             let (solved, inferred_arguments) =
-                match world.solve_local_scope(&self.types, &requested_locals)? {
+                match world.solve_local_scope(self.types, &requested_locals)? {
                     CandidateLocalInferenceClosure::Solved {
                         world,
                         inferred_arguments,
@@ -1484,10 +1964,10 @@ impl CheckedProgram {
                 };
             let prepared = match prepare_generic_specialization_with_signature(
                 SpecializationContext::new(
-                    &self.types,
-                    &self.declarations,
-                    &self.protocols,
-                    &self.semantic_database,
+                    self.types,
+                    self.declarations,
+                    self.protocols,
+                    self.semantic_database,
                     terms,
                 ),
                 signature.declaration(),
@@ -1511,7 +1991,7 @@ impl CheckedProgram {
                 "the implementation header and its own generic layer select one inner content",
             );
             let transaction =
-                match GroundCandidateInferenceWorld::solved(solved).finish(&self.types)? {
+                match GroundCandidateInferenceWorld::solved(solved).finish(self.types)? {
                     CandidateInferenceClosure::Viable(transaction) => transaction,
                     CandidateInferenceClosure::Refuted => {
                         return Ok(Self::refuted_candidate(
@@ -1533,24 +2013,23 @@ impl CheckedProgram {
                 transaction,
             )
         } else {
-            let transaction =
-                match GroundCandidateInferenceWorld::open(world).finish(&self.types)? {
-                    CandidateInferenceClosure::Viable(transaction) => transaction,
-                    CandidateInferenceClosure::Refuted => {
-                        return Ok(Self::refuted_candidate(
-                            implementation,
-                            ConformanceCandidateRejectionReason::ContradictoryRequirements,
-                        ));
-                    }
-                    CandidateInferenceClosure::Indeterminate => {
-                        return Ok(ConformanceCandidateDisposition::Indeterminate(
-                            ConformanceCandidateIndeterminacy::InferenceBoundary { implementation },
-                        ));
-                    }
-                    CandidateInferenceClosure::Poisoned => {
-                        return Ok(ConformanceCandidateDisposition::Poisoned);
-                    }
-                };
+            let transaction = match GroundCandidateInferenceWorld::open(world).finish(self.types)? {
+                CandidateInferenceClosure::Viable(transaction) => transaction,
+                CandidateInferenceClosure::Refuted => {
+                    return Ok(Self::refuted_candidate(
+                        implementation,
+                        ConformanceCandidateRejectionReason::ContradictoryRequirements,
+                    ));
+                }
+                CandidateInferenceClosure::Indeterminate => {
+                    return Ok(ConformanceCandidateDisposition::Indeterminate(
+                        ConformanceCandidateIndeterminacy::InferenceBoundary { implementation },
+                    ));
+                }
+                CandidateInferenceClosure::Poisoned => {
+                    return Ok(ConformanceCandidateDisposition::Poisoned);
+                }
+            };
             (
                 PreparedConformanceImplementation::Ordinary(
                     candidate.implementation_signature.implementation(),
@@ -1559,38 +2038,18 @@ impl CheckedProgram {
             )
         };
 
-        let ground_evidence = goal
-            .ground_evidence
-            .as_ref()
-            .expect("the flexible path returned before ground witness preparation");
-        let requirements = ground_evidence
-            .requirements
-            .iter()
-            .copied()
-            .zip(
-                candidate
-                    .template
-                    .requirement_implementations()
-                    .iter()
-                    .copied(),
-            )
-            .map(|(requirement, mapping)| {
-                ConformanceTemplateMapping::new(
-                    requirement,
-                    mapping.implementation(),
-                    mapping.provenance(),
-                )
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+        debug_assert!(goal.ground_evidence.is_some());
         Ok(ConformanceCandidateDisposition::Viable(Box::new(
             ProbedConformanceCandidate {
                 source_implementation: implementation,
-                evidence: ProbedConformanceEvidence::Ground(PreparedGroundConformanceWitness {
-                    proposition: ground_evidence.proposition,
+                evidence: ProbedConformanceEvidence::Ground(PreparedGroundConformanceProvider {
                     source_template: candidate.template.declaration(),
                     implementation: implementation_plan,
-                    requirements,
+                    requirements: candidate
+                        .template
+                        .requirement_implementations()
+                        .to_vec()
+                        .into_boxed_slice(),
                 }),
                 transaction,
             },
@@ -1650,21 +2109,21 @@ impl CheckedProgram {
             CompileTimeNormalForm::Concrete(value) => {
                 let term = CompileTimeTerm::Concrete(*value);
                 if let Some(expected_type) = expected_type {
-                    return world.import_compile_time_term(&self.types, term, expected_type);
+                    return world.import_compile_time_term(self.types, term, expected_type);
                 }
                 if value.as_type_value().is_some() {
                     let checked_type = self
                         .types
                         .project_type_term(term)
                         .map_err(|_| SolverError::GroundTermRequiresProof)?;
-                    return world.import_type_value(&self.types, checked_type);
+                    return world.import_type_value(self.types, checked_type);
                 }
                 if let Some((type_id, _, _)) = value.as_signed_integer() {
                     let checked_type = CheckedTypeTerm::new(
                         CompileTimeTerm::Concrete(ConcreteValue::type_value(type_id)),
                         type_id,
                     );
-                    return world.import_compile_time_term(&self.types, term, checked_type);
+                    return world.import_compile_time_term(self.types, term, checked_type);
                 }
                 Err(SolverError::GroundTermRequiresProof)
             }
@@ -1672,12 +2131,7 @@ impl CheckedProgram {
                 let signature = self
                     .rigid_parameter_signature(*declaration)
                     .ok_or(SolverError::GroundTermRequiresProof)?;
-                world.import_rigid_parameter(
-                    &self.types,
-                    &self.declarations,
-                    *declaration,
-                    signature,
-                )
+                world.import_rigid_parameter(self.types, self.declarations, *declaration, signature)
             }
             CompileTimeNormalForm::Neutral(
                 NeutralCompileTimeTerm::IntrinsicApplication { .. }
@@ -1787,7 +2241,9 @@ impl CheckedProgram {
             invariant => Err(ConformanceProbeError::Specialization(Box::new(invariant))),
         }
     }
+}
 
+impl ConformanceCommitContext<'_> {
     /// Materializes a solver-committed unique recipe into canonical durable evidence.
     fn commit_prepared_conformance(
         &mut self,
@@ -1798,16 +2254,39 @@ impl CheckedProgram {
                 .contains_reference(witness.source_template),
             "a prepared witness retains its source conformance template",
         );
+        let proposition = self.commit_prepared_protocol_proposition(witness.proposition);
         let implementation = match witness.implementation {
             PreparedConformanceImplementation::Ordinary(implementation) => implementation,
             PreparedConformanceImplementation::Generic(prepared) => prepared
-                .commit(&mut self.declarations)
+                .commit(self.declarations)
                 .expect("a validated unique conformance specialization remains committable"),
         };
+        let proposition_data = self
+            .protocols
+            .proposition(proposition)
+            .expect("a committed proposition immediately resolves");
+        let proposition_substitutions = proposition_data.declaration().substitutions();
+        let requirement_contents = self
+            .protocols
+            .constructor(proposition_data.constructor())
+            .expect("a committed proposition retains its constructor")
+            .requirements();
+        assert_eq!(
+            requirement_contents.len(),
+            witness.requirements.len(),
+            "a prepared provider retains one mapping per constructor requirement",
+        );
         let requirements = witness
             .requirements
             .iter()
-            .map(|mapping| {
+            .zip(requirement_contents.iter().copied())
+            .map(|(mapping, requirement_content)| {
+                assert_eq!(
+                    mapping.requirement().content(),
+                    requirement_content,
+                    "a prepared provider retains mappings in constructor requirement order",
+                );
+                let requirement = DeclRef::new(requirement_content, proposition_substitutions);
                 let satisfying_declaration = match mapping.provenance() {
                     RequirementImplementationProvenance::DirectMember => DeclRef::new(
                         mapping.implementation().content(),
@@ -1817,18 +2296,65 @@ impl CheckedProgram {
                         mapping.implementation()
                     }
                 };
-                RequirementImplementation::new(mapping.requirement(), satisfying_declaration)
+                RequirementImplementation::new(requirement, satisfying_declaration)
             })
             .collect();
 
         self.protocols
-            .intern_witness(
-                &self.declarations,
-                witness.proposition,
-                implementation,
-                requirements,
-            )
+            .intern_witness(self.declarations, proposition, implementation, requirements)
             .expect("a validated unique conformance recipe forms one canonical witness")
+    }
+
+    /// Consumes one proposition plan after unique provider selection.
+    fn commit_prepared_protocol_proposition(
+        &mut self,
+        proposition: PreparedProtocolProposition,
+    ) -> ProtocolPropositionID {
+        match proposition {
+            PreparedProtocolProposition::Existing(proposition) => {
+                assert!(
+                    self.protocols.proposition(proposition).is_some(),
+                    "a prepared existing proposition remains owned by this program",
+                );
+                proposition
+            }
+            PreparedProtocolProposition::Structural(proposition) => {
+                let constructor = self
+                    .protocols
+                    .constructor(proposition.constructor)
+                    .expect("a prepared structural proposition retains its constructor")
+                    .clone();
+                let generic_declaration = constructor.declaration();
+                let generic_content = self
+                    .declarations
+                    .content(generic_declaration.content())
+                    .expect("a protocol constructor retains generic declaration content");
+                let DeclContentKind::Generic(generic) = generic_content.kind() else {
+                    unreachable!("protocol constructors select generic declaration content")
+                };
+                let inner_content = generic.inner_content();
+                let arguments = proposition.arguments;
+                let substitutions = self
+                    .declarations
+                    .intern_substitution_environment(
+                        generic_declaration,
+                        arguments.clone(),
+                        Box::new([]),
+                    )
+                    .expect("a validated structural proposition remains a valid generic frame");
+                let declaration = DeclRef::new(inner_content, substitutions);
+
+                self.protocols
+                    .intern_proposition(
+                        self.types,
+                        self.declarations,
+                        proposition.constructor,
+                        declaration,
+                        arguments,
+                    )
+                    .expect("a validated structural proposition remains internable")
+            }
+        }
     }
 }
 
@@ -1953,6 +2479,7 @@ mod tests {
                 .constructor()
         );
         let goal = checked
+            .conformance_resolution_context()
             .prepare_ground_conformance_goal(
                 ConformanceVisibilityContext::new(checked.module_scope()),
                 left_proposition,
@@ -1960,13 +2487,15 @@ mod tests {
             .expect("Left should form a ground conformance goal");
 
         assert!(matches!(
-            checked.classify_unavailable_candidate(
-                right,
-                Some(right_proposition),
-                Some(&[]),
-                &goal,
-                true,
-            ),
+            checked
+                .conformance_resolution_context()
+                .classify_unavailable_candidate(
+                    right,
+                    Some(right_proposition),
+                    Some(&[]),
+                    &goal,
+                    true,
+                ),
             ConformanceCandidateDisposition::Refuted(ConformanceCandidateRejection {
                 reason: ConformanceCandidateRejectionReason::DifferentConstructor,
                 ..
@@ -1991,6 +2520,7 @@ mod tests {
             .proposition()
             .expect("the unavailable candidate should retain its header proposition");
         let goal = checked
+            .conformance_resolution_context()
             .prepare_ground_conformance_goal(
                 ConformanceVisibilityContext::new(checked.module_scope()),
                 selected_proposition,
@@ -1998,8 +2528,9 @@ mod tests {
             .expect("the selected proposition should form a ground goal");
 
         for poisoned in [true, false] {
-            let GatheredConformanceCandidate::Ready(candidate) =
-                checked.gather_conformance_candidate(selected)
+            let GatheredConformanceCandidate::Ready(candidate) = checked
+                .conformance_resolution_context()
+                .gather_conformance_candidate(selected)
             else {
                 panic!("the selected candidate should retain a complete template")
             };
@@ -2011,16 +2542,19 @@ mod tests {
                 .fork_candidate_world(&checked.types, &root)
                 .expect("the selected candidate should fork unchanged state");
             let viable = checked
+                .conformance_resolution_context()
                 .probe_conformance_candidate(&CompileTimeTermStore::new(), &goal, *candidate, child)
                 .expect("the selected candidate probe should complete");
             assert!(matches!(viable, ConformanceCandidateDisposition::Viable(_)));
-            let unavailable = checked.classify_unavailable_candidate(
-                unavailable,
-                Some(unavailable_proposition),
-                Some(&[]),
-                &goal,
-                poisoned,
-            );
+            let unavailable = checked
+                .conformance_resolution_context()
+                .classify_unavailable_candidate(
+                    unavailable,
+                    Some(unavailable_proposition),
+                    Some(&[]),
+                    &goal,
+                    poisoned,
+                );
             assert!(matches!(
                 unavailable,
                 ConformanceCandidateDisposition::Refuted(ConformanceCandidateRejection {
@@ -2032,7 +2566,7 @@ mod tests {
             ));
             assert!(matches!(
                 ProbedConformanceResolution::from_dispositions(vec![viable, unavailable])
-                    .into_ground()
+                    .into_ground(PreparedProtocolProposition::Existing(selected_proposition))
                     .expect("a refuted unavailable candidate should not suppress selection"),
                 PreparedGroundConformanceResolution::Unique(_)
             ));
@@ -2082,6 +2616,7 @@ mod tests {
             .proposition()
             .expect("the concrete header should retain its proposition");
         let goal = checked
+            .conformance_resolution_context()
             .prepare_ground_conformance_goal(
                 ConformanceVisibilityContext::new(checked.module_scope()),
                 concrete_proposition,
@@ -2089,13 +2624,15 @@ mod tests {
             .expect("the concrete proposition should form a ground goal");
 
         assert!(matches!(
-            checked.classify_unavailable_candidate(
-                generic,
-                Some(generic_proposition),
-                Some(&generic_parameters),
-                &goal,
-                true,
-            ),
+            checked
+                .conformance_resolution_context()
+                .classify_unavailable_candidate(
+                    generic,
+                    Some(generic_proposition),
+                    Some(&generic_parameters),
+                    &goal,
+                    true,
+                ),
             ConformanceCandidateDisposition::Poisoned
         ));
     }
@@ -2108,16 +2645,20 @@ mod tests {
         );
         let implementation = conformance_implementations(&checked)[0];
         let mut provisional = None;
-        assert!(CheckedProgram::observe_candidate_argument_comparison(
-            &mut provisional,
-            implementation,
-            0,
-            AtomicArgumentComparison::Unsupported(
-                ConformanceResolutionCapability::CompoundCompileTimeArgument { argument_index: 0 },
-            ),
-        )
-        .is_none());
-        let disposition = CheckedProgram::observe_candidate_argument_comparison(
+        assert!(
+            ConformanceResolutionContext::observe_candidate_argument_comparison(
+                &mut provisional,
+                implementation,
+                0,
+                AtomicArgumentComparison::Unsupported(
+                    ConformanceResolutionCapability::CompoundCompileTimeArgument {
+                        argument_index: 0
+                    },
+                ),
+            )
+            .is_none()
+        );
+        let disposition = ConformanceResolutionContext::observe_candidate_argument_comparison(
             &mut provisional,
             implementation,
             1,
@@ -2148,12 +2689,16 @@ mod tests {
             .proposition()
             .expect("the conformance should retain its proposition");
         let goal = checked
+            .conformance_resolution_context()
             .prepare_ground_conformance_goal(
                 ConformanceVisibilityContext::new(checked.module_scope()),
                 proposition,
             )
             .expect("the conformance should form a ground goal");
-        let candidates = checked.gather_visible_conformance_candidates(goal.visibility);
+        let context = checked.conformance_resolution_context();
+        let candidates = context
+            .gather_visible_conformance_candidates(goal.visibility)
+            .expect("the checked visibility scope should remain valid");
         let foreign_types = crate::TypeStore::new(crate::SemanticProgramID::fresh());
         let mut foreign_solver = Solver::new(&foreign_types);
         let mut foreign_root = foreign_solver
@@ -2161,7 +2706,7 @@ mod tests {
             .expect("the foreign solver should own its own coherent root");
 
         assert!(matches!(
-            checked.probe_visible_conformance_candidates(
+            context.probe_visible_conformance_candidates(
                 &CompileTimeTermStore::new(),
                 &foreign_solver,
                 &foreign_root,
@@ -2480,7 +3025,9 @@ mod tests {
             },
         ];
         for failure in invariant_failures {
-            let Err(error) = CheckedProgram::specialization_failure(implementation, failure) else {
+            let Err(error) =
+                ConformanceResolutionContext::specialization_failure(implementation, failure)
+            else {
                 panic!("a post-solve structural or ownership failure must remain an invariant")
             };
             assert!(matches!(
@@ -2489,7 +3036,7 @@ mod tests {
             ));
         }
 
-        let capability = CheckedProgram::specialization_failure(
+        let capability = ConformanceResolutionContext::specialization_failure(
             implementation,
             GenericSpecializationError::ArgumentNormalization {
                 generic: implementation,
@@ -2511,7 +3058,7 @@ mod tests {
             )
         ));
 
-        let mismatch = CheckedProgram::specialization_failure(
+        let mismatch = ConformanceResolutionContext::specialization_failure(
             implementation,
             GenericSpecializationError::ArgumentTypeMismatch {
                 generic: implementation,
@@ -2534,7 +3081,7 @@ mod tests {
             })
         ));
 
-        let poison = CheckedProgram::specialization_failure(
+        let poison = ConformanceResolutionContext::specialization_failure(
             implementation,
             GenericSpecializationError::PoisonedArgument {
                 generic: implementation,
@@ -2545,6 +3092,255 @@ mod tests {
         )
         .expect("recovery knowledge should remain poison rather than an invariant");
         assert!(matches!(poison, ConformanceCandidateDisposition::Poisoned));
+    }
+
+    #[test]
+    fn structural_unique_preparation_is_inert_and_commit_is_canonical() {
+        let mut checked = check(
+            "interface Identity { func identity(this) -> This }\n\
+             implement<T: Type> Identity for T {\n\
+                 func identity(this) -> T { return this }\n\
+             }\n",
+        );
+        let constructor = protocol_constructor_named(&checked, "Identity");
+        let visibility = ConformanceVisibilityContext::new(checked.module_scope());
+        let terms = CompileTimeTermStore::new();
+        let arguments = [CompileTimeNormalForm::Concrete(ConcreteValue::type_value(
+            checked.types.unit().type_id(),
+        ))];
+        let before = durable_resolution_counts(&checked);
+
+        let first = checked
+            .prepare_structural_conformance_resolution(
+                &terms,
+                visibility,
+                StructuralProtocolProposition::new(constructor, arguments.clone()),
+            )
+            .expect("the generic Identity template should apply to Unit");
+        let second = checked
+            .prepare_structural_conformance_resolution(
+                &terms,
+                visibility,
+                StructuralProtocolProposition::new(constructor, arguments),
+            )
+            .expect("repeated structural preparation should remain independent");
+        assert_eq!(
+            durable_resolution_counts(&checked),
+            before,
+            "unique structural preparation must not publish any durable identity",
+        );
+
+        let first_witness = checked.commit_prepared_ground_conformance(unique_ground_recipe(first));
+        let after_first = durable_resolution_counts(&checked);
+        assert!(after_first.0 > before.0);
+        assert_eq!(after_first.1, before.1 + 1);
+        assert_eq!(after_first.2, before.2 + 1);
+        let second_witness =
+            checked.commit_prepared_ground_conformance(unique_ground_recipe(second));
+        assert_eq!(first_witness, second_witness);
+        assert_eq!(durable_resolution_counts(&checked), after_first);
+
+        let witness = checked.protocols.witness(first_witness).unwrap();
+        let proposition = checked
+            .protocols
+            .proposition(witness.proposition())
+            .unwrap();
+        let [mapping] = witness.requirement_implementations() else {
+            panic!("Identity should retain one requirement mapping")
+        };
+        assert_eq!(
+            mapping.requirement().substitutions(),
+            proposition.declaration().substitutions(),
+            "the selected proposition frame must contextualize its requirement reference",
+        );
+        assert_eq!(
+            mapping.implementation().substitutions(),
+            witness.implementation().substitutions(),
+            "a direct member must inherit the selected implementation frame",
+        );
+    }
+
+    #[test]
+    fn structural_unsatisfied_and_ambiguous_preparation_are_inert() {
+        let unsatisfied = check("interface Marker {}\n");
+        let constructor = protocol_constructor_named(&unsatisfied, "Marker");
+        let terms = CompileTimeTermStore::new();
+        let before = durable_resolution_counts(&unsatisfied);
+        let unsatisfied_scope = unsatisfied.module_scope();
+        let result = unsatisfied
+            .prepare_structural_conformance_resolution(
+                &terms,
+                ConformanceVisibilityContext::new(unsatisfied_scope),
+                StructuralProtocolProposition::new(
+                    constructor,
+                    [CompileTimeNormalForm::Concrete(ConcreteValue::type_value(
+                        unsatisfied.types.unit().type_id(),
+                    ))],
+                ),
+            )
+            .expect("absence should produce a language-level resolution");
+        assert!(matches!(
+            result,
+            PreparedGroundConformanceResolution::Unsatisfied
+        ));
+        assert_eq!(durable_resolution_counts(&unsatisfied), before);
+
+        let ambiguous = check(
+            "interface Marker {}\n\
+             implement<T: Type> Marker for T {}\n\
+             implement<U: Type> Marker for U {}\n",
+        );
+        let constructor = protocol_constructor_named(&ambiguous, "Marker");
+        let before = durable_resolution_counts(&ambiguous);
+        let ambiguous_scope = ambiguous.module_scope();
+        let result = ambiguous
+            .prepare_structural_conformance_resolution(
+                &terms,
+                ConformanceVisibilityContext::new(ambiguous_scope),
+                StructuralProtocolProposition::new(
+                    constructor,
+                    [CompileTimeNormalForm::Concrete(ConcreteValue::type_value(
+                        ambiguous.types.unit().type_id(),
+                    ))],
+                ),
+            )
+            .expect("overlap should produce a language-level resolution");
+        let PreparedGroundConformanceResolution::Ambiguous { implementations } = result else {
+            panic!("the two generic templates should remain ambiguous")
+        };
+        assert_eq!(implementations.len(), 2);
+        assert_eq!(durable_resolution_counts(&ambiguous), before);
+    }
+
+    #[test]
+    fn existing_and_structural_ground_paths_commit_the_same_witness() {
+        let mut checked = check(
+            "interface Marker {}\n\
+             implement<T: Type> Marker for T {}\n\
+             implement Unit { implement Marker for Unit {} }\n",
+        );
+        let conformances = conformance_implementations(&checked);
+        let concrete = *conformances
+            .iter()
+            .find(|implementation| {
+                implementation_signature(&checked, **implementation)
+                    .parameters()
+                    .is_empty()
+            })
+            .expect("the nested implementation should supply an existing proposition");
+        let proposition = implementation_signature(&checked, concrete)
+            .proposition()
+            .expect("the concrete header should retain its proposition");
+        let proposition_data = checked.protocols.proposition(proposition).unwrap();
+        let constructor = proposition_data.constructor();
+        let arguments = proposition_data.arguments().to_vec().into_boxed_slice();
+        let visibility = ConformanceVisibilityContext::new(checked.module_scope());
+        let terms = CompileTimeTermStore::new();
+        let before = durable_resolution_counts(&checked);
+
+        let existing = checked
+            .prepare_ground_conformance_resolution(&terms, visibility, proposition)
+            .expect("the existing proposition should select the generic template");
+        let structural = checked
+            .prepare_structural_conformance_resolution(
+                &terms,
+                visibility,
+                StructuralProtocolProposition::new(constructor, arguments),
+            )
+            .expect("the same structural proposition should select the same template");
+        assert_eq!(durable_resolution_counts(&checked), before);
+
+        let existing = checked.commit_prepared_ground_conformance(unique_ground_recipe(existing));
+        let structural =
+            checked.commit_prepared_ground_conformance(unique_ground_recipe(structural));
+        assert_eq!(existing, structural);
+        assert_eq!(
+            checked.protocols.witness(existing).unwrap().proposition(),
+            proposition,
+        );
+    }
+
+    #[test]
+    fn semantic_checker_demands_visible_facts_before_structural_probing() {
+        let mut sources = SourceManager::new();
+        let source_id = sources.add_source(
+            "checker-conformance-provider-test.lace",
+            "implement<T: Type> Marker for T {}\n\
+             interface Marker {}\n",
+        );
+        let source = sources.source(source_id).expect("test source should exist");
+        let span = source
+            .span(BytePosition::new(0), source.text().end_position())
+            .expect("test source should form one span");
+        let lexed = lace_lex::lex_code_block(source, span).expect("test source should lex");
+        let chunks = lace_literate::chunk_code_block(&lexed);
+        let module_chunk = chunks
+            .module_chunk()
+            .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
+        let module = lace_syntax::parse_module_chunk(&lexed, module_chunk)
+            .expect("test source should parse");
+        let mut checker = SemanticChecker::new(&[], &[]);
+        checker.index_declarations(0, 0, module.declarations());
+
+        let constructor = checker.indexed_interfaces[0].constructor;
+        let implementation = checker
+            .declarations
+            .reference_to_content(checker.indexed_implementations[0].exposed_content);
+        for query in [
+            SemanticQuery::ImplementationSignature(implementation),
+            SemanticQuery::GenericSignature(implementation),
+            SemanticQuery::ConformanceTemplate(implementation),
+        ] {
+            assert!(
+                checker.semantic_database.record(query).is_none(),
+                "the bridge fixture should begin before whole-module root checking",
+            );
+        }
+        let propositions_before = checker.protocols.proposition_count();
+        let witnesses_before = checker.protocols.witness_count();
+        let visibility = ConformanceVisibilityContext::new(checker.declarations.module_scope());
+        let unit = checker.types.unit().type_id();
+
+        let prepared = checker
+            .prepare_structural_conformance_resolution(
+                None,
+                visibility,
+                StructuralProtocolProposition::new(
+                    constructor,
+                    [CompileTimeNormalForm::Concrete(ConcreteValue::type_value(
+                        unit,
+                    ))],
+                ),
+            )
+            .expect("the cold checker bridge should find the later interface and generic provider");
+        for query in [
+            SemanticQuery::ImplementationSignature(implementation),
+            SemanticQuery::GenericSignature(implementation),
+            SemanticQuery::ConformanceTemplate(implementation),
+        ] {
+            assert!(
+                checker.semantic_database.record(query).is_some(),
+                "all candidate shapes must be immutable before probing starts",
+            );
+        }
+        assert_eq!(
+            checker.protocols.proposition_count(),
+            propositions_before + 1,
+            "demanding the generic header publishes only its declaration-level pattern",
+        );
+        assert_eq!(
+            checker.protocols.witness_count(),
+            witnesses_before,
+            "preparation must not publish evidence for the requested proposition",
+        );
+
+        checker.commit_prepared_ground_conformance(unique_ground_recipe(prepared));
+        assert_eq!(
+            checker.protocols.proposition_count(),
+            propositions_before + 2,
+            "selected commitment publishes the requested ground proposition",
+        );
+        assert_eq!(checker.protocols.witness_count(), witnesses_before + 1);
     }
 
     #[test]
@@ -2648,6 +3444,26 @@ mod tests {
             panic!("the fixture should prepare exactly one ground witness recipe")
         };
         *recipe
+    }
+
+    fn durable_resolution_counts(checked: &CheckedProgram) -> (usize, usize, usize) {
+        (
+            checked.declarations.substitution_environment_count(),
+            checked.protocols.proposition_count(),
+            checked.protocols.witness_count(),
+        )
+    }
+
+    fn protocol_constructor_named(checked: &CheckedProgram, name: &str) -> ProtocolConstructorID {
+        let crate::NameLookup::Unique(candidate) =
+            checked.declarations.lookup(checked.module_scope(), name)
+        else {
+            panic!("`{name}` should resolve to one interface constructor")
+        };
+        checked
+            .protocols
+            .constructor_for_declaration(candidate.declaration())
+            .expect("the interface declaration should retain its protocol constructor")
     }
 
     fn conformance_implementations(checked: &CheckedProgram) -> Vec<DeclRef> {

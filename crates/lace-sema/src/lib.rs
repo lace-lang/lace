@@ -8,6 +8,7 @@ mod conformance_resolution;
 mod convertibility;
 mod declarations;
 mod elaboration;
+mod generic_constraints;
 mod identity;
 mod overload;
 mod protocol_checking;
@@ -43,6 +44,9 @@ pub use declarations::{
     ProtocolDeclContent, ReservedInterfaceThisBinding, Scope, SourceSyntaxOrigin,
     SubstitutionEnvironment, SubstitutionEnvironmentError, SynthesizedDeclOrigin,
     SynthesizedDeclRole,
+};
+pub use generic_constraints::{
+    ConformanceEvidence, GenericConformanceRequirement, GenericConformanceRequirementRef,
 };
 pub use identity::{
     ConformanceWitnessID, DeclBindingID, DeclContentID, ProtocolConstructorID,
@@ -88,7 +92,7 @@ use lace_syntax::{
     InfixOperatorSequenceExpressionSyntax, InterfaceDeclarationSyntax, InterfaceRequirementSyntax,
     ModuleSyntax, ParsedDeclarationScrapReference, ParsedStatementScrapReference,
     ReturnStatementSyntax, ScrapReferenceStatementSyntax, ScrapReferenceSyntax,
-    StatementSequenceSyntax, StatementSyntax,
+    StatementSequenceSyntax, StatementSyntax, WhereClauseSyntax, WhereConstraintSyntax,
 };
 
 /// Checks one parsed module and returns HIR with its declaration-identity owner.
@@ -102,10 +106,14 @@ use lace_syntax::{
 /// wrapped explicitly in HIR. Alias syntax already admits ordinary expressions;
 /// broader compile-time evaluation and contextual alias annotations also remain
 /// later capabilities. Interfaces and implementation blocks are checked into
-/// parametric protocol signatures and exact requirement maps. Selecting a
-/// visible conformance witness, written `where` constraints, and contextual
-/// `some` expressions remain explicit later capabilities. Literate scrap
-/// references should be resolved and parsed by a higher layer before this API
+/// parametric protocol signatures and exact requirement maps. Module-level
+/// generic functions may state conformance requirements through parameter
+/// shorthand or a trailing `where` clause; their calls select visible witnesses
+/// transactionally and retain the chosen evidence in specialization identity
+/// and HIR. Constraints on interface declarations and implementation-owned
+/// declarations, contextual `some` expressions, and general protocol-typed
+/// terms remain explicit later capabilities. Literate scrap references should
+/// be resolved and parsed by a higher layer before this API
 /// is asked to check their contents.
 pub fn check_module(module: &ModuleSyntax) -> Result<CheckedProgram, SemanticError> {
     let input = ModuleSyntaxInput::new(0, module);
@@ -308,6 +316,7 @@ pub struct HIRGenericDeclaration {
     name: String,
     name_span: Span,
     parameters: Vec<HIRGenericParameter>,
+    requirements: Vec<GenericConformanceRequirement>,
     inner_declaration: Box<HIRDeclaration>,
 }
 
@@ -335,6 +344,11 @@ impl HIRGenericDeclaration {
     /// Returns rigid generic parameters in telescope order.
     pub fn parameters(&self) -> &[HIRGenericParameter] {
         &self.parameters
+    }
+
+    /// Returns conformance propositions in implicit-evidence order.
+    pub fn requirements(&self) -> &[GenericConformanceRequirement] {
+        &self.requirements
     }
 
     /// Returns the concrete declaration wrapped by this generic layer.
@@ -623,7 +637,7 @@ pub enum HIRExpression {
     /// A runtime or compile-time parameter selected by declaration identity.
     ParameterReference(HIRParameterReferenceExpression),
     /// A direct call whose selected declaration is preserved by identity.
-    Call(HIRCallExpression),
+    Call(Box<HIRCallExpression>),
 }
 
 impl HIRExpression {
@@ -786,6 +800,7 @@ pub struct HIRCallExpression {
     callee_span: Span,
     callee: DeclRef,
     arguments: Vec<HIRExpression>,
+    evidence_arguments: Vec<ConformanceEvidence>,
     checked_type: CheckedTypeTerm,
 }
 
@@ -813,6 +828,11 @@ impl HIRCallExpression {
     /// Returns checked positional arguments in source order.
     pub fn arguments(&self) -> &[HIRExpression] {
         &self.arguments
+    }
+
+    /// Returns implicit conformance proofs in the callee's requirement order.
+    pub fn evidence_arguments(&self) -> &[ConformanceEvidence] {
+        &self.evidence_arguments
     }
 
     /// Returns the selected function's result type.
@@ -945,8 +965,27 @@ struct IndexedImplementation<'syntax> {
 #[derive(Clone, Copy)]
 struct IndexedGenericSignatureSource<'syntax> {
     parameters: &'syntax [GenericParameterSyntax],
+    where_clause: Option<&'syntax WhereClauseSyntax>,
     parameter_scope: ScopeID,
     owning_implementation: Option<DeclContentID>,
+    supports_requirements: bool,
+}
+
+/// One checked local telescope and the propositions quantified beside it.
+///
+/// Parameters and requirements are deliberately returned together: shorthand
+/// annotations introduce one of each, while a trailing `where` clause adds
+/// only requirements after the complete parameter prefix is visible.
+struct CheckedGenericTelescope {
+    parameters: Vec<GenericParameterSignature>,
+    requirements: Vec<GenericConformanceRequirement>,
+    poisoned: bool,
+}
+
+enum GenericParameterAnnotationClassification {
+    DeclaredType(CheckedTypeTerm),
+    ConformanceShorthand,
+    Poisoned,
 }
 
 /// The canonical callable information available before any function body is checked.
@@ -1013,6 +1052,8 @@ impl GenericParameterSignature {
 pub struct GenericSignature {
     declaration: DeclRef,
     parameters: Vec<GenericParameterSignature>,
+    requirements: Vec<GenericConformanceRequirement>,
+    poisoned: bool,
     inner_declaration: DeclRef,
 }
 
@@ -1027,15 +1068,22 @@ impl GenericSignature {
         &self.parameters
     }
 
+    /// Returns required conformance propositions in implicit-evidence order.
+    pub fn requirements(&self) -> &[GenericConformanceRequirement] {
+        &self.requirements
+    }
+
     /// Returns the wrapped declaration content under the same substitutions.
     pub fn inner_declaration(&self) -> DeclRef {
         self.inner_declaration
     }
 
     fn contains_error(&self) -> bool {
-        self.parameters
-            .iter()
-            .any(|parameter| parameter.declared_type.contains_error())
+        self.poisoned
+            || self
+                .parameters
+                .iter()
+                .any(|parameter| parameter.declared_type.contains_error())
     }
 }
 
@@ -1046,6 +1094,7 @@ impl GenericSignature {
 struct FunctionBodyEnvironment<'hir> {
     body_scope: ScopeID,
     generic_parameters: &'hir [GenericParameterSignature],
+    generic_requirements: &'hir [GenericConformanceRequirement],
     function_parameters: &'hir [HIRParameter],
 }
 
@@ -1064,6 +1113,24 @@ struct GenericTelescopeTypeEnvironment<'signature> {
     duplicate_names: &'signature HashSet<String>,
 }
 
+/// Source and ambient knowledge consumed by one generic-telescope judgment.
+struct WrittenGenericTelescopeInput<'input> {
+    generic_declaration: DeclRef,
+    parameter_syntax: &'input [GenericParameterSyntax],
+    parameter_bindings: &'input [DeclBindingID],
+    ambient: &'input RigidGenericEnvironment,
+    where_clause: Option<&'input WhereClauseSyntax>,
+    supports_requirements: bool,
+}
+
+/// The completed rigid context in which a trailing constraint list is read.
+struct GenericWhereEnvironment<'input> {
+    generic_declaration: DeclRef,
+    scope: ScopeID,
+    parameters: &'input [GenericParameterSignature],
+    available_requirements: &'input [GenericConformanceRequirement],
+}
+
 /// The complete rigid compile-time environment visible at one declaration.
 ///
 /// Parameters remain ordered outermost to innermost. Each nested declaration
@@ -1072,25 +1139,38 @@ struct GenericTelescopeTypeEnvironment<'signature> {
 #[derive(Clone, Debug, Default)]
 struct RigidGenericEnvironment {
     parameters: Vec<GenericParameterSignature>,
+    requirements: Vec<GenericConformanceRequirement>,
 }
 
 impl RigidGenericEnvironment {
     fn from_parameters(parameters: &[GenericParameterSignature]) -> Self {
         Self {
             parameters: parameters.to_vec(),
+            requirements: Vec::new(),
         }
     }
 
-    fn extend(&self, parameters: &[GenericParameterSignature]) -> Self {
+    fn extend(
+        &self,
+        parameters: &[GenericParameterSignature],
+        requirements: &[GenericConformanceRequirement],
+    ) -> Self {
         let mut combined = self.parameters.clone();
         combined.extend_from_slice(parameters);
+        let mut combined_requirements = self.requirements.clone();
+        combined_requirements.extend_from_slice(requirements);
         Self {
             parameters: combined,
+            requirements: combined_requirements,
         }
     }
 
     fn parameters(&self) -> &[GenericParameterSignature] {
         &self.parameters
+    }
+
+    fn requirements(&self) -> &[GenericConformanceRequirement] {
+        &self.requirements
     }
 }
 
@@ -1187,7 +1267,7 @@ impl DeclarationSignature {
     /// Compares callable meaning while treating corresponding rigid binders as
     /// alpha-equivalent. Raw `TypeID` equality cannot perform this comparison:
     /// `f<T>(T)` and `f<U>(U)` intentionally use distinct parameter identities.
-    fn equivalent_to(&self, other: &Self, types: &TypeStore) -> bool {
+    fn equivalent_to(&self, other: &Self, types: &TypeStore, protocols: &ProtocolStore) -> bool {
         if self.contains_error() || other.contains_error() {
             return false;
         }
@@ -1209,6 +1289,7 @@ impl DeclarationSignature {
                 right_generic,
                 right_callable,
                 types,
+                protocols,
             ),
             (Self::Ordinary(_), Self::Generic { .. })
             | (Self::Generic { .. }, Self::Ordinary(_)) => false,
@@ -1222,30 +1303,58 @@ fn generic_callable_signatures_are_alpha_equivalent(
     right_generic: &GenericSignature,
     right_callable: &CallableSignature,
     types: &TypeStore,
+    protocols: &ProtocolStore,
 ) -> bool {
     if left_generic.contains_error()
         || right_generic.contains_error()
         || left_callable.contains_error()
         || right_callable.contains_error()
         || left_generic.parameters.len() != right_generic.parameters.len()
+        || left_generic.requirements.len() != right_generic.requirements.len()
         || left_callable.parameter_types.len() != right_callable.parameter_types.len()
     {
         return false;
     }
 
-    left_generic
-        .parameters
-        .iter()
-        .zip(&right_generic.parameters)
-        .all(|(left_parameter, right_parameter)| {
-            generic_type_terms_are_alpha_equivalent(
-                left_parameter.declared_type,
-                right_parameter.declared_type,
-                left_generic,
-                right_generic,
-                types,
-            )
+    let requirements_match = left_generic.requirements.iter().all(|left| {
+        right_generic.requirements.iter().any(|right| {
+            let (Some(left), Some(right)) = (
+                protocols.proposition(left.proposition()),
+                protocols.proposition(right.proposition()),
+            ) else {
+                return false;
+            };
+            left.constructor() == right.constructor()
+                && left.arguments().len() == right.arguments().len()
+                && left
+                    .arguments()
+                    .iter()
+                    .zip(right.arguments())
+                    .all(|(left, right)| {
+                        generic_normal_forms_are_alpha_equivalent(
+                            left,
+                            right,
+                            left_generic,
+                            right_generic,
+                        )
+                    })
         })
+    });
+
+    requirements_match
+        && left_generic
+            .parameters
+            .iter()
+            .zip(&right_generic.parameters)
+            .all(|(left_parameter, right_parameter)| {
+                generic_type_terms_are_alpha_equivalent(
+                    left_parameter.declared_type,
+                    right_parameter.declared_type,
+                    left_generic,
+                    right_generic,
+                    types,
+                )
+            })
         && left_callable
             .parameter_types
             .iter()
@@ -1266,6 +1375,68 @@ fn generic_callable_signatures_are_alpha_equivalent(
             right_generic,
             types,
         )
+}
+
+fn generic_normal_forms_are_alpha_equivalent(
+    left: &CompileTimeNormalForm,
+    right: &CompileTimeNormalForm,
+    left_signature: &GenericSignature,
+    right_signature: &GenericSignature,
+) -> bool {
+    match (left, right) {
+        (CompileTimeNormalForm::Concrete(left), CompileTimeNormalForm::Concrete(right)) => {
+            left == right
+        }
+        (
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(left)),
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(right)),
+        ) => {
+            let left = left_signature
+                .parameters
+                .iter()
+                .position(|p| p.declaration == *left);
+            let right = right_signature
+                .parameters
+                .iter()
+                .position(|p| p.declaration == *right);
+            left.is_some() && left == right
+        }
+        (
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::IntrinsicApplication {
+                intrinsic: li,
+                arguments: la,
+            }),
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::IntrinsicApplication {
+                intrinsic: ri,
+                arguments: ra,
+            }),
+        ) => {
+            li == ri
+                && la.len() == ra.len()
+                && la.iter().zip(ra).all(|(l, r)| {
+                    generic_normal_forms_are_alpha_equivalent(l, r, left_signature, right_signature)
+                })
+        }
+        (
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
+                declaration: ld,
+                arguments: la,
+            }),
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
+                declaration: rd,
+                arguments: ra,
+            }),
+        ) => {
+            ld.content() == rd.content()
+                && la.len() == ra.len()
+                && la.iter().zip(ra).all(|(l, r)| {
+                    generic_normal_forms_are_alpha_equivalent(l, r, left_signature, right_signature)
+                })
+        }
+        (CompileTimeNormalForm::Poisoned { .. }, _)
+        | (_, CompileTimeNormalForm::Poisoned { .. }) => false,
+        _ => false,
+    }
 }
 
 /// Compares the atomic type forms supported by the current source checker.
@@ -1579,6 +1750,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             name: syntax.name().text().to_owned(),
             name_span: syntax.name().span(),
             parameters,
+            requirements: signature.requirements,
             inner_declaration: Box::new(HIRDeclaration::Function(function)),
         })
     }
@@ -2294,12 +2466,16 @@ impl<'syntax> SemanticChecker<'syntax> {
         );
         let ambient =
             self.rigid_environment_for_owner(inference_root, source.owning_implementation);
-        let parameters = self.check_written_generic_parameters(
+        let telescope = self.check_written_generic_parameters(
             inference_root,
-            declaration,
-            source.parameters,
-            generic_content.parameters(),
-            &ambient,
+            WrittenGenericTelescopeInput {
+                generic_declaration: declaration,
+                parameter_syntax: source.parameters,
+                parameter_bindings: generic_content.parameters(),
+                ambient: &ambient,
+                where_clause: source.where_clause,
+                supports_requirements: source.supports_requirements,
+            },
         );
 
         let inner_declaration =
@@ -2307,7 +2483,9 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         GenericSignature {
             declaration,
-            parameters,
+            parameters: telescope.parameters,
+            requirements: telescope.requirements,
+            poisoned: telescope.poisoned,
             inner_declaration,
         }
     }
@@ -2332,8 +2510,13 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .generic_parameters()
                     .expect("indexed generic function content retains written parameters")
                     .parameters(),
+                where_clause: indexed.syntax.where_clause(),
                 parameter_scope: indexed.signature_scope,
                 owning_implementation,
+                supports_requirements: matches!(
+                    indexed.placement,
+                    IndexedFunctionPlacement::Module(_)
+                ),
             };
         }
 
@@ -2349,8 +2532,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .generic_parameters()
                 .expect("indexed generic implementation content retains written parameters")
                 .parameters(),
+            where_clause: None,
             parameter_scope: indexed.telescope_scope,
             owning_implementation: indexed.owning_implementation,
+            supports_requirements: false,
         }
     }
 
@@ -2364,11 +2549,16 @@ impl<'syntax> SemanticChecker<'syntax> {
     fn check_written_generic_parameters(
         &mut self,
         inference_root: &ActiveInferenceRoot,
-        generic_declaration: DeclRef,
-        parameter_syntax: &[GenericParameterSyntax],
-        parameter_bindings: &[DeclBindingID],
-        ambient: &RigidGenericEnvironment,
-    ) -> Vec<GenericParameterSignature> {
+        input: WrittenGenericTelescopeInput<'_>,
+    ) -> CheckedGenericTelescope {
+        let WrittenGenericTelescopeInput {
+            generic_declaration,
+            parameter_syntax,
+            parameter_bindings,
+            ambient,
+            where_clause,
+            supports_requirements,
+        } = input;
         assert_eq!(
             parameter_bindings.len(),
             parameter_syntax.len(),
@@ -2377,6 +2567,8 @@ impl<'syntax> SemanticChecker<'syntax> {
         let duplicate_names =
             self.diagnose_duplicate_generic_parameters(inference_root, parameter_syntax);
         let mut parameters = Vec::with_capacity(parameter_syntax.len());
+        let mut requirements = Vec::new();
+        let mut poisoned = false;
 
         for (parameter_index, (syntax, binding)) in parameter_syntax
             .iter()
@@ -2416,22 +2608,47 @@ impl<'syntax> SemanticChecker<'syntax> {
             let parameter = DeclRef::new(parameter_content, generic_declaration.substitutions());
             let mut visible_parameters = ambient.parameters().to_vec();
             visible_parameters.extend_from_slice(&parameters);
-            let declared_type = if duplicate_names.contains(syntax.name().text()) {
-                self.types.error()
+            let annotation_environment = GenericTelescopeTypeEnvironment {
+                annotation_scope: parameter_kind.annotation_scope(),
+                visible_parameter_count: parameter_index,
+                parameter_syntax,
+                checked_parameters: &visible_parameters,
+                duplicate_names: &duplicate_names,
+            };
+            let classification = if duplicate_names.contains(syntax.name().text()) {
+                GenericParameterAnnotationClassification::Poisoned
             } else if let Some(annotation) = syntax.annotation() {
-                self.resolve_telescope_type_expression(
-                    inference_root,
-                    annotation.expression(),
-                    GenericTelescopeTypeEnvironment {
-                        annotation_scope: parameter_kind.annotation_scope(),
-                        visible_parameter_count: parameter_index,
-                        parameter_syntax,
-                        checked_parameters: &visible_parameters,
-                        duplicate_names: &duplicate_names,
-                    },
-                )
+                if supports_requirements {
+                    self.classify_generic_parameter_annotation(
+                        inference_root,
+                        annotation.expression(),
+                        annotation_environment,
+                    )
+                } else {
+                    GenericParameterAnnotationClassification::DeclaredType(
+                        self.resolve_telescope_type_expression(
+                            inference_root,
+                            annotation.expression(),
+                            annotation_environment,
+                        ),
+                    )
+                }
             } else {
-                self.types.type_classifier()
+                GenericParameterAnnotationClassification::DeclaredType(self.types.type_classifier())
+            };
+            let interface_annotation = matches!(
+                classification,
+                GenericParameterAnnotationClassification::ConformanceShorthand
+            );
+            let declared_type = match classification {
+                GenericParameterAnnotationClassification::DeclaredType(ty) => ty,
+                GenericParameterAnnotationClassification::ConformanceShorthand => {
+                    self.types.type_classifier()
+                }
+                GenericParameterAnnotationClassification::Poisoned => {
+                    poisoned = true;
+                    self.types.error()
+                }
             };
             let term = CompileTimeTerm::RigidParameter(parameter);
             let type_term = if self.types.is_builtin(declared_type, BuiltinType::Type) {
@@ -2444,16 +2661,269 @@ impl<'syntax> SemanticChecker<'syntax> {
                 None
             };
 
-            parameters.push(GenericParameterSignature {
+            let parameter_signature = GenericParameterSignature {
                 binding,
                 declaration: parameter,
                 term,
                 declared_type,
                 type_term,
-            });
+            };
+            parameters.push(parameter_signature);
+
+            if interface_annotation {
+                let annotation = syntax.annotation().unwrap();
+                let mut constraint_parameters = visible_parameters.clone();
+                constraint_parameters.push(parameter_signature);
+                if let Some(proposition) = self.check_generic_conformance_proposition(
+                    inference_root,
+                    SpecializationArgument::CompileTime(parameter_signature.term()),
+                    annotation.expression(),
+                    annotation_environment.annotation_scope,
+                    &constraint_parameters,
+                ) {
+                    requirements.push(GenericConformanceRequirement::new(
+                        GenericConformanceRequirementRef::new(
+                            generic_declaration,
+                            requirements.len(),
+                        ),
+                        proposition,
+                        annotation.span(),
+                    ));
+                } else {
+                    poisoned = true;
+                }
+            }
         }
 
-        parameters
+        if supports_requirements {
+            if let Some(where_clause) = where_clause {
+                let mut complete_parameters = ambient.parameters().to_vec();
+                complete_parameters.extend_from_slice(&parameters);
+                let mut available_requirements = ambient.requirements().to_vec();
+                available_requirements.extend_from_slice(&requirements);
+                poisoned |= !self.check_generic_where_clause(
+                    inference_root,
+                    where_clause,
+                    GenericWhereEnvironment {
+                        generic_declaration,
+                        scope: self
+                            .declarations
+                            .content(generic_declaration.content())
+                            .and_then(|content| match content.kind() {
+                                DeclContentKind::Generic(generic) => {
+                                    Some(generic.parameter_scope())
+                                }
+                                _ => None,
+                            })
+                            .expect("a generic signature retains its completed telescope scope"),
+                        parameters: &complete_parameters,
+                        available_requirements: &available_requirements,
+                    },
+                    &mut requirements,
+                );
+            }
+        } else if let Some(where_clause) = where_clause {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "callable `where` constraints are not checked yet",
+                    Label::new(
+                        where_clause.span(),
+                        "this callable constraint cannot yet participate in signature matching",
+                    ),
+                ),
+            );
+            poisoned = true;
+        }
+
+        CheckedGenericTelescope {
+            parameters,
+            requirements,
+            poisoned,
+        }
+    }
+
+    /// Decides the dual-purpose annotation category without preferring either
+    /// viable meaning merely because one was tested first.
+    fn classify_generic_parameter_annotation(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        expression: &ExpressionSyntax,
+        environment: GenericTelescopeTypeEnvironment<'_>,
+    ) -> GenericParameterAnnotationClassification {
+        let (base, is_plain_identifier) = match expression {
+            ExpressionSyntax::Identifier(identifier) => (identifier, true),
+            ExpressionSyntax::GenericApplication(application) => {
+                let ExpressionSyntax::Identifier(identifier) = application.base() else {
+                    return GenericParameterAnnotationClassification::DeclaredType(
+                        self.resolve_telescope_type_expression(
+                            inference_root,
+                            expression,
+                            environment,
+                        ),
+                    );
+                };
+                (identifier, false)
+            }
+            _ => {
+                return GenericParameterAnnotationClassification::DeclaredType(
+                    self.resolve_telescope_type_expression(inference_root, expression, environment),
+                );
+            }
+        };
+        let candidates = self.lookup_declarations(environment.annotation_scope, base.name().text());
+        let interface_count = candidates
+            .iter()
+            .filter(|declaration| {
+                self.protocols
+                    .constructor_for_declaration(**declaration)
+                    .is_some()
+            })
+            .count();
+        let type_count = if is_plain_identifier {
+            candidates
+                .iter()
+                .filter(|declaration| {
+                    self.declaration_can_denote_type(**declaration, environment.checked_parameters)
+                })
+                .count()
+        } else {
+            0
+        };
+
+        match (interface_count, type_count) {
+            (1, 0) => GenericParameterAnnotationClassification::ConformanceShorthand,
+            (0, 1) => GenericParameterAnnotationClassification::DeclaredType(
+                self.resolve_telescope_type_expression(inference_root, expression, environment),
+            ),
+            (0, 0) => GenericParameterAnnotationClassification::DeclaredType(
+                self.resolve_telescope_type_expression(inference_root, expression, environment),
+            ),
+            _ => {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!(
+                            "generic parameter annotation `{}` is ambiguous",
+                            base.name().text()
+                        ),
+                        Label::new(
+                            expression.span(),
+                            "this annotation does not uniquely select one type or interface meaning",
+                        ),
+                    ),
+                );
+                GenericParameterAnnotationClassification::Poisoned
+            }
+        }
+    }
+
+    fn lookup_declarations(&self, scope: ScopeID, name: &str) -> Vec<DeclRef> {
+        match self.declarations.lookup(scope, name) {
+            NameLookup::NotFound => Vec::new(),
+            NameLookup::Unique(candidate) => vec![candidate.declaration()],
+            NameLookup::Overloaded(overloads) => overloads
+                .candidates()
+                .iter()
+                .map(|candidate| candidate.declaration())
+                .collect(),
+        }
+    }
+
+    fn declaration_can_denote_type(
+        &self,
+        declaration: DeclRef,
+        parameters: &[GenericParameterSignature],
+    ) -> bool {
+        match self
+            .declarations
+            .content(declaration.content())
+            .expect("lookup candidates resolve in the declaration inventory")
+            .kind()
+        {
+            DeclContentKind::BuiltinType(_) | DeclContentKind::Alias(_) => true,
+            DeclContentKind::GenericParameter(_) => parameters.iter().any(|parameter| {
+                parameter.declaration().content() == declaration.content()
+                    && parameter.type_term().is_some()
+            }),
+            DeclContentKind::Function(_)
+            | DeclContentKind::Generic(_)
+            | DeclContentKind::FunctionParameter(_)
+            | DeclContentKind::Protocol(_)
+            | DeclContentKind::FunctionRequirement(_)
+            | DeclContentKind::FunctionRequirementParameter(_)
+            | DeclContentKind::Implementation(_) => false,
+        }
+    }
+
+    fn check_generic_where_clause(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        where_clause: &WhereClauseSyntax,
+        environment: GenericWhereEnvironment<'_>,
+        requirements: &mut Vec<GenericConformanceRequirement>,
+    ) -> bool {
+        let GenericWhereEnvironment {
+            generic_declaration,
+            scope,
+            parameters,
+            available_requirements,
+        } = environment;
+        let mut valid = true;
+        for constraint in where_clause.constraints() {
+            let WhereConstraintSyntax::Conformance(constraint) = constraint;
+            let environment = FunctionBodyEnvironment {
+                body_scope: scope,
+                generic_parameters: parameters,
+                generic_requirements: available_requirements,
+                function_parameters: &[],
+            };
+            let Some(subject) = self.pre_check_compile_time_argument(
+                inference_root,
+                constraint.subject(),
+                &environment,
+            ) else {
+                valid = false;
+                continue;
+            };
+            let Some(proposition) = self.check_generic_conformance_proposition(
+                inference_root,
+                subject,
+                constraint.interface_expression(),
+                scope,
+                parameters,
+            ) else {
+                valid = false;
+                continue;
+            };
+            if let Some(previous) = requirements
+                .iter()
+                .find(|requirement| requirement.proposition() == proposition)
+            {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "duplicate generic conformance requirement",
+                        Label::new(constraint.span(), "this proposition is already required"),
+                    )
+                    .with_secondary_label(Label::new(
+                        previous.source_span(),
+                        "the first equivalent requirement is written here",
+                    )),
+                );
+                valid = false;
+                continue;
+            }
+            requirements.push(GenericConformanceRequirement::new(
+                GenericConformanceRequirementRef::new(generic_declaration, requirements.len()),
+                proposition,
+                constraint.span(),
+            ));
+        }
+        valid
     }
 
     fn check_generic_callable_signature(
@@ -2584,7 +3054,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                 RigidGenericEnvironment::from_parameters(signature.parameters())
             }
         };
-        let visible = ambient.extend(generic_signature.parameters());
+        let visible = ambient.extend(
+            generic_signature.parameters(),
+            generic_signature.requirements(),
+        );
         let contextual_this_type = match indexed.placement {
             IndexedFunctionPlacement::Module(_) => None,
             IndexedFunctionPlacement::Implementation(implementation) => {
@@ -2765,22 +3238,10 @@ impl<'syntax> SemanticChecker<'syntax> {
         } else {
             self.types.unit()
         };
-        let poisoned = if let Some(where_clause) = signature.where_clause() {
-            self.emit_inference_diagnostic(
-                inference_root,
-                Diagnostic::new(
-                    Severity::Error,
-                    "callable `where` constraints are not checked yet",
-                    Label::new(
-                        where_clause.span(),
-                        "constraint evidence cannot yet be represented in callable signatures",
-                    ),
-                ),
-            );
-            true
-        } else {
-            false
-        };
+        // A module-level generic owns its trailing constraints in the outer
+        // `GenericSignature`; callable checking therefore has no independent
+        // constraint payload to elaborate here.
+        let poisoned = false;
 
         CallableSignature {
             parameter_types,
@@ -2901,7 +3362,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             let same_name = prior_functions.entry(name.to_owned()).or_default();
 
             if let Some((_, previous_span)) = same_name.iter().find(|(previous_signature, _)| {
-                previous_signature.equivalent_to(&signature, &self.types)
+                previous_signature.equivalent_to(&signature, &self.types, &self.protocols)
             }) {
                 self.emit_inference_diagnostic(
                     inference_root,
@@ -3226,36 +3687,46 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .to_vec()
             }
         };
-        let (declaration, signature, generic_parameters, signature_contains_error) =
-            if let Some(generic_content) = indexed.generic_content {
-                let outer_declaration = self.declarations.reference_to_content(generic_content);
-                let generic_signature =
-                    self.query_generic_signature(Some(inference_root), outer_declaration);
-                let declaration = generic_signature.inner_declaration();
-                let signature = self.query_callable_signature(Some(inference_root), declaration);
-                let signature_contains_error =
-                    generic_signature.contains_error() || signature.contains_error();
+        let outer_generic_requirements = Vec::new();
+        let (
+            declaration,
+            signature,
+            generic_parameters,
+            generic_requirements,
+            signature_contains_error,
+        ) = if let Some(generic_content) = indexed.generic_content {
+            let outer_declaration = self.declarations.reference_to_content(generic_content);
+            let generic_signature =
+                self.query_generic_signature(Some(inference_root), outer_declaration);
+            let declaration = generic_signature.inner_declaration();
+            let signature = self.query_callable_signature(Some(inference_root), declaration);
+            let signature_contains_error =
+                generic_signature.contains_error() || signature.contains_error();
 
-                let mut complete_parameters = outer_generic_parameters;
-                complete_parameters.extend(generic_signature.parameters.iter().copied());
-                (
-                    declaration,
-                    signature,
-                    complete_parameters,
-                    signature_contains_error,
-                )
-            } else {
-                let declaration = self.declarations.reference_to_content(content);
-                let signature = self.query_callable_signature(Some(inference_root), declaration);
-                let signature_contains_error = signature.contains_error();
+            let mut complete_parameters = outer_generic_parameters;
+            complete_parameters.extend(generic_signature.parameters.iter().copied());
+            let mut complete_requirements = outer_generic_requirements;
+            complete_requirements.extend(generic_signature.requirements.iter().cloned());
+            (
+                declaration,
+                signature,
+                complete_parameters,
+                complete_requirements,
+                signature_contains_error,
+            )
+        } else {
+            let declaration = self.declarations.reference_to_content(content);
+            let signature = self.query_callable_signature(Some(inference_root), declaration);
+            let signature_contains_error = signature.contains_error();
 
-                (
-                    declaration,
-                    signature,
-                    outer_generic_parameters,
-                    signature_contains_error,
-                )
-            };
+            (
+                declaration,
+                signature,
+                outer_generic_parameters,
+                outer_generic_requirements,
+                signature_contains_error,
+            )
+        };
 
         if redeclarations.is_duplicate(indexed.exposed_content) {
             return None;
@@ -3272,6 +3743,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             declaration,
             signature,
             &generic_parameters,
+            &generic_requirements,
         );
 
         if signature_contains_error {
@@ -3288,6 +3760,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         declaration: DeclRef,
         signature: CallableSignature,
         generic_parameters: &[GenericParameterSignature],
+        generic_requirements: &[GenericConformanceRequirement],
     ) -> Option<HIRFunction> {
         let function = indexed.syntax;
         let function_content = self
@@ -3330,6 +3803,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let environment = FunctionBodyEnvironment {
             body_scope: function_kind.body_scope(),
             generic_parameters,
+            generic_requirements,
             function_parameters: &parameters,
         };
         let body = self.check_block(
@@ -4111,7 +4585,14 @@ impl<'syntax> SemanticChecker<'syntax> {
                         candidates,
                     );
                     return PrecheckedExpression::Deferred(DeferredExpression::Call(Box::new(
-                        DeferredCall::new(expression.span(), callee, None, arguments),
+                        DeferredCall::new(
+                            expression.span(),
+                            callee,
+                            None,
+                            arguments,
+                            ConformanceVisibilityContext::new(environment.body_scope),
+                            environment.generic_requirements.to_vec(),
+                        ),
                     )));
                 }
 
@@ -4148,7 +4629,14 @@ impl<'syntax> SemanticChecker<'syntax> {
                             [candidate],
                         );
                         return PrecheckedExpression::Deferred(DeferredExpression::Call(Box::new(
-                            DeferredCall::new(expression.span(), callee, None, arguments),
+                            DeferredCall::new(
+                                expression.span(),
+                                callee,
+                                None,
+                                arguments,
+                                ConformanceVisibilityContext::new(environment.body_scope),
+                                environment.generic_requirements.to_vec(),
+                            ),
                         )));
                     }
                 }
@@ -4172,18 +4660,52 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
             ExpressionSyntax::GenericApplication(application) => {
                 if let ExpressionSyntax::Identifier(base) = application.base() {
-                    if let NameLookup::Overloaded(overloads) = self
+                    match self
                         .declarations
                         .lookup(environment.body_scope, base.name().text())
                     {
-                        return self.precheck_overloaded_explicit_generic_call(
-                            inference_root,
-                            expression,
-                            application,
-                            base,
-                            &overloads,
-                            environment,
-                        );
+                        NameLookup::Overloaded(overloads) => {
+                            let Some(candidates) =
+                                self.validated_overload_candidates(inference_root, &overloads)
+                            else {
+                                return PrecheckedExpression::Checked(HIRExpression::Error(
+                                    HIRErrorExpression::new(expression.span(), self.types.error()),
+                                ));
+                            };
+                            return self.precheck_explicit_generic_call(
+                                inference_root,
+                                expression,
+                                application,
+                                base,
+                                candidates,
+                                environment,
+                            );
+                        }
+                        NameLookup::Unique(candidate) => {
+                            let is_generic_function = self
+                                .declarations
+                                .content(candidate.declaration().content())
+                                .and_then(|content| match content.kind() {
+                                    DeclContentKind::Generic(generic) => {
+                                        self.declarations.content(generic.inner_content())
+                                    }
+                                    _ => None,
+                                })
+                                .is_some_and(|inner| {
+                                    matches!(inner.kind(), DeclContentKind::Function(_))
+                                });
+                            if is_generic_function {
+                                return self.precheck_explicit_generic_call(
+                                    inference_root,
+                                    expression,
+                                    application,
+                                    base,
+                                    Box::new([candidate]),
+                                    environment,
+                                );
+                            }
+                        }
+                        NameLookup::NotFound => {}
                     }
                 }
                 let Some(resolved) = self.resolve_unique_explicit_generic_callee(
@@ -4242,14 +4764,15 @@ impl<'syntax> SemanticChecker<'syntax> {
             })
             .collect();
 
-        PrecheckedExpression::Checked(HIRExpression::Call(HIRCallExpression {
+        PrecheckedExpression::Checked(HIRExpression::Call(Box::new(HIRCallExpression {
             span: expression.span(),
             callee_name,
             callee_span,
             callee,
             arguments,
+            evidence_arguments: Vec::new(),
             checked_type: signature.return_type,
-        }))
+        })))
     }
 
     /// Preserves one overloaded explicit application for transactional selection.
@@ -4258,25 +4781,26 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// candidate telescope, so it happens once here. Telescope validation and
     /// specialization identity remain deferred with the runtime call: candidate
     /// checking can discard every non-winner without interning an environment.
-    fn precheck_overloaded_explicit_generic_call(
+    fn precheck_explicit_generic_call(
         &mut self,
         inference_root: &ActiveInferenceRoot,
         call: &CallExpressionSyntax,
         application: &GenericApplicationExpressionSyntax,
         base: &IdentifierExpressionSyntax,
-        overloads: &OverloadSet,
+        candidates: Box<[LookupCandidate]>,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
-        let Some(candidates) = self.validated_overload_candidates(inference_root, overloads) else {
-            return PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
-                call.span(),
-                self.types.error(),
-            )));
-        };
         let mut generic_arguments = Vec::with_capacity(application.arguments().len());
         let mut generic_argument_spans = Vec::with_capacity(application.arguments().len());
+        let mut generic_argument_names = Vec::with_capacity(application.arguments().len());
         for argument in application.arguments() {
             generic_argument_spans.push(argument.span());
+            generic_argument_names.push(match argument {
+                ExpressionSyntax::Identifier(identifier) => {
+                    Some(identifier.name().text().to_owned())
+                }
+                _ => None,
+            });
             let Some(argument) =
                 self.pre_check_compile_time_argument(inference_root, argument, environment)
             else {
@@ -4286,10 +4810,18 @@ impl<'syntax> SemanticChecker<'syntax> {
             };
             generic_arguments.push(argument);
         }
+        let argument_clause_span = Span::new(
+            application.left_angle().span().source_id(),
+            application.left_angle().span().start(),
+            application.right_angle().span().end(),
+        )
+        .expect("one generic argument clause should form a valid source span");
         let explicit_generic_arguments = DeferredExplicitGenericArguments::new(
             application.span(),
+            argument_clause_span,
             generic_arguments,
             generic_argument_spans,
+            generic_argument_names,
         );
         let arguments = call
             .arguments()
@@ -4303,6 +4835,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             callee,
             Some(explicit_generic_arguments),
             arguments,
+            ConformanceVisibilityContext::new(environment.body_scope),
+            environment.generic_requirements.to_vec(),
         ))))
     }
 
@@ -4722,6 +5256,11 @@ impl<'syntax> SemanticChecker<'syntax> {
             | GenericSpecializationError::NotGeneric { .. }
             | GenericSpecializationError::MissingGenericSignature { .. }
             | GenericSpecializationError::WrongArgumentCount { .. }
+            | GenericSpecializationError::WrongEvidenceCount { .. }
+            | GenericSpecializationError::InvalidRequirementProposition { .. }
+            | GenericSpecializationError::RequirementNormalization { .. }
+            | GenericSpecializationError::InvalidConformanceEvidence { .. }
+            | GenericSpecializationError::MismatchedConformanceEvidence { .. }
             | GenericSpecializationError::EnvironmentNormalization { .. }
             | GenericSpecializationError::InvalidSpecializationEnvironment { .. } => None,
         };
@@ -4759,7 +5298,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                     argument_index + 1
                 ),
                 Label::new(
-                    argument.expect("overflow errors identify an argument").span(),
+                    argument
+                        .expect("overflow errors identify an argument")
+                        .span(),
                     "this addition is outside the range of `Int32`",
                 ),
             ),
@@ -4788,7 +5329,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                         argument_index + 1
                     ),
                     Label::new(
-                        argument.expect("type mismatch errors identify an argument").span(),
+                        argument
+                            .expect("type mismatch errors identify an argument")
+                            .span(),
                         format!("this argument does not satisfy `{parameter_name}: {expected}`"),
                     ),
                 )
@@ -4980,7 +5523,16 @@ impl<'program> HIRTreeDumper<'program> {
             .collect::<Vec<_>>()
             .join(", ");
         self.line(format_args!("generic {}<{parameters}>", generic.name()));
-        self.indented(|dumper| dumper.dump_declaration(generic.inner_declaration()));
+        self.indented(|dumper| {
+            for requirement in generic.requirements() {
+                dumper.line(format_args!(
+                    "requirement #{}: proposition #{}",
+                    requirement.reference().ordinal(),
+                    requirement.proposition().index(),
+                ));
+            }
+            dumper.dump_declaration(generic.inner_declaration());
+        });
     }
 
     fn dump_function(&mut self, function: &HIRFunction) {
@@ -5069,8 +5621,9 @@ impl<'program> HIRTreeDumper<'program> {
             )),
             HIRExpression::Call(expression) => {
                 let callee = self.format_call_callee(expression);
+                let evidence = self.format_call_evidence(expression.evidence_arguments());
                 self.line(format_args!(
-                    "call {callee} : {}",
+                    "call {callee}{evidence} : {}",
                     format_diagnostic_display(&self.types.display(expression.checked_type()))
                 ));
                 self.indented(|dumper| {
@@ -5129,6 +5682,35 @@ impl<'program> HIRTreeDumper<'program> {
             .join(", ");
 
         format!("{}<{arguments}>", expression.callee_name())
+    }
+
+    /// Formats the implicit proof arguments carried beside a checked call.
+    ///
+    /// Evidence is not source syntax, but it contributes to specialization
+    /// identity and affects later lowering. The dump therefore names each
+    /// proof by its stable semantic identity instead of making a constrained
+    /// call appear indistinguishable from an evidence-free one.
+    fn format_call_evidence(&self, evidence: &[ConformanceEvidence]) -> String {
+        if evidence.is_empty() {
+            return String::new();
+        }
+
+        let evidence = evidence
+            .iter()
+            .map(|evidence| match evidence {
+                ConformanceEvidence::Abstract(requirement) => format!(
+                    "abstract generic-content#{}.requirement#{}",
+                    requirement.generic().content().index(),
+                    requirement.ordinal(),
+                ),
+                ConformanceEvidence::Concrete(witness) => {
+                    format!("concrete witness#{}", witness.index())
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        format!(" [evidence: {evidence}]")
     }
 
     fn format_compile_time_normal_form(&self, normal: &CompileTimeNormalForm) -> String {
@@ -5221,6 +5803,7 @@ mod tests {
         FunctionBodyEnvironment {
             body_scope,
             generic_parameters: &[],
+            generic_requirements: &[],
             function_parameters: &[],
         }
     }
@@ -5538,14 +6121,15 @@ mod tests {
         let callee = checker
             .declarations
             .reference_to_content(indexed.function_content);
-        let expression = HIRExpression::Call(HIRCallExpression {
+        let expression = HIRExpression::Call(Box::new(HIRCallExpression {
             span: indexed.syntax.span(),
             callee_name: indexed.syntax.name().text().to_owned(),
             callee_span: indexed.syntax.name().span(),
             callee,
             arguments: Vec::new(),
+            evidence_arguments: Vec::new(),
             checked_type: checker.types.error(),
-        });
+        }));
 
         assert!(expression.contains_error());
     }

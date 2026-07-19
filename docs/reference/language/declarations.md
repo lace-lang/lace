@@ -1142,6 +1142,14 @@ satisfies the parameter annotations and declared constraints. A generic
 definition cannot rely on facts that hold only for one particular
 specialization.
 
+The semantic signature keeps each parameter's declared type separate from an
+ordered list of requirements. In particular, the declared type of `T` in
+`<T: Printable>` is `Type`; the corresponding `Printable for T` proposition is
+a separate requirement. While checking the generic body, each requirement
+supplies an abstract conformance witness. The body is checked once against
+those rigid parameters and abstract witnesses rather than being re-checked for
+each application.
+
 ### Where Clauses
 
 A declaration with generic parameters may use a `where` clause to impose
@@ -1173,6 +1181,22 @@ The following forms of constraint are anticipated:
 * **Same-type constraints** require that two types be identical: `T == U` or `T.Element == Int`.
 
 The full set of supported constraint forms is still being refined.
+
+Every generic application must supply one implicit conformance witness for
+each requirement, in declaration order. If the application occurs in a
+generic body that already assumes the same normalized proposition, that
+abstract witness is forwarded. Otherwise the compiler searches the conformance
+templates visible from the application. No applicable template is a missing
+conformance error; multiple applicable templates are an ambiguity error.
+Source order and lexical distance do not choose between otherwise applicable
+templates.
+
+Implicit witnesses are part of the semantic specialization even though they
+are not written inside the source argument list. Two applications have the
+same specialization identity only when both their explicit compile-time
+arguments and their implicit evidence arguments are identical. Checked calls
+retain those evidence arguments so later lowering consumes the conformance
+that semantic checking selected instead of repeating conformance search.
 
 Types as Namespaces
 -------------------
