@@ -332,6 +332,10 @@ fn redeclaration_validation_depends_on_same_scope_signatures_in_indexing_order()
         validation_record.fact(),
         SemanticFact::RedeclarationValidation(_)
     ));
+    let SemanticFact::RedeclarationValidation(validation) = validation_record.fact() else {
+        unreachable!("the fact kind was checked above")
+    };
+    assert!(validation.duplicate_contents().is_empty());
 }
 
 fn unique_declaration_named(program: &CheckedProgram, name: &str) -> DeclRef {

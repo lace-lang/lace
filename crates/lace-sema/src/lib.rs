@@ -163,9 +163,9 @@ pub fn check_module_with_scraps(
 /// [`check_modules_with_prelude_and_scraps`] for ordinary language compilation.
 ///
 /// Declarations are indexed across all supplied module chunks and declaration
-/// scrap definitions before any body is checked.  Same-name declarations form
-/// structured candidate sets; canonical same-signature redeclarations are
-/// diagnosed after their signatures are known.
+/// scrap definitions before any body is checked. Same-name functions form
+/// structured candidate sets; other same-name groups and canonical
+/// same-signature function redeclarations are diagnosed before bodies.
 pub fn check_modules_with_scraps(
     modules: &[ModuleSyntaxInput<'_>],
     declaration_scrap_references: &[ParsedDeclarationScrapReference],
@@ -1727,6 +1727,28 @@ impl CallableSignature {
     }
 }
 
+/// Result of interpreting one raw same-name bucket as an overload set.
+///
+/// Validation can be temporarily deferred while the containing namespace fact
+/// is computing callable signatures. Consumers that require one declaration
+/// retain their diagnostic in that fact until duplicate-signature validation
+/// decides whether the use has independent meaning.
+enum OverloadCandidateValidation {
+    Valid(Box<[LookupCandidate]>),
+    Invalid,
+    Deferred,
+}
+
+struct DeferredOverloadDiagnostic {
+    candidate_contents: Box<[DeclContentID]>,
+    diagnostic: Diagnostic,
+}
+
+struct ActiveRedeclarationValidation {
+    scope: ScopeID,
+    deferred_overload_diagnostics: Vec<DeferredOverloadDiagnostic>,
+}
+
 struct SemanticChecker<'syntax> {
     types: TypeStore,
     solver: solver::Solver,
@@ -1753,6 +1775,13 @@ struct SemanticChecker<'syntax> {
     /// any speculative candidate returns, so re-entry is detected without
     /// leaking candidate-local state into a later probe.
     implicit_conversion_search: ImplicitConversionSearchSession,
+    /// Namespace facts whose callable signatures are currently being computed.
+    ///
+    /// A signature may itself mention a same-name function bucket. Such a use
+    /// cannot demand the containing validation fact recursively, so its
+    /// diagnostic waits here until that fact has classified canonical
+    /// duplicate signatures.
+    active_redeclaration_validations: Vec<ActiveRedeclarationValidation>,
     /// Conversion templates whose direct requirement body is being checked.
     ///
     /// Shape-only templates intentionally precede bodies. This stack prevents
@@ -1855,6 +1884,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             compiler_prelude_roles: None,
             implicit_conversion_graphs: HashMap::new(),
             implicit_conversion_search: ImplicitConversionSearchSession::new(),
+            active_redeclaration_validations: Vec::new(),
             active_implicit_conversion_providers: Vec::new(),
             indexed_aliases: Vec::new(),
             indexed_functions: Vec::new(),
@@ -1914,8 +1944,32 @@ impl<'syntax> SemanticChecker<'syntax> {
             );
         }
 
+        // Namespace validity precedes every declaration-specific root. The
+        // validation query may demand canonical function signatures, which in
+        // turn may evaluate the aliases used by those signatures, but a
+        // structural alias or mixed-kind collision itself never needs either
+        // declaration's meaning.
+        let mut namespace_scopes = Vec::new();
+        if prelude.is_some() {
+            namespace_scopes.push(self.declarations.prelude_scope());
+        }
+        namespace_scopes.push(self.declarations.module_scope());
+        for implementation in &self.indexed_implementations {
+            if !namespace_scopes.contains(&implementation.member_scope) {
+                namespace_scopes.push(implementation.member_scope);
+            }
+        }
+        let mut redeclaration_validations = HashMap::new();
+        for scope in namespace_scopes {
+            let validation = self.query_redeclaration_validation(None, scope);
+            redeclaration_validations.insert(scope, validation);
+        }
+
         for alias_index in 0..self.indexed_aliases.len() {
             let indexed_alias = self.indexed_aliases[alias_index];
+            if self.redeclaration_is_invalid(&redeclaration_validations, indexed_alias.content) {
+                continue;
+            }
             if indexed_alias.implementation.is_some() {
                 self.emit_diagnostic(Diagnostic::new(
                     Severity::Error,
@@ -1935,13 +1989,17 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
 
         for interface_index in 0..self.indexed_interfaces.len() {
-            let constructor = self.indexed_interfaces[interface_index].constructor;
+            let indexed_interface = &self.indexed_interfaces[interface_index];
+            if self.redeclaration_is_invalid(
+                &redeclaration_validations,
+                indexed_interface.generic_content,
+            ) {
+                continue;
+            }
+            let constructor = indexed_interface.constructor;
             self.query_protocol_signature(None, constructor);
         }
 
-        if prelude.is_some() {
-            self.query_redeclaration_validation(None, self.declarations.prelude_scope());
-        }
         let prelude_roles = prelude
             .and_then(|prelude| self.validate_compiler_prelude_roles(prelude.module().span()));
         self.compiler_prelude_roles = prelude_roles;
@@ -1990,10 +2048,14 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
         }
 
-        self.query_redeclaration_validation(None, self.declarations.module_scope());
-
         for function_index in 0..self.indexed_functions.len() {
             let indexed_function = self.indexed_functions[function_index];
+            if self.redeclaration_is_invalid(
+                &redeclaration_validations,
+                indexed_function.exposed_content,
+            ) {
+                continue;
+            }
             let generic_signature = indexed_function.generic_content.map(|generic_content| {
                 let declaration = self.declarations.reference_to_content(generic_content);
                 self.query_generic_signature(None, declaration)
@@ -2037,6 +2099,23 @@ impl<'syntax> SemanticChecker<'syntax> {
         };
 
         self.finish(checked_prelude, hir_modules)
+    }
+
+    /// Tests one declaration against its precomputed namespace fact.
+    fn redeclaration_is_invalid(
+        &self,
+        validations: &HashMap<ScopeID, RedeclarationValidation>,
+        content: DeclContentID,
+    ) -> bool {
+        let scope = self
+            .declarations
+            .binding_for_content(content)
+            .expect("indexed top-level content retains its binding")
+            .containing_scope();
+        validations
+            .get(&scope)
+            .expect("every declaration root belongs to a prevalidated namespace")
+            .is_duplicate(content)
     }
 
     /// Reifies an already-checked generic signature around its one inner body.
@@ -2544,9 +2623,10 @@ impl<'syntax> SemanticChecker<'syntax> {
 
                 return CompileTimeTerm::error(self.types.type_classifier());
             }
-            NameLookup::Overloaded(_) => {
-                self.emit_inference_diagnostic(
+            NameLookup::Overloaded(overloads) => {
+                self.report_overload_use_diagnostic(
                     inference_root,
+                    &overloads,
                     Diagnostic::new(
                         Severity::Error,
                         format!("ambiguous name `{name}` in alias value"),
@@ -3286,7 +3366,29 @@ impl<'syntax> SemanticChecker<'syntax> {
                 );
             }
         };
-        let candidates = self.lookup_declarations(environment.annotation_scope, base.name().text());
+        let candidates = match self
+            .declarations
+            .lookup(environment.annotation_scope, base.name().text())
+        {
+            NameLookup::NotFound => Vec::new(),
+            NameLookup::Unique(candidate) => vec![candidate.declaration()],
+            NameLookup::Overloaded(overloads) => {
+                match self.validated_overload_candidates(inference_root, &overloads) {
+                    OverloadCandidateValidation::Invalid => {
+                        return GenericParameterAnnotationClassification::Poisoned;
+                    }
+                    OverloadCandidateValidation::Valid(candidates) => candidates
+                        .iter()
+                        .map(|candidate| candidate.declaration())
+                        .collect(),
+                    OverloadCandidateValidation::Deferred => overloads
+                        .candidates()
+                        .iter()
+                        .map(|candidate| candidate.declaration())
+                        .collect(),
+                }
+            }
+        };
         let interface_count = candidates
             .iter()
             .filter(|declaration| {
@@ -3331,18 +3433,6 @@ impl<'syntax> SemanticChecker<'syntax> {
                 );
                 GenericParameterAnnotationClassification::Poisoned
             }
-        }
-    }
-
-    fn lookup_declarations(&self, scope: ScopeID, name: &str) -> Vec<DeclRef> {
-        match self.declarations.lookup(scope, name) {
-            NameLookup::NotFound => Vec::new(),
-            NameLookup::Unique(candidate) => vec![candidate.declaration()],
-            NameLookup::Overloaded(overloads) => overloads
-                .candidates()
-                .iter()
-                .map(|candidate| candidate.declaration())
-                .collect(),
         }
     }
 
@@ -3867,7 +3957,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         )
     }
 
-    /// Validates exact callable redeclarations after demanding their signatures.
+    /// Validates one declaration namespace and its exact function overloads.
     fn query_redeclaration_validation(
         &mut self,
         parent_root: Option<&ActiveInferenceRoot>,
@@ -3893,7 +3983,27 @@ impl<'syntax> SemanticChecker<'syntax> {
                         InferenceRootBoundary::Synthetic,
                     )
                     .expect("a cold redeclaration query begins one scope-aggregate root");
+                self.active_redeclaration_validations
+                    .push(ActiveRedeclarationValidation {
+                        scope,
+                        deferred_overload_diagnostics: Vec::new(),
+                    });
                 let validation = self.compute_redeclaration_validation(&root, scope);
+                let active = self
+                    .active_redeclaration_validations
+                    .pop()
+                    .expect("a namespace validation should retain its active frame");
+                debug_assert_eq!(active.scope, scope);
+                for deferred in active.deferred_overload_diagnostics {
+                    if deferred
+                        .candidate_contents
+                        .iter()
+                        .any(|content| validation.is_duplicate(*content))
+                    {
+                        continue;
+                    }
+                    self.emit_inference_diagnostic(&root, deferred.diagnostic);
+                }
                 let validation = self.finish_declaration_inference(root, query_span, validation);
                 self.semantic_database.finish(
                     query,
@@ -3916,48 +4026,74 @@ impl<'syntax> SemanticChecker<'syntax> {
         inference_root: &ActiveInferenceRoot,
         scope: ScopeID,
     ) -> RedeclarationValidation {
+        let declarations = self
+            .declarations
+            .named_bindings_in_scope(scope)
+            .map(|(binding_id, binding)| {
+                let name = binding
+                    .name()
+                    .text()
+                    .expect("the scope iterator returns named bindings")
+                    .to_owned();
+                let name_span = binding
+                    .name()
+                    .written_span()
+                    .or_else(|| self.declarations.diagnostic_span_for_binding(binding_id))
+                    .expect("source declaration validation retains a diagnostic anchor");
+                let function = self
+                    .indexed_functions
+                    .iter()
+                    .copied()
+                    .find(|function| function.binding == binding_id);
+
+                (name, name_span, binding.outermost_content(), function)
+            })
+            .collect::<Vec<_>>();
+        let mut group_shapes = HashMap::<String, (usize, bool)>::new();
+        for (name, _, _, function) in &declarations {
+            let shape = group_shapes.entry(name.clone()).or_insert((0, true));
+            shape.0 += 1;
+            shape.1 &= function.is_some();
+        }
+        let structurally_invalid_names = group_shapes
+            .into_iter()
+            .filter_map(|(name, (count, all_functions))| {
+                (count > 1 && !all_functions).then_some(name)
+            })
+            .collect::<HashSet<_>>();
+        let mut first_structural_declarations = HashMap::<String, Span>::new();
         let mut prior_functions = HashMap::<String, Vec<(DeclarationSignature, Span)>>::new();
         let mut duplicate_contents = Vec::new();
 
-        for function_index in 0..self.indexed_functions.len() {
-            let function = self.indexed_functions[function_index];
-            let content = self
-                .declarations
-                .content(function.exposed_content)
-                .expect("indexed function content should remain in the declaration inventory");
-            let binding = self
-                .declarations
-                .binding(function.binding)
-                .expect("indexed function content should retain its logical binding");
-            assert_eq!(content.binding(), function.binding);
-
-            if binding.containing_scope() != scope {
+        for (name, name_span, content, function) in declarations {
+            if structurally_invalid_names.contains(&name) {
+                duplicate_contents.push(content);
+                if let Some(first_span) = first_structural_declarations.get(&name) {
+                    self.emit_inference_diagnostic(
+                        inference_root,
+                        Diagnostic::new(
+                            Severity::Error,
+                            format!("duplicate declaration `{name}`"),
+                            Label::new(name_span, "this name is already declared in this scope"),
+                        )
+                        .with_secondary_label(Label::new(*first_span, "first declared here")),
+                    );
+                } else {
+                    first_structural_declarations.insert(name, name_span);
+                }
                 continue;
             }
 
-            let declaration = self
-                .declarations
-                .reference_to_content(function.exposed_content);
-            let signature = if function.generic_content.is_some() {
-                let generic = self.query_generic_signature(Some(inference_root), declaration);
-                let callable = self
-                    .query_callable_signature(Some(inference_root), generic.inner_declaration());
-                DeclarationSignature::Generic { generic, callable }
-            } else {
-                let function_declaration = self
-                    .declarations
-                    .reference_to_content(function.function_content);
-                DeclarationSignature::Ordinary(
-                    self.query_callable_signature(Some(inference_root), function_declaration),
-                )
+            let Some(function) = function else {
+                continue;
             };
+            let signature = self.query_declaration_signature(inference_root, function);
 
             if signature.contains_error() {
                 continue;
             }
 
-            let name = function.syntax.name().text();
-            let same_name = prior_functions.entry(name.to_owned()).or_default();
+            let same_name = prior_functions.entry(name.clone()).or_default();
 
             if let Some((_, previous_span)) = same_name.iter().find(|(previous_signature, _)| {
                 previous_signature.equivalent_to(&signature, &self.types, &self.protocols)
@@ -3968,19 +4104,43 @@ impl<'syntax> SemanticChecker<'syntax> {
                         Severity::Error,
                         format!("duplicate declaration `{name}`"),
                         Label::new(
-                            function.syntax.name().span(),
+                            name_span,
                             "callable signature is already declared in this scope",
                         ),
                     )
                     .with_secondary_label(Label::new(*previous_span, "first declared here")),
                 );
-                duplicate_contents.push(function.exposed_content);
+                duplicate_contents.push(content);
             } else {
-                same_name.push((signature, function.syntax.name().span()));
+                same_name.push((signature, name_span));
             }
         }
 
         RedeclarationValidation::new(duplicate_contents)
+    }
+
+    /// Demands the canonical overload signature for one indexed function.
+    fn query_declaration_signature(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        function: IndexedFunction<'syntax>,
+    ) -> DeclarationSignature {
+        let declaration = self
+            .declarations
+            .reference_to_content(function.exposed_content);
+        if function.generic_content.is_some() {
+            let generic = self.query_generic_signature(Some(inference_root), declaration);
+            let callable =
+                self.query_callable_signature(Some(inference_root), generic.inner_declaration());
+            DeclarationSignature::Generic { generic, callable }
+        } else {
+            let function_declaration = self
+                .declarations
+                .reference_to_content(function.function_content);
+            DeclarationSignature::Ordinary(
+                self.query_callable_signature(Some(inference_root), function_declaration),
+            )
+        }
     }
 
     fn recover_callable_signature_cycle(
@@ -4488,75 +4648,106 @@ impl<'syntax> SemanticChecker<'syntax> {
     ) -> CheckedTypeTerm {
         let type_name = identifier.name().text();
 
-        if let NameLookup::Unique(candidate) = self.declarations.lookup(starting_scope, type_name) {
-            let declaration = candidate.declaration();
-            let content_kind = self
-                .declarations
-                .content(declaration.content())
-                .expect("lookup candidates should refer to indexed declaration content")
-                .kind()
-                .clone();
-
-            match content_kind {
-                DeclContentKind::BuiltinType(builtin_type) => return builtin_type.checked_type(),
-                DeclContentKind::Alias(_) => {
-                    let value = self.query_alias_value(Some(inference_root), declaration);
-
-                    if let Ok(checked_type) = self.types.project_type_term(value) {
-                        return checked_type;
-                    }
-                    if value.contains_error() {
-                        return self.types.error();
-                    }
-                }
-                DeclContentKind::GenericParameter(_) => {
-                    let parameter = generic_parameters
-                        .iter()
-                        .find(|parameter| parameter.declaration.content() == declaration.content())
-                        .copied()
-                        .expect("a parameter visible in a telescope scope must already be checked");
-                    if parameter.declared_type.contains_error() {
-                        return self.types.error();
-                    }
-                    if let Some(type_term) = parameter.type_term {
-                        return type_term;
-                    }
-
-                    let binding = self
-                        .declarations
-                        .binding(parameter.binding)
-                        .expect("a checked generic parameter binding should resolve");
-                    let declared_type =
-                        format_diagnostic_display(&self.types.display(parameter.declared_type));
-                    let diagnostic = Diagnostic::new(
+        let declaration = match self.declarations.lookup(starting_scope, type_name) {
+            NameLookup::Unique(candidate) => candidate.declaration(),
+            NameLookup::Overloaded(overloads) => {
+                self.report_overload_use_diagnostic(
+                    inference_root,
+                    &overloads,
+                    Diagnostic::new(
                         Severity::Error,
-                        format!("generic parameter `{type_name}` does not denote a type"),
+                        format!("ambiguous type `{type_name}`"),
                         Label::new(
                             identifier.span(),
-                            format!("this parameter denotes a value of type `{declared_type}`"),
+                            "more than one valid declaration has this name in the current scope",
                         ),
-                    );
-                    let diagnostic = if let Some(name_span) = binding.name().written_span() {
-                        diagnostic.with_secondary_label(Label::new(
-                            name_span,
-                            "the value parameter is declared here",
-                        ))
-                    } else {
-                        diagnostic
-                    };
-                    self.emit_inference_diagnostic(inference_root, diagnostic);
+                    ),
+                );
 
+                return self.types.error();
+            }
+            NameLookup::NotFound => {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!("unknown type `{type_name}`"),
+                        Label::new(
+                            identifier.span(),
+                            "this name does not resolve to a type in the current scope",
+                        ),
+                    ),
+                );
+
+                return self.types.error();
+            }
+        };
+        let content_kind = self
+            .declarations
+            .content(declaration.content())
+            .expect("lookup candidates should refer to indexed declaration content")
+            .kind()
+            .clone();
+
+        match content_kind {
+            DeclContentKind::BuiltinType(builtin_type) => return builtin_type.checked_type(),
+            DeclContentKind::Alias(_) => {
+                let value = self.query_alias_value(Some(inference_root), declaration);
+
+                if let Ok(checked_type) = self.types.project_type_term(value) {
+                    return checked_type;
+                }
+                if value.contains_error() {
                     return self.types.error();
                 }
-                DeclContentKind::Function(_)
-                | DeclContentKind::KernelIntrinsic(_)
-                | DeclContentKind::Generic(_)
-                | DeclContentKind::FunctionParameter(_)
-                | DeclContentKind::Protocol(_)
-                | DeclContentKind::FunctionRequirement(_)
-                | DeclContentKind::FunctionRequirementParameter(_)
-                | DeclContentKind::Implementation(_) => {}
             }
+            DeclContentKind::GenericParameter(_) => {
+                let parameter = generic_parameters
+                    .iter()
+                    .find(|parameter| parameter.declaration.content() == declaration.content())
+                    .copied()
+                    .expect("a parameter visible in a telescope scope must already be checked");
+                if parameter.declared_type.contains_error() {
+                    return self.types.error();
+                }
+                if let Some(type_term) = parameter.type_term {
+                    return type_term;
+                }
+
+                let binding = self
+                    .declarations
+                    .binding(parameter.binding)
+                    .expect("a checked generic parameter binding should resolve");
+                let declared_type =
+                    format_diagnostic_display(&self.types.display(parameter.declared_type));
+                let diagnostic = Diagnostic::new(
+                    Severity::Error,
+                    format!("generic parameter `{type_name}` does not denote a type"),
+                    Label::new(
+                        identifier.span(),
+                        format!("this parameter denotes a value of type `{declared_type}`"),
+                    ),
+                );
+                let diagnostic = if let Some(name_span) = binding.name().written_span() {
+                    diagnostic.with_secondary_label(Label::new(
+                        name_span,
+                        "the value parameter is declared here",
+                    ))
+                } else {
+                    diagnostic
+                };
+                self.emit_inference_diagnostic(inference_root, diagnostic);
+
+                return self.types.error();
+            }
+            DeclContentKind::Function(_)
+            | DeclContentKind::KernelIntrinsic(_)
+            | DeclContentKind::Generic(_)
+            | DeclContentKind::FunctionParameter(_)
+            | DeclContentKind::Protocol(_)
+            | DeclContentKind::FunctionRequirement(_)
+            | DeclContentKind::FunctionRequirementParameter(_)
+            | DeclContentKind::Implementation(_) => {}
         }
 
         self.emit_inference_diagnostic(
@@ -5074,7 +5265,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let declaration = match lookup {
             NameLookup::Unique(candidate) => candidate.declaration(),
             NameLookup::Overloaded(overloads) => {
-                let Some(candidates) =
+                let OverloadCandidateValidation::Valid(candidates) =
                     self.validated_overload_candidates(inference_root, &overloads)
                 else {
                     return PrecheckedExpression::Checked(HIRExpression::Error(
@@ -5137,24 +5328,29 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     /// Returns candidates only when their declaration set has independent meaning.
     ///
-    /// Duplicate parameters and duplicate callable signatures already own
-    /// diagnostics at their declarations. Bare references and calls both pass
-    /// through this gate so deferred overload meaning cannot add a use-site
-    /// ambiguity cascade to either error.
+    /// Duplicate parameters, structurally invalid declaration groups, and
+    /// duplicate callable signatures already own diagnostics at their
+    /// declarations. Every consumer of a raw same-name bucket passes through
+    /// this gate so contextual lookup cannot add a use-site cascade to those
+    /// errors. Only a validated function group has overload meaning.
     fn validated_overload_candidates(
         &mut self,
         inference_root: &ActiveInferenceRoot,
         overloads: &OverloadSet,
-    ) -> Option<Box<[LookupCandidate]>> {
-        if overloads.candidates().iter().all(|candidate| {
-            matches!(
-                self.declarations
-                    .content(candidate.declaration().content())
-                    .map(DeclContent::kind),
-                Some(DeclContentKind::FunctionParameter(_))
-            )
+    ) -> OverloadCandidateValidation {
+        if overloads.candidates().iter().any(|candidate| {
+            let binding = self
+                .declarations
+                .content(candidate.declaration().content())
+                .expect("a lookup candidate should resolve in the declaration index")
+                .binding();
+
+            !self
+                .indexed_functions
+                .iter()
+                .any(|function| function.binding == binding)
         }) {
-            return None;
+            return OverloadCandidateValidation::Invalid;
         }
         let contributing_scope = overloads
             .candidates()
@@ -5165,6 +5361,13 @@ impl<'syntax> SemanticChecker<'syntax> {
             .candidates()
             .iter()
             .all(|candidate| candidate.contributing_scope() == contributing_scope));
+        if self
+            .active_redeclaration_validations
+            .iter()
+            .any(|active| active.scope == contributing_scope)
+        {
+            return OverloadCandidateValidation::Deferred;
+        }
         let redeclarations =
             self.query_redeclaration_validation(Some(inference_root), contributing_scope);
         if overloads
@@ -5172,10 +5375,48 @@ impl<'syntax> SemanticChecker<'syntax> {
             .iter()
             .any(|candidate| redeclarations.is_duplicate(candidate.declaration().content()))
         {
-            return None;
+            return OverloadCandidateValidation::Invalid;
         }
 
-        Some(overloads.candidates().to_vec().into_boxed_slice())
+        OverloadCandidateValidation::Valid(overloads.candidates().to_vec().into_boxed_slice())
+    }
+
+    /// Emits one ambiguity only if its raw same-name bucket proves valid.
+    fn report_overload_use_diagnostic(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        overloads: &OverloadSet,
+        diagnostic: Diagnostic,
+    ) {
+        match self.validated_overload_candidates(inference_root, overloads) {
+            OverloadCandidateValidation::Valid(_) => {
+                self.emit_inference_diagnostic(inference_root, diagnostic);
+            }
+            OverloadCandidateValidation::Invalid => {}
+            OverloadCandidateValidation::Deferred => {
+                let contributing_scope = overloads
+                    .candidates()
+                    .first()
+                    .expect("an overload set contains at least two candidates")
+                    .contributing_scope();
+                let active = self
+                    .active_redeclaration_validations
+                    .iter_mut()
+                    .rev()
+                    .find(|active| active.scope == contributing_scope)
+                    .expect("deferred overload validation retains its active namespace frame");
+                active
+                    .deferred_overload_diagnostics
+                    .push(DeferredOverloadDiagnostic {
+                        candidate_contents: overloads
+                            .candidates()
+                            .iter()
+                            .map(|candidate| candidate.declaration().content())
+                            .collect(),
+                        diagnostic,
+                    });
+            }
+        }
     }
 
     fn precheck_call_expression(
@@ -5190,7 +5431,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .declarations
                     .lookup(environment.body_scope, callee_syntax.name().text())
                 {
-                    let Some(candidates) =
+                    let OverloadCandidateValidation::Valid(candidates) =
                         self.validated_overload_candidates(inference_root, &overloads)
                     else {
                         return PrecheckedExpression::Checked(HIRExpression::Error(
@@ -5291,7 +5532,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                         .lookup(environment.body_scope, base.name().text())
                     {
                         NameLookup::Overloaded(overloads) => {
-                            let Some(candidates) =
+                            let OverloadCandidateValidation::Valid(candidates) =
                                 self.validated_overload_candidates(inference_root, &overloads)
                             else {
                                 return PrecheckedExpression::Checked(HIRExpression::Error(
@@ -5689,9 +5930,10 @@ impl<'syntax> SemanticChecker<'syntax> {
 
                 return None;
             }
-            NameLookup::Overloaded(_) => {
-                self.emit_inference_diagnostic(
+            NameLookup::Overloaded(overloads) => {
+                self.report_overload_use_diagnostic(
                     inference_root,
+                    &overloads,
                     Diagnostic::new(
                         Severity::Error,
                         format!("ambiguous compile-time generic argument `{name}`"),
@@ -6664,6 +6906,63 @@ mod tests {
         assert_eq!(
             validation_record.diagnostics()[0].message(),
             "duplicate declaration `repeated`"
+        );
+    }
+
+    #[test]
+    fn structural_collisions_are_owned_by_the_memoized_namespace_fact() {
+        let module = parse_module(
+            "alias Shared = Int32\n\
+             func Shared() -> Int32 { return unknown }\n",
+        );
+        let mut checker = SemanticChecker::new(&[], &[]);
+        checker.index_declarations(0, 0, module.declarations());
+        let alias = checker.indexed_aliases[0].content;
+        let function = checker.indexed_functions[0];
+        let query = SemanticQuery::RedeclarationValidation(checker.declarations.module_scope());
+
+        let first =
+            checker.query_redeclaration_validation(None, checker.declarations.module_scope());
+        let second =
+            checker.query_redeclaration_validation(None, checker.declarations.module_scope());
+
+        assert_eq!(first, second);
+        assert_eq!(
+            first.duplicate_contents(),
+            &[alias, function.exposed_content],
+            "every member of a structurally invalid bucket is quarantined in binding order"
+        );
+        let record = checker
+            .semantic_database
+            .record(query)
+            .expect("namespace validation should publish one durable fact");
+        assert!(record.dependencies().is_empty());
+        assert_eq!(record.diagnostics().len(), 1);
+        assert_eq!(
+            record.diagnostics()[0].message(),
+            "duplicate declaration `Shared`"
+        );
+        assert!(checker
+            .semantic_database
+            .record(SemanticQuery::AliasValue(
+                checker.declarations.reference_to_content(alias),
+            ))
+            .is_none());
+        assert!(
+            checker
+                .query_checked_function(None, function.function_content)
+                .is_none(),
+            "an invalid function root should be withheld without checking its body"
+        );
+        assert!(checker
+            .semantic_database
+            .record(SemanticQuery::CheckedFunction(function.function_content))
+            .expect("the invalid function root should still memoize recovery")
+            .diagnostics()
+            .is_empty());
+        assert!(
+            checker.diagnostics.is_empty(),
+            "query diagnostics should remain in the semantic database until aggregation"
         );
     }
 

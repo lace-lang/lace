@@ -227,6 +227,212 @@ fn transparent_aliases_do_not_hide_duplicate_callable_signatures() {
     assert_eq!(diagnostic.message(), "duplicate declaration `choose`");
 }
 
+#[test]
+fn duplicate_aliases_are_diagnosed_at_the_later_binding() {
+    let text = "alias Shared = Int32\nalias Shared = Int32\n";
+    let module = parse_module(text);
+
+    let error = check_module(&module).expect_err("aliases cannot overload one another");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("one same-name declaration pair should produce one diagnostic")
+    };
+    let first = text.find("Shared").unwrap();
+    let second = text.rfind("Shared").unwrap();
+
+    assert_eq!(diagnostic.message(), "duplicate declaration `Shared`");
+    assert_eq!(
+        diagnostic.primary().message(),
+        "this name is already declared in this scope"
+    );
+    assert_eq!(diagnostic.primary().span().start().offset(), second);
+    let [earlier] = diagnostic.secondary_labels() else {
+        panic!("the collision should identify the first declaration")
+    };
+    assert_eq!(earlier.message(), "first declared here");
+    assert_eq!(earlier.span().start().offset(), first);
+    assert_eq!(
+        earlier.span().source_id(),
+        diagnostic.primary().span().source_id()
+    );
+    assert!(error
+        .diagnostics()
+        .iter()
+        .all(|diagnostic| !diagnostic.message().contains("ambiguous")));
+}
+
+#[test]
+fn references_to_invalid_name_groups_do_not_add_use_site_diagnostics() {
+    for text in [
+        "alias Shared = Int32\n\
+         alias Shared = Int32\n\
+         alias UsesShared = Shared\n",
+        "alias Shared = Int32\n\
+         func Shared() -> Int32 { return 0 }\n\
+         func use(value: Shared) -> Int32 { return value }\n",
+        "interface Shared {}\n\
+         alias Shared = Int32\n\
+         implement Shared for Int32 {}\n",
+        "func Shared() -> Int32 { return 0 }\n\
+         func Shared() -> Int32 { return 1 }\n\
+         func use(value: Shared) -> Int32 { return 0 }\n",
+    ] {
+        let module = parse_module(text);
+        let error = check_module(&module)
+            .expect_err("a declaration collision should poison dependent name resolution");
+        let [diagnostic] = error.diagnostics() else {
+            panic!("the declaration-owned collision should suppress dependent diagnostics")
+        };
+
+        assert_eq!(diagnostic.message(), "duplicate declaration `Shared`");
+    }
+}
+
+#[test]
+fn valid_overload_names_in_signatures_are_diagnosed_without_query_cycles() {
+    for text in [
+        "func Choice() -> Int32 { return 0 }\n\
+         func Choice(value: Int32) -> Int32 { return value }\n\
+         func use(value: Choice) -> Int32 { return 0 }\n",
+        "func use(value: Choice) -> Int32 { return 0 }\n\
+         func Choice() -> Int32 { return 0 }\n\
+         func Choice(value: Int32) -> Int32 { return value }\n",
+    ] {
+        let module = parse_module(text);
+        let error = check_module(&module)
+            .expect_err("a function overload set does not denote one signature type");
+        let [diagnostic] = error.diagnostics() else {
+            panic!("the valid overload set should produce one use-site diagnostic")
+        };
+
+        assert_eq!(diagnostic.message(), "ambiguous type `Choice`");
+    }
+}
+
+#[test]
+fn valid_overload_names_in_where_constraints_retain_their_interface_diagnostic() {
+    for text in [
+        "func Choice() -> Int32 { return 0 }\n\
+         func Choice(value: Int32) -> Int32 { return value }\n\
+         func use<T: Type>(value: T) -> T where T: Choice { return value }\n",
+        "func use<T: Type>(value: T) -> T where T: Choice { return value }\n\
+         func Choice(value: Int32) -> Int32 { return value }\n\
+         func Choice() -> Int32 { return 0 }\n",
+    ] {
+        let module = parse_module(text);
+        let error = check_module(&module)
+            .expect_err("a function overload set does not denote an interface constructor");
+        let [diagnostic] = error.diagnostics() else {
+            panic!("the valid overload set should produce one interface-use diagnostic")
+        };
+
+        assert_eq!(diagnostic.message(), "expected an interface constructor");
+    }
+}
+
+#[test]
+fn alias_uses_of_valid_overloads_are_diagnosed_without_query_cycles() {
+    let module = parse_module(
+        "func choose() -> Int32 { return 0 }\n\
+         func choose(value: Int32) -> Int32 { return value }\n\
+         alias Wrong = choose\n\
+         func use(value: Wrong) -> Int32 { return 0 }\n",
+    );
+
+    let error = check_module(&module)
+        .expect_err("a function overload set cannot initialize a compile-time type alias");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("the alias should retain one independent overload-use diagnostic")
+    };
+
+    assert_eq!(
+        diagnostic.message(),
+        "ambiguous name `choose` in alias value"
+    );
+}
+
+#[test]
+fn invalid_name_groups_do_not_cascade_through_generic_annotation_classification() {
+    let module = parse_module(
+        "interface Shared {}\n\
+         alias Shared = Int32\n\
+         func use<T: Shared>() -> Int32 { return 0 }\n",
+    );
+
+    let error = check_module(&module)
+        .expect_err("an invalid declaration group cannot classify a generic annotation");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("the declaration collision should own the only diagnostic")
+    };
+
+    assert_eq!(diagnostic.message(), "duplicate declaration `Shared`");
+}
+
+#[test]
+fn alias_and_function_collisions_do_not_depend_on_declaration_order() {
+    for text in [
+        "alias Shared = Int32\nfunc Shared() -> Int32 { return 0 }\n",
+        "func Shared() -> Int32 { return 0 }\nalias Shared = Int32\n",
+    ] {
+        let module = parse_module(text);
+        let error = check_module(&module)
+            .expect_err("a non-callable cannot participate in a function overload set");
+        let [diagnostic] = error.diagnostics() else {
+            panic!("one mixed declaration pair should produce one diagnostic")
+        };
+
+        assert_eq!(diagnostic.message(), "duplicate declaration `Shared`");
+        assert_eq!(
+            diagnostic.primary().span().start().offset(),
+            text.rfind("Shared").unwrap()
+        );
+        assert_eq!(
+            diagnostic.secondary_labels()[0].span().start().offset(),
+            text.find("Shared").unwrap()
+        );
+    }
+}
+
+#[test]
+fn structural_collision_diagnostics_follow_declaration_order_not_name_order() {
+    let text = "alias Alpha = Int32\n\
+                alias Beta = Int32\n\
+                func Beta() -> Int32 { return 0 }\n\
+                func Alpha() -> Int32 { return 0 }\n";
+    let module = parse_module(text);
+
+    let error = check_module(&module).expect_err("both mixed name groups should be invalid");
+    let messages = error
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| diagnostic.message())
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        messages,
+        [
+            "duplicate declaration `Beta`",
+            "duplicate declaration `Alpha`"
+        ]
+    );
+}
+
+#[test]
+fn interfaces_share_the_non_overloadable_declaration_namespace() {
+    for text in [
+        "interface Shared {}\nalias Shared = Int32\n",
+        "alias Shared = Int32\ninterface Shared {}\n",
+    ] {
+        let module = parse_module(text);
+        let error = check_module(&module)
+            .expect_err("interfaces and aliases should not form an overload set");
+        let [diagnostic] = error.diagnostics() else {
+            panic!("one interface/alias collision should produce one diagnostic")
+        };
+
+        assert_eq!(diagnostic.message(), "duplicate declaration `Shared`");
+    }
+}
+
 fn assert_type_value(fact: &SemanticFact, expected: CheckedTypeTerm) {
     let SemanticFact::AliasValue(term) = fact else {
         panic!("the alias query should preserve a compile-time term");

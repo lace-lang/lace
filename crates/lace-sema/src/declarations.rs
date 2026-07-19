@@ -1133,7 +1133,12 @@ impl LookupCandidate {
     }
 }
 
-/// Several same-name declarations retained for contextual selection.
+/// A raw same-name bucket retained until semantic namespace validation.
+///
+/// Only a bucket made entirely of functions with distinct canonical callable
+/// signatures becomes a language-level overload set. Keeping the index
+/// lossless lets validation diagnose every other same-name group at its
+/// declarations instead of making indexing depend on semantic facts.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OverloadSet {
     candidates: Vec<LookupCandidate>,
@@ -1254,6 +1259,30 @@ impl DeclarationIndex {
     /// Returns the unordered declaration scope shared by this program's chunks.
     pub fn module_scope(&self) -> ScopeID {
         self.module_scope
+    }
+
+    /// Iterates named bindings declared directly in one scope in index order.
+    ///
+    /// The append-only binding arena is the authoritative declaration order;
+    /// iterating it avoids depending on the hash-table order of [`Scope`]'s
+    /// lookup buckets. Anonymous declarations and bindings inherited from a
+    /// parent scope are deliberately absent.
+    pub(crate) fn named_bindings_in_scope(
+        &self,
+        scope: ScopeID,
+    ) -> impl Iterator<Item = (DeclBindingID, &DeclBinding)> {
+        let scope_is_known = self.scope(scope).is_some();
+        let program = self.program;
+
+        self.bindings
+            .iter()
+            .enumerate()
+            .filter(move |(_, binding)| {
+                scope_is_known
+                    && binding.containing_scope() == scope
+                    && binding.name().text().is_some()
+            })
+            .map(move |(index, binding)| (DeclBindingID::new(program, index), binding))
     }
 
     /// Returns every anonymous implementation binding in source index order.

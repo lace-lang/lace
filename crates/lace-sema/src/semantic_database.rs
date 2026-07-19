@@ -43,7 +43,7 @@ pub enum SemanticQuery {
     ImplementationSignature(DeclRef),
     /// Match one conformance implementation against its protocol requirements.
     ConformanceTemplate(DeclRef),
-    /// Validate same-scope function declarations after signatures are known.
+    /// Validate one same-scope declaration namespace and its function overloads.
     RedeclarationValidation(ScopeID),
     /// Check one source body under its unspecialized inner function content.
     ///
@@ -85,8 +85,9 @@ impl SemanticQuery {
             // conformance completion is rejected until a fixed-point contract
             // is deliberately specified.
             SemanticQuery::ConformanceTemplate(_) => SemanticQueryCyclePolicy::Reject,
-            // Redeclaration validation requests signatures only.  A recurrence
-            // would reveal a compiler dependency mistake, not legal recursion.
+            // Namespace validation requests canonical signatures only for
+            // function-only name groups. A recurrence would reveal a compiler
+            // dependency mistake, not legal recursion.
             SemanticQuery::RedeclarationValidation(_) => {
                 SemanticQueryCyclePolicy::AcyclicByConstruction
             }
@@ -130,7 +131,7 @@ pub enum SemanticFact {
     CheckedFunction(Option<HIRFunction>),
 }
 
-/// Result of comparing all callable signatures in one lexical scope.
+/// Invalid same-name declaration contents discovered in one lexical scope.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RedeclarationValidation {
     duplicate_contents: Vec<DeclContentID>,
@@ -141,12 +142,12 @@ impl RedeclarationValidation {
         Self { duplicate_contents }
     }
 
-    /// Returns whether this declaration repeats an earlier canonical signature.
+    /// Returns whether this declaration belongs to an invalid same-name group.
     pub fn is_duplicate(&self, content: DeclContentID) -> bool {
         self.duplicate_contents.contains(&content)
     }
 
-    /// Returns duplicate declaration contents in deterministic indexing order.
+    /// Returns invalid declaration contents in deterministic indexing order.
     pub fn duplicate_contents(&self) -> &[DeclContentID] {
         &self.duplicate_contents
     }

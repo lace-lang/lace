@@ -127,13 +127,26 @@ func identity<T>(value: T) -> T
 
 ### Overload Sets and Redeclarations
 
-Several functions in one declaration scope may have the same name when their canonical callable signatures are distinct.
-Those declarations form an *overload set*: a use of the shared name denotes the set until the surrounding context provides enough evidence to select one declaration.
+All declarations found by ordinary identifier lookup share one declaration
+namespace within a scope. A name may identify more than one declaration only
+when every declaration in that same-name group is a function and their
+canonical callable signatures are pairwise distinct. Those declarations form
+an *overload set*: a use of the shared name denotes the set until the
+surrounding context provides enough evidence to select one declaration.
 If the available context does not establish a unique best declaration, the use is ambiguous and the compiler reports an error at that use.
 
 Two functions with the same name and the same canonical callable signature in one declaration scope are instead an invalid redeclaration, which the compiler diagnoses at the later declaration.
 The canonical signature describes the callable interface rather than incidental source details such as parameter-internal names.
 It includes any result information that can distinguish overloads when a call is checked against an expected result type, so this rule does not preclude contextual result overloading.
+
+Declarations that are not functions do not overload. Two aliases with the same
+name, an alias and a function with the same name, or any corresponding
+same-name group containing another non-function declaration are invalid
+redeclarations. Contextual checking does not divide such a group into separate
+"type" and "value" namespaces or select a meaning based on how the name is
+used. Reordering the declarations cannot make the group valid or give one
+declaration priority over another; source order affects only which later
+declaration anchors each diagnostic.
 
 ### The `this` Parameter
 
@@ -614,14 +627,21 @@ The current interface surface has no default requirement bodies, so every requir
 A satisfying declaration is a declaration in its own right, distinct from the requirement declaration whose contract it fulfills.
 
 Semantic checking constructs the template's requirement map once, parametrically, under the implementation's rigid generic telescope.
-For each requirement it substitutes the conformance subject and written interface arguments, leaves any requirement-local generic parameters rigid, and applies these tiers in order:
+Declaration-namespace validation precedes requirement selection, so every same-name candidate set considered below is either one declaration or a valid overload set with pairwise-distinct canonical callable signatures.
+For each requirement semantic checking substitutes the conformance subject and written interface arguments, leaves any requirement-local generic parameters rigid, and applies these tiers in order:
 
 1. Consider direct named callable declarations in the implementation body with the requirement's name.
-   One exact match is selected; multiple exact matches are ambiguous.
+   Select the exact match, if one exists.
    If there is no exact match, including when the body contains only inexact declarations with that name, continue to the fallback tier.
 2. Starting immediately outside the implementation body, perform ordinary lexical lookup for the requirement's name.
    Consider only the nearest visible same-name declaration set.
-   One exact match is selected; multiple exact matches are ambiguous; no exact match leaves the requirement unsatisfied.
+   Select the exact match, if one exists; no exact match leaves the requirement unsatisfied.
+
+There can be at most one exact match in either tier: two callables that both
+match the same requirement exactly have equivalent canonical signatures and
+would already have been diagnosed as invalid redeclarations in their shared
+scope. Requirement selection never uses ambiguity or source order to choose
+between such declarations.
 
 Once the direct tier selects an exact match, the fallback tier is not examined.
 Conversely, an inexact direct declaration does not hide an exact fallback declaration.

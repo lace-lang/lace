@@ -203,42 +203,36 @@ fn direct_exact_match_precedes_an_equally_exact_visible_fallback_in_both_orders(
 }
 
 #[test]
-fn two_exact_direct_members_are_ambiguous_without_consulting_a_visible_fallback() {
-    let visible_first =
-        "func apply(receiver: Int32, argument: Int32) -> Int32 { return argument }\n\
-                         interface Unary { func apply(this, value: Int32) -> Int32 }\n\
-                         implement Unary for Int32 {\n\
-                             func apply(this, value: Int32) -> Int32 { return value }\n\
-                             func apply(receiver: Int32, argument: Int32) -> Int32 { return argument }\n\
-                         }\n";
-    let visible_last = "implement Unary for Int32 {\n\
-                            func apply(receiver: Int32, argument: Int32) -> Int32 { return argument }\n\
-                            func apply(this, value: Int32) -> Int32 { return value }\n\
-                        }\n\
-                        interface Unary { func apply(this, value: Int32) -> Int32 }\n\
-                        func apply(receiver: Int32, argument: Int32) -> Int32 { return argument }\n";
-
-    for (text, requirement, direct_candidates, visible_fallback) in
-        [(visible_first, 1, [2, 3], 0), (visible_last, 2, [0, 1], 3)]
-    {
+fn duplicate_exact_direct_members_are_rejected_before_requirement_selection() {
+    for text in [
+        "interface Unary { func apply(this, value: Int32) -> Int32 }\n\
+         implement Unary for Int32 {\n\
+             func apply(this, value: Int32) -> Int32 { return value }\n\
+             func apply(receiver: Int32, argument: Int32) -> Int32 { return argument }\n\
+         }\n",
+        "implement Unary for Int32 {\n\
+             func apply(receiver: Int32, argument: Int32) -> Int32 { return argument }\n\
+             func apply(this, value: Int32) -> Int32 { return value }\n\
+         }\n\
+         interface Unary { func apply(this, value: Int32) -> Int32 }\n",
+    ] {
         let error = check_error(text);
-        let diagnostic = diagnostic_for_requirement(&error, "apply", "ambiguous");
-        let label_ranges = diagnostic_label_ranges(diagnostic);
-
-        for occurrence in std::iter::once(requirement).chain(direct_candidates) {
-            assert!(
-                labels_cover(&label_ranges, &occurrence_range(text, "apply", occurrence)),
-                "the requirement and both exact direct candidates need source labels"
-            );
-        }
-        assert!(
-            !labels_cover(
-                &label_ranges,
-                &occurrence_range(text, "apply", visible_fallback)
-            ),
-            "an exact visible fallback must not participate once direct candidates exist"
-        );
+        assert_only_diagnostic_messages(&error, &["duplicate declaration `apply`"]);
+        assert_no_requirement_selection_diagnostic(&error);
     }
+}
+
+#[test]
+fn unique_exact_direct_member_ignores_an_inexact_overload() {
+    let checked = check(
+        "interface Unary { func apply(this, value: Int32) -> Int32 }\n\
+         implement Unary for Int32 {\n\
+             func apply(this) -> Int32 { return this }\n\
+             func apply(this, value: Int32) -> Int32 { return value }\n\
+         }\n",
+    );
+
+    assert_selected_scope(&checked, "Unary", SelectedScope::Direct);
 }
 
 #[test]
@@ -284,7 +278,7 @@ fn unique_exact_visible_fallback_ignores_inexact_overloads_and_source_order() {
 }
 
 #[test]
-fn two_exact_visible_fallbacks_are_ambiguous_in_both_orders() {
+fn duplicate_exact_visible_fallbacks_do_not_cascade_into_requirement_selection() {
     let first = "func apply(this: Int32, value: Int32) -> Int32 { return value }\n\
                  func apply(receiver: Int32, argument: Int32) -> Int32 { return receiver }\n\
                  interface Unary { func apply(this, value: Int32) -> Int32 }\n\
@@ -296,14 +290,8 @@ fn two_exact_visible_fallbacks_are_ambiguous_in_both_orders() {
 
     for text in [first, second] {
         let error = check_error(text);
-        let diagnostic = diagnostic_for_requirement(&error, "apply", "ambiguous");
-        let label_ranges = diagnostic_label_ranges(diagnostic);
-        for occurrence in 0..3 {
-            assert!(
-                labels_cover(&label_ranges, &occurrence_range(text, "apply", occurrence)),
-                "the requirement and both exact candidates need source labels"
-            );
-        }
+        assert_only_diagnostic_messages(&error, &["duplicate declaration `apply`"]);
+        assert_no_requirement_selection_diagnostic(&error);
     }
 }
 
@@ -477,6 +465,23 @@ fn poisoned_direct_and_visible_candidates_do_not_cascade_into_requirement_select
         assert_only_diagnostic_messages(&error, &["unknown type `Missing`"]);
         assert_no_requirement_selection_diagnostic(&error);
     }
+}
+
+#[test]
+fn member_namespace_validation_owns_overload_uses_inside_member_signatures() {
+    let error = check_error(
+        "interface Required {\n\
+             func apply(this, value: Int32) -> Int32\n\
+         }\n\
+         implement Required for Int32 {\n\
+             func Choice() -> Int32 { return 0 }\n\
+             func Choice(value: Int32) -> Int32 { return value }\n\
+             func apply(this, value: Choice) -> Int32 { return 0 }\n\
+         }\n",
+    );
+
+    assert_only_diagnostic_messages(&error, &["ambiguous type `Choice`"]);
+    assert_no_requirement_selection_diagnostic(&error);
 }
 
 #[test]

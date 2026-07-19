@@ -54,6 +54,42 @@ fn a_plain_implementation_is_a_supported_semantic_root() {
 }
 
 #[test]
+fn plain_implementation_member_namespaces_reject_duplicate_interfaces() {
+    let module = parse_module(
+        "implement Int32 {\n\
+             interface Shared {}\n\
+             interface Shared {}\n\
+         }\n",
+    );
+
+    let error = check_module(&module)
+        .expect_err("every implementation member namespace should be validated");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("the duplicate nested interfaces should produce one declaration diagnostic")
+    };
+
+    assert_eq!(diagnostic.message(), "duplicate declaration `Shared`");
+}
+
+#[test]
+fn invalid_member_groups_are_quarantined_before_nested_interface_checking() {
+    let module = parse_module(
+        "implement Int32 {\n\
+             interface Shared<T: Missing> {}\n\
+             func Shared() -> Int32 { return 0 }\n\
+         }\n",
+    );
+
+    let error = check_module(&module)
+        .expect_err("the mixed member group should fail before its declarations are checked");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("the declaration collision should suppress the nested annotation cascade")
+    };
+
+    assert_eq!(diagnostic.message(), "duplicate declaration `Shared`");
+}
+
+#[test]
 fn an_implementation_owned_alias_reports_its_capability_boundary() {
     let text = "implement Int32 { alias Broken = Missing }\n";
     let implementation = parse_module(text);

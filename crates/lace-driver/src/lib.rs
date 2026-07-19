@@ -3040,6 +3040,87 @@ mod tests {
     }
 
     #[test]
+    fn compile_hir_reports_non_callable_collisions_across_markdown_code_blocks() {
+        for (first, second) in [
+            ("alias Shared = Int32", "alias Shared = Int32"),
+            (
+                "alias Shared = Int32",
+                "func Shared() -> Int32 { return 0 }",
+            ),
+            (
+                "func Shared() -> Int32 { return 0 }",
+                "alias Shared = Int32",
+            ),
+        ] {
+            let path = temporary_path(".lace.md");
+            let text = format!("# Collision\n\n```lace\n{first}\n```\n\n```lace\n{second}\n```\n");
+            fs::write(&path, &text).unwrap();
+
+            let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
+
+            fs::remove_file(&path).unwrap();
+
+            let CompileError::CheckSource {
+                source_name,
+                source,
+            } = error
+            else {
+                panic!("compile HIR should reject a non-callable same-name group")
+            };
+            let [diagnostic] = source.diagnostics() else {
+                panic!("one cross-block pair should produce one declaration diagnostic")
+            };
+
+            assert_eq!(source_name, path.display().to_string());
+            assert_eq!(diagnostic.message(), "duplicate declaration `Shared`");
+            assert_eq!(
+                diagnostic.primary().span().start().offset(),
+                text.rfind("Shared").unwrap()
+            );
+            assert_eq!(
+                diagnostic.secondary_labels()[0].span().start().offset(),
+                text.find("Shared").unwrap()
+            );
+            assert_eq!(
+                diagnostic.primary().span().source_id(),
+                diagnostic.secondary_labels()[0].span().source_id()
+            );
+        }
+    }
+
+    #[test]
+    fn compile_hir_retains_distinct_overloads_across_markdown_code_blocks() {
+        let path = temporary_path(".lace.md");
+        fs::write(
+            &path,
+            "# Overloads\n\n\
+             ```lace\n\
+             func choose() -> Int32 { return 0 }\n\
+             ```\n\n\
+             ```lace\n\
+             func choose(value: Int32) -> Int32 { return value }\n\
+             ```\n",
+        )
+        .unwrap();
+
+        let compiled = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap();
+
+        fs::remove_file(&path).unwrap();
+
+        assert_eq!(compiled.checked_programs()[0].modules().len(), 2);
+        let functions = compiled.checked_programs()[0]
+            .modules()
+            .iter()
+            .flat_map(direct_hir_functions)
+            .collect::<Vec<_>>();
+        assert_eq!(functions.len(), 2);
+        assert_eq!(functions[0].name(), "choose");
+        assert!(functions[0].parameters().is_empty());
+        assert_eq!(functions[1].name(), "choose");
+        assert_eq!(functions[1].parameters().len(), 1);
+    }
+
+    #[test]
     fn compile_hir_reports_statement_scrap_definition_parse_errors() {
         let path = temporary_path("lace");
         fs::write(

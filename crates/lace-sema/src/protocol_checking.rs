@@ -51,8 +51,9 @@ use crate::{
     ActiveInferenceRoot, CallableContract, CallableSignature, CheckedTypeTerm,
     CompileTimeNormalizer, CompileTimeTerm, DeclContentKind, DeclRef, FunctionBodyEnvironment,
     GenericParameterSignature, GenericSignature, ImplementationKind, InferenceRootBoundary,
-    NameLookup, ProtocolConstructorID, ProtocolPropositionID, RequirementImplementation,
-    RigidGenericEnvironment, SemanticChecker, SemanticFact, SemanticQuery, SpecializationArgument,
+    NameLookup, OverloadCandidateValidation, ProtocolConstructorID, ProtocolPropositionID,
+    RequirementImplementation, RigidGenericEnvironment, SemanticChecker, SemanticFact,
+    SemanticQuery, SpecializationArgument,
 };
 
 // ## Semantic Fact Vocabulary
@@ -1244,11 +1245,23 @@ impl<'syntax> SemanticChecker<'syntax> {
         let declarations = match self.declarations.lookup(scope, base.name().text()) {
             NameLookup::NotFound => Vec::new(),
             NameLookup::Unique(candidate) => vec![candidate.declaration()],
-            NameLookup::Overloaded(overloads) => overloads
-                .candidates()
-                .iter()
-                .map(|candidate| candidate.declaration())
-                .collect(),
+            NameLookup::Overloaded(overloads) => {
+                match self.validated_overload_candidates(inference_root, &overloads) {
+                    OverloadCandidateValidation::Valid(candidates) => candidates
+                        .iter()
+                        .map(|candidate| candidate.declaration())
+                        .collect(),
+                    OverloadCandidateValidation::Invalid => return None,
+                    OverloadCandidateValidation::Deferred => {
+                        self.report_overload_use_diagnostic(
+                            inference_root,
+                            &overloads,
+                            Self::interface_expression_diagnostic(expression),
+                        );
+                        return None;
+                    }
+                }
+            }
         };
         let constructors = declarations
             .into_iter()
@@ -1404,15 +1417,19 @@ impl<'syntax> SemanticChecker<'syntax> {
     ) {
         self.emit_inference_diagnostic(
             inference_root,
-            Diagnostic::new(
-                Severity::Error,
-                "expected an interface constructor in conformance implementation",
-                Label::new(
-                    expression.span(),
-                    "this expression does not uniquely denote a surface interface",
-                ),
-            ),
+            Self::interface_expression_diagnostic(expression),
         );
+    }
+
+    fn interface_expression_diagnostic(expression: &ExpressionSyntax) -> Diagnostic {
+        Diagnostic::new(
+            Severity::Error,
+            "expected an interface constructor",
+            Label::new(
+                expression.span(),
+                "this expression does not uniquely denote a surface interface",
+            ),
+        )
     }
 
     fn recover_implementation_signature_cycle(
@@ -1528,6 +1545,15 @@ impl<'syntax> SemanticChecker<'syntax> {
             .find(|indexed| indexed.exposed_content == declaration.content())
             .expect("a conformance template targets indexed implementation content");
 
+        // Member signatures must enter through their namespace fact before
+        // requirement selection asks for them individually. Besides making
+        // duplicate members declaration-owned errors, this ordering gives an
+        // overloaded name inside another member signature an active validation
+        // frame in which to defer its use-site diagnostic. Starting with the
+        // individual signature would invert that dependency and manufacture a
+        // callable-signature cycle.
+        self.query_redeclaration_validation(Some(inference_root), indexed.member_scope);
+
         // Build the shape-only mapping in protocol declaration order. `?`
         // discards the local vector on the first signature-selection failure,
         // so the semantic database never publishes a partial template. Body
@@ -1576,62 +1602,37 @@ impl<'syntax> SemanticChecker<'syntax> {
         let expected = requirement.contract().declaration_signature();
 
         // Direct lookup deliberately stops at the implementation member scope.
-        // Exactly one matching declaration wins immediately; multiple exact
-        // declarations are genuine ambiguity, while zero lets the lexical
-        // fallback participate even when non-matching direct names exist.
+        // One matching declaration wins immediately, while zero lets the
+        // lexical fallback participate even when non-matching direct names
+        // exist. Namespace validation has already rejected equivalent callable
+        // signatures, so this exact comparison cannot produce two matches.
         let direct = self.requirement_candidates(
             inference_root,
             self.declarations
                 .lookup_direct(implementation.member_scope, &name),
         );
-        let direct_exact = self.exact_requirement_matches(&direct, &expected);
-        match direct_exact.as_slice() {
-            [selected] => {
-                return Some(SelectedRequirementImplementation {
-                    declaration: *selected,
-                    provenance: RequirementImplementationProvenance::DirectMember,
-                });
-            }
-            [_, _, ..] => {
-                self.diagnose_ambiguous_requirement(
-                    inference_root,
-                    implementation,
-                    requirement,
-                    &name,
-                    &direct_exact,
-                    "implementation body",
-                );
-                return None;
-            }
-            [] => {}
+        if let Some(selected) = self.exact_requirement_match(&direct, &expected) {
+            return Some(SelectedRequirementImplementation {
+                declaration: selected,
+                provenance: RequirementImplementationProvenance::DirectMember,
+            });
         }
 
         // Ordinary lookup at the surrounding telescope returns its nearest
         // visible bucket, preserving lexical shadowing outside the implementation
-        // body. The same exactness and ambiguity rules then apply at this tier.
+        // body. The same exact-selection and namespace-validity rules apply at
+        // this tier.
         let visible = self.requirement_candidates(
             inference_root,
             self.declarations
                 .lookup(implementation.telescope_scope, &name),
         );
-        let visible_exact = self.exact_requirement_matches(&visible, &expected);
-        match visible_exact.as_slice() {
-            [selected] => Some(SelectedRequirementImplementation {
-                declaration: *selected,
+        match self.exact_requirement_match(&visible, &expected) {
+            Some(selected) => Some(SelectedRequirementImplementation {
+                declaration: selected,
                 provenance: RequirementImplementationProvenance::LexicalFallback,
             }),
-            [_, _, ..] => {
-                self.diagnose_ambiguous_requirement(
-                    inference_root,
-                    implementation,
-                    requirement,
-                    &name,
-                    &visible_exact,
-                    "visible declaration scope",
-                );
-                None
-            }
-            [] => {
+            None => {
                 // A poisoned candidate's signature query already diagnosed the
                 // root semantic failure. Otherwise report one conformance error,
                 // distinguishing a missing name from same-name contracts that do
@@ -1659,12 +1660,12 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
     }
 
-    fn exact_requirement_matches(
+    fn exact_requirement_match(
         &self,
         candidates: &RequirementCandidates,
         expected: &crate::DeclarationSignature,
-    ) -> Vec<DeclRef> {
-        candidates
+    ) -> Option<DeclRef> {
+        let mut matches = candidates
             .contracts
             .iter()
             .filter(|(_, contract)| {
@@ -1674,8 +1675,13 @@ impl<'syntax> SemanticChecker<'syntax> {
                     &self.protocols,
                 )
             })
-            .map(|(declaration, _)| *declaration)
-            .collect()
+            .map(|(declaration, _)| *declaration);
+        let selected = matches.next();
+        assert!(
+            matches.next().is_none(),
+            "a validated namespace cannot contain two signatures equivalent to one requirement"
+        );
+        selected
     }
 
     fn requirement_candidates(
@@ -1686,11 +1692,20 @@ impl<'syntax> SemanticChecker<'syntax> {
         let declarations = match lookup {
             NameLookup::NotFound => Vec::new(),
             NameLookup::Unique(candidate) => vec![candidate.declaration()],
-            NameLookup::Overloaded(overloads) => overloads
-                .candidates()
-                .iter()
-                .map(|candidate| candidate.declaration())
-                .collect(),
+            NameLookup::Overloaded(overloads) => {
+                let OverloadCandidateValidation::Valid(candidates) =
+                    self.validated_overload_candidates(inference_root, &overloads)
+                else {
+                    return RequirementCandidates {
+                        contracts: Vec::new(),
+                        encountered_poison: true,
+                    };
+                };
+                candidates
+                    .iter()
+                    .map(|candidate| candidate.declaration())
+                    .collect()
+            }
         };
         let mut contracts = Vec::new();
         let mut encountered_poison = false;
@@ -1793,36 +1808,6 @@ impl<'syntax> SemanticChecker<'syntax> {
             diagnostic = diagnostic.with_secondary_label(Label::new(
                 self.declaration_span(*candidate),
                 "same-name callable has a different canonical signature",
-            ));
-        }
-        self.emit_inference_diagnostic(inference_root, diagnostic);
-    }
-
-    fn diagnose_ambiguous_requirement(
-        &mut self,
-        inference_root: &ActiveInferenceRoot,
-        implementation: crate::IndexedImplementation<'syntax>,
-        requirement: &ProtocolRequirementSignature,
-        name: &str,
-        candidates: &[DeclRef],
-        tier: &str,
-    ) {
-        let mut diagnostic = Diagnostic::new(
-            Severity::Error,
-            format!("ambiguous requirement `{name}` implementation"),
-            Label::new(
-                implementation.syntax.implement_token().span(),
-                format!("more than one exact match is available in the {tier}"),
-            ),
-        )
-        .with_secondary_label(Label::new(
-            self.declaration_span(requirement.contract().exposed_declaration()),
-            "required callable contract",
-        ));
-        for candidate in candidates {
-            diagnostic = diagnostic.with_secondary_label(Label::new(
-                self.declaration_span(*candidate),
-                "equally exact candidate",
             ));
         }
         self.emit_inference_diagnostic(inference_root, diagnostic);
