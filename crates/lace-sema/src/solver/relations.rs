@@ -399,39 +399,44 @@ impl ProvenRelationRanking for ConformanceEvidence {
     }
 }
 
-/// Evidence that one conformance proposition was installed distinctly.
+/// Evidence that one flexible conformance request was installed distinctly.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ConformanceObligation {
-    proposition: ConformanceProposition,
+    request: ConformanceRequest,
 }
 
 impl ConformanceObligation {
-    pub(crate) fn proposition(self) -> ConformanceProposition {
-        self.proposition
+    pub(crate) fn request(self) -> ConformanceRequest {
+        self.request
     }
 }
 
-/// A typed conformance proposition over a subject and protocol term.
+/// A solver-local request pairing a subject with an interface specialization.
+///
+/// This flexible pair is deliberately not a durable
+/// [`crate::ProtocolPropositionID`]. Its terms may still contain existential
+/// variables and can become a canonical protocol proposition only after every
+/// argument is grounded.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ConformanceProposition {
+pub(crate) struct ConformanceRequest {
     subject: SolverTermID,
-    protocol: SolverTermID,
+    interface_term: SolverTermID,
 }
 
-impl ConformanceProposition {
+impl ConformanceRequest {
     pub(crate) fn subject(self) -> SolverTermID {
         self.subject
     }
 
-    pub(crate) fn protocol(self) -> SolverTermID {
-        self.protocol
+    pub(crate) fn interface_term(self) -> SolverTermID {
+        self.interface_term
     }
 }
 
 /// Result of validating the subject category before articulating conformance.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ConformancePropositionConstruction {
-    Ready(ConformanceProposition),
+pub(crate) enum ConformanceRequestConstruction {
+    Ready(ConformanceRequest),
     Indeterminate,
     Poisoned,
 }
@@ -519,26 +524,26 @@ impl RelationTypePairKnowledge {
 }
 
 impl InferenceWorldState {
-    pub(crate) fn conformance_proposition(
+    pub(crate) fn conformance_request(
         &self,
         types: &TypeStore,
         subject: SolverTermID,
-        protocol: SolverTermID,
-    ) -> Result<ConformancePropositionConstruction, SolverError> {
+        interface_term: SolverTermID,
+    ) -> Result<ConformanceRequestConstruction, SolverError> {
         let subject_knowledge = self.relation_type_knowledge(types, subject)?;
-        self.current_ground_term_knowledge(types, protocol)?;
+        self.current_ground_term_knowledge(types, interface_term)?;
         Ok(match subject_knowledge {
             RelationTypeKnowledge::DefinitelyTypeValued(_)
             | RelationTypeKnowledge::AdmissibleTypeTarget(_) => {
-                ConformancePropositionConstruction::Ready(ConformanceProposition {
+                ConformanceRequestConstruction::Ready(ConformanceRequest {
                     subject,
-                    protocol,
+                    interface_term,
                 })
             }
             RelationTypeKnowledge::CategoryIndeterminate => {
-                ConformancePropositionConstruction::Indeterminate
+                ConformanceRequestConstruction::Indeterminate
             }
-            RelationTypeKnowledge::CategoryPoisoned => ConformancePropositionConstruction::Poisoned,
+            RelationTypeKnowledge::CategoryPoisoned => ConformanceRequestConstruction::Poisoned,
         })
     }
 
@@ -877,11 +882,12 @@ impl InferenceWorldState {
     pub(crate) fn enforce_conformance(
         &mut self,
         types: &TypeStore,
-        proposition: ConformanceProposition,
+        request: ConformanceRequest,
         origin: InferenceOrigin,
     ) -> Result<RelationEnforcement<ConformanceEvidence, ConformanceObligation>, SolverError> {
-        let subject_knowledge = self.relation_type_knowledge(types, proposition.subject)?;
-        let protocol_knowledge = self.current_ground_term_knowledge(types, proposition.protocol)?;
+        let subject_knowledge = self.relation_type_knowledge(types, request.subject)?;
+        let interface_knowledge =
+            self.current_ground_term_knowledge(types, request.interface_term)?;
         let subject_knowledge = match subject_knowledge {
             RelationTypeKnowledge::DefinitelyTypeValued(knowledge)
             | RelationTypeKnowledge::AdmissibleTypeTarget(knowledge) => knowledge,
@@ -889,53 +895,50 @@ impl InferenceWorldState {
                 return Ok(RelationEnforcement::Indeterminate);
             }
             RelationTypeKnowledge::CategoryPoisoned => {
-                self.recover_poisoned_direct_variables([
-                    proposition.subject,
-                    proposition.protocol,
-                ])?;
+                self.recover_poisoned_direct_variables([request.subject, request.interface_term])?;
                 return Ok(RelationEnforcement::Poisoned);
             }
         };
         if matches!(subject_knowledge, GroundTypeKnowledge::Poisoned)
-            || matches!(protocol_knowledge, GroundTermKnowledge::Poisoned)
+            || matches!(interface_knowledge, GroundTermKnowledge::Poisoned)
         {
-            self.recover_poisoned_direct_variables([proposition.subject, proposition.protocol])?;
+            self.recover_poisoned_direct_variables([request.subject, request.interface_term])?;
             return Ok(RelationEnforcement::Poisoned);
         }
-        let Some(subject) = self.unresolved_direct_variable(proposition.subject)? else {
+        let Some(subject) = self.unresolved_direct_variable(request.subject)? else {
             // Concrete witness lookup belongs to the protocol subsystem in later implementation.
             return Ok(RelationEnforcement::Indeterminate);
         };
-        if !self.endpoint_is_visible_to(proposition.protocol, subject)? {
+        if !self.endpoint_is_visible_to(request.interface_term, subject)? {
             return Ok(RelationEnforcement::Indeterminate);
         }
-        self.require_conformance(types, subject, proposition.protocol, origin)?;
+        self.require_conformance(types, subject, request.interface_term, origin)?;
         Ok(RelationEnforcement::Deferred(ConformanceObligation {
-            proposition,
+            request,
         }))
     }
 
     pub(crate) fn probe_conformance(
         &self,
         types: &TypeStore,
-        proposition: ConformanceProposition,
+        request: ConformanceRequest,
         origin: InferenceOrigin,
     ) -> Result<RelationProbeOutcome<ConformanceEvidence, ConformanceObligation>, SolverError> {
         self.probe_binary_relation(
             types,
-            proposition.subject,
-            proposition.protocol,
-            |child, child_subject, child_protocol| {
+            request.subject,
+            request.interface_term,
+            |child, child_subject, child_interface_term| {
                 child.enforce_conformance(
                     types,
-                    ConformanceProposition {
+                    ConformanceRequest {
                         subject: child_subject,
-                        protocol: child_protocol,
+                        interface_term: child_interface_term,
                     },
                     origin,
                 )
             },
-            |_| ConformanceObligation { proposition },
+            |_| ConformanceObligation { request },
         )
     }
 
@@ -1485,18 +1488,18 @@ mod tests {
             .ranking()
             .proves_true_subtype_convertibility());
 
-        let ConformancePropositionConstruction::Ready(proposition) = solver
-            .conformance_proposition(&types, type_term, same_type_term)
+        let ConformanceRequestConstruction::Ready(request) = solver
+            .conformance_request(&types, type_term, same_type_term)
             .unwrap()
         else {
-            panic!("a type-valued subject should form a conformance proposition");
+            panic!("a type-valued subject should form a conformance request");
         };
         assert!(matches!(
-            solver.enforce_conformance(&types, proposition, origin()),
+            solver.enforce_conformance(&types, request, origin()),
             Ok(RelationEnforcement::Indeterminate)
         ));
-        assert_eq!(proposition.subject(), type_term);
-        assert_eq!(proposition.protocol(), same_type_term);
+        assert_eq!(request.subject(), type_term);
+        assert_eq!(request.interface_term(), same_type_term);
         assert_eq!(solver.revision, type_revision);
     }
 
@@ -1679,19 +1682,18 @@ mod tests {
             RelationBoundPolarity::Upper
         );
 
-        let ConformancePropositionConstruction::Ready(proposition) = solver
-            .conformance_proposition(&types, terms[5], int)
-            .unwrap()
+        let ConformanceRequestConstruction::Ready(request) =
+            solver.conformance_request(&types, terms[5], int).unwrap()
         else {
-            panic!("a type-valued subject should form a conformance proposition");
+            panic!("a type-valued subject should form a conformance request");
         };
         let RelationEnforcement::Deferred(conformance) = solver
-            .enforce_conformance(&types, proposition, origin())
+            .enforce_conformance(&types, request, origin())
             .unwrap()
         else {
             panic!("flexible conformance should defer");
         };
-        assert_eq!(conformance.proposition(), proposition);
+        assert_eq!(conformance.request(), request);
 
         assert_eq!(
             solver
@@ -1910,7 +1912,7 @@ mod tests {
         ));
         assert_eq!(solver.revision, revision_after_local);
         assert!(matches!(
-            solver.conformance_proposition(&types, local, local),
+            solver.conformance_request(&types, local, local),
             Err(SolverError::NotTypeValued { .. })
         ));
         assert_eq!(solver.revision, revision_after_local);
@@ -1957,7 +1959,7 @@ mod tests {
             Err(SolverError::NotTypeValued { .. })
         ));
         assert!(matches!(
-            solver.conformance_proposition(&types, value_term, value_term),
+            solver.conformance_request(&types, value_term, value_term),
             Err(SolverError::NotTypeValued { .. })
         ));
         assert_eq!(solver.variable(value).unwrap().bounds, bounds);
@@ -1967,7 +1969,7 @@ mod tests {
     }
 
     #[test]
-    fn unresolved_classifier_withholds_reflexive_type_evidence_and_propositions() {
+    fn unresolved_classifier_withholds_reflexive_type_evidence_and_conformance_requests() {
         let types = types();
         let mut solver = InferenceWorldState::new(&types);
         let scope = solver
@@ -2015,9 +2017,9 @@ mod tests {
         ));
         assert_eq!(
             solver
-                .conformance_proposition(&types, value_term, value_term)
+                .conformance_request(&types, value_term, value_term)
                 .unwrap(),
-            ConformancePropositionConstruction::Indeterminate
+            ConformanceRequestConstruction::Indeterminate
         );
         assert_eq!(
             solver.variable(classifier).unwrap().bounds,
@@ -2063,8 +2065,8 @@ mod tests {
             solver.enforce_type_convertibility(&types, direct_term, int, origin()),
             Ok(RelationEnforcement::Deferred(_))
         ));
-        let ConformancePropositionConstruction::Ready(direct_conformance) = solver
-            .conformance_proposition(&types, direct_term, int)
+        let ConformanceRequestConstruction::Ready(direct_conformance) = solver
+            .conformance_request(&types, direct_term, int)
             .unwrap()
         else {
             panic!("Universe(1) must admit a flexible conformance subject");
@@ -2097,8 +2099,8 @@ mod tests {
             panic!("Universe(1) must admit a flexible convertibility probe");
         };
         assert!(convertibility_probe.ranking().is_deferred());
-        let ConformancePropositionConstruction::Ready(probed_conformance) = solver
-            .conformance_proposition(&types, probed_term, int)
+        let ConformanceRequestConstruction::Ready(probed_conformance) = solver
+            .conformance_request(&types, probed_term, int)
             .unwrap()
         else {
             panic!("Universe(1) must admit a probed conformance subject");
@@ -2168,8 +2170,8 @@ mod tests {
             solver.enforce_type_convertibility(&types, direct_terms[2], int, origin()),
             Ok(RelationEnforcement::Deferred(_))
         ));
-        let ConformancePropositionConstruction::Ready(direct_conformance) = solver
-            .conformance_proposition(&types, direct_terms[3], int)
+        let ConformanceRequestConstruction::Ready(direct_conformance) = solver
+            .conformance_request(&types, direct_terms[3], int)
             .unwrap()
         else {
             panic!("Universe(2) must admit conformance construction");
@@ -2229,8 +2231,8 @@ mod tests {
             panic!("Universe(2) must admit a ground convertibility obligation");
         };
         assert!(convertibility_probe.ranking().is_deferred());
-        let ConformancePropositionConstruction::Ready(probed_conformance) = solver
-            .conformance_proposition(&types, probed_terms[3], int)
+        let ConformanceRequestConstruction::Ready(probed_conformance) = solver
+            .conformance_request(&types, probed_terms[3], int)
             .unwrap()
         else {
             panic!("Universe(2) must admit probed conformance construction");
@@ -3074,11 +3076,11 @@ mod tests {
             solver.enforce_type_convertibility(&types, direct_terms[2], poisoned, origin()),
             Ok(RelationEnforcement::Poisoned)
         ));
-        let ConformancePropositionConstruction::Ready(conformance) = solver
-            .conformance_proposition(&types, direct_terms[3], poisoned)
+        let ConformanceRequestConstruction::Ready(conformance) = solver
+            .conformance_request(&types, direct_terms[3], poisoned)
             .unwrap()
         else {
-            panic!("a type-valued subject should form a conformance proposition");
+            panic!("a type-valued subject should form a conformance request");
         };
         assert!(matches!(
             solver.enforce_conformance(&types, conformance, origin()),
@@ -3104,11 +3106,11 @@ mod tests {
             solver.probe_type_convertibility(&types, probed_terms[2], poisoned, origin()),
             Ok(RelationProbeOutcome::Poisoned)
         ));
-        let ConformancePropositionConstruction::Ready(conformance) = solver
-            .conformance_proposition(&types, probed_terms[3], poisoned)
+        let ConformanceRequestConstruction::Ready(conformance) = solver
+            .conformance_request(&types, probed_terms[3], poisoned)
             .unwrap()
         else {
-            panic!("a type-valued subject should form a conformance proposition");
+            panic!("a type-valued subject should form a conformance request");
         };
         assert!(matches!(
             solver.probe_conformance(&types, conformance, origin()),

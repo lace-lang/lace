@@ -758,6 +758,11 @@ impl DeclarationIndex {
         index
     }
 
+    /// Returns whether this inventory belongs to the given semantic revision.
+    pub(crate) fn belongs_to_program(&self, program: SemanticProgramID) -> bool {
+        self.program == program
+    }
+
     /// Returns the compiler-kernel scope enclosing the prelude.
     pub fn kernel_scope(&self) -> ScopeID {
         self.kernel_scope

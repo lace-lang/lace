@@ -22,13 +22,18 @@ use lace_diagnostics::{DiagnosticDisplay, DiagnosticFormatter};
 
 use crate::compile_time::{CheckedTypeTerm, CompileTimeTerm, ConcreteValue};
 use crate::declarations::DeclRef;
-use crate::identity::{SemanticProgramID, TypeAddress, TypeID};
+use crate::identity::{ProtocolPropositionID, SemanticProgramID, TypeAddress, TypeID};
 
 /// One compiler-known type in the bootstrap declaration graph.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum BuiltinType {
     /// The classifier whose instances are ordinary type values.
     Type,
+    /// The classifier whose instances are specialized protocol propositions.
+    ///
+    /// This classifier belongs to the semantic kernel but has no source-level
+    /// declaration. Interface names denote constructors, not this classifier.
+    Protocol,
     /// Lace's platform-default signed integer type.
     Int,
     /// The fixed-width signed 32-bit integer type.
@@ -39,6 +44,7 @@ impl BuiltinType {
     fn source_name(self) -> &'static str {
         match self {
             Self::Type => "Type",
+            Self::Protocol => "Protocol",
             Self::Int => "Int",
             Self::Int32 => "Int32",
         }
@@ -77,6 +83,8 @@ pub enum TypeData {
     Builtin(BuiltinType),
     /// A universe that classifies values at this meta-level and below.
     Universe(UniverseLevel),
+    /// The type inhabited by witnesses of one specialized protocol.
+    ProtocolProposition(ProtocolPropositionID),
     /// The type denoted by a rigid generic parameter.
     ///
     /// This case exists only after checking has proven that the parameter's
@@ -263,6 +271,14 @@ impl TypeStore {
         }
     }
 
+    #[allow(
+        dead_code,
+        reason = "later implementation establishes protocol identity before declaration indexing consumes it"
+    )]
+    pub(crate) fn belongs_to_program(&self, program: SemanticProgramID) -> bool {
+        self.program == program
+    }
+
     /// Returns the poisoned checked type term for this program.
     pub fn error(&self) -> CheckedTypeTerm {
         let error_type_id = self.type_id(TypeAddress::Error);
@@ -279,6 +295,11 @@ impl TypeStore {
     /// Returns the built-in `Type` classifier as a checked type term.
     pub fn type_classifier(&self) -> CheckedTypeTerm {
         self.builtin(BuiltinType::Type)
+    }
+
+    /// Returns the kernel-only classifier for protocol propositions.
+    pub fn protocol_classifier(&self) -> CheckedTypeTerm {
+        self.builtin(BuiltinType::Protocol)
     }
 
     /// Returns the built-in `Int` type as a checked type term.
@@ -396,9 +417,12 @@ impl TypeStore {
             .expect("an owner-validated type should resolve")
         {
             TypeData::Error => Ok(self.error()),
-            TypeData::Builtin(BuiltinType::Type) => Ok(self.universe(UniverseLevel::new(2))),
+            TypeData::Builtin(BuiltinType::Type | BuiltinType::Protocol) => {
+                Ok(self.universe(UniverseLevel::new(2)))
+            }
             TypeData::Builtin(BuiltinType::Int | BuiltinType::Int32) => Ok(self.type_classifier()),
             TypeData::Universe(level) => Ok(self.universe(level.successor()?)),
+            TypeData::ProtocolProposition(_) => Ok(self.protocol_classifier()),
             TypeData::RigidParameterType(_) => Ok(self.type_classifier()),
         }
     }
@@ -480,9 +504,10 @@ impl TypeStore {
 
         let is_proper_subtype = match (self.data(subtype.type_id()), self.data(supertype.type_id()))
         {
-            (Some(TypeData::Builtin(BuiltinType::Type)), Some(TypeData::Universe(level))) => {
-                level.value() >= 1
-            }
+            (
+                Some(TypeData::Builtin(BuiltinType::Type | BuiltinType::Protocol)),
+                Some(TypeData::Universe(level)),
+            ) => level.value() >= 1,
             (
                 Some(TypeData::Universe(subtype_level)),
                 Some(TypeData::Universe(supertype_level)),
@@ -509,6 +534,23 @@ impl TypeStore {
             CompileTimeTerm::Concrete(ConcreteValue::type_value(type_id)),
             type_id,
         )
+    }
+
+    /// Installs the unique type-system projection of one protocol proposition.
+    #[allow(
+        dead_code,
+        reason = "later implementation establishes protocol identity before declaration indexing consumes it"
+    )]
+    pub(crate) fn intern_protocol_proposition(
+        &mut self,
+        proposition: ProtocolPropositionID,
+    ) -> CheckedTypeTerm {
+        assert!(
+            proposition.belongs_to(self.program),
+            "a protocol proposition type must share its type store's semantic owner"
+        );
+        let type_id = self.intern(TypeData::ProtocolProposition(proposition));
+        self.checked_type(type_id)
     }
 
     fn type_id(&self, address: TypeAddress) -> TypeID {
@@ -601,6 +643,7 @@ impl DiagnosticDisplay for TypeDisplay<'_> {
             Some(TypeData::Universe(level)) => {
                 formatter.write_fmt(format_args!("Universe({})", level.value()))
             }
+            Some(TypeData::ProtocolProposition(_)) => formatter.write_str("<protocol-proposition>"),
             Some(TypeData::RigidParameterType(declaration)) => formatter.write_str(
                 self.store
                     .rigid_parameter_names
@@ -620,6 +663,7 @@ impl fmt::Display for TypeDisplay<'_> {
             Some(TypeData::Error) => formatter.write_str("<error>"),
             Some(TypeData::Builtin(builtin)) => formatter.write_str(builtin.source_name()),
             Some(TypeData::Universe(level)) => write!(formatter, "Universe({})", level.value()),
+            Some(TypeData::ProtocolProposition(_)) => formatter.write_str("<protocol-proposition>"),
             Some(TypeData::RigidParameterType(declaration)) => formatter.write_str(
                 self.store
                     .rigid_parameter_names

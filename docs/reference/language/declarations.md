@@ -263,7 +263,8 @@ struct Point: Printable
 ```
 
 This is equivalent to writing a separate `implement Printable for Point {}` declaration.
-The conformance's requirements are satisfied by whatever visible functions match---whether declared at module scope or inside an `implement` block.
+Each requirement must have one exact satisfying callable declaration, as
+described under [Satisfying Requirements](#satisfying-requirements).
 
 ### Generic Structs
 
@@ -327,7 +328,8 @@ enum Direction: Printable
 ```
 
 This is equivalent to writing a separate `implement Printable for Direction {}` declaration.
-The conformance's requirements are satisfied by whatever visible functions match---whether declared at module scope or inside an `implement` block.
+Each requirement must have one exact satisfying callable declaration, as
+described under [Satisfying Requirements](#satisfying-requirements).
 
 ### Generic Enums
 
@@ -455,14 +457,26 @@ interface Printable
 ```
 
 A source interface is elaborated through a more general, protocol-first
-semantic model. An interface `I<P...>` introduces an internal protocol
-proposition constructor with an implicit leading parameter for the conforming
-type, schematically `protocol I<This, P...>`. A constraint that requires `T` to
-conform to `I<A...>` specializes that proposition as `I<T, A...>`, and
-`implement I<A...> for T` provides a witness of the specialized proposition.
-`protocol` names an internal semantic concept in this model; Lace does not
-currently provide surface syntax for declaring a protocol without the implicit
-`This` parameter.
+semantic model. The declaration names a surface interface constructor whose
+written telescope is `<P...>`. Applying those written arguments yields an
+interface specialization `I<A...>` that still awaits its conforming subject.
+
+Semantic checking also constructs a complete internal protocol telescope by
+inserting a leading `This: Type` parameter before the written parameters,
+schematically `protocol I<This: Type, P...>`. `This` is a reserved binding in an
+interface declaration: source cannot redeclare it, but may name it in generic
+parameter annotations, constraints, and requirements. Supplying both the
+subject and written arguments produces the fully applied protocol proposition
+`I<T, A...>`. That proposition is a type whose values are conformance witnesses.
+`protocol` and the `Protocol` classifier name internal semantic concepts; Lace
+does not currently provide either with a surface declaration or type spelling.
+
+The surface constructor and its specializations are compile-time generic
+values, not types. A constraint such as `T: I<A...>` or a conformance header
+such as `implement I<A...> for T` supplies the missing subject and requires or
+defines a witness of the resulting proposition. See
+[Interfaces](./types.md#interfaces) for the complete distinction between
+interface constructors, protocol propositions, and witness values.
 
 Functions declared inside an `interface` use an explicit `this` parameter to refer to the conforming type.
 When the `this` parameter appears without a type annotation, it implicitly has the type `This`---a placeholder for whatever type conforms to the interface.
@@ -470,8 +484,9 @@ When the `this` parameter appears without a type annotation, it implicitly has t
 An interface body currently contains only bodyless callable requirements. A
 requirement records a function signature but has no block. Ordinary function
 definitions, including functions written inside an `implement` block, still
-require blocks. Surface syntax for associated-type requirements and for default
-requirement bodies is deferred.
+require blocks. Interface inheritance, associated-type requirements, and
+default requirement bodies are deferred; the current requirement set consists
+exactly of the callables written in the interface body.
 
 ### When Interface Functions Are Callable
 
@@ -487,7 +502,10 @@ func print_it<T: Printable>(value: T)
 ```
 
 When a concrete type conforms to an interface via an `implement` block, the functions declared in that `implement` block are visible for lookup on the concrete type (see [Implementation Declarations](#implementation-declarations)).
-The interface's function *signatures* define the contract; the `implement` block's function *definitions* provide the concrete implementations, and those definitions are always callable on the type.
+The interface's function *signatures* define the contract. The conformance
+witness identifies the exact satisfying function definitions, whether they
+come from the `implement` body or the visible enclosing scope. Those definitions
+remain ordinary callables on the concrete type.
 
 > Note:
 >
@@ -527,6 +545,13 @@ implement Printable for Point
 }
 ```
 
+The expression before `for` must denote a surface interface constructor or an
+interface specialization that has received all of its written arguments and
+still awaits a subject. The expression after `for` supplies that subject.
+Together they determine one fully applied protocol proposition. The unnamed
+`implement` declaration introduces a conformance witness of that proposition
+which is eligible for automatic resolution.
+
 As in `interface` declarations, a `this` parameter inside an `implement` block may elide its type annotation.
 The implicit type is the concrete type named in the `implement` declaration (here, `Point`).
 
@@ -558,8 +583,20 @@ Plain `implement` blocks serve the same organizational role as `impl` blocks in 
 
 ### Satisfying Requirements
 
-An `implement Interface for Type` declaration must provide a satisfying definition for every requirement of the interface that does not have a default.
-However, if a function that already exists at the enclosing scope satisfies a requirement, the `implement` body need not redefine it.
+An `implement Interface for Type` declaration must provide a satisfying
+definition for every callable requirement. The current interface surface has no
+default requirement bodies, so every requirement is resolved explicitly.
+
+For each requirement, semantic checking substitutes the conformance subject and
+the interface's written arguments into its signature. It first searches the
+implementation body for one exact canonical callable-signature match. If the
+body contains no exact match, it then searches the visible enclosing
+declarations. A satisfying declaration is a declaration in its own right,
+distinct from the requirement declaration whose contract it fulfills. Implicit
+conversions, overload ranking, source order, and specialization preferences do
+not turn an inexact or ambiguous set into a match. No match in either tier
+leaves the conformance incomplete; more than one exact match within the selected
+tier is an ambiguity.
 
 For example, if a module-scope function already provides the right signature:
 
@@ -575,6 +612,10 @@ then the `implement` body can be empty, because the existing function satisfies 
 ```
 implement Printable for Point {}
 ```
+
+The resulting witness records the conformance implementation, its substitutions,
+and the exact satisfying declaration selected for every requirement. Later
+checking and lowering consume that evidence rather than repeating the search.
 
 ### Visibility of Declarations Inside `implement`
 
@@ -1021,11 +1062,16 @@ expression. The syntax `Name: Type` introduces a type parameter, while
 refer to earlier generic parameters.
 
 The annotation may be omitted for a type parameter: `<T>` is sugar for
-`<T: Type>`. When the expression after `:` resolves to an interface rather than
-a type, the binder is also conformance sugar. Thus `<T: Printable>` means
-`<T: Type> where T: Printable`. The shorthand is accepted because it is common
-and readable even though `:` also introduces the declared type in `<N: Int>`.
-Name resolution of the expression after `:` determines which meaning applies.
+`<T: Type>`. When the expression after `:` resolves to a surface interface
+constructor or a specialization awaiting its subject rather than to a type,
+the binder is also conformance sugar. Semantic checking supplies the new
+parameter as that subject. Thus `<T: Printable>` means
+`<T: Type> where T: Printable`, and `<T: Collection<Element>>` requires a
+witness of the proposition formed by supplying `T` to
+`Collection<Element>`. The shorthand is accepted because it is common and
+readable even though `:` also introduces the declared type in `<N: Int>`.
+Name resolution and semantic classification of the expression after `:`
+determine which meaning applies.
 
 A generic parameter clause must contain at least one parameter. A trailing
 comma is permitted, as in `<N: Int, Element,>`.
@@ -1079,7 +1125,10 @@ A `where` clause consists of the keyword `where` followed by a comma-separated l
 A *constraint* restricts the compile-time values that may be substituted for a generic parameter.
 The following forms of constraint are anticipated:
 
-* **Conformance constraints** require that the type denoted by a parameter conform to an interface: `T: Comparable`.
+* **Conformance constraints** resolve the expression after `:` as a surface
+  interface constructor or specialization, supply the subject expression on
+  the left, and require a witness of the resulting protocol proposition:
+  `T: Comparable`.
 * **Same-type constraints** require that two types be identical: `T == U` or `T.Element == Int`.
 
 The full set of supported constraint forms is still being refined.
@@ -1181,7 +1230,8 @@ implement Printable for Point {}
 implement Hashable for Point {}
 ```
 
-The conformance's requirements are satisfied by whatever visible functions match---whether declared at module scope or inside an `implement` block.
+Each requirement must have one exact satisfying callable declaration, as
+described under [Satisfying Requirements](#satisfying-requirements).
 The header syntax is purely a convenience for declaring intent; it does not change lookup rules or visibility.
 
 For record types that extend a base type, interface conformances appear after the `extends` clause:

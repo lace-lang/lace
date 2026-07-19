@@ -20,9 +20,11 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
-    BuiltinType, DeclContentKind, DeclRef, DeclarationIndex, GenericParameterSignature,
-    GenericSignature, SemanticDatabase, SemanticFact, SemanticQuery, SubstitutionEnvironmentError,
-    SubstitutionEnvironmentID, TypeID, TypeProjectionError, TypeStore, TypeStoreError,
+    BuiltinType, ConformanceWitnessID, DeclContentKind, DeclRef, DeclarationIndex,
+    GenericParameterSignature, GenericSignature, ProtocolConstructorID, ProtocolStore,
+    ProtocolStoreError, SemanticDatabase, SemanticFact, SemanticQuery,
+    SubstitutionEnvironmentError, SubstitutionEnvironmentID, TypeID, TypeProjectionError,
+    TypeStore, TypeStoreError, UniverseLevel,
 };
 
 /// One exact semantic value known during compilation.
@@ -37,6 +39,10 @@ enum ConcreteValueKind {
     Type(TypeID),
     /// One signed integer together with the type and width that interpret it.
     SignedInteger(SignedIntegerValue),
+    /// A nominal constructor for specialized protocol propositions.
+    ProtocolConstructor(ProtocolConstructorID),
+    /// A concrete value proving one specialized protocol proposition.
+    ConformanceWitness(ConformanceWitnessID),
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -68,21 +74,57 @@ impl ConcreteValue {
         }
     }
 
+    pub(crate) fn protocol_constructor(constructor: ProtocolConstructorID) -> Self {
+        Self {
+            kind: ConcreteValueKind::ProtocolConstructor(constructor),
+        }
+    }
+
+    pub(crate) fn conformance_witness(witness: ConformanceWitnessID) -> Self {
+        Self {
+            kind: ConcreteValueKind::ConformanceWitness(witness),
+        }
+    }
+
     /// Projects the canonical identity from a concrete type value.
     pub fn as_type_value(self) -> Option<TypeID> {
         match self.kind {
             ConcreteValueKind::Type(type_id) => Some(type_id),
-            ConcreteValueKind::SignedInteger(_) => None,
+            ConcreteValueKind::SignedInteger(_)
+            | ConcreteValueKind::ProtocolConstructor(_)
+            | ConcreteValueKind::ConformanceWitness(_) => None,
         }
     }
 
     /// Projects a signed integer as `(type, width, mathematical value)`.
     pub fn as_signed_integer(self) -> Option<(TypeID, u16, i128)> {
         match self.kind {
-            ConcreteValueKind::Type(_) => None,
+            ConcreteValueKind::Type(_)
+            | ConcreteValueKind::ProtocolConstructor(_)
+            | ConcreteValueKind::ConformanceWitness(_) => None,
             ConcreteValueKind::SignedInteger(integer) => {
                 Some((integer.type_id, integer.bit_width, integer.value))
             }
+        }
+    }
+
+    /// Projects the nominal identity from a protocol-constructor value.
+    pub fn as_protocol_constructor(self) -> Option<ProtocolConstructorID> {
+        match self.kind {
+            ConcreteValueKind::ProtocolConstructor(constructor) => Some(constructor),
+            ConcreteValueKind::Type(_)
+            | ConcreteValueKind::SignedInteger(_)
+            | ConcreteValueKind::ConformanceWitness(_) => None,
+        }
+    }
+
+    /// Projects the proof identity from a conformance-witness value.
+    pub fn as_conformance_witness(self) -> Option<ConformanceWitnessID> {
+        match self.kind {
+            ConcreteValueKind::ConformanceWitness(witness) => Some(witness),
+            ConcreteValueKind::Type(_)
+            | ConcreteValueKind::SignedInteger(_)
+            | ConcreteValueKind::ProtocolConstructor(_) => None,
         }
     }
 }
@@ -500,6 +542,9 @@ pub enum CompileTimeNormalizationError {
     SubstitutionEnvironment {
         source: SubstitutionEnvironmentError,
     },
+    ProtocolValue {
+        source: ProtocolStoreError,
+    },
 }
 
 impl fmt::Display for CompileTimeNormalizationError {
@@ -554,6 +599,7 @@ impl fmt::Display for CompileTimeNormalizationError {
                 formatter.write_str("the compile-time term's semantic type is unavailable")
             }
             Self::SubstitutionEnvironment { source } => source.fmt(formatter),
+            Self::ProtocolValue { source } => source.fmt(formatter),
         }
     }
 }
@@ -564,6 +610,7 @@ impl Error for CompileTimeNormalizationError {
             Self::TypeClassification { source, .. } => Some(source),
             Self::TypeProjection { source, .. } => Some(source),
             Self::SubstitutionEnvironment { source } => Some(source),
+            Self::ProtocolValue { source } => Some(source),
             Self::ForeignType { .. }
             | Self::ForeignDeclaration { .. }
             | Self::ForeignEnvironment { .. }
@@ -634,6 +681,7 @@ enum EvaluationValue {
 pub struct CompileTimeNormalizer<'a> {
     types: &'a TypeStore,
     declarations: &'a DeclarationIndex,
+    protocols: &'a ProtocolStore,
     semantic_database: &'a SemanticDatabase,
     terms: &'a CompileTimeTermStore,
 }
@@ -642,12 +690,18 @@ impl<'a> CompileTimeNormalizer<'a> {
     pub(crate) fn new(
         types: &'a TypeStore,
         declarations: &'a DeclarationIndex,
+        protocols: &'a ProtocolStore,
         semantic_database: &'a SemanticDatabase,
         terms: &'a CompileTimeTermStore,
     ) -> Self {
+        assert!(
+            protocols.shares_program_with(types, declarations),
+            "compile-time normalization requires one coherent semantic-program owner"
+        );
         Self {
             types,
             declarations,
+            protocols,
             semantic_database,
             terms,
         }
@@ -1199,6 +1253,21 @@ impl<'a> CompileTimeNormalizer<'a> {
                         CompileTimeTerm::Concrete(ConcreteValue::type_value(type_id)),
                         type_id,
                     )
+                } else if value.as_protocol_constructor().is_some() {
+                    self.types.universe(UniverseLevel::new(1))
+                } else if let Some(witness) = value.as_conformance_witness() {
+                    let witness = self.protocols.witness(witness).ok_or_else(|| {
+                        CompileTimeNormalizationError::ProtocolValue {
+                            source: self
+                                .protocols
+                                .witness_value(witness)
+                                .expect_err("an unresolved witness value should be rejected"),
+                        }
+                    })?;
+                    self.protocols
+                        .proposition(witness.proposition())
+                        .expect("an interned witness retains its proposition")
+                        .checked_type()
                 } else {
                     let denoted_type = self.types.project_type_term(term).map_err(|source| {
                         CompileTimeNormalizationError::TypeProjection { term, source }
@@ -1252,6 +1321,16 @@ impl<'a> CompileTimeNormalizer<'a> {
                     })
                 }
             }
+            ConcreteValueKind::ProtocolConstructor(constructor) => self
+                .protocols
+                .constructor_value(constructor)
+                .map(|_| ())
+                .map_err(|source| CompileTimeNormalizationError::ProtocolValue { source }),
+            ConcreteValueKind::ConformanceWitness(witness) => self
+                .protocols
+                .witness_value(witness)
+                .map(|_| ())
+                .map_err(|source| CompileTimeNormalizationError::ProtocolValue { source }),
         }
     }
 
@@ -1277,7 +1356,9 @@ impl<'a> CompileTimeNormalizer<'a> {
     fn signed_integer(&self, value: ConcreteValue) -> Option<SignedIntegerValue> {
         match value.kind {
             ConcreteValueKind::SignedInteger(integer) => Some(integer),
-            ConcreteValueKind::Type(_) => None,
+            ConcreteValueKind::Type(_)
+            | ConcreteValueKind::ProtocolConstructor(_)
+            | ConcreteValueKind::ConformanceWitness(_) => None,
         }
     }
 

@@ -180,7 +180,8 @@ impl AliasDeclarationSyntax {
 ///
 /// The expression uses the ordinary expression grammar.  This node records
 /// only the colon form; it does not decide whether the expression denotes a
-/// type, an interface used as conformance sugar, or another contextual entity.
+/// type, an interface constructor used as conformance sugar, or another
+/// contextual entity.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ColonAnnotationSyntax {
     span: Span,
@@ -335,9 +336,10 @@ impl FunctionDeclarationSyntax {
 
 /// Concrete syntax for a source interface declaration.
 ///
-/// The CST preserves only the surface's implicit-`This` form. Semantic
-/// elaboration later turns this declaration into the protocol-first internal
-/// proposition described by the language reference.
+/// The CST preserves the written telescope of the surface interface
+/// constructor. Semantic elaboration adds the synthesized leading `This`
+/// binding to form the complete internal protocol-constructor telescope; a
+/// protocol proposition does not exist until a subject is also supplied.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InterfaceDeclarationSyntax {
     span: Span,
@@ -480,7 +482,10 @@ impl ImplementationDeclarationSyntax {
         self.generic_parameters.as_ref()
     }
 
-    /// Returns the interface-and-`for` prefix of a conformance implementation.
+    /// Returns the optional interface-and-`for` prefix.
+    ///
+    /// The prefix's expression is expected to await the subject written after
+    /// `for`; syntax does not enforce that semantic classification.
     pub fn conformance(&self) -> Option<&ConformanceImplementationPrefixSyntax> {
         self.conformance.as_ref()
     }
@@ -502,6 +507,9 @@ impl ImplementationDeclarationSyntax {
 }
 
 /// The grouped `InterfaceExpression for` prefix of a conformance implementation.
+///
+/// Semantic checking requires the expression to denote a surface interface
+/// constructor or specialization that awaits the subject written after `for`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConformanceImplementationPrefixSyntax {
     span: Span,
@@ -515,7 +523,7 @@ impl ConformanceImplementationPrefixSyntax {
         self.span
     }
 
-    /// Returns the expression expected to denote the conformed-to interface.
+    /// Returns the expression expected to denote an interface specialization.
     pub fn interface_expression(&self) -> &ExpressionSyntax {
         &self.interface_expression
     }
@@ -776,7 +784,7 @@ impl WhereConformanceConstraintSyntax {
         &self.colon
     }
 
-    /// Returns the expression expected to denote an interface proposition.
+    /// Returns the expression expected to denote an interface specialization.
     pub fn interface_expression(&self) -> &ExpressionSyntax {
         &self.interface_expression
     }
@@ -1181,7 +1189,8 @@ impl ExpressionSyntax {
 ///
 /// The parser records the prefix only when `some` is followed by an operand;
 /// a lone `some` remains an ordinary identifier. Semantic checking determines
-/// whether the operand actually denotes an interface proposition.
+/// whether the operand denotes an interface constructor or specialization that
+/// can receive the opaque type as its subject.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SomeExpressionSyntax {
     span: Span,

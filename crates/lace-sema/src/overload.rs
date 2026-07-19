@@ -649,10 +649,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 if let Some(explicit_generic_arguments) = explicit_generic_arguments {
                     let prepared_generic =
                         match super::specialization::prepare_generic_specialization_with_signature(
-                            &self.types,
-                            &self.declarations,
-                            &self.semantic_database,
-                            &self.compile_time_terms,
+                            self.specialization_context(),
                             declaration,
                             &generic_signature,
                             explicit_generic_arguments.arguments().iter().copied(),
@@ -678,13 +675,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                                 ));
                             }
                         };
-                    let prepared = prepared_generic.instantiate_callable(
-                        &self.types,
-                        &self.declarations,
-                        &self.semantic_database,
-                        &self.compile_time_terms,
-                        &callable_signature,
-                    );
+                    let prepared = prepared_generic
+                        .instantiate_callable(self.specialization_context(), &callable_signature);
                     let signature = prepared.callable_signature().clone();
 
                     (
@@ -887,6 +879,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let normalizer = CompileTimeNormalizer::new(
             &self.types,
             &self.declarations,
+            &self.protocols,
             &self.semantic_database,
             &self.compile_time_terms,
         );
@@ -1114,10 +1107,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         // generic declaration.
         let generic_specialization =
             match super::specialization::prepare_generic_specialization_with_signature(
-                &self.types,
-                &self.declarations,
-                &self.semantic_database,
-                &self.compile_time_terms,
+                self.specialization_context(),
                 declaration,
                 generic_signature,
                 inferred_arguments
@@ -1136,13 +1126,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                     );
                 }
             };
-        let specialization = generic_specialization.instantiate_callable(
-            &self.types,
-            &self.declarations,
-            &self.semantic_database,
-            &self.compile_time_terms,
-            callable_signature,
-        );
+        let specialization = generic_specialization
+            .instantiate_callable(self.specialization_context(), callable_signature);
 
         InferredGenericPreparation::Ready {
             world: Box::new(GroundCandidateInferenceWorld::solved(world)),

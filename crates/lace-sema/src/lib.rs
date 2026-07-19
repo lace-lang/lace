@@ -9,6 +9,9 @@ mod declarations;
 mod elaboration;
 mod identity;
 mod overload;
+#[cfg(test)]
+mod protocol_contract_tests;
+mod protocols;
 mod query;
 mod semantic_database;
 mod solver;
@@ -31,8 +34,12 @@ pub use declarations::{
     SynthesizedDeclOrigin, SynthesizedDeclRole,
 };
 pub use identity::{
-    DeclBindingID, DeclContentID, ScopeID, SemanticProgramID, SubstitutionEnvironmentID, SyntaxID,
-    TypeID,
+    ConformanceWitnessID, DeclBindingID, DeclContentID, ProtocolConstructorID,
+    ProtocolPropositionID, ScopeID, SemanticProgramID, SubstitutionEnvironmentID, SyntaxID, TypeID,
+};
+pub use protocols::{
+    ConformanceWitness, ProtocolConstructor, ProtocolProposition, ProtocolStore,
+    ProtocolStoreError, RequirementImplementation,
 };
 pub use semantic_database::{
     RedeclarationValidation, SemanticDatabase, SemanticFact, SemanticFactRecord, SemanticQuery,
@@ -134,6 +141,7 @@ pub fn check_modules_with_scraps(
 pub struct CheckedProgram {
     types: TypeStore,
     declarations: DeclarationIndex,
+    protocols: ProtocolStore,
     semantic_database: SemanticDatabase,
     modules: Vec<HIRModule>,
 }
@@ -147,6 +155,11 @@ impl CheckedProgram {
     /// Returns the program-owned declaration inventory.
     pub fn declarations(&self) -> &DeclarationIndex {
         &self.declarations
+    }
+
+    /// Returns program-owned protocol constructors, propositions, and witnesses.
+    pub fn protocols(&self) -> &ProtocolStore {
+        &self.protocols
     }
 
     /// Returns the memoized semantic facts that justify this program's HIR.
@@ -167,6 +180,7 @@ impl CheckedProgram {
         CompileTimeNormalizer::new(
             &self.types,
             &self.declarations,
+            &self.protocols,
             &self.semantic_database,
             terms,
         )
@@ -1128,6 +1142,7 @@ struct SemanticChecker<'syntax> {
     types: TypeStore,
     solver: solver::Solver,
     declarations: DeclarationIndex,
+    protocols: ProtocolStore,
     semantic_database: SemanticDatabase,
     compile_time_terms: CompileTimeTermStore,
     indexed_aliases: Vec<IndexedAlias<'syntax>>,
@@ -1211,11 +1226,13 @@ impl<'syntax> SemanticChecker<'syntax> {
         let types = TypeStore::new(program);
         let solver = solver::Solver::new(&types);
         let declarations = DeclarationIndex::new(program, &types);
+        let protocols = ProtocolStore::new(program);
 
         Self {
             types,
             solver,
             declarations,
+            protocols,
             semantic_database: SemanticDatabase::new(),
             compile_time_terms: CompileTimeTermStore::new(),
             indexed_aliases: Vec::new(),
@@ -1225,6 +1242,16 @@ impl<'syntax> SemanticChecker<'syntax> {
             declaration_scrap_references,
             statement_scrap_references,
         }
+    }
+
+    fn specialization_context(&self) -> specialization::SpecializationContext<'_> {
+        specialization::SpecializationContext::new(
+            &self.types,
+            &self.declarations,
+            &self.protocols,
+            &self.semantic_database,
+            &self.compile_time_terms,
+        )
     }
 
     fn check_modules(
@@ -2106,6 +2133,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let normalizer = CompileTimeNormalizer::new(
             &self.types,
             &self.declarations,
+            &self.protocols,
             &self.semantic_database,
             &self.compile_time_terms,
         );
@@ -2531,6 +2559,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             Ok(CheckedProgram {
                 types: self.types,
                 declarations: self.declarations,
+                protocols: self.protocols,
                 semantic_database: self.semantic_database,
                 modules,
             })
@@ -3799,10 +3828,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
 
         let prepared_generic = match specialization::prepare_generic_specialization_with_signature(
-            &self.types,
-            &self.declarations,
-            &self.semantic_database,
-            &self.compile_time_terms,
+            self.specialization_context(),
             generic,
             &template_signature,
             arguments,
@@ -3820,13 +3846,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                 return None;
             }
         };
-        let prepared = prepared_generic.instantiate_callable(
-            &self.types,
-            &self.declarations,
-            &self.semantic_database,
-            &self.compile_time_terms,
-            &template_callable,
-        );
+        let prepared = prepared_generic
+            .instantiate_callable(self.specialization_context(), &template_callable);
         let prepared_inner = prepared.inner_content();
         let prepared_signature = prepared.callable_signature().clone();
         let specialized = prepared

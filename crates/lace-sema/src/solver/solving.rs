@@ -44,11 +44,11 @@ impl<T> Default for DirectedBounds<T> {
     }
 }
 
-/// A non-directional requirement that a subject type satisfy a protocol.
+/// A non-directional requirement pairing a subject with an interface term.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ConformanceGoal {
     pub(super) subject: ExistentialVariableID,
-    pub(super) protocol: SolverTermID,
+    pub(super) interface_term: SolverTermID,
     pub(super) origin: InferenceOrigin,
 }
 
@@ -417,20 +417,20 @@ impl InferenceWorldState {
         &mut self,
         types: &TypeStore,
         variable: ExistentialVariableID,
-        protocol: SolverTermID,
+        interface_term: SolverTermID,
         origin: InferenceOrigin,
     ) -> Result<(), SolverError> {
         self.validate_type_lane_variable(types, variable)?;
-        // Interfaces inhabit meta-level 1 rather than denoting ordinary
-        // types. The future protocol classifier will strengthen this endpoint
-        // check; projecting it as a type here would assert the wrong category.
-        self.validate_constraint_endpoint(types, variable, protocol)?;
+        // This solver-local term is still a subject-awaiting interface
+        // specialization, not the durable `Protocol`-classified proposition
+        // that can be formed only after its subject and arguments are ground.
+        self.validate_constraint_endpoint(types, variable, interface_term)?;
         self.variables[variable.index]
             .bounds
             .conformances
             .push(ConformanceGoal {
                 subject: variable,
-                protocol,
+                interface_term,
                 origin,
             });
         self.bump_revision();
@@ -700,7 +700,7 @@ impl InferenceWorldState {
     ///
     /// Poison belongs to the complete constraint set, not to whichever lane
     /// happens to supply a candidate. Inspecting every endpoint here prevents a
-    /// non-preferred bound or proposition from being hidden by an earlier
+    /// non-preferred bound or conformance request from being hidden by an earlier
     /// contradiction or an empty preferred candidate pool.
     fn constraint_set_is_poisoned(
         &self,
@@ -725,7 +725,7 @@ impl InferenceWorldState {
             }
         }
         for goal in &bounds.conformances {
-            if self.ground_term_knowledge(types, goal.protocol, prospective)?
+            if self.ground_term_knowledge(types, goal.interface_term, prospective)?
                 == GroundTermKnowledge::Poisoned
             {
                 poisoned = true;
@@ -1211,9 +1211,9 @@ impl InferenceWorldState {
                     subject: goal.subject,
                 });
             }
-            let _protocol = prospective.term(goal.protocol)?;
+            let _interface_term = prospective.term(goal.interface_term)?;
             // later implementation supplies the conformance oracle. Until then, retaining
-            // the proposition blocks a guess but does not hide a contradiction
+            // the request blocks a guess but does not hide a contradiction
             // already proved by an independent relation lane.
             self.merge_candidate_check(
                 &mut result,

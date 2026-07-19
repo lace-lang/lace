@@ -104,7 +104,7 @@ stratifies values by *meta-level* and provides a tower of *universe* types.
   normally think of as "types," including `Int`, `String`, `Bool`,
   `Array<3, Int>`, and user-defined types.
 * **Meta-level 2** contains types that classify meta-level-1 values, including
-  `Type` and `Universe(1)`.
+  `Type`, `Protocol`, and `Universe(1)`.
 
 `Universe(N)` classifies values at meta-level *N* or lower, and its own type is
 `Universe(N + 1)`. `Universe(N)` is specification notation for this indefinitely
@@ -118,6 +118,14 @@ meta-level 2, and its most specific type is `Universe(2)`. This arrangement
 avoids the inconsistent equation `Type : Type` while reserving room for other
 built-in classifiers at the same meta-level.
 
+`Protocol` is another built-in classifier at meta-level 2. Its instances are
+fully applied protocol propositions: meta-level-1 types whose values are
+conformance witnesses. `Protocol` is a proper subtype of `Universe(1)`, but it
+is distinct from `Type`; a protocol proposition is therefore a type without
+being an ordinary type. The `Protocol` term itself has `Universe(2)` as its most
+specific type. `Protocol` is specification notation for a compiler-kernel
+concept and has no Lace surface spelling.
+
 ### Terminology
 
 Throughout this reference, the following conventions apply:
@@ -126,7 +134,7 @@ Throughout this reference, the following conventions apply:
 * **ordinary value** --- a meta-level-0 value (e.g., the `Int` `5`, the `String` `"hello"`).
 * **type** --- on its own, may refer to any type (meta-level 1 or above).
 * **ordinary type** --- a meta-level-1 value that is an instance of `Type` (e.g., `Int`, `String`, `Array<3, Float>`).
-* **kind** --- a meta-level-2 type, including `Type` itself.
+* **kind** --- a meta-level-2 type, including `Type` and `Protocol`.
 
 Where the meaning is clear from context, the unqualified terms "value" and "type" may be used informally to mean "ordinary value" and "ordinary type," respectively.
 
@@ -610,31 +618,57 @@ bodies are deferred.
 A type conforms to an interface through an explicit `implement` declaration.
 All declarations inside an `implement` block---whether a plain implementation or a conformance implementation---are visible for lookup on the type (see [Implementation Declarations](./declarations.md#implementation-declarations)).
 
-Semantically, a source interface `I<P...>` elaborates to an internal protocol
-proposition constructor with an implicit leading conforming-type parameter,
-schematically `protocol I<This, P...>`. Requiring `T` to conform to `I<A...>`
-specializes that proposition as `I<T, A...>`, while
-`implement I<A...> for T` supplies its witness. Protocols are the general
-internal representation; Lace does not currently expose a surface `protocol`
-declaration form. See [Interface Declarations](./declarations.md#interface-declarations)
-for the canonical surface syntax and elaboration rule.
+The semantic model distinguishes four related concepts:
 
-An interface is a value at meta-level 1---the same level as ordinary types---but it is *not* itself an ordinary type.
-Rather than being a set of ordinary values, an interface describes a set of *requirements* that ordinary types may satisfy.
-The meaningful relationship is *conformance*: the proposition that an ordinary type satisfies an interface's requirements.
-When such a proposition holds, it is backed by a *conformance witness*---an ordinary value (meta-level 0) that provides concrete implementations of the interface's requirements for that type.
-Operationally, a conformance witness can be thought of as a struct of function pointers.
+* A **surface interface constructor** is the compile-time generic value named by
+  an interface declaration `I<P...>`. Applying its written arguments produces
+  an **interface specialization** `I<A...>` that still awaits the conforming
+  subject. Even an interface with no written parameters, such as `Printable`,
+  denotes this subject-awaiting form in source.
+* An **internal protocol constructor** is the general constructor obtained by
+  adding a synthesized leading `This: Type` parameter to the interface's
+  written telescope: schematically, `protocol I<This: Type, P...>`. The name
+  `This` is reserved by an interface declaration and is available in its
+  generic annotations, constraints, and requirements. Lace does not currently
+  expose a surface `protocol` declaration form.
+* A **protocol proposition** is the fully applied result `I<T, A...>` after the
+  conforming subject `T` has been supplied. It is a type classified by the
+  kernel-only `Protocol` classifier, not an ordinary type classified by `Type`.
+* A **conformance witness** is a value of a protocol proposition. It identifies
+  the conformance implementation and the distinct satisfying declaration chosen
+  for each requirement, under the substitutions that specialize both.
 
-The constraint syntax `T : Printable` in a generic parameter list is shorthand for requiring that a conformance witness exists for `T` with respect to `Printable`.
+A constructor or subject-awaiting specialization is a compile-time generic
+value, not a type. Its precise type is a dependent generic-arrow type. A
+compiler whose checked term representation cannot yet express that arrow may
+conservatively classify the term with `Universe(1)`, but must not thereby treat
+the term as a type or as a protocol proposition.
+
+The proposition `I<T, A...>` holds exactly when semantic checking obtains a
+conformance witness whose type is that proposition. This conformance judgment
+is separate from type identity, true subtyping, and implicit convertibility.
+In particular, conforming to an interface does not make `T` a subtype of either
+the interface specialization or its protocol proposition.
+
+The constraint syntax `T: Printable` first resolves `Printable` as a surface
+interface constructor, forms the subject-awaiting specialization, and supplies
+`T` to obtain the proposition whose witness is required. Generic interface
+arguments work the same way: `T: Collection<Element>` requires a witness of the
+fully applied proposition represented schematically as
+`Collection<T, Element>`.
 
 An unnamed `implement Printable for Point` declaration introduces a witness that
 is eligible for automatic conformance resolution. When checking a constraint,
 the compiler gathers the unnamed witnesses visible at that use site and must
 find a unique applicable witness. Finding none leaves the constraint
-unsatisfied; finding more than one is an ambiguity. Source order is never a
-tie-breaker.
+unsatisfied; finding more than one is an ambiguity. Neither source order nor a
+specificity preference manufactures a winner in the initial model. Named
+first-class witness declarations are deferred; if introduced, they are
+explicit-only by default rather than silently joining automatic resolution.
 
-Because an interface is not an ordinary type, using an interface name in a position where an ordinary type is expected (e.g., as a parameter type) is an error:
+Because an interface constructor or subject-awaiting specialization is not a
+type, using one in a position where an ordinary type is expected (for example,
+as a parameter type) is an error:
 
 ```
 func print(value: Printable) {} // ERROR: `Printable` is an interface, not a type.
@@ -667,7 +701,10 @@ items.append("hello")
 Semantically, `any Printable` is equivalent to the existential quantification `exists T: Printable . T`.
 At runtime, a value of type `any Printable` carries both the underlying value and a *conformance witness* that provides access to the interface's requirements for the value's concrete type.
 
-Because the concrete type is erased, only the operations declared by the interface (and its inherited interfaces) are available on a value of `any` type.
+Because the concrete type is erased, only the operations declared by the
+interface are available on a value of `any` type. Interface inheritance is a
+deferred extension rather than part of the currently specified requirement
+model.
 
 ### `some` Types
 
@@ -678,8 +715,9 @@ position.
 
 Syntactically, `some InterfaceExpression` is a prefix form in the ordinary
 expression grammar. Its operand is checked contextually to determine whether it
-denotes an interface; `some` does not introduce a separate type-expression
-grammar.
+denotes an interface constructor or subject-awaiting specialization; `some`
+supplies the hidden type as that specialization's subject and does not introduce
+a separate type-expression grammar.
 
 When used as a **parameter type**, `some` is shorthand for universal quantification---the function accepts any conforming type, and each call site may provide a different concrete type:
 

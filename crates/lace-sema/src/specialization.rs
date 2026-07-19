@@ -20,9 +20,51 @@ use crate::{
     CallableSignature, CheckedProgram, CheckedTypeTerm, CompileTimeNormalForm,
     CompileTimeNormalizationError, CompileTimeNormalizer, CompileTimeTerm, CompileTimeTermStore,
     DeclContentID, DeclContentKind, DeclRef, DeclarationIndex, GenericSignature,
-    NormalizationEnvironment, SemanticDatabase, SemanticFact, SemanticQuery,
+    NormalizationEnvironment, ProtocolStore, SemanticDatabase, SemanticFact, SemanticQuery,
     SubstitutionEnvironmentError, TrueSubtypeRelation, TypeID, TypeStore, TypeStoreError,
 };
+
+/// Read-only semantic services needed to prepare one generic specialization.
+///
+/// Keeping these stores together makes owner coherence explicit and prevents
+/// every overload path from growing another positional parameter whenever the
+/// semantic kernel gains a program-owned service.
+#[derive(Clone, Copy)]
+pub(crate) struct SpecializationContext<'a> {
+    types: &'a TypeStore,
+    declarations: &'a DeclarationIndex,
+    protocols: &'a ProtocolStore,
+    semantic_database: &'a SemanticDatabase,
+    terms: &'a CompileTimeTermStore,
+}
+
+impl<'a> SpecializationContext<'a> {
+    pub(crate) fn new(
+        types: &'a TypeStore,
+        declarations: &'a DeclarationIndex,
+        protocols: &'a ProtocolStore,
+        semantic_database: &'a SemanticDatabase,
+        terms: &'a CompileTimeTermStore,
+    ) -> Self {
+        Self {
+            types,
+            declarations,
+            protocols,
+            semantic_database,
+            terms,
+        }
+    }
+
+    fn normalizer(self) -> CompileTimeNormalizer<'a> {
+        CompileTimeNormalizer::new(
+            self.types,
+            self.declarations,
+            self.protocols,
+            self.semantic_database,
+            self.terms,
+        )
+    }
+}
 
 /// One argument presented to explicit generic specialization.
 ///
@@ -77,13 +119,10 @@ impl PreparedGenericSpecialization {
     /// signature while the declaration inventory remains unchanged.
     pub(crate) fn instantiate_callable(
         self,
-        types: &TypeStore,
-        declarations: &DeclarationIndex,
-        semantic_database: &SemanticDatabase,
-        terms: &CompileTimeTermStore,
+        context: SpecializationContext<'_>,
         template: &CallableSignature,
     ) -> PreparedCallableSpecialization {
-        let normalizer = CompileTimeNormalizer::new(types, declarations, semantic_database, terms);
+        let normalizer = context.normalizer();
         let instantiate = |checked_type| {
             normalizer
                 .normalize_checked_type(checked_type, &self.telescope_environment)
@@ -472,10 +511,13 @@ impl CheckedProgram {
         let template_signature = template_signature.clone();
 
         let prepared = prepare_generic_specialization_with_signature(
-            &self.types,
-            &self.declarations,
-            &self.semantic_database,
-            terms,
+            SpecializationContext::new(
+                &self.types,
+                &self.declarations,
+                &self.protocols,
+                &self.semantic_database,
+                terms,
+            ),
             generic,
             &template_signature,
             arguments,
@@ -500,14 +542,13 @@ impl CheckedProgram {
     reason = "the structured error deliberately retains both normalized dependent types for diagnostics"
 )]
 pub(crate) fn prepare_generic_specialization_with_signature(
-    types: &TypeStore,
-    declarations: &DeclarationIndex,
-    semantic_database: &SemanticDatabase,
-    terms: &CompileTimeTermStore,
+    context: SpecializationContext<'_>,
     generic: DeclRef,
     template_signature: &GenericSignature,
     arguments: impl IntoIterator<Item = SpecializationArgument>,
 ) -> Result<PreparedGenericSpecialization, GenericSpecializationError> {
+    let types = context.types;
+    let declarations = context.declarations;
     if !declarations.contains_reference(generic) {
         return Err(GenericSpecializationError::ForeignDeclaration {
             declaration: generic,
@@ -557,7 +598,7 @@ pub(crate) fn prepare_generic_specialization_with_signature(
         "indexed generic content and its checked signature must describe one telescope",
     );
 
-    let normalizer = CompileTimeNormalizer::new(types, declarations, semantic_database, terms);
+    let normalizer = context.normalizer();
     let base_environment = normalizer
         .environment_for(generic.substitutions())
         .map_err(

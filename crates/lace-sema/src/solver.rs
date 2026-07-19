@@ -987,11 +987,13 @@ impl InferenceWorldState {
 
     /// Validates the owner and checked type of one durable term before import.
     ///
-    /// Concrete values and type-valued rigid parameters carry enough durable
-    /// evidence for this kernel to validate them. General rigid values and
-    /// compound compile-time terms require a proof from their declaration or
-    /// term store, so this narrow constructor rejects them until a later
-    /// integration API can accept that proof explicitly.
+    /// Type values, integer values, and type-valued rigid parameters carry
+    /// enough durable evidence for this kernel to validate them. Protocol
+    /// constructors and conformance witnesses require their `ProtocolStore`;
+    /// general rigid values and compound compile-time terms likewise require
+    /// evidence from their declaration or term store. This narrow constructor
+    /// rejects all such terms until a later integration API can accept that
+    /// evidence explicitly.
     fn validate_ground_term_type(
         &self,
         types: &TypeStore,
@@ -1015,7 +1017,7 @@ impl InferenceWorldState {
                     }
                     type_id
                 } else {
-                    unreachable!("every concrete-value case exposes its semantic type")
+                    return Err(SolverError::GroundTermRequiresProof);
                 }
             }
             CompileTimeTerm::RigidParameter(_) => {
@@ -1441,7 +1443,13 @@ impl InferenceWorldState {
             .chain(&record.bounds.convertibility.lower)
             .chain(&record.bounds.convertibility.upper)
             .map(|bound| bound.endpoint)
-            .chain(record.bounds.conformances.iter().map(|goal| goal.protocol))
+            .chain(
+                record
+                    .bounds
+                    .conformances
+                    .iter()
+                    .map(|goal| goal.interface_term),
+            )
             .chain(match record.state {
                 ExistentialState::Solved(solution) => Some(solution),
                 ExistentialState::Unsolved | ExistentialState::Poisoned => None,
@@ -5410,12 +5418,12 @@ mod tests {
             .expect("the upper bound records");
         solver
             .require_conformance(&types, variable, type_term, synthetic_origin())
-            .expect("an unsupported proposition may coexist with ground bounds");
+            .expect("an unsupported conformance request may coexist with ground bounds");
 
         let Err(SolverError::ContradictoryBounds(contradiction)) =
             solver.close_scope(&types, scope)
         else {
-            panic!("an indeterminate proposition must not hide crossed ground bounds");
+            panic!("an indeterminate conformance request must not hide crossed ground bounds");
         };
         assert_eq!(
             contradiction.kind,
@@ -5581,7 +5589,7 @@ mod tests {
             .expect("a greatest variable may have only a nonpreferred lower endpoint");
         solver
             .require_conformance(&types, conformance, poisoned, synthetic_origin())
-            .expect("the poisoned protocol proposition records");
+            .expect("the poisoned interface term records in a conformance request");
 
         solver
             .close_scope(&types, scope)
@@ -5665,9 +5673,9 @@ mod tests {
         let (int32, _) = solver
             .ground_type_value(&types, types.int32())
             .expect("Int32 is a type value");
-        let poisoned_protocol = solver
+        let poisoned_interface_term = solver
             .poisoned_term(type_classifier)
-            .expect("the poisoned protocol is well formed");
+            .expect("the poisoned interface term is well formed");
         solver
             .require_type_identity(&types, variable, int, synthetic_origin())
             .expect("the first exact records");
@@ -5675,8 +5683,13 @@ mod tests {
             .require_type_identity(&types, variable, int32, synthetic_origin())
             .expect("the conflicting exact records");
         solver
-            .require_conformance(&types, variable, poisoned_protocol, synthetic_origin())
-            .expect("the poisoned proposition records in another lane");
+            .require_conformance(
+                &types,
+                variable,
+                poisoned_interface_term,
+                synthetic_origin(),
+            )
+            .expect("the poisoned conformance request records in another lane");
 
         solver
             .close_scope(&types, scope)
@@ -5762,7 +5775,7 @@ mod tests {
         // Interface terms are not reified in the solver kernel yet. This
         // owned, visible term is only a placeholder for testing lane
         // retention; conformance insertion must not project it as a type.
-        let (protocol_placeholder, _) = solver
+        let (interface_placeholder, _) = solver
             .ground_type_value(&types, types.int())
             .expect("the placeholder term is owned and visible");
         let (type_term, _) = solver
@@ -5776,10 +5789,10 @@ mod tests {
             .require_conformance(
                 &types,
                 conformance,
-                protocol_placeholder,
+                interface_placeholder,
                 role_origin(InferenceRole::Declaration),
             )
-            .expect("the proposition records without assigning the protocol a type category");
+            .expect("the request records without assigning the interface term a type category");
         solver
             .require_convertible_lower_bound(
                 &types,
@@ -6089,7 +6102,7 @@ mod tests {
             .expect("convertibility upper records");
         solver
             .require_conformance(&types, type_variable, int_term, origin)
-            .expect("conformance proposition records");
+            .expect("the conformance request records");
 
         let bounds = &solver.variable(type_variable).expect("T is owned").bounds;
         assert_eq!(

@@ -594,7 +594,7 @@ impl OwnerRemap {
                 .iter()
                 .map(|goal| ConformanceGoal {
                     subject: self.variable_id(goal.subject),
-                    protocol: self.term_id(goal.protocol),
+                    interface_term: self.term_id(goal.interface_term),
                     origin: goal.origin,
                 })
                 .collect(),
@@ -959,7 +959,7 @@ impl<'world> WorldPlanBuilder<'world> {
                 .map(|goal| {
                     Ok(ConformanceGoal {
                         subject: self.materialize_variable_id(goal.subject)?,
-                        protocol: self.materialize_term(types, goal.protocol)?,
+                        interface_term: self.materialize_term(types, goal.interface_term)?,
                         origin: goal.origin,
                     })
                 })
@@ -1243,7 +1243,13 @@ impl<'world> WorldPlanBuilder<'world> {
                 .chain(&record.bounds.convertibility.lower)
                 .chain(&record.bounds.convertibility.upper)
                 .map(|bound| bound.endpoint)
-                .chain(record.bounds.conformances.iter().map(|goal| goal.protocol))
+                .chain(
+                    record
+                        .bounds
+                        .conformances
+                        .iter()
+                        .map(|goal| goal.interface_term),
+                )
                 .chain(match record.state {
                     ExistentialState::Solved(solution) => Some(solution),
                     ExistentialState::Unsolved | ExistentialState::Poisoned => None,
@@ -2413,14 +2419,14 @@ mod tests {
         let other = parent
             .introduce_existential(classifier, SolutionPreference::Least, origin())
             .unwrap();
-        let (protocol, _) = parent.ground_type_value(&types, types.int()).unwrap();
+        let (interface_term, _) = parent.ground_type_value(&types, types.int()).unwrap();
 
         let mut child = parent.child_world();
         let child_subject = child.parent_variable(subject).unwrap();
         let child_other = child.parent_variable(other).unwrap();
-        let child_protocol = child.parent_term(protocol).unwrap();
+        let child_interface_term = child.parent_term(interface_term).unwrap();
         child
-            .require_conformance(&types, child_subject, child_protocol, origin())
+            .require_conformance(&types, child_subject, child_interface_term, origin())
             .unwrap();
         child.solver.variables[child_subject.index]
             .bounds

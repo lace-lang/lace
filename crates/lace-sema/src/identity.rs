@@ -175,6 +175,84 @@ pub struct SubstitutionEnvironmentID {
     index: usize,
 }
 
+/// Identifies one nominal protocol proposition constructor.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ProtocolConstructorID {
+    program: SemanticProgramID,
+    index: usize,
+}
+
+impl ProtocolConstructorID {
+    #[allow(
+        dead_code,
+        reason = "later implementation establishes protocol identity before declaration indexing consumes it"
+    )]
+    pub(crate) fn new(program: SemanticProgramID, index: usize) -> Self {
+        Self { program, index }
+    }
+
+    pub(crate) fn belongs_to(self, program: SemanticProgramID) -> bool {
+        self.program == program
+    }
+
+    /// Returns the table index used for directed debugging.
+    pub fn index(self) -> usize {
+        self.index
+    }
+}
+
+/// Identifies one canonical application of a protocol constructor.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ProtocolPropositionID {
+    program: SemanticProgramID,
+    index: usize,
+}
+
+impl ProtocolPropositionID {
+    #[allow(
+        dead_code,
+        reason = "later implementation establishes protocol identity before declaration indexing consumes it"
+    )]
+    pub(crate) fn new(program: SemanticProgramID, index: usize) -> Self {
+        Self { program, index }
+    }
+
+    pub(crate) fn belongs_to(self, program: SemanticProgramID) -> bool {
+        self.program == program
+    }
+
+    /// Returns the table index used for directed debugging.
+    pub fn index(self) -> usize {
+        self.index
+    }
+}
+
+/// Identifies one canonical value proving a protocol proposition.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ConformanceWitnessID {
+    program: SemanticProgramID,
+    index: usize,
+}
+
+impl ConformanceWitnessID {
+    #[allow(
+        dead_code,
+        reason = "later implementation establishes protocol identity before declaration indexing consumes it"
+    )]
+    pub(crate) fn new(program: SemanticProgramID, index: usize) -> Self {
+        Self { program, index }
+    }
+
+    pub(crate) fn belongs_to(self, program: SemanticProgramID) -> bool {
+        self.program == program
+    }
+
+    /// Returns the table index used for directed debugging.
+    pub fn index(self) -> usize {
+        self.index
+    }
+}
+
 impl SubstitutionEnvironmentID {
     pub(crate) fn new(program: SemanticProgramID, index: usize) -> Self {
         Self { program, index }
