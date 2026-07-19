@@ -125,7 +125,8 @@ fn compile_hir_exposes_a_parametrically_checked_generic_body() {
             "    function identity(value: T) -> T\n",
             "      block\n",
             "        return\n",
-            "          parameter value : T\n",
+            "          coercion identity : T\n",
+            "            parameter value : T\n",
         ))
         .stderr("");
 
@@ -153,15 +154,18 @@ fn compile_hir_renders_definitionally_equal_generic_arguments_canonically() {
             "    function value -> Int32\n",
             "      block\n",
             "        return\n",
-            "          parameter N : Int32\n",
+            "          coercion identity : Int32\n",
+            "            parameter N : Int32\n",
             "  function from_sum -> Int32\n",
             "    block\n",
             "      return\n",
-            "        call value<4> : Int32\n",
+            "        coercion identity : Int32\n",
+            "          call value<4> : Int32\n",
             "  function from_literal -> Int32\n",
             "    block\n",
             "      return\n",
-            "        call value<4> : Int32\n",
+            "        coercion identity : Int32\n",
+            "          call value<4> : Int32\n",
         ))
         .stderr("");
 

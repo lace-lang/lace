@@ -9,7 +9,7 @@ use lace_literate::{DocumentCodeBlock, TokenRange};
 use lace_sema::{
     check_module, check_module_with_scraps, CheckedProgram, CompileTimeTerm, DeclContentKind,
     DeclOrigin, DeclRef, HIRDeclaration, HIRExpression, HIRStatement, IndexedSyntaxKind,
-    NameLookup, SemanticFact, SemanticQuery, TypeData,
+    NameLookup, SemanticFact, SemanticQuery, TypeConvertibilityWitness, TypeData,
 };
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::{
@@ -114,7 +114,8 @@ fn source_generic_function_has_one_binding_with_generic_outer_and_function_inner
     let [HIRStatement::Return(return_statement)] = function.body().statements() else {
         panic!("identity should contain one checked return statement");
     };
-    let HIRExpression::ParameterReference(returned_parameter) = return_statement.expression()
+    let HIRExpression::ParameterReference(returned_parameter) =
+        identity_coercion_operand(return_statement.expression())
     else {
         panic!("identity should return a checked parameter-reference expression");
     };
@@ -175,7 +176,8 @@ fn mixed_type_and_value_parameters_survive_in_hir_and_value_binders_are_expressi
     let [HIRStatement::Return(return_statement)] = function.body().statements() else {
         panic!("select should contain one return statement");
     };
-    let HIRExpression::ParameterReference(returned_parameter) = return_statement.expression()
+    let HIRExpression::ParameterReference(returned_parameter) =
+        identity_coercion_operand(return_statement.expression())
     else {
         panic!("a generic value parameter should be a checked parameter reference");
     };
@@ -202,7 +204,9 @@ fn a_type_valued_generic_parameter_is_also_an_ordinary_body_expression() {
     let [HIRStatement::Return(return_statement)] = function.body().statements() else {
         panic!("selected_type should contain one return statement");
     };
-    let HIRExpression::ParameterReference(reference) = return_statement.expression() else {
+    let HIRExpression::ParameterReference(reference) =
+        identity_coercion_operand(return_statement.expression())
+    else {
         panic!("T should be represented as a parameter value, not type-only syntax");
     };
 
@@ -246,7 +250,8 @@ fn hir_dump_exposes_the_generic_wrapper_binder_and_symbolic_parameter_reference(
             "    function identity(value: T) -> T\n",
             "      block\n",
             "        return\n",
-            "          parameter value : T\n",
+            "          coercion identity : T\n",
+            "            parameter value : T\n",
         )
     );
 }
@@ -269,7 +274,9 @@ fn an_ordinary_runtime_parameter_shadows_a_module_function_in_body_lookup() {
     let [HIRStatement::Return(return_statement)] = choose.body().statements() else {
         panic!("choose should contain one return statement");
     };
-    let HIRExpression::ParameterReference(reference) = return_statement.expression() else {
+    let HIRExpression::ParameterReference(reference) =
+        identity_coercion_operand(return_statement.expression())
+    else {
         panic!("the body-local name should resolve as a parameter reference");
     };
 
@@ -334,7 +341,8 @@ fn scrap_defined_generic_body_uses_the_enclosing_parameter_environment() {
     let [HIRStatement::Return(return_statement)] = definition.statements() else {
         panic!("the scrap definition should contain one checked return");
     };
-    let HIRExpression::ParameterReference(returned_parameter) = return_statement.expression()
+    let HIRExpression::ParameterReference(returned_parameter) =
+        identity_coercion_operand(return_statement.expression())
     else {
         panic!("the scrap body should resolve value through the enclosing function scope");
     };
@@ -593,6 +601,23 @@ fn unique_declaration_named(program: &CheckedProgram, name: &str) -> DeclRef {
     };
 
     candidate.declaration()
+}
+
+fn identity_coercion_operand(expression: &HIRExpression) -> &HIRExpression {
+    let HIRExpression::Coercion(coercion) = expression else {
+        panic!("contextual checking should preserve explicit convertibility evidence");
+    };
+    let TypeConvertibilityWitness::Identity(identity) = coercion.witness() else {
+        panic!("an unchanged contextual type should retain identity evidence");
+    };
+
+    assert_eq!(coercion.witness().source_type(), identity.type_term());
+    assert_eq!(coercion.witness().destination_type(), identity.type_term());
+    assert_eq!(coercion.checked_type(), identity.type_term());
+
+    let operand = coercion.operand();
+    assert_eq!(operand.checked_type(), identity.type_term());
+    operand
 }
 
 fn assert_single_telescope_error(

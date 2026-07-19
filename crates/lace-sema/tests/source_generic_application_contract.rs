@@ -10,8 +10,8 @@
 use lace_literate::TokenRange;
 use lace_sema::{
     check_module, CheckedProgram, CompileTimeIntrinsic, CompileTimeNormalForm, CompileTimeTerm,
-    HIRCallExpression, HIRDeclaration, HIRFunction, HIRGenericDeclaration, HIRStatement,
-    NeutralCompileTimeTerm,
+    HIRCallExpression, HIRDeclaration, HIRExpression, HIRFunction, HIRGenericDeclaration,
+    HIRStatement, NeutralCompileTimeTerm, TypeConvertibilityWitness,
 };
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
@@ -108,7 +108,7 @@ fn one_source_application_carries_type_and_dependent_value_arguments_into_a_call
             CompileTimeNormalForm::Concrete(checked.types().int32_value(4)),
         ]
     );
-    let [lace_sema::HIRExpression::IntegerLiteral(argument)] = call.arguments() else {
+    let [HIRExpression::IntegerLiteral(argument)] = call.arguments() else {
         panic!("the runtime argument should remain a checked integer literal");
     };
     assert_eq!(argument.text(), "5");
@@ -147,7 +147,12 @@ fn rigid_type_argument_specializes_a_call_without_losing_parametric_types() {
         )]
     );
 
-    let [lace_sema::HIRExpression::ParameterReference(argument)] = call.arguments() else {
+    let [argument] = call.arguments() else {
+        panic!("relay should pass one checked runtime argument to identity<U>");
+    };
+    let HIRExpression::ParameterReference(argument) =
+        identity_operand(argument, "the checked runtime argument to identity<U>")
+    else {
         panic!("relay should pass its checked runtime parameter to identity<U>");
     };
     assert_eq!(
@@ -295,10 +300,27 @@ fn returned_call(function: &HIRFunction) -> &HIRCallExpression {
     let [HIRStatement::Return(statement)] = function.body().statements() else {
         panic!("the test function should contain one return statement");
     };
-    let lace_sema::HIRExpression::Call(call) = statement.expression() else {
+    let HIRExpression::Call(call) = identity_operand(
+        statement.expression(),
+        "the already-checked call in return context",
+    ) else {
         panic!("the test function should return one checked call");
     };
     call
+}
+
+fn identity_operand<'expression>(
+    expression: &'expression HIRExpression,
+    context: &str,
+) -> &'expression HIRExpression {
+    let HIRExpression::Coercion(coercion) = expression else {
+        panic!("{context} should retain its selected coercion evidence");
+    };
+    let TypeConvertibilityWitness::Identity(_) = coercion.witness() else {
+        panic!("{context} should satisfy its expected type by identity");
+    };
+
+    coercion.operand()
 }
 
 fn type_value(checked_type: lace_sema::CheckedTypeTerm) -> lace_sema::ConcreteValue {

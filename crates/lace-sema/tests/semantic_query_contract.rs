@@ -8,7 +8,7 @@
 use lace_literate::TokenRange;
 use lace_sema::{
     check_module, CheckedProgram, DeclRef, HIRDeclaration, HIRExpression, HIRStatement, NameLookup,
-    SemanticFact, SemanticQuery,
+    SemanticFact, SemanticQuery, TypeConvertibilityWitness,
 };
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
@@ -114,7 +114,7 @@ fn specialized_callable_signature_instantiates_one_parametric_body() {
     let [HIRStatement::Return(return_statement)] = main.body().statements() else {
         panic!("main should contain one return statement");
     };
-    let HIRExpression::Call(call) = return_statement.expression() else {
+    let HIRExpression::Call(call) = identity_coercion_operand(return_statement.expression()) else {
         panic!("main should return the explicitly specialized call");
     };
     let specialized = call.callee();
@@ -231,6 +231,23 @@ fn unique_declaration_named(program: &CheckedProgram, name: &str) -> DeclRef {
     };
 
     candidate.declaration()
+}
+
+fn identity_coercion_operand(expression: &HIRExpression) -> &HIRExpression {
+    let HIRExpression::Coercion(coercion) = expression else {
+        panic!("contextual checking should preserve explicit convertibility evidence");
+    };
+    let TypeConvertibilityWitness::Identity(identity) = coercion.witness() else {
+        panic!("an unchanged contextual type should retain identity evidence");
+    };
+
+    assert_eq!(coercion.witness().source_type(), identity.type_term());
+    assert_eq!(coercion.witness().destination_type(), identity.type_term());
+    assert_eq!(coercion.checked_type(), identity.type_term());
+
+    let operand = coercion.operand();
+    assert_eq!(operand.checked_type(), identity.type_term());
+    operand
 }
 
 fn overloaded_declarations_named(program: &CheckedProgram, name: &str) -> Vec<DeclRef> {

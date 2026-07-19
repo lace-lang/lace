@@ -14,6 +14,7 @@ func second() -> Int32
 // CHECK-NEXT: function first -> Int32
 // CHECK-NEXT: block
 // CHECK-NEXT: return
+// CHECK-NEXT: coercion identity : Int32
 // CHECK-NEXT: call second : Int32
 // CHECK-NEXT: function second -> Int32
 // CHECK-NEXT: block

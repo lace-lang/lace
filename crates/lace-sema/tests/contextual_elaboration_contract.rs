@@ -10,6 +10,7 @@
 use lace_literate::TokenRange;
 use lace_sema::{
     check_module, CheckedProgram, HIRDeclaration, HIRExpression, HIRFunction, HIRStatement,
+    TypeConvertibilityWitness,
 };
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
@@ -21,7 +22,9 @@ fn a_parameter_reference_retains_its_checked_identity_under_the_same_expected_ty
     let [parameter] = keep.parameters() else {
         panic!("keep should retain its one runtime parameter");
     };
-    let HIRExpression::ParameterReference(returned) = returned_expression(keep) else {
+    let HIRExpression::ParameterReference(returned) =
+        identity_coercion_operand(returned_expression(keep))
+    else {
         panic!("keep should return a checked parameter reference");
     };
 
@@ -39,7 +42,7 @@ fn a_direct_call_retains_its_checked_callee_under_the_same_expected_type() {
     );
     let caller = function_named(&checked, "caller");
     let answer = function_named(&checked, "answer");
-    let HIRExpression::Call(call) = returned_expression(caller) else {
+    let HIRExpression::Call(call) = identity_coercion_operand(returned_expression(caller)) else {
         panic!("caller should return one checked direct call");
     };
 
@@ -66,7 +69,8 @@ fn integer_literals_materialize_as_the_expected_int32_in_returns_and_arguments()
     assert_eq!(returned_literal.text(), "7");
     assert_eq!(returned_literal.checked_type(), checked.types().int32());
 
-    let HIRExpression::Call(call) = returned_expression(from_argument) else {
+    let HIRExpression::Call(call) = identity_coercion_operand(returned_expression(from_argument))
+    else {
         panic!("from_argument should return the checked call to accept");
     };
     assert_eq!(call.callee(), accept.declaration());
@@ -150,6 +154,24 @@ fn returned_expression(function: &HIRFunction) -> &HIRExpression {
     };
 
     statement.expression()
+}
+
+fn identity_coercion_operand(expression: &HIRExpression) -> &HIRExpression {
+    let HIRExpression::Coercion(coercion) = expression else {
+        panic!("an already-checked expression should retain its coercion evidence");
+    };
+    let witness = coercion.witness();
+    let TypeConvertibilityWitness::Identity(identity) = witness else {
+        panic!("these same-typed contexts should select identity evidence");
+    };
+
+    assert_eq!(witness.source_type(), identity.type_term());
+    assert_eq!(witness.destination_type(), identity.type_term());
+    assert_eq!(coercion.operand().checked_type(), witness.source_type());
+    assert_eq!(coercion.checked_type(), witness.destination_type());
+    assert_eq!(coercion.span(), coercion.operand().span());
+
+    coercion.operand()
 }
 
 fn parse_module(text: &str) -> ModuleSyntax {

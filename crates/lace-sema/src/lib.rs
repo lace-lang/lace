@@ -4,6 +4,7 @@
 )]
 
 mod compile_time;
+mod convertibility;
 mod declarations;
 mod elaboration;
 mod identity;
@@ -18,6 +19,7 @@ pub use compile_time::{
     CompoundCompileTimeTermID, ConcreteRecovery, ConcreteValue, DefinitionalEquality,
     NeutralCompileTimeTerm, NormalizationEnvironment,
 };
+pub use convertibility::{TypeConvertibilityClassification, TypeConvertibilityWitness};
 pub use declarations::{
     AliasDeclContent, BuiltinTypeDeclContent, DeclBinding, DeclContent, DeclContentKind,
     DeclOrigin, DeclRef, DeclarationIndex, DeclarationSelectionError, FunctionDeclContent,
@@ -557,6 +559,8 @@ impl HIRStatementScrapReference {
 pub enum HIRExpression {
     /// A poisoned expression produced after a recoverable semantic error.
     Error(HIRErrorExpression),
+    /// An already-checked operand adapted using explicit convertibility evidence.
+    Coercion(Box<HIRCoercionExpression>),
     /// An integer literal after a concrete type has been selected.
     IntegerLiteral(HIRIntegerLiteralExpression),
     /// A runtime or compile-time parameter selected by declaration identity.
@@ -570,6 +574,7 @@ impl HIRExpression {
     pub fn span(&self) -> Span {
         match self {
             HIRExpression::Error(expression) => expression.span(),
+            HIRExpression::Coercion(expression) => expression.span(),
             HIRExpression::IntegerLiteral(expression) => expression.span(),
             HIRExpression::ParameterReference(expression) => expression.span(),
             HIRExpression::Call(expression) => expression.span(),
@@ -580,10 +585,58 @@ impl HIRExpression {
     pub fn checked_type(&self) -> CheckedTypeTerm {
         match self {
             HIRExpression::Error(expression) => expression.checked_type(),
+            HIRExpression::Coercion(expression) => expression.checked_type(),
             HIRExpression::IntegerLiteral(expression) => expression.checked_type(),
             HIRExpression::ParameterReference(expression) => expression.checked_type(),
             HIRExpression::Call(expression) => expression.checked_type(),
         }
+    }
+}
+
+/// HIR for applying proven type convertibility to an already-checked operand.
+///
+/// The witness is the sole record of the source and destination types. The
+/// wrapper derives its span from the operand and its result type from the
+/// witness, so later phases cannot observe contradictory duplicate metadata.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HIRCoercionExpression {
+    operand: HIRExpression,
+    witness: TypeConvertibilityWitness,
+}
+
+impl HIRCoercionExpression {
+    /// Constructs coercion HIR after checking its internal type agreement.
+    ///
+    /// Semantic checking is the only producer. A disagreement is therefore a
+    /// compiler invariant violation rather than invalid user source.
+    fn new(operand: HIRExpression, witness: TypeConvertibilityWitness) -> Self {
+        assert_eq!(
+            operand.checked_type(),
+            witness.source_type(),
+            "coercion witness source type must match the checked operand type"
+        );
+
+        Self { operand, witness }
+    }
+
+    /// Returns the already-checked expression to which the witness applies.
+    pub fn operand(&self) -> &HIRExpression {
+        &self.operand
+    }
+
+    /// Returns the evidence selected for this coercion.
+    pub fn witness(&self) -> &TypeConvertibilityWitness {
+        &self.witness
+    }
+
+    /// Returns the source span covered by the operand.
+    pub fn span(&self) -> Span {
+        self.operand.span()
+    }
+
+    /// Returns the destination type proven by the witness.
+    pub fn checked_type(&self) -> CheckedTypeTerm {
+        self.witness.destination_type()
     }
 }
 
@@ -3517,6 +3570,7 @@ impl<'program> HIRTreeDumper<'program> {
                 "error : {}",
                 format_diagnostic_display(&self.types.display(expression.checked_type()))
             )),
+            HIRExpression::Coercion(expression) => self.dump_coercion_expression(expression),
             HIRExpression::IntegerLiteral(expression) => self.line(format_args!(
                 "integer {} : {}",
                 expression.text(),
@@ -3540,6 +3594,21 @@ impl<'program> HIRTreeDumper<'program> {
                 });
             }
         }
+    }
+
+    fn dump_coercion_expression(&mut self, expression: &HIRCoercionExpression) {
+        match expression.witness() {
+            TypeConvertibilityWitness::Identity(identity) => self.line(format_args!(
+                "coercion identity : {}",
+                format_diagnostic_display(&self.types.display(identity.type_term()))
+            )),
+            TypeConvertibilityWitness::TrueSubtype(witness) => self.line(format_args!(
+                "coercion true-subtype : {} -> {}",
+                format_diagnostic_display(&self.types.display(witness.subtype())),
+                format_diagnostic_display(&self.types.display(witness.supertype()))
+            )),
+        }
+        self.indented(|dumper| dumper.dump_expression(expression.operand()));
     }
 
     /// Formats the canonical arguments carried by a specialized callee.

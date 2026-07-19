@@ -15,6 +15,9 @@
 //! The current LIR is intentionally small. It expresses the initial
 //! value-returning function slice with explicit values and terminators, and it
 //! rejects checked HIR that has no backend-facing encoding yet.
+//! Representation-preserving coercions are different: semantic analysis has
+//! already selected their evidence, so lowering erases their HIR wrapper and
+//! preserves the operand value without rediscovering the type relation.
 //!
 
 // Lowering sits between semantic analysis and backend code generation. Its
@@ -31,7 +34,8 @@ use lace_diagnostics::{
 use lace_sema::{
     BuiltinType, CheckedProgram, CheckedTypeTerm, HIRBlock, HIRDeclaration, HIRDiscardStatement,
     HIRExpression, HIRFunction, HIRIntegerLiteralExpression, HIRModule, HIRParameter,
-    HIRReturnStatement, HIRStatement, HIRStatementScrapReference, TypeData, TypeStore,
+    HIRReturnStatement, HIRStatement, HIRStatementScrapReference, TypeConvertibilityWitness,
+    TypeData, TypeStore,
 };
 use lace_source::Span;
 
@@ -735,6 +739,18 @@ impl EntryBlockBuilder {
             }
             HIRExpression::IntegerLiteral(expression) => {
                 self.lower_integer_literal_expression(expression, lowerer)
+            }
+            HIRExpression::Coercion(expression) => {
+                // These witnesses prove representation preservation before HIR
+                // reaches this phase. Matching them exhaustively makes a future
+                // conversion kind choose its LIR representation here, while the
+                // current plans simply preserve the recursively lowered value.
+                match expression.witness() {
+                    TypeConvertibilityWitness::Identity(_)
+                    | TypeConvertibilityWitness::TrueSubtype(_) => {
+                        self.lower_expression(expression.operand(), lowerer)
+                    }
+                }
             }
             HIRExpression::ParameterReference(expression) => {
                 lowerer.diagnostics.push(Diagnostic::new(
