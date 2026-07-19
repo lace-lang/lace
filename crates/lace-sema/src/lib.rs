@@ -8,6 +8,7 @@ mod convertibility;
 mod declarations;
 mod elaboration;
 mod identity;
+mod overload;
 mod query;
 mod semantic_database;
 mod solver;
@@ -43,7 +44,8 @@ pub use types::{
     UniverseLevelOverflow,
 };
 
-use elaboration::{CheckedExpressionDraft, PrecheckedExpression};
+use elaboration::{CheckedExpressionDraft, DeferredExpression, PrecheckedExpression};
+use overload::{DeferredCall, DeferredOverloadSet};
 use solver::{
     ActiveInferenceRoot, InferenceRootBoundary, InferenceRootClosureReason, SolvedInferenceRoot,
 };
@@ -65,15 +67,16 @@ use lace_syntax::{
 
 /// Checks one parsed module and returns HIR with its declaration-identity owner.
 ///
-/// The current semantic surface supports direct functions, dependent generic
-/// function signatures and bodies, explicit generic function calls, and
-/// unannotated transparent aliases whose initializer is an identifier naming a
-/// builtin type or another alias. Generic bodies are checked once under rigid
+/// The current semantic surface supports direct functions, argument-directed
+/// selection among non-generic overloads, dependent generic function
+/// signatures and bodies, explicit generic function calls, and unannotated
+/// transparent aliases whose initializer is an identifier naming a builtin
+/// type or another alias. Generic bodies are checked once under rigid
 /// parameters and remain wrapped explicitly in HIR; generic call inference is
-/// a later capability. Alias syntax already admits ordinary expressions; broader
-/// compile-time evaluation and contextual alias annotations also remain later
-/// capabilities. Literate scrap references should be resolved and parsed by a
-/// higher layer before this API is asked to check their contents.
+/// a later capability. Alias syntax already admits ordinary expressions;
+/// broader compile-time evaluation and contextual alias annotations also remain
+/// later capabilities. Literate scrap references should be resolved and parsed
+/// by a higher layer before this API is asked to check their contents.
 pub fn check_module(module: &ModuleSyntax) -> Result<CheckedProgram, SemanticError> {
     let input = ModuleSyntaxInput::new(0, module);
 
@@ -3221,24 +3224,19 @@ impl<'syntax> SemanticChecker<'syntax> {
         let lookup = self.declarations.lookup(environment.body_scope, name);
         let declaration = match lookup {
             NameLookup::Unique(candidate) => candidate.declaration(),
-            NameLookup::Overloaded(overloads)
-                if overloads.candidates().iter().all(|candidate| {
-                    matches!(
-                        self.declarations
-                            .content(candidate.declaration().content())
-                            .map(DeclContent::kind),
-                        Some(DeclContentKind::FunctionParameter(_))
-                    )
-                }) =>
-            {
-                // Duplicate parameter declarations already own one precise
-                // diagnostic at their binding sites. Do not add an ambiguous
-                // reference cascade inside the body.
-                return PrecheckedExpression::Checked(HIRExpression::Error(
-                    HIRErrorExpression::new(expression.span(), self.types.error()),
+            NameLookup::Overloaded(overloads) => {
+                let Some(candidates) =
+                    self.validated_overload_candidates(inference_root, &overloads)
+                else {
+                    return PrecheckedExpression::Checked(HIRExpression::Error(
+                        HIRErrorExpression::new(expression.span(), self.types.error()),
+                    ));
+                };
+                return PrecheckedExpression::Deferred(DeferredExpression::OverloadSet(
+                    DeferredOverloadSet::new(name, expression.span(), candidates),
                 ));
             }
-            NameLookup::NotFound | NameLookup::Overloaded(_) => {
+            NameLookup::NotFound => {
                 self.diagnose_unknown_name(inference_root, expression);
                 return PrecheckedExpression::Checked(HIRExpression::Error(
                     HIRErrorExpression::new(expression.span(), self.types.error()),
@@ -3283,6 +3281,49 @@ impl<'syntax> SemanticChecker<'syntax> {
         ))
     }
 
+    /// Returns candidates only when their declaration set has independent meaning.
+    ///
+    /// Duplicate parameters and duplicate callable signatures already own
+    /// diagnostics at their declarations. Bare references and calls both pass
+    /// through this gate so deferred overload meaning cannot add a use-site
+    /// ambiguity cascade to either error.
+    fn validated_overload_candidates(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        overloads: &OverloadSet,
+    ) -> Option<Box<[LookupCandidate]>> {
+        if overloads.candidates().iter().all(|candidate| {
+            matches!(
+                self.declarations
+                    .content(candidate.declaration().content())
+                    .map(DeclContent::kind),
+                Some(DeclContentKind::FunctionParameter(_))
+            )
+        }) {
+            return None;
+        }
+        let contributing_scope = overloads
+            .candidates()
+            .first()
+            .expect("an overload set contains at least two candidates")
+            .contributing_scope();
+        debug_assert!(overloads
+            .candidates()
+            .iter()
+            .all(|candidate| candidate.contributing_scope() == contributing_scope));
+        let redeclarations =
+            self.query_redeclaration_validation(Some(inference_root), contributing_scope);
+        if overloads
+            .candidates()
+            .iter()
+            .any(|candidate| redeclarations.is_duplicate(candidate.declaration().content()))
+        {
+            return None;
+        }
+
+        Some(overloads.candidates().to_vec().into_boxed_slice())
+    }
+
     fn precheck_call_expression(
         &mut self,
         inference_root: &ActiveInferenceRoot,
@@ -3291,6 +3332,35 @@ impl<'syntax> SemanticChecker<'syntax> {
     ) -> PrecheckedExpression {
         let (callee_name, callee_span, callee, signature) = match expression.callee() {
             ExpressionSyntax::Identifier(callee_syntax) => {
+                if let NameLookup::Overloaded(overloads) = self
+                    .declarations
+                    .lookup(environment.body_scope, callee_syntax.name().text())
+                {
+                    let Some(candidates) =
+                        self.validated_overload_candidates(inference_root, &overloads)
+                    else {
+                        return PrecheckedExpression::Checked(HIRExpression::Error(
+                            HIRErrorExpression::new(expression.span(), self.types.error()),
+                        ));
+                    };
+
+                    let arguments = expression
+                        .arguments()
+                        .iter()
+                        .map(|argument| {
+                            self.precheck_expression(inference_root, argument, environment)
+                        })
+                        .collect::<Vec<_>>();
+                    let callee = DeferredOverloadSet::new(
+                        callee_syntax.name().text(),
+                        callee_syntax.span(),
+                        candidates,
+                    );
+                    return PrecheckedExpression::Deferred(DeferredExpression::Call(Box::new(
+                        DeferredCall::new(expression.span(), callee, arguments),
+                    )));
+                }
+
                 let Some((callee, signature)) = self.resolve_direct_function_callee(
                     inference_root,
                     callee_syntax,
@@ -3413,17 +3483,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 return None;
             }
             NameLookup::Overloaded(overloads) => {
-                let redeclarations = self.query_redeclaration_validation(
-                    Some(inference_root),
-                    self.declarations.module_scope(),
-                );
-                if overloads
-                    .candidates()
-                    .iter()
-                    .any(|candidate| redeclarations.is_duplicate(candidate.declaration().content()))
-                {
-                    return None;
-                }
+                self.validated_overload_candidates(inference_root, &overloads)?;
 
                 self.emit_inference_diagnostic(
                     inference_root,
@@ -3880,7 +3940,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         format_diagnostic_display(&self.types.display(checked))
     }
 
-    /// Resolves the declaration and signature needed to check a direct call.
+    /// Resolves the unique declaration and signature needed to check a direct call.
     ///
     /// This operation reads only the declaration inventory and the memoized
     /// signature fact.  In particular, it never checks the target body, so
@@ -3899,45 +3959,8 @@ impl<'syntax> SemanticChecker<'syntax> {
 
                 return None;
             }
-            NameLookup::Overloaded(overloads) => {
-                if overloads.candidates().iter().all(|candidate| {
-                    matches!(
-                        self.declarations
-                            .content(candidate.declaration().content())
-                            .map(DeclContent::kind),
-                        Some(DeclContentKind::FunctionParameter(_))
-                    )
-                }) {
-                    // The body query has already diagnosed duplicate
-                    // parameter bindings at their declaration sites.
-                    return None;
-                }
-                let redeclarations = self.query_redeclaration_validation(
-                    Some(inference_root),
-                    self.declarations.module_scope(),
-                );
-
-                if overloads
-                    .candidates()
-                    .iter()
-                    .any(|candidate| redeclarations.is_duplicate(candidate.declaration().content()))
-                {
-                    return None;
-                }
-
-                self.emit_inference_diagnostic(
-                    inference_root,
-                    Diagnostic::new(
-                        Severity::Error,
-                        format!("overload resolution for `{callee_name}` is not implemented yet"),
-                        Label::new(
-                            callee_syntax.span(),
-                            "the call denotes more than one declaration candidate",
-                        ),
-                    ),
-                );
-
-                return None;
+            NameLookup::Overloaded(_) => {
+                unreachable!("overloaded calls are deferred before unique-callee resolution")
             }
             NameLookup::Unique(candidate) => candidate.declaration(),
         };

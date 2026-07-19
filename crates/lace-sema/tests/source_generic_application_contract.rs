@@ -219,6 +219,26 @@ fn overloaded_generic_base_retains_the_overload_resolution_boundary() {
 }
 
 #[test]
+fn duplicate_parameters_suppress_explicit_generic_base_ambiguity() {
+    let module = parse_module(
+        "func caller(choose: Int32, choose: Int32) -> Int32 {\n\
+             return choose<Int32>()\n\
+         }\n",
+    );
+    let error = check_module(&module)
+        .expect_err("the duplicate parameter binding should own the source error");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("the invalid generic base must not add a use-site diagnostic");
+    };
+
+    assert_eq!(
+        diagnostic.message(),
+        "duplicate function parameter `choose`"
+    );
+    assert_eq!(diagnostic.primary().message(), "this name is repeated");
+}
+
+#[test]
 fn wrong_generic_argument_count_is_diagnosed_at_the_argument_clause() {
     assert_one_diagnostic(
         "func value<N: Int32>() -> Int32 { return N }\n\

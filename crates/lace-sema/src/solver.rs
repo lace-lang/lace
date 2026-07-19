@@ -22,7 +22,7 @@
 
 #![allow(
     dead_code,
-    reason = "the prototype exposes the inference-island façade incrementally while retaining the complete solver kernel for upcoming elaboration work"
+    reason = "the prototype exposes a focused inference-island façade while solver tests exercise the complete kernel"
 )]
 
 mod relations;
@@ -1615,6 +1615,133 @@ pub(super) struct SolvedInferenceRoot {
     consumed: bool,
 }
 
+/// An isolated overload-candidate view of one open inference root.
+///
+/// The child owns freshly remapped solver handles and an explicit candidate
+/// scope. Semantic checking can ask the narrow operations exposed below, but it
+/// cannot reach the raw child world or its transaction. Dropping this value is
+/// rejection: the enclosing root has never been borrowed mutably and therefore
+/// needs no rollback.
+pub(super) struct CandidateInferenceWorld {
+    child: world::ChildSolverWorld,
+    scope: SolverScopeID,
+}
+
+/// Opaque authority to apply one successfully closed candidate to its parent.
+///
+/// Prepared overload meaning remains separate from this value. The overload
+/// layer compares every candidate before presenting exactly one transaction for
+/// commit, while the solver independently verifies the parent owner and
+/// revision.
+pub(super) struct CandidateInferenceTransaction {
+    transaction: world::WorldTransaction,
+}
+
+/// Solver-level result of closing one candidate-local inference scope.
+pub(super) enum CandidateInferenceClosure {
+    /// Every local question was solved and the delta may be selected.
+    Viable(Box<CandidateInferenceTransaction>),
+    /// The candidate's requirements contradict already-known information.
+    Refuted,
+    /// The candidate needs information this inference island cannot yet supply.
+    Indeterminate,
+    /// Earlier error recovery prevents this candidate from carrying meaning.
+    Poisoned,
+}
+
+/// Ground convertibility knowledge observed inside one candidate world.
+///
+/// The positive case carries durable evidence only. Solver-local obligations
+/// remain sealed inside the candidate and cannot accidentally enter HIR.
+pub(super) enum CandidateTypeConvertibility {
+    Proven(TypeConvertibilityWitness),
+    Refuted,
+    Indeterminate,
+    Poisoned,
+}
+
+impl CandidateInferenceWorld {
+    /// Classifies one already-checked argument against a parameter type.
+    ///
+    /// Both endpoints are durable ground types. Classification still runs
+    /// through the candidate-owned relation lane, which keeps applicability
+    /// effects isolated without exposing raw solver terms to overload policy.
+    pub(super) fn prepare_checked_type_convertibility(
+        &self,
+        types: &TypeStore,
+        source: CheckedTypeTerm,
+        destination: CheckedTypeTerm,
+    ) -> Result<CandidateTypeConvertibility, SolverError> {
+        let enforcement =
+            self.child
+                .enforce_checked_type_convertibility(types, source, destination)?;
+
+        Ok(match enforcement {
+            RelationEnforcement::Proven(TypeConvertibilityEvidence::Ground(witness)) => {
+                CandidateTypeConvertibility::Proven(witness)
+            }
+            RelationEnforcement::Proven(TypeConvertibilityEvidence::Reflexive) => {
+                unreachable!("checked ground endpoints produce durable relation evidence")
+            }
+            RelationEnforcement::Deferred(_) => {
+                unreachable!("checked ground endpoints cannot install a deferred obligation")
+            }
+            RelationEnforcement::Refuted => CandidateTypeConvertibility::Refuted,
+            RelationEnforcement::Indeterminate => CandidateTypeConvertibility::Indeterminate,
+            RelationEnforcement::Poisoned => CandidateTypeConvertibility::Poisoned,
+        })
+    }
+
+    /// Buffers a speculative diagnostic until this candidate is selected.
+    #[allow(
+        dead_code,
+        reason = "ground candidate applicability uses structured rejection reasons, while this method defines the transactional diagnostic-buffer boundary"
+    )]
+    pub(super) fn emit_diagnostic(&mut self, diagnostic: Diagnostic) {
+        self.child.emit_diagnostic(diagnostic);
+    }
+
+    /// Solves the candidate scope and seals a parent-bound transaction.
+    pub(super) fn finish(
+        mut self,
+        types: &TypeStore,
+    ) -> Result<CandidateInferenceClosure, SolverError> {
+        if let Err(error) = self.child.close_scope(types, self.scope) {
+            return match error {
+                SolverError::ContradictoryBounds(_)
+                | SolverError::ResolvedVariableViolatesConstraints { .. } => {
+                    Ok(CandidateInferenceClosure::Refuted)
+                }
+                SolverError::UnsolvedExistentials { .. } => {
+                    Ok(CandidateInferenceClosure::Indeterminate)
+                }
+                SolverError::PoisonedTerm | SolverError::PoisonedChildVariable { .. } => {
+                    Ok(CandidateInferenceClosure::Poisoned)
+                }
+                error => Err(error),
+            };
+        }
+
+        match self.child.finish(types) {
+            Ok(transaction) => Ok(CandidateInferenceClosure::Viable(Box::new(
+                CandidateInferenceTransaction { transaction },
+            ))),
+            Err(
+                SolverError::ContradictoryBounds(_)
+                | SolverError::ResolvedVariableViolatesConstraints { .. },
+            ) => Ok(CandidateInferenceClosure::Refuted),
+            Err(
+                SolverError::UnsolvedExistentials { .. }
+                | SolverError::EscapingChildVariable { .. },
+            ) => Ok(CandidateInferenceClosure::Indeterminate),
+            Err(SolverError::PoisonedTerm | SolverError::PoisonedChildVariable { .. }) => {
+                Ok(CandidateInferenceClosure::Poisoned)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
 impl Solver {
     /// Creates a quiescent controller tied to one program-owned semantic model.
     pub(super) fn new(types: &TypeStore) -> Self {
@@ -1625,6 +1752,27 @@ impl Solver {
             #[cfg(test)]
             started_root_count: 0,
         }
+    }
+
+    /// Forks one candidate from the unchanged active inference root.
+    pub(super) fn fork_candidate_world(
+        &self,
+        types: &TypeStore,
+        active: &ActiveInferenceRoot,
+    ) -> Result<CandidateInferenceWorld, SolverError> {
+        let mut child = self.child_world(active)?;
+        let scope = child.open_scope(types, InferenceIsland::Candidate)?;
+        Ok(CandidateInferenceWorld { child, scope })
+    }
+
+    /// Applies one selected candidate to the exact root that created it.
+    pub(super) fn commit_candidate_world(
+        &mut self,
+        types: &TypeStore,
+        active: &ActiveInferenceRoot,
+        transaction: &mut CandidateInferenceTransaction,
+    ) -> Result<(), SolverError> {
+        self.commit_world(types, active, &mut transaction.transaction)
     }
 
     /// Begins a fresh, parentless root after validating its nesting authority.
@@ -2906,6 +3054,54 @@ mod tests {
         assert_eq!(
             solver.finish_inference_root(&mut outer_solved).unwrap(),
             vec![outer_diagnostic, selected_diagnostic]
+        );
+    }
+
+    #[test]
+    fn candidate_facade_keeps_rejection_inert_and_commits_one_selected_delta() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let mut root = solver
+            .begin_inference_root(&types, None, InferenceRootBoundary::Synthetic)
+            .expect("the enclosing inference island begins");
+
+        let mut rejected = solver
+            .fork_candidate_world(&types, &root)
+            .expect("the rejected declaration receives its own world");
+        rejected.emit_diagnostic(diagnostic("rejected candidate"));
+        drop(rejected);
+
+        let mut selected = solver
+            .fork_candidate_world(&types, &root)
+            .expect("the selected declaration starts from the unchanged root");
+        let CandidateTypeConvertibility::Proven(witness) = selected
+            .prepare_checked_type_convertibility(&types, types.int32(), types.int32())
+            .expect("ground candidate convertibility is classifiable")
+        else {
+            panic!("identity should make the selected candidate applicable");
+        };
+        assert_eq!(witness.source_type(), types.int32());
+        assert_eq!(witness.destination_type(), types.int32());
+        let selected_diagnostic = diagnostic("selected candidate");
+        selected.emit_diagnostic(selected_diagnostic.clone());
+        let CandidateInferenceClosure::Viable(mut transaction) = selected
+            .finish(&types)
+            .expect("the candidate scope closes structurally")
+        else {
+            panic!("a ground applicable candidate should be viable");
+        };
+
+        solver
+            .commit_candidate_world(&types, &root, &mut transaction)
+            .expect("the selected candidate commits to its exact parent");
+        let mut solved = solver
+            .solve_inference_root(&types, &mut root)
+            .expect("the root remains solvable after selection");
+        assert_eq!(
+            solver
+                .finish_inference_root(&mut solved)
+                .expect("the selected root finishes"),
+            vec![selected_diagnostic]
         );
     }
 

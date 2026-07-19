@@ -1,10 +1,11 @@
 //! Contextual completion of source expressions into checked HIR.
 //!
 //! Expression syntax does not always contain enough information to select one
-//! semantic type.  Integer and string literals, for example, depend on an
-//! expected type when one is available and otherwise use language-defined
-//! defaults. This module makes both contextual completion and the inference
-//! island's ownership boundary explicit:
+//! semantic meaning. Integer and string literals depend on an expected type
+//! when one is available and otherwise use language-defined defaults;
+//! overloaded calls depend on the applicability of their candidate signatures.
+//! This module makes both contextual completion and the inference island's
+//! ownership boundary explicit:
 //!
 //! ```text
 //! syntax
@@ -28,10 +29,11 @@ use lace_source::Span;
 use lace_syntax::ExpressionSyntax;
 
 use super::{
+    overload::{DeferredCall, DeferredOverloadSet},
     solver::{
-        ActiveInferenceRoot, InferenceDraftOwner, InferenceOrigin, InferenceTerm,
-        RelationEnforcement, SolutionPreference, SolvedInferenceRoot, SolverError,
-        TypeConvertibilityEvidence,
+        ActiveInferenceRoot, CandidateInferenceWorld, CandidateTypeConvertibility,
+        InferenceDraftOwner, InferenceOrigin, InferenceTerm, RelationEnforcement,
+        SolutionPreference, SolvedInferenceRoot, SolverError, TypeConvertibilityEvidence,
     },
     BuiltinType, CheckedTypeTerm, FunctionBodyEnvironment, HIRCoercionExpression,
     HIRErrorExpression, HIRExpression, HIRIntegerLiteralExpression, SemanticChecker,
@@ -146,6 +148,10 @@ pub(super) enum DeferredExpression {
         )]
         text: String,
     },
+    /// A same-named declaration set waiting for contextual selection.
+    OverloadSet(DeferredOverloadSet),
+    /// A call whose declaration depends on its prechecked arguments.
+    Call(Box<DeferredCall>),
 }
 
 impl DeferredExpression {
@@ -155,8 +161,31 @@ impl DeferredExpression {
             Self::EmptyArray { span, .. }
             | Self::Integer { span, .. }
             | Self::String { span, .. } => *span,
+            Self::OverloadSet(overloads) => overloads.span(),
+            Self::Call(call) => call.span(),
         }
     }
+}
+
+/// A diagnostic-free plan for adapting one prechecked argument.
+///
+/// The plan retains exactly the semantic evidence needed to materialize HIR
+/// after overload selection. It contains no solver-local identity, so rejected
+/// candidates can be dropped and the winner can cross back into its parent root
+/// without asking lowering to repeat convertibility classification.
+pub(super) enum PreparedCoercion {
+    /// Adapt an already-checked operand using durable convertibility evidence.
+    Checked(TypeConvertibilityWitness),
+    /// Materialize a contextual integer literal directly at this type.
+    IntegerLiteral(CheckedTypeTerm),
+}
+
+/// Applicability of one prechecked argument to a required parameter type.
+pub(super) enum CoercionPreparation {
+    Ready(PreparedCoercion),
+    Refuted,
+    Indeterminate,
+    Poisoned,
 }
 
 impl<'syntax> SemanticChecker<'syntax> {
@@ -277,15 +306,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .draft_owner(inference_root)
             .expect("coercion occurs inside the active inference root");
         if expected_type.contains_error() {
-            if let PrecheckedExpression::Deferred(DeferredExpression::EmptyArray {
-                element_type_question,
-                ..
-            }) = &expression
-            {
-                self.solver
-                    .poison_existential(inference_root, *element_type_question)
-                    .expect("error-context recovery discharges the empty-array question");
-            }
+            self.recover_deferred_expression_questions(inference_root, &expression);
             return CheckedExpressionDraft::durable(
                 owner,
                 HIRExpression::Error(HIRErrorExpression::new(
@@ -294,168 +315,251 @@ impl<'syntax> SemanticChecker<'syntax> {
                 )),
             );
         }
+        let expression = match expression {
+            PrecheckedExpression::Deferred(DeferredExpression::Call(call)) => {
+                PrecheckedExpression::Checked(self.resolve_deferred_call(inference_root, *call))
+            }
+            expression => expression,
+        };
 
-        match expression {
-            PrecheckedExpression::Checked(HIRExpression::Error(expression)) => {
-                // Error HIR is poison even when it carries a useful recovery
-                // type.  The operation that created the node already owns its
-                // diagnostic; contextual completion changes only the recovery
-                // type and must not manufacture a mismatch cascade.
-                CheckedExpressionDraft::durable(
-                    owner,
-                    HIRExpression::Error(HIRErrorExpression::new(expression.span(), expected_type)),
-                )
-            }
-            PrecheckedExpression::Checked(expression) => {
-                self.coerce_checked_expression(inference_root, expression, expected_type)
-            }
-            PrecheckedExpression::Deferred(DeferredExpression::EmptyArray {
-                span,
-                element_type_question,
-            }) => {
-                self.emit_inference_diagnostic(
-                    inference_root,
-                    Diagnostic::new(
-                        Severity::Error,
-                        format!(
-                            "cannot check an empty array literal against `{}` yet",
-                            format_diagnostic_display(&self.types.display(expected_type))
-                        ),
-                        Label::new(
-                            span,
-                            "contextual empty-array elaboration is not implemented yet",
-                        ),
-                    ),
-                );
-                self.solver
-                    .poison_existential(inference_root, element_type_question)
-                    .expect("the contextual empty-array question belongs to this statement");
+        let preparation = self
+            .prepare_coercion_with(&expression, expected_type, |source, destination| {
+                let enforcement = self.solver.enforce_checked_type_convertibility(
+                    &self.types,
+                    source,
+                    destination,
+                )?;
+                Ok(match enforcement {
+                    RelationEnforcement::Proven(TypeConvertibilityEvidence::Ground(witness)) => {
+                        CandidateTypeConvertibility::Proven(witness)
+                    }
+                    RelationEnforcement::Proven(TypeConvertibilityEvidence::Reflexive) => {
+                        unreachable!("checked ground coercion produces durable evidence")
+                    }
+                    RelationEnforcement::Deferred(_) => {
+                        unreachable!("checked ground coercion cannot defer an obligation")
+                    }
+                    RelationEnforcement::Refuted => CandidateTypeConvertibility::Refuted,
+                    RelationEnforcement::Indeterminate => {
+                        CandidateTypeConvertibility::Indeterminate
+                    }
+                    RelationEnforcement::Poisoned => CandidateTypeConvertibility::Poisoned,
+                })
+            })
+            .expect("checked coercion endpoints belong to this semantic program");
 
-                CheckedExpressionDraft::durable(
-                    owner,
-                    HIRExpression::Error(HIRErrorExpression::new(span, expected_type)),
-                )
+        match preparation {
+            CoercionPreparation::Ready(plan) => {
+                self.apply_prepared_coercion(inference_root, expression, plan)
             }
-            PrecheckedExpression::Deferred(DeferredExpression::Integer { span, text })
-                if self.types.is_builtin(expected_type, BuiltinType::Int)
-                    || self.types.is_builtin(expected_type, BuiltinType::Int32) =>
-            {
-                CheckedExpressionDraft::durable(
-                    owner,
-                    HIRExpression::IntegerLiteral(HIRIntegerLiteralExpression {
-                        span,
-                        text,
-                        checked_type: expected_type,
-                    }),
-                )
-            }
-            PrecheckedExpression::Deferred(DeferredExpression::Integer { span, .. }) => {
-                self.emit_inference_diagnostic(
-                    inference_root,
-                    Diagnostic::new(
-                        Severity::Error,
-                        format!(
-                            "expected `{}`, found integer literal",
-                            format_diagnostic_display(&self.types.display(expected_type))
-                        ),
-                        Label::new(span, "expression has the wrong type"),
-                    ),
-                );
-
-                CheckedExpressionDraft::durable(
-                    owner,
-                    HIRExpression::Error(HIRErrorExpression::new(span, expected_type)),
-                )
-            }
-            PrecheckedExpression::Deferred(DeferredExpression::String { span, .. }) => {
-                self.emit_inference_diagnostic(
-                    inference_root,
-                    Diagnostic::new(
-                        Severity::Error,
-                        format!(
-                            "expected `{}`, found string literal",
-                            format_diagnostic_display(&self.types.display(expected_type))
-                        ),
-                        Label::new(span, "expression has the wrong type"),
-                    ),
-                );
-
-                CheckedExpressionDraft::durable(
-                    owner,
-                    HIRExpression::Error(HIRErrorExpression::new(span, expected_type)),
-                )
+            CoercionPreparation::Poisoned => CheckedExpressionDraft::durable(
+                owner,
+                HIRExpression::Error(HIRErrorExpression::new(expression.span(), expected_type)),
+            ),
+            CoercionPreparation::Refuted | CoercionPreparation::Indeterminate => {
+                self.diagnose_failed_coercion(inference_root, expression, expected_type)
             }
         }
     }
 
-    /// Applies contextual type convertibility to one complete checked operand.
+    /// Discharges inference questions hidden beneath an invalid context.
     ///
-    /// Ground enforcement is a pure observation of current type knowledge. A
-    /// durable proof becomes explicit HIR evidence; refuted or indeterminate
-    /// types produce the source mismatch; poison retains recovery without
-    /// duplicating the diagnostic that introduced it. Deferred evidence cannot
-    /// enter HIR and is reserved for flexible expression types that will use
-    /// the root's post-solve zonking handoff.
-    fn coerce_checked_expression(
+    /// An error expected type withholds the evidence needed to select a
+    /// deferred call. Resolving that call would manufacture ambiguity or
+    /// no-match cascades, but simply dropping it could leave existential
+    /// questions introduced while prechecking its arguments unsolved. Recovery
+    /// therefore walks only deferred structure and poisons those owned
+    /// questions without performing overload selection.
+    fn recover_deferred_expression_questions(
         &mut self,
         inference_root: &ActiveInferenceRoot,
-        expression: HIRExpression,
+        expression: &PrecheckedExpression,
+    ) {
+        match expression {
+            PrecheckedExpression::Deferred(DeferredExpression::EmptyArray {
+                element_type_question,
+                ..
+            }) => {
+                self.solver
+                    .poison_existential(inference_root, *element_type_question)
+                    .expect("error-context recovery discharges the empty-array question");
+            }
+            PrecheckedExpression::Deferred(DeferredExpression::Call(call)) => {
+                self.recover_deferred_argument_questions(inference_root, call.arguments());
+            }
+            PrecheckedExpression::Checked(_)
+            | PrecheckedExpression::Deferred(DeferredExpression::Integer { .. })
+            | PrecheckedExpression::Deferred(DeferredExpression::String { .. })
+            | PrecheckedExpression::Deferred(DeferredExpression::OverloadSet(_)) => {}
+        }
+    }
+
+    /// Discharges questions owned by arguments of an unselected deferred call.
+    ///
+    /// Overload policy uses this operation after it has decided that no
+    /// candidate will commit. The policy sees only prechecked arguments; solver
+    /// occurrences and the mechanics of poisoning remain encapsulated here.
+    pub(super) fn recover_deferred_argument_questions(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        arguments: &[PrecheckedExpression],
+    ) {
+        for argument in arguments {
+            self.recover_deferred_expression_questions(inference_root, argument);
+        }
+    }
+
+    /// Tests one candidate argument without diagnostics or parent mutation.
+    pub(super) fn prepare_candidate_coercion(
+        &self,
+        candidate: &CandidateInferenceWorld,
+        expression: &PrecheckedExpression,
         expected_type: CheckedTypeTerm,
+    ) -> Result<CoercionPreparation, SolverError> {
+        self.prepare_coercion_with(expression, expected_type, |source, destination| {
+            candidate.prepare_checked_type_convertibility(&self.types, source, destination)
+        })
+    }
+
+    fn prepare_coercion_with(
+        &self,
+        expression: &PrecheckedExpression,
+        expected_type: CheckedTypeTerm,
+        classify_checked: impl FnOnce(
+            CheckedTypeTerm,
+            CheckedTypeTerm,
+        ) -> Result<CandidateTypeConvertibility, SolverError>,
+    ) -> Result<CoercionPreparation, SolverError> {
+        Ok(match expression {
+            PrecheckedExpression::Checked(expression)
+                if matches!(expression, HIRExpression::Error(_))
+                    || expression.checked_type().contains_error() =>
+            {
+                CoercionPreparation::Poisoned
+            }
+            PrecheckedExpression::Checked(expression) => {
+                match classify_checked(expression.checked_type(), expected_type)? {
+                    CandidateTypeConvertibility::Proven(witness) => {
+                        CoercionPreparation::Ready(PreparedCoercion::Checked(witness))
+                    }
+                    CandidateTypeConvertibility::Refuted => CoercionPreparation::Refuted,
+                    CandidateTypeConvertibility::Indeterminate => {
+                        CoercionPreparation::Indeterminate
+                    }
+                    CandidateTypeConvertibility::Poisoned => CoercionPreparation::Poisoned,
+                }
+            }
+            PrecheckedExpression::Deferred(DeferredExpression::Integer { .. })
+                if self.types.is_builtin(expected_type, BuiltinType::Int)
+                    || self.types.is_builtin(expected_type, BuiltinType::Int32) =>
+            {
+                CoercionPreparation::Ready(PreparedCoercion::IntegerLiteral(expected_type))
+            }
+            PrecheckedExpression::Deferred(DeferredExpression::Integer { .. })
+            | PrecheckedExpression::Deferred(DeferredExpression::String { .. }) => {
+                CoercionPreparation::Refuted
+            }
+            PrecheckedExpression::Deferred(DeferredExpression::EmptyArray { .. })
+            | PrecheckedExpression::Deferred(DeferredExpression::OverloadSet(_))
+            | PrecheckedExpression::Deferred(DeferredExpression::Call(_)) => {
+                CoercionPreparation::Indeterminate
+            }
+        })
+    }
+
+    /// Materializes an applicability plan only after its candidate is selected.
+    pub(super) fn apply_prepared_coercion(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        expression: PrecheckedExpression,
+        plan: PreparedCoercion,
     ) -> CheckedExpressionDraft {
         let owner = self
             .solver
             .draft_owner(inference_root)
-            .expect("checked coercion occurs inside the active inference root");
-        if expression.checked_type().contains_error() {
-            return CheckedExpressionDraft::durable(
-                owner,
-                HIRExpression::Error(HIRErrorExpression::new(expression.span(), expected_type)),
-            );
-        }
-
-        let source_type = expression.checked_type();
-        let enforcement = self
-            .solver
-            .enforce_checked_type_convertibility(&self.types, source_type, expected_type)
-            .expect("checked coercion endpoints must belong to this semantic program");
-
-        match enforcement {
-            RelationEnforcement::Proven(TypeConvertibilityEvidence::Ground(witness)) => {
-                CheckedExpressionDraft::durable(
-                    owner,
-                    apply_type_convertibility_witness(expression, witness),
-                )
+            .expect("prepared coercion belongs to the selected root");
+        let expression = match (expression, plan) {
+            (PrecheckedExpression::Checked(expression), PreparedCoercion::Checked(witness)) => {
+                apply_type_convertibility_witness(expression, witness)
             }
-            RelationEnforcement::Proven(TypeConvertibilityEvidence::Reflexive) => {
-                unreachable!("checked ground convertibility must produce durable evidence")
-            }
-            RelationEnforcement::Refuted | RelationEnforcement::Indeterminate => {
-                self.emit_inference_diagnostic(
-                    inference_root,
-                    Diagnostic::new(
-                        Severity::Error,
-                        format!(
-                            "expected `{}`, found `{}`",
-                            format_diagnostic_display(&self.types.display(expected_type)),
-                            format_diagnostic_display(&self.types.display(source_type))
-                        ),
-                        Label::new(expression.span(), "expression has the wrong type"),
-                    ),
-                );
+            (
+                PrecheckedExpression::Deferred(DeferredExpression::Integer { span, text }),
+                PreparedCoercion::IntegerLiteral(checked_type),
+            ) => HIRExpression::IntegerLiteral(HIRIntegerLiteralExpression {
+                span,
+                text,
+                checked_type,
+            }),
+            _ => unreachable!("a prepared coercion is applied to the expression that produced it"),
+        };
+        CheckedExpressionDraft::durable(owner, expression)
+    }
 
-                CheckedExpressionDraft::durable(
-                    owner,
-                    HIRExpression::Error(HIRErrorExpression::new(expression.span(), expected_type)),
-                )
-            }
-            RelationEnforcement::Poisoned => CheckedExpressionDraft::durable(
-                owner,
-                HIRExpression::Error(HIRErrorExpression::new(expression.span(), expected_type)),
+    fn diagnose_failed_coercion(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        expression: PrecheckedExpression,
+        expected_type: CheckedTypeTerm,
+    ) -> CheckedExpressionDraft {
+        let span = expression.span();
+        let (message, label) = match &expression {
+            PrecheckedExpression::Checked(expression) => (
+                format!(
+                    "expected `{}`, found `{}`",
+                    format_diagnostic_display(&self.types.display(expected_type)),
+                    format_diagnostic_display(&self.types.display(expression.checked_type()))
+                ),
+                "expression has the wrong type",
             ),
-            RelationEnforcement::Deferred(_) => {
-                unreachable!("checked ground coercion cannot defer a solver obligation")
+            PrecheckedExpression::Deferred(DeferredExpression::Integer { .. }) => (
+                format!(
+                    "expected `{}`, found integer literal",
+                    format_diagnostic_display(&self.types.display(expected_type))
+                ),
+                "expression has the wrong type",
+            ),
+            PrecheckedExpression::Deferred(DeferredExpression::String { .. }) => (
+                format!(
+                    "expected `{}`, found string literal",
+                    format_diagnostic_display(&self.types.display(expected_type))
+                ),
+                "expression has the wrong type",
+            ),
+            PrecheckedExpression::Deferred(DeferredExpression::EmptyArray {
+                element_type_question,
+                ..
+            }) => {
+                self.solver
+                    .poison_existential(inference_root, *element_type_question)
+                    .expect("the contextual empty-array question belongs to this statement");
+                (
+                    format!(
+                        "cannot check an empty array literal against `{}` yet",
+                        format_diagnostic_display(&self.types.display(expected_type))
+                    ),
+                    "contextual empty-array elaboration is not implemented yet",
+                )
             }
-        }
+            PrecheckedExpression::Deferred(DeferredExpression::OverloadSet(overloads)) => (
+                format!("reference to `{}` is ambiguous", overloads.name()),
+                "this name denotes more than one declaration",
+            ),
+            PrecheckedExpression::Deferred(DeferredExpression::Call(_)) => {
+                unreachable!("deferred calls are resolved before coercion failure policy")
+            }
+        };
+        self.emit_inference_diagnostic(
+            inference_root,
+            Diagnostic::new(Severity::Error, message, Label::new(span, label)),
+        );
+        let owner = self
+            .solver
+            .draft_owner(inference_root)
+            .expect("coercion recovery belongs to the selected root");
+        CheckedExpressionDraft::durable(
+            owner,
+            HIRExpression::Error(HIRErrorExpression::new(span, expected_type)),
+        )
     }
 
     /// Completes a prechecked expression without an expected type.
@@ -511,6 +615,30 @@ impl<'syntax> SemanticChecker<'syntax> {
                     owner,
                     HIRExpression::Error(HIRErrorExpression::new(span, self.types.error())),
                 )
+            }
+            PrecheckedExpression::Deferred(DeferredExpression::OverloadSet(overloads)) => {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!("reference to `{}` is ambiguous", overloads.name()),
+                        Label::new(
+                            overloads.span(),
+                            "this name denotes more than one declaration",
+                        ),
+                    ),
+                );
+                CheckedExpressionDraft::durable(
+                    owner,
+                    HIRExpression::Error(HIRErrorExpression::new(
+                        overloads.span(),
+                        self.types.error(),
+                    )),
+                )
+            }
+            PrecheckedExpression::Deferred(DeferredExpression::Call(call)) => {
+                let call = self.resolve_deferred_call(inference_root, *call);
+                CheckedExpressionDraft::durable(owner, call)
             }
         }
     }
