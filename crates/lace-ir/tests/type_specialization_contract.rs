@@ -11,7 +11,11 @@ use std::collections::HashSet;
 
 use lace_ir::{dump_type_specialized_lir, plan_monomorphic_specializations, GenericLIRProgram};
 use lace_literate::TokenRange;
-use lace_source::{BytePosition, SourceManager};
+use lace_sema::{
+    check_modules_with_prelude_and_scraps, ModuleSyntaxInput, PreludeSyntaxInput,
+    EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
+};
+use lace_source::{BytePosition, SourceID, SourceManager};
 use lace_syntax::ModuleSyntax;
 
 #[test]
@@ -237,6 +241,54 @@ fn canonical_folding_shares_one_instance_and_materializes_the_folded_value() {
     );
 }
 
+#[test]
+fn concrete_and_forwarded_evidence_retain_one_exact_requirement_map() {
+    let dump = specialized_dump(
+        "interface Unary { func apply(value: This) -> This }\n\
+         implement Unary for Int32 {\n\
+             func apply(value: Int32) -> Int32 { return value }\n\
+         }\n\
+         func inner<T: Unary>(value: T) -> T { return value }\n\
+         func outer<U: Unary>(value: U) -> U { return inner(value) }\n\
+         func through_outer(value: Int32) -> Int32 { return outer(value) }\n\
+         func direct(value: Int32) -> Int32 { return inner(value) }\n",
+    );
+    let functions = parse_functions(&dump);
+    let inner = only_function_named(&functions, "inner");
+    let outer = only_function_named(&functions, "outer");
+    let inner_evidence = only_evidence_line(inner);
+    let outer_evidence = only_evidence_line(outer);
+
+    assert_eq!(
+        inner_evidence, outer_evidence,
+        "direct and abstractly forwarded evidence must close to one witness"
+    );
+    assert!(inner_evidence.contains("Unary<Int32>"));
+    assert!(inner_evidence.contains("apply"));
+    assert!(
+        inner_evidence.contains(" -> apply"),
+        "the retained witness must name the already-selected requirement target: {inner_evidence}"
+    );
+}
+
+#[test]
+fn a_selected_conversion_becomes_exact_function_and_kernel_calls() {
+    let dump = specialized_dump_with_prelude(
+        "func caller(value: Int32) -> Int32 { let _ = value as Int; return 0 }\n",
+    );
+    let functions = parse_functions(&dump);
+    let caller = only_function_named(&functions, "caller");
+    let conversion = only_function_named(&functions, "convert_implicitly");
+
+    assert_body_line(
+        caller,
+        &format!("%1 = call {}(%0) : Int", conversion.linkage),
+    );
+    assert_body_line(conversion, "%1 = call kernel::WidenInt32ToInt(%0) : Int");
+    assert_body_line(caller, "%2 = integer 0 : Int32");
+    assert_body_line(caller, "return %2");
+}
+
 #[derive(Debug, Eq, PartialEq)]
 struct DumpFunction {
     name: String,
@@ -345,6 +397,21 @@ fn assert_body_line(function: &DumpFunction, expected: &str) {
     );
 }
 
+fn only_evidence_line(function: &DumpFunction) -> &str {
+    let evidence = function
+        .body
+        .iter()
+        .filter(|line| line.starts_with("evidence "))
+        .collect::<Vec<_>>();
+    let [line] = evidence.as_slice() else {
+        panic!(
+            "`{}` should retain exactly one evidence line, found {evidence:#?}",
+            function.name
+        )
+    };
+    line
+}
+
 fn assert_single_returned_call(
     function: &DumpFunction,
     expected_target: &str,
@@ -385,6 +452,13 @@ fn specialized_dump(text: &str) -> String {
     dump
 }
 
+fn specialized_dump_with_prelude(text: &str) -> String {
+    let program = lower_with_prelude(text);
+    let plan = plan_monomorphic_specializations(&program)
+        .expect("the conversion contract should have a finite concrete plan");
+    dump_type_specialized_lir(&program, &plan)
+}
+
 fn lower(text: &str) -> GenericLIRProgram {
     let module = parse_module(text);
     let checked = lace_sema::check_module(&module)
@@ -396,6 +470,27 @@ fn lower(text: &str) -> GenericLIRProgram {
 fn parse_module(text: &str) -> ModuleSyntax {
     let mut sources = SourceManager::new();
     let source_id = sources.add_source("type-specialization-contract.lace", text);
+    parse_source(&sources, source_id)
+}
+
+fn lower_with_prelude(text: &str) -> GenericLIRProgram {
+    let mut sources = SourceManager::new();
+    let prelude_id = sources.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE);
+    let user_id = sources.add_source("type-specialization-conversion.lace", text);
+    let prelude = parse_source(&sources, prelude_id);
+    let user = parse_source(&sources, user_id);
+    let checked = check_modules_with_prelude_and_scraps(
+        PreludeSyntaxInput::new(&prelude),
+        &[ModuleSyntaxInput::new(0, &user)],
+        &[],
+        &[],
+    )
+    .expect("the embedded prelude and conversion fixture should check");
+    lace_ir::lower_checked_program(&checked)
+        .expect("the checked conversion fixture should lower to generic LIR")
+}
+
+fn parse_source(sources: &SourceManager, source_id: SourceID) -> ModuleSyntax {
     let source = sources.source(source_id).expect("test source should exist");
     let whole_file_span = source
         .span(BytePosition::new(0), source.text().end_position())

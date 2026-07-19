@@ -8,9 +8,12 @@
 use std::fmt::Write;
 
 use crate::{
-    CanonicalSpecializationEnvironmentID, CanonicalSpecializationEnvironmentKind,
-    CanonicalSpecializationTermID, CanonicalSpecializationTermKind, CanonicalSpecializationValue,
-    GenericLIRBindingName, GenericLIRProgram, MonomorphizationPlan, PlannedCallable,
+    CanonicalRequirementImplementationReference, CanonicalSpecializationEnvironmentID,
+    CanonicalSpecializationEnvironmentKind, CanonicalSpecializationTermID,
+    CanonicalSpecializationTermKind, CanonicalSpecializationValue,
+    CanonicalSpecializationWitnessID, GenericLIRBindingName, GenericLIRDeclarationID,
+    GenericLIRFunctionID, GenericLIRGenericID, GenericLIRProgram, MonomorphizationPlan,
+    PlannedCallable,
 };
 
 /// Renders a stable, human-readable view of one specialization plan.
@@ -225,4 +228,95 @@ pub(crate) fn format_term(
             )
         }
     }
+}
+
+/// Renders one already-selected closed witness without performing lookup.
+pub(crate) fn format_witness(
+    program: &GenericLIRProgram,
+    plan: &MonomorphizationPlan,
+    id: CanonicalSpecializationWitnessID,
+) -> String {
+    let witness = plan
+        .witness(id)
+        .expect("rendered evidence belongs to its specialization plan");
+    let proposition = witness.proposition();
+    let protocol = program
+        .protocol_constructor(proposition.constructor())
+        .expect("closed evidence names a source protocol");
+    let protocol_name = declaration_name(program, protocol.declaration());
+    let proposition_arguments = proposition
+        .arguments()
+        .iter()
+        .map(|argument| format_term(program, plan, *argument))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let implementation = program
+        .implementation(witness.implementation())
+        .expect("closed evidence names its selected implementation");
+    let implementation_name = program
+        .declaration(implementation.declaration())
+        .and_then(|declaration| program.binding(declaration.binding()))
+        .and_then(|binding| binding.name().text())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "<anonymous implementation>".to_owned());
+    let implementation_environment =
+        format_environment(program, plan, witness.implementation_environment());
+    let requirements = witness
+        .requirements()
+        .iter()
+        .map(|mapping| {
+            let requirement = mapping.requirement();
+            let requirement_name = declaration_name(program, requirement.declaration());
+            let requirement_environment =
+                format_environment(program, plan, requirement.environment());
+            let target = match mapping.implementation() {
+                CanonicalRequirementImplementationReference::Function {
+                    template,
+                    environment,
+                } => format!(
+                    "{}{}",
+                    function_name(program, template),
+                    format_environment(program, plan, environment)
+                ),
+                CanonicalRequirementImplementationReference::Generic {
+                    generic,
+                    environment,
+                } => format!(
+                    "{}{}",
+                    generic_name(program, generic),
+                    format_environment(program, plan, environment)
+                ),
+                CanonicalRequirementImplementationReference::KernelIntrinsic(intrinsic) => {
+                    format!("kernel::{intrinsic:?}")
+                }
+            };
+            format!("{requirement_name}{requirement_environment} -> {target}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{protocol_name}<{proposition_arguments}> via {implementation_name}{implementation_environment} {{{requirements}}}"
+    )
+}
+
+fn function_name(program: &GenericLIRProgram, id: GenericLIRFunctionID) -> &str {
+    let function = program
+        .function(id)
+        .expect("a closed witness target names a source function");
+    declaration_name(program, function.declaration())
+}
+
+fn generic_name(program: &GenericLIRProgram, id: GenericLIRGenericID) -> &str {
+    let generic = program
+        .generic(id)
+        .expect("a closed witness target names a source generic");
+    declaration_name(program, generic.declaration())
+}
+
+fn declaration_name(program: &GenericLIRProgram, id: GenericLIRDeclarationID) -> &str {
+    program
+        .declaration(id)
+        .and_then(|declaration| program.binding(declaration.binding()))
+        .and_then(|binding| binding.name().text())
+        .unwrap_or("<anonymous>")
 }

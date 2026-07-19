@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use crate::specialization_plan_dump::{format_environment, format_term};
+use crate::specialization_plan_dump::{format_environment, format_term, format_witness};
 use crate::type_specialization::{
     materialize_type_specializations, TypeSpecializationDraft, TypeSpecializedCallable,
     TypeSpecializedInstructionKind, TypeSpecializedTerminatorKind,
@@ -53,6 +53,15 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                 output,
                 "  specialization {}",
                 format_environment(draft.source, draft.plan, instance.key().environment())
+            )
+            .expect("writing to a string cannot fail");
+        }
+        for witness in &function.evidence {
+            writeln!(
+                output,
+                "  evidence witness#{} = {}",
+                witness.index(),
+                format_witness(draft.source, draft.plan, *witness)
             )
             .expect("writing to a string cannot fail");
         }

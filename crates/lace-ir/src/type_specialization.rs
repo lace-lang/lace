@@ -1,10 +1,11 @@
 //! Private function materialization after specialization planning.
 //!
 //! Planning answers which template instances exist and closes every type under
-//! each instance's substitutions.  Materialization performs the deliberately
+//! each instance's substitutions. Materialization performs the deliberately
 //! mechanical next step: it gives every planned function and runtime value a
-//! fresh output-owned identity, copies the source body once, and replaces each
-//! source callable reference with the exact edge chosen by the plan.
+//! fresh output-owned identity, retains the concrete evidence supplied by its
+//! closed frames, copies the source body once, and replaces each source
+//! callable reference with the exact edge chosen by the plan.
 //!
 //! This representation remains private until the monomorphic boundary is
 //! sealed. Reachability planning has already proven runtime materializations
@@ -96,6 +97,8 @@ pub(crate) struct TypeSpecializedFunction {
     pub(crate) origin: PlannedFunctionOrigin,
     pub(crate) source_span: Option<Span>,
     pub(crate) linkage_name: String,
+    /// Closed conformance facts supplied by the instance's generic frames.
+    pub(crate) evidence: Vec<CanonicalSpecializationWitnessID>,
     pub(crate) parameters: Vec<TypeSpecializedParameter>,
     pub(crate) return_type: TypeSpecializedType,
     pub(crate) blocks: Vec<TypeSpecializedBlock>,
@@ -301,6 +304,7 @@ pub(crate) fn materialize_type_specializations<'input>(
                 origin: instance.origin(),
                 source_span: function.source_span(),
                 linkage_name,
+                evidence: environment_evidence(plan, instance.key().environment()),
                 parameters,
                 return_type: TypeSpecializedType(closure.return_type),
                 blocks,
@@ -374,6 +378,16 @@ impl TypeSpecializationDraft<'_> {
                 .expect("a draft function retains its planned instance");
             assert_eq!(function.origin, planned.origin());
             assert_eq!(function.source_span, source_function.source_span());
+            assert_eq!(
+                function.evidence,
+                environment_evidence(self.plan, planned.key().environment()),
+                "a draft retains the exact closed evidence supplied to its instance"
+            );
+            for witness in &function.evidence {
+                self.plan
+                    .witness(*witness)
+                    .expect("draft evidence belongs to the specialization plan");
+            }
             self.plan
                 .term(function.return_type.term())
                 .expect("a draft return type belongs to its specialization plan");
@@ -432,6 +446,39 @@ impl TypeSpecializationDraft<'_> {
                 .expect("a draft root belongs to the same draft");
         }
     }
+}
+
+/// Flattens persistent frames into their outer-to-inner evidence order.
+///
+/// Environment interning stores frames from the current generic outward. A
+/// materialized function instead records evidence in lexical telescope order,
+/// matching how arguments and requirements are read in source.
+fn environment_evidence(
+    plan: &MonomorphizationPlan,
+    environment: CanonicalSpecializationEnvironmentID,
+) -> Vec<CanonicalSpecializationWitnessID> {
+    let mut frames = Vec::new();
+    let mut cursor = environment;
+    loop {
+        match plan
+            .environment(cursor)
+            .expect("a specialized function environment belongs to its plan")
+            .kind()
+        {
+            CanonicalSpecializationEnvironmentKind::Empty => break,
+            CanonicalSpecializationEnvironmentKind::Frame {
+                parent, evidence, ..
+            } => {
+                frames.push(evidence.as_slice());
+                cursor = *parent;
+            }
+        }
+    }
+    frames
+        .into_iter()
+        .rev()
+        .flat_map(|evidence| evidence.iter().copied())
+        .collect()
 }
 
 /// Produces a deterministic native symbol for one planned specialization.
