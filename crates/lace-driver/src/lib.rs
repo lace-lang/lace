@@ -8,7 +8,7 @@ use lace_codegen_llvm::{
     generate_target_artifact_with_llvm, LLVMCodeGenerationError, Target, TargetArtifact,
     TargetArtifactFormat,
 };
-use lace_ir::{GenericLIRProgram, LoweringError, MonomorphizationError};
+use lace_ir::{GenericLIRProgram, LoweringError, MonomorphicLIRProgram, MonomorphizationError};
 use lace_lex::{LexError, LexedCodeBlock};
 use lace_link::LinkError;
 use lace_literate::{CodeBlockChunks, DocumentCodeBlock, ResolvedScrapGraph, ScrapResolutionError};
@@ -56,6 +56,7 @@ pub struct CompileResult {
     parsed_statement_scrap_references: Vec<ParsedInputStatementScrapReferences>,
     checked_programs: Vec<CheckedProgram>,
     lowered_programs: Option<Vec<GenericLIRProgram>>,
+    monomorphic_programs: Option<Vec<MonomorphicLIRProgram>>,
     llvm_ir: Option<String>,
     object: Option<Vec<u8>>,
     executable_path: Option<PathBuf>,
@@ -130,6 +131,16 @@ impl CompileResult {
     /// the arena that owns and resolves them.
     pub fn lowered_programs(&self) -> Option<&[GenericLIRProgram]> {
         self.lowered_programs.as_deref()
+    }
+
+    /// Returns sealed input-local LIR programs when a native stage was requested.
+    ///
+    /// Each entry corresponds to the generic LIR program and explicit input at
+    /// the same index, but owns an independent identity arena. The programs
+    /// contain only finite, reachable runtime functions, so native backends do
+    /// not need to repeat generic selection or semantic lookup.
+    pub fn monomorphic_programs(&self) -> Option<&[MonomorphicLIRProgram]> {
+        self.monomorphic_programs.as_deref()
     }
 
     /// Formats checked HIR modules as the textual `--emit hir` dump.
@@ -858,8 +869,20 @@ where
     validate_executable_entry_point(emit, &checked_programs)?;
     let lowered_programs =
         lower_checked_programs(&source_manager, &inputs, emit, &checked_programs)?;
-    let llvm_ir = emit_llvm_ir(&source_manager, &inputs, emit, lowered_programs.as_deref())?;
-    let object = emit_object_code(&source_manager, &inputs, emit, lowered_programs.as_deref())?;
+    let monomorphic_programs =
+        monomorphize_lowered_programs(&source_manager, &inputs, emit, lowered_programs.as_deref())?;
+    let llvm_ir = emit_llvm_ir(
+        &source_manager,
+        &inputs,
+        emit,
+        monomorphic_programs.as_deref(),
+    )?;
+    let object = emit_object_code(
+        &source_manager,
+        &inputs,
+        emit,
+        monomorphic_programs.as_deref(),
+    )?;
     let executable_path = link_executable(emit, object.as_deref(), options.output_path())?;
     let object = if emit == EmitKind::Object {
         object
@@ -878,6 +901,7 @@ where
         parsed_statement_scrap_references: parsed_scrap_references.statements,
         checked_programs,
         lowered_programs,
+        monomorphic_programs,
         llvm_ir,
         object,
         executable_path,
@@ -1488,22 +1512,23 @@ fn emit_llvm_ir(
     source_manager: &SourceManager,
     inputs: &[CompileInput],
     emit: EmitKind,
-    lowered_programs: Option<&[GenericLIRProgram]>,
+    monomorphic_programs: Option<&[MonomorphicLIRProgram]>,
 ) -> Result<Option<String>, CompileError> {
     if emit != EmitKind::LLVMIR {
         return Ok(None);
     }
 
-    let [lowered_program] = lowered_programs.expect("LLVM IR emit should lower programs first")
+    let [monomorphic_program] =
+        monomorphic_programs.expect("LLVM IR emit should seal monomorphic programs first")
     else {
         unreachable!("LLVM IR emit validates exactly one input program")
     };
-    let artifact = generate_native_artifact(
-        source_manager,
-        inputs,
-        lowered_program,
+    let artifact = generate_target_artifact_with_llvm(
+        monomorphic_program,
+        Target::Host,
         TargetArtifactFormat::TextualLLVMIR,
-    )?;
+    )
+    .map_err(|source| llvm_code_generation_compile_error(source_manager, inputs, source))?;
 
     let TargetArtifact::TextualLLVMIR(llvm_ir) = artifact else {
         unreachable!("LLVM IR target artifact request returned object code")
@@ -1516,22 +1541,23 @@ fn emit_object_code(
     source_manager: &SourceManager,
     inputs: &[CompileInput],
     emit: EmitKind,
-    lowered_programs: Option<&[GenericLIRProgram]>,
+    monomorphic_programs: Option<&[MonomorphicLIRProgram]>,
 ) -> Result<Option<Vec<u8>>, CompileError> {
     if !matches!(emit, EmitKind::Object | EmitKind::Executable) {
         return Ok(None);
     }
 
-    let [lowered_program] = lowered_programs.expect("object emit should lower programs first")
+    let [monomorphic_program] =
+        monomorphic_programs.expect("object emit should seal monomorphic programs first")
     else {
         unreachable!("object emit validates exactly one input program")
     };
-    let artifact = generate_native_artifact(
-        source_manager,
-        inputs,
-        lowered_program,
+    let artifact = generate_target_artifact_with_llvm(
+        monomorphic_program,
+        Target::Host,
         TargetArtifactFormat::ObjectCode,
-    )?;
+    )
+    .map_err(|source| llvm_code_generation_compile_error(source_manager, inputs, source))?;
 
     let TargetArtifact::ObjectCode(object) = artifact else {
         unreachable!("host object target artifact request returned LLVM IR")
@@ -1540,21 +1566,37 @@ fn emit_object_code(
     Ok(Some(object))
 }
 
-/// Crosses the explicit generic-to-native boundary exactly once per artifact.
+/// Seals every lowered input at the explicit generic-to-native boundary.
 ///
-/// Keeping this composition in the driver preserves generic LIR for `--emit
-/// lir` while making every LLVM request prove monomorphization readiness before
-/// the backend is invoked.
-fn generate_native_artifact(
+/// The vector is published only after every input succeeds. Consequently an
+/// unsupported reachable specialization stops compilation before LLVM sees
+/// any program, while a successful result retains both the generic source IR
+/// and its independent runtime-only closure for later inspection.
+fn monomorphize_lowered_programs(
     source_manager: &SourceManager,
     inputs: &[CompileInput],
-    lowered_program: &GenericLIRProgram,
-    format: TargetArtifactFormat,
-) -> Result<TargetArtifact, CompileError> {
-    let monomorphic_program = lace_ir::monomorphize_lir(lowered_program)
-        .map_err(|source| monomorphization_compile_error(source_manager, inputs, source))?;
-    generate_target_artifact_with_llvm(&monomorphic_program, Target::Host, format)
-        .map_err(|source| llvm_code_generation_compile_error(source_manager, inputs, source))
+    emit: EmitKind,
+    lowered_programs: Option<&[GenericLIRProgram]>,
+) -> Result<Option<Vec<MonomorphicLIRProgram>>, CompileError> {
+    if !matches!(
+        emit,
+        EmitKind::LLVMIR | EmitKind::Object | EmitKind::Executable
+    ) {
+        return Ok(None);
+    }
+
+    let lowered_programs =
+        lowered_programs.expect("native emits should lower generic LIR before monomorphizing");
+    debug_assert_eq!(inputs.len(), lowered_programs.len());
+    let mut monomorphic_programs = Vec::with_capacity(lowered_programs.len());
+
+    for (input, lowered_program) in inputs.iter().zip(lowered_programs) {
+        let monomorphic_program = lace_ir::monomorphize_lir(lowered_program)
+            .map_err(|source| monomorphization_compile_error(source_manager, input, source))?;
+        monomorphic_programs.push(monomorphic_program);
+    }
+
+    Ok(Some(monomorphic_programs))
 }
 
 fn validate_executable_entry_point(
@@ -1663,14 +1705,14 @@ fn lowering_compile_error(
 
 fn monomorphization_compile_error(
     source_manager: &SourceManager,
-    inputs: &[CompileInput],
+    input: &CompileInput,
     source: MonomorphizationError,
 ) -> CompileError {
     let source_name = source
         .diagnostics()
         .first()
         .map(|diagnostic| source_name(source_manager, diagnostic.primary().span().source_id()))
-        .unwrap_or_else(|| source_name(source_manager, inputs[0].source_id()));
+        .unwrap_or_else(|| source_name(source_manager, input.source_id()));
 
     CompileError::MonomorphizeLIR {
         source_name,
@@ -2058,6 +2100,7 @@ mod tests {
             "second"
         );
         assert!(compiled.lowered_programs().is_none());
+        assert!(compiled.monomorphic_programs().is_none());
     }
 
     #[test]
@@ -2242,6 +2285,7 @@ mod tests {
              module\n  function second -> Int32\n    block entry\n      %0 = integer 0 : Int32\n      return %0\n"
         );
         assert_eq!(compiled.llvm_ir(), None);
+        assert!(compiled.monomorphic_programs().is_none());
     }
 
     #[test]
@@ -2259,6 +2303,7 @@ mod tests {
 
         assert_eq!(compiled.inputs().len(), 1);
         assert!(compiled.lowered_programs().is_some());
+        assert!(compiled.monomorphic_programs().is_some());
         assert!(llvm_ir.contains("define i32 @main()"));
         assert!(llvm_ir.contains("ret i32 0"));
     }
@@ -2304,6 +2349,155 @@ mod tests {
         assert!(llvm_ir.contains("define i32 @main()"));
         assert!(llvm_ir.contains("define i32 @identity.__lace_specialization_"));
         assert!(llvm_ir.contains("call i32 @identity.__lace_specialization_"));
+    }
+
+    #[test]
+    fn compile_llvm_ir_retains_independently_owned_monomorphic_programs() {
+        let first_path = temporary_path("first.lace");
+        let second_path = temporary_path("second.lace");
+        fs::write(&first_path, "func first() -> Int32 { return 1 }\n").unwrap();
+        fs::write(&second_path, "func second() -> Int32 { return 2 }\n").unwrap();
+
+        let first = compile_source_files(vec![first_path.clone()], EmitKind::LLVMIR).unwrap();
+        let second = compile_source_files(vec![second_path.clone()], EmitKind::LLVMIR).unwrap();
+
+        fs::remove_file(&first_path).unwrap();
+        fs::remove_file(&second_path).unwrap();
+
+        let [first_program] = first
+            .monomorphic_programs()
+            .expect("native emission should retain the first sealed program")
+        else {
+            panic!("one input should produce one sealed program")
+        };
+        let [second_program] = second
+            .monomorphic_programs()
+            .expect("native emission should retain the second sealed program")
+        else {
+            panic!("one input should produce one sealed program")
+        };
+        let [first_function] = first_program.functions() else {
+            panic!("the first program should contain its direct root")
+        };
+        let [second_function] = second_program.functions() else {
+            panic!("the second program should contain its direct root")
+        };
+
+        assert_eq!(first_function.display_name(), "first");
+        assert_eq!(second_function.display_name(), "second");
+        assert!(second_program.function(first_function.id()).is_none());
+        assert!(first_program.function(second_function.id()).is_none());
+    }
+
+    #[test]
+    fn compile_llvm_ir_seals_type_value_and_evidence_specializations() {
+        let source_path = workspace_path(
+            "examples/generic-specialization/src/generic-specialization/generic-specialization.lace.md",
+        );
+
+        let compiled = compile_source_files(vec![source_path], EmitKind::LLVMIR).unwrap();
+        let generic_dump = compiled
+            .lir_dump()
+            .expect("native emission should retain generic LIR");
+        let [program] = compiled
+            .monomorphic_programs()
+            .expect("native emission should retain sealed monomorphic LIR")
+        else {
+            panic!("one input should produce one sealed program")
+        };
+
+        assert_eq!(generic_dump.matches("generic choose<").count(), 1);
+        assert_eq!(generic_dump.matches("generic relay<").count(), 1);
+        assert!(generic_dump.contains("abstract relay.requirement#0"));
+        assert_eq!(
+            generic_dump.matches("Marker for Int32").count(),
+            2,
+            "both source call sites should retain their concrete evidence"
+        );
+
+        let choose = program
+            .functions()
+            .iter()
+            .filter(|function| function.display_name() == "choose")
+            .collect::<Vec<_>>();
+        let relay = program
+            .functions()
+            .iter()
+            .find(|function| function.display_name() == "relay")
+            .expect("relay should be reachable from main");
+        let main = program
+            .functions()
+            .iter()
+            .find(|function| function.display_name() == "main")
+            .expect("main should remain a concrete root");
+
+        assert_eq!(choose.len(), 2);
+        assert_ne!(choose[0].linkage_name(), choose[1].linkage_name());
+        let choose_evidence = choose
+            .iter()
+            .map(|function| {
+                function
+                    .evidence()
+                    .iter()
+                    .map(|evidence| evidence.description())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            choose_evidence.iter().all(|evidence| evidence
+                .iter()
+                .any(|description| description.contains("Marker<Int32>"))),
+            "closed choose evidence was {choose_evidence:?}"
+        );
+        assert!(relay
+            .evidence()
+            .iter()
+            .any(|evidence| evidence.description().contains("Marker<Int32>")));
+
+        let choose_with_constant = |value| {
+            choose
+                .iter()
+                .copied()
+                .find(|function| {
+                    function.blocks().iter().any(|block| {
+                        block.instructions().iter().any(|instruction| {
+                            matches!(
+                                instruction.kind(),
+                                lace_ir::MonomorphicLIRInstructionKind::IntegerConstant(
+                                    constant
+                                ) if *constant == value
+                            )
+                        })
+                    })
+                })
+                .expect("each compile-time value should select one choose instance")
+        };
+        let choose_three = choose_with_constant(3);
+        let choose_seven = choose_with_constant(7);
+        let call_targets = |function: &lace_ir::MonomorphicLIRFunction| {
+            function
+                .blocks()
+                .iter()
+                .flat_map(|block| block.instructions())
+                .filter_map(|instruction| match instruction.kind() {
+                    lace_ir::MonomorphicLIRInstructionKind::Call {
+                        callable: lace_ir::MonomorphicLIRCallable::Function(target),
+                        ..
+                    } => Some(*target),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(call_targets(main), vec![choose_three.id(), relay.id()]);
+        assert_eq!(call_targets(relay), vec![choose_seven.id()]);
+
+        let llvm_ir = compiled
+            .llvm_ir()
+            .expect("LLVM IR emission should consume the sealed program");
+        assert!(llvm_ir.contains(choose_three.linkage_name()));
+        assert!(llvm_ir.contains(choose_seven.linkage_name()));
+        assert!(llvm_ir.contains(relay.linkage_name()));
     }
 
     #[test]
@@ -2378,6 +2572,7 @@ mod tests {
 
         assert_eq!(compiled.inputs().len(), 1);
         assert!(compiled.lowered_programs().is_some());
+        assert!(compiled.monomorphic_programs().is_some());
         assert!(!object.is_empty());
         assert_eq!(compiled.llvm_ir(), None);
     }
@@ -2530,6 +2725,32 @@ mod tests {
 
         assert!(status.success());
         assert_eq!(status.code(), Some(0));
+    }
+
+    #[test]
+    fn compile_executable_runs_specialized_compile_time_values() {
+        let source_path = workspace_path(
+            "examples/generic-specialization/src/generic-specialization/generic-specialization.lace.md",
+        );
+        let output_path = temporary_path("executable");
+
+        let compiled = compile_source_files_with_options(
+            vec![source_path],
+            CompileOptions::new(EmitKind::Executable).with_output_path(output_path.clone()),
+        )
+        .unwrap();
+
+        assert!(compiled.lowered_programs().is_some());
+        assert!(compiled.monomorphic_programs().is_some());
+        assert_eq!(compiled.executable_path(), Some(output_path.as_path()));
+
+        let output = std::process::Command::new(&output_path).output().unwrap();
+
+        fs::remove_file(&output_path).unwrap();
+
+        assert_eq!(output.status.code(), Some(7));
+        assert!(output.stdout.is_empty());
+        assert!(output.stderr.is_empty());
     }
 
     #[test]
