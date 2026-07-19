@@ -5,6 +5,7 @@
 
 mod compile_time;
 mod declarations;
+mod elaboration;
 mod identity;
 mod query;
 mod semantic_database;
@@ -38,6 +39,8 @@ pub use types::{
     TypeIdentityWitness, TypeProjectionError, TypeStore, TypeStoreError, UniverseLevel,
     UniverseLevelOverflow,
 };
+
+use elaboration::PrecheckedExpression;
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -567,13 +570,6 @@ pub struct HIRErrorExpression {
 impl HIRErrorExpression {
     fn new(span: Span, checked_type: CheckedTypeTerm) -> Self {
         Self { span, checked_type }
-    }
-
-    fn with_checked_type(self, checked_type: CheckedTypeTerm) -> Self {
-        Self {
-            checked_type,
-            ..self
-        }
     }
 
     /// Returns the source span covered by the poisoned expression.
@@ -2542,7 +2538,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         environment: &FunctionBodyEnvironment<'_>,
     ) -> HIRReturnStatement {
         let expression = if let Some(expression) = statement.expression() {
-            self.check_expression(expression, return_type, environment)
+            self.fully_check_expression(expression, return_type, environment)
         } else {
             self.check_missing_return_expression(statement, return_type)
         };
@@ -2575,80 +2571,17 @@ impl<'syntax> SemanticChecker<'syntax> {
         ))
     }
 
-    fn check_expression(
-        &mut self,
-        expression: &ExpressionSyntax,
-        expected_type: CheckedTypeTerm,
-        environment: &FunctionBodyEnvironment<'_>,
-    ) -> HIRExpression {
-        let expression = self.pre_check_expression(expression, environment);
-
-        self.coerce_intermediate_expression(expression, expected_type)
-    }
-
-    fn pre_check_expression(
-        &mut self,
-        expression: &ExpressionSyntax,
-        environment: &FunctionBodyEnvironment<'_>,
-    ) -> IntermediateExpression {
-        match expression {
-            ExpressionSyntax::IntegerLiteral(expression) => {
-                IntermediateExpression::IntegerLiteral {
-                    span: expression.span(),
-                    text: expression.token().text().to_owned(),
-                }
-            }
-            ExpressionSyntax::StringLiteral(expression) => IntermediateExpression::StringLiteral {
-                span: expression.span(),
-            },
-            ExpressionSyntax::Identifier(expression) => {
-                self.pre_check_identifier_expression(expression, environment)
-            }
-            ExpressionSyntax::Call(expression) => {
-                self.pre_check_call_expression(expression, environment)
-            }
-            ExpressionSyntax::GenericApplication(_) | ExpressionSyntax::MemberAccess(_) => {
-                self.emit_diagnostic(Diagnostic::new(
-                    Severity::Error,
-                    "this postfix expression form is not implemented yet",
-                    Label::new(
-                        expression.span(),
-                        "the parser preserves this expression, but semantic checking is not available yet",
-                    ),
-                ));
-                IntermediateExpression::Error(HIRErrorExpression::new(
-                    expression.span(),
-                    self.types.error(),
-                ))
-            }
-            ExpressionSyntax::InfixOperatorSequence(_) => {
-                self.emit_diagnostic(Diagnostic::new(
-                    Severity::Error,
-                    "runtime operator expressions are not implemented yet",
-                    Label::new(
-                        expression.span(),
-                        "the prototype resolves `+` only while checking compile-time generic arguments",
-                    ),
-                ));
-                IntermediateExpression::Error(HIRErrorExpression::new(
-                    expression.span(),
-                    self.types.error(),
-                ))
-            }
-        }
-    }
-
     /// Resolves a bare body identifier through the indexed function scope.
     ///
     /// Both runtime parameters and compile-time generic parameters lower to
     /// the same identity-bearing HIR form. Their checked types differ, but the
     /// expression checker does not invent a categorical distinction between
     /// the two kinds of value.
-    fn pre_check_identifier_expression(
+    fn precheck_identifier_expression(
         &mut self,
         expression: &IdentifierExpressionSyntax,
         environment: &FunctionBodyEnvironment<'_>,
-    ) -> IntermediateExpression {
+    ) -> PrecheckedExpression {
         let name = expression.name().text();
         let lookup = self.declarations.lookup(environment.body_scope, name);
         let declaration = match lookup {
@@ -2666,16 +2599,14 @@ impl<'syntax> SemanticChecker<'syntax> {
                 // Duplicate parameter declarations already own one precise
                 // diagnostic at their binding sites. Do not add an ambiguous
                 // reference cascade inside the body.
-                return IntermediateExpression::Error(HIRErrorExpression::new(
-                    expression.span(),
-                    self.types.error(),
+                return PrecheckedExpression::Checked(HIRExpression::Error(
+                    HIRErrorExpression::new(expression.span(), self.types.error()),
                 ));
             }
             NameLookup::NotFound | NameLookup::Overloaded(_) => {
                 self.diagnose_unknown_name(expression);
-                return IntermediateExpression::Error(HIRErrorExpression::new(
-                    expression.span(),
-                    self.types.error(),
+                return PrecheckedExpression::Checked(HIRExpression::Error(
+                    HIRErrorExpression::new(expression.span(), self.types.error()),
                 ));
             }
         };
@@ -2701,13 +2632,13 @@ impl<'syntax> SemanticChecker<'syntax> {
         };
         let Some((declaration, checked_type)) = selected else {
             self.diagnose_unknown_name(expression);
-            return IntermediateExpression::Error(HIRErrorExpression::new(
+            return PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
                 expression.span(),
                 self.types.error(),
-            ));
+            )));
         };
 
-        IntermediateExpression::Checked(HIRExpression::ParameterReference(
+        PrecheckedExpression::Checked(HIRExpression::ParameterReference(
             HIRParameterReferenceExpression {
                 span: expression.span(),
                 declaration,
@@ -2717,19 +2648,18 @@ impl<'syntax> SemanticChecker<'syntax> {
         ))
     }
 
-    fn pre_check_call_expression(
+    fn precheck_call_expression(
         &mut self,
         expression: &CallExpressionSyntax,
         environment: &FunctionBodyEnvironment<'_>,
-    ) -> IntermediateExpression {
+    ) -> PrecheckedExpression {
         let (callee_name, callee_span, callee, signature) = match expression.callee() {
             ExpressionSyntax::Identifier(callee_syntax) => {
                 let Some((callee, signature)) =
                     self.resolve_direct_function_callee(callee_syntax, environment.body_scope)
                 else {
-                    return IntermediateExpression::Error(HIRErrorExpression::new(
-                        expression.span(),
-                        self.types.error(),
+                    return PrecheckedExpression::Checked(HIRExpression::Error(
+                        HIRErrorExpression::new(expression.span(), self.types.error()),
                     ));
                 };
 
@@ -2743,9 +2673,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             ExpressionSyntax::GenericApplication(application) => {
                 let Some(resolved) = self.resolve_explicit_generic_callee(application, environment)
                 else {
-                    return IntermediateExpression::Error(HIRErrorExpression::new(
-                        expression.span(),
-                        self.types.error(),
+                    return PrecheckedExpression::Checked(HIRExpression::Error(
+                        HIRErrorExpression::new(expression.span(), self.types.error()),
                     ));
                 };
 
@@ -2761,9 +2690,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                     ),
                 ));
 
-                return IntermediateExpression::Error(HIRErrorExpression::new(
-                    expression.span(),
-                    self.types.error(),
+                return PrecheckedExpression::Checked(HIRExpression::Error(
+                    HIRErrorExpression::new(expression.span(), self.types.error()),
                 ));
             }
         };
@@ -2776,10 +2704,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                 signature.parameter_types.len(),
             );
 
-            return IntermediateExpression::Error(HIRErrorExpression::new(
+            return PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
                 expression.span(),
                 signature.return_type,
-            ));
+            )));
         }
 
         let arguments = expression
@@ -2787,11 +2715,11 @@ impl<'syntax> SemanticChecker<'syntax> {
             .iter()
             .zip(signature.parameter_types.iter().copied())
             .map(|(argument, parameter_type)| {
-                self.check_expression(argument, parameter_type, environment)
+                self.fully_check_expression(argument, parameter_type, environment)
             })
             .collect();
 
-        IntermediateExpression::Checked(HIRExpression::Call(HIRCallExpression {
+        PrecheckedExpression::Checked(HIRExpression::Call(HIRCallExpression {
             span: expression.span(),
             callee_name,
             callee_span,
@@ -3398,108 +3326,12 @@ impl<'syntax> SemanticChecker<'syntax> {
         self.emit_diagnostic(diagnostic);
     }
 
-    fn coerce_intermediate_expression(
-        &mut self,
-        expression: IntermediateExpression,
-        expected_type: CheckedTypeTerm,
-    ) -> HIRExpression {
-        if expected_type.contains_error() {
-            return HIRExpression::Error(HIRErrorExpression::new(
-                expression.span(),
-                self.types.error(),
-            ));
-        }
-
-        match expression {
-            IntermediateExpression::Checked(expression) => {
-                if expression.checked_type().contains_error() {
-                    // The diagnostic that poisoned this expression's type is
-                    // already owned by the query that established the type.
-                    // Coercion is a recovery boundary, not evidence for a
-                    // second mismatch involving the internal error sentinel.
-                    HIRExpression::Error(HIRErrorExpression::new(expression.span(), expected_type))
-                } else if expression.checked_type() == expected_type {
-                    expression
-                } else {
-                    self.emit_diagnostic(Diagnostic::new(
-                        Severity::Error,
-                        format!(
-                            "expected `{}`, found `{}`",
-                            format_diagnostic_display(&self.types.display(expected_type)),
-                            format_diagnostic_display(
-                                &self.types.display(expression.checked_type())
-                            )
-                        ),
-                        Label::new(expression.span(), "expression has the wrong type"),
-                    ));
-
-                    HIRExpression::Error(HIRErrorExpression::new(expression.span(), expected_type))
-                }
-            }
-            IntermediateExpression::IntegerLiteral { span, text }
-                if self.types.is_builtin(expected_type, BuiltinType::Int)
-                    || self.types.is_builtin(expected_type, BuiltinType::Int32) =>
-            {
-                HIRExpression::IntegerLiteral(HIRIntegerLiteralExpression {
-                    span,
-                    text,
-                    checked_type: expected_type,
-                })
-            }
-            IntermediateExpression::IntegerLiteral { span, .. } => {
-                self.emit_diagnostic(Diagnostic::new(
-                    Severity::Error,
-                    format!(
-                        "expected `{}`, found integer literal",
-                        format_diagnostic_display(&self.types.display(expected_type))
-                    ),
-                    Label::new(span, "expression has the wrong type"),
-                ));
-
-                HIRExpression::Error(HIRErrorExpression::new(span, expected_type))
-            }
-            IntermediateExpression::StringLiteral { span } => {
-                self.emit_diagnostic(Diagnostic::new(
-                    Severity::Error,
-                    format!(
-                        "expected `{}`, found string literal",
-                        format_diagnostic_display(&self.types.display(expected_type))
-                    ),
-                    Label::new(span, "expression has the wrong type"),
-                ));
-
-                HIRExpression::Error(HIRErrorExpression::new(span, expected_type))
-            }
-            IntermediateExpression::Error(expression) => {
-                HIRExpression::Error(expression.with_checked_type(expected_type))
-            }
-        }
-    }
-
     fn diagnose_unknown_name(&mut self, expression: &IdentifierExpressionSyntax) {
         self.emit_diagnostic(Diagnostic::new(
             Severity::Error,
             format!("unknown name `{}`", expression.name().text()),
             Label::new(expression.span(), "name is not bound in this scope"),
         ));
-    }
-}
-
-enum IntermediateExpression {
-    Checked(HIRExpression),
-    Error(HIRErrorExpression),
-    IntegerLiteral { span: Span, text: String },
-    StringLiteral { span: Span },
-}
-
-impl IntermediateExpression {
-    fn span(&self) -> Span {
-        match self {
-            IntermediateExpression::Checked(expression) => expression.span(),
-            IntermediateExpression::Error(expression) => expression.span(),
-            IntermediateExpression::IntegerLiteral { span, .. }
-            | IntermediateExpression::StringLiteral { span } => *span,
-        }
     }
 }
 
@@ -4156,7 +3988,7 @@ mod tests {
         let int32 = checker.types.int32();
         let environment = empty_body_environment(checker.declarations.module_scope());
 
-        let checked_expression = checker.check_expression(expression, int32, &environment);
+        let checked_expression = checker.fully_check_expression(expression, int32, &environment);
 
         assert_eq!(checker.diagnostics.len(), 1);
         assert_eq!(checker.diagnostics[0].message(), "unknown name `answer`");
@@ -4177,7 +4009,7 @@ mod tests {
         let int32 = checker.types.int32();
         let environment = empty_body_environment(checker.declarations.module_scope());
 
-        let checked_expression = checker.check_expression(expression, int32, &environment);
+        let checked_expression = checker.fully_check_expression(expression, int32, &environment);
 
         assert_eq!(checker.diagnostics.len(), 1);
         assert_eq!(
