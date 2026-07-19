@@ -43,7 +43,10 @@ pub use types::{
     UniverseLevelOverflow,
 };
 
-use elaboration::PrecheckedExpression;
+use elaboration::{CheckedExpressionDraft, PrecheckedExpression};
+use solver::{
+    ActiveInferenceRoot, InferenceRootBoundary, InferenceRootClosureReason, SolvedInferenceRoot,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -486,6 +489,19 @@ impl HIRStatement {
             HIRStatement::ScrapReference(statement) => statement.span(),
         }
     }
+
+    /// Reports recovery HIR that must not enter a successful semantic fact.
+    fn contains_error(&self) -> bool {
+        match self {
+            Self::Discard(statement) => statement.initializer.contains_error(),
+            Self::Return(statement) => statement.expression.contains_error(),
+            Self::ScrapReference(statement) => statement
+                .definition_bodies
+                .iter()
+                .flat_map(|body| &body.statements)
+                .any(HIRStatement::contains_error),
+        }
+    }
 }
 
 /// HIR for a checked `let _ = initializer` statement.
@@ -590,6 +606,20 @@ impl HIRExpression {
             HIRExpression::IntegerLiteral(expression) => expression.checked_type(),
             HIRExpression::ParameterReference(expression) => expression.checked_type(),
             HIRExpression::Call(expression) => expression.checked_type(),
+        }
+    }
+
+    /// Reports whether this tree contains semantic error recovery.
+    fn contains_error(&self) -> bool {
+        if self.checked_type().contains_error() {
+            return true;
+        }
+
+        match self {
+            Self::Error(_) => true,
+            Self::Coercion(expression) => expression.operand.contains_error(),
+            Self::Call(expression) => expression.arguments.iter().any(Self::contains_error),
+            Self::IntegerLiteral(_) | Self::ParameterReference(_) => false,
         }
     }
 }
@@ -924,6 +954,21 @@ struct FunctionBodyEnvironment<'hir> {
     function_parameters: &'hir [HIRParameter],
 }
 
+/// The visible prefix and lexical scope used to interpret one telescope type.
+///
+/// Keeping this related state together makes the left-to-right visibility rule
+/// explicit at each call site. The full syntax list remains available so a
+/// reference to the current or a later binder can be diagnosed instead of
+/// accidentally falling through to an outer declaration with the same name.
+#[derive(Clone, Copy)]
+struct GenericTelescopeTypeEnvironment<'signature> {
+    annotation_scope: ScopeID,
+    visible_parameter_count: usize,
+    parameter_syntax: &'signature [GenericParameterSyntax],
+    checked_parameters: &'signature [GenericParameterSignature],
+    duplicate_names: &'signature HashSet<String>,
+}
+
 #[derive(Clone, Debug)]
 enum DeclarationSignature {
     Ordinary(CallableSignature),
@@ -1060,6 +1105,61 @@ struct SemanticChecker<'syntax> {
     statement_scrap_references: &'syntax [ParsedStatementScrapReference],
 }
 
+/// One source statement withheld from HIR until its root has solved.
+enum CheckedStatementDraft {
+    Discard {
+        owner: solver::InferenceDraftOwner,
+        span: Span,
+        initializer: CheckedExpressionDraft,
+    },
+    Return {
+        owner: solver::InferenceDraftOwner,
+        span: Span,
+        expression: CheckedExpressionDraft,
+    },
+    ScrapReference {
+        owner: solver::InferenceDraftOwner,
+        reference: HIRStatementScrapReference,
+    },
+}
+
+impl CheckedStatementDraft {
+    fn zonk(
+        self,
+        checker: &SemanticChecker<'_>,
+        solved: &SolvedInferenceRoot,
+    ) -> Result<HIRStatement, solver::SolverError> {
+        Ok(match self {
+            Self::Discard {
+                owner,
+                span,
+                initializer,
+            } => {
+                checker.solver.validate_draft_owner(solved, owner)?;
+                HIRStatement::Discard(HIRDiscardStatement {
+                    span,
+                    initializer: initializer.zonk(checker, solved)?,
+                })
+            }
+            Self::Return {
+                owner,
+                span,
+                expression,
+            } => {
+                checker.solver.validate_draft_owner(solved, owner)?;
+                HIRStatement::Return(HIRReturnStatement {
+                    span,
+                    expression: expression.zonk(checker, solved)?,
+                })
+            }
+            Self::ScrapReference { owner, reference } => {
+                checker.solver.validate_draft_owner(solved, owner)?;
+                HIRStatement::ScrapReference(reference)
+            }
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SemanticDiagnosticCheckpoint {
     Phase(usize),
@@ -1120,18 +1220,19 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .declarations
                 .reference_to_content(indexed_alias.content);
 
-            self.query_alias_value(declaration);
+            self.query_alias_value(None, declaration);
         }
 
-        self.query_redeclaration_validation(self.declarations.module_scope());
+        self.query_redeclaration_validation(None, self.declarations.module_scope());
 
         for function_index in 0..self.indexed_functions.len() {
             let indexed_function = self.indexed_functions[function_index];
             let generic_signature = indexed_function.generic_content.map(|generic_content| {
                 let declaration = self.declarations.reference_to_content(generic_content);
-                self.query_generic_signature(declaration)
+                self.query_generic_signature(None, declaration)
             });
-            let Some(function) = self.query_checked_function(indexed_function.function_content)
+            let Some(function) =
+                self.query_checked_function(None, indexed_function.function_content)
             else {
                 continue;
             };
@@ -1265,8 +1366,13 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// will affect generic alias values.  The first provider accepts only the
     /// empty environment and identifier initializers, but clients already use
     /// the durable specialization-shaped query boundary.
-    fn query_alias_value(&mut self, declaration: DeclRef) -> CompileTimeTerm {
+    fn query_alias_value(
+        &mut self,
+        parent_root: Option<&ActiveInferenceRoot>,
+        declaration: DeclRef,
+    ) -> CompileTimeTerm {
         let query = SemanticQuery::AliasValue(declaration);
+        let query_span = self.declaration_query_span(query);
 
         match self.semantic_database.begin(query) {
             semantic_database::SemanticQueryEvaluation::Cached(fact) => {
@@ -1277,7 +1383,18 @@ impl<'syntax> SemanticChecker<'syntax> {
                 value
             }
             semantic_database::SemanticQueryEvaluation::Start => {
-                let value = self.compute_alias_value(declaration);
+                let root = self
+                    .solver
+                    .begin_inference_root(
+                        &self.types,
+                        parent_root,
+                        InferenceRootBoundary::Declaration(
+                            query_span.expect("an alias query retains its declaration span"),
+                        ),
+                    )
+                    .expect("a cold alias query begins one declaration inference root");
+                let value = self.compute_alias_value(&root, declaration);
+                let value = self.finish_declaration_inference(root, query_span, value);
                 self.semantic_database
                     .finish(query, SemanticFact::AliasValue(value));
 
@@ -1289,7 +1406,11 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
     }
 
-    fn compute_alias_value(&mut self, declaration: DeclRef) -> CompileTimeTerm {
+    fn compute_alias_value(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        declaration: DeclRef,
+    ) -> CompileTimeTerm {
         let indexed = self
             .indexed_aliases
             .iter()
@@ -1298,19 +1419,22 @@ impl<'syntax> SemanticChecker<'syntax> {
             .expect("alias-value queries must target indexed alias content");
 
         if let Some(annotation) = indexed.syntax.annotation() {
-            self.emit_diagnostic(Diagnostic::new(
-                Severity::Error,
-                "alias type annotations are not supported by the prototype evaluator",
-                Label::new(
-                    annotation.span(),
-                    "remove this annotation until contextual compile-time checking is available",
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "alias type annotations are not supported by the prototype evaluator",
+                    Label::new(
+                        annotation.span(),
+                        "remove this annotation until contextual compile-time checking is available",
+                    ),
                 ),
-            ));
+            );
 
             return CompileTimeTerm::error(self.types.type_classifier());
         }
 
-        self.evaluate_alias_initializer(indexed.syntax)
+        self.evaluate_alias_initializer(inference_root, indexed.syntax)
     }
 
     /// Evaluates the deliberately narrow first alias-initializer subset.
@@ -1320,19 +1444,26 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// builtin type or another alias.  Keeping the rejection here makes the
     /// prototype boundary explicit without redefining Lace's expression
     /// grammar around current compiler capability.
-    fn evaluate_alias_initializer(&mut self, alias: &AliasDeclarationSyntax) -> CompileTimeTerm {
+    fn evaluate_alias_initializer(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        alias: &AliasDeclarationSyntax,
+    ) -> CompileTimeTerm {
         let ExpressionSyntax::Identifier(identifier) = alias.value() else {
-            self.emit_diagnostic(Diagnostic::new(
-                Severity::Error,
-                format!(
-                    "alias `{}` uses a compile-time expression the prototype cannot evaluate yet",
-                    alias.name().text()
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "alias `{}` uses a compile-time expression the prototype cannot evaluate yet",
+                        alias.name().text()
+                    ),
+                    Label::new(
+                        alias.value().span(),
+                        "the initial alias evaluator accepts only identifier expressions",
+                    ),
                 ),
-                Label::new(
-                    alias.value().span(),
-                    "the initial alias evaluator accepts only identifier expressions",
-                ),
-            ));
+            );
 
             return CompileTimeTerm::error(self.types.type_classifier());
         };
@@ -1343,26 +1474,32 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         let declaration = match lookup {
             NameLookup::NotFound => {
-                self.emit_diagnostic(Diagnostic::new(
-                    Severity::Error,
-                    format!("unknown name `{name}` in alias value"),
-                    Label::new(
-                        identifier.span(),
-                        "this name is not bound in the alias scope",
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!("unknown name `{name}` in alias value"),
+                        Label::new(
+                            identifier.span(),
+                            "this name is not bound in the alias scope",
+                        ),
                     ),
-                ));
+                );
 
                 return CompileTimeTerm::error(self.types.type_classifier());
             }
             NameLookup::Overloaded(_) => {
-                self.emit_diagnostic(Diagnostic::new(
-                    Severity::Error,
-                    format!("ambiguous name `{name}` in alias value"),
-                    Label::new(
-                        identifier.span(),
-                        "more than one declaration has this name in the alias scope",
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!("ambiguous name `{name}` in alias value"),
+                        Label::new(
+                            identifier.span(),
+                            "more than one declaration has this name in the alias scope",
+                        ),
                     ),
-                ));
+                );
 
                 return CompileTimeTerm::error(self.types.type_classifier());
             }
@@ -1379,16 +1516,19 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::BuiltinType(builtin_type) => {
                 builtin_type.checked_type().as_compile_time_term()
             }
-            DeclContentKind::Alias(_) => self.query_alias_value(declaration),
+            DeclContentKind::Alias(_) => self.query_alias_value(Some(inference_root), declaration),
             DeclContentKind::Function(_)
             | DeclContentKind::Generic(_)
             | DeclContentKind::GenericParameter(_)
             | DeclContentKind::FunctionParameter(_) => {
-                self.emit_diagnostic(Diagnostic::new(
-                    Severity::Error,
-                    format!("alias value `{name}` does not denote a type"),
-                    Label::new(identifier.span(), "this declaration is not a type value"),
-                ));
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!("alias value `{name}` does not denote a type"),
+                        Label::new(identifier.span(), "this declaration is not a type value"),
+                    ),
+                );
 
                 CompileTimeTerm::error(self.types.type_classifier())
             }
@@ -1519,8 +1659,13 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// substitutions can change every type in a callable signature. A
     /// specialized query instantiates the one parametric generic template; it
     /// never rechecks the wrapped function's source signature or body.
-    fn query_callable_signature(&mut self, declaration: DeclRef) -> CallableSignature {
+    fn query_callable_signature(
+        &mut self,
+        parent_root: Option<&ActiveInferenceRoot>,
+        declaration: DeclRef,
+    ) -> CallableSignature {
         let query = SemanticQuery::CallableSignature(declaration);
+        let query_span = self.declaration_query_span(query);
 
         match self.semantic_database.begin(query) {
             semantic_database::SemanticQueryEvaluation::Cached(fact) => {
@@ -1531,7 +1676,18 @@ impl<'syntax> SemanticChecker<'syntax> {
                 signature
             }
             semantic_database::SemanticQueryEvaluation::Start => {
-                let signature = self.compute_callable_signature(declaration);
+                let root = self
+                    .solver
+                    .begin_inference_root(
+                        &self.types,
+                        parent_root,
+                        InferenceRootBoundary::Declaration(
+                            query_span.expect("a callable query retains its declaration span"),
+                        ),
+                    )
+                    .expect("a cold callable-signature query begins one declaration root");
+                let signature = self.compute_callable_signature(&root, declaration);
+                let signature = self.finish_declaration_inference(root, query_span, signature);
                 self.semantic_database
                     .finish(query, SemanticFact::CallableSignature(signature.clone()));
 
@@ -1544,8 +1700,13 @@ impl<'syntax> SemanticChecker<'syntax> {
     }
 
     /// Demands the dependent signature of one exposed generic declaration.
-    fn query_generic_signature(&mut self, declaration: DeclRef) -> GenericSignature {
+    fn query_generic_signature(
+        &mut self,
+        parent_root: Option<&ActiveInferenceRoot>,
+        declaration: DeclRef,
+    ) -> GenericSignature {
         let query = SemanticQuery::GenericSignature(declaration);
+        let query_span = self.declaration_query_span(query);
 
         match self.semantic_database.begin(query) {
             semantic_database::SemanticQueryEvaluation::Cached(fact) => {
@@ -1556,7 +1717,18 @@ impl<'syntax> SemanticChecker<'syntax> {
                 signature
             }
             semantic_database::SemanticQueryEvaluation::Start => {
-                let signature = self.compute_generic_signature(declaration);
+                let root = self
+                    .solver
+                    .begin_inference_root(
+                        &self.types,
+                        parent_root,
+                        InferenceRootBoundary::Declaration(
+                            query_span.expect("a generic query retains its declaration span"),
+                        ),
+                    )
+                    .expect("a cold generic-signature query begins one declaration root");
+                let signature = self.compute_generic_signature(&root, declaration);
+                let signature = self.finish_declaration_inference(root, query_span, signature);
                 self.semantic_database
                     .finish(query, SemanticFact::GenericSignature(signature.clone()));
 
@@ -1571,7 +1743,11 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
     }
 
-    fn compute_generic_signature(&mut self, declaration: DeclRef) -> GenericSignature {
+    fn compute_generic_signature(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        declaration: DeclRef,
+    ) -> GenericSignature {
         let indexed = self
             .indexed_functions
             .iter()
@@ -1603,7 +1779,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             "indexed generic identities must parallel source parameters"
         );
 
-        let duplicate_names = self.diagnose_duplicate_generic_parameters(parameter_syntax);
+        let duplicate_names =
+            self.diagnose_duplicate_generic_parameters(inference_root, parameter_syntax);
         let mut parameters = Vec::with_capacity(parameter_syntax.len());
 
         for (parameter_index, syntax) in parameter_syntax.iter().enumerate() {
@@ -1631,12 +1808,15 @@ impl<'syntax> SemanticChecker<'syntax> {
                 self.types.error()
             } else if let Some(annotation) = syntax.annotation() {
                 self.resolve_telescope_type_expression(
+                    inference_root,
                     annotation.expression(),
-                    parameter_kind.annotation_scope(),
-                    parameter_index,
-                    parameter_syntax,
-                    &parameters,
-                    &duplicate_names,
+                    GenericTelescopeTypeEnvironment {
+                        annotation_scope: parameter_kind.annotation_scope(),
+                        visible_parameter_count: parameter_index,
+                        parameter_syntax,
+                        checked_parameters: &parameters,
+                        duplicate_names: &duplicate_names,
+                    },
                 )
             } else {
                 self.types.type_classifier()
@@ -1662,6 +1842,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
 
         let callable_signature = self.check_generic_callable_signature(
+            inference_root,
             function,
             generic_content.parameter_scope(),
             parameter_syntax,
@@ -1681,6 +1862,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     fn check_generic_callable_signature(
         &mut self,
+        inference_root: &ActiveInferenceRoot,
         function: &FunctionDeclarationSyntax,
         signature_scope: ScopeID,
         parameter_syntax: &[GenericParameterSyntax],
@@ -1688,32 +1870,33 @@ impl<'syntax> SemanticChecker<'syntax> {
         duplicate_names: &HashSet<String>,
     ) -> CallableSignature {
         let completed_telescope = parameter_syntax.len();
+        let telescope = GenericTelescopeTypeEnvironment {
+            annotation_scope: signature_scope,
+            visible_parameter_count: completed_telescope,
+            parameter_syntax,
+            checked_parameters: parameters,
+            duplicate_names,
+        };
         let parameter_types = function
             .parameters()
             .parameters()
             .iter()
             .map(|parameter| {
                 self.resolve_telescope_type_expression(
+                    inference_root,
                     parameter.type_expression(),
-                    signature_scope,
-                    completed_telescope,
-                    parameter_syntax,
-                    parameters,
-                    duplicate_names,
+                    telescope,
                 )
             })
             .collect();
         let return_type = if let Some(return_type_clause) = function.return_type() {
             self.resolve_telescope_type_expression(
+                inference_root,
                 return_type_clause.type_expression(),
-                signature_scope,
-                completed_telescope,
-                parameter_syntax,
-                parameters,
-                duplicate_names,
+                telescope,
             )
         } else {
-            self.diagnose_missing_return_type(function);
+            self.diagnose_missing_return_type(inference_root, function);
             self.types.error()
         };
 
@@ -1725,6 +1908,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     fn diagnose_duplicate_generic_parameters(
         &mut self,
+        inference_root: &ActiveInferenceRoot,
         parameters: &[GenericParameterSyntax],
     ) -> HashSet<String> {
         let mut first_bindings = HashMap::<String, Span>::new();
@@ -1734,7 +1918,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             let name = parameter.name().text();
             if let Some(first_span) = first_bindings.get(name) {
                 duplicate_names.insert(name.to_owned());
-                self.emit_diagnostic(
+                self.emit_inference_diagnostic(
+                    inference_root,
                     Diagnostic::new(
                         Severity::Error,
                         format!("duplicate generic parameter `{name}`"),
@@ -1750,9 +1935,13 @@ impl<'syntax> SemanticChecker<'syntax> {
         duplicate_names
     }
 
-    fn compute_callable_signature(&mut self, declaration: DeclRef) -> CallableSignature {
+    fn compute_callable_signature(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        declaration: DeclRef,
+    ) -> CallableSignature {
         if declaration.substitutions() != self.declarations.empty_substitutions() {
-            return self.compute_specialized_callable_signature(declaration);
+            return self.compute_specialized_callable_signature(inference_root, declaration);
         }
 
         let indexed = self
@@ -1762,7 +1951,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .find(|function| function.function_content == declaration.content())
             .expect("callable-signature queries must target indexed function content");
 
-        self.check_function_signature(indexed.syntax)
+        self.check_function_signature(inference_root, indexed.syntax)
     }
 
     /// Instantiates a generic callable template under one canonical frame.
@@ -1774,6 +1963,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// binder each callable type denotes.
     fn compute_specialized_callable_signature(
         &mut self,
+        inference_root: &ActiveInferenceRoot,
         declaration: DeclRef,
     ) -> CallableSignature {
         let frame = self
@@ -1798,7 +1988,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         );
         let template_declaration =
             DeclRef::new(generic.content(), self.declarations.empty_substitutions());
-        let template = self.query_generic_signature(template_declaration);
+        let template = self.query_generic_signature(Some(inference_root), template_declaration);
         assert_eq!(
             template.parameters().len(),
             frame.arguments().len(),
@@ -1839,18 +2029,21 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     fn check_function_signature(
         &mut self,
+        inference_root: &ActiveInferenceRoot,
         function: &FunctionDeclarationSyntax,
     ) -> CallableSignature {
         let parameter_types = function
             .parameters()
             .parameters()
             .iter()
-            .map(|parameter| self.resolve_type_expression(parameter.type_expression()))
+            .map(|parameter| {
+                self.resolve_type_expression(inference_root, parameter.type_expression())
+            })
             .collect();
         let return_type = if let Some(return_type_clause) = function.return_type() {
-            self.resolve_type_expression(return_type_clause.type_expression())
+            self.resolve_type_expression(inference_root, return_type_clause.type_expression())
         } else {
-            self.diagnose_missing_return_type(function);
+            self.diagnose_missing_return_type(inference_root, function);
             self.types.error()
         };
 
@@ -1861,8 +2054,13 @@ impl<'syntax> SemanticChecker<'syntax> {
     }
 
     /// Validates exact callable redeclarations after demanding their signatures.
-    fn query_redeclaration_validation(&mut self, scope: ScopeID) -> RedeclarationValidation {
+    fn query_redeclaration_validation(
+        &mut self,
+        parent_root: Option<&ActiveInferenceRoot>,
+        scope: ScopeID,
+    ) -> RedeclarationValidation {
         let query = SemanticQuery::RedeclarationValidation(scope);
+        let query_span = self.declaration_query_span(query);
 
         match self.semantic_database.begin(query) {
             semantic_database::SemanticQueryEvaluation::Cached(fact) => {
@@ -1873,7 +2071,16 @@ impl<'syntax> SemanticChecker<'syntax> {
                 validation
             }
             semantic_database::SemanticQueryEvaluation::Start => {
-                let validation = self.compute_redeclaration_validation(scope);
+                let root = self
+                    .solver
+                    .begin_inference_root(
+                        &self.types,
+                        parent_root,
+                        InferenceRootBoundary::Synthetic,
+                    )
+                    .expect("a cold redeclaration query begins one scope-aggregate root");
+                let validation = self.compute_redeclaration_validation(&root, scope);
+                let validation = self.finish_declaration_inference(root, query_span, validation);
                 self.semantic_database.finish(
                     query,
                     SemanticFact::RedeclarationValidation(validation.clone()),
@@ -1890,7 +2097,11 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
     }
 
-    fn compute_redeclaration_validation(&mut self, scope: ScopeID) -> RedeclarationValidation {
+    fn compute_redeclaration_validation(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        scope: ScopeID,
+    ) -> RedeclarationValidation {
         let mut prior_functions = HashMap::<String, Vec<(DeclarationSignature, Span)>>::new();
         let mut duplicate_contents = Vec::new();
 
@@ -1914,12 +2125,16 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .declarations
                 .reference_to_content(function.exposed_content);
             let signature = if function.generic_content.is_some() {
-                DeclarationSignature::Generic(self.query_generic_signature(declaration))
+                DeclarationSignature::Generic(
+                    self.query_generic_signature(Some(inference_root), declaration),
+                )
             } else {
                 let function_declaration = self
                     .declarations
                     .reference_to_content(function.function_content);
-                DeclarationSignature::Ordinary(self.query_callable_signature(function_declaration))
+                DeclarationSignature::Ordinary(
+                    self.query_callable_signature(Some(inference_root), function_declaration),
+                )
             };
 
             if signature.contains_error() {
@@ -1932,7 +2147,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             if let Some((_, previous_span)) = same_name.iter().find(|(previous_signature, _)| {
                 previous_signature.equivalent_to(&signature, &self.types)
             }) {
-                self.semantic_database.emit_diagnostic(
+                self.emit_inference_diagnostic(
+                    inference_root,
                     Diagnostic::new(
                         Severity::Error,
                         format!("duplicate declaration `{name}`"),
@@ -2005,6 +2221,117 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
     }
 
+    /// Buffers a diagnostic in the source boundary currently being inferred.
+    fn emit_inference_diagnostic(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        diagnostic: Diagnostic,
+    ) {
+        self.solver
+            .emit_diagnostic(inference_root, diagnostic)
+            .expect("an inference diagnostic must belong to the active source boundary");
+    }
+
+    /// Routes extracted root diagnostics while their semantic query is active.
+    fn route_inference_diagnostics(&mut self, diagnostics: Vec<Diagnostic>) {
+        for diagnostic in diagnostics {
+            self.emit_diagnostic(diagnostic);
+        }
+    }
+
+    fn diagnose_inference_root_failure(&mut self, span: Span, reason: InferenceRootClosureReason) {
+        let (message, label) = match reason {
+            InferenceRootClosureReason::Unsolved { .. } => (
+                "cannot infer all values required by this source construct",
+                "add enough type or value context to determine every inferred value",
+            ),
+            InferenceRootClosureReason::Contradictory => (
+                "inference requirements for this source construct are contradictory",
+                "no value satisfies all requirements imposed here",
+            ),
+            InferenceRootClosureReason::Poisoned => return,
+            InferenceRootClosureReason::InvalidState => {
+                panic!("semantic inference violated a compiler-side solver invariant")
+            }
+        };
+        self.emit_diagnostic(Diagnostic::new(
+            Severity::Error,
+            message,
+            Label::new(span, label),
+        ));
+    }
+
+    fn diagnose_missing_empty_array_context(&mut self, span: Span) {
+        self.emit_diagnostic(
+            Diagnostic::new(
+                Severity::Error,
+                "cannot infer the element type of an empty array literal",
+                Label::new(
+                    span,
+                    "empty array literal has no elements from which to infer a type",
+                ),
+            )
+            .with_note(
+                "add a type annotation that provides the array element type, such as `let _: Array<_, Int> = []`",
+            ),
+        );
+    }
+
+    /// Solves and closes one cold declaration-query root before memoization.
+    fn finish_declaration_inference<T>(
+        &mut self,
+        mut root: ActiveInferenceRoot,
+        query_span: Option<Span>,
+        value: T,
+    ) -> T {
+        let mut solved = match self.solver.solve_inference_root(&self.types, &mut root) {
+            Ok(solved) => solved,
+            Err(failure) => {
+                let failed = self
+                    .solver
+                    .close_failed_inference_root(&mut root, failure)
+                    .expect("a failed declaration root must restore its exact parent");
+                let (diagnostics, reason) = failed.into_parts();
+                self.route_inference_diagnostics(diagnostics);
+                let span = query_span
+                    .or_else(|| reason.first_origin_span())
+                    .expect("an expected declaration inference failure retains source context");
+                self.diagnose_inference_root_failure(span, reason);
+                return value;
+            }
+        };
+
+        // Query values currently contain only durable semantic types and HIR.
+        // This solved-capability handoff is the point where future private
+        // query drafts must zonk before `SemanticDatabase::finish` can see them.
+        self.solver
+            .validate_solved_root(&solved)
+            .expect("a declaration fact is released only from its solved root");
+        let diagnostics = self
+            .solver
+            .finish_inference_root(&mut solved)
+            .expect("a solved declaration root must finish exactly once");
+        self.route_inference_diagnostics(diagnostics);
+        value
+    }
+
+    fn declaration_query_span(&self, query: SemanticQuery) -> Option<Span> {
+        let content = match query {
+            SemanticQuery::AliasValue(declaration)
+            | SemanticQuery::CallableSignature(declaration)
+            | SemanticQuery::GenericSignature(declaration) => Some(declaration.content()),
+            SemanticQuery::CheckedFunction(content) => Some(content),
+            SemanticQuery::RedeclarationValidation(_) => None,
+        }?;
+        let content = self
+            .declarations
+            .content(content)
+            .expect("a semantic query targets indexed declaration content");
+        self.declarations
+            .binding(content.binding())
+            .and_then(DeclBinding::declaration_span)
+    }
+
     fn diagnostic_checkpoint(&self) -> SemanticDiagnosticCheckpoint {
         if let Some((query, diagnostic_count)) = self.semantic_database.diagnostic_checkpoint() {
             SemanticDiagnosticCheckpoint::Query {
@@ -2058,8 +2385,13 @@ impl<'syntax> SemanticChecker<'syntax> {
     }
 
     /// Demands one checked function without allowing calls to force other bodies.
-    fn query_checked_function(&mut self, content: DeclContentID) -> Option<HIRFunction> {
+    fn query_checked_function(
+        &mut self,
+        parent_root: Option<&ActiveInferenceRoot>,
+        content: DeclContentID,
+    ) -> Option<HIRFunction> {
         let query = SemanticQuery::CheckedFunction(content);
+        let query_span = self.declaration_query_span(query);
 
         match self.semantic_database.begin(query) {
             semantic_database::SemanticQueryEvaluation::Cached(fact) => {
@@ -2070,7 +2402,19 @@ impl<'syntax> SemanticChecker<'syntax> {
                 function
             }
             semantic_database::SemanticQueryEvaluation::Start => {
-                let function = self.compute_checked_function(content);
+                let root = self
+                    .solver
+                    .begin_inference_root(
+                        &self.types,
+                        parent_root,
+                        InferenceRootBoundary::Declaration(
+                            query_span
+                                .expect("a checked-function query retains its declaration span"),
+                        ),
+                    )
+                    .expect("a cold checked-function query begins one declaration root");
+                let function = self.compute_checked_function(&root, content);
+                let function = self.finish_declaration_inference(root, query_span, function);
                 self.semantic_database
                     .finish(query, SemanticFact::CheckedFunction(function.clone()));
 
@@ -2085,7 +2429,11 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
     }
 
-    fn compute_checked_function(&mut self, content: DeclContentID) -> Option<HIRFunction> {
+    fn compute_checked_function(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        content: DeclContentID,
+    ) -> Option<HIRFunction> {
         let indexed = self
             .indexed_functions
             .iter()
@@ -2100,11 +2448,13 @@ impl<'syntax> SemanticChecker<'syntax> {
             .declarations
             .binding(declaration_content.binding())
             .expect("indexed function content should retain its logical binding");
-        let redeclarations = self.query_redeclaration_validation(binding.containing_scope());
+        let redeclarations =
+            self.query_redeclaration_validation(Some(inference_root), binding.containing_scope());
         let (declaration, signature, generic_parameters, signature_contains_error) =
             if let Some(generic_content) = indexed.generic_content {
                 let outer_declaration = self.declarations.reference_to_content(generic_content);
-                let generic_signature = self.query_generic_signature(outer_declaration);
+                let generic_signature =
+                    self.query_generic_signature(Some(inference_root), outer_declaration);
                 let signature_contains_error = generic_signature.contains_error();
 
                 (
@@ -2115,7 +2465,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 )
             } else {
                 let declaration = self.declarations.reference_to_content(content);
-                let signature = self.query_callable_signature(declaration);
+                let signature = self.query_callable_signature(Some(inference_root), declaration);
                 let signature_contains_error = signature.contains_error();
 
                 (declaration, signature, Vec::new(), signature_contains_error)
@@ -2130,8 +2480,13 @@ impl<'syntax> SemanticChecker<'syntax> {
         // author.  Check the body under the error type to preserve those
         // diagnostics, then withhold the function fact regardless of whether
         // the body itself recovered cleanly.
-        let function =
-            self.check_function_hir(indexed, declaration, signature, &generic_parameters);
+        let function = self.check_function_hir(
+            inference_root,
+            indexed,
+            declaration,
+            signature,
+            &generic_parameters,
+        );
 
         if signature_contains_error {
             None
@@ -2142,6 +2497,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     fn check_function_hir(
         &mut self,
+        declaration_root: &ActiveInferenceRoot,
         indexed: IndexedFunction<'syntax>,
         declaration: DeclRef,
         signature: CallableSignature,
@@ -2161,7 +2517,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             "indexed runtime parameters must parallel source parameters",
         );
         let diagnostics_before = self.diagnostic_checkpoint();
-        self.diagnose_duplicate_function_parameters(function);
+        let has_duplicate_parameters =
+            self.diagnose_duplicate_function_parameters(declaration_root, function);
         let parameters = function
             .parameters()
             .parameters()
@@ -2190,13 +2547,14 @@ impl<'syntax> SemanticChecker<'syntax> {
             function_parameters: &parameters,
         };
         let body = self.check_block(
+            declaration_root,
             indexed.code_block_index,
             function.body(),
             signature.return_type,
             &environment,
         )?;
 
-        if self.diagnostics_changed_since(diagnostics_before) {
+        if has_duplicate_parameters || self.diagnostics_changed_since(diagnostics_before) {
             return None;
         }
 
@@ -2211,13 +2569,20 @@ impl<'syntax> SemanticChecker<'syntax> {
         })
     }
 
-    fn diagnose_duplicate_function_parameters(&mut self, function: &FunctionDeclarationSyntax) {
+    fn diagnose_duplicate_function_parameters(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        function: &FunctionDeclarationSyntax,
+    ) -> bool {
         let mut first_bindings = HashMap::<String, Span>::new();
+        let mut found_duplicate = false;
 
         for parameter in function.parameters().parameters() {
             let name = parameter.name().text();
             if let Some(first_span) = first_bindings.get(name) {
-                self.emit_diagnostic(
+                found_duplicate = true;
+                self.emit_inference_diagnostic(
+                    inference_root,
                     Diagnostic::new(
                         Severity::Error,
                         format!("duplicate function parameter `{name}`"),
@@ -2229,6 +2594,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                 first_bindings.insert(name.to_owned(), parameter.name().span());
             }
         }
+
+        found_duplicate
     }
 
     /// Resolves an ordinary expression used in a type-annotation context.
@@ -2237,12 +2604,21 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// retains the old identifier behavior and diagnoses every broader form at
     /// the capability boundary rather than pretending a separate type grammar
     /// exists or silently discarding postfix structure.
-    fn resolve_type_expression(&mut self, expression: &ExpressionSyntax) -> CheckedTypeTerm {
+    fn resolve_type_expression(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        expression: &ExpressionSyntax,
+    ) -> CheckedTypeTerm {
         let ExpressionSyntax::Identifier(identifier) = expression else {
-            return self.diagnose_unsupported_type_expression(expression);
+            return self.diagnose_unsupported_type_expression(inference_root, expression);
         };
 
-        self.resolve_type_identifier_from_scope(identifier, self.declarations.module_scope(), &[])
+        self.resolve_type_identifier_from_scope(
+            inference_root,
+            identifier,
+            self.declarations.module_scope(),
+            &[],
+        )
     }
 
     /// Resolves an identifier through one frozen lexical scope chain.
@@ -2252,6 +2628,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// through the same module/prelude lookup used by ordinary annotations.
     fn resolve_type_identifier_from_scope(
         &mut self,
+        inference_root: &ActiveInferenceRoot,
         identifier: &IdentifierExpressionSyntax,
         starting_scope: ScopeID,
         generic_parameters: &[GenericParameterSignature],
@@ -2270,7 +2647,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             match content_kind {
                 DeclContentKind::BuiltinType(builtin_type) => return builtin_type.checked_type(),
                 DeclContentKind::Alias(_) => {
-                    let value = self.query_alias_value(declaration);
+                    let value = self.query_alias_value(Some(inference_root), declaration);
 
                     if let Ok(checked_type) = self.types.project_type_term(value) {
                         return checked_type;
@@ -2314,7 +2691,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     } else {
                         diagnostic
                     };
-                    self.emit_diagnostic(diagnostic);
+                    self.emit_inference_diagnostic(inference_root, diagnostic);
 
                     return self.types.error();
                 }
@@ -2324,20 +2701,24 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
         }
 
-        self.emit_diagnostic(Diagnostic::new(
-            Severity::Error,
-            format!("unknown type `{type_name}`"),
-            Label::new(
-                identifier.span(),
-                "this name does not resolve to a type in the current scope",
+        self.emit_inference_diagnostic(
+            inference_root,
+            Diagnostic::new(
+                Severity::Error,
+                format!("unknown type `{type_name}`"),
+                Label::new(
+                    identifier.span(),
+                    "this name does not resolve to a type in the current scope",
+                ),
             ),
-        ));
+        );
 
         self.types.error()
     }
 
     fn diagnose_unsupported_type_expression(
         &mut self,
+        inference_root: &ActiveInferenceRoot,
         expression: &ExpressionSyntax,
     ) -> CheckedTypeTerm {
         let (message, label) = match expression {
@@ -2371,41 +2752,42 @@ impl<'syntax> SemanticChecker<'syntax> {
             ),
             ExpressionSyntax::Identifier(_) => unreachable!("identifier resolution is separate"),
         };
-        self.emit_diagnostic(Diagnostic::new(
-            Severity::Error,
-            message,
-            Label::new(expression.span(), label),
-        ));
+        self.emit_inference_diagnostic(
+            inference_root,
+            Diagnostic::new(
+                Severity::Error,
+                message,
+                Label::new(expression.span(), label),
+            ),
+        );
 
         self.types.error()
     }
 
     /// Resolves a type expression at one cut through an ordered telescope.
     ///
-    /// All parameter identities already exist, but only parameters strictly
-    /// to the left of `parameter_index` are semantically visible. Inspecting
-    /// the complete syntax list before outer lookup prevents a self or later
-    /// reference from accidentally resolving to a same-named module entity.
+    /// All parameter identities already exist, but only the prefix recorded by
+    /// the environment is semantically visible. Inspecting the complete syntax
+    /// list before outer lookup prevents a self or later reference from
+    /// accidentally resolving to a same-named module entity.
     fn resolve_telescope_type_expression(
         &mut self,
+        inference_root: &ActiveInferenceRoot,
         expression: &ExpressionSyntax,
-        annotation_scope: ScopeID,
-        parameter_index: usize,
-        parameter_syntax: &[GenericParameterSyntax],
-        checked_parameters: &[GenericParameterSignature],
-        duplicate_names: &HashSet<String>,
+        environment: GenericTelescopeTypeEnvironment<'_>,
     ) -> CheckedTypeTerm {
         let ExpressionSyntax::Identifier(identifier) = expression else {
-            return self.diagnose_unsupported_type_expression(expression);
+            return self.diagnose_unsupported_type_expression(inference_root, expression);
         };
         let name = identifier.name().text();
-        let matching_indices = parameter_syntax
+        let matching_indices = environment
+            .parameter_syntax
             .iter()
             .enumerate()
             .filter_map(|(index, parameter)| (parameter.name().text() == name).then_some(index))
             .collect::<Vec<_>>();
 
-        if duplicate_names.contains(name) {
+        if environment.duplicate_names.contains(name) {
             // The duplicate-name pre-scan owns the useful source diagnostic.
             // Returning poison here prevents dependent annotations or the
             // callable signature from multiplying that one root cause.
@@ -2413,24 +2795,32 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
 
         let referenced_index = matching_indices.first().copied();
-        if referenced_index == Some(parameter_index) {
-            self.emit_diagnostic(
+        if referenced_index == Some(environment.visible_parameter_count) {
+            self.emit_inference_diagnostic(
+                inference_root,
                 Diagnostic::new(
                     Severity::Error,
                     format!("generic parameter `{name}` cannot use itself in its declared type"),
                     Label::new(identifier.span(), "this parameter is not visible here"),
                 )
                 .with_secondary_label(Label::new(
-                    parameter_syntax[parameter_index].name().span(),
+                    environment.parameter_syntax[environment.visible_parameter_count]
+                        .name()
+                        .span(),
                     "the parameter is introduced only after its declared type is checked",
                 )),
             );
 
             return self.types.error();
         }
-        if let Some(referenced_index) = referenced_index.filter(|index| *index > parameter_index) {
-            let current_name = parameter_syntax[parameter_index].name().text();
-            self.emit_diagnostic(
+        if let Some(referenced_index) =
+            referenced_index.filter(|index| *index > environment.visible_parameter_count)
+        {
+            let current_name = environment.parameter_syntax[environment.visible_parameter_count]
+                .name()
+                .text();
+            self.emit_inference_diagnostic(
+                inference_root,
                 Diagnostic::new(
                     Severity::Error,
                     format!(
@@ -2439,7 +2829,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     Label::new(identifier.span(), "this later parameter is not visible yet"),
                 )
                 .with_secondary_label(Label::new(
-                    parameter_syntax[referenced_index].name().span(),
+                    environment.parameter_syntax[referenced_index].name().span(),
                     "the referenced parameter is introduced here",
                 )),
             );
@@ -2447,28 +2837,42 @@ impl<'syntax> SemanticChecker<'syntax> {
             return self.types.error();
         }
 
-        self.resolve_type_identifier_from_scope(identifier, annotation_scope, checked_parameters)
+        self.resolve_type_identifier_from_scope(
+            inference_root,
+            identifier,
+            environment.annotation_scope,
+            environment.checked_parameters,
+        )
     }
 
-    fn diagnose_missing_return_type(&mut self, function: &FunctionDeclarationSyntax) {
-        self.semantic_database.emit_diagnostic(Diagnostic::new(
-            Severity::Error,
-            format!(
-                "function `{}` must declare `-> Int32`",
-                function.name().text()
+    fn diagnose_missing_return_type(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        function: &FunctionDeclarationSyntax,
+    ) {
+        self.emit_inference_diagnostic(
+            inference_root,
+            Diagnostic::new(
+                Severity::Error,
+                format!(
+                    "function `{}` must declare `-> Int32`",
+                    function.name().text()
+                ),
+                Label::new(function.name().span(), "missing explicit return type"),
             ),
-            Label::new(function.name().span(), "missing explicit return type"),
-        ));
+        );
     }
 
     fn check_block(
         &mut self,
+        declaration_root: &ActiveInferenceRoot,
         code_block_index: usize,
         block: &BlockSyntax,
         return_type: CheckedTypeTerm,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> Option<HIRBlock> {
         self.check_statement_slice(
+            declaration_root,
             code_block_index,
             block.span(),
             block.statements(),
@@ -2479,12 +2883,14 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     fn check_statement_sequence(
         &mut self,
+        parent_statement_root: &ActiveInferenceRoot,
         code_block_index: usize,
         sequence: &StatementSequenceSyntax,
         return_type: CheckedTypeTerm,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> Option<HIRBlock> {
         self.check_statement_slice(
+            parent_statement_root,
             code_block_index,
             sequence.span(),
             sequence.statements(),
@@ -2495,6 +2901,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     fn check_statement_slice(
         &mut self,
+        parent_root: &ActiveInferenceRoot,
         code_block_index: usize,
         span: Span,
         statement_syntax: &[StatementSyntax],
@@ -2503,16 +2910,27 @@ impl<'syntax> SemanticChecker<'syntax> {
     ) -> Option<HIRBlock> {
         let diagnostics_before = self.diagnostic_checkpoint();
         let mut statements = Vec::new();
+        let mut every_statement_is_valid = true;
 
         for statement in statement_syntax {
-            if let Some(statement) =
-                self.check_statement(code_block_index, statement, return_type, environment)
-            {
-                statements.push(statement);
+            if let Some(statement) = self.check_statement(
+                parent_root,
+                code_block_index,
+                statement,
+                return_type,
+                environment,
+            ) {
+                if statement.contains_error() {
+                    every_statement_is_valid = false;
+                } else {
+                    statements.push(statement);
+                }
+            } else {
+                every_statement_is_valid = false;
             }
         }
 
-        if self.diagnostics_changed_since(diagnostics_before) {
+        if !every_statement_is_valid || self.diagnostics_changed_since(diagnostics_before) {
             None
         } else {
             Some(HIRBlock { span, statements })
@@ -2521,26 +2939,95 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     fn check_statement(
         &mut self,
+        parent_root: &ActiveInferenceRoot,
         code_block_index: usize,
         statement: &StatementSyntax,
         return_type: CheckedTypeTerm,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> Option<HIRStatement> {
+        let mut statement_root = self
+            .solver
+            .begin_inference_root(
+                &self.types,
+                Some(parent_root),
+                InferenceRootBoundary::Statement(statement.span()),
+            )
+            .expect("a source statement must nest under its enclosing inference root");
+        let draft = self.check_statement_draft(
+            &statement_root,
+            code_block_index,
+            statement,
+            return_type,
+            environment,
+        );
+
+        let mut solved = match self
+            .solver
+            .solve_inference_root(&self.types, &mut statement_root)
+        {
+            Ok(solved) => solved,
+            Err(failure) => {
+                let failed = self
+                    .solver
+                    .close_failed_inference_root(&mut statement_root, failure)
+                    .expect("a failed statement root must restore its exact parent");
+                let (diagnostics, reason) = failed.into_parts();
+                self.route_inference_diagnostics(diagnostics);
+                if let Some(span) = reason.unsolved_empty_array_span() {
+                    self.diagnose_missing_empty_array_context(span);
+                } else {
+                    self.diagnose_inference_root_failure(statement.span(), reason);
+                }
+                return None;
+            }
+        };
+
+        let statement = draft.map(|draft| {
+            draft
+                .zonk(self, &solved)
+                .expect("a solved statement draft must contain only durable HIR")
+        });
+        let diagnostics = self
+            .solver
+            .finish_inference_root(&mut solved)
+            .expect("a zonked statement root must finish exactly once");
+        self.route_inference_diagnostics(diagnostics);
+        statement
+    }
+
+    fn check_statement_draft(
+        &mut self,
+        statement_root: &ActiveInferenceRoot,
+        code_block_index: usize,
+        statement: &StatementSyntax,
+        return_type: CheckedTypeTerm,
+        environment: &FunctionBodyEnvironment<'_>,
+    ) -> Option<CheckedStatementDraft> {
         match statement {
-            StatementSyntax::DiscardBinding(statement) => Some(HIRStatement::Discard(
-                self.check_discard_statement(statement, environment),
-            )),
-            StatementSyntax::Return(statement) => Some(HIRStatement::Return(
-                self.check_return_statement(statement, return_type, environment),
+            StatementSyntax::DiscardBinding(statement) => {
+                Some(self.check_discard_statement(statement_root, statement, environment))
+            }
+            StatementSyntax::Return(statement) => Some(self.check_return_statement(
+                statement_root,
+                statement,
+                return_type,
+                environment,
             )),
             StatementSyntax::ScrapReference(reference) => self
                 .check_statement_scrap_reference(
+                    statement_root,
                     code_block_index,
                     reference,
                     return_type,
                     environment,
                 )
-                .map(HIRStatement::ScrapReference),
+                .map(|reference| {
+                    let owner = self
+                        .solver
+                        .draft_owner(statement_root)
+                        .expect("a scrap-reference draft belongs to its statement root");
+                    CheckedStatementDraft::ScrapReference { owner, reference }
+                }),
         }
     }
 
@@ -2552,13 +3039,20 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// statement. In particular, deferred syntax can never leak to lowering.
     fn check_discard_statement(
         &mut self,
+        statement_root: &ActiveInferenceRoot,
         statement: &DiscardBindingStatementSyntax,
         environment: &FunctionBodyEnvironment<'_>,
-    ) -> HIRDiscardStatement {
-        let initializer = self.precheck_expression(statement.initializer(), environment);
-        let initializer = self.synthesize_expression(initializer);
+    ) -> CheckedStatementDraft {
+        let initializer =
+            self.precheck_expression(statement_root, statement.initializer(), environment);
+        let initializer = self.synthesize_expression(statement_root, initializer);
+        let owner = self
+            .solver
+            .draft_owner(statement_root)
+            .expect("a discard draft belongs to its statement root");
 
-        HIRDiscardStatement {
+        CheckedStatementDraft::Discard {
+            owner,
             span: statement.span(),
             initializer,
         }
@@ -2566,6 +3060,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     fn check_statement_scrap_reference(
         &mut self,
+        statement_root: &ActiveInferenceRoot,
         code_block_index: usize,
         reference: &ScrapReferenceStatementSyntax,
         return_type: CheckedTypeTerm,
@@ -2574,36 +3069,43 @@ impl<'syntax> SemanticChecker<'syntax> {
         let Some(parsed_reference) =
             self.parsed_statement_scrap_reference(code_block_index, reference)
         else {
-            self.emit_diagnostic(Diagnostic::new(
-                Severity::Error,
-                format!(
-                    "unresolved statement scrap reference `{}`",
-                    reference.reference().raw_name()
+            self.emit_inference_diagnostic(
+                statement_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "unresolved statement scrap reference `{}`",
+                        reference.reference().raw_name()
+                    ),
+                    Label::new(
+                        reference.span(),
+                        "semantic analysis needs parsed statement definitions",
+                    ),
                 ),
-                Label::new(
-                    reference.span(),
-                    "semantic analysis needs parsed statement definitions",
-                ),
-            ));
+            );
 
             return None;
         };
         let diagnostics_before = self.diagnostic_checkpoint();
         let definition_bodies = parsed_reference.definition_bodies().to_vec();
         let mut checked_bodies = Vec::with_capacity(definition_bodies.len());
+        let mut every_definition_is_valid = true;
 
         for definition in definition_bodies {
             if let Some(body) = self.check_statement_sequence(
+                statement_root,
                 definition.code_block_index(),
                 definition.body(),
                 return_type,
                 environment,
             ) {
                 checked_bodies.push(body);
+            } else {
+                every_definition_is_valid = false;
             }
         }
 
-        if self.diagnostics_changed_since(diagnostics_before) {
+        if !every_definition_is_valid || self.diagnostics_changed_since(diagnostics_before) {
             None
         } else {
             Some(HIRStatementScrapReference {
@@ -2648,17 +3150,23 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     fn check_return_statement(
         &mut self,
+        statement_root: &ActiveInferenceRoot,
         statement: &ReturnStatementSyntax,
         return_type: CheckedTypeTerm,
         environment: &FunctionBodyEnvironment<'_>,
-    ) -> HIRReturnStatement {
+    ) -> CheckedStatementDraft {
         let expression = if let Some(expression) = statement.expression() {
-            self.fully_check_expression(expression, return_type, environment)
+            self.fully_check_expression(statement_root, expression, return_type, environment)
         } else {
-            self.check_missing_return_expression(statement, return_type)
+            self.check_missing_return_expression(statement_root, statement, return_type)
         };
+        let owner = self
+            .solver
+            .draft_owner(statement_root)
+            .expect("a return draft belongs to its statement root");
 
-        HIRReturnStatement {
+        CheckedStatementDraft::Return {
+            owner,
             span: statement.span(),
             expression,
         }
@@ -2666,24 +3174,35 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     fn check_missing_return_expression(
         &mut self,
+        statement_root: &ActiveInferenceRoot,
         statement: &ReturnStatementSyntax,
         return_type: CheckedTypeTerm,
-    ) -> HIRExpression {
+    ) -> CheckedExpressionDraft {
         if !return_type.contains_error() {
-            self.emit_diagnostic(Diagnostic::new(
-                Severity::Error,
-                format!(
-                    "return statement must return `{}`",
-                    format_diagnostic_display(&self.types.display(return_type))
+            self.emit_inference_diagnostic(
+                statement_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "return statement must return `{}`",
+                        format_diagnostic_display(&self.types.display(return_type))
+                    ),
+                    Label::new(statement.return_token().span(), "missing returned value"),
                 ),
-                Label::new(statement.return_token().span(), "missing returned value"),
-            ));
+            );
         }
 
-        HIRExpression::Error(HIRErrorExpression::new(
-            statement.return_token().span(),
-            return_type,
-        ))
+        let owner = self
+            .solver
+            .draft_owner(statement_root)
+            .expect("a missing-return recovery draft belongs to its statement root");
+        CheckedExpressionDraft::durable(
+            owner,
+            HIRExpression::Error(HIRErrorExpression::new(
+                statement.return_token().span(),
+                return_type,
+            )),
+        )
     }
 
     /// Resolves a bare body identifier through the indexed function scope.
@@ -2694,6 +3213,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// the two kinds of value.
     fn precheck_identifier_expression(
         &mut self,
+        inference_root: &ActiveInferenceRoot,
         expression: &IdentifierExpressionSyntax,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
@@ -2719,7 +3239,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 ));
             }
             NameLookup::NotFound | NameLookup::Overloaded(_) => {
-                self.diagnose_unknown_name(expression);
+                self.diagnose_unknown_name(inference_root, expression);
                 return PrecheckedExpression::Checked(HIRExpression::Error(
                     HIRErrorExpression::new(expression.span(), self.types.error()),
                 ));
@@ -2746,7 +3266,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::Generic(_) => None,
         };
         let Some((declaration, checked_type)) = selected else {
-            self.diagnose_unknown_name(expression);
+            self.diagnose_unknown_name(inference_root, expression);
             return PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
                 expression.span(),
                 self.types.error(),
@@ -2765,14 +3285,17 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     fn precheck_call_expression(
         &mut self,
+        inference_root: &ActiveInferenceRoot,
         expression: &CallExpressionSyntax,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
         let (callee_name, callee_span, callee, signature) = match expression.callee() {
             ExpressionSyntax::Identifier(callee_syntax) => {
-                let Some((callee, signature)) =
-                    self.resolve_direct_function_callee(callee_syntax, environment.body_scope)
-                else {
+                let Some((callee, signature)) = self.resolve_direct_function_callee(
+                    inference_root,
+                    callee_syntax,
+                    environment.body_scope,
+                ) else {
                     return PrecheckedExpression::Checked(HIRExpression::Error(
                         HIRErrorExpression::new(expression.span(), self.types.error()),
                     ));
@@ -2786,7 +3309,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                 )
             }
             ExpressionSyntax::GenericApplication(application) => {
-                let Some(resolved) = self.resolve_explicit_generic_callee(application, environment)
+                let Some(resolved) =
+                    self.resolve_explicit_generic_callee(inference_root, application, environment)
                 else {
                     return PrecheckedExpression::Checked(HIRExpression::Error(
                         HIRErrorExpression::new(expression.span(), self.types.error()),
@@ -2796,14 +3320,17 @@ impl<'syntax> SemanticChecker<'syntax> {
                 resolved
             }
             _ => {
-                self.emit_diagnostic(Diagnostic::new(
-                    Severity::Error,
-                    "this function-call form is not implemented yet",
-                    Label::new(
-                        expression.callee().span(),
-                        "the prototype currently requires a direct identifier callee",
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "this function-call form is not implemented yet",
+                        Label::new(
+                            expression.callee().span(),
+                            "the prototype currently requires a direct identifier callee",
+                        ),
                     ),
-                ));
+                );
 
                 return PrecheckedExpression::Checked(HIRExpression::Error(
                     HIRErrorExpression::new(expression.span(), self.types.error()),
@@ -2813,6 +3340,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         if expression.arguments().len() != signature.parameter_types.len() {
             self.diagnose_wrong_argument_count(
+                inference_root,
                 expression,
                 callee,
                 &callee_name,
@@ -2830,7 +3358,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             .iter()
             .zip(signature.parameter_types.iter().copied())
             .map(|(argument, parameter_type)| {
-                self.fully_check_expression(argument, parameter_type, environment)
+                self.fully_check_expression(inference_root, argument, parameter_type, environment)
+                    .into_subexpression(self, inference_root)
             })
             .collect();
 
@@ -2854,18 +3383,22 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// definition.
     fn resolve_explicit_generic_callee(
         &mut self,
+        inference_root: &ActiveInferenceRoot,
         application: &GenericApplicationExpressionSyntax,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> Option<(String, Span, DeclRef, CallableSignature)> {
         let ExpressionSyntax::Identifier(base) = application.base() else {
-            self.emit_diagnostic(Diagnostic::new(
-                Severity::Error,
-                "this generic-application base is not implemented yet",
-                Label::new(
-                    application.base().span(),
-                    "the prototype currently requires a direct identifier generic base",
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "this generic-application base is not implemented yet",
+                    Label::new(
+                        application.base().span(),
+                        "the prototype currently requires a direct identifier generic base",
+                    ),
                 ),
-            ));
+            );
 
             return None;
         };
@@ -2875,13 +3408,15 @@ impl<'syntax> SemanticChecker<'syntax> {
             .lookup(environment.body_scope, generic_name)
         {
             NameLookup::NotFound => {
-                self.diagnose_unknown_name(base);
+                self.diagnose_unknown_name(inference_root, base);
 
                 return None;
             }
             NameLookup::Overloaded(overloads) => {
-                let redeclarations =
-                    self.query_redeclaration_validation(self.declarations.module_scope());
+                let redeclarations = self.query_redeclaration_validation(
+                    Some(inference_root),
+                    self.declarations.module_scope(),
+                );
                 if overloads
                     .candidates()
                     .iter()
@@ -2890,16 +3425,19 @@ impl<'syntax> SemanticChecker<'syntax> {
                     return None;
                 }
 
-                self.emit_diagnostic(Diagnostic::new(
-                    Severity::Error,
-                    format!(
-                        "overload resolution for generic application `{generic_name}` is not implemented yet"
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!(
+                            "overload resolution for generic application `{generic_name}` is not implemented yet"
+                        ),
+                        Label::new(
+                            base.span(),
+                            "this generic base denotes more than one declaration candidate",
+                        ),
                     ),
-                    Label::new(
-                        base.span(),
-                        "this generic base denotes more than one declaration candidate",
-                    ),
-                ));
+                );
 
                 return None;
             }
@@ -2910,24 +3448,28 @@ impl<'syntax> SemanticChecker<'syntax> {
             .content(generic.content())
             .expect("a lookup candidate should resolve in the declaration index");
         if !matches!(content.kind(), DeclContentKind::Generic(_)) {
-            self.emit_diagnostic(Diagnostic::new(
-                Severity::Error,
-                format!("`{generic_name}` is not a generic declaration"),
-                Label::new(
-                    base.span(),
-                    "generic arguments cannot be applied to this value",
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    format!("`{generic_name}` is not a generic declaration"),
+                    Label::new(
+                        base.span(),
+                        "generic arguments cannot be applied to this value",
+                    ),
                 ),
-            ));
+            );
 
             return None;
         }
 
-        let template_signature = self.query_generic_signature(generic);
+        let template_signature = self.query_generic_signature(Some(inference_root), generic);
         if template_signature.contains_error() {
             return None;
         }
         if application.arguments().len() != template_signature.parameters().len() {
             self.diagnose_wrong_generic_argument_count(
+                inference_root,
                 application,
                 generic_name,
                 template_signature.parameters().len(),
@@ -2938,7 +3480,11 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         let mut arguments = Vec::with_capacity(application.arguments().len());
         for argument in application.arguments() {
-            arguments.push(self.pre_check_compile_time_argument(argument, environment)?);
+            arguments.push(self.pre_check_compile_time_argument(
+                inference_root,
+                argument,
+                environment,
+            )?);
         }
 
         let specialized = match specialization::specialize_generic_with_signature(
@@ -2953,6 +3499,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             Ok(specialized) => specialized,
             Err(error) => {
                 self.diagnose_generic_specialization_error(
+                    inference_root,
                     application,
                     generic_name,
                     &template_signature,
@@ -2962,7 +3509,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 return None;
             }
         };
-        let signature = self.query_callable_signature(specialized);
+        let signature = self.query_callable_signature(Some(inference_root), specialized);
         if signature.contains_error() {
             return None;
         }
@@ -2983,6 +3530,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// `IntegerAdd` intrinsic before it reaches specialization.
     fn pre_check_compile_time_argument(
         &mut self,
+        inference_root: &ActiveInferenceRoot,
         expression: &ExpressionSyntax,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> Option<SpecializationArgument> {
@@ -2991,14 +3539,17 @@ impl<'syntax> SemanticChecker<'syntax> {
                 let value = match literal.token().text().parse::<i32>() {
                     Ok(value) => value,
                     Err(_) => {
-                        self.emit_diagnostic(Diagnostic::new(
-                            Severity::Error,
-                            "integer generic argument is outside the prototype `Int32` range",
-                            Label::new(
-                                literal.span(),
-                                "this integer cannot be represented as `Int32`",
+                        self.emit_inference_diagnostic(
+                            inference_root,
+                            Diagnostic::new(
+                                Severity::Error,
+                                "integer generic argument is outside the prototype `Int32` range",
+                                Label::new(
+                                    literal.span(),
+                                    "this integer cannot be represented as `Int32`",
+                                ),
                             ),
-                        ));
+                        );
 
                         return None;
                     }
@@ -3009,24 +3560,27 @@ impl<'syntax> SemanticChecker<'syntax> {
                 ))
             }
             ExpressionSyntax::Identifier(identifier) => {
-                self.pre_check_compile_time_identifier(identifier, environment)
+                self.pre_check_compile_time_identifier(inference_root, identifier, environment)
             }
             ExpressionSyntax::InfixOperatorSequence(sequence) => {
-                self.pre_check_compile_time_infix_sequence(sequence, environment)
+                self.pre_check_compile_time_infix_sequence(inference_root, sequence, environment)
             }
             ExpressionSyntax::StringLiteral(_)
             | ExpressionSyntax::EmptyArrayLiteral(_)
             | ExpressionSyntax::Call(_)
             | ExpressionSyntax::GenericApplication(_)
             | ExpressionSyntax::MemberAccess(_) => {
-                self.emit_diagnostic(Diagnostic::new(
-                    Severity::Error,
-                    "this expression is not available as a compile-time generic argument",
-                    Label::new(
-                        expression.span(),
-                        "the prototype cannot evaluate this expression during compilation",
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "this expression is not available as a compile-time generic argument",
+                        Label::new(
+                            expression.span(),
+                            "the prototype cannot evaluate this expression during compilation",
+                        ),
                     ),
-                ));
+                );
 
                 None
             }
@@ -3035,25 +3589,29 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     fn pre_check_compile_time_identifier(
         &mut self,
+        inference_root: &ActiveInferenceRoot,
         identifier: &IdentifierExpressionSyntax,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> Option<SpecializationArgument> {
         let name = identifier.name().text();
         let declaration = match self.declarations.lookup(environment.body_scope, name) {
             NameLookup::NotFound => {
-                self.diagnose_unknown_name(identifier);
+                self.diagnose_unknown_name(inference_root, identifier);
 
                 return None;
             }
             NameLookup::Overloaded(_) => {
-                self.emit_diagnostic(Diagnostic::new(
-                    Severity::Error,
-                    format!("ambiguous compile-time generic argument `{name}`"),
-                    Label::new(
-                        identifier.span(),
-                        "this name denotes more than one declaration candidate",
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!("ambiguous compile-time generic argument `{name}`"),
+                        Label::new(
+                            identifier.span(),
+                            "this name denotes more than one declaration candidate",
+                        ),
                     ),
-                ));
+                );
 
                 return None;
             }
@@ -3071,7 +3629,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 builtin.checked_type().as_compile_time_term(),
             )),
             DeclContentKind::Alias(_) => Some(SpecializationArgument::CompileTime(
-                self.query_alias_value(declaration),
+                self.query_alias_value(Some(inference_root), declaration),
             )),
             DeclContentKind::GenericParameter(_) => {
                 let parameter = environment
@@ -3094,14 +3652,17 @@ impl<'syntax> SemanticChecker<'syntax> {
                 })
             }
             DeclContentKind::Function(_) | DeclContentKind::Generic(_) => {
-                self.emit_diagnostic(Diagnostic::new(
-                    Severity::Error,
-                    format!("`{name}` is not a compile-time value"),
-                    Label::new(
-                        identifier.span(),
-                        "this declaration cannot be used as a generic argument",
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!("`{name}` is not a compile-time value"),
+                        Label::new(
+                            identifier.span(),
+                            "this declaration cannot be used as a generic argument",
+                        ),
                     ),
-                ));
+                );
 
                 None
             }
@@ -3110,42 +3671,49 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     fn pre_check_compile_time_infix_sequence(
         &mut self,
+        inference_root: &ActiveInferenceRoot,
         sequence: &InfixOperatorSequenceExpressionSyntax,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> Option<SpecializationArgument> {
         if sequence.operators().len() != 1 {
-            self.emit_diagnostic(Diagnostic::new(
-                Severity::Error,
-                "compile-time infix sequences with more than one operator are not implemented yet",
-                Label::new(
-                    sequence.span(),
-                    "operator precedence resolution is a later capability",
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "compile-time infix sequences with more than one operator are not implemented yet",
+                    Label::new(
+                        sequence.span(),
+                        "operator precedence resolution is a later capability",
+                    ),
                 ),
-            ));
+            );
 
             return None;
         }
         let operator = &sequence.operators()[0];
         if operator.text() != "+" {
-            self.emit_diagnostic(Diagnostic::new(
-                Severity::Error,
-                format!(
-                    "compile-time operator `{}` is not implemented yet",
-                    operator.text()
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "compile-time operator `{}` is not implemented yet",
+                        operator.text()
+                    ),
+                    Label::new(
+                        operator.span(),
+                        "the prototype currently supports only `+` in compile-time infix expressions",
+                    ),
                 ),
-                Label::new(
-                    operator.span(),
-                    "the prototype currently supports only `+` in compile-time infix expressions",
-                ),
-            ));
+            );
 
             return None;
         }
         let [left, right] = sequence.operands() else {
             unreachable!("one operator in a valid infix CST has exactly two operands")
         };
-        let left = self.pre_check_compile_time_argument(left, environment)?;
-        let right = self.pre_check_compile_time_argument(right, environment)?;
+        let left = self.pre_check_compile_time_argument(inference_root, left, environment)?;
+        let right = self.pre_check_compile_time_argument(inference_root, right, environment)?;
         let (SpecializationArgument::CompileTime(left), SpecializationArgument::CompileTime(right)) =
             (left, right)
         else {
@@ -3167,6 +3735,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     fn diagnose_wrong_generic_argument_count(
         &mut self,
+        inference_root: &ActiveInferenceRoot,
         application: &GenericApplicationExpressionSyntax,
         generic_name: &str,
         expected: usize,
@@ -3185,17 +3754,21 @@ impl<'syntax> SemanticChecker<'syntax> {
         )
         .expect("one generic argument clause should form a valid source span");
 
-        self.emit_diagnostic(Diagnostic::new(
-            Severity::Error,
-            format!(
-                "generic `{generic_name}` expects {expected} {expected_noun}, but {actual} {actual_verb} provided"
+        self.emit_inference_diagnostic(
+            inference_root,
+            Diagnostic::new(
+                Severity::Error,
+                format!(
+                    "generic `{generic_name}` expects {expected} {expected_noun}, but {actual} {actual_verb} provided"
+                ),
+                Label::new(clause_span, "generic application has the wrong number of arguments"),
             ),
-            Label::new(clause_span, "generic application has the wrong number of arguments"),
-        ));
+        );
     }
 
     fn diagnose_generic_specialization_error(
         &mut self,
+        inference_root: &ActiveInferenceRoot,
         application: &GenericApplicationExpressionSyntax,
         generic_name: &str,
         signature: &GenericSignature,
@@ -3292,7 +3865,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             ),
         };
 
-        self.emit_diagnostic(diagnostic);
+        self.emit_inference_diagnostic(inference_root, diagnostic);
     }
 
     fn display_normalized_type(&self, normal: &CompileTimeNormalForm) -> String {
@@ -3314,53 +3887,60 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// forward and mutually recursive calls do not create recursive checking.
     fn resolve_direct_function_callee(
         &mut self,
+        inference_root: &ActiveInferenceRoot,
         callee_syntax: &IdentifierExpressionSyntax,
         starting_scope: ScopeID,
     ) -> Option<(DeclRef, CallableSignature)> {
         let callee_name = callee_syntax.name().text();
         let lookup = self.declarations.lookup(starting_scope, callee_name);
-        let callee =
-            match lookup {
-                NameLookup::NotFound => {
-                    self.diagnose_unknown_name(callee_syntax);
+        let callee = match lookup {
+            NameLookup::NotFound => {
+                self.diagnose_unknown_name(inference_root, callee_syntax);
 
+                return None;
+            }
+            NameLookup::Overloaded(overloads) => {
+                if overloads.candidates().iter().all(|candidate| {
+                    matches!(
+                        self.declarations
+                            .content(candidate.declaration().content())
+                            .map(DeclContent::kind),
+                        Some(DeclContentKind::FunctionParameter(_))
+                    )
+                }) {
+                    // The body query has already diagnosed duplicate
+                    // parameter bindings at their declaration sites.
                     return None;
                 }
-                NameLookup::Overloaded(overloads) => {
-                    if overloads.candidates().iter().all(|candidate| {
-                        matches!(
-                            self.declarations
-                                .content(candidate.declaration().content())
-                                .map(DeclContent::kind),
-                            Some(DeclContentKind::FunctionParameter(_))
-                        )
-                    }) {
-                        // The body query has already diagnosed duplicate
-                        // parameter bindings at their declaration sites.
-                        return None;
-                    }
-                    let redeclarations =
-                        self.query_redeclaration_validation(self.declarations.module_scope());
+                let redeclarations = self.query_redeclaration_validation(
+                    Some(inference_root),
+                    self.declarations.module_scope(),
+                );
 
-                    if overloads.candidates().iter().any(|candidate| {
-                        redeclarations.is_duplicate(candidate.declaration().content())
-                    }) {
-                        return None;
-                    }
+                if overloads
+                    .candidates()
+                    .iter()
+                    .any(|candidate| redeclarations.is_duplicate(candidate.declaration().content()))
+                {
+                    return None;
+                }
 
-                    self.emit_diagnostic(Diagnostic::new(
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
                         Severity::Error,
                         format!("overload resolution for `{callee_name}` is not implemented yet"),
                         Label::new(
                             callee_syntax.span(),
                             "the call denotes more than one declaration candidate",
                         ),
-                    ));
+                    ),
+                );
 
-                    return None;
-                }
-                NameLookup::Unique(candidate) => candidate.declaration(),
-            };
+                return None;
+            }
+            NameLookup::Unique(candidate) => candidate.declaration(),
+        };
         let content = self
             .declarations
             .content(callee.content())
@@ -3369,14 +3949,19 @@ impl<'syntax> SemanticChecker<'syntax> {
         match content.kind() {
             DeclContentKind::Function(_) => {}
             DeclContentKind::Generic(_) => {
-                self.emit_diagnostic(Diagnostic::new(
-                    Severity::Error,
-                    format!("generic call inference for `{callee_name}` is not implemented yet"),
-                    Label::new(
-                        callee_syntax.span(),
-                        "the generic declaration is valid, but its arguments cannot be inferred yet",
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!(
+                            "generic call inference for `{callee_name}` is not implemented yet"
+                        ),
+                        Label::new(
+                            callee_syntax.span(),
+                            "the generic declaration is valid, but its arguments cannot be inferred yet",
+                        ),
                     ),
-                ));
+                );
 
                 return None;
             }
@@ -3384,17 +3969,20 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::GenericParameter(_)
             | DeclContentKind::FunctionParameter(_)
             | DeclContentKind::BuiltinType(_) => {
-                self.emit_diagnostic(Diagnostic::new(
-                    Severity::Error,
-                    format!("`{callee_name}` is not a directly callable function"),
-                    Label::new(callee_syntax.span(), "unsupported callee declaration"),
-                ));
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!("`{callee_name}` is not a directly callable function"),
+                        Label::new(callee_syntax.span(), "unsupported callee declaration"),
+                    ),
+                );
 
                 return None;
             }
         }
 
-        let signature = self.query_callable_signature(callee);
+        let signature = self.query_callable_signature(Some(inference_root), callee);
 
         if signature.contains_error() {
             return None;
@@ -3405,6 +3993,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     fn diagnose_wrong_argument_count(
         &mut self,
+        inference_root: &ActiveInferenceRoot,
         expression: &CallExpressionSyntax,
         callee: DeclRef,
         callee_name: &str,
@@ -3439,15 +4028,22 @@ impl<'syntax> SemanticChecker<'syntax> {
                 diagnostic.with_secondary_label(Label::new(name_span, "function declared here"));
         }
 
-        self.emit_diagnostic(diagnostic);
+        self.emit_inference_diagnostic(inference_root, diagnostic);
     }
 
-    fn diagnose_unknown_name(&mut self, expression: &IdentifierExpressionSyntax) {
-        self.emit_diagnostic(Diagnostic::new(
-            Severity::Error,
-            format!("unknown name `{}`", expression.name().text()),
-            Label::new(expression.span(), "name is not bound in this scope"),
-        ));
+    fn diagnose_unknown_name(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        expression: &IdentifierExpressionSyntax,
+    ) {
+        self.emit_inference_diagnostic(
+            inference_root,
+            Diagnostic::new(
+                Severity::Error,
+                format!("unknown name `{}`", expression.name().text()),
+                Label::new(expression.span(), "name is not bound in this scope"),
+            ),
+        );
     }
 }
 
@@ -3741,6 +4337,56 @@ mod tests {
         }
     }
 
+    fn begin_test_statement_root(
+        checker: &mut SemanticChecker<'_>,
+        span: Span,
+    ) -> ActiveInferenceRoot {
+        checker
+            .solver
+            .begin_inference_root(&checker.types, None, InferenceRootBoundary::Statement(span))
+            .expect("the focused semantic test begins one statement root")
+    }
+
+    fn finish_test_expression(
+        checker: &mut SemanticChecker<'_>,
+        mut root: ActiveInferenceRoot,
+        draft: CheckedExpressionDraft,
+    ) -> HIRExpression {
+        let mut solved = checker
+            .solver
+            .solve_inference_root(&checker.types, &mut root)
+            .expect("the focused expression root solves");
+        let expression = draft
+            .zonk(checker, &solved)
+            .expect("the focused expression draft zonks");
+        let diagnostics = checker
+            .solver
+            .finish_inference_root(&mut solved)
+            .expect("the focused expression root finishes");
+        checker.route_inference_diagnostics(diagnostics);
+        expression
+    }
+
+    fn finish_test_statement(
+        checker: &mut SemanticChecker<'_>,
+        mut root: ActiveInferenceRoot,
+        draft: CheckedStatementDraft,
+    ) -> HIRStatement {
+        let mut solved = checker
+            .solver
+            .solve_inference_root(&checker.types, &mut root)
+            .expect("the focused statement root solves");
+        let statement = draft
+            .zonk(checker, &solved)
+            .expect("the focused statement draft zonks");
+        let diagnostics = checker
+            .solver
+            .finish_inference_root(&mut solved)
+            .expect("the focused statement root finishes");
+        checker.route_inference_diagnostics(diagnostics);
+        statement
+    }
+
     #[test]
     fn check_module_builds_hir_for_return_zero() {
         let module = parse_module("func main() -> Int32\n{\n    return 0\n}\n");
@@ -3855,8 +4501,8 @@ mod tests {
         let first = checker.indexed_functions[0].function_content;
         let duplicate = checker.indexed_functions[1].function_content;
 
-        assert!(checker.query_checked_function(first).is_some());
-        assert!(checker.query_checked_function(duplicate).is_none());
+        assert!(checker.query_checked_function(None, first).is_some());
+        assert!(checker.query_checked_function(None, duplicate).is_none());
 
         let duplicate_record = checker
             .semantic_database
@@ -3937,7 +4583,7 @@ mod tests {
         let content = checker.indexed_functions[0].function_content;
         let declaration = checker.declarations.reference_to_content(content);
 
-        assert!(checker.query_checked_function(content).is_none());
+        assert!(checker.query_checked_function(None, content).is_none());
 
         let signature_record = checker
             .semantic_database
@@ -3969,6 +4615,85 @@ mod tests {
     }
 
     #[test]
+    fn cached_and_cyclic_query_demands_do_not_begin_inference_roots() {
+        let module = parse_module(
+            "alias First = Second\n\
+             alias Second = First\n",
+        );
+        let mut checker = SemanticChecker::new(&[], &[]);
+        checker.index_declarations(0, 0, module.declarations());
+        let first = checker
+            .declarations
+            .reference_to_content(checker.indexed_aliases[0].content);
+        let second = checker
+            .declarations
+            .reference_to_content(checker.indexed_aliases[1].content);
+        let roots_before = checker.solver.started_root_count();
+
+        assert!(checker.query_alias_value(None, first).contains_error());
+        assert_eq!(
+            checker.solver.started_root_count(),
+            roots_before + 2,
+            "only the cold First and Second providers should begin roots; the recursive First demand is a cycle"
+        );
+
+        assert!(checker.query_alias_value(None, first).contains_error());
+        assert!(checker.query_alias_value(None, second).contains_error());
+        assert_eq!(
+            checker.solver.started_root_count(),
+            roots_before + 2,
+            "cached demands must not create inference islands"
+        );
+        assert!(checker.solver.is_quiescent());
+    }
+
+    #[test]
+    fn an_error_checked_type_makes_otherwise_clean_expression_hir_invalid() {
+        let module = parse_module("func callee() -> Int32 { return 0 }\n");
+        let mut checker = SemanticChecker::new(&[], &[]);
+        checker.index_declarations(0, 0, module.declarations());
+        let indexed = checker.indexed_functions[0];
+        let callee = checker
+            .declarations
+            .reference_to_content(indexed.function_content);
+        let expression = HIRExpression::Call(HIRCallExpression {
+            span: indexed.syntax.span(),
+            callee_name: indexed.syntax.name().text().to_owned(),
+            callee_span: indexed.syntax.name().span(),
+            callee,
+            arguments: Vec::new(),
+            checked_type: checker.types.error(),
+        });
+
+        assert!(expression.contains_error());
+    }
+
+    #[test]
+    fn a_nested_error_bearing_signature_never_memoizes_caller_hir() {
+        let module = parse_module(
+            "func broken() -> Missing { return 0 }\n\
+             func caller() -> Int32 {\n\
+                 let _ = broken()\n\
+                 return 0\n\
+             }\n",
+        );
+        let mut checker = SemanticChecker::new(&[], &[]);
+        checker.index_declarations(0, 0, module.declarations());
+        let caller = checker.indexed_functions[1].function_content;
+
+        assert!(checker.query_checked_function(None, caller).is_none());
+        let caller_record = checker
+            .semantic_database
+            .record(SemanticQuery::CheckedFunction(caller))
+            .expect("the caller query should finish despite its invalid callee signature");
+        assert!(matches!(
+            caller_record.fact(),
+            SemanticFact::CheckedFunction(None)
+        ));
+        assert!(checker.solver.is_quiescent());
+    }
+
+    #[test]
     fn poisoned_generic_parameters_withhold_checked_function_hir() {
         let module = parse_module("func generic<T: Missing>() -> Int32 { return T }\n");
         let mut checker = SemanticChecker::new(&[], &[]);
@@ -3980,7 +4705,7 @@ mod tests {
             .expect("the source declaration should retain its generic wrapper");
 
         assert!(checker
-            .query_checked_function(indexed.function_content)
+            .query_checked_function(None, indexed.function_content)
             .is_none());
 
         let signature_record = checker
@@ -4087,8 +4812,10 @@ mod tests {
         let mut checker = SemanticChecker::new(&[], &[]);
         let int32 = checker.types.int32();
         let environment = empty_body_environment(checker.declarations.module_scope());
+        let root = begin_test_statement_root(&mut checker, statement.span());
 
-        let checked_statement = checker.check_return_statement(statement, int32, &environment);
+        let draft = checker.check_return_statement(&root, statement, int32, &environment);
+        let checked_statement = finish_test_statement(&mut checker, root, draft);
 
         assert_eq!(checker.diagnostics.len(), 1);
         assert_eq!(
@@ -4096,6 +4823,9 @@ mod tests {
             "return statement must return `Int32`"
         );
 
+        let HIRStatement::Return(checked_statement) = checked_statement else {
+            panic!("the focused draft should produce a return statement");
+        };
         let HIRExpression::Error(error_expression) = checked_statement.expression() else {
             panic!("missing return value should recover as a HIR error expression");
         };
@@ -4125,8 +4855,10 @@ mod tests {
         let mut checker = SemanticChecker::new(&[], &[]);
         let int32 = checker.types.int32();
         let environment = empty_body_environment(checker.declarations.module_scope());
+        let root = begin_test_statement_root(&mut checker, expression.span());
 
-        let checked_expression = checker.fully_check_expression(expression, int32, &environment);
+        let draft = checker.fully_check_expression(&root, expression, int32, &environment);
+        let checked_expression = finish_test_expression(&mut checker, root, draft);
 
         assert_eq!(checker.diagnostics.len(), 1);
         assert_eq!(checker.diagnostics[0].message(), "unknown name `answer`");
@@ -4146,8 +4878,10 @@ mod tests {
         let mut checker = SemanticChecker::new(&[], &[]);
         let int32 = checker.types.int32();
         let environment = empty_body_environment(checker.declarations.module_scope());
+        let root = begin_test_statement_root(&mut checker, expression.span());
 
-        let checked_expression = checker.fully_check_expression(expression, int32, &environment);
+        let draft = checker.fully_check_expression(&root, expression, int32, &environment);
+        let checked_expression = finish_test_expression(&mut checker, root, draft);
 
         assert_eq!(checker.diagnostics.len(), 1);
         assert_eq!(
@@ -4319,6 +5053,58 @@ mod tests {
     }
 
     #[test]
+    fn cold_queries_inside_scrap_definition_statements_restore_every_enclosing_root() {
+        let parsed = parse_source_with_scraps(
+            "func identity<T>(value: T) -> T { return value }\n\
+             func main() -> Int32\n\
+             {\n\
+                 <<program body>>\n\
+             }\n\
+             <<program body>>=\n\
+                 let _ = identity<Int32>(0)\n\
+                 return identity<Int32>(1)\n",
+        );
+        let checked = check_module_with_scraps(
+            0,
+            &parsed.module,
+            &parsed.declaration_scraps,
+            &parsed.statement_scraps,
+        )
+        .expect(
+            "query, definition-statement, scrap-statement, and declaration roots should unwind",
+        );
+        let [HIRDeclaration::Generic(_), HIRDeclaration::Function(main)] =
+            checked.modules()[0].declarations()
+        else {
+            panic!("the checked module should retain identity and main");
+        };
+        let [HIRStatement::ScrapReference(reference)] = main.body().statements() else {
+            panic!("main should retain its statement scrap reference");
+        };
+        let [definition] = reference.definition_bodies() else {
+            panic!("the scrap should retain its one definition body");
+        };
+        let [HIRStatement::Discard(discard), HIRStatement::Return(return_statement)] =
+            definition.statements()
+        else {
+            panic!("the definition should retain both independently checked statements");
+        };
+        let HIRExpression::Call(first_call) = discard.initializer() else {
+            panic!("the first definition statement should retain its specialized call");
+        };
+        let HIRExpression::Call(second_call) =
+            identity_coercion_operand(return_statement.expression())
+        else {
+            panic!("the later definition statement should reuse the specialized signature");
+        };
+        assert_eq!(first_call.callee(), second_call.callee());
+        assert!(checked
+            .semantic_database()
+            .record(SemanticQuery::CallableSignature(first_call.callee()))
+            .is_some());
+    }
+
+    #[test]
     fn dumps_statement_scrap_definition_bodies() {
         let parsed = parse_source_with_scraps(
             "func main() -> Int32\n\
@@ -4373,6 +5159,18 @@ mod tests {
         };
 
         statement
+    }
+
+    fn identity_coercion_operand(expression: &HIRExpression) -> &HIRExpression {
+        let HIRExpression::Coercion(coercion) = expression else {
+            panic!("contextual checking should preserve explicit convertibility evidence");
+        };
+        let TypeConvertibilityWitness::Identity(identity) = coercion.witness() else {
+            panic!("an unchanged contextual type should retain identity evidence");
+        };
+        assert_eq!(coercion.checked_type(), identity.type_term());
+
+        coercion.operand()
     }
 
     struct ParsedSourceWithScraps {

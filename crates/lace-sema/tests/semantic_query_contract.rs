@@ -174,6 +174,61 @@ fn specialized_callable_signature_instantiates_one_parametric_body() {
 }
 
 #[test]
+fn a_cold_signature_query_inside_one_statement_restores_later_statement_inference() {
+    let module = parse_module(
+        "func identity<T>(value: T) -> T { return value }\n\
+         func main() -> Int32 {\n\
+             let _ = identity<Int32>(0)\n\
+             return identity<Int32>(1)\n\
+         }\n",
+    );
+    let checked = check_module(&module).expect("both statement islands should close");
+    let identity = unique_declaration_named(&checked, "identity");
+    let main = unique_declaration_named(&checked, "main");
+    let [HIRDeclaration::Generic(_), HIRDeclaration::Function(main_hir)] =
+        checked.modules()[0].declarations()
+    else {
+        panic!("the module should retain identity followed by main");
+    };
+    let [HIRStatement::Discard(discard), HIRStatement::Return(return_statement)] =
+        main_hir.body().statements()
+    else {
+        panic!("main should retain both source statements");
+    };
+    let HIRExpression::Call(first_call) = discard.initializer() else {
+        panic!("the first statement should contain the specialized call");
+    };
+    let HIRExpression::Call(second_call) = identity_coercion_operand(return_statement.expression())
+    else {
+        panic!("the later statement should reuse the specialized call signature");
+    };
+    assert_eq!(first_call.callee(), second_call.callee());
+
+    let specialized_query = SemanticQuery::CallableSignature(first_call.callee());
+    let main_record = checked
+        .semantic_database()
+        .record(SemanticQuery::CheckedFunction(main.content()))
+        .expect("main should retain its checked-function query");
+    assert_eq!(
+        main_record
+            .dependencies()
+            .iter()
+            .filter(|dependency| **dependency == specialized_query)
+            .count(),
+        1,
+        "the cold first demand and cached second demand form one dependency edge",
+    );
+    let specialized_record = checked
+        .semantic_database()
+        .record(specialized_query)
+        .expect("the first statement should create the specialized signature fact");
+    assert_eq!(
+        specialized_record.dependencies(),
+        &[SemanticQuery::GenericSignature(identity)]
+    );
+}
+
+#[test]
 fn redeclaration_validation_depends_on_same_scope_signatures_in_indexing_order() {
     let module = parse_module(
         "func before() -> Int32\n\

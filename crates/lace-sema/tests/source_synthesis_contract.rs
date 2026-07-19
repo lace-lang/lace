@@ -92,6 +92,94 @@ fn empty_array_without_element_context_produces_one_actionable_diagnostic() {
     );
 }
 
+#[test]
+fn contextual_empty_array_reports_only_the_unsupported_capability() {
+    let text = "func main() -> Int32 {\n    return []\n}\n";
+    let module = parse_module(text);
+    let error = check_module(&module)
+        .expect_err("context supplies a type, but contextual empty arrays are not implemented");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("the unsupported contextual path should produce exactly one diagnostic");
+    };
+
+    assert_eq!(
+        diagnostic.message(),
+        "cannot check an empty array literal against `Int32` yet"
+    );
+    assert_eq!(
+        diagnostic.primary().message(),
+        "contextual empty-array elaboration is not implemented yet"
+    );
+    assert!(!error.diagnostics().iter().any(|diagnostic| {
+        diagnostic.message() == "cannot infer the element type of an empty array literal"
+    }));
+}
+
+#[test]
+fn empty_array_under_an_invalid_expected_type_does_not_cascade() {
+    let text = "func main() -> Missing {\n    return []\n}\n";
+    let module = parse_module(text);
+    let error = check_module(&module).expect_err("the declared result type is unknown");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("the invalid expected type should own the only diagnostic");
+    };
+
+    assert_eq!(diagnostic.message(), "unknown type `Missing`");
+    assert!(!error.diagnostics().iter().any(|diagnostic| {
+        diagnostic.message() == "cannot infer the element type of an empty array literal"
+    }));
+}
+
+#[test]
+fn an_unsolved_empty_array_does_not_suppress_a_later_statement_diagnostic() {
+    let text = "func main() -> Int32 {\n    let _ = []\n    let _ = missing\n    return 0\n}\n";
+    let module = parse_module(text);
+    let error = check_module(&module).expect_err("both independent bad statements should fail");
+    let [empty_array, missing_name] = error.diagnostics() else {
+        panic!("the two bad statements should each retain one diagnostic");
+    };
+
+    assert_eq!(
+        empty_array.message(),
+        "cannot infer the element type of an empty array literal"
+    );
+    assert_eq!(
+        empty_array.primary().span().start().offset(),
+        text.find("[]").unwrap()
+    );
+    assert_eq!(missing_name.message(), "unknown name `missing`");
+    assert_eq!(
+        missing_name.primary().span().start().offset(),
+        text.find("missing").unwrap()
+    );
+}
+
+#[test]
+fn separate_declarations_do_not_share_empty_array_element_questions() {
+    let text = "func first() -> Int32 {\n    let _ = []\n    return 0\n}\n\
+                func second() -> Int32 {\n    let _ = []\n    return 0\n}\n";
+    let module = parse_module(text);
+    let error = check_module(&module).expect_err("each declaration has an unsolved empty array");
+    let [first, second] = error.diagnostics() else {
+        panic!("each declaration should retain its own missing-context diagnostic");
+    };
+    let empty_arrays = text
+        .match_indices("[]")
+        .map(|(offset, _)| offset)
+        .collect::<Vec<_>>();
+
+    for (diagnostic, expected_offset) in [first, second].into_iter().zip(empty_arrays) {
+        assert_eq!(
+            diagnostic.message(),
+            "cannot infer the element type of an empty array literal"
+        );
+        assert_eq!(
+            diagnostic.primary().span().start().offset(),
+            expected_offset
+        );
+    }
+}
+
 fn assert_span_offsets(span: Span, expected_start: usize, expected_end: usize) {
     assert_eq!(span.start().offset(), expected_start);
     assert_eq!(span.end().offset(), expected_end);

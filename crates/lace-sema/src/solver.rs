@@ -22,7 +22,7 @@
 
 #![allow(
     dead_code,
-    reason = "the relation kernel is integrated for ground coercion while later implementation still owns inference-island threading"
+    reason = "the prototype exposes the inference-island façade incrementally while retaining the complete solver kernel for upcoming elaboration work"
 )]
 
 mod relations;
@@ -37,8 +37,8 @@ use lace_diagnostics::Diagnostic;
 use lace_source::Span;
 
 use crate::{
-    CheckedTypeTerm, CompileTimeIntrinsic, CompileTimeTerm, TrueSubtypeRelation, TypeID, TypeStore,
-    TypeStoreError,
+    CheckedTypeTerm, CompileTimeIntrinsic, CompileTimeTerm, TrueSubtypeRelation,
+    TypeConvertibilityClassification, TypeConvertibilityWitness, TypeID, TypeStore, TypeStoreError,
 };
 
 use self::solving::{BoundContradiction, ExistentialBounds};
@@ -146,7 +146,7 @@ impl SolverCompoundTerm {
 /// Whether scope-exit solving should choose the least or greatest admissible
 /// answer when constraints leave more than one ordered possibility.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SolutionPreference {
+pub(super) enum SolutionPreference {
     Least,
     Greatest,
 }
@@ -156,6 +156,7 @@ enum SolutionPreference {
 enum InferenceRole {
     Declaration,
     Statement,
+    EmptyArrayElement,
     Candidate,
     Synthetic,
 }
@@ -168,6 +169,38 @@ pub(super) struct InferenceOrigin {
 }
 
 impl InferenceOrigin {
+    /// Attributes an inference question to a declaration boundary.
+    pub(super) fn declaration(span: Span) -> Self {
+        Self {
+            role: InferenceRole::Declaration,
+            span: Some(span),
+        }
+    }
+
+    /// Attributes an inference question to a source statement.
+    pub(super) fn statement(span: Span) -> Self {
+        Self {
+            role: InferenceRole::Statement,
+            span: Some(span),
+        }
+    }
+
+    /// Attributes a type question to an empty array literal without context.
+    pub(super) fn empty_array_element(span: Span) -> Self {
+        Self {
+            role: InferenceRole::EmptyArrayElement,
+            span: Some(span),
+        }
+    }
+
+    /// Attributes an inference question to one overload candidate.
+    pub(super) fn candidate(span: Option<Span>) -> Self {
+        Self {
+            role: InferenceRole::Candidate,
+            span,
+        }
+    }
+
     fn synthetic() -> Self {
         Self {
             role: InferenceRole::Synthetic,
@@ -195,6 +228,135 @@ pub(super) enum InferenceRootBoundary {
     Declaration(Span),
     Statement(Span),
     Synthetic,
+}
+
+/// An opaque solver-local compile-time term used by semantic elaboration.
+///
+/// The raw arena handle remains an implementation detail of this module.
+/// Semantic checking can retain this wrapper in a private draft, but neither
+/// HIR nor a semantic query fact has a field capable of storing it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct InferenceTerm(SolverTermID);
+
+/// An opaque solver-local term proven to inhabit the type-valued category.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct InferenceTypeTerm {
+    owner: SolverOwnerID,
+    term: SolverTypeTerm,
+}
+
+/// Opaque root identity attached to drafts until their post-solve handoff.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct InferenceDraftOwner(SolverOwnerID);
+
+/// A convertibility result whose solver evidence still belongs to an open root.
+///
+/// Positive and deferred results retain both endpoints and the exact evidence
+/// installed by enforcement. The package can become a HIR witness only by
+/// zonking through the matching solved-root capability.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PendingTypeConvertibility {
+    source: SolverTermID,
+    destination: SolverTermID,
+    evidence: PendingTypeConvertibilityEvidence,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum PendingTypeConvertibilityEvidence {
+    Proven(TypeConvertibilityEvidence),
+    Deferred(relations::TypeConvertibilityObligation),
+}
+
+/// Result of enforcing convertibility inside one open inference root.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum InferenceTypeConvertibility {
+    Proven(PendingTypeConvertibility),
+    Deferred(PendingTypeConvertibility),
+    Refuted,
+    Indeterminate,
+    Poisoned,
+}
+
+/// Solver-identity-free explanation for closing a root that could not solve.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum InferenceRootClosureReason {
+    /// One or more questions had no ground answer at their ownership boundary.
+    Unsolved { origins: Box<[InferenceOrigin]> },
+    /// The accumulated requirements admit no consistent answer.
+    Contradictory,
+    /// Recovery knowledge prevented a durable answer from being produced.
+    Poisoned,
+    /// A compiler-side solver invariant failed while closing the root.
+    InvalidState,
+}
+
+/// Diagnostics and failure classification extracted from a consumed root.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct FailedInferenceRoot {
+    diagnostics: Vec<Diagnostic>,
+    reason: InferenceRootClosureReason,
+}
+
+/// Capability-bound evidence that solving one particular root failed.
+#[derive(Debug)]
+pub(super) struct InferenceRootSolveFailure {
+    owner: SolverOwnerID,
+    scope: SolverScopeID,
+    revision: Option<u64>,
+    error: Box<SolverError>,
+}
+
+#[cfg(test)]
+impl InferenceRootSolveFailure {
+    fn error(&self) -> &SolverError {
+        &self.error
+    }
+}
+
+impl FailedInferenceRoot {
+    /// Separates buffered source diagnostics from the ID-free closure reason.
+    pub(super) fn into_parts(self) -> (Vec<Diagnostic>, InferenceRootClosureReason) {
+        (self.diagnostics, self.reason)
+    }
+}
+
+impl InferenceRootClosureReason {
+    fn from_solver_error(error: &SolverError) -> Self {
+        match error {
+            SolverError::UnsolvedExistentials { unresolved, .. } => Self::Unsolved {
+                origins: unresolved
+                    .iter()
+                    .map(|unresolved| unresolved.origin)
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            },
+            SolverError::ContradictoryBounds(_)
+            | SolverError::ResolvedVariableViolatesConstraints { .. } => Self::Contradictory,
+            SolverError::PoisonedTerm | SolverError::PoisonedChildVariable { .. } => Self::Poisoned,
+            _ => Self::InvalidState,
+        }
+    }
+
+    /// Returns the literal span when only an empty-array element is unsolved.
+    pub(super) fn unsolved_empty_array_span(&self) -> Option<Span> {
+        let Self::Unsolved { origins } = self else {
+            return None;
+        };
+        let [origin] = origins.as_ref() else {
+            return None;
+        };
+        (origin.role == InferenceRole::EmptyArrayElement)
+            .then_some(origin.span)
+            .flatten()
+    }
+
+    /// Returns the first source span retained by an unsolved origin.
+    pub(super) fn first_origin_span(&self) -> Option<Span> {
+        let Self::Unsolved { origins } = self else {
+            return None;
+        };
+        origins.iter().find_map(|origin| origin.span)
+    }
 }
 
 impl InferenceRootBoundary {
@@ -778,6 +940,18 @@ impl InferenceWorldState {
             }
             SolverTermKind::Poisoned => Err(SolverError::PoisonedTerm),
         }
+    }
+
+    /// Finalizes a solver term and proves that its value denotes a type.
+    fn finalize_type_value(
+        &self,
+        types: &TypeStore,
+        term: SolverTermID,
+    ) -> Result<CheckedTypeTerm, SolverError> {
+        let ground = self.finalize_term(types, term)?;
+        types
+            .project_type_term(ground)
+            .map_err(|_| SolverError::NotTypeValued { term })
     }
 
     fn allocate_term(&mut self, term: SolverTerm) -> SolverTermID {
@@ -1421,6 +1595,8 @@ pub(super) struct Solver {
     semantic_owner: TypeID,
     active_root: Option<InferenceWorldState>,
     suspended_roots: Vec<InferenceWorldState>,
+    #[cfg(test)]
+    started_root_count: usize,
 }
 
 /// Opaque permission to mutate and eventually solve one open inference root.
@@ -1446,6 +1622,8 @@ impl Solver {
             semantic_owner: types.type_classifier().type_id(),
             active_root: None,
             suspended_roots: Vec::new(),
+            #[cfg(test)]
+            started_root_count: 0,
         }
     }
 
@@ -1489,6 +1667,10 @@ impl Solver {
         }
         let owner = world.owner;
         self.active_root = Some(world);
+        #[cfg(test)]
+        {
+            self.started_root_count += 1;
+        }
         Ok(ActiveInferenceRoot {
             owner,
             scope,
@@ -1501,6 +1683,24 @@ impl Solver {
     /// Solving occurs in a clone. If any scope is malformed, contradictory, or
     /// underconstrained, neither the live world nor the capability changes.
     pub(super) fn solve_inference_root(
+        &mut self,
+        types: &TypeStore,
+        active: &mut ActiveInferenceRoot,
+    ) -> Result<SolvedInferenceRoot, InferenceRootSolveFailure> {
+        self.solve_inference_root_impl(types, active)
+            .map_err(|error| InferenceRootSolveFailure {
+                owner: active.owner,
+                scope: active.scope,
+                revision: self
+                    .active_root
+                    .as_ref()
+                    .filter(|world| world.owner == active.owner)
+                    .map(InferenceWorldState::revision),
+                error: Box::new(error),
+            })
+    }
+
+    fn solve_inference_root_impl(
         &mut self,
         types: &TypeStore,
         active: &mut ActiveInferenceRoot,
@@ -1561,6 +1761,294 @@ impl Solver {
         self.active_root = self.suspended_roots.pop();
         active.consumed = true;
         Ok(())
+    }
+
+    /// Consumes a root that failed to solve without discarding its diagnostics.
+    ///
+    /// Ordinary abandonment is appropriate for speculation because its
+    /// diagnostics are conditional. A declaration or statement root is not
+    /// speculative: source errors emitted before solving remain valid even
+    /// when another inference question prevents closure. This operation
+    /// extracts those diagnostics, removes all solver identities from the
+    /// failure description, and restores the exact suspended parent.
+    pub(super) fn close_failed_inference_root(
+        &mut self,
+        active: &mut ActiveInferenceRoot,
+        failure: InferenceRootSolveFailure,
+    ) -> Result<FailedInferenceRoot, SolverError> {
+        self.validate_active_capability(active)?;
+        if failure.owner != active.owner || failure.scope != active.scope {
+            return Err(SolverError::ForeignInferenceRoot);
+        }
+        let current_revision = self
+            .active_root
+            .as_ref()
+            .expect("validated active inference root")
+            .revision();
+        if failure.revision != Some(current_revision) {
+            return Err(SolverError::StaleInferenceRootSolveFailure);
+        }
+        self.active_root
+            .as_ref()
+            .expect("validated active inference root")
+            .validate_root_structure(InferenceRootPhase::Open)?;
+
+        let reason = InferenceRootClosureReason::from_solver_error(&failure.error);
+        let world = self.active_root.take().expect("validated active root");
+        self.active_root = self.suspended_roots.pop();
+        active.consumed = true;
+        Ok(FailedInferenceRoot {
+            diagnostics: world.diagnostics,
+            reason,
+        })
+    }
+
+    /// Imports one durable checked type into the matching open root.
+    pub(super) fn import_checked_type(
+        &self,
+        types: &TypeStore,
+        active: &ActiveInferenceRoot,
+        checked_type: CheckedTypeTerm,
+    ) -> Result<InferenceTypeTerm, SolverError> {
+        let world = self.open_world(active)?;
+        let term = world.ground_type(types, checked_type)?;
+        Ok(InferenceTypeTerm {
+            owner: active.owner,
+            term,
+        })
+    }
+
+    /// Returns the root identity that must accompany a private elaboration draft.
+    pub(super) fn draft_owner(
+        &self,
+        active: &ActiveInferenceRoot,
+    ) -> Result<InferenceDraftOwner, SolverError> {
+        self.validate_active_capability(active)?;
+        Ok(InferenceDraftOwner(active.owner))
+    }
+
+    /// Imports one durable type value as a solver-local term.
+    pub(super) fn import_type_value(
+        &mut self,
+        types: &TypeStore,
+        active: &ActiveInferenceRoot,
+        checked_type: CheckedTypeTerm,
+    ) -> Result<InferenceTerm, SolverError> {
+        let (term, _) = self
+            .open_world_mut(active)?
+            .ground_type_value(types, checked_type)?;
+        Ok(InferenceTerm(term))
+    }
+
+    /// Introduces one existential occurrence with an explicit semantic origin.
+    pub(super) fn introduce_existential(
+        &mut self,
+        active: &ActiveInferenceRoot,
+        declared_type: InferenceTypeTerm,
+        preference: SolutionPreference,
+        origin: InferenceOrigin,
+    ) -> Result<InferenceTerm, SolverError> {
+        self.validate_active_inference_type(active, declared_type)?;
+        let world = self.open_world_mut(active)?;
+        let variable = world.introduce_existential(declared_type.term, preference, origin)?;
+        world.existential_term(variable).map(InferenceTerm)
+    }
+
+    /// Returns the solver-local checked type of one opaque term.
+    pub(super) fn checked_type(
+        &self,
+        active: &ActiveInferenceRoot,
+        term: InferenceTerm,
+    ) -> Result<InferenceTypeTerm, SolverError> {
+        let world = self.open_world(active)?;
+        let term = world.checked_type(term.0)?;
+        Ok(InferenceTypeTerm {
+            owner: active.owner,
+            term,
+        })
+    }
+
+    /// Proves that one opaque term denotes a type inside the matching root.
+    ///
+    /// This projection is deliberately separate from [`Self::checked_type`]:
+    /// the latter asks for the classifier of a term, while this operation asks
+    /// whether the term itself may appear wherever a type is required.
+    pub(super) fn project_type(
+        &self,
+        types: &TypeStore,
+        active: &ActiveInferenceRoot,
+        term: InferenceTerm,
+    ) -> Result<InferenceTypeTerm, SolverError> {
+        let world = self.open_world(active)?;
+        let term = world.project_type_term(types, term.0)?;
+        Ok(InferenceTypeTerm {
+            owner: active.owner,
+            term,
+        })
+    }
+
+    /// Enforces type convertibility without exposing relation-arena handles.
+    pub(super) fn enforce_type_convertibility(
+        &mut self,
+        types: &TypeStore,
+        active: &ActiveInferenceRoot,
+        source: InferenceTerm,
+        destination: InferenceTerm,
+        origin: InferenceOrigin,
+    ) -> Result<InferenceTypeConvertibility, SolverError> {
+        let enforcement = self.open_world_mut(active)?.enforce_type_convertibility(
+            types,
+            source.0,
+            destination.0,
+            origin,
+        )?;
+        let pending = |evidence| PendingTypeConvertibility {
+            source: source.0,
+            destination: destination.0,
+            evidence,
+        };
+
+        Ok(match enforcement {
+            RelationEnforcement::Proven(evidence) => InferenceTypeConvertibility::Proven(pending(
+                PendingTypeConvertibilityEvidence::Proven(evidence),
+            )),
+            RelationEnforcement::Deferred(evidence) => InferenceTypeConvertibility::Deferred(
+                pending(PendingTypeConvertibilityEvidence::Deferred(evidence)),
+            ),
+            RelationEnforcement::Refuted => InferenceTypeConvertibility::Refuted,
+            RelationEnforcement::Indeterminate => InferenceTypeConvertibility::Indeterminate,
+            RelationEnforcement::Poisoned => InferenceTypeConvertibility::Poisoned,
+        })
+    }
+
+    /// Marks the existential named by one occurrence as recovery knowledge.
+    pub(super) fn poison_existential(
+        &mut self,
+        active: &ActiveInferenceRoot,
+        occurrence: InferenceTerm,
+    ) -> Result<(), SolverError> {
+        let world = self.open_world_mut(active)?;
+        let SolverTermKind::Existential(variable) = world.term(occurrence.0)?.kind else {
+            return Err(SolverError::ExpectedExistentialOccurrence { term: occurrence.0 });
+        };
+        world.poison(variable)
+    }
+
+    /// Buffers one diagnostic in the matching root until that root closes.
+    pub(super) fn emit_diagnostic(
+        &mut self,
+        active: &ActiveInferenceRoot,
+        diagnostic: Diagnostic,
+    ) -> Result<(), SolverError> {
+        self.open_world_mut(active)?.emit_diagnostic(diagnostic);
+        Ok(())
+    }
+
+    /// Zonk one solver-local term while the matching solved root is alive.
+    pub(super) fn zonk_term(
+        &self,
+        types: &TypeStore,
+        solved: &SolvedInferenceRoot,
+        term: InferenceTerm,
+    ) -> Result<CompileTimeTerm, SolverError> {
+        self.solved_world(solved)?.finalize_term(types, term.0)
+    }
+
+    /// Zonk one solver-local type while the matching solved root is alive.
+    pub(super) fn zonk_type(
+        &self,
+        types: &TypeStore,
+        solved: &SolvedInferenceRoot,
+        type_term: InferenceTypeTerm,
+    ) -> Result<CheckedTypeTerm, SolverError> {
+        if type_term.owner != solved.owner {
+            return Err(SolverError::ForeignInferenceRoot);
+        }
+        self.solved_world(solved)?
+            .finalize_type_term(types, type_term.term)
+    }
+
+    /// Reifies pending convertibility as durable checked-type evidence.
+    ///
+    /// The initial evidence records what was known while the root was open.
+    /// Reclassification after zonking is the authority for HIR: it converts a
+    /// reflexive or deferred solver proof into endpoints and a witness owned by
+    /// the program's type store.
+    pub(super) fn zonk_type_convertibility(
+        &self,
+        types: &TypeStore,
+        solved: &SolvedInferenceRoot,
+        pending: &PendingTypeConvertibility,
+    ) -> Result<TypeConvertibilityWitness, SolverError> {
+        let world = self.solved_world(solved)?;
+        let source = world.finalize_type_value(types, pending.source)?;
+        let destination = world.finalize_type_value(types, pending.destination)?;
+
+        match &pending.evidence {
+            PendingTypeConvertibilityEvidence::Proven(TypeConvertibilityEvidence::Ground(
+                witness,
+            )) if witness.source_type() != source || witness.destination_type() != destination => {
+                return Err(SolverError::PendingConvertibilityEvidenceMismatch);
+            }
+            PendingTypeConvertibilityEvidence::Proven(TypeConvertibilityEvidence::Ground(_)) => {}
+            PendingTypeConvertibilityEvidence::Proven(TypeConvertibilityEvidence::Reflexive)
+                if pending.source != pending.destination =>
+            {
+                return Err(SolverError::PendingConvertibilityEvidenceMismatch);
+            }
+            PendingTypeConvertibilityEvidence::Proven(TypeConvertibilityEvidence::Reflexive) => {}
+            PendingTypeConvertibilityEvidence::Deferred(obligation)
+                if obligation.source() != pending.source
+                    || obligation.destination() != pending.destination =>
+            {
+                return Err(SolverError::PendingConvertibilityEvidenceMismatch);
+            }
+            PendingTypeConvertibilityEvidence::Deferred(_) => {}
+        }
+
+        match types.classify_type_convertibility(source, destination)? {
+            TypeConvertibilityClassification::Convertible(witness) => Ok(witness),
+            TypeConvertibilityClassification::Unrelated => {
+                Err(SolverError::ConvertibilityNotProvenAfterSolving)
+            }
+            TypeConvertibilityClassification::Poisoned => Err(SolverError::PoisonedTerm),
+        }
+    }
+
+    /// Validates a solved capability before releasing an ID-free draft.
+    pub(super) fn validate_solved_root(
+        &self,
+        solved: &SolvedInferenceRoot,
+    ) -> Result<(), SolverError> {
+        self.solved_world(solved).map(|_| ())
+    }
+
+    /// Validates that a draft was created by this exact solved root.
+    pub(super) fn validate_draft_owner(
+        &self,
+        solved: &SolvedInferenceRoot,
+        owner: InferenceDraftOwner,
+    ) -> Result<(), SolverError> {
+        self.validate_solved_capability(solved)?;
+        if owner.0 == solved.owner {
+            Ok(())
+        } else {
+            Err(SolverError::ForeignInferenceRoot)
+        }
+    }
+
+    /// Validates that a nested draft remains inside its original open root.
+    pub(super) fn validate_open_draft_owner(
+        &self,
+        active: &ActiveInferenceRoot,
+        owner: InferenceDraftOwner,
+    ) -> Result<(), SolverError> {
+        self.validate_active_capability(active)?;
+        if owner.0 == active.owner {
+            Ok(())
+        } else {
+            Err(SolverError::ForeignInferenceRoot)
+        }
     }
 
     /// Provides mutable access only while the matching root is open.
@@ -1628,11 +2116,29 @@ impl Solver {
         self.active_root.is_none() && self.suspended_roots.is_empty()
     }
 
+    #[cfg(test)]
+    pub(super) fn started_root_count(&self) -> usize {
+        self.started_root_count
+    }
+
     fn validate_semantic_owner(&self, types: &TypeStore) -> Result<(), SolverError> {
         if types.owns(self.semantic_owner) {
             Ok(())
         } else {
             Err(SolverError::ForeignSemanticProgram)
+        }
+    }
+
+    fn validate_active_inference_type(
+        &self,
+        active: &ActiveInferenceRoot,
+        type_term: InferenceTypeTerm,
+    ) -> Result<(), SolverError> {
+        self.validate_active_capability(active)?;
+        if type_term.owner == active.owner {
+            Ok(())
+        } else {
+            Err(SolverError::ForeignInferenceRoot)
         }
     }
 
@@ -1725,6 +2231,7 @@ pub(super) enum SolverError {
     InferenceRootCapabilityConsumed,
     InferenceRootNotOpen,
     InferenceRootNotSolved,
+    StaleInferenceRootSolveFailure,
     MalformedInferenceRootCapability,
     MalformedInferenceRootState,
     MalformedInferenceRootStack,
@@ -1832,6 +2339,9 @@ pub(super) enum SolverError {
     TypeValueIndeterminate {
         term: SolverTermID,
     },
+    ExpectedExistentialOccurrence {
+        term: SolverTermID,
+    },
     UnresolvedVariable {
         variable: ExistentialVariableID,
         origin: InferenceOrigin,
@@ -1843,6 +2353,9 @@ pub(super) enum SolverError {
     CompoundTermNotReified {
         term: SolverTermID,
     },
+    ConvertibilityNotProvenAfterSolving,
+    PendingConvertibilityEvidenceMismatch,
+    UnsolvedElaborationDraft,
     PoisonedTerm,
     WrongWorldTransactionParent,
     StaleWorldTransaction {
@@ -1880,6 +2393,9 @@ impl fmt::Display for SolverError {
             }
             Self::InferenceRootNotOpen => formatter.write_str("inference root is not open"),
             Self::InferenceRootNotSolved => formatter.write_str("inference root is not solved"),
+            Self::StaleInferenceRootSolveFailure => {
+                formatter.write_str("inference root changed after the recorded solve failure")
+            }
             Self::MalformedInferenceRootCapability => {
                 formatter.write_str("inference root capability does not name its root scope")
             }
@@ -1980,6 +2496,9 @@ impl fmt::Display for SolverError {
             Self::TypeValueIndeterminate { .. } => {
                 formatter.write_str("solver cannot yet determine whether the term denotes a type")
             }
+            Self::ExpectedExistentialOccurrence { .. } => {
+                formatter.write_str("solver term is not an existential occurrence")
+            }
             Self::UnresolvedVariable { .. } => {
                 formatter.write_str("solver term contains an unresolved existential")
             }
@@ -1988,6 +2507,13 @@ impl fmt::Display for SolverError {
             }
             Self::CompoundTermNotReified { .. } => {
                 formatter.write_str("compound solver term has not been reified")
+            }
+            Self::ConvertibilityNotProvenAfterSolving => formatter
+                .write_str("zonked inference endpoints do not have a convertibility witness"),
+            Self::PendingConvertibilityEvidenceMismatch => formatter
+                .write_str("pending convertibility evidence disagrees with its zonked endpoints"),
+            Self::UnsolvedElaborationDraft => {
+                formatter.write_str("an unsolved elaboration draft cannot enter durable HIR")
             }
             Self::PoisonedTerm => formatter.write_str("solver term is poisoned"),
             Self::WrongWorldTransactionParent => {
@@ -2257,12 +2783,16 @@ mod tests {
             .require_type_identity(&types, nested_variable, nested_endpoint, synthetic_origin())
             .unwrap();
         let before_failure = solver.open_world(&root).unwrap().clone();
+        let root_scope = root.scope;
+        let failure = solver
+            .solve_inference_root(&types, &mut root)
+            .expect_err("the outer unconstrained variable prevents root closure");
         assert!(matches!(
-            solver.solve_inference_root(&types, &mut root),
-            Err(SolverError::UnsolvedExistentials {
+            failure.error(),
+            SolverError::UnsolvedExistentials {
                 scope,
                 ..
-            }) if scope == root.scope
+            } if *scope == root_scope
         ));
         assert_eq!(solver.open_world(&root).unwrap(), &before_failure);
         assert!(!root.consumed);
@@ -2298,9 +2828,12 @@ mod tests {
                 open: true,
             });
         let malformed = solver.open_world(&root).unwrap().clone();
+        let failure = solver
+            .solve_inference_root(&types, &mut root)
+            .expect_err("orphan open scopes prevent root closure");
         assert!(matches!(
-            solver.solve_inference_root(&types, &mut root),
-            Err(SolverError::MalformedScopeActivity { .. })
+            failure.error(),
+            SolverError::MalformedScopeActivity { .. }
         ));
         assert_eq!(solver.open_world(&root).unwrap(), &malformed);
         assert!(!root.consumed);
@@ -2534,9 +3067,12 @@ mod tests {
         let mut solved = second_solver
             .solve_inference_root(&types, &mut second)
             .unwrap();
+        let repeated = second_solver
+            .solve_inference_root(&types, &mut second)
+            .expect_err("a consumed open capability cannot solve twice");
         assert!(matches!(
-            second_solver.solve_inference_root(&types, &mut second),
-            Err(SolverError::InferenceRootCapabilityConsumed)
+            repeated.error(),
+            SolverError::InferenceRootCapabilityConsumed
         ));
         let solved_snapshot = second_solver.solved_world(&solved).unwrap().clone();
         let open_phase_forgery = ActiveInferenceRoot {
@@ -2564,6 +3100,253 @@ mod tests {
             second_solver.finish_inference_root(&mut solved),
             Err(SolverError::InferenceRootCapabilityConsumed)
         );
+    }
+
+    #[test]
+    fn opaque_inference_values_cannot_cross_root_boundaries() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let mut outer = solver
+            .begin_inference_root(&types, None, InferenceRootBoundary::Synthetic)
+            .unwrap();
+        let outer_classifier = solver
+            .import_checked_type(&types, &outer, types.type_classifier())
+            .unwrap();
+        let outer_owner = solver.draft_owner(&outer).unwrap();
+        let outer_int = solver
+            .import_type_value(&types, &outer, types.int())
+            .unwrap();
+        let outer_int_type = solver.project_type(&types, &outer, outer_int).unwrap();
+
+        let mut inner = solver
+            .begin_inference_root(&types, Some(&outer), InferenceRootBoundary::Synthetic)
+            .unwrap();
+        let inner_snapshot = solver.open_world(&inner).unwrap().clone();
+        assert_eq!(
+            solver.introduce_existential(
+                &inner,
+                outer_classifier,
+                SolutionPreference::Least,
+                synthetic_origin(),
+            ),
+            Err(SolverError::ForeignInferenceRoot)
+        );
+        assert_eq!(
+            solver.validate_open_draft_owner(&inner, outer_owner),
+            Err(SolverError::ForeignInferenceRoot)
+        );
+        assert_eq!(
+            solver.zonk_type(
+                &types,
+                &SolvedInferenceRoot {
+                    owner: inner.owner,
+                    scope: inner.scope,
+                    consumed: false,
+                },
+                outer_int_type,
+            ),
+            Err(SolverError::ForeignInferenceRoot)
+        );
+        assert_eq!(solver.open_world(&inner).unwrap(), &inner_snapshot);
+
+        let mut solved_inner = solver.solve_inference_root(&types, &mut inner).unwrap();
+        solver.finish_inference_root(&mut solved_inner).unwrap();
+        let mut solved_outer = solver.solve_inference_root(&types, &mut outer).unwrap();
+        solver.finish_inference_root(&mut solved_outer).unwrap();
+
+        let mut next = solver
+            .begin_inference_root(&types, None, InferenceRootBoundary::Synthetic)
+            .unwrap();
+        let next_snapshot = solver.open_world(&next).unwrap().clone();
+        assert_eq!(
+            solver.introduce_existential(
+                &next,
+                outer_classifier,
+                SolutionPreference::Least,
+                synthetic_origin(),
+            ),
+            Err(SolverError::ForeignInferenceRoot)
+        );
+        assert_eq!(solver.open_world(&next).unwrap(), &next_snapshot);
+        solver.abandon_inference_root(&mut next).unwrap();
+    }
+
+    #[test]
+    fn zonking_requires_the_matching_solved_root_and_reifies_deferred_evidence() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let mut root = solver
+            .begin_inference_root(&types, None, InferenceRootBoundary::Synthetic)
+            .unwrap();
+        let classifier = solver
+            .import_checked_type(&types, &root, types.type_classifier())
+            .unwrap();
+        let question = solver
+            .introduce_existential(
+                &root,
+                classifier,
+                SolutionPreference::Least,
+                synthetic_origin(),
+            )
+            .unwrap();
+        let question_as_type = solver.project_type(&types, &root, question).unwrap();
+        let int = solver
+            .import_type_value(&types, &root, types.int())
+            .unwrap();
+        let pending = match solver
+            .enforce_type_convertibility(&types, &root, question, int, synthetic_origin())
+            .unwrap()
+        {
+            InferenceTypeConvertibility::Deferred(pending) => pending,
+            other => panic!("a flexible source should defer convertibility, got {other:?}"),
+        };
+        solver
+            .open_world_mut(&root)
+            .unwrap()
+            .enforce_type_identity(&types, question.0, int.0, synthetic_origin())
+            .unwrap();
+
+        let forged_open_phase = SolvedInferenceRoot {
+            owner: root.owner,
+            scope: root.scope,
+            consumed: false,
+        };
+        assert_eq!(
+            solver.zonk_term(&types, &forged_open_phase, question),
+            Err(SolverError::InferenceRootNotSolved)
+        );
+
+        let mut solved = solver.solve_inference_root(&types, &mut root).unwrap();
+        assert_eq!(
+            solver.zonk_term(&types, &solved, question).unwrap(),
+            types.int().as_compile_time_term()
+        );
+        assert_eq!(
+            solver.zonk_type(&types, &solved, question_as_type).unwrap(),
+            types.int()
+        );
+        let witness = solver
+            .zonk_type_convertibility(&types, &solved, &pending)
+            .unwrap();
+        assert_eq!(witness.source_type(), types.int());
+        assert_eq!(witness.destination_type(), types.int());
+
+        solver.finish_inference_root(&mut solved).unwrap();
+        assert_eq!(
+            solver.zonk_term(&types, &solved, question),
+            Err(SolverError::InferenceRootCapabilityConsumed)
+        );
+    }
+
+    #[test]
+    fn reflexive_pending_evidence_zonks_only_after_its_question_is_solved() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let mut root = solver
+            .begin_inference_root(&types, None, InferenceRootBoundary::Synthetic)
+            .unwrap();
+        let classifier = solver
+            .import_checked_type(&types, &root, types.type_classifier())
+            .unwrap();
+        let question = solver
+            .introduce_existential(
+                &root,
+                classifier,
+                SolutionPreference::Least,
+                synthetic_origin(),
+            )
+            .unwrap();
+        let reflexive = match solver
+            .enforce_type_convertibility(&types, &root, question, question, synthetic_origin())
+            .unwrap()
+        {
+            InferenceTypeConvertibility::Proven(pending) => pending,
+            other => panic!("the same flexible term should be reflexive, got {other:?}"),
+        };
+        let int = solver
+            .import_type_value(&types, &root, types.int())
+            .unwrap();
+        assert!(matches!(
+            solver
+                .enforce_type_convertibility(&types, &root, question, int, synthetic_origin())
+                .unwrap(),
+            InferenceTypeConvertibility::Deferred(_)
+        ));
+        solver
+            .open_world_mut(&root)
+            .unwrap()
+            .enforce_type_identity(&types, question.0, int.0, synthetic_origin())
+            .unwrap();
+
+        let mut solved = solver.solve_inference_root(&types, &mut root).unwrap();
+        let witness = solver
+            .zonk_type_convertibility(&types, &solved, &reflexive)
+            .unwrap();
+        assert_eq!(witness.source_type(), types.int());
+        assert_eq!(witness.destination_type(), types.int());
+        solver.finish_inference_root(&mut solved).unwrap();
+    }
+
+    #[test]
+    fn failed_root_closure_is_revision_bound_and_restores_the_exact_parent() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let mut outer = solver
+            .begin_inference_root(&types, None, InferenceRootBoundary::Synthetic)
+            .unwrap();
+        let outer_snapshot = solver.open_world(&outer).unwrap().clone();
+        let mut inner = solver
+            .begin_inference_root(&types, Some(&outer), InferenceRootBoundary::Synthetic)
+            .unwrap();
+        let classifier = solver
+            .import_checked_type(&types, &inner, types.type_classifier())
+            .unwrap();
+        solver
+            .introduce_existential(
+                &inner,
+                classifier,
+                SolutionPreference::Least,
+                synthetic_origin(),
+            )
+            .unwrap();
+        let first_diagnostic = diagnostic("before failed solve");
+        solver
+            .emit_diagnostic(&inner, first_diagnostic.clone())
+            .unwrap();
+        let stale_failure = solver
+            .solve_inference_root(&types, &mut inner)
+            .expect_err("the unconstrained question cannot cross the root boundary");
+
+        let second_diagnostic = diagnostic("after failed solve");
+        solver
+            .emit_diagnostic(&inner, second_diagnostic.clone())
+            .unwrap();
+        let before_stale_close = solver.open_world(&inner).unwrap().clone();
+        assert_eq!(
+            solver.close_failed_inference_root(&mut inner, stale_failure),
+            Err(SolverError::StaleInferenceRootSolveFailure)
+        );
+        assert_eq!(solver.open_world(&inner).unwrap(), &before_stale_close);
+        assert!(!inner.consumed);
+
+        let current_failure = solver
+            .solve_inference_root(&types, &mut inner)
+            .expect_err("the same question remains unconstrained");
+        let failed = solver
+            .close_failed_inference_root(&mut inner, current_failure)
+            .unwrap();
+        let (diagnostics, reason) = failed.into_parts();
+        assert_eq!(diagnostics, vec![first_diagnostic, second_diagnostic]);
+        assert!(matches!(
+            reason,
+            InferenceRootClosureReason::Unsolved { ref origins }
+                if origins.as_ref() == [synthetic_origin()]
+        ));
+        assert_eq!(solver.open_world(&outer).unwrap(), &outer_snapshot);
+
+        let mut solved_outer = solver.solve_inference_root(&types, &mut outer).unwrap();
+        solver.finish_inference_root(&mut solved_outer).unwrap();
+        assert!(solver.is_quiescent());
     }
 
     #[test]

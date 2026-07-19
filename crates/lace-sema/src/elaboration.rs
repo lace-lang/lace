@@ -3,28 +3,102 @@
 //! Expression syntax does not always contain enough information to select one
 //! semantic type.  Integer and string literals, for example, depend on an
 //! expected type when one is available and otherwise use language-defined
-//! defaults.  This module makes that intermediate state explicit:
+//! defaults. This module makes both contextual completion and the inference
+//! island's ownership boundary explicit:
 //!
 //! ```text
-//! syntax -> prechecked (checked or deferred) -> checked HIR
+//! syntax
+//!   -> prechecked (already checked or contextually deferred)
+//!   -> checked-expression draft owned by one inference root
+//!        -> solve root -> zonk with solved capability -> checked HIR
+//!        -> unsolved root -> close with diagnostic -> no HIR
 //! ```
 //!
-//! A [`PrecheckedExpression`] may already contain checked HIR, but deferred
-//! syntax cannot enter HIR until either coercion supplies an expected type or
-//! synthesis selects an unambiguous type.  Keeping those operations as the
-//! only completion boundary prevents later lowering stages from encountering
-//! partially checked terms.
+//! A [`PrecheckedExpression`] may already contain durable checked HIR, while a
+//! deferred case cannot do so until coercion supplies an expected type or
+//! synthesis selects an unambiguous type. Both paths still produce a private
+//! [`CheckedExpressionDraft`] tied to the active root. Only that root's solved
+//! capability can release the draft into an enclosing statement. If a required
+//! question remains unsolved, closing the failed root discards the draft and
+//! reports the source problem instead. Later lowering stages therefore see
+//! neither partially checked syntax nor solver-owned identities.
 
 use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_source::Span;
 use lace_syntax::ExpressionSyntax;
 
 use super::{
-    solver::{RelationEnforcement, TypeConvertibilityEvidence},
+    solver::{
+        ActiveInferenceRoot, InferenceDraftOwner, InferenceOrigin, InferenceTerm,
+        RelationEnforcement, SolutionPreference, SolvedInferenceRoot, SolverError,
+        TypeConvertibilityEvidence,
+    },
     BuiltinType, CheckedTypeTerm, FunctionBodyEnvironment, HIRCoercionExpression,
     HIRErrorExpression, HIRExpression, HIRIntegerLiteralExpression, SemanticChecker,
     TypeConvertibilityWitness,
 };
+
+/// Checked expression meaning retained until its inference island is solved.
+///
+/// The enclosed HIR is already free of solver handles, but it is not released
+/// to a statement, body, or semantic fact until [`Self::zonk`] validates the
+/// solved-root capability. This small draft boundary prevents future
+/// solver-dependent expression cases from adding an early HIR escape hatch.
+pub(super) enum CheckedExpressionDraft {
+    Durable {
+        owner: InferenceDraftOwner,
+        expression: HIRExpression,
+    },
+    UnresolvedEmptyArray {
+        owner: InferenceDraftOwner,
+        span: Span,
+        element_type_question: InferenceTerm,
+    },
+}
+
+impl CheckedExpressionDraft {
+    pub(super) fn durable(owner: InferenceDraftOwner, expression: HIRExpression) -> Self {
+        Self::Durable { owner, expression }
+    }
+
+    /// Embeds one checked child in a larger draft without crossing an island.
+    pub(super) fn into_subexpression(
+        self,
+        checker: &SemanticChecker<'_>,
+        active: &ActiveInferenceRoot,
+    ) -> HIRExpression {
+        let Self::Durable { owner, expression } = self else {
+            unreachable!("an expected argument type completes every supported expression draft")
+        };
+        checker
+            .solver
+            .validate_open_draft_owner(active, owner)
+            .expect("a nested expression draft belongs to the surrounding statement root");
+        expression
+    }
+
+    /// Releases durable HIR only while the owning solved root remains alive.
+    pub(super) fn zonk(
+        self,
+        checker: &SemanticChecker<'_>,
+        solved: &SolvedInferenceRoot,
+    ) -> Result<HIRExpression, SolverError> {
+        let (owner, expression) = match self {
+            Self::Durable { owner, expression } => (owner, expression),
+            Self::UnresolvedEmptyArray {
+                owner,
+                span,
+                element_type_question,
+            } => {
+                checker.solver.validate_draft_owner(solved, owner)?;
+                let _ = (span, element_type_question);
+                return Err(SolverError::UnsolvedElaborationDraft);
+            }
+        };
+        checker.solver.validate_draft_owner(solved, owner)?;
+        Ok(expression)
+    }
+}
 
 /// The result of bottom-up expression checking before context is imposed.
 ///
@@ -56,7 +130,10 @@ impl PrecheckedExpression {
 /// value, so error recovery never masquerades as a third elaboration state.
 pub(super) enum DeferredExpression {
     /// An empty array literal waiting for an expected element type.
-    EmptyArray { span: Span },
+    EmptyArray {
+        span: Span,
+        element_type_question: InferenceTerm,
+    },
     /// An integer literal waiting for a contextual integer type or defaulting
     /// to Lace's platform integer type during synthesis.
     Integer { span: Span, text: String },
@@ -75,9 +152,9 @@ impl DeferredExpression {
     /// Returns the source span of the deferred syntax.
     fn span(&self) -> Span {
         match self {
-            Self::EmptyArray { span } | Self::Integer { span, .. } | Self::String { span, .. } => {
-                *span
-            }
+            Self::EmptyArray { span, .. }
+            | Self::Integer { span, .. }
+            | Self::String { span, .. } => *span,
         }
     }
 }
@@ -90,25 +167,41 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// adapts expression types without passing through coercion.
     pub(super) fn fully_check_expression(
         &mut self,
+        inference_root: &ActiveInferenceRoot,
         expression: &ExpressionSyntax,
         expected_type: CheckedTypeTerm,
         environment: &FunctionBodyEnvironment<'_>,
-    ) -> HIRExpression {
-        let expression = self.precheck_expression(expression, environment);
+    ) -> CheckedExpressionDraft {
+        let expression = self.precheck_expression(inference_root, expression, environment);
 
-        self.coerce_expression(expression, expected_type)
+        self.coerce_expression(inference_root, expression, expected_type)
     }
 
     /// Performs context-independent work and preserves contextual syntax.
     pub(super) fn precheck_expression(
         &mut self,
+        inference_root: &ActiveInferenceRoot,
         expression: &ExpressionSyntax,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
         match expression {
             ExpressionSyntax::EmptyArrayLiteral(expression) => {
+                let classifier = self
+                    .solver
+                    .import_checked_type(&self.types, inference_root, self.types.type_classifier())
+                    .expect("the Type classifier belongs to this semantic program");
+                let element_type_question = self
+                    .solver
+                    .introduce_existential(
+                        inference_root,
+                        classifier,
+                        SolutionPreference::Least,
+                        InferenceOrigin::empty_array_element(expression.span()),
+                    )
+                    .expect("an empty-array element question belongs to the active statement");
                 PrecheckedExpression::Deferred(DeferredExpression::EmptyArray {
                     span: expression.span(),
+                    element_type_question,
                 })
             }
             ExpressionSyntax::IntegerLiteral(expression) => {
@@ -124,34 +217,40 @@ impl<'syntax> SemanticChecker<'syntax> {
                 })
             }
             ExpressionSyntax::Identifier(expression) => {
-                self.precheck_identifier_expression(expression, environment)
+                self.precheck_identifier_expression(inference_root, expression, environment)
             }
             ExpressionSyntax::Call(expression) => {
-                self.precheck_call_expression(expression, environment)
+                self.precheck_call_expression(inference_root, expression, environment)
             }
             ExpressionSyntax::GenericApplication(_) | ExpressionSyntax::MemberAccess(_) => {
-                self.emit_diagnostic(Diagnostic::new(
-                    Severity::Error,
-                    "this postfix expression form is not implemented yet",
-                    Label::new(
-                        expression.span(),
-                        "the parser preserves this expression, but semantic checking is not available yet",
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "this postfix expression form is not implemented yet",
+                        Label::new(
+                            expression.span(),
+                            "the parser preserves this expression, but semantic checking is not available yet",
+                        ),
                     ),
-                ));
+                );
                 PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
                     expression.span(),
                     self.types.error(),
                 )))
             }
             ExpressionSyntax::InfixOperatorSequence(_) => {
-                self.emit_diagnostic(Diagnostic::new(
-                    Severity::Error,
-                    "runtime operator expressions are not implemented yet",
-                    Label::new(
-                        expression.span(),
-                        "the prototype resolves `+` only while checking compile-time generic arguments",
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "runtime operator expressions are not implemented yet",
+                        Label::new(
+                            expression.span(),
+                            "the prototype resolves `+` only while checking compile-time generic arguments",
+                        ),
                     ),
-                ));
+                );
                 PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
                     expression.span(),
                     self.types.error(),
@@ -169,14 +268,31 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// adding adaptation to callers.
     pub(super) fn coerce_expression(
         &mut self,
+        inference_root: &ActiveInferenceRoot,
         expression: PrecheckedExpression,
         expected_type: CheckedTypeTerm,
-    ) -> HIRExpression {
+    ) -> CheckedExpressionDraft {
+        let owner = self
+            .solver
+            .draft_owner(inference_root)
+            .expect("coercion occurs inside the active inference root");
         if expected_type.contains_error() {
-            return HIRExpression::Error(HIRErrorExpression::new(
-                expression.span(),
-                self.types.error(),
-            ));
+            if let PrecheckedExpression::Deferred(DeferredExpression::EmptyArray {
+                element_type_question,
+                ..
+            }) = &expression
+            {
+                self.solver
+                    .poison_existential(inference_root, *element_type_question)
+                    .expect("error-context recovery discharges the empty-array question");
+            }
+            return CheckedExpressionDraft::durable(
+                owner,
+                HIRExpression::Error(HIRErrorExpression::new(
+                    expression.span(),
+                    self.types.error(),
+                )),
+            );
         }
 
         match expression {
@@ -185,59 +301,89 @@ impl<'syntax> SemanticChecker<'syntax> {
                 // type.  The operation that created the node already owns its
                 // diagnostic; contextual completion changes only the recovery
                 // type and must not manufacture a mismatch cascade.
-                HIRExpression::Error(HIRErrorExpression::new(expression.span(), expected_type))
+                CheckedExpressionDraft::durable(
+                    owner,
+                    HIRExpression::Error(HIRErrorExpression::new(expression.span(), expected_type)),
+                )
             }
             PrecheckedExpression::Checked(expression) => {
-                self.coerce_checked_expression(expression, expected_type)
+                self.coerce_checked_expression(inference_root, expression, expected_type)
             }
-            PrecheckedExpression::Deferred(DeferredExpression::EmptyArray { span }) => {
-                self.emit_diagnostic(Diagnostic::new(
-                    Severity::Error,
-                    format!(
-                        "cannot check an empty array literal against `{}` yet",
-                        format_diagnostic_display(&self.types.display(expected_type))
+            PrecheckedExpression::Deferred(DeferredExpression::EmptyArray {
+                span,
+                element_type_question,
+            }) => {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!(
+                            "cannot check an empty array literal against `{}` yet",
+                            format_diagnostic_display(&self.types.display(expected_type))
+                        ),
+                        Label::new(
+                            span,
+                            "contextual empty-array elaboration is not implemented yet",
+                        ),
                     ),
-                    Label::new(
-                        span,
-                        "contextual empty-array elaboration is not implemented yet",
-                    ),
-                ));
+                );
+                self.solver
+                    .poison_existential(inference_root, element_type_question)
+                    .expect("the contextual empty-array question belongs to this statement");
 
-                HIRExpression::Error(HIRErrorExpression::new(span, expected_type))
+                CheckedExpressionDraft::durable(
+                    owner,
+                    HIRExpression::Error(HIRErrorExpression::new(span, expected_type)),
+                )
             }
             PrecheckedExpression::Deferred(DeferredExpression::Integer { span, text })
                 if self.types.is_builtin(expected_type, BuiltinType::Int)
                     || self.types.is_builtin(expected_type, BuiltinType::Int32) =>
             {
-                HIRExpression::IntegerLiteral(HIRIntegerLiteralExpression {
-                    span,
-                    text,
-                    checked_type: expected_type,
-                })
+                CheckedExpressionDraft::durable(
+                    owner,
+                    HIRExpression::IntegerLiteral(HIRIntegerLiteralExpression {
+                        span,
+                        text,
+                        checked_type: expected_type,
+                    }),
+                )
             }
             PrecheckedExpression::Deferred(DeferredExpression::Integer { span, .. }) => {
-                self.emit_diagnostic(Diagnostic::new(
-                    Severity::Error,
-                    format!(
-                        "expected `{}`, found integer literal",
-                        format_diagnostic_display(&self.types.display(expected_type))
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!(
+                            "expected `{}`, found integer literal",
+                            format_diagnostic_display(&self.types.display(expected_type))
+                        ),
+                        Label::new(span, "expression has the wrong type"),
                     ),
-                    Label::new(span, "expression has the wrong type"),
-                ));
+                );
 
-                HIRExpression::Error(HIRErrorExpression::new(span, expected_type))
+                CheckedExpressionDraft::durable(
+                    owner,
+                    HIRExpression::Error(HIRErrorExpression::new(span, expected_type)),
+                )
             }
             PrecheckedExpression::Deferred(DeferredExpression::String { span, .. }) => {
-                self.emit_diagnostic(Diagnostic::new(
-                    Severity::Error,
-                    format!(
-                        "expected `{}`, found string literal",
-                        format_diagnostic_display(&self.types.display(expected_type))
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!(
+                            "expected `{}`, found string literal",
+                            format_diagnostic_display(&self.types.display(expected_type))
+                        ),
+                        Label::new(span, "expression has the wrong type"),
                     ),
-                    Label::new(span, "expression has the wrong type"),
-                ));
+                );
 
-                HIRExpression::Error(HIRErrorExpression::new(span, expected_type))
+                CheckedExpressionDraft::durable(
+                    owner,
+                    HIRExpression::Error(HIRErrorExpression::new(span, expected_type)),
+                )
             }
         }
     }
@@ -248,14 +394,23 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// durable proof becomes explicit HIR evidence; refuted or indeterminate
     /// types produce the source mismatch; poison retains recovery without
     /// duplicating the diagnostic that introduced it. Deferred evidence cannot
-    /// enter HIR and is reserved for later inference-island integration.
+    /// enter HIR and is reserved for flexible expression types that will use
+    /// the root's post-solve zonking handoff.
     fn coerce_checked_expression(
         &mut self,
+        inference_root: &ActiveInferenceRoot,
         expression: HIRExpression,
         expected_type: CheckedTypeTerm,
-    ) -> HIRExpression {
+    ) -> CheckedExpressionDraft {
+        let owner = self
+            .solver
+            .draft_owner(inference_root)
+            .expect("checked coercion occurs inside the active inference root");
         if expression.checked_type().contains_error() {
-            return HIRExpression::Error(HIRErrorExpression::new(expression.span(), expected_type));
+            return CheckedExpressionDraft::durable(
+                owner,
+                HIRExpression::Error(HIRErrorExpression::new(expression.span(), expected_type)),
+            );
         }
 
         let source_type = expression.checked_type();
@@ -266,27 +421,37 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         match enforcement {
             RelationEnforcement::Proven(TypeConvertibilityEvidence::Ground(witness)) => {
-                apply_type_convertibility_witness(expression, witness)
+                CheckedExpressionDraft::durable(
+                    owner,
+                    apply_type_convertibility_witness(expression, witness),
+                )
             }
             RelationEnforcement::Proven(TypeConvertibilityEvidence::Reflexive) => {
                 unreachable!("checked ground convertibility must produce durable evidence")
             }
             RelationEnforcement::Refuted | RelationEnforcement::Indeterminate => {
-                self.emit_diagnostic(Diagnostic::new(
-                    Severity::Error,
-                    format!(
-                        "expected `{}`, found `{}`",
-                        format_diagnostic_display(&self.types.display(expected_type)),
-                        format_diagnostic_display(&self.types.display(source_type))
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!(
+                            "expected `{}`, found `{}`",
+                            format_diagnostic_display(&self.types.display(expected_type)),
+                            format_diagnostic_display(&self.types.display(source_type))
+                        ),
+                        Label::new(expression.span(), "expression has the wrong type"),
                     ),
-                    Label::new(expression.span(), "expression has the wrong type"),
-                ));
+                );
 
-                HIRExpression::Error(HIRErrorExpression::new(expression.span(), expected_type))
+                CheckedExpressionDraft::durable(
+                    owner,
+                    HIRExpression::Error(HIRErrorExpression::new(expression.span(), expected_type)),
+                )
             }
-            RelationEnforcement::Poisoned => {
-                HIRExpression::Error(HIRErrorExpression::new(expression.span(), expected_type))
-            }
+            RelationEnforcement::Poisoned => CheckedExpressionDraft::durable(
+                owner,
+                HIRExpression::Error(HIRErrorExpression::new(expression.span(), expected_type)),
+            ),
             RelationEnforcement::Deferred(_) => {
                 unreachable!("checked ground coercion cannot defer a solver obligation")
             }
@@ -301,44 +466,51 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// checked error recovery.
     pub(super) fn synthesize_expression(
         &mut self,
+        inference_root: &ActiveInferenceRoot,
         expression: PrecheckedExpression,
-    ) -> HIRExpression {
+    ) -> CheckedExpressionDraft {
+        let owner = self
+            .solver
+            .draft_owner(inference_root)
+            .expect("synthesis occurs inside the active inference root");
         match expression {
-            PrecheckedExpression::Checked(expression) => expression,
-            PrecheckedExpression::Deferred(DeferredExpression::EmptyArray { span }) => {
-                self.emit_diagnostic(
-                    Diagnostic::new(
-                        Severity::Error,
-                        "cannot infer the element type of an empty array literal",
-                        Label::new(
-                            span,
-                            "empty array literal has no elements from which to infer a type",
-                        ),
-                    )
-                    .with_note(
-                        "add a type annotation that provides the array element type, such as `let _: Array<_, Int> = []`",
-                    ),
-                );
-
-                HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()))
+            PrecheckedExpression::Checked(expression) => {
+                CheckedExpressionDraft::durable(owner, expression)
             }
+            PrecheckedExpression::Deferred(DeferredExpression::EmptyArray {
+                span,
+                element_type_question,
+            }) => CheckedExpressionDraft::UnresolvedEmptyArray {
+                owner,
+                span,
+                element_type_question,
+            },
             PrecheckedExpression::Deferred(DeferredExpression::Integer { span, text }) => {
-                HIRExpression::IntegerLiteral(HIRIntegerLiteralExpression {
-                    span,
-                    text,
-                    checked_type: self.types.int(),
-                })
+                CheckedExpressionDraft::durable(
+                    owner,
+                    HIRExpression::IntegerLiteral(HIRIntegerLiteralExpression {
+                        span,
+                        text,
+                        checked_type: self.types.int(),
+                    }),
+                )
             }
             PrecheckedExpression::Deferred(DeferredExpression::String { span, .. }) => {
-                self.emit_diagnostic(Diagnostic::new(
-                    Severity::Error,
-                    "cannot synthesize the default type of this string literal yet",
-                    Label::new(
-                        span,
-                        "the prototype bootstrap does not define the `String` type",
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "cannot synthesize the default type of this string literal yet",
+                        Label::new(
+                            span,
+                            "the prototype bootstrap does not define the `String` type",
+                        ),
                     ),
-                ));
-                HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()))
+                );
+                CheckedExpressionDraft::durable(
+                    owner,
+                    HIRExpression::Error(HIRErrorExpression::new(span, self.types.error())),
+                )
             }
         }
     }
@@ -393,6 +565,37 @@ mod tests {
         check_module(&module).expect("test source should check")
     }
 
+    fn begin_test_root(checker: &mut SemanticChecker<'_>) -> ActiveInferenceRoot {
+        checker
+            .solver
+            .begin_inference_root(
+                &checker.types,
+                None,
+                crate::solver::InferenceRootBoundary::Synthetic,
+            )
+            .expect("the test expression begins a synthetic root")
+    }
+
+    fn finish_test_expression(
+        checker: &mut SemanticChecker<'_>,
+        mut root: ActiveInferenceRoot,
+        draft: CheckedExpressionDraft,
+    ) -> HIRExpression {
+        let mut solved = checker
+            .solver
+            .solve_inference_root(&checker.types, &mut root)
+            .expect("the test expression root solves");
+        let expression = draft
+            .zonk(checker, &solved)
+            .expect("the test draft zonks to durable HIR");
+        let diagnostics = checker
+            .solver
+            .finish_inference_root(&mut solved)
+            .expect("the test expression root finishes");
+        checker.route_inference_diagnostics(diagnostics);
+        expression
+    }
+
     #[test]
     fn integer_synthesis_uses_the_documented_default_type() {
         let mut checker = SemanticChecker::new(&[], &[]);
@@ -401,9 +604,11 @@ mod tests {
             span,
             text: "42".to_owned(),
         });
+        let root = begin_test_root(&mut checker);
+        let draft = checker.synthesize_expression(&root, expression);
+        let expression = finish_test_expression(&mut checker, root, draft);
 
-        let HIRExpression::IntegerLiteral(expression) = checker.synthesize_expression(expression)
-        else {
+        let HIRExpression::IntegerLiteral(expression) = expression else {
             panic!("integer synthesis should produce checked literal HIR");
         };
 
@@ -422,8 +627,10 @@ mod tests {
             checked_type: checker.types.int(),
         });
 
-        let synthesized =
-            checker.synthesize_expression(PrecheckedExpression::Checked(checked.clone()));
+        let root = begin_test_root(&mut checker);
+        let draft =
+            checker.synthesize_expression(&root, PrecheckedExpression::Checked(checked.clone()));
+        let synthesized = finish_test_expression(&mut checker, root, draft);
 
         assert_eq!(synthesized, checked);
         assert!(checker.diagnostics.is_empty());
@@ -435,10 +642,15 @@ mod tests {
         let span = test_span("missing");
         let poisoned = HIRExpression::Error(HIRErrorExpression::new(span, checker.types.error()));
         let expected_type = checker.types.int32();
+        let root = begin_test_root(&mut checker);
+        let draft = checker.coerce_expression(
+            &root,
+            PrecheckedExpression::Checked(poisoned),
+            expected_type,
+        );
+        let recovered = finish_test_expression(&mut checker, root, draft);
 
-        let HIRExpression::Error(recovered) =
-            checker.coerce_expression(PrecheckedExpression::Checked(poisoned), expected_type)
-        else {
+        let HIRExpression::Error(recovered) = recovered else {
             panic!("poisoned HIR should remain checked error recovery");
         };
 
