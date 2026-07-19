@@ -289,18 +289,25 @@ fn compile_lir_writes_output_path() {
 }
 
 #[test]
-fn compile_llvm_ir_reports_the_generic_backend_boundary() {
+fn compile_llvm_ir_monomorphizes_a_reachable_generic_call() {
     let path = temporary_path("lace");
-    fs::write(&path, "func identity<T>(value: T) -> T { return value }\n").unwrap();
+    fs::write(
+        &path,
+        "func identity<T>(value: T) -> T { return value }\n\
+         func main() -> Int32 { return identity<Int32>(7) }\n",
+    )
+    .unwrap();
 
     lace()
         .args(["compile", path.to_str().unwrap(), "--emit", "llvm-ir"])
         .assert()
-        .failure()
-        .stdout("")
-        .stderr(predicate::str::contains(
-            "LLVM code generator cannot lower generic LIR templates before monomorphization",
-        ));
+        .success()
+        .stdout(
+            predicate::str::contains("define i32 @main()").and(predicate::str::contains(
+                "call i32 @identity.__lace_specialization_",
+            )),
+        )
+        .stderr("");
 
     fs::remove_file(path).unwrap();
 }

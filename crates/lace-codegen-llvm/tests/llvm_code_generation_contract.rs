@@ -1,269 +1,280 @@
 // # LLVM Code Generation Contract Tests
 //
-// These tests exercise the crate as a backend client sees it: one program-owned
-// LIR graph goes in, one target-artifact request goes in, and either the
-// requested artifact or a classified code-generation error comes out. The
-// assertions use public artifacts and error kinds instead of private lowering
-// structure.
+// These tests exercise the public backend boundary with sealed monomorphic LIR.
+// Each source fixture passes through checking, generic LIR, and explicit
+// monomorphization before LLVM can observe it. Backend tests therefore contain
+// only positive runtime contracts; unsupported generic states are diagnosed by
+// the earlier monomorphizer and cannot be supplied to this API.
 
-// ## Dependencies
-//
-// Tests depend on the public LLVM code-generation API. They parse and lower a
-// tiny Lace program so the backend receives ordinary public LIR.
+use std::collections::HashSet;
 
 use lace_codegen_llvm::{
-    generate_target_artifact_with_llvm, LLVMCodeGenerationError, LLVMCodeGenerationErrorKind,
-    Target, TargetArtifact, TargetArtifactFormat,
+    generate_target_artifact_with_llvm, LLVMCodeGenerationError, Target, TargetArtifact,
+    TargetArtifactFormat,
+};
+use lace_ir::{
+    MonomorphicLIRCallable, MonomorphicLIRFunction, MonomorphicLIRInstructionKind,
+    MonomorphicLIRProgram,
 };
 
 #[test]
-fn generates_textual_llvm_ir_for_a_returning_function() {
-    let program = lowered_program("func main() -> Int32\n{\n    return 0\n}\n");
-
-    let artifact = generate_target_artifact_with_llvm(
-        &program,
-        Target::Host,
-        TargetArtifactFormat::TextualLLVMIR,
-    )
-    .expect("function should generate LLVM IR");
-
-    let TargetArtifact::TextualLLVMIR(llvm_ir) = artifact else {
-        panic!("LLVM IR request should return textual LLVM IR");
-    };
+fn generates_textual_llvm_ir_and_host_object_for_a_linkable_main() {
+    let program = monomorphic_program("func main() -> Int32 { return 0 }\n");
+    let llvm_ir = generate_llvm_ir(&program).expect("main should generate textual LLVM IR");
+    let object = generate_object(&program).expect("main should generate a host object");
 
     assert!(llvm_ir.contains("define i32 @main()"));
     assert!(llvm_ir.contains("ret i32 0"));
+    assert!(!object.is_empty());
 }
 
 #[test]
-fn generates_host_object_code_for_a_returning_function() {
-    let program = lowered_program("func main() -> Int32\n{\n    return 0\n}\n");
+fn returned_parameters_are_seeded_for_textual_and_object_emission() {
+    let program = monomorphic_program("func forward(value: Int32) -> Int32 { return value }\n");
+    let llvm_ir = generate_llvm_ir(&program).expect("a returned parameter should generate");
+    let object = generate_object(&program).expect("a returned parameter should form an object");
 
-    let artifact = generate_target_artifact_with_llvm(
-        &program,
-        Target::Host,
-        TargetArtifactFormat::ObjectCode,
-    )
-    .expect("function should generate host object code");
-
-    let TargetArtifact::ObjectCode(object_code) = artifact else {
-        panic!("host object request should return object code bytes");
-    };
-
-    assert!(!object_code.is_empty());
+    assert!(llvm_ir.contains("define i32 @forward(i32 %value)"));
+    assert!(llvm_ir.contains("ret i32 %value"));
+    assert!(!object.is_empty());
 }
 
 #[test]
-fn textual_llvm_ir_preserves_lowered_function_parameters() {
-    let program = lowered_program("func ignored(value: Int32) -> Int32\n{\n    return 0\n}\n");
+fn forward_calls_use_predeclared_exact_targets_in_textual_and_object_emission() {
+    let program = monomorphic_program(
+        "func caller(value: Int32) -> Int32 { return later(value) }\n\
+         func later(value: Int32) -> Int32 { return value }\n",
+    );
+    let caller = only_function_named(&program, "caller");
+    let later = only_function_named(&program, "later");
+    assert_eq!(only_called_function(&program, caller).id(), later.id());
 
-    let llvm_ir = generate_llvm_ir(&program).expect("parameterized function should generate");
-
-    assert!(llvm_ir.contains("define i32 @ignored(i32 %value)"));
-    assert!(llvm_ir.contains("ret i32 0"));
+    let llvm_ir = generate_llvm_ir(&program).expect("a forward call should generate");
+    let object = generate_object(&program).expect("a forward call should form an object");
+    assert!(llvm_ir.contains(&format!("call i32 @{}(i32 %value)", later.linkage_name())));
+    assert!(llvm_ir.contains(&format!("define i32 @{}(i32 %value)", later.linkage_name())));
+    assert!(!object.is_empty());
 }
 
 #[test]
-fn code_generation_uses_distinct_linkage_names_from_one_program_owner() {
-    let program = lowered_program(
-        "func select() -> Int32 { return 0 }\n\
-         func select(value: Int32) -> Int32 { return 1 }\n",
+fn mutual_recursion_uses_the_complete_predeclared_function_graph() {
+    let program = monomorphic_program(
+        "func first(value: Int32) -> Int32 { return second(value) }\n\
+         func second(value: Int32) -> Int32 { return first(value) }\n",
     );
-    let [first, second] = program.functions() else {
-        panic!("the overload set should lower to two program-owned functions")
-    };
+    let first = only_function_named(&program, "first");
+    let second = only_function_named(&program, "second");
+    assert_eq!(only_called_function(&program, first).id(), second.id());
+    assert_eq!(only_called_function(&program, second).id(), first.id());
 
-    assert_eq!(
-        function_name(&program, first),
-        function_name(&program, second)
-    );
-    assert_ne!(first.linkage_stem(), second.linkage_stem());
-
-    let llvm_ir = generate_llvm_ir(&program)
-        .expect("same-spelled definitions should generate through distinct linkage names");
-    assert!(
-        llvm_ir.contains(&format!("define i32 @{}()", first.linkage_stem())),
-        "the first function should use its LIR linkage identity"
-    );
-    assert!(
-        llvm_ir.contains(&format!(
-            "define i32 @{}(i32 %value)",
-            second.linkage_stem()
-        )),
-        "the second function should use its distinct LIR linkage identity"
-    );
+    let llvm_ir = generate_llvm_ir(&program).expect("mutual recursion should generate");
+    let object = generate_object(&program).expect("mutual recursion should form an object");
+    assert!(llvm_ir.contains(&format!("call i32 @{}(i32 %value)", second.linkage_name())));
+    assert!(llvm_ir.contains(&format!("call i32 @{}(i32 %value)", first.linkage_name())));
+    assert!(!object.is_empty());
 }
 
 #[test]
-fn unencodable_int32_literals_are_code_generation_capability_errors() {
-    let program = lowered_program("func main() -> Int32\n{\n    return 2147483648\n}\n");
+fn same_key_generic_recursion_calls_its_one_concrete_instance() {
+    let program = monomorphic_program(
+        "func loop<T>(value: T) -> T { return loop<T>(value) }\n\
+         func caller(value: Int32) -> Int32 { return loop<Int32>(value) }\n",
+    );
+    let loop_ = only_function_named(&program, "loop");
+    assert_eq!(only_called_function(&program, loop_).id(), loop_.id());
 
-    let error = generate_llvm_ir(&program).expect_err("literal should exceed Int32 range");
-
-    assert_eq!(
-        error.kind(),
-        LLVMCodeGenerationErrorKind::UnsupportedCodeGenerationCapability
-    );
-    assert_eq!(error.diagnostics().len(), 1);
-    assert_eq!(
-        error.diagnostics()[0].message(),
-        "LLVM code generator cannot encode integer literal `2147483648` as i32"
-    );
-    assert_eq!(
-        error.diagnostics()[0].primary().message(),
-        "LIR integer constant is not a signed Int32 value"
-    );
+    let llvm_ir = generate_llvm_ir(&program).expect("same-key recursion should generate");
+    let object = generate_object(&program).expect("same-key recursion should form an object");
+    assert!(llvm_ir.contains(&format!("call i32 @{}(i32 %value)", loop_.linkage_name())));
+    assert!(!object.is_empty());
 }
 
 #[test]
-fn direct_calls_are_structured_capability_errors_until_monomorphic_lowering() {
-    let program = lowered_program(
-        "func caller() -> Int32 { return target() }\n\
-         func target() -> Int32 { return 0 }\n",
+fn distinct_type_and_value_specializations_keep_exact_stable_linkage() {
+    const SOURCE: &str = "func tag<T>() -> Int32 { return 1 }\n\
+         func from_i32() -> Int32 { return tag<Int32>() }\n\
+         func from_int() -> Int32 { return tag<Int>() }\n\
+         func value<N: Int32>() -> Int32 { return N }\n\
+         func three() -> Int32 { return value<3>() }\n\
+         func four() -> Int32 { return value<4>() }\n\
+         func main() -> Int32 { return value<3>() }\n";
+    let first = monomorphic_program(SOURCE);
+    let second = monomorphic_program(SOURCE);
+    let first_llvm = generate_llvm_ir(&first).expect("specializations should generate");
+    let second_llvm = generate_llvm_ir(&second).expect("repeated lowering should generate");
+    let object = generate_object(&first).expect("specializations should form an object");
+
+    assert_eq!(first_llvm, second_llvm);
+    let linkage_names = first
+        .functions()
+        .iter()
+        .map(|function| function.linkage_name())
+        .collect::<HashSet<_>>();
+    assert_eq!(linkage_names.len(), first.functions().len());
+    assert_eq!(only_function_named(&first, "main").linkage_name(), "main");
+    assert!(first_llvm.contains("define i32 @main()"));
+    for function in first.functions() {
+        assert!(
+            first_llvm.contains(&format!("define i32 @{}(", function.linkage_name())),
+            "LLVM should define exact monomorphic linkage `{}`:\n{first_llvm}",
+            function.linkage_name()
+        );
+    }
+
+    let tags = functions_named(&first, "tag");
+    assert_eq!(tags.len(), 2);
+    assert_ne!(tags[0].linkage_name(), tags[1].linkage_name());
+    assert_ne!(
+        only_called_function(&first, only_function_named(&first, "from_i32")).id(),
+        only_called_function(&first, only_function_named(&first, "from_int")).id()
     );
 
-    let error = generate_llvm_ir(&program)
-        .expect_err("direct calls should stop at the current LLVM capability boundary");
-
+    let values = functions_named(&first, "value");
+    assert_eq!(values.len(), 2);
+    let value_three = function_returning_constant(&values, 3);
+    let value_four = function_returning_constant(&values, 4);
+    assert_ne!(value_three.linkage_name(), value_four.linkage_name());
     assert_eq!(
-        error.kind(),
-        LLVMCodeGenerationErrorKind::UnsupportedCodeGenerationCapability
-    );
-    let [diagnostic] = error.diagnostics() else {
-        panic!("one direct call should produce one focused capability diagnostic")
-    };
-    assert_eq!(
-        diagnostic.message(),
-        "LLVM code generator cannot lower direct LIR calls yet"
+        only_called_function(&first, only_function_named(&first, "three")).id(),
+        value_three.id()
     );
     assert_eq!(
-        diagnostic.primary().message(),
-        "direct call lowering requires the monomorphic LIR boundary"
+        only_called_function(&first, only_function_named(&first, "four")).id(),
+        value_four.id()
     );
+    assert_eq!(
+        only_called_function(&first, only_function_named(&first, "main")).id(),
+        value_three.id()
+    );
+    assert!(first_llvm.contains("ret i32 3"));
+    assert!(first_llvm.contains("ret i32 4"));
+    assert!(!object.is_empty());
 }
 
-#[test]
-fn returned_parameters_are_structured_capability_errors_until_value_seeding() {
-    let program = lowered_program("func forward(value: Int32) -> Int32 { return value }\n");
-
-    let error = generate_llvm_ir(&program)
-        .expect_err("parameter forwarding should not become an undefined-value panic");
-
-    assert_eq!(
-        error.kind(),
-        LLVMCodeGenerationErrorKind::UnsupportedCodeGenerationCapability
-    );
-    let [diagnostic] = error.diagnostics() else {
-        panic!("one returned parameter should produce one focused capability diagnostic")
-    };
-    assert_eq!(
-        diagnostic.message(),
-        "LLVM code generator cannot lower LIR parameter values yet"
-    );
-    assert_eq!(
-        diagnostic.primary().message(),
-        "parameter value lowering requires the monomorphic LIR boundary"
-    );
-}
-
-#[test]
-fn generic_templates_stop_at_the_pre_emission_monomorphic_boundary() {
-    let program = lowered_program("func identity<T>(value: T) -> T { return value }\n");
-
-    let error = generate_llvm_ir(&program)
-        .expect_err("a symbolic function template must not reach LLVM emission");
-
-    assert_eq!(
-        error.kind(),
-        LLVMCodeGenerationErrorKind::UnsupportedCodeGenerationCapability
-    );
-    let [diagnostic] = error.diagnostics() else {
-        panic!("one generic template should produce one focused capability diagnostic")
-    };
-    assert_eq!(
-        diagnostic.message(),
-        "LLVM code generator cannot lower generic LIR templates before monomorphization"
-    );
-    assert_eq!(
-        diagnostic.primary().message(),
-        "generic template requires the monomorphic LIR boundary"
-    );
-}
-
-#[test]
-fn concrete_int_types_report_the_exact_backend_subset_boundary() {
-    const SOURCE: &str = "func value() -> Int { return 0 }";
-    let program = lowered_program(SOURCE);
-
-    let error = generate_llvm_ir(&program)
-        .expect_err("platform Int is concrete but outside the current LLVM subset");
-
-    assert_eq!(
-        error.kind(),
-        LLVMCodeGenerationErrorKind::UnsupportedCodeGenerationCapability
-    );
-    let [diagnostic] = error.diagnostics() else {
-        panic!("one unsupported concrete type should produce one diagnostic")
-    };
-    assert_eq!(
-        diagnostic.message(),
-        "LLVM code generator cannot lower this concrete LIR type yet"
-    );
-    assert_eq!(
-        diagnostic.primary().message(),
-        "type is outside the LLVM backend's Int32 subset"
-    );
-    assert_eq!(diagnostic.primary().span().start().offset(), 0);
-    assert_eq!(diagnostic.primary().span().end().offset(), SOURCE.len());
-}
-
-fn generate_llvm_ir(
-    program: &lace_ir::GenericLIRProgram,
-) -> Result<String, LLVMCodeGenerationError> {
+fn generate_llvm_ir(program: &MonomorphicLIRProgram) -> Result<String, LLVMCodeGenerationError> {
     let artifact = generate_target_artifact_with_llvm(
         program,
         Target::Host,
         TargetArtifactFormat::TextualLLVMIR,
     )?;
-
     let TargetArtifact::TextualLLVMIR(llvm_ir) = artifact else {
         unreachable!("LLVM IR target artifact request returned object code")
     };
-
     Ok(llvm_ir)
 }
 
-fn lowered_program(text: &str) -> lace_ir::GenericLIRProgram {
-    use lace_ir::lower_checked_program;
+fn generate_object(program: &MonomorphicLIRProgram) -> Result<Vec<u8>, LLVMCodeGenerationError> {
+    let artifact = generate_target_artifact_with_llvm(
+        program,
+        Target::Host,
+        TargetArtifactFormat::ObjectCode,
+    )?;
+    let TargetArtifact::ObjectCode(object) = artifact else {
+        unreachable!("object target artifact request returned LLVM IR")
+    };
+    Ok(object)
+}
+
+fn monomorphic_program(text: &str) -> MonomorphicLIRProgram {
+    use lace_ir::{lower_checked_program, monomorphize_lir};
     use lace_literate::TokenRange;
     use lace_sema::check_module;
     use lace_source::{BytePosition, SourceManager};
 
     let mut sources = SourceManager::new();
-    let source_id = sources.add_source("test.lace", text);
-    let source = sources.source(source_id).unwrap();
+    let source_id = sources.add_source("llvm-code-generation-contract.lace", text);
+    let source = sources.source(source_id).expect("test source should exist");
     let whole_file_span = source
         .span(BytePosition::new(0), source.text().end_position())
-        .unwrap();
-    let lexed_code_block = lace_lex::lex_code_block(source, whole_file_span).unwrap();
-    let chunks = lace_literate::chunk_code_block(&lexed_code_block);
+        .expect("the whole test source should form a valid span");
+    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
+    let chunks = lace_literate::chunk_code_block(&lexed);
     let module_chunk = chunks
         .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed_code_block.tokens().len()));
-    let syntax_module = lace_syntax::parse_module_chunk(&lexed_code_block, module_chunk).unwrap();
-    let checked = check_module(&syntax_module).expect("source should check");
-    lower_checked_program(&checked).expect("checked program should lower")
+        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
+    let syntax =
+        lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("test source should parse");
+    let checked = check_module(&syntax).expect("test source should pass semantic analysis");
+    let generic = lower_checked_program(&checked).expect("checked source should lower");
+    monomorphize_lir(&generic).unwrap_or_else(|error| {
+        panic!(
+            "test source should seal as monomorphic LIR: {:?}",
+            error.diagnostics()
+        )
+    })
 }
 
-fn function_name<'program>(
-    program: &'program lace_ir::GenericLIRProgram,
-    function: &lace_ir::GenericLIRFunction,
-) -> &'program str {
-    let declaration = program
-        .declaration(function.declaration())
-        .expect("function declarations belong to their generic LIR program");
+fn functions_named<'program>(
+    program: &'program MonomorphicLIRProgram,
+    name: &str,
+) -> Vec<&'program MonomorphicLIRFunction> {
     program
-        .binding(declaration.binding())
-        .and_then(|binding| binding.name().text())
-        .expect("source functions have written names")
+        .functions()
+        .iter()
+        .filter(|function| function.display_name() == name)
+        .collect()
+}
+
+fn only_function_named<'program>(
+    program: &'program MonomorphicLIRProgram,
+    name: &str,
+) -> &'program MonomorphicLIRFunction {
+    let matching = functions_named(program, name);
+    let [function] = matching.as_slice() else {
+        panic!("expected one monomorphic `{name}`, found {matching:#?}")
+    };
+    function
+}
+
+fn only_called_function<'program>(
+    program: &'program MonomorphicLIRProgram,
+    caller: &MonomorphicLIRFunction,
+) -> &'program MonomorphicLIRFunction {
+    let calls = caller
+        .blocks()
+        .iter()
+        .flat_map(|block| block.instructions())
+        .filter_map(|instruction| match instruction.kind() {
+            MonomorphicLIRInstructionKind::Call {
+                callable: MonomorphicLIRCallable::Function(target),
+                ..
+            } => Some(*target),
+            MonomorphicLIRInstructionKind::IntegerConstant(_)
+            | MonomorphicLIRInstructionKind::Call {
+                callable: MonomorphicLIRCallable::KernelIntrinsic(_),
+                ..
+            } => None,
+        })
+        .collect::<Vec<_>>();
+    let [target] = calls.as_slice() else {
+        panic!("expected one function call in `{}`", caller.display_name())
+    };
+    program
+        .function(*target)
+        .expect("a sealed call target belongs to its program")
+}
+
+fn function_returning_constant<'functions>(
+    functions: &[&'functions MonomorphicLIRFunction],
+    expected: i32,
+) -> &'functions MonomorphicLIRFunction {
+    let matching = functions
+        .iter()
+        .copied()
+        .filter(|function| {
+            function.blocks().iter().any(|block| {
+                block.instructions().iter().any(|instruction| {
+                    matches!(
+                        instruction.kind(),
+                        MonomorphicLIRInstructionKind::IntegerConstant(value)
+                            if *value == expected
+                    )
+                })
+            })
+        })
+        .collect::<Vec<_>>();
+    let [function] = matching.as_slice() else {
+        panic!("expected one specialization returning `{expected}`, found {matching:#?}")
+    };
+    function
 }

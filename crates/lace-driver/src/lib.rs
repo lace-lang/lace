@@ -8,7 +8,7 @@ use lace_codegen_llvm::{
     generate_target_artifact_with_llvm, LLVMCodeGenerationError, Target, TargetArtifact,
     TargetArtifactFormat,
 };
-use lace_ir::{GenericLIRProgram, LoweringError};
+use lace_ir::{GenericLIRProgram, LoweringError, MonomorphizationError};
 use lace_lex::{LexError, LexedCodeBlock};
 use lace_link::LinkError;
 use lace_literate::{CodeBlockChunks, DocumentCodeBlock, ResolvedScrapGraph, ScrapResolutionError};
@@ -626,7 +626,12 @@ pub enum CompileError {
         source_name: String,
         source: LoweringError,
     },
-    /// LLVM code generation could not produce the requested target artifact from generic LIR.
+    /// Generic LIR could not be sealed for native code generation.
+    MonomorphizeLIR {
+        source_name: String,
+        source: MonomorphizationError,
+    },
+    /// LLVM could not produce the requested target artifact from monomorphic LIR.
     GenerateLLVMTargetArtifact {
         source_name: String,
         source: LLVMCodeGenerationError,
@@ -697,6 +702,15 @@ impl fmt::Display for CompileError {
             } => {
                 write!(formatter, "failed to lower {source_name}: {source}")
             }
+            CompileError::MonomorphizeLIR {
+                source_name,
+                source,
+            } => {
+                write!(
+                    formatter,
+                    "failed to monomorphize LIR for {source_name}: {source}"
+                )
+            }
             CompileError::GenerateLLVMTargetArtifact {
                 source_name,
                 source,
@@ -735,6 +749,7 @@ impl Error for CompileError {
             CompileError::ParseSource { source, .. } => Some(source),
             CompileError::CheckSource { source, .. } => Some(source),
             CompileError::LowerSource { source, .. } => Some(source),
+            CompileError::MonomorphizeLIR { source, .. } => Some(source),
             CompileError::GenerateLLVMTargetArtifact { source, .. } => Some(source),
             CompileError::CreateTemporaryObjectDirectory { source } => Some(source),
             CompileError::WriteTemporaryObject { source, .. } => Some(source),
@@ -1483,12 +1498,12 @@ fn emit_llvm_ir(
     else {
         unreachable!("LLVM IR emit validates exactly one input program")
     };
-    let artifact = generate_target_artifact_with_llvm(
+    let artifact = generate_native_artifact(
+        source_manager,
+        inputs,
         lowered_program,
-        Target::Host,
         TargetArtifactFormat::TextualLLVMIR,
-    )
-    .map_err(|source| llvm_code_generation_compile_error(source_manager, inputs, source))?;
+    )?;
 
     let TargetArtifact::TextualLLVMIR(llvm_ir) = artifact else {
         unreachable!("LLVM IR target artifact request returned object code")
@@ -1511,18 +1526,35 @@ fn emit_object_code(
     else {
         unreachable!("object emit validates exactly one input program")
     };
-    let artifact = generate_target_artifact_with_llvm(
+    let artifact = generate_native_artifact(
+        source_manager,
+        inputs,
         lowered_program,
-        Target::Host,
         TargetArtifactFormat::ObjectCode,
-    )
-    .map_err(|source| llvm_code_generation_compile_error(source_manager, inputs, source))?;
+    )?;
 
     let TargetArtifact::ObjectCode(object) = artifact else {
         unreachable!("host object target artifact request returned LLVM IR")
     };
 
     Ok(Some(object))
+}
+
+/// Crosses the explicit generic-to-native boundary exactly once per artifact.
+///
+/// Keeping this composition in the driver preserves generic LIR for `--emit
+/// lir` while making every LLVM request prove monomorphization readiness before
+/// the backend is invoked.
+fn generate_native_artifact(
+    source_manager: &SourceManager,
+    inputs: &[CompileInput],
+    lowered_program: &GenericLIRProgram,
+    format: TargetArtifactFormat,
+) -> Result<TargetArtifact, CompileError> {
+    let monomorphic_program = lace_ir::monomorphize_lir(lowered_program)
+        .map_err(|source| monomorphization_compile_error(source_manager, inputs, source))?;
+    generate_target_artifact_with_llvm(&monomorphic_program, Target::Host, format)
+        .map_err(|source| llvm_code_generation_compile_error(source_manager, inputs, source))
 }
 
 fn validate_executable_entry_point(
@@ -1629,10 +1661,10 @@ fn lowering_compile_error(
     }
 }
 
-fn llvm_code_generation_compile_error(
+fn monomorphization_compile_error(
     source_manager: &SourceManager,
     inputs: &[CompileInput],
-    source: LLVMCodeGenerationError,
+    source: MonomorphizationError,
 ) -> CompileError {
     let source_name = source
         .diagnostics()
@@ -1640,8 +1672,19 @@ fn llvm_code_generation_compile_error(
         .map(|diagnostic| source_name(source_manager, diagnostic.primary().span().source_id()))
         .unwrap_or_else(|| source_name(source_manager, inputs[0].source_id()));
 
-    CompileError::GenerateLLVMTargetArtifact {
+    CompileError::MonomorphizeLIR {
         source_name,
+        source,
+    }
+}
+
+fn llvm_code_generation_compile_error(
+    source_manager: &SourceManager,
+    inputs: &[CompileInput],
+    source: LLVMCodeGenerationError,
+) -> CompileError {
+    CompileError::GenerateLLVMTargetArtifact {
+        source_name: source_name(source_manager, inputs[0].source_id()),
         source,
     }
 }
@@ -2242,36 +2285,54 @@ mod tests {
     }
 
     #[test]
-    fn compile_llvm_ir_reports_the_generic_backend_boundary() {
+    fn compile_llvm_ir_monomorphizes_a_reachable_generic_call() {
         let path = temporary_path("lace");
-        fs::write(&path, "func identity<T>(value: T) -> T { return value }\n").unwrap();
+        fs::write(
+            &path,
+            "func identity<T>(value: T) -> T { return value }\n\
+             func main() -> Int32 { return identity<Int32>(7) }\n",
+        )
+        .unwrap();
+
+        let compiled = compile_source_files(vec![path.clone()], EmitKind::LLVMIR).unwrap();
+
+        fs::remove_file(&path).unwrap();
+
+        let llvm_ir = compiled
+            .llvm_ir()
+            .expect("LLVM IR emit should produce specialized textual output");
+        assert!(llvm_ir.contains("define i32 @main()"));
+        assert!(llvm_ir.contains("define i32 @identity.__lace_specialization_"));
+        assert!(llvm_ir.contains("call i32 @identity.__lace_specialization_"));
+    }
+
+    #[test]
+    fn compile_llvm_ir_reports_monomorphization_before_backend_emission() {
+        let path = temporary_path("lace");
+        fs::write(&path, "func keep(value: Int) -> Int { return value }\n").unwrap();
 
         let error = compile_source_files(vec![path.clone()], EmitKind::LLVMIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
-        let CompileError::GenerateLLVMTargetArtifact {
+        let CompileError::MonomorphizeLIR {
             source_name,
             source,
         } = error
         else {
-            panic!("generic LIR should reach the explicit LLVM backend boundary")
+            panic!("unsupported runtime types should stop during monomorphization")
         };
         assert_eq!(source_name, path.display().to_string());
-        assert_eq!(
-            source.kind(),
-            lace_codegen_llvm::LLVMCodeGenerationErrorKind::UnsupportedCodeGenerationCapability
-        );
         let [diagnostic] = source.diagnostics() else {
-            panic!("the generic backend boundary should produce one focused diagnostic")
+            panic!("the runtime-type boundary should produce one focused diagnostic")
         };
         assert_eq!(
             diagnostic.message(),
-            "LLVM code generator cannot lower generic LIR templates before monomorphization"
+            "monomorphic LIR currently supports only Int32 runtime values"
         );
         assert_eq!(
             diagnostic.primary().message(),
-            "generic template requires the monomorphic LIR boundary"
+            "this runtime type is outside the sealed Int32 subset"
         );
     }
 

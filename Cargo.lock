@@ -508,7 +508,6 @@ name = "lace-codegen-llvm"
 version = "0.1.0"
 dependencies = [
  "inkwell",
- "lace-diagnostics",
  "lace-ir",
  "lace-lex",
  "lace-literate",

@@ -5,8 +5,10 @@
 
 //! LLVM code generation for the Lace compiler.
 //!
-//! This crate consumes one program-owned LIR graph and produces target artifacts
-//! through LLVM.
+//! This crate consumes one sealed, program-owned monomorphic LIR graph and
+//! produces target artifacts through LLVM. Generic readiness is established
+//! before this boundary, so backend code cannot observe or reinterpret symbolic
+//! substitutions, evidence, or compile-time materialization.
 //!
 
 // # Generating Target Artifacts With LLVM
@@ -24,26 +26,21 @@
 // formats. Using LLVM keeps Lace from needing its own machine-code generator for
 // every target and leaves room for later LLVM optimization passes.
 //
-// The core operation of this create is encapsulated in the `generate_target_artifact_with_llvm` function:
+// The core operation of this crate is encapsulated in the
+// `generate_target_artifact_with_llvm` function:
 
-/// Generates the requested target artifact from one lowered LIR program using LLVM.
-///
+/// Generates one target artifact from a sealed monomorphic LIR program.
 pub fn generate_target_artifact_with_llvm(
-    lir_program: &GenericLIRProgram,
+    lir_program: &MonomorphicLIRProgram,
     target: Target,
     target_artifact_format: TargetArtifactFormat,
 ) -> Result<TargetArtifact, LLVMCodeGenerationError> {
-    // Prove that the program belongs to the concrete subset before creating an
-    // LLVM context or module. Symbolic generic state must be consumed by
-    // monomorphization rather than interpreted opportunistically by a backend.
-    let llvm_ready_program = ordinary_subset::prepare_ordinary_subset(lir_program)?;
-
     // We can decompose the process of generating the requested artifact into two steps:
     //
     // - Generating a module of LLVM IR from the LIR program, using LLVM via the Inkwell library:
 
     let context = Context::create();
-    let llvm_module = lower_lir_to_llvm::lower_lir_to_llvm(&context, &llvm_ready_program);
+    let llvm_module = lower_lir_to_llvm::lower_lir_to_llvm(&context, lir_program);
 
     // - Materializing the requested target artifact from the generated LLVM module:
 
@@ -54,7 +51,6 @@ pub fn generate_target_artifact_with_llvm(
 // sub-modules:
 
 mod lower_lir_to_llvm;
-mod ordinary_subset;
 mod target_artifact;
 pub use target_artifact::{Target, TargetArtifact, TargetArtifactFormat};
 
@@ -62,7 +58,7 @@ pub use target_artifact::{Target, TargetArtifact, TargetArtifactFormat};
 // and relies on an Inkwell code-generation context in its implementation:
 
 use inkwell::context::Context;
-use lace_ir::GenericLIRProgram;
+use lace_ir::MonomorphicLIRProgram;
 
 // ## Error Handling
 //

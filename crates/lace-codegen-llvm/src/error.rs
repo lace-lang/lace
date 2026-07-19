@@ -1,31 +1,25 @@
 // # Reporting LLVM Code Generation Failures
 //
-// LLVM code generation starts after semantic analysis and LIR lowering have
-// accepted the program. User-language diagnostics should already have been
-// reported before LIR reaches this crate. The errors here classify explicit
-// code-generation limitations, target environment failures, and failures
-// reported by LLVM itself. Broken LIR structure remains an internal compiler bug
-// and is handled by panicking at the point where the violated invariant is
-// observed.
+// LLVM code generation starts after semantic analysis, generic-LIR lowering,
+// and monomorphization have accepted the program. User-language and backend-
+// readiness diagnostics are therefore reported before this crate. The errors
+// here classify target-environment failures and artifact failures reported by
+// LLVM itself. Broken sealed LIR or invalid generated LLVM IR remains an
+// internal compiler bug and is handled where the invariant is violated.
 
 // ## Dependencies
 //
-// The error type uses standard Rust error traits for propagation and Lace
-// diagnostics only when a code-generation limitation can still point at
-// source-derived spans.
+// The error type uses standard Rust error traits for propagation. It needs no
+// source-diagnostic dependency because only sealed monomorphic LIR can satisfy
+// the public backend API.
 
 use std::error::Error;
 use std::fmt;
-
-use lace_diagnostics::Diagnostic;
 
 /// Category of failure reported by LLVM code generation.
 ///
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LLVMCodeGenerationErrorKind {
-    /// The input crossed the LIR boundary, but this code generator cannot generate it yet.
-    ///
-    UnsupportedCodeGenerationCapability,
     /// LLVM could not provide the requested target environment.
     ///
     TargetUnavailable,
@@ -40,7 +34,6 @@ pub enum LLVMCodeGenerationErrorKind {
 pub struct LLVMCodeGenerationError {
     kind: LLVMCodeGenerationErrorKind,
     message: String,
-    diagnostics: Vec<Diagnostic>,
 }
 
 impl LLVMCodeGenerationError {
@@ -50,63 +43,26 @@ impl LLVMCodeGenerationError {
         self.kind
     }
 
-    /// Returns code-generation diagnostics with source-derived spans.
-    ///
-    /// These diagnostics describe explicit code-generation limitations. They are
-    /// not Lace-language diagnostics from semantic checking.
-    ///
-    pub fn diagnostics(&self) -> &[Diagnostic] {
-        &self.diagnostics
-    }
-
-    pub(crate) fn unsupported_code_generation_capability(diagnostics: Vec<Diagnostic>) -> Self {
-        Self {
-            kind: LLVMCodeGenerationErrorKind::UnsupportedCodeGenerationCapability,
-            message: "LLVM code generator does not support the requested LIR yet".to_owned(),
-            diagnostics,
-        }
-    }
-
-    /// Reports a capability boundary for compiler-owned IR with no source anchor.
-    pub(crate) fn unsupported_code_generation_capability_without_span(
-        message: impl Into<String>,
-    ) -> Self {
-        Self {
-            kind: LLVMCodeGenerationErrorKind::UnsupportedCodeGenerationCapability,
-            message: message.into(),
-            diagnostics: Vec::new(),
-        }
-    }
-
+    /// Records failure to initialize or construct the requested target machine.
     pub(crate) fn target_unavailable(message: impl Into<String>) -> Self {
         Self {
             kind: LLVMCodeGenerationErrorKind::TargetUnavailable,
             message: message.into(),
-            diagnostics: Vec::new(),
         }
     }
 
+    /// Records failure reported while LLVM materializes the requested artifact.
     pub(crate) fn llvm_failure(message: impl Into<String>) -> Self {
         Self {
             kind: LLVMCodeGenerationErrorKind::LLVMFailure,
             message: message.into(),
-            diagnostics: Vec::new(),
         }
     }
 }
 
 impl fmt::Display for LLVMCodeGenerationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.diagnostics.as_slice() {
-            [] => formatter.write_str(&self.message),
-            [diagnostic] => write!(formatter, "{}: {}", self.message, diagnostic.message()),
-            diagnostics => write!(
-                formatter,
-                "{} with {} diagnostics",
-                self.message,
-                diagnostics.len()
-            ),
-        }
+        formatter.write_str(&self.message)
     }
 }
 

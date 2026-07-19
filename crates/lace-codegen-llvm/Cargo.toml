@@ -11,12 +11,11 @@ inkwell = { version = "0.9.0", default-features = false, features = [
     "llvm18-1-prefer-dynamic",
     "target-x86",
 ] }
-lace-diagnostics = { path = "../lace-diagnostics" }
 lace-ir = { path = "../lace-ir" }
-lace-source = { path = "../lace-source" }
 
 [dev-dependencies]
 lace-lex = { path = "../lace-lex" }
 lace-literate = { path = "../lace-literate" }
 lace-sema = { path = "../lace-sema" }
+lace-source = { path = "../lace-source" }
 lace-syntax = { path = "../lace-syntax" }
