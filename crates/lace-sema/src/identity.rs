@@ -70,6 +70,11 @@ impl TypeID {
         self.program == program
     }
 
+    /// Returns whether two type identities belong to the same semantic revision.
+    pub(crate) fn shares_program_with(self, other: Self) -> bool {
+        self.program == other.program
+    }
+
     pub(crate) fn address(self) -> TypeAddress {
         self.address
     }

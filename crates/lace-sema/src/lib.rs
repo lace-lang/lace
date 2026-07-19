@@ -10,6 +10,7 @@ mod elaboration;
 mod identity;
 mod query;
 mod semantic_database;
+mod solver;
 mod specialization;
 mod types;
 
