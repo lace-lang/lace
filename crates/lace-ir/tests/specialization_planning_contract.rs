@@ -3,9 +3,9 @@
 //! Generic LIR retains symbolic templates and exact substitution evidence. The
 //! specialization planner closes those retained facts under concrete callers,
 //! interns equal requests, and discovers only the instances reachable from
-//! ordinary user functions. These tests deliberately inspect the plan rather
-//! than a rewritten program: materializing the planned instances belongs to
-//! the following monomorphization increments.
+//! ordinary user functions. These tests inspect readiness and graph decisions
+//! at that planning boundary; executable rewriting has its own black-box
+//! contracts in `type_specialization_contract`.
 
 use lace_ir::{
     dump_monomorphization_plan, plan_monomorphic_specializations, GenericLIRFunctionID,
@@ -270,6 +270,30 @@ fn changing_key_recursion_is_independent_of_a_shared_instances_first_caller() {
         );
         assert_eq!(diagnostic.primary().span().len(), RECURSIVE_CALL.len());
     }
+}
+
+#[test]
+fn unsupported_runtime_materialization_is_a_focused_readiness_diagnostic() {
+    const MATERIALIZED_TERM: &str = "N";
+    let source = "func value<N: Type>() -> Type { return N }\n\
+                  func caller() -> Type { return value<Int32>() }\n";
+    let expected_start = source
+        .find("return N")
+        .expect("the materialized term should occur in the fixture")
+        + "return ".len();
+    let program = lower(source);
+    let error = plan_monomorphic_specializations(&program)
+        .expect_err("the current native runtime cannot materialize a type as a value");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("unsupported materialization should emit one readiness diagnostic")
+    };
+
+    assert_eq!(
+        diagnostic.message(),
+        "native specialization cannot materialize this compile-time value"
+    );
+    assert_eq!(diagnostic.primary().span().start().offset(), expected_start);
+    assert_eq!(diagnostic.primary().span().len(), MATERIALIZED_TERM.len());
 }
 
 #[derive(Debug, Eq, PartialEq)]

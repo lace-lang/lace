@@ -66,14 +66,6 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                         writeln!(output, "    %{result} = integer {value} : {type_}")
                             .expect("writing to a string cannot fail");
                     }
-                    TypeSpecializedInstructionKind::PendingMaterialization { term } => {
-                        writeln!(
-                            output,
-                            "    %{result} = pending-materialize {} : {type_}",
-                            format_term(draft.source, draft.plan, *term)
-                        )
-                        .expect("writing to a string cannot fail");
-                    }
                     TypeSpecializedInstructionKind::Call {
                         callable,
                         arguments,

@@ -7,9 +7,9 @@
 //! source callable reference with the exact edge chosen by the plan.
 //!
 //! This representation remains private until the monomorphic boundary is
-//! sealed.  In particular, a pending compile-time materialization instruction
-//! survives for the value-specialization increment, but its payload is already
-//! the planner's closed canonical term rather than a symbolic source term.
+//! sealed. Reachability planning has already proven runtime materializations
+//! representable, so this phase emits ordinary constants and never carries a
+//! symbolic compile-time operation into the executable instruction vocabulary.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +24,7 @@ use crate::{
     GenericLIRDeclarationID, GenericLIRFunctionID, GenericLIRInstructionKind,
     GenericLIRKernelIntrinsic, GenericLIRProgram, GenericLIRTerminatorKind, GenericLIRValueID,
     MonomorphizationPlan, PlannedCallable, PlannedFunctionInstanceID, PlannedFunctionOrigin,
+    PlannedRuntimeMaterialization,
 };
 
 static NEXT_TYPE_SPECIALIZATION_DRAFT_ID: AtomicU64 = AtomicU64::new(1);
@@ -126,9 +127,6 @@ pub(crate) enum TypeSpecializedInstructionKind {
         callable: TypeSpecializedCallable,
         arguments: Vec<TypeSpecializedValueID>,
     },
-    PendingMaterialization {
-        term: CanonicalSpecializationTermID,
-    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -211,21 +209,29 @@ pub(crate) fn materialize_type_specializations<'input>(
                             assert_eq!(closed.source_result, instruction.result());
                             let kind = match instruction.kind() {
                                 GenericLIRInstructionKind::IntegerConstant(value) => {
-                                    assert!(closed.materialized_term.is_none());
+                                    assert!(closed.materialization.is_none());
                                     TypeSpecializedInstructionKind::IntegerConstant(*value)
                                 }
                                 GenericLIRInstructionKind::MaterializeCompileTimeTerm {
                                     ..
-                                } => TypeSpecializedInstructionKind::PendingMaterialization {
-                                    term: closed
-                                        .materialized_term
-                                        .expect("the planner closes every materialization payload"),
-                                },
+                                } => {
+                                    let Some(PlannedRuntimeMaterialization::Int32 {
+                                        value, ..
+                                    }) = closed.materialization
+                                    else {
+                                        panic!(
+                                            "readiness proves every materialization representable"
+                                        )
+                                    };
+                                    TypeSpecializedInstructionKind::IntegerConstant(i128::from(
+                                        value,
+                                    ))
+                                }
                                 GenericLIRInstructionKind::Call {
                                     callable,
                                     arguments,
                                 } => {
-                                    assert!(closed.materialized_term.is_none());
+                                    assert!(closed.materialization.is_none());
                                     let planned_call = instance
                                         .calls()
                                         .get(planned_call_index)
@@ -411,11 +417,6 @@ impl TypeSpecializationDraft<'_> {
                             assert!(arguments
                                 .iter()
                                 .all(|argument| argument.function == function.id))
-                        }
-                        TypeSpecializedInstructionKind::PendingMaterialization { term } => {
-                            self.plan
-                                .term(*term)
-                                .expect("a pending term belongs to the specialization plan");
                         }
                         TypeSpecializedInstructionKind::IntegerConstant(_) => {}
                     }

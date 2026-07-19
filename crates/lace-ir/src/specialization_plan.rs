@@ -190,7 +190,20 @@ pub(crate) struct PlannedBlockClosure {
 pub(crate) struct PlannedInstructionClosure {
     pub(crate) source_result: GenericLIRValueID,
     pub(crate) result_type: CanonicalSpecializationTermID,
-    pub(crate) materialized_term: Option<CanonicalSpecializationTermID>,
+    pub(crate) materialization: Option<PlannedRuntimeMaterialization>,
+}
+
+/// A closed compile-time value proven representable by the current runtime IR.
+///
+/// Readiness performs this classification once, at the symbolic-to-runtime
+/// boundary. Later materialization may therefore be mechanical and cannot
+/// accidentally preserve an arbitrary compile-time term as executable work.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PlannedRuntimeMaterialization {
+    Int32 {
+        source_term: CanonicalSpecializationTermID,
+        value: i32,
+    },
 }
 
 /// The type descriptor of a closed compile-time term.
@@ -640,7 +653,7 @@ impl<'program> Planner<'program> {
                     &context,
                     instruction.source_span().or(declaration_span),
                 )?;
-                let mut materialized_term = None;
+                let mut materialization = None;
                 match instruction.kind() {
                     GenericLIRInstructionKind::Call { callable, .. } => {
                         let target = match callable {
@@ -683,9 +696,14 @@ impl<'program> Planner<'program> {
                         });
                     }
                     GenericLIRInstructionKind::MaterializeCompileTimeTerm { term } => {
-                        materialized_term = Some(self.close_term(
+                        let term = self.close_term(
                             *term,
                             &context,
+                            instruction.source_span().or(declaration_span),
+                        )?;
+                        materialization = Some(self.plan_runtime_materialization(
+                            term,
+                            result_type,
                             instruction.source_span().or(declaration_span),
                         )?);
                     }
@@ -694,7 +712,7 @@ impl<'program> Planner<'program> {
                 closed_instructions.push(PlannedInstructionClosure {
                     source_result: instruction.result(),
                     result_type,
-                    materialized_term,
+                    materialization,
                 });
             }
             closed_blocks.push(PlannedBlockClosure {
@@ -1035,6 +1053,58 @@ impl<'program> Planner<'program> {
         })
     }
 
+    /// Proves that a closed compile-time term has an ordinary runtime encoding.
+    ///
+    /// The current native slice deliberately recognizes only `Int32`. Keeping
+    /// this test beside canonical closure means an intrinsic such as integer
+    /// addition is folded before representability is decided, while residual
+    /// symbolic structure is rejected before a partial runtime draft exists.
+    fn plan_runtime_materialization(
+        &self,
+        source_term: CanonicalSpecializationTermID,
+        result_type: CanonicalSpecializationTermID,
+        span: Option<Span>,
+    ) -> Result<PlannedRuntimeMaterialization, MonomorphizationPlanningError> {
+        let term = self
+            .terms
+            .get(source_term.index)
+            .filter(|_| source_term.owner == self.id)
+            .expect("a runtime materialization term belongs to its plan");
+        let result_is_int32 = matches!(
+            self.terms
+                .get(result_type.index)
+                .filter(|_| result_type.owner == self.id)
+                .expect("a runtime materialization result type belongs to its plan")
+                .kind(),
+            CanonicalSpecializationTermKind::Concrete(CanonicalSpecializationValue::BuiltinType(
+                GenericLIRBuiltinType::Int32
+            ))
+        );
+        let classifier_matches_result =
+            term.type_descriptor() == CanonicalSpecializationTermType::Known(result_type);
+        let materialization = match term.kind() {
+            CanonicalSpecializationTermKind::Concrete(
+                CanonicalSpecializationValue::SignedInteger {
+                    type_,
+                    bit_width: 32,
+                    value,
+                },
+            ) if result_is_int32 && classifier_matches_result && *type_ == result_type => {
+                i32::try_from(*value)
+                    .ok()
+                    .map(|value| PlannedRuntimeMaterialization::Int32 { source_term, value })
+            }
+            _ => None,
+        };
+        materialization.ok_or_else(|| {
+            self.diagnostic(
+                "native specialization cannot materialize this compile-time value",
+                span,
+                "this value has no supported runtime representation",
+            )
+        })
+    }
+
     fn close_evidence(
         &mut self,
         evidence: GenericLIREvidence,
@@ -1255,9 +1325,11 @@ impl MonomorphizationPlan {
                     assert_eq!(closed.source_result, source.result());
                     self.term(closed.result_type)
                         .expect("a closed result type belongs to its plan");
-                    if let Some(term) = closed.materialized_term {
-                        self.term(term)
-                            .expect("a closed materialized term belongs to its plan");
+                    if let Some(PlannedRuntimeMaterialization::Int32 { source_term, .. }) =
+                        closed.materialization
+                    {
+                        self.term(source_term)
+                            .expect("a planned runtime value retains a plan-owned source term");
                     }
                 }
             }

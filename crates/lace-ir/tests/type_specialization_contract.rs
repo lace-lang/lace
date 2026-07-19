@@ -172,6 +172,71 @@ fn unrelated_declaration_order_does_not_rename_a_specialization() {
     );
 }
 
+#[test]
+fn distinct_value_arguments_materialize_distinct_integer_constants() {
+    let dump = specialized_dump(
+        "func value<N: Int32>() -> Int32 { return N }\n\
+         func three() -> Int32 { return value<3>() }\n\
+         func four() -> Int32 { return value<4>() }\n",
+    );
+    let functions = parse_functions(&dump);
+    let values = functions_named(&functions, "value");
+    assert_eq!(
+        values.len(),
+        2,
+        "distinct values require distinct instances"
+    );
+    let three_value = only_function_containing(&values, "%0 = integer 3 : Int32");
+    let four_value = only_function_containing(&values, "%0 = integer 4 : Int32");
+
+    assert_ne!(three_value.linkage, four_value.linkage);
+    assert_single_returned_call(
+        only_function_named(&functions, "three"),
+        &three_value.linkage,
+        "",
+        "Int32",
+    );
+    assert_single_returned_call(
+        only_function_named(&functions, "four"),
+        &four_value.linkage,
+        "",
+        "Int32",
+    );
+    assert!(
+        !dump.contains("pending-materialize"),
+        "successful value specialization must contain only runtime instructions:\n{dump}"
+    );
+}
+
+#[test]
+fn canonical_folding_shares_one_instance_and_materializes_the_folded_value() {
+    let dump = specialized_dump(
+        "func value<N: Int32>() -> Int32 { return N }\n\
+         func offset<M: Int32>() -> Int32 { return value<M + 1>() }\n\
+         func from_sum() -> Int32 { return offset<3>() }\n\
+         func from_literal() -> Int32 { return value<4>() }\n",
+    );
+    let functions = parse_functions(&dump);
+    let values = functions_named(&functions, "value");
+    let [value] = values.as_slice() else {
+        panic!("definitionally equal arguments should share one value instance: {values:#?}")
+    };
+
+    assert_body_line(value, "%0 = integer 4 : Int32");
+    assert_single_returned_call(
+        only_function_named(&functions, "from_literal"),
+        &value.linkage,
+        "",
+        "Int32",
+    );
+    assert_single_returned_call(
+        only_function_named(&functions, "offset"),
+        &value.linkage,
+        "",
+        "Int32",
+    );
+}
+
 #[derive(Debug, Eq, PartialEq)]
 struct DumpFunction {
     name: String,
@@ -252,6 +317,21 @@ fn only_function_with_signature<'functions>(
         .collect::<Vec<_>>();
     let [function] = matching.as_slice() else {
         panic!("expected one function with signature `{expected_signature}`, found {matching:#?}")
+    };
+    function
+}
+
+fn only_function_containing<'functions>(
+    functions: &[&'functions DumpFunction],
+    expected_line: &str,
+) -> &'functions DumpFunction {
+    let matching = functions
+        .iter()
+        .copied()
+        .filter(|function| function.body.iter().any(|line| line == expected_line))
+        .collect::<Vec<_>>();
+    let [function] = matching.as_slice() else {
+        panic!("expected one function containing `{expected_line}`, found {matching:#?}")
     };
     function
 }
