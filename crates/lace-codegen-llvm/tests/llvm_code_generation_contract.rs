@@ -73,19 +73,22 @@ fn code_generation_uses_distinct_linkage_names_from_one_program_owner() {
         panic!("the overload set should lower to two program-owned functions")
     };
 
-    assert_eq!(first.display_name(), second.display_name());
-    assert_ne!(first.linkage_name(), second.linkage_name());
+    assert_eq!(
+        function_name(&program, first),
+        function_name(&program, second)
+    );
+    assert_ne!(first.linkage_stem(), second.linkage_stem());
 
     let llvm_ir = generate_llvm_ir(&program)
         .expect("same-spelled definitions should generate through distinct linkage names");
     assert!(
-        llvm_ir.contains(&format!("define i32 @{}()", first.linkage_name())),
+        llvm_ir.contains(&format!("define i32 @{}()", first.linkage_stem())),
         "the first function should use its LIR linkage identity"
     );
     assert!(
         llvm_ir.contains(&format!(
             "define i32 @{}(i32 %value)",
-            second.linkage_name()
+            second.linkage_stem()
         )),
         "the second function should use its distinct LIR linkage identity"
     );
@@ -163,7 +166,60 @@ fn returned_parameters_are_structured_capability_errors_until_value_seeding() {
     );
 }
 
-fn generate_llvm_ir(program: &lace_ir::LIRProgram) -> Result<String, LLVMCodeGenerationError> {
+#[test]
+fn generic_templates_stop_at_the_pre_emission_monomorphic_boundary() {
+    let program = lowered_program("func identity<T>(value: T) -> T { return value }\n");
+
+    let error = generate_llvm_ir(&program)
+        .expect_err("a symbolic function template must not reach LLVM emission");
+
+    assert_eq!(
+        error.kind(),
+        LLVMCodeGenerationErrorKind::UnsupportedCodeGenerationCapability
+    );
+    let [diagnostic] = error.diagnostics() else {
+        panic!("one generic template should produce one focused capability diagnostic")
+    };
+    assert_eq!(
+        diagnostic.message(),
+        "LLVM code generator cannot lower generic LIR templates before monomorphization"
+    );
+    assert_eq!(
+        diagnostic.primary().message(),
+        "generic template requires the monomorphic LIR boundary"
+    );
+}
+
+#[test]
+fn concrete_int_types_report_the_exact_backend_subset_boundary() {
+    const SOURCE: &str = "func value() -> Int { return 0 }";
+    let program = lowered_program(SOURCE);
+
+    let error = generate_llvm_ir(&program)
+        .expect_err("platform Int is concrete but outside the current LLVM subset");
+
+    assert_eq!(
+        error.kind(),
+        LLVMCodeGenerationErrorKind::UnsupportedCodeGenerationCapability
+    );
+    let [diagnostic] = error.diagnostics() else {
+        panic!("one unsupported concrete type should produce one diagnostic")
+    };
+    assert_eq!(
+        diagnostic.message(),
+        "LLVM code generator cannot lower this concrete LIR type yet"
+    );
+    assert_eq!(
+        diagnostic.primary().message(),
+        "type is outside the LLVM backend's Int32 subset"
+    );
+    assert_eq!(diagnostic.primary().span().start().offset(), 0);
+    assert_eq!(diagnostic.primary().span().end().offset(), SOURCE.len());
+}
+
+fn generate_llvm_ir(
+    program: &lace_ir::GenericLIRProgram,
+) -> Result<String, LLVMCodeGenerationError> {
     let artifact = generate_target_artifact_with_llvm(
         program,
         Target::Host,
@@ -177,7 +233,7 @@ fn generate_llvm_ir(program: &lace_ir::LIRProgram) -> Result<String, LLVMCodeGen
     Ok(llvm_ir)
 }
 
-fn lowered_program(text: &str) -> lace_ir::LIRProgram {
+fn lowered_program(text: &str) -> lace_ir::GenericLIRProgram {
     use lace_ir::lower_checked_program;
     use lace_literate::TokenRange;
     use lace_sema::check_module;
@@ -197,4 +253,17 @@ fn lowered_program(text: &str) -> lace_ir::LIRProgram {
     let syntax_module = lace_syntax::parse_module_chunk(&lexed_code_block, module_chunk).unwrap();
     let checked = check_module(&syntax_module).expect("source should check");
     lower_checked_program(&checked).expect("checked program should lower")
+}
+
+fn function_name<'program>(
+    program: &'program lace_ir::GenericLIRProgram,
+    function: &lace_ir::GenericLIRFunction,
+) -> &'program str {
+    let declaration = program
+        .declaration(function.declaration())
+        .expect("function declarations belong to their generic LIR program");
+    program
+        .binding(declaration.binding())
+        .and_then(|binding| binding.name().text())
+        .expect("source functions have written names")
 }

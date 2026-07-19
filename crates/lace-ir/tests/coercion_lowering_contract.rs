@@ -5,7 +5,7 @@
 //! relation search or obscuring diagnostics owned by the expression inside the
 //! coercion.
 
-use lace_ir::LIRTerminator;
+use lace_ir::GenericLIRTerminatorKind;
 use lace_literate::TokenRange;
 use lace_sema::{
     check_modules_with_prelude_and_scraps, HIRDeclaration, HIRExpression, HIRStatement,
@@ -63,41 +63,82 @@ fn identity_coercion_lowering_preserves_the_parameter_value() {
     let [block] = function.blocks() else {
         panic!("keep should lower to one entry block");
     };
-    let LIRTerminator::Return(returned) = block.terminator();
+    let GenericLIRTerminatorKind::Return(returned) = block.terminator().kind();
 
     assert!(block.instructions().is_empty());
-    assert_eq!(returned.value(), parameter.value());
+    assert_eq!(*returned, parameter.value());
 }
 
 #[test]
-fn user_defined_coercion_lowering_stops_before_erasing_its_operand() {
+fn user_defined_coercion_lowering_preserves_the_selected_conversion_call() {
     let text = "func caller(value: Int32) -> Int32 { let _ = value as Int; return 0 }\n";
     let conversion_start = text
         .find("value as Int")
         .expect("the fixture should contain its explicit conversion context");
     let checked = check_with_embedded_prelude(text);
 
-    let error = lace_ir::lower_checked_program(&checked)
-        .expect_err("LIR cannot yet represent the selected conversion call");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("lowering should stop once at the executable conversion boundary");
+    let lir = lace_ir::lower_checked_program(&checked)
+        .expect("generic LIR should preserve the selected conversion implementation");
+    let caller = lir
+        .functions()
+        .iter()
+        .find(|function| function.linkage_stem() == "caller")
+        .expect("caller should lower as a function template");
+    let [caller_parameter] = caller.parameters() else {
+        panic!("caller should retain its source parameter")
     };
-
+    let [caller_block] = caller.blocks() else {
+        panic!("caller should lower to one entry block")
+    };
+    let [conversion, returned_constant] = caller_block.instructions() else {
+        panic!("caller should preserve the conversion and returned constant")
+    };
+    let lace_ir::GenericLIRInstructionKind::Call {
+        callable: lace_ir::GenericLIRCallableReference::Function(conversion_reference),
+        arguments,
+    } = conversion.kind()
+    else {
+        panic!("the selected user conversion should lower to an exact function call")
+    };
+    assert_eq!(arguments, &[caller_parameter.value()]);
+    assert_eq!(conversion_reference.environment(), lir.empty_environment());
     assert_eq!(
-        diagnostic.message(),
-        "user-defined implicit conversion cannot be lowered yet"
-    );
-    assert_eq!(
-        diagnostic.primary().message(),
-        "LIR conversion calls are not implemented yet"
-    );
-    assert_eq!(
-        diagnostic.primary().span().start().offset(),
+        conversion
+            .source_span()
+            .expect("the conversion call should retain its source span")
+            .start()
+            .offset(),
         conversion_start
     );
-    assert_eq!(diagnostic.primary().span().len(), "value as Int".len());
-    assert!(diagnostic.secondary_labels().is_empty());
-    assert!(diagnostic.notes().is_empty());
+    assert!(matches!(
+        returned_constant.kind(),
+        lace_ir::GenericLIRInstructionKind::IntegerConstant(0)
+    ));
+
+    let implementation = lir
+        .function(conversion_reference.template())
+        .expect("the selected conversion function should be program-owned");
+    assert_eq!(implementation.linkage_stem(), "convert_implicitly");
+    let [implementation_parameter] = implementation.parameters() else {
+        panic!("the prelude conversion should retain its source parameter")
+    };
+    let [implementation_block] = implementation.blocks() else {
+        panic!("the prelude conversion should lower to one entry block")
+    };
+    let [kernel_call] = implementation_block.instructions() else {
+        panic!("the prelude conversion should preserve its kernel implementation call")
+    };
+    let lace_ir::GenericLIRInstructionKind::Call {
+        callable:
+            lace_ir::GenericLIRCallableReference::KernelIntrinsic(
+                lace_ir::GenericLIRKernelIntrinsic::WidenInt32ToInt,
+            ),
+        arguments,
+    } = kernel_call.kind()
+    else {
+        panic!("the prelude conversion should name the selected kernel intrinsic")
+    };
+    assert_eq!(arguments, &[implementation_parameter.value()]);
 }
 
 fn check_with_embedded_prelude(text: &str) -> lace_sema::CheckedProgram {

@@ -1,0 +1,12 @@
+// RUN: %{lace} compile %s --emit lir | %{filecheck} %s
+
+func identity<T>(value: T) -> T
+{
+    return value
+}
+
+// CHECK-LABEL: module
+// CHECK-NEXT: generic identity<T: Type>
+// CHECK-NEXT: function identity(value: T) -> T
+// CHECK-NEXT: block entry
+// CHECK-NEXT: return %0

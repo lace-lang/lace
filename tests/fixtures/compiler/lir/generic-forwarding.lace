@@ -1,0 +1,22 @@
+// RUN: %{lace} compile %s --emit lir | %{filecheck} %s
+
+func identity<T>(value: T) -> T
+{
+    return value
+}
+
+func relay<U>(value: U) -> U
+{
+    return identity<U>(value)
+}
+
+// CHECK-LABEL: module
+// CHECK-NEXT: generic identity<T: Type>
+// CHECK-NEXT: function identity(value: T) -> T
+// CHECK-NEXT: block entry
+// CHECK-NEXT: return %0
+// CHECK-NEXT: generic relay<U: Type>
+// CHECK-NEXT: function relay(value: U) -> U
+// CHECK-NEXT: block entry
+// CHECK-NEXT: %1 = call identity(%0) [substitutions: frame identity<U>] : U
+// CHECK-NEXT: return %1

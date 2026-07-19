@@ -1,0 +1,2142 @@
+//! Program-owned generic LIR.
+//!
+//! This module defines the representation on which generic lowering and
+//! monomorphization will meet.  It intentionally does not share semantic IDs:
+//! once a fact crosses into LIR, its identity and lifetime belong to the LIR
+//! program.  Likewise, this layer preserves generic binders, substitutions,
+//! compile-time terms, and conformance evidence instead of prematurely
+//! translating them into backend symbols.
+//!
+//! Construction is crate-private.  Consumers receive immutable handles and
+//! resolve them through [`GenericLIRProgram`], which makes ownership checks a
+//! routine part of every lookup and leaves room for validated builders in the
+//! lowering implementation.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use lace_source::Span;
+
+static NEXT_GENERIC_LIR_PROGRAM_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Identifies the arena that owns every handle in one generic LIR program.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct GenericLIRProgramID(u64);
+
+macro_rules! define_arena_id {
+    ($(#[$attribute:meta])* $name:ident) => {
+        $(#[$attribute])*
+        #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+        pub struct $name {
+            owner: GenericLIRProgramID,
+            index: usize,
+        }
+
+        impl $name {
+            pub(crate) const fn new(owner: GenericLIRProgramID, index: usize) -> Self {
+                Self { owner, index }
+            }
+
+            /// Returns the stable arena index within the owning program.
+            pub const fn index(self) -> usize {
+                self.index
+            }
+        }
+    };
+}
+
+define_arena_id!(
+    /// Identifies a source module represented in generic LIR.
+    GenericLIRModuleID
+);
+define_arena_id!(
+    /// Identifies one logical named or anonymous declaration binding.
+    GenericLIRBindingID
+);
+define_arena_id!(
+    /// Identifies one exact declaration-content layer.
+    GenericLIRDeclarationID
+);
+define_arena_id!(
+    /// Identifies one generic function template.
+    GenericLIRFunctionID
+);
+define_arena_id!(
+    /// Identifies a generic wrapper around an inner declaration.
+    GenericLIRGenericID
+);
+define_arena_id!(
+    /// Identifies one compile-time parameter introduced by a generic wrapper.
+    GenericLIRBinderID
+);
+define_arena_id!(
+    /// Identifies a constraint imposed on a generic binder.
+    GenericLIRConformanceRequirementID
+);
+define_arena_id!(
+    /// Identifies a callable requirement declared by a protocol constructor.
+    GenericLIRProtocolRequirementID
+);
+define_arena_id!(
+    /// Identifies a structural compile-time term.
+    GenericLIRCompileTimeTermID
+);
+define_arena_id!(
+    /// Identifies an immutable chain of generic arguments and evidence.
+    GenericLIRSubstitutionEnvironmentID
+);
+define_arena_id!(
+    /// Identifies a protocol constructor before it is applied to a subject.
+    GenericLIRProtocolConstructorID
+);
+define_arena_id!(
+    /// Identifies a protocol proposition applied to a particular subject.
+    GenericLIRProtocolPropositionID
+);
+define_arena_id!(
+    /// Identifies complete evidence for one protocol proposition.
+    GenericLIRConformanceWitnessID
+);
+define_arena_id!(
+    /// Identifies one plain or conformance implementation body.
+    GenericLIRImplementationID
+);
+
+/// Identifies a runtime SSA value within one generic function template.
+///
+/// The function handle transitively carries the program owner, while `index`
+/// is unique among parameters, block parameters, and instruction results in
+/// that function.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct GenericLIRValueID {
+    function: GenericLIRFunctionID,
+    index: usize,
+}
+
+impl GenericLIRValueID {
+    pub(crate) const fn new(function: GenericLIRFunctionID, index: usize) -> Self {
+        Self { function, index }
+    }
+
+    /// Returns the template in which this value is defined.
+    pub const fn function(self) -> GenericLIRFunctionID {
+        self.function
+    }
+
+    /// Returns the value's stable index within its template.
+    pub const fn index(self) -> usize {
+        self.index
+    }
+}
+
+/// The self-contained generic representation of one checked Lace program.
+///
+/// Every cross-reference is an owner-qualified ID.  A resolver returns `None`
+/// both for an out-of-range index and for a handle from another program.
+#[derive(Debug)]
+pub struct GenericLIRProgram {
+    id: GenericLIRProgramID,
+    empty_environment: GenericLIRSubstitutionEnvironmentID,
+    modules: Vec<GenericLIRModule>,
+    bindings: Vec<GenericLIRBinding>,
+    declarations: Vec<GenericLIRDeclaration>,
+    functions: Vec<GenericLIRFunction>,
+    generics: Vec<GenericLIRGeneric>,
+    binders: Vec<GenericLIRBinder>,
+    conformance_requirements: Vec<GenericLIRConformanceRequirement>,
+    protocol_requirements: Vec<GenericLIRProtocolRequirement>,
+    terms: Vec<GenericLIRCompileTimeTerm>,
+    environments: Vec<GenericLIRSubstitutionEnvironment>,
+    protocol_constructors: Vec<GenericLIRProtocolConstructor>,
+    protocol_propositions: Vec<GenericLIRProtocolProposition>,
+    conformance_witnesses: Vec<GenericLIRConformanceWitness>,
+    implementations: Vec<GenericLIRImplementation>,
+}
+
+/// Arena contents passed across the crate-private construction boundary.
+#[derive(Debug)]
+pub(crate) struct GenericLIRProgramParts {
+    pub(crate) empty_environment: GenericLIRSubstitutionEnvironmentID,
+    pub(crate) modules: Vec<GenericLIRModule>,
+    pub(crate) bindings: Vec<GenericLIRBinding>,
+    pub(crate) declarations: Vec<GenericLIRDeclaration>,
+    pub(crate) functions: Vec<GenericLIRFunction>,
+    pub(crate) generics: Vec<GenericLIRGeneric>,
+    pub(crate) binders: Vec<GenericLIRBinder>,
+    pub(crate) conformance_requirements: Vec<GenericLIRConformanceRequirement>,
+    pub(crate) protocol_requirements: Vec<GenericLIRProtocolRequirement>,
+    pub(crate) terms: Vec<GenericLIRCompileTimeTerm>,
+    pub(crate) environments: Vec<GenericLIRSubstitutionEnvironment>,
+    pub(crate) protocol_constructors: Vec<GenericLIRProtocolConstructor>,
+    pub(crate) protocol_propositions: Vec<GenericLIRProtocolProposition>,
+    pub(crate) conformance_witnesses: Vec<GenericLIRConformanceWitness>,
+    pub(crate) implementations: Vec<GenericLIRImplementation>,
+}
+
+impl GenericLIRProgram {
+    /// Allocates a fresh owner for a crate-private builder.
+    pub(crate) fn fresh_id() -> GenericLIRProgramID {
+        let id = NEXT_GENERIC_LIR_PROGRAM_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                next.checked_add(1)
+            })
+            .expect("generic LIR program identity space exhausted");
+
+        GenericLIRProgramID(id)
+    }
+
+    /// Seals already validated arena contents into a read-only program.
+    pub(crate) fn from_parts(id: GenericLIRProgramID, parts: GenericLIRProgramParts) -> Self {
+        let program = Self {
+            id,
+            empty_environment: parts.empty_environment,
+            modules: parts.modules,
+            bindings: parts.bindings,
+            declarations: parts.declarations,
+            functions: parts.functions,
+            generics: parts.generics,
+            binders: parts.binders,
+            conformance_requirements: parts.conformance_requirements,
+            protocol_requirements: parts.protocol_requirements,
+            terms: parts.terms,
+            environments: parts.environments,
+            protocol_constructors: parts.protocol_constructors,
+            protocol_propositions: parts.protocol_propositions,
+            conformance_witnesses: parts.conformance_witnesses,
+            implementations: parts.implementations,
+        };
+
+        program.assert_structural_invariants();
+        program
+    }
+
+    /// Checks the cross-arena facts that make substitution and evidence
+    /// consumption deterministic for every later phase.
+    ///
+    /// These assertions guard a compiler-owned construction boundary. Invalid
+    /// state here is a lowering bug, not a source-language error, and must not
+    /// be published as an apparently successful generic LIR program.
+    fn assert_structural_invariants(&self) {
+        self.assert_arena_identity_invariants();
+
+        let empty_environments = self
+            .environments
+            .iter()
+            .filter(|environment| {
+                matches!(
+                    environment.kind(),
+                    GenericLIRSubstitutionEnvironmentKind::Empty
+                )
+            })
+            .count();
+        assert_eq!(
+            empty_environments, 1,
+            "generic LIR has exactly one empty substitution environment"
+        );
+        assert!(matches!(
+            self.environment(self.empty_environment)
+                .expect("the empty substitution environment belongs to its program")
+                .kind(),
+            GenericLIRSubstitutionEnvironmentKind::Empty
+        ));
+
+        let mut top_level_bindings = HashSet::new();
+        for module in &self.modules {
+            for binding in module.bindings() {
+                self.binding(*binding)
+                    .expect("module bindings belong to their generic LIR program");
+                assert!(
+                    top_level_bindings.insert(*binding),
+                    "one binding appears at most once in module presentation order"
+                );
+            }
+        }
+
+        for binding in &self.bindings {
+            self.assert_binding_invariants(binding);
+        }
+        for declaration in &self.declarations {
+            self.assert_declaration_invariants(declaration);
+        }
+        for generic in &self.generics {
+            self.assert_generic_invariants(generic);
+        }
+        for binder in &self.binders {
+            self.assert_binder_invariants(binder);
+        }
+        for requirement in &self.conformance_requirements {
+            self.assert_conformance_requirement_invariants(requirement);
+        }
+        for constructor in &self.protocol_constructors {
+            self.assert_protocol_constructor_invariants(constructor);
+        }
+        for requirement in &self.protocol_requirements {
+            self.assert_protocol_requirement_invariants(requirement);
+        }
+        for implementation in &self.implementations {
+            self.assert_implementation_invariants(implementation);
+        }
+
+        let mut canonical_environments = HashSet::new();
+        for environment in &self.environments {
+            assert!(
+                canonical_environments.insert(environment.kind()),
+                "equal substitution environments must share one identity"
+            );
+            self.assert_environment_invariants(environment);
+        }
+
+        let mut canonical_terms = HashSet::new();
+        for term in &self.terms {
+            assert!(
+                canonical_terms.insert((term.type_descriptor(), term.kind())),
+                "equal compile-time terms must share one identity"
+            );
+            self.assert_term_references(term);
+        }
+        self.assert_term_graph_is_acyclic();
+
+        let mut canonical_propositions = HashSet::new();
+        for proposition in &self.protocol_propositions {
+            assert!(
+                canonical_propositions.insert((proposition.constructor(), proposition.arguments())),
+                "equal protocol propositions must share one identity"
+            );
+            self.assert_proposition_invariants(proposition);
+        }
+
+        let mut canonical_witnesses = HashSet::new();
+        for witness in &self.conformance_witnesses {
+            assert!(
+                canonical_witnesses.insert((
+                    witness.proposition(),
+                    witness.implementation(),
+                    witness.requirements(),
+                )),
+                "equal conformance witnesses must share one identity"
+            );
+            self.assert_witness_invariants(witness);
+        }
+
+        for function in &self.functions {
+            self.assert_function_invariants(function);
+        }
+    }
+
+    fn assert_arena_identity_invariants(&self) {
+        macro_rules! assert_arena_ids {
+            ($arena:expr, $id:ident, $name:literal) => {
+                for (index, record) in $arena.iter().enumerate() {
+                    assert_eq!(
+                        record.id(),
+                        $id::new(self.id, index),
+                        concat!($name, " identity matches its owner and arena slot")
+                    );
+                }
+            };
+        }
+
+        assert_arena_ids!(self.modules, GenericLIRModuleID, "module");
+        assert_arena_ids!(self.bindings, GenericLIRBindingID, "binding");
+        assert_arena_ids!(self.declarations, GenericLIRDeclarationID, "declaration");
+        assert_arena_ids!(self.functions, GenericLIRFunctionID, "function");
+        assert_arena_ids!(self.generics, GenericLIRGenericID, "generic");
+        assert_arena_ids!(self.binders, GenericLIRBinderID, "binder");
+        assert_arena_ids!(
+            self.conformance_requirements,
+            GenericLIRConformanceRequirementID,
+            "conformance requirement"
+        );
+        assert_arena_ids!(
+            self.protocol_requirements,
+            GenericLIRProtocolRequirementID,
+            "protocol requirement"
+        );
+        assert_arena_ids!(self.terms, GenericLIRCompileTimeTermID, "compile-time term");
+        assert_arena_ids!(
+            self.environments,
+            GenericLIRSubstitutionEnvironmentID,
+            "substitution environment"
+        );
+        assert_arena_ids!(
+            self.protocol_constructors,
+            GenericLIRProtocolConstructorID,
+            "protocol constructor"
+        );
+        assert_arena_ids!(
+            self.protocol_propositions,
+            GenericLIRProtocolPropositionID,
+            "protocol proposition"
+        );
+        assert_arena_ids!(
+            self.conformance_witnesses,
+            GenericLIRConformanceWitnessID,
+            "conformance witness"
+        );
+        assert_arena_ids!(
+            self.implementations,
+            GenericLIRImplementationID,
+            "implementation"
+        );
+    }
+
+    fn assert_binding_invariants(&self, binding: &GenericLIRBinding) {
+        let outermost = self
+            .declaration(binding.outermost_content())
+            .expect("binding outermost contents belong to their generic LIR program");
+        assert_eq!(
+            outermost.binding(),
+            binding.id(),
+            "a binding's outermost content belongs to that binding"
+        );
+        assert!(
+            outermost.outer_content().is_none(),
+            "a binding's outermost content has no enclosing content layer"
+        );
+
+        if let GenericLIRBindingOrigin::Synthesized { parent, .. } = binding.origin() {
+            self.binding(parent)
+                .expect("synthesized binding parents belong to their generic LIR program");
+            assert_ne!(
+                parent,
+                binding.id(),
+                "a synthesized binding cannot be its own parent"
+            );
+        }
+    }
+
+    fn assert_declaration_invariants(&self, declaration: &GenericLIRDeclaration) {
+        let binding = self
+            .binding(declaration.binding())
+            .expect("declaration bindings belong to their generic LIR program");
+
+        let mut visited = HashSet::new();
+        let mut cursor = declaration.id();
+        loop {
+            assert!(
+                visited.insert(cursor),
+                "declaration outer-content chains are acyclic"
+            );
+            let current = self
+                .declaration(cursor)
+                .expect("outer declaration contents belong to their generic LIR program");
+            assert_eq!(
+                current.binding(),
+                declaration.binding(),
+                "all content layers of one declaration share one binding"
+            );
+            let Some(outer) = current.outer_content() else {
+                assert_eq!(
+                    cursor,
+                    binding.outermost_content(),
+                    "every content layer reaches its binding's outermost content"
+                );
+                break;
+            };
+            cursor = outer;
+        }
+
+        match declaration.kind() {
+            GenericLIRDeclarationKind::Alias
+            | GenericLIRDeclarationKind::BuiltinType(_)
+            | GenericLIRDeclarationKind::KernelIntrinsic(_) => {}
+            GenericLIRDeclarationKind::Function(id) => {
+                let function = self
+                    .function(id)
+                    .expect("function content resolves its generic LIR function");
+                assert_eq!(function.declaration(), declaration.id());
+            }
+            GenericLIRDeclarationKind::FunctionParameter {
+                function,
+                ordinal,
+                opaque_type_parameter,
+            } => {
+                let function_declaration = self
+                    .declaration(function)
+                    .expect("function-parameter owners belong to their generic LIR program");
+                let GenericLIRDeclarationKind::Function(function_id) = function_declaration.kind()
+                else {
+                    panic!("a function parameter's owner is function content")
+                };
+                let function = self
+                    .function(function_id)
+                    .expect("function-parameter owner content resolves its function");
+                assert_eq!(
+                    function
+                        .parameters()
+                        .get(ordinal)
+                        .map(|parameter| parameter.declaration()),
+                    Some(declaration.id()),
+                    "function parameters preserve declaration ordinal"
+                );
+                if let Some(binding) = opaque_type_parameter {
+                    self.binding(binding).expect(
+                        "opaque function-parameter type bindings belong to their generic LIR program",
+                    );
+                }
+            }
+            GenericLIRDeclarationKind::Generic(id) => {
+                let generic = self
+                    .generic(id)
+                    .expect("generic content resolves its generic LIR wrapper");
+                assert_eq!(generic.declaration(), declaration.id());
+            }
+            GenericLIRDeclarationKind::GenericParameter(id) => {
+                let binder = self
+                    .binder(id)
+                    .expect("generic-parameter content resolves its binder");
+                assert_eq!(binder.declaration(), declaration.id());
+            }
+            GenericLIRDeclarationKind::Protocol(id) => {
+                let constructor = self
+                    .protocol_constructor(id)
+                    .expect("protocol content resolves its constructor");
+                assert_eq!(constructor.declaration(), declaration.id());
+            }
+            GenericLIRDeclarationKind::FunctionRequirement(id) => {
+                let requirement = self
+                    .protocol_requirement(id)
+                    .expect("function-requirement content resolves its requirement");
+                assert_eq!(requirement.declaration(), declaration.id());
+            }
+            GenericLIRDeclarationKind::FunctionRequirementParameter {
+                requirement,
+                ordinal,
+            } => {
+                let requirement_declaration = self.declaration(requirement).expect(
+                    "function-requirement parameter owners belong to their generic LIR program",
+                );
+                let GenericLIRDeclarationKind::FunctionRequirement(requirement_id) =
+                    requirement_declaration.kind()
+                else {
+                    panic!("a function-requirement parameter's owner is requirement content")
+                };
+                let requirement = self
+                    .protocol_requirement(requirement_id)
+                    .expect("function-requirement owner content resolves its requirement");
+                assert_eq!(
+                    requirement.parameters().get(ordinal).copied(),
+                    Some(declaration.id()),
+                    "function-requirement parameters preserve declaration ordinal"
+                );
+            }
+            GenericLIRDeclarationKind::Implementation(id) => {
+                let implementation = self
+                    .implementation(id)
+                    .expect("implementation content resolves its implementation body");
+                assert_eq!(implementation.declaration(), declaration.id());
+            }
+        }
+    }
+
+    fn assert_generic_invariants(&self, generic: &GenericLIRGeneric) {
+        let declaration = self
+            .declaration(generic.declaration())
+            .expect("generic wrapper declarations belong to their generic LIR program");
+        assert_eq!(
+            declaration.kind(),
+            GenericLIRDeclarationKind::Generic(generic.id())
+        );
+        let inner = self
+            .declaration(generic.inner_declaration())
+            .expect("generic inner declarations belong to their generic LIR program");
+        assert_eq!(
+            inner.outer_content(),
+            Some(generic.declaration()),
+            "a generic's inner declaration names that generic as its outer content"
+        );
+
+        let mut binders = HashSet::new();
+        let mut written = 0;
+        for binder in generic.binders() {
+            assert!(
+                binders.insert(*binder),
+                "a generic telescope has unique binders"
+            );
+            let binder = self
+                .binder(*binder)
+                .expect("generic binders belong to their generic LIR program");
+            assert_eq!(binder.generic(), generic.id());
+            if matches!(binder.presentation(), GenericLIRBinderPresentation::Written) {
+                written += 1;
+            }
+        }
+        assert_eq!(
+            generic.written_parameter_count(),
+            written,
+            "a generic's written-parameter count matches binder presentation"
+        );
+
+        let mut requirements = HashSet::new();
+        for requirement in generic.requirements() {
+            assert!(
+                requirements.insert(*requirement),
+                "a generic telescope has unique conformance requirements"
+            );
+            let requirement = self
+                .conformance_requirement(*requirement)
+                .expect("generic requirements belong to their generic LIR program");
+            assert_eq!(requirement.generic(), generic.id());
+        }
+    }
+
+    fn assert_binder_invariants(&self, binder: &GenericLIRBinder) {
+        let declaration = self
+            .declaration(binder.declaration())
+            .expect("binder declarations belong to their generic LIR program");
+        assert_eq!(
+            declaration.kind(),
+            GenericLIRDeclarationKind::GenericParameter(binder.id())
+        );
+        let generic = self
+            .generic(binder.generic())
+            .expect("binder owners belong to their generic LIR program");
+        assert!(generic.binders().contains(&binder.id()));
+        self.term(binder.parameter_type().term())
+            .expect("binder types belong to their generic LIR program");
+    }
+
+    fn assert_conformance_requirement_invariants(
+        &self,
+        requirement: &GenericLIRConformanceRequirement,
+    ) {
+        let generic = self
+            .generic(requirement.generic())
+            .expect("conformance-requirement owners belong to their generic LIR program");
+        assert!(generic.requirements().contains(&requirement.id()));
+        self.protocol_proposition(requirement.proposition())
+            .expect("conformance-requirement propositions belong to their generic LIR program");
+    }
+
+    fn assert_protocol_constructor_invariants(&self, constructor: &GenericLIRProtocolConstructor) {
+        let declaration = self
+            .declaration(constructor.declaration())
+            .expect("protocol declarations belong to their generic LIR program");
+        assert_eq!(
+            declaration.kind(),
+            GenericLIRDeclarationKind::Protocol(constructor.id())
+        );
+        let generic = self.protocol_generic(constructor);
+        let this = self
+            .binder(constructor.this_parameter())
+            .expect("protocol This binders belong to their generic LIR program");
+        assert_eq!(this.generic(), generic.id());
+        assert!(matches!(
+            this.presentation(),
+            GenericLIRBinderPresentation::InterfaceThis
+        ));
+
+        let mut requirements = HashSet::new();
+        for requirement in constructor.requirements() {
+            assert!(
+                requirements.insert(*requirement),
+                "a protocol constructor has unique callable requirements"
+            );
+            let requirement = self
+                .protocol_requirement(*requirement)
+                .expect("protocol requirements belong to their generic LIR program");
+            assert_eq!(requirement.protocol(), constructor.id());
+        }
+    }
+
+    fn protocol_generic(&self, constructor: &GenericLIRProtocolConstructor) -> &GenericLIRGeneric {
+        let declaration = self
+            .declaration(constructor.declaration())
+            .expect("protocol declarations belong to their generic LIR program");
+        let outer = declaration
+            .outer_content()
+            .expect("protocol content has an enclosing generic telescope");
+        let outer = self
+            .declaration(outer)
+            .expect("protocol generic content belongs to its generic LIR program");
+        let GenericLIRDeclarationKind::Generic(generic) = outer.kind() else {
+            panic!("protocol content is immediately enclosed by generic content")
+        };
+        let generic = self
+            .generic(generic)
+            .expect("protocol generic content resolves its wrapper");
+        assert_eq!(generic.inner_declaration(), constructor.declaration());
+        generic
+    }
+
+    fn assert_protocol_requirement_invariants(&self, requirement: &GenericLIRProtocolRequirement) {
+        let exposed = self
+            .declaration(requirement.exposed_declaration())
+            .expect("exposed protocol requirements belong to their generic LIR program");
+        let declaration = self
+            .declaration(requirement.declaration())
+            .expect("protocol-requirement declarations belong to their generic LIR program");
+        assert_eq!(
+            declaration.kind(),
+            GenericLIRDeclarationKind::FunctionRequirement(requirement.id())
+        );
+        assert!(
+            self.declaration_is_content_of(declaration.id(), exposed.id()),
+            "a requirement's callable content belongs to its exposed declaration"
+        );
+        let constructor = self
+            .protocol_constructor(requirement.protocol())
+            .expect("protocol-requirement owners belong to their generic LIR program");
+        assert!(constructor.requirements().contains(&requirement.id()));
+
+        let mut parameters = HashSet::new();
+        for (ordinal, parameter) in requirement.parameters().iter().enumerate() {
+            assert!(
+                parameters.insert(*parameter),
+                "a protocol requirement has unique parameter declarations"
+            );
+            let parameter = self
+                .declaration(*parameter)
+                .expect("protocol-requirement parameters belong to their generic LIR program");
+            assert_eq!(
+                parameter.kind(),
+                GenericLIRDeclarationKind::FunctionRequirementParameter {
+                    requirement: requirement.declaration(),
+                    ordinal,
+                }
+            );
+        }
+    }
+
+    fn assert_implementation_invariants(&self, implementation: &GenericLIRImplementation) {
+        let declaration = self
+            .declaration(implementation.declaration())
+            .expect("implementation declarations belong to their generic LIR program");
+        assert_eq!(
+            declaration.kind(),
+            GenericLIRDeclarationKind::Implementation(implementation.id())
+        );
+        let mut members = HashSet::new();
+        for member in implementation.direct_members() {
+            self.declaration(*member)
+                .expect("implementation members belong to their generic LIR program");
+            assert!(
+                members.insert(*member),
+                "an implementation lists each direct member exactly once"
+            );
+        }
+    }
+
+    fn assert_term_references(&self, term: &GenericLIRCompileTimeTerm) {
+        if let GenericLIRCompileTimeTermType::Known(type_) = term.type_descriptor() {
+            self.term(type_.term())
+                .expect("compile-time term types belong to their generic LIR program");
+        }
+
+        match term.kind() {
+            GenericLIRCompileTimeTermKind::Concrete(value) => match value {
+                GenericLIRConcreteValue::SignedInteger { type_, .. } => {
+                    self.term(type_.term()).expect(
+                        "concrete signed-integer types belong to their generic LIR program",
+                    );
+                }
+                GenericLIRConcreteValue::ProtocolConstructor(constructor) => {
+                    self.protocol_constructor(*constructor).expect(
+                        "concrete protocol constructors belong to their generic LIR program",
+                    );
+                }
+                GenericLIRConcreteValue::ProtocolProposition(proposition) => {
+                    self.protocol_proposition(*proposition).expect(
+                        "concrete protocol propositions belong to their generic LIR program",
+                    );
+                }
+                GenericLIRConcreteValue::ConformanceWitness(witness) => {
+                    self.conformance_witness(*witness).expect(
+                        "concrete conformance witnesses belong to their generic LIR program",
+                    );
+                }
+                GenericLIRConcreteValue::BuiltinType(_) | GenericLIRConcreteValue::Universe(_) => {}
+            },
+            GenericLIRCompileTimeTermKind::Binder(reference) => {
+                self.binder(reference.binder())
+                    .expect("binder terms belong to their generic LIR program");
+                self.environment(reference.environment())
+                    .expect("binder-term environments belong to their generic LIR program");
+            }
+            GenericLIRCompileTimeTermKind::IntrinsicApplication { arguments, .. } => {
+                for argument in arguments {
+                    self.term(*argument).expect(
+                        "compile-time intrinsic arguments belong to their generic LIR program",
+                    );
+                }
+            }
+            GenericLIRCompileTimeTermKind::Specialization {
+                declaration,
+                arguments,
+            } => {
+                self.declaration(declaration.declaration())
+                    .expect("specialized declarations belong to their generic LIR program");
+                self.environment(declaration.environment()).expect(
+                    "specialized declaration environments belong to their generic LIR program",
+                );
+                for argument in arguments {
+                    self.term(*argument)
+                        .expect("specialization arguments belong to their generic LIR program");
+                }
+            }
+        }
+    }
+
+    fn assert_term_graph_is_acyclic(&self) {
+        // Structural terms form a DAG. Type descriptors are edges too: a term
+        // cannot acquire a finite representation by using itself as its type.
+        let mut states = vec![0_u8; self.terms.len()];
+        for term in &self.terms {
+            self.assert_term_is_acyclic(term.id(), &mut states);
+        }
+    }
+
+    fn assert_term_is_acyclic(&self, id: GenericLIRCompileTimeTermID, states: &mut [u8]) {
+        let term = self
+            .term(id)
+            .expect("term graph edges belong to their generic LIR program");
+        match states[id.index()] {
+            2 => return,
+            1 => panic!("compile-time structural term graphs are acyclic"),
+            _ => states[id.index()] = 1,
+        }
+
+        if let GenericLIRCompileTimeTermType::Known(type_) = term.type_descriptor() {
+            self.assert_term_is_acyclic(type_.term(), states);
+        }
+        match term.kind() {
+            GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::SignedInteger {
+                type_,
+                ..
+            }) => self.assert_term_is_acyclic(type_.term(), states),
+            GenericLIRCompileTimeTermKind::IntrinsicApplication { arguments, .. }
+            | GenericLIRCompileTimeTermKind::Specialization { arguments, .. } => {
+                for argument in arguments {
+                    self.assert_term_is_acyclic(*argument, states);
+                }
+            }
+            GenericLIRCompileTimeTermKind::Concrete(_)
+            | GenericLIRCompileTimeTermKind::Binder(_) => {}
+        }
+
+        states[id.index()] = 2;
+    }
+
+    fn assert_proposition_invariants(&self, proposition: &GenericLIRProtocolProposition) {
+        let constructor = self
+            .protocol_constructor(proposition.constructor())
+            .expect("protocol propositions' constructors belong to their generic LIR program");
+        assert_eq!(
+            proposition.arguments().len(),
+            self.protocol_generic(constructor).binders().len(),
+            "a protocol proposition supplies one argument per constructor binder"
+        );
+        for argument in proposition.arguments() {
+            self.term(*argument)
+                .expect("protocol proposition arguments belong to their generic LIR program");
+        }
+    }
+
+    fn assert_environment_invariants(&self, environment: &GenericLIRSubstitutionEnvironment) {
+        let GenericLIRSubstitutionEnvironmentKind::Frame {
+            parent,
+            generic,
+            arguments,
+            evidence,
+        } = environment.kind()
+        else {
+            return;
+        };
+
+        assert_eq!(
+            generic.environment(),
+            *parent,
+            "a substitution frame's generic occurrence has its parent environment"
+        );
+        let generic = self
+            .generic(generic.generic())
+            .expect("a substitution frame's generic belongs to its program");
+        assert_eq!(
+            arguments.len(),
+            generic.binders().len(),
+            "a substitution frame supplies one argument per generic binder"
+        );
+        assert_eq!(
+            evidence.len(),
+            generic.requirements().len(),
+            "a substitution frame supplies one evidence value per generic requirement"
+        );
+        for argument in arguments {
+            self.term(*argument)
+                .expect("substitution arguments belong to their generic LIR program");
+        }
+        for evidence in evidence {
+            match evidence {
+                GenericLIREvidence::Abstract(reference) => {
+                    self.conformance_requirement(reference.requirement())
+                        .expect("abstract evidence belongs to its generic LIR program");
+                    self.environment(reference.environment())
+                        .expect("abstract evidence environments belong to their program");
+                }
+                GenericLIREvidence::Concrete(witness) => {
+                    self.conformance_witness(*witness)
+                        .expect("concrete evidence belongs to its generic LIR program");
+                }
+            }
+        }
+
+        let mut visited = HashSet::new();
+        let mut cursor = environment.id();
+        loop {
+            assert!(
+                visited.insert(cursor),
+                "substitution environment parent chains are acyclic"
+            );
+            let current = self
+                .environment(cursor)
+                .expect("substitution environment parents belong to their program");
+            match current.kind() {
+                GenericLIRSubstitutionEnvironmentKind::Empty => {
+                    assert_eq!(cursor, self.empty_environment);
+                    break;
+                }
+                GenericLIRSubstitutionEnvironmentKind::Frame { parent, .. } => cursor = *parent,
+            }
+        }
+    }
+
+    fn assert_witness_invariants(&self, witness: &GenericLIRConformanceWitness) {
+        let proposition = self
+            .protocol_proposition(witness.proposition())
+            .expect("a conformance witness's proposition belongs to its program");
+        let constructor = self
+            .protocol_constructor(proposition.constructor())
+            .expect("a witnessed proposition's constructor belongs to its program");
+        assert_eq!(
+            witness.requirements().len(),
+            constructor.requirements().len(),
+            "a conformance witness maps every protocol requirement exactly once"
+        );
+
+        let implementation = self
+            .implementation(witness.implementation().implementation())
+            .expect("a conformance witness's implementation belongs to its program");
+        assert_eq!(
+            implementation.kind(),
+            GenericLIRImplementationKind::Conformance,
+            "a conformance witness is backed by a conformance implementation"
+        );
+        self.environment(witness.implementation().environment())
+            .expect("a conformance witness's implementation environment belongs to its program");
+
+        for (mapping, requirement) in witness
+            .requirements()
+            .iter()
+            .zip(constructor.requirements())
+        {
+            let requirement = self
+                .protocol_requirement(*requirement)
+                .expect("a protocol constructor's requirements belong to its program");
+            assert_eq!(
+                mapping.requirement().declaration(),
+                requirement.exposed_declaration(),
+                "witness mappings follow protocol requirement declaration order"
+            );
+            self.environment(mapping.requirement().environment())
+                .expect("specialized requirement environments belong to their program");
+            match mapping.implementation() {
+                GenericLIRRequirementImplementationReference::Function(reference) => {
+                    let function = self
+                        .function(reference.template())
+                        .expect("witness callables belong to their generic LIR program");
+                    self.environment(reference.environment())
+                        .expect("witness callable environments belong to their program");
+                    assert!(
+                        implementation.direct_members().iter().any(|member| {
+                            self.declaration_is_content_of(function.declaration(), *member)
+                        }),
+                        "a function witness names a direct member of its implementation"
+                    );
+                }
+                GenericLIRRequirementImplementationReference::Generic(reference) => {
+                    let generic = self
+                        .generic(reference.generic())
+                        .expect("generic witnesses belong to their generic LIR program");
+                    self.environment(reference.environment())
+                        .expect("generic witness environments belong to their program");
+                    assert!(
+                        implementation.direct_members().iter().any(|member| {
+                            self.declaration_is_content_of(generic.declaration(), *member)
+                        }),
+                        "a generic witness names a direct member of its implementation"
+                    );
+                }
+                GenericLIRRequirementImplementationReference::KernelIntrinsic(intrinsic) => {
+                    assert!(
+                        implementation.direct_members().iter().any(|member| {
+                            matches!(
+                                self.declaration(*member).map(GenericLIRDeclaration::kind),
+                                Some(GenericLIRDeclarationKind::KernelIntrinsic(member_intrinsic))
+                                    if member_intrinsic == intrinsic
+                            )
+                        }),
+                        "a kernel witness names a matching direct implementation member"
+                    );
+                }
+            }
+        }
+    }
+
+    fn declaration_is_content_of(
+        &self,
+        declaration: GenericLIRDeclarationID,
+        outermost: GenericLIRDeclarationID,
+    ) -> bool {
+        let mut cursor = declaration;
+        loop {
+            if cursor == outermost {
+                return true;
+            }
+            let Some(outer) = self
+                .declaration(cursor)
+                .expect("declaration-content chains belong to their generic LIR program")
+                .outer_content()
+            else {
+                return false;
+            };
+            cursor = outer;
+        }
+    }
+
+    fn assert_function_invariants(&self, function: &GenericLIRFunction) {
+        let declaration = self
+            .declaration(function.declaration())
+            .expect("function declarations belong to their generic LIR program");
+        assert_eq!(
+            declaration.kind(),
+            GenericLIRDeclarationKind::Function(function.id())
+        );
+        self.term(function.return_type().term())
+            .expect("function return types belong to their generic LIR program");
+
+        let mut defined_values = HashSet::new();
+        for (ordinal, parameter) in function.parameters().iter().enumerate() {
+            assert_eq!(
+                parameter.value().function(),
+                function.id(),
+                "a function parameter's value belongs to that function"
+            );
+            assert!(
+                defined_values.insert(parameter.value()),
+                "a function defines each runtime value exactly once"
+            );
+            let parameter_declaration = self
+                .declaration(parameter.declaration())
+                .expect("function parameter declarations belong to their generic LIR program");
+            let GenericLIRDeclarationKind::FunctionParameter {
+                function: owner,
+                ordinal: declared_ordinal,
+                ..
+            } = parameter_declaration.kind()
+            else {
+                panic!("function parameter entries name parameter declaration content")
+            };
+            assert_eq!(
+                (owner, declared_ordinal),
+                (function.declaration(), ordinal),
+                "function parameters preserve owner and declaration order"
+            );
+            self.term(parameter.type_().term())
+                .expect("function parameter types belong to their generic LIR program");
+        }
+
+        for block in function.blocks() {
+            for instruction in block.instructions() {
+                assert_eq!(
+                    instruction.result().function(),
+                    function.id(),
+                    "an instruction result belongs to its enclosing function"
+                );
+                self.term(instruction.result_type().term())
+                    .expect("instruction result types belong to their generic LIR program");
+                match instruction.kind() {
+                    GenericLIRInstructionKind::IntegerConstant(_) => {}
+                    GenericLIRInstructionKind::Call {
+                        callable,
+                        arguments,
+                    } => {
+                        match callable {
+                            GenericLIRCallableReference::Function(reference) => {
+                                self.function(reference.template()).expect(
+                                    "called function templates belong to their generic LIR program",
+                                );
+                                self.environment(reference.environment()).expect(
+                                    "called function environments belong to their generic LIR program",
+                                );
+                            }
+                            GenericLIRCallableReference::KernelIntrinsic(_) => {}
+                        }
+                        for argument in arguments {
+                            assert_eq!(
+                                argument.function(),
+                                function.id(),
+                                "call arguments belong to the calling function"
+                            );
+                            assert!(
+                                defined_values.contains(argument),
+                                "call arguments are defined before their use"
+                            );
+                        }
+                    }
+                    GenericLIRInstructionKind::MaterializeCompileTimeTerm { term } => {
+                        self.term(*term).expect(
+                            "materialized compile-time terms belong to their generic LIR program",
+                        );
+                    }
+                }
+                assert!(
+                    defined_values.insert(instruction.result()),
+                    "a function defines each runtime value exactly once"
+                );
+            }
+
+            match block.terminator().kind() {
+                GenericLIRTerminatorKind::Return(value) => {
+                    assert_eq!(
+                        value.function(),
+                        function.id(),
+                        "returned values belong to their enclosing function"
+                    );
+                    assert!(
+                        defined_values.contains(value),
+                        "returned values are defined before their use"
+                    );
+                }
+            }
+        }
+    }
+
+    fn resolve<'arena, T>(
+        &self,
+        owner: GenericLIRProgramID,
+        index: usize,
+        arena: &'arena [T],
+    ) -> Option<&'arena T> {
+        (owner == self.id).then(|| arena.get(index)).flatten()
+    }
+
+    /// Resolves a module owned by this program.
+    pub fn module(&self, id: GenericLIRModuleID) -> Option<&GenericLIRModule> {
+        self.resolve(id.owner, id.index, &self.modules)
+    }
+
+    /// Resolves a logical binding owned by this program.
+    pub fn binding(&self, id: GenericLIRBindingID) -> Option<&GenericLIRBinding> {
+        self.resolve(id.owner, id.index, &self.bindings)
+    }
+
+    /// Resolves an exact declaration-content layer owned by this program.
+    pub fn declaration(&self, id: GenericLIRDeclarationID) -> Option<&GenericLIRDeclaration> {
+        self.resolve(id.owner, id.index, &self.declarations)
+    }
+
+    /// Resolves a generic function template owned by this program.
+    pub fn function(&self, id: GenericLIRFunctionID) -> Option<&GenericLIRFunction> {
+        self.resolve(id.owner, id.index, &self.functions)
+    }
+
+    /// Resolves a generic wrapper owned by this program.
+    pub fn generic(&self, id: GenericLIRGenericID) -> Option<&GenericLIRGeneric> {
+        self.resolve(id.owner, id.index, &self.generics)
+    }
+
+    /// Resolves a generic binder owned by this program.
+    pub fn binder(&self, id: GenericLIRBinderID) -> Option<&GenericLIRBinder> {
+        self.resolve(id.owner, id.index, &self.binders)
+    }
+
+    /// Resolves a generic conformance requirement owned by this program.
+    pub fn conformance_requirement(
+        &self,
+        id: GenericLIRConformanceRequirementID,
+    ) -> Option<&GenericLIRConformanceRequirement> {
+        self.resolve(id.owner, id.index, &self.conformance_requirements)
+    }
+
+    /// Resolves a callable protocol requirement owned by this program.
+    pub fn protocol_requirement(
+        &self,
+        id: GenericLIRProtocolRequirementID,
+    ) -> Option<&GenericLIRProtocolRequirement> {
+        self.resolve(id.owner, id.index, &self.protocol_requirements)
+    }
+
+    /// Resolves a structural compile-time term owned by this program.
+    pub fn term(&self, id: GenericLIRCompileTimeTermID) -> Option<&GenericLIRCompileTimeTerm> {
+        self.resolve(id.owner, id.index, &self.terms)
+    }
+
+    /// Resolves a persistent substitution environment owned by this program.
+    pub fn environment(
+        &self,
+        id: GenericLIRSubstitutionEnvironmentID,
+    ) -> Option<&GenericLIRSubstitutionEnvironment> {
+        self.resolve(id.owner, id.index, &self.environments)
+    }
+
+    /// Returns the unique substitution environment containing no frames.
+    pub fn empty_environment(&self) -> GenericLIRSubstitutionEnvironmentID {
+        self.empty_environment
+    }
+
+    /// Resolves a protocol constructor owned by this program.
+    pub fn protocol_constructor(
+        &self,
+        id: GenericLIRProtocolConstructorID,
+    ) -> Option<&GenericLIRProtocolConstructor> {
+        self.resolve(id.owner, id.index, &self.protocol_constructors)
+    }
+
+    /// Resolves an applied protocol proposition owned by this program.
+    pub fn protocol_proposition(
+        &self,
+        id: GenericLIRProtocolPropositionID,
+    ) -> Option<&GenericLIRProtocolProposition> {
+        self.resolve(id.owner, id.index, &self.protocol_propositions)
+    }
+
+    /// Resolves complete conformance evidence owned by this program.
+    pub fn conformance_witness(
+        &self,
+        id: GenericLIRConformanceWitnessID,
+    ) -> Option<&GenericLIRConformanceWitness> {
+        self.resolve(id.owner, id.index, &self.conformance_witnesses)
+    }
+
+    /// Resolves a plain or conformance implementation owned by this program.
+    pub fn implementation(
+        &self,
+        id: GenericLIRImplementationID,
+    ) -> Option<&GenericLIRImplementation> {
+        self.resolve(id.owner, id.index, &self.implementations)
+    }
+
+    /// Returns all source modules in stable arena order.
+    pub fn modules(&self) -> &[GenericLIRModule] {
+        &self.modules
+    }
+
+    /// Returns all logical bindings in stable arena order.
+    pub fn bindings(&self) -> &[GenericLIRBinding] {
+        &self.bindings
+    }
+
+    /// Returns all declaration-content layers in stable arena order.
+    pub fn declarations(&self) -> &[GenericLIRDeclaration] {
+        &self.declarations
+    }
+
+    /// Returns all generic function templates in stable arena order.
+    pub fn functions(&self) -> &[GenericLIRFunction] {
+        &self.functions
+    }
+}
+
+/// One source module and its top-level binding order.
+///
+/// A module deliberately has no fabricated display name. Its binding names
+/// and source identity are sufficient for deterministic dumps and diagnostics.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenericLIRModule {
+    pub(crate) id: GenericLIRModuleID,
+    pub(crate) source_span: Option<Span>,
+    pub(crate) bindings: Vec<GenericLIRBindingID>,
+}
+
+impl GenericLIRModule {
+    pub fn id(&self) -> GenericLIRModuleID {
+        self.id
+    }
+    pub fn source_span(&self) -> Option<Span> {
+        self.source_span
+    }
+    pub fn bindings(&self) -> &[GenericLIRBindingID] {
+        &self.bindings
+    }
+}
+
+/// Whether a logical declaration participates in lookup under a written name.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GenericLIRBindingName {
+    Named {
+        text: String,
+        written_span: Option<Span>,
+    },
+    Anonymous,
+}
+
+impl GenericLIRBindingName {
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Self::Named { text, .. } => Some(text),
+            Self::Anonymous => None,
+        }
+    }
+
+    pub fn written_span(&self) -> Option<Span> {
+        match self {
+            Self::Named { written_span, .. } => *written_span,
+            Self::Anonymous => None,
+        }
+    }
+}
+
+/// The compiler operation responsible for one synthesized binding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GenericLIRSynthesizedBindingRole {
+    InterfaceThisParameter,
+    ArgumentPositionSomeTypeParameter { parameter_ordinal: usize },
+}
+
+/// Describes how a logical binding entered the generic LIR program.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GenericLIRBindingOrigin {
+    Source {
+        declaration_span: Span,
+    },
+    Prelude {
+        declaration_span: Span,
+    },
+    Synthesized {
+        parent: GenericLIRBindingID,
+        role: GenericLIRSynthesizedBindingRole,
+        diagnostic_anchor: Option<Span>,
+    },
+    Kernel,
+}
+
+/// One logical declaration, distinct from each of its content layers.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenericLIRBinding {
+    pub(crate) id: GenericLIRBindingID,
+    pub(crate) name: GenericLIRBindingName,
+    pub(crate) origin: GenericLIRBindingOrigin,
+    pub(crate) outermost_content: GenericLIRDeclarationID,
+}
+
+impl GenericLIRBinding {
+    pub fn id(&self) -> GenericLIRBindingID {
+        self.id
+    }
+    pub fn name(&self) -> &GenericLIRBindingName {
+        &self.name
+    }
+    pub fn origin(&self) -> GenericLIRBindingOrigin {
+        self.origin
+    }
+    pub fn outermost_content(&self) -> GenericLIRDeclarationID {
+        self.outermost_content
+    }
+}
+
+/// The semantic role of one exact declaration-content layer.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum GenericLIRDeclarationKind {
+    Alias,
+    Function(GenericLIRFunctionID),
+    FunctionParameter {
+        function: GenericLIRDeclarationID,
+        ordinal: usize,
+        opaque_type_parameter: Option<GenericLIRBindingID>,
+    },
+    Generic(GenericLIRGenericID),
+    GenericParameter(GenericLIRBinderID),
+    Protocol(GenericLIRProtocolConstructorID),
+    FunctionRequirement(GenericLIRProtocolRequirementID),
+    FunctionRequirementParameter {
+        requirement: GenericLIRDeclarationID,
+        ordinal: usize,
+    },
+    Implementation(GenericLIRImplementationID),
+    BuiltinType(GenericLIRBuiltinType),
+    KernelIntrinsic(GenericLIRKernelIntrinsic),
+}
+
+/// Prelude operations whose executable meaning is supplied by the compiler.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum GenericLIRKernelIntrinsic {
+    WidenInt32ToInt,
+}
+
+/// One exact declaration-content layer.
+///
+/// Wrapping and wrapped contents deliberately have distinct IDs even when
+/// source presents them as one logical declaration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenericLIRDeclaration {
+    pub(crate) id: GenericLIRDeclarationID,
+    pub(crate) binding: GenericLIRBindingID,
+    pub(crate) outer_content: Option<GenericLIRDeclarationID>,
+    pub(crate) kind: GenericLIRDeclarationKind,
+}
+
+impl GenericLIRDeclaration {
+    pub fn id(&self) -> GenericLIRDeclarationID {
+        self.id
+    }
+    pub fn binding(&self) -> GenericLIRBindingID {
+        self.binding
+    }
+    pub fn outer_content(&self) -> Option<GenericLIRDeclarationID> {
+        self.outer_content
+    }
+    pub fn kind(&self) -> GenericLIRDeclarationKind {
+        self.kind
+    }
+}
+
+/// A generic declaration layer surrounding one inner declaration layer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenericLIRGeneric {
+    pub(crate) id: GenericLIRGenericID,
+    pub(crate) declaration: GenericLIRDeclarationID,
+    pub(crate) source_span: Option<Span>,
+    pub(crate) binders: Vec<GenericLIRBinderID>,
+    pub(crate) written_parameter_count: usize,
+    pub(crate) requirements: Vec<GenericLIRConformanceRequirementID>,
+    pub(crate) inner_declaration: GenericLIRDeclarationID,
+}
+
+impl GenericLIRGeneric {
+    pub fn id(&self) -> GenericLIRGenericID {
+        self.id
+    }
+    pub fn declaration(&self) -> GenericLIRDeclarationID {
+        self.declaration
+    }
+    pub fn source_span(&self) -> Option<Span> {
+        self.source_span
+    }
+    pub fn binders(&self) -> &[GenericLIRBinderID] {
+        &self.binders
+    }
+    /// Returns the number of binders written explicitly in source.
+    ///
+    /// Written binders are a prefix for ordinary function and implementation
+    /// generics. Protocol telescopes instead begin with synthesized `This`, so
+    /// clients that need presentation order must inspect each binder's
+    /// [`GenericLIRBinderPresentation`] rather than treating this count as a
+    /// boundary index.
+    pub fn written_parameter_count(&self) -> usize {
+        self.written_parameter_count
+    }
+    pub fn requirements(&self) -> &[GenericLIRConformanceRequirementID] {
+        &self.requirements
+    }
+    pub fn inner_declaration(&self) -> GenericLIRDeclarationID {
+        self.inner_declaration
+    }
+}
+
+/// Records how a generic binder was presented by the source language.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum GenericLIRBinderPresentation {
+    Written,
+    InterfaceThis,
+    OpaqueFunctionParameter { parameter_ordinal: usize },
+}
+
+/// A typed compile-time parameter; type parameters are simply binders of `Type`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenericLIRBinder {
+    pub(crate) id: GenericLIRBinderID,
+    pub(crate) declaration: GenericLIRDeclarationID,
+    pub(crate) generic: GenericLIRGenericID,
+    pub(crate) parameter_type: GenericLIRType,
+    pub(crate) presentation: GenericLIRBinderPresentation,
+}
+
+impl GenericLIRBinder {
+    pub fn id(&self) -> GenericLIRBinderID {
+        self.id
+    }
+    pub fn declaration(&self) -> GenericLIRDeclarationID {
+        self.declaration
+    }
+    pub fn generic(&self) -> GenericLIRGenericID {
+        self.generic
+    }
+    pub fn parameter_type(&self) -> GenericLIRType {
+        self.parameter_type
+    }
+    pub fn presentation(&self) -> &GenericLIRBinderPresentation {
+        &self.presentation
+    }
+}
+
+/// A type represented by a compile-time term rather than a second type universe.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct GenericLIRType(GenericLIRCompileTimeTermID);
+
+impl GenericLIRType {
+    pub(crate) const fn new(term: GenericLIRCompileTimeTermID) -> Self {
+        Self(term)
+    }
+    pub const fn term(self) -> GenericLIRCompileTimeTermID {
+        self.0
+    }
+}
+
+/// The finite description of a compile-time term's type.
+///
+/// Ordinary terms point at an interned type term. A universe cannot contain an
+/// eagerly stored pointer to every successor in its infinite tower, so its
+/// type is synthesized from the retained level instead.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum GenericLIRCompileTimeTermType {
+    Known(GenericLIRType),
+    UniverseSuccessor(u32),
+}
+
+/// A structurally interned term retained for generic reasoning.
+///
+/// Construction must intern equal `(type_descriptor, kind)` pairs within one
+/// program. Canonical identity lets frames and specialization consumers compare
+/// terms without consulting semantic stores or rediscovering normalization.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct GenericLIRCompileTimeTerm {
+    pub(crate) id: GenericLIRCompileTimeTermID,
+    pub(crate) type_descriptor: GenericLIRCompileTimeTermType,
+    pub(crate) kind: GenericLIRCompileTimeTermKind,
+}
+
+impl GenericLIRCompileTimeTerm {
+    pub fn id(&self) -> GenericLIRCompileTimeTermID {
+        self.id
+    }
+    pub fn type_descriptor(&self) -> GenericLIRCompileTimeTermType {
+        self.type_descriptor
+    }
+    pub fn kind(&self) -> &GenericLIRCompileTimeTermKind {
+        &self.kind
+    }
+}
+
+/// Structural forms that can participate in canonical specialization keys.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum GenericLIRCompileTimeTermKind {
+    Concrete(GenericLIRConcreteValue),
+    Binder(GenericLIRBinderReference),
+    IntrinsicApplication {
+        intrinsic: GenericLIRCompileTimeIntrinsic,
+        arguments: Vec<GenericLIRCompileTimeTermID>,
+    },
+    Specialization {
+        declaration: GenericLIRDeclarationReference,
+        arguments: Vec<GenericLIRCompileTimeTermID>,
+    },
+}
+
+/// Closed values that require no compile-time evaluation environment.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum GenericLIRConcreteValue {
+    SignedInteger {
+        type_: GenericLIRType,
+        bit_width: u16,
+        value: i128,
+    },
+    BuiltinType(GenericLIRBuiltinType),
+    Universe(u32),
+    ProtocolConstructor(GenericLIRProtocolConstructorID),
+    ProtocolProposition(GenericLIRProtocolPropositionID),
+    ConformanceWitness(GenericLIRConformanceWitnessID),
+}
+
+/// Built-in types whose identity is intrinsic to the generic representation.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum GenericLIRBuiltinType {
+    Int,
+    Int32,
+    Protocol,
+    Type,
+    Unit,
+}
+
+/// Compile-time operations the first generic LIR can preserve structurally.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum GenericLIRCompileTimeIntrinsic {
+    AddInteger,
+}
+
+/// A declaration together with the environment that applies its enclosing binders.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct GenericLIRDeclarationReference {
+    declaration: GenericLIRDeclarationID,
+    environment: GenericLIRSubstitutionEnvironmentID,
+}
+
+impl GenericLIRDeclarationReference {
+    pub(crate) const fn new(
+        declaration: GenericLIRDeclarationID,
+        environment: GenericLIRSubstitutionEnvironmentID,
+    ) -> Self {
+        Self {
+            declaration,
+            environment,
+        }
+    }
+
+    pub fn declaration(self) -> GenericLIRDeclarationID {
+        self.declaration
+    }
+    pub fn environment(self) -> GenericLIRSubstitutionEnvironmentID {
+        self.environment
+    }
+}
+
+/// A generic wrapper together with substitutions for its enclosing context.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct GenericLIRGenericReference {
+    generic: GenericLIRGenericID,
+    environment: GenericLIRSubstitutionEnvironmentID,
+}
+
+impl GenericLIRGenericReference {
+    pub(crate) const fn new(
+        generic: GenericLIRGenericID,
+        environment: GenericLIRSubstitutionEnvironmentID,
+    ) -> Self {
+        Self {
+            generic,
+            environment,
+        }
+    }
+
+    pub fn generic(self) -> GenericLIRGenericID {
+        self.generic
+    }
+    pub fn environment(self) -> GenericLIRSubstitutionEnvironmentID {
+        self.environment
+    }
+}
+
+/// One binder occurrence under the substitutions for its enclosing context.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct GenericLIRBinderReference {
+    binder: GenericLIRBinderID,
+    environment: GenericLIRSubstitutionEnvironmentID,
+}
+
+impl GenericLIRBinderReference {
+    pub(crate) const fn new(
+        binder: GenericLIRBinderID,
+        environment: GenericLIRSubstitutionEnvironmentID,
+    ) -> Self {
+        Self {
+            binder,
+            environment,
+        }
+    }
+
+    pub fn binder(self) -> GenericLIRBinderID {
+        self.binder
+    }
+    pub fn environment(self) -> GenericLIRSubstitutionEnvironmentID {
+        self.environment
+    }
+}
+
+/// One abstract requirement occurrence under its enclosing substitutions.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct GenericLIRConformanceRequirementReference {
+    requirement: GenericLIRConformanceRequirementID,
+    environment: GenericLIRSubstitutionEnvironmentID,
+}
+
+impl GenericLIRConformanceRequirementReference {
+    pub(crate) const fn new(
+        requirement: GenericLIRConformanceRequirementID,
+        environment: GenericLIRSubstitutionEnvironmentID,
+    ) -> Self {
+        Self {
+            requirement,
+            environment,
+        }
+    }
+
+    pub fn requirement(self) -> GenericLIRConformanceRequirementID {
+        self.requirement
+    }
+    pub fn environment(self) -> GenericLIRSubstitutionEnvironmentID {
+        self.environment
+    }
+}
+
+/// One implementation occurrence under its enclosing substitutions.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct GenericLIRImplementationReference {
+    implementation: GenericLIRImplementationID,
+    environment: GenericLIRSubstitutionEnvironmentID,
+}
+
+impl GenericLIRImplementationReference {
+    pub(crate) const fn new(
+        implementation: GenericLIRImplementationID,
+        environment: GenericLIRSubstitutionEnvironmentID,
+    ) -> Self {
+        Self {
+            implementation,
+            environment,
+        }
+    }
+
+    pub fn implementation(self) -> GenericLIRImplementationID {
+        self.implementation
+    }
+    pub fn environment(self) -> GenericLIRSubstitutionEnvironmentID {
+        self.environment
+    }
+}
+
+/// A callable function application: template identity plus its substitutions.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct GenericLIRFunctionReference {
+    template: GenericLIRFunctionID,
+    environment: GenericLIRSubstitutionEnvironmentID,
+}
+
+impl GenericLIRFunctionReference {
+    pub(crate) const fn new(
+        template: GenericLIRFunctionID,
+        environment: GenericLIRSubstitutionEnvironmentID,
+    ) -> Self {
+        Self {
+            template,
+            environment,
+        }
+    }
+
+    pub fn template(self) -> GenericLIRFunctionID {
+        self.template
+    }
+    pub fn environment(self) -> GenericLIRSubstitutionEnvironmentID {
+        self.environment
+    }
+}
+
+/// Any operation that generic LIR can invoke without semantic name lookup.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum GenericLIRCallableReference {
+    Function(GenericLIRFunctionReference),
+    KernelIntrinsic(GenericLIRKernelIntrinsic),
+}
+
+/// An exact declaration selected for one protocol requirement.
+///
+/// Runtime calls always identify an already-applied function template through
+/// [`GenericLIRCallableReference`]. A protocol requirement may itself be
+/// generic, however, in which case its witness table must retain the selected
+/// generic wrapper so later specialization can apply the requirement's local
+/// arguments parametrically. Keeping that case distinct prevents an
+/// unspecialized generic from masquerading as an invocable runtime function.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum GenericLIRRequirementImplementationReference {
+    Function(GenericLIRFunctionReference),
+    Generic(GenericLIRGenericReference),
+    KernelIntrinsic(GenericLIRKernelIntrinsic),
+}
+
+/// One structurally interned node in a persistent substitution chain.
+///
+/// A frame is the application of one generic occurrence to its complete
+/// binder telescope. Its `generic.environment()` must equal its `parent`: both
+/// designate the substitutions in force before this frame is applied. The
+/// arguments correspond one-for-one, in order, with the referenced generic's
+/// binders, and the evidence corresponds one-for-one, in order, with that
+/// generic's conformance requirements. Every referenced value belongs to the
+/// same program, and following `parent` links must terminate at the program's
+/// unique empty environment.
+///
+/// A builder must reuse an existing ID for an equal parent/generic/argument/
+/// evidence tuple. The empty environment likewise has the single identity
+/// returned by [`GenericLIRProgram::empty_environment`]. These conditions make
+/// the chain an unambiguous substitution telescope rather than two competing
+/// encodings of an enclosing context.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct GenericLIRSubstitutionEnvironment {
+    pub(crate) id: GenericLIRSubstitutionEnvironmentID,
+    pub(crate) kind: GenericLIRSubstitutionEnvironmentKind,
+}
+
+impl GenericLIRSubstitutionEnvironment {
+    pub fn id(&self) -> GenericLIRSubstitutionEnvironmentID {
+        self.id
+    }
+    pub fn kind(&self) -> &GenericLIRSubstitutionEnvironmentKind {
+        &self.kind
+    }
+}
+
+/// Empty or frame-bearing forms of a persistent substitution environment.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum GenericLIRSubstitutionEnvironmentKind {
+    Empty,
+    Frame {
+        parent: GenericLIRSubstitutionEnvironmentID,
+        generic: GenericLIRGenericReference,
+        arguments: Vec<GenericLIRCompileTimeTermID>,
+        evidence: Vec<GenericLIREvidence>,
+    },
+}
+
+/// Evidence supplied by an abstract requirement or a concrete conformance.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum GenericLIREvidence {
+    Abstract(GenericLIRConformanceRequirementReference),
+    Concrete(GenericLIRConformanceWitnessID),
+}
+
+/// A generic constraint asserting that a subject satisfies a proposition.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct GenericLIRConformanceRequirement {
+    pub(crate) id: GenericLIRConformanceRequirementID,
+    pub(crate) generic: GenericLIRGenericID,
+    pub(crate) proposition: GenericLIRProtocolPropositionID,
+    pub(crate) source_span: Option<Span>,
+}
+
+impl GenericLIRConformanceRequirement {
+    pub fn id(&self) -> GenericLIRConformanceRequirementID {
+        self.id
+    }
+    pub fn generic(&self) -> GenericLIRGenericID {
+        self.generic
+    }
+    pub fn proposition(&self) -> GenericLIRProtocolPropositionID {
+        self.proposition
+    }
+    pub fn source_span(&self) -> Option<Span> {
+        self.source_span
+    }
+}
+
+/// A protocol-like constructor whose implicit subject is its first argument.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenericLIRProtocolConstructor {
+    pub(crate) id: GenericLIRProtocolConstructorID,
+    pub(crate) declaration: GenericLIRDeclarationID,
+    pub(crate) this_parameter: GenericLIRBinderID,
+    pub(crate) requirements: Vec<GenericLIRProtocolRequirementID>,
+}
+
+impl GenericLIRProtocolConstructor {
+    pub fn id(&self) -> GenericLIRProtocolConstructorID {
+        self.id
+    }
+    pub fn declaration(&self) -> GenericLIRDeclarationID {
+        self.declaration
+    }
+    pub fn this_parameter(&self) -> GenericLIRBinderID {
+        self.this_parameter
+    }
+    pub fn requirements(&self) -> &[GenericLIRProtocolRequirementID] {
+        &self.requirements
+    }
+}
+
+/// A callable operation required by a protocol constructor.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenericLIRProtocolRequirement {
+    pub(crate) id: GenericLIRProtocolRequirementID,
+    pub(crate) exposed_declaration: GenericLIRDeclarationID,
+    pub(crate) declaration: GenericLIRDeclarationID,
+    pub(crate) protocol: GenericLIRProtocolConstructorID,
+    pub(crate) parameters: Vec<GenericLIRDeclarationID>,
+    pub(crate) source_span: Option<Span>,
+}
+
+impl GenericLIRProtocolRequirement {
+    pub fn id(&self) -> GenericLIRProtocolRequirementID {
+        self.id
+    }
+    /// Returns the declaration selected by protocol lookup and witness maps.
+    ///
+    /// For a generic requirement this is its outer generic wrapper; otherwise
+    /// it is the callable requirement declaration itself.
+    pub fn exposed_declaration(&self) -> GenericLIRDeclarationID {
+        self.exposed_declaration
+    }
+    /// Returns the inner callable requirement content that owns parameters.
+    pub fn declaration(&self) -> GenericLIRDeclarationID {
+        self.declaration
+    }
+    pub fn protocol(&self) -> GenericLIRProtocolConstructorID {
+        self.protocol
+    }
+    pub fn parameters(&self) -> &[GenericLIRDeclarationID] {
+        &self.parameters
+    }
+    pub fn source_span(&self) -> Option<Span> {
+        self.source_span
+    }
+}
+
+/// A structurally interned protocol constructor application.
+///
+/// Equal constructor/argument pairs in one program must share an ID.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct GenericLIRProtocolProposition {
+    pub(crate) id: GenericLIRProtocolPropositionID,
+    pub(crate) constructor: GenericLIRProtocolConstructorID,
+    pub(crate) arguments: Vec<GenericLIRCompileTimeTermID>,
+}
+
+impl GenericLIRProtocolProposition {
+    pub fn id(&self) -> GenericLIRProtocolPropositionID {
+        self.id
+    }
+    pub fn constructor(&self) -> GenericLIRProtocolConstructorID {
+        self.constructor
+    }
+    pub fn arguments(&self) -> &[GenericLIRCompileTimeTermID] {
+        &self.arguments
+    }
+}
+
+/// One entry in a complete protocol witness table.
+///
+/// Its position is semantically significant: entry `i` satisfies requirement
+/// `i` of the witnessed proposition's protocol constructor. The requirement
+/// reference records that exact requirement under the witness occurrence's
+/// substitutions, while the callable records the already-selected satisfying
+/// declaration. It is never a name-based association.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct GenericLIRRequirementWitness {
+    requirement: GenericLIRDeclarationReference,
+    implementation: GenericLIRRequirementImplementationReference,
+}
+
+impl GenericLIRRequirementWitness {
+    pub(crate) const fn new(
+        requirement: GenericLIRDeclarationReference,
+        implementation: GenericLIRRequirementImplementationReference,
+    ) -> Self {
+        Self {
+            requirement,
+            implementation,
+        }
+    }
+
+    /// Returns the exact specialized requirement being satisfied.
+    pub fn requirement(self) -> GenericLIRDeclarationReference {
+        self.requirement
+    }
+    pub fn implementation(self) -> GenericLIRRequirementImplementationReference {
+        self.implementation
+    }
+}
+
+/// The source form represented by an implementation body.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum GenericLIRImplementationKind {
+    Plain,
+    Conformance,
+}
+
+/// A plain organizational body or a conformance implementation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenericLIRImplementation {
+    pub(crate) id: GenericLIRImplementationID,
+    pub(crate) kind: GenericLIRImplementationKind,
+    pub(crate) declaration: GenericLIRDeclarationID,
+    pub(crate) direct_members: Vec<GenericLIRDeclarationID>,
+}
+
+impl GenericLIRImplementation {
+    pub fn id(&self) -> GenericLIRImplementationID {
+        self.id
+    }
+    pub fn kind(&self) -> GenericLIRImplementationKind {
+        self.kind
+    }
+    /// Returns the unspecialized implementation content represented here.
+    ///
+    /// An occurrence's enclosing substitutions live in
+    /// [`GenericLIRImplementationReference`], just as function templates and
+    /// function references keep definition and application identity separate.
+    pub fn declaration(&self) -> GenericLIRDeclarationID {
+        self.declaration
+    }
+    pub fn direct_members(&self) -> &[GenericLIRDeclarationID] {
+        &self.direct_members
+    }
+}
+
+/// Complete, structurally interned evidence that a proposition holds.
+///
+/// `requirements` contains exactly one entry for every requirement of the
+/// proposition's protocol constructor, in constructor declaration order. It
+/// cannot omit, duplicate, or permute requirements. Each entry refers to the
+/// corresponding specialized requirement and to the callable selected from the
+/// represented implementation occurrence. Lowering records this complete table
+/// explicitly, so monomorphization never needs to reopen semantic declarations
+/// or repeat conformance lookup. Equal proposition/implementation/mapping
+/// tuples in one program must share an ID.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct GenericLIRConformanceWitness {
+    pub(crate) id: GenericLIRConformanceWitnessID,
+    pub(crate) proposition: GenericLIRProtocolPropositionID,
+    pub(crate) implementation: GenericLIRImplementationReference,
+    pub(crate) requirements: Vec<GenericLIRRequirementWitness>,
+}
+
+impl GenericLIRConformanceWitness {
+    pub fn id(&self) -> GenericLIRConformanceWitnessID {
+        self.id
+    }
+    pub fn proposition(&self) -> GenericLIRProtocolPropositionID {
+        self.proposition
+    }
+    pub fn implementation(&self) -> GenericLIRImplementationReference {
+        self.implementation
+    }
+    pub fn requirements(&self) -> &[GenericLIRRequirementWitness] {
+        &self.requirements
+    }
+}
+
+/// A generic function template checked once under symbolic binders.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenericLIRFunction {
+    pub(crate) id: GenericLIRFunctionID,
+    pub(crate) declaration: GenericLIRDeclarationID,
+    pub(crate) source_span: Option<Span>,
+    pub(crate) linkage_stem: String,
+    pub(crate) parameters: Vec<GenericLIRParameter>,
+    pub(crate) return_type: GenericLIRType,
+    pub(crate) blocks: Vec<GenericLIRBlock>,
+}
+
+impl GenericLIRFunction {
+    pub fn id(&self) -> GenericLIRFunctionID {
+        self.id
+    }
+    pub fn declaration(&self) -> GenericLIRDeclarationID {
+        self.declaration
+    }
+    pub fn source_span(&self) -> Option<Span> {
+        self.source_span
+    }
+    /// Returns a diagnostic/linkage seed, not a final backend symbol.
+    pub fn linkage_stem(&self) -> &str {
+        &self.linkage_stem
+    }
+    pub fn parameters(&self) -> &[GenericLIRParameter] {
+        &self.parameters
+    }
+    pub fn return_type(&self) -> GenericLIRType {
+        self.return_type
+    }
+    pub fn blocks(&self) -> &[GenericLIRBlock] {
+        &self.blocks
+    }
+}
+
+/// A runtime parameter of a generic function template.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenericLIRParameter {
+    pub(crate) value: GenericLIRValueID,
+    pub(crate) declaration: GenericLIRDeclarationID,
+    pub(crate) type_: GenericLIRType,
+}
+
+impl GenericLIRParameter {
+    pub fn value(&self) -> GenericLIRValueID {
+        self.value
+    }
+    pub fn declaration(&self) -> GenericLIRDeclarationID {
+        self.declaration
+    }
+    pub fn type_(&self) -> GenericLIRType {
+        self.type_
+    }
+}
+
+/// One basic block in a generic function template.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenericLIRBlock {
+    pub(crate) name: String,
+    pub(crate) source_span: Option<Span>,
+    pub(crate) instructions: Vec<GenericLIRInstruction>,
+    pub(crate) terminator: GenericLIRTerminator,
+}
+
+impl GenericLIRBlock {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn source_span(&self) -> Option<Span> {
+        self.source_span
+    }
+    pub fn instructions(&self) -> &[GenericLIRInstruction] {
+        &self.instructions
+    }
+    pub fn terminator(&self) -> &GenericLIRTerminator {
+        &self.terminator
+    }
+}
+
+/// A runtime instruction and the typed value it defines.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenericLIRInstruction {
+    pub(crate) result: GenericLIRValueID,
+    pub(crate) result_type: GenericLIRType,
+    pub(crate) source_span: Option<Span>,
+    pub(crate) kind: GenericLIRInstructionKind,
+}
+
+impl GenericLIRInstruction {
+    pub fn result(&self) -> GenericLIRValueID {
+        self.result
+    }
+    pub fn result_type(&self) -> GenericLIRType {
+        self.result_type
+    }
+    pub fn source_span(&self) -> Option<Span> {
+        self.source_span
+    }
+    pub fn kind(&self) -> &GenericLIRInstructionKind {
+        &self.kind
+    }
+}
+
+/// Executable operations preserved before specialization.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GenericLIRInstructionKind {
+    IntegerConstant(i128),
+    Call {
+        callable: GenericLIRCallableReference,
+        arguments: Vec<GenericLIRValueID>,
+    },
+    /// Crosses explicitly from compile-time representation into runtime data.
+    MaterializeCompileTimeTerm {
+        term: GenericLIRCompileTimeTermID,
+    },
+}
+
+/// A source-anchored control-flow operation ending a generic LIR block.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenericLIRTerminator {
+    pub(crate) source_span: Option<Span>,
+    pub(crate) kind: GenericLIRTerminatorKind,
+}
+
+impl GenericLIRTerminator {
+    pub fn source_span(&self) -> Option<Span> {
+        self.source_span
+    }
+    pub fn kind(&self) -> &GenericLIRTerminatorKind {
+        &self.kind
+    }
+}
+
+/// The control-flow operation carried by a generic LIR terminator.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GenericLIRTerminatorKind {
+    Return(GenericLIRValueID),
+}

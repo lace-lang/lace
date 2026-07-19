@@ -8,7 +8,7 @@ use lace_codegen_llvm::{
     generate_target_artifact_with_llvm, LLVMCodeGenerationError, Target, TargetArtifact,
     TargetArtifactFormat,
 };
-use lace_ir::{LIRProgram, LoweringError};
+use lace_ir::{GenericLIRProgram, LoweringError};
 use lace_lex::{LexError, LexedCodeBlock};
 use lace_link::LinkError;
 use lace_literate::{CodeBlockChunks, DocumentCodeBlock, ResolvedScrapGraph, ScrapResolutionError};
@@ -43,7 +43,7 @@ pub enum EmitKind {
 }
 
 /// Source state and higher-level input records accepted by the requested stage.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub struct CompileResult {
     source_manager: SourceManager,
     embedded_prelude: EmbeddedPrelude,
@@ -55,7 +55,7 @@ pub struct CompileResult {
     parsed_declaration_scrap_references: Vec<ParsedInputDeclarationScrapReferences>,
     parsed_statement_scrap_references: Vec<ParsedInputStatementScrapReferences>,
     checked_programs: Vec<CheckedProgram>,
-    lowered_programs: Option<Vec<LIRProgram>>,
+    lowered_programs: Option<Vec<GenericLIRProgram>>,
     llvm_ir: Option<String>,
     object: Option<Vec<u8>>,
     executable_path: Option<PathBuf>,
@@ -123,12 +123,12 @@ impl CompileResult {
         &self.checked_programs
     }
 
-    /// Returns input-local LIR programs when the requested stage required lowering.
+    /// Returns input-local generic LIR programs when the requested stage required lowering.
     ///
     /// Each entry corresponds to the checked program and explicit input at the
     /// same index. Retaining the program boundary keeps function identities in
     /// the arena that owns and resolves them.
-    pub fn lowered_programs(&self) -> Option<&[LIRProgram]> {
+    pub fn lowered_programs(&self) -> Option<&[GenericLIRProgram]> {
         self.lowered_programs.as_deref()
     }
 
@@ -626,7 +626,7 @@ pub enum CompileError {
         source_name: String,
         source: LoweringError,
     },
-    /// LLVM code generation could not produce the requested target artifact from LIR.
+    /// LLVM code generation could not produce the requested target artifact from generic LIR.
     GenerateLLVMTargetArtifact {
         source_name: String,
         source: LLVMCodeGenerationError,
@@ -1450,7 +1450,7 @@ fn lower_checked_programs(
     inputs: &[CompileInput],
     emit: EmitKind,
     checked_programs: &[CheckedProgram],
-) -> Result<Option<Vec<LIRProgram>>, CompileError> {
+) -> Result<Option<Vec<GenericLIRProgram>>, CompileError> {
     if !matches!(
         emit,
         EmitKind::LIR | EmitKind::LLVMIR | EmitKind::Object | EmitKind::Executable
@@ -1473,7 +1473,7 @@ fn emit_llvm_ir(
     source_manager: &SourceManager,
     inputs: &[CompileInput],
     emit: EmitKind,
-    lowered_programs: Option<&[LIRProgram]>,
+    lowered_programs: Option<&[GenericLIRProgram]>,
 ) -> Result<Option<String>, CompileError> {
     if emit != EmitKind::LLVMIR {
         return Ok(None);
@@ -1501,7 +1501,7 @@ fn emit_object_code(
     source_manager: &SourceManager,
     inputs: &[CompileInput],
     emit: EmitKind,
-    lowered_programs: Option<&[LIRProgram]>,
+    lowered_programs: Option<&[GenericLIRProgram]>,
 ) -> Result<Option<Vec<u8>>, CompileError> {
     if !matches!(emit, EmitKind::Object | EmitKind::Executable) {
         return Ok(None);
@@ -1555,8 +1555,8 @@ fn validate_executable_entry_point(
 /// Iterates concrete top-level functions without flattening generic wrappers.
 ///
 /// An executable entry point must already be a concrete declaration. Treating
-/// a generic inner function as direct HIR here would erase the very
-/// monomorphization boundary enforced by LIR lowering.
+/// a generic inner function as direct HIR here would erase the template
+/// identity preserved by generic LIR before explicit monomorphization.
 fn direct_hir_functions(module: &HIRModule) -> impl Iterator<Item = &HIRFunction> {
     module
         .declarations()
@@ -2014,7 +2014,7 @@ mod tests {
                 .name(),
             "second"
         );
-        assert_eq!(compiled.lowered_programs(), None);
+        assert!(compiled.lowered_programs().is_none());
     }
 
     #[test]
@@ -2152,23 +2152,45 @@ mod tests {
         let [first_program, second_program] = lowered_programs else {
             panic!("the two compile inputs should retain two LIR program owners")
         };
-        let [first_function] = first_program.functions() else {
-            panic!("the first LIR program should own one function")
+        let [first_binding_id] = first_program.modules()[0].bindings() else {
+            panic!("the first LIR module should contain one binding")
         };
-        let [second_function] = second_program.functions() else {
-            panic!("the second LIR program should own one function")
+        let [second_binding_id] = second_program.modules()[0].bindings() else {
+            panic!("the second LIR module should contain one binding")
         };
+        let first_binding = first_program
+            .binding(*first_binding_id)
+            .expect("the first module binding should resolve");
+        let second_binding = second_program
+            .binding(*second_binding_id)
+            .expect("the second module binding should resolve");
+        let first_declaration = first_program
+            .declaration(first_binding.outermost_content())
+            .expect("the first declaration should resolve");
+        let second_declaration = second_program
+            .declaration(second_binding.outermost_content())
+            .expect("the second declaration should resolve");
+        let lace_ir::GenericLIRDeclarationKind::Function(first_function_id) =
+            first_declaration.kind()
+        else {
+            panic!("the first binding should contain a function")
+        };
+        let lace_ir::GenericLIRDeclarationKind::Function(second_function_id) =
+            second_declaration.kind()
+        else {
+            panic!("the second binding should contain a function")
+        };
+        let first_function = first_program
+            .function(first_function_id)
+            .expect("the first function should resolve");
+        let second_function = second_program
+            .function(second_function_id)
+            .expect("the second function should resolve");
 
-        assert_eq!(first_function.display_name(), "first");
-        assert_eq!(second_function.display_name(), "second");
-        assert_eq!(
-            first_program.modules()[0].function_ids(),
-            &[first_function.id()]
-        );
-        assert_eq!(
-            second_program.modules()[0].function_ids(),
-            &[second_function.id()]
-        );
+        assert_eq!(first_binding.name().text(), Some("first"));
+        assert_eq!(second_binding.name().text(), Some("second"));
+        assert_eq!(first_function.linkage_stem(), "first");
+        assert_eq!(second_function.linkage_stem(), "second");
         assert!(second_program.function(first_function.id()).is_none());
         assert!(first_program.function(second_function.id()).is_none());
         assert_eq!(
@@ -2217,6 +2239,40 @@ mod tests {
 
         assert!(llvm_ir.contains("define i32 @ignored(i32 %value)"));
         assert!(llvm_ir.contains("ret i32 0"));
+    }
+
+    #[test]
+    fn compile_llvm_ir_reports_the_generic_backend_boundary() {
+        let path = temporary_path("lace");
+        fs::write(&path, "func identity<T>(value: T) -> T { return value }\n").unwrap();
+
+        let error = compile_source_files(vec![path.clone()], EmitKind::LLVMIR).unwrap_err();
+
+        fs::remove_file(&path).unwrap();
+
+        let CompileError::GenerateLLVMTargetArtifact {
+            source_name,
+            source,
+        } = error
+        else {
+            panic!("generic LIR should reach the explicit LLVM backend boundary")
+        };
+        assert_eq!(source_name, path.display().to_string());
+        assert_eq!(
+            source.kind(),
+            lace_codegen_llvm::LLVMCodeGenerationErrorKind::UnsupportedCodeGenerationCapability
+        );
+        let [diagnostic] = source.diagnostics() else {
+            panic!("the generic backend boundary should produce one focused diagnostic")
+        };
+        assert_eq!(
+            diagnostic.message(),
+            "LLVM code generator cannot lower generic LIR templates before monomorphization"
+        );
+        assert_eq!(
+            diagnostic.primary().message(),
+            "generic template requires the monomorphic LIR boundary"
+        );
     }
 
     #[test]
@@ -2633,7 +2689,7 @@ mod tests {
 
         assert_eq!(compiled.checked_programs().len(), 1);
         assert_eq!(compiled.checked_programs()[0].modules().len(), 1);
-        assert_eq!(compiled.lowered_programs(), None);
+        assert!(compiled.lowered_programs().is_none());
     }
 
     #[test]

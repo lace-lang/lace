@@ -1,0 +1,772 @@
+//! Source-facing debug trees for program-owned generic LIR.
+//!
+//! The dump is an observation surface for compiler tests, not a serialization
+//! format. It deliberately resolves every name and structural term through the
+//! [`GenericLIRProgram`](crate::GenericLIRProgram) that owns it. Consequently
+//! the text contains source spellings and deterministic arena-local ordinals,
+//! never process-global owner identities or semantic handles.
+
+use std::collections::HashSet;
+use std::fmt::{self, Write};
+
+use crate::{
+    GenericLIRBinder, GenericLIRBinderPresentation, GenericLIRBindingID, GenericLIRBindingOrigin,
+    GenericLIRBuiltinType, GenericLIRCallableReference, GenericLIRCompileTimeIntrinsic,
+    GenericLIRCompileTimeTermID, GenericLIRCompileTimeTermKind, GenericLIRConcreteValue,
+    GenericLIRDeclarationID, GenericLIRDeclarationKind, GenericLIRDeclarationReference,
+    GenericLIREvidence, GenericLIRFunction, GenericLIRFunctionReference, GenericLIRGeneric,
+    GenericLIRGenericReference, GenericLIRImplementationKind, GenericLIRImplementationReference,
+    GenericLIRInstruction, GenericLIRInstructionKind, GenericLIRKernelIntrinsic, GenericLIRModule,
+    GenericLIRProgram, GenericLIRProtocolConstructor, GenericLIRProtocolPropositionID,
+    GenericLIRRequirementImplementationReference, GenericLIRSubstitutionEnvironmentID,
+    GenericLIRSubstitutionEnvironmentKind, GenericLIRSynthesizedBindingRole, GenericLIRTerminator,
+    GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID,
+};
+
+/// Formats one complete generic LIR program as a deterministic debug tree.
+///
+/// Only modules explicitly present in the program become top-level dump nodes.
+/// Referenced prelude, synthesized, and kernel declarations are still resolved
+/// for names, types, call targets, propositions, and evidence.
+pub fn dump_lir_program(program: &GenericLIRProgram) -> String {
+    let mut dumper = GenericLIRTreeDumper::new(program);
+
+    for module in program.modules() {
+        dumper.dump_module(module);
+    }
+
+    dumper.finish()
+}
+
+struct GenericLIRTreeDumper<'program> {
+    program: &'program GenericLIRProgram,
+    output: String,
+    indent: usize,
+}
+
+impl<'program> GenericLIRTreeDumper<'program> {
+    fn new(program: &'program GenericLIRProgram) -> Self {
+        Self {
+            program,
+            output: String::new(),
+            indent: 0,
+        }
+    }
+
+    fn finish(self) -> String {
+        self.output
+    }
+
+    fn dump_module(&mut self, module: &GenericLIRModule) {
+        self.line("module");
+        self.indented(|dumper| {
+            for binding in module.bindings() {
+                let binding = dumper
+                    .program
+                    .binding(*binding)
+                    .expect("module bindings belong to their generic LIR program");
+                dumper.dump_declaration(binding.outermost_content());
+            }
+        });
+    }
+
+    fn dump_declaration(&mut self, id: GenericLIRDeclarationID) {
+        let declaration = self
+            .program
+            .declaration(id)
+            .expect("declaration IDs belong to their generic LIR program");
+
+        match declaration.kind() {
+            GenericLIRDeclarationKind::Alias => {
+                self.line(format_args!("alias {}", self.declaration_name(id)));
+            }
+            GenericLIRDeclarationKind::Function(function) => {
+                let function = self
+                    .program
+                    .function(function)
+                    .expect("function declaration content resolves its template");
+                self.dump_function(function);
+            }
+            GenericLIRDeclarationKind::Generic(generic) => {
+                let generic = self
+                    .program
+                    .generic(generic)
+                    .expect("generic declaration content resolves its wrapper");
+                self.dump_generic(generic);
+            }
+            GenericLIRDeclarationKind::Protocol(protocol) => {
+                let protocol = self
+                    .program
+                    .protocol_constructor(protocol)
+                    .expect("protocol declaration content resolves its constructor");
+                self.dump_protocol(protocol);
+            }
+            GenericLIRDeclarationKind::FunctionRequirement(requirement) => {
+                let requirement = self
+                    .program
+                    .protocol_requirement(requirement)
+                    .expect("requirement declaration content resolves its requirement");
+                self.line(format_args!(
+                    "requirement function {}",
+                    self.declaration_name(requirement.declaration())
+                ));
+            }
+            GenericLIRDeclarationKind::Implementation(implementation) => {
+                let implementation = self
+                    .program
+                    .implementation(implementation)
+                    .expect("implementation declaration content resolves its body");
+                let heading = match implementation.kind() {
+                    GenericLIRImplementationKind::Conformance => "implement conformance",
+                    GenericLIRImplementationKind::Plain => "implement",
+                };
+                self.line(heading);
+                self.indented(|dumper| {
+                    for member in implementation.direct_members() {
+                        dumper.dump_declaration(*member);
+                    }
+                });
+            }
+            GenericLIRDeclarationKind::BuiltinType(type_) => {
+                self.line(format_args!("builtin type {}", builtin_type_name(type_)));
+            }
+            GenericLIRDeclarationKind::KernelIntrinsic(intrinsic) => {
+                self.line(format_args!("kernel {}", kernel_intrinsic_name(intrinsic)));
+            }
+            GenericLIRDeclarationKind::FunctionParameter { ordinal, .. }
+            | GenericLIRDeclarationKind::FunctionRequirementParameter { ordinal, .. } => {
+                self.line(format_args!("parameter #{}", ordinal));
+            }
+            GenericLIRDeclarationKind::GenericParameter(binder) => {
+                let binder = self
+                    .program
+                    .binder(binder)
+                    .expect("generic-parameter content resolves its binder");
+                self.line(format_args!("binder {}", self.render_binder(binder)));
+            }
+        }
+    }
+
+    fn dump_generic(&mut self, generic: &GenericLIRGeneric) {
+        let inner = self
+            .program
+            .declaration(generic.inner_declaration())
+            .expect("a generic wrapper's inner declaration belongs to its program");
+
+        // `This` is a representation-level binder, not written interface
+        // syntax. Keep protocol declarations source-facing while still making
+        // their hidden binder available whenever a term references it.
+        if let GenericLIRDeclarationKind::Protocol(protocol) = inner.kind() {
+            let protocol = self
+                .program
+                .protocol_constructor(protocol)
+                .expect("generic protocol content resolves its constructor");
+            self.dump_protocol_with_generic(protocol, generic);
+            return;
+        }
+
+        let binders = generic
+            .binders()
+            .iter()
+            .map(|id| {
+                let binder = self
+                    .program
+                    .binder(*id)
+                    .expect("generic binder IDs belong to their program");
+                self.render_binder(binder)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.line(format_args!(
+            "generic {}<{binders}>",
+            self.declaration_name(generic.declaration())
+        ));
+        self.indented(|dumper| {
+            dumper.dump_generic_requirements(generic);
+            dumper.dump_declaration(generic.inner_declaration());
+        });
+    }
+
+    fn dump_generic_requirements(&mut self, generic: &GenericLIRGeneric) {
+        for (ordinal, requirement) in generic.requirements().iter().enumerate() {
+            let requirement = self
+                .program
+                .conformance_requirement(*requirement)
+                .expect("generic requirement IDs belong to their program");
+            self.line(format_args!(
+                "requirement #{ordinal}: {}",
+                self.render_requirement_proposition(requirement.proposition())
+            ));
+        }
+    }
+
+    fn dump_protocol_with_generic(
+        &mut self,
+        protocol: &GenericLIRProtocolConstructor,
+        generic: &GenericLIRGeneric,
+    ) {
+        let written_binders = generic
+            .binders()
+            .iter()
+            .filter_map(|id| {
+                let binder = self
+                    .program
+                    .binder(*id)
+                    .expect("written protocol binders belong to their program");
+                matches!(binder.presentation(), GenericLIRBinderPresentation::Written)
+                    .then(|| self.render_binder(binder))
+            })
+            .collect::<Vec<_>>();
+        let name = self.declaration_name(protocol.declaration());
+        if written_binders.is_empty() {
+            self.line(format_args!("interface {name}"));
+        } else {
+            self.line(format_args!(
+                "interface {name}<{}>",
+                written_binders.join(", ")
+            ));
+        }
+        self.indented(|dumper| {
+            dumper.dump_generic_requirements(generic);
+            dumper.dump_protocol_requirements(protocol);
+        });
+    }
+
+    fn dump_protocol(&mut self, protocol: &GenericLIRProtocolConstructor) {
+        self.line(format_args!(
+            "interface {}",
+            self.declaration_name(protocol.declaration())
+        ));
+        self.indented(|dumper| dumper.dump_protocol_requirements(protocol));
+    }
+
+    fn dump_protocol_requirements(&mut self, protocol: &GenericLIRProtocolConstructor) {
+        for requirement in protocol.requirements() {
+            let requirement = self
+                .program
+                .protocol_requirement(*requirement)
+                .expect("protocol requirement IDs belong to their program");
+            self.line(format_args!(
+                "requirement function {}",
+                self.declaration_name(requirement.declaration())
+            ));
+        }
+    }
+
+    fn dump_function(&mut self, function: &GenericLIRFunction) {
+        let parameters = function
+            .parameters()
+            .iter()
+            .map(|parameter| {
+                format!(
+                    "{}: {}",
+                    self.declaration_name(parameter.declaration()),
+                    self.render_type(parameter.type_())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let name = self.declaration_name(function.declaration());
+        let result = self.render_type(function.return_type());
+        if parameters.is_empty() {
+            self.line(format_args!("function {name} -> {result}"));
+        } else {
+            self.line(format_args!("function {name}({parameters}) -> {result}"));
+        }
+        self.indented(|dumper| {
+            for block in function.blocks() {
+                dumper.line(format_args!("block {}", block.name()));
+                dumper.indented(|dumper| {
+                    for instruction in block.instructions() {
+                        dumper.dump_instruction(instruction);
+                    }
+                    dumper.dump_terminator(block.terminator());
+                });
+            }
+        });
+    }
+
+    fn dump_instruction(&mut self, instruction: &GenericLIRInstruction) {
+        let result = value_name(instruction.result());
+        let result_type = self.render_type(instruction.result_type());
+        match instruction.kind() {
+            GenericLIRInstructionKind::IntegerConstant(value) => {
+                self.line(format_args!("{result} = integer {value} : {result_type}"))
+            }
+            GenericLIRInstructionKind::MaterializeCompileTimeTerm { term } => {
+                let term = self.render_term(*term);
+                self.line(format_args!(
+                    "{result} = materialize {term} : {result_type}"
+                ));
+            }
+            GenericLIRInstructionKind::Call {
+                callable,
+                arguments,
+            } => {
+                let arguments = arguments
+                    .iter()
+                    .map(|argument| value_name(*argument))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let (callable, environment) = self.render_callable(*callable);
+                let environment = environment
+                    .map(|environment| format!(" [substitutions: {environment}]"))
+                    .unwrap_or_default();
+                self.line(format_args!(
+                    "{result} = call {callable}({arguments}){environment} : {result_type}"
+                ));
+            }
+        }
+    }
+
+    fn dump_terminator(&mut self, terminator: &GenericLIRTerminator) {
+        match terminator.kind() {
+            GenericLIRTerminatorKind::Return(value) => {
+                self.line(format_args!("return {}", value_name(*value)));
+            }
+        }
+    }
+
+    fn render_binder(&self, binder: &GenericLIRBinder) -> String {
+        format!(
+            "{}: {}",
+            self.binder_name(binder),
+            self.render_type(binder.parameter_type())
+        )
+    }
+
+    fn binder_name(&self, binder: &GenericLIRBinder) -> String {
+        let declaration = self
+            .program
+            .declaration(binder.declaration())
+            .expect("a binder's declaration belongs to its program");
+        if let Some(name) = self.binding_text(declaration.binding()) {
+            return name.to_owned();
+        }
+
+        match binder.presentation() {
+            GenericLIRBinderPresentation::Written => format!("binder#{}", binder.id().index()),
+            GenericLIRBinderPresentation::InterfaceThis => "This".to_owned(),
+            GenericLIRBinderPresentation::OpaqueFunctionParameter { parameter_ordinal } => {
+                format!("some#{}", parameter_ordinal)
+            }
+        }
+    }
+
+    fn render_type(&self, type_: GenericLIRType) -> String {
+        self.render_term(type_.term())
+    }
+
+    fn render_term(&self, id: GenericLIRCompileTimeTermID) -> String {
+        let term = self
+            .program
+            .term(id)
+            .expect("compile-time term IDs belong to their generic LIR program");
+        match term.kind() {
+            GenericLIRCompileTimeTermKind::Concrete(value) => self.render_concrete_value(value),
+            GenericLIRCompileTimeTermKind::Binder(reference) => {
+                let binder = self
+                    .program
+                    .binder(reference.binder())
+                    .expect("binder terms resolve their binder in the same program");
+                self.render_under_environment(self.binder_name(binder), reference.environment())
+            }
+            GenericLIRCompileTimeTermKind::IntrinsicApplication {
+                intrinsic: GenericLIRCompileTimeIntrinsic::AddInteger,
+                arguments,
+            } => {
+                let [left, right] = arguments.as_slice() else {
+                    return format!("add#{}", id.index());
+                };
+                format!("{} + {}", self.render_term(*left), self.render_term(*right))
+            }
+            GenericLIRCompileTimeTermKind::Specialization {
+                declaration,
+                arguments,
+            } => {
+                let environment = declaration.environment();
+                let arguments = arguments
+                    .iter()
+                    .map(|argument| self.render_term(*argument))
+                    .collect::<Vec<_>>();
+                let declaration = self.declaration_name(declaration.declaration());
+                let specialization = if arguments.is_empty() {
+                    declaration
+                } else {
+                    format!("{declaration}<{}>", arguments.join(", "))
+                };
+                self.render_under_environment(specialization, environment)
+            }
+        }
+    }
+
+    fn render_concrete_value(&self, value: &GenericLIRConcreteValue) -> String {
+        match value {
+            GenericLIRConcreteValue::SignedInteger { value, .. } => value.to_string(),
+            GenericLIRConcreteValue::BuiltinType(type_) => builtin_type_name(*type_).to_owned(),
+            GenericLIRConcreteValue::Universe(level) => format!("Universe({level})"),
+            GenericLIRConcreteValue::ProtocolConstructor(constructor) => self
+                .program
+                .protocol_constructor(*constructor)
+                .map(|constructor| self.declaration_name(constructor.declaration()))
+                .unwrap_or_else(|| format!("protocol#{}", constructor.index())),
+            GenericLIRConcreteValue::ProtocolProposition(proposition) => {
+                self.render_proposition(*proposition)
+            }
+            GenericLIRConcreteValue::ConformanceWitness(witness) => {
+                self.render_concrete_witness(*witness)
+            }
+        }
+    }
+
+    fn render_requirement_proposition(&self, id: GenericLIRProtocolPropositionID) -> String {
+        let proposition = self
+            .program
+            .protocol_proposition(id)
+            .expect("generic requirements resolve their proposition in the same program");
+        let constructor = self
+            .program
+            .protocol_constructor(proposition.constructor())
+            .expect("protocol propositions resolve their constructor");
+        let constructor_name = self.declaration_name(constructor.declaration());
+        let Some((subject, parameters)) = proposition.arguments().split_first() else {
+            return constructor_name;
+        };
+        let subject = self.render_term(*subject);
+        if parameters.is_empty() {
+            format!("{subject}: {constructor_name}")
+        } else {
+            let parameters = parameters
+                .iter()
+                .map(|parameter| self.render_term(*parameter))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{subject}: {constructor_name}<{parameters}>")
+        }
+    }
+
+    fn render_proposition(&self, id: GenericLIRProtocolPropositionID) -> String {
+        let proposition = self
+            .program
+            .protocol_proposition(id)
+            .expect("conformance propositions belong to their generic LIR program");
+        let constructor = self
+            .program
+            .protocol_constructor(proposition.constructor())
+            .expect("conformance propositions resolve their constructor");
+        let constructor = self.declaration_name(constructor.declaration());
+        let arguments = proposition
+            .arguments()
+            .iter()
+            .map(|argument| self.render_term(*argument))
+            .collect::<Vec<_>>();
+        let Some((subject, parameters)) = arguments.split_first() else {
+            return constructor;
+        };
+        if parameters.is_empty() {
+            format!("{constructor} for {subject}")
+        } else {
+            format!("{constructor}<{}> for {subject}", parameters.join(", "))
+        }
+    }
+
+    fn render_callable(&self, callable: GenericLIRCallableReference) -> (String, Option<String>) {
+        match callable {
+            GenericLIRCallableReference::Function(function) => {
+                self.render_function_reference(function)
+            }
+            GenericLIRCallableReference::KernelIntrinsic(intrinsic) => {
+                (kernel_intrinsic_name(intrinsic).to_owned(), None)
+            }
+        }
+    }
+
+    fn render_function_reference(
+        &self,
+        reference: GenericLIRFunctionReference,
+    ) -> (String, Option<String>) {
+        let function = self
+            .program
+            .function(reference.template())
+            .expect("callable references resolve their template in the same program");
+        let name = self.declaration_name(function.declaration());
+        (name, self.render_environment(reference.environment()))
+    }
+
+    /// Renders one persistent environment from its outermost frame inward.
+    ///
+    /// Frame boundaries and generic identities are semantically relevant: the
+    /// same flattened argument vector beneath different wrappers does not name
+    /// the same specialization. Evidence stays attached to the frame whose
+    /// requirement telescope it satisfies for the same reason.
+    fn render_environment(
+        &self,
+        environment: GenericLIRSubstitutionEnvironmentID,
+    ) -> Option<String> {
+        let mut frames = Vec::new();
+        let mut visited = HashSet::new();
+        let mut cursor = environment;
+
+        loop {
+            if !visited.insert(cursor) {
+                return Some(format!("cyclic-environment#{}", cursor.index()));
+            }
+            let Some(environment) = self.program.environment(cursor) else {
+                return Some(format!("foreign-environment#{}", cursor.index()));
+            };
+            match environment.kind() {
+                GenericLIRSubstitutionEnvironmentKind::Empty => break,
+                GenericLIRSubstitutionEnvironmentKind::Frame {
+                    parent,
+                    generic,
+                    arguments,
+                    evidence,
+                } => {
+                    frames.push((*parent, *generic, arguments.as_slice(), evidence.as_slice()));
+                    cursor = *parent;
+                }
+            }
+        }
+
+        frames.reverse();
+        if frames.is_empty() {
+            return None;
+        }
+
+        Some(
+            frames
+                .into_iter()
+                .map(|(parent, generic, arguments, evidence)| {
+                    self.render_environment_frame(parent, generic, arguments, evidence)
+                })
+                .collect::<Vec<_>>()
+                .join(" -> "),
+        )
+    }
+
+    fn render_environment_frame(
+        &self,
+        parent: GenericLIRSubstitutionEnvironmentID,
+        generic: GenericLIRGenericReference,
+        arguments: &[GenericLIRCompileTimeTermID],
+        evidence: &[GenericLIREvidence],
+    ) -> String {
+        let name = self
+            .program
+            .generic(generic.generic())
+            .map(|generic| self.declaration_name(generic.declaration()))
+            .unwrap_or_else(|| format!("generic#{}", generic.generic().index()));
+        let selection = if generic.environment() == parent {
+            String::new()
+        } else {
+            // A well-formed frame selects its generic under its parent. Keep a
+            // deterministic local identity visible if malformed input reaches
+            // the debug boundary instead of silently printing it as valid.
+            format!("@environment#{}", generic.environment().index())
+        };
+        let arguments = arguments
+            .iter()
+            .map(|argument| self.render_term(*argument))
+            .collect::<Vec<_>>();
+        let application = if arguments.is_empty() {
+            format!("frame {name}{selection}")
+        } else {
+            format!("frame {name}{selection}<{}>", arguments.join(", "))
+        };
+        if evidence.is_empty() {
+            application
+        } else {
+            let evidence = evidence
+                .iter()
+                .map(|evidence| self.render_evidence(*evidence))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{application} {{evidence: {evidence}}}")
+        }
+    }
+
+    fn render_under_environment(
+        &self,
+        subject: String,
+        environment: GenericLIRSubstitutionEnvironmentID,
+    ) -> String {
+        self.render_environment(environment)
+            .map(|environment| format!("{subject}@{{{environment}}}"))
+            .unwrap_or(subject)
+    }
+
+    fn render_evidence(&self, evidence: GenericLIREvidence) -> String {
+        match evidence {
+            GenericLIREvidence::Concrete(witness) => self.render_concrete_witness(witness),
+            GenericLIREvidence::Abstract(reference) => {
+                let Some(requirement) = self
+                    .program
+                    .conformance_requirement(reference.requirement())
+                else {
+                    return self.render_under_environment(
+                        format!("abstract requirement#{}", reference.requirement().index()),
+                        reference.environment(),
+                    );
+                };
+                let Some(generic) = self.program.generic(requirement.generic()) else {
+                    return self.render_under_environment(
+                        format!("abstract requirement#{}", reference.requirement().index()),
+                        reference.environment(),
+                    );
+                };
+                let ordinal = generic
+                    .requirements()
+                    .iter()
+                    .position(|candidate| *candidate == reference.requirement())
+                    .unwrap_or(reference.requirement().index());
+                self.render_under_environment(
+                    format!(
+                        "abstract {}.requirement#{ordinal}",
+                        self.declaration_name(generic.declaration())
+                    ),
+                    reference.environment(),
+                )
+            }
+        }
+    }
+
+    fn render_concrete_witness(&self, id: crate::GenericLIRConformanceWitnessID) -> String {
+        let Some(witness) = self.program.conformance_witness(id) else {
+            return format!("concrete witness#{}", id.index());
+        };
+        let proposition = self.render_proposition(witness.proposition());
+        let implementation = self.render_implementation_reference(witness.implementation());
+        let requirements = witness
+            .requirements()
+            .iter()
+            .map(|mapping| {
+                format!(
+                    "{} -> {}",
+                    self.render_declaration_reference(mapping.requirement()),
+                    self.render_requirement_implementation(mapping.implementation())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "concrete witness#{} {{proposition: {proposition}; implementation: {implementation}; requirements: [{requirements}]}}",
+            id.index()
+        )
+    }
+
+    fn render_declaration_reference(&self, reference: GenericLIRDeclarationReference) -> String {
+        self.render_under_environment(
+            self.declaration_name(reference.declaration()),
+            reference.environment(),
+        )
+    }
+
+    fn render_implementation_reference(
+        &self,
+        reference: GenericLIRImplementationReference,
+    ) -> String {
+        let kind = self
+            .program
+            .implementation(reference.implementation())
+            .map(|implementation| match implementation.kind() {
+                GenericLIRImplementationKind::Plain => "implementation",
+                GenericLIRImplementationKind::Conformance => "conformance",
+            })
+            .unwrap_or("implementation");
+        self.render_under_environment(
+            format!("{kind}#{}", reference.implementation().index()),
+            reference.environment(),
+        )
+    }
+
+    fn render_requirement_implementation(
+        &self,
+        implementation: GenericLIRRequirementImplementationReference,
+    ) -> String {
+        match implementation {
+            GenericLIRRequirementImplementationReference::Function(reference) => {
+                let name = self
+                    .program
+                    .function(reference.template())
+                    .map(|function| self.declaration_name(function.declaration()))
+                    .unwrap_or_else(|| format!("function#{}", reference.template().index()));
+                self.render_under_environment(name, reference.environment())
+            }
+            GenericLIRRequirementImplementationReference::Generic(reference) => {
+                let name = self
+                    .program
+                    .generic(reference.generic())
+                    .map(|generic| self.declaration_name(generic.declaration()))
+                    .unwrap_or_else(|| format!("generic#{}", reference.generic().index()));
+                self.render_under_environment(name, reference.environment())
+            }
+            GenericLIRRequirementImplementationReference::KernelIntrinsic(intrinsic) => {
+                kernel_intrinsic_name(intrinsic).to_owned()
+            }
+        }
+    }
+
+    fn declaration_name(&self, id: GenericLIRDeclarationID) -> String {
+        let Some(declaration) = self.program.declaration(id) else {
+            return format!("declaration#{}", id.index());
+        };
+        if let Some(name) = self.binding_text(declaration.binding()) {
+            return name.to_owned();
+        }
+        self.anonymous_binding_name(declaration.binding())
+    }
+
+    fn binding_text(&self, id: GenericLIRBindingID) -> Option<&str> {
+        self.program.binding(id)?.name().text()
+    }
+
+    fn anonymous_binding_name(&self, id: GenericLIRBindingID) -> String {
+        let Some(binding) = self.program.binding(id) else {
+            return format!("binding#{}", id.index());
+        };
+        match binding.origin() {
+            GenericLIRBindingOrigin::Synthesized { role, .. } => match role {
+                GenericLIRSynthesizedBindingRole::InterfaceThisParameter => "This".to_owned(),
+                GenericLIRSynthesizedBindingRole::ArgumentPositionSomeTypeParameter {
+                    parameter_ordinal,
+                } => format!("some#{}", parameter_ordinal),
+            },
+            GenericLIRBindingOrigin::Source { .. }
+            | GenericLIRBindingOrigin::Prelude { .. }
+            | GenericLIRBindingOrigin::Kernel => format!("binding#{}", id.index()),
+        }
+    }
+
+    fn indented(&mut self, write_nested: impl FnOnce(&mut Self)) {
+        self.indent += 1;
+        write_nested(self);
+        self.indent -= 1;
+    }
+
+    fn line(&mut self, line: impl fmt::Display) {
+        for _ in 0..self.indent {
+            self.output.push_str("  ");
+        }
+        writeln!(&mut self.output, "{line}").expect("writing to a string should not fail");
+    }
+}
+
+fn builtin_type_name(type_: GenericLIRBuiltinType) -> &'static str {
+    match type_ {
+        GenericLIRBuiltinType::Int => "Int",
+        GenericLIRBuiltinType::Int32 => "Int32",
+        GenericLIRBuiltinType::Protocol => "Protocol",
+        GenericLIRBuiltinType::Type => "Type",
+        GenericLIRBuiltinType::Unit => "Unit",
+    }
+}
+
+fn kernel_intrinsic_name(intrinsic: GenericLIRKernelIntrinsic) -> &'static str {
+    match intrinsic {
+        GenericLIRKernelIntrinsic::WidenInt32ToInt => "widen_int32_to_int",
+    }
+}
+
+fn value_name(value: GenericLIRValueID) -> String {
+    format!("%{}", value.index())
+}

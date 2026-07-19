@@ -1441,6 +1441,18 @@ impl CallableContract {
             .map_or(&[], |generic| generic.parameters())
     }
 
+    /// Returns the requirement-local generic wrapper, when one was written.
+    ///
+    /// Protocol checking owns this signature because its parameter annotations
+    /// are interpreted beneath the interface's rigid `This` environment. It is
+    /// therefore not duplicated as an independently queried
+    /// [`SemanticQuery::GenericSignature`] fact. Later representation layers
+    /// can use this accessor to preserve the same declaration boundary without
+    /// reconstructing the telescope from syntax.
+    pub fn local_generic_signature(&self) -> Option<&GenericSignature> {
+        self.local_generic.as_ref()
+    }
+
     /// Returns the concrete function or requirement content.
     pub fn callable_declaration(&self) -> DeclRef {
         self.callable_declaration

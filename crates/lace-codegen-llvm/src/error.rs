@@ -67,6 +67,17 @@ impl LLVMCodeGenerationError {
         }
     }
 
+    /// Reports a capability boundary for compiler-owned IR with no source anchor.
+    pub(crate) fn unsupported_code_generation_capability_without_span(
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind: LLVMCodeGenerationErrorKind::UnsupportedCodeGenerationCapability,
+            message: message.into(),
+            diagnostics: Vec::new(),
+        }
+    }
+
     pub(crate) fn target_unavailable(message: impl Into<String>) -> Self {
         Self {
             kind: LLVMCodeGenerationErrorKind::TargetUnavailable,

@@ -3,8 +3,9 @@
 //! A wildcard binding asks semantic analysis to synthesize its initializer and
 //! records the decision to discard only the resulting value. LIR lowering must
 //! therefore consume the checked initializer rather than reject the statement
-//! or infer the expression's meaning again. Until platform `Int` has an LIR
-//! representation, that path ends at the existing type-capability diagnostic.
+//! or infer the expression's meaning again. Generic LIR can represent platform
+//! `Int` even though the current LLVM ordinary subset cannot emit it, so this
+//! boundary preserves the discarded computation instead of rejecting it.
 
 use lace_literate::TokenRange;
 use lace_sema::{HIRDeclaration, HIRExpression, HIRStatement};
@@ -12,7 +13,7 @@ use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
 
 #[test]
-fn discard_lowering_reaches_the_checked_int_capability_boundary_once() {
+fn discard_lowering_preserves_the_checked_int_computation() {
     let text = "func main() -> Int32 { let _ = 7; return 0 }\n";
     let literal_start = text
         .find('7')
@@ -38,18 +39,34 @@ fn discard_lowering_reaches_the_checked_int_capability_boundary_once() {
     assert_eq!(initializer.span().start().offset(), literal_start);
     assert_eq!(initializer.span().len(), 1);
 
-    let error = lace_ir::lower_checked_program(&checked)
-        .expect_err("platform Int does not yet have an LIR representation");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("discard lowering should produce exactly one capability diagnostic");
+    let lir = lace_ir::lower_checked_program(&checked)
+        .expect("generic LIR should preserve a checked platform-Int computation");
+    let [function] = lir.functions() else {
+        panic!("main should lower to one function template")
     };
-
-    assert_eq!(diagnostic.message(), "unsupported HIR type `Int`");
-    assert_eq!(diagnostic.primary().message(), "type cannot be lowered yet");
-    assert_eq!(diagnostic.primary().span().start().offset(), literal_start);
-    assert_eq!(diagnostic.primary().span().len(), 1);
-    assert!(diagnostic.secondary_labels().is_empty());
-    assert!(diagnostic.notes().is_empty());
+    let [block] = function.blocks() else {
+        panic!("main should lower to one entry block")
+    };
+    let [discarded, returned] = block.instructions() else {
+        panic!("the discarded literal and returned literal should both be retained")
+    };
+    assert!(matches!(
+        discarded.kind(),
+        lace_ir::GenericLIRInstructionKind::IntegerConstant(7)
+    ));
+    let discarded_type = lir
+        .term(discarded.result_type().term())
+        .expect("the discarded value's type should be program-owned");
+    assert!(matches!(
+        discarded_type.kind(),
+        lace_ir::GenericLIRCompileTimeTermKind::Concrete(
+            lace_ir::GenericLIRConcreteValue::BuiltinType(lace_ir::GenericLIRBuiltinType::Int)
+        )
+    ));
+    assert!(matches!(
+        returned.kind(),
+        lace_ir::GenericLIRInstructionKind::IntegerConstant(0)
+    ));
 }
 
 fn parse_module(text: &str) -> ModuleSyntax {

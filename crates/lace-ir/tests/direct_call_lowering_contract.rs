@@ -1,14 +1,20 @@
-//! Public contracts for stable LIR function identity and ordinary direct calls.
+//! Public contracts for stable generic-LIR function identity and ordinary calls.
 //!
 //! Checked HIR identifies declarations independently of source order and
 //! overload spelling. Lowering preserves that decision in a program-owned
-//! function inventory: modules retain ordered function IDs, functions carry
-//! distinct display and linkage names, and call instructions refer to callees
-//! and runtime operands by stable LIR identities.
+//! function inventory: modules retain ordered bindings, exact declaration
+//! content resolves function templates, and call instructions identify both a
+//! template and its (empty, for this ordinary slice) substitution environment.
 
 use std::collections::HashSet;
 
-use lace_ir::{LIRFunction, LIRFunctionID, LIRInstruction, LIRProgram, LIRTerminator, LIRType};
+use lace_ir::{
+    GenericLIRBuiltinType, GenericLIRCallableReference, GenericLIRCompileTimeTermKind,
+    GenericLIRConcreteValue, GenericLIRDeclarationKind, GenericLIRFunction, GenericLIRFunctionID,
+    GenericLIRFunctionReference, GenericLIRInstruction, GenericLIRInstructionKind,
+    GenericLIRModule, GenericLIRProgram, GenericLIRSubstitutionEnvironmentKind,
+    GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID,
+};
 use lace_literate::TokenRange;
 use lace_sema::ModuleSyntaxInput;
 use lace_source::{BytePosition, SourceManager};
@@ -18,10 +24,10 @@ use lace_syntax::ModuleSyntax;
 fn parameter_passthrough_uses_one_function_local_value() {
     let program = lower("func keep(value: Int32) -> Int32 { return value }\n");
     let [module] = program.modules() else {
-        panic!("one source chunk should lower to one LIR module")
+        panic!("one source chunk should lower to one generic LIR module")
     };
     let [function] = program.functions() else {
-        panic!("keep should lower to one program-owned function")
+        panic!("keep should lower to one program-owned function template")
     };
     let [parameter] = function.parameters() else {
         panic!("keep should retain its one positional parameter")
@@ -29,15 +35,14 @@ fn parameter_passthrough_uses_one_function_local_value() {
     let [block] = function.blocks() else {
         panic!("keep should lower to one entry block")
     };
-    let LIRTerminator::Return(returned) = block.terminator();
 
-    assert_eq!(function.display_name(), "keep");
-    assert!(!function.linkage_name().is_empty());
-    assert_eq!(module.function_ids(), &[function.id()]);
+    assert_eq!(function_name(&program, function), "keep");
+    assert!(!function.linkage_stem().is_empty());
+    assert_eq!(module_function_ids(&program, module), vec![function.id()]);
     assert_eq!(function_with_id(&program, function.id()), function);
     assert!(block.instructions().is_empty());
-    assert_eq!(returned.value(), parameter.value());
-    assert_eq!(parameter.parameter_type(), LIRType::Int32);
+    assert_eq!(returned_value(block.terminator().kind()), parameter.value());
+    assert_int32_type(&program, parameter.type_());
 }
 
 #[test]
@@ -54,21 +59,24 @@ fn a_forward_call_targets_the_preindexed_later_function() {
     let [block] = caller.blocks() else {
         panic!("caller should lower to one entry block")
     };
-    let [LIRInstruction::Call(call)] = block.instructions() else {
+    let [instruction] = block.instructions() else {
         panic!("caller should contain one direct call")
     };
-    let LIRTerminator::Return(returned) = block.terminator();
+    let (call, arguments) = function_call(&program, instruction);
 
     assert_eq!(
-        program.modules()[0].function_ids(),
-        &[caller.id(), later.id()],
+        module_function_ids(&program, &program.modules()[0]),
+        vec![caller.id(), later.id()],
         "module membership should preserve source order while bodies resolve by ID"
     );
-    assert_eq!(call.callee(), later.id());
-    assert_eq!(call.arguments(), &[caller_parameter.value()]);
-    assert_eq!(call.value_type(), LIRType::Int32);
-    assert_eq!(returned.value(), call.result());
-    assert_eq!(function_with_id(&program, call.callee()), later);
+    assert_eq!(call.template(), later.id());
+    assert_eq!(arguments, &[caller_parameter.value()]);
+    assert_int32_type(&program, instruction.result_type());
+    assert_eq!(
+        returned_value(block.terminator().kind()),
+        instruction.result()
+    );
+    assert_eq!(function_with_id(&program, call.template()), later);
 }
 
 #[test]
@@ -80,18 +88,25 @@ fn a_call_can_target_a_function_in_a_later_module_chunk() {
     let caller = function_named(&program, "caller", 1);
     let later = function_named(&program, "later", 1);
     let [caller_module, later_module] = program.modules() else {
-        panic!("the two source chunks should remain distinct LIR modules")
+        panic!("the two source chunks should remain distinct generic LIR modules")
     };
     let [block] = caller.blocks() else {
         panic!("caller should lower to one entry block")
     };
-    let [LIRInstruction::Call(call)] = block.instructions() else {
+    let [instruction] = block.instructions() else {
         panic!("caller should contain one cross-module call")
     };
+    let (call, _) = function_call(&program, instruction);
 
-    assert_eq!(caller_module.function_ids(), &[caller.id()]);
-    assert_eq!(later_module.function_ids(), &[later.id()]);
-    assert_eq!(call.callee(), later.id());
+    assert_eq!(
+        module_function_ids(&program, caller_module),
+        vec![caller.id()]
+    );
+    assert_eq!(
+        module_function_ids(&program, later_module),
+        vec![later.id()]
+    );
+    assert_eq!(call.template(), later.id());
 }
 
 #[test]
@@ -109,10 +124,10 @@ fn mutually_recursive_calls_cross_reference_stable_function_ids() {
     let [first_block] = first.blocks() else {
         panic!("first should lower to one entry block")
     };
-    let [LIRInstruction::Call(first_call)] = first_block.instructions() else {
+    let [first_instruction] = first_block.instructions() else {
         panic!("first should contain one call to second")
     };
-    let LIRTerminator::Return(first_return) = first_block.terminator();
+    let (first_call, first_arguments) = function_call(&program, first_instruction);
 
     let [second_parameter] = second.parameters() else {
         panic!("second should retain its parameter value")
@@ -120,18 +135,24 @@ fn mutually_recursive_calls_cross_reference_stable_function_ids() {
     let [second_block] = second.blocks() else {
         panic!("second should lower to one entry block")
     };
-    let [LIRInstruction::Call(second_call)] = second_block.instructions() else {
+    let [second_instruction] = second_block.instructions() else {
         panic!("second should contain one call to first")
     };
-    let LIRTerminator::Return(second_return) = second_block.terminator();
+    let (second_call, second_arguments) = function_call(&program, second_instruction);
 
     assert_ne!(first.id(), second.id());
-    assert_eq!(first_call.callee(), second.id());
-    assert_eq!(first_call.arguments(), &[first_parameter.value()]);
-    assert_eq!(first_return.value(), first_call.result());
-    assert_eq!(second_call.callee(), first.id());
-    assert_eq!(second_call.arguments(), &[second_parameter.value()]);
-    assert_eq!(second_return.value(), second_call.result());
+    assert_eq!(first_call.template(), second.id());
+    assert_eq!(first_arguments, &[first_parameter.value()]);
+    assert_eq!(
+        returned_value(first_block.terminator().kind()),
+        first_instruction.result()
+    );
+    assert_eq!(second_call.template(), first.id());
+    assert_eq!(second_arguments, &[second_parameter.value()]);
+    assert_eq!(
+        returned_value(second_block.terminator().kind()),
+        second_instruction.result()
+    );
 }
 
 #[test]
@@ -148,23 +169,27 @@ fn nested_calls_thread_results_through_runtime_arguments() {
     let [block] = nested.blocks() else {
         panic!("nested should lower to one entry block")
     };
-    let [LIRInstruction::Call(inner), LIRInstruction::Call(outer)] = block.instructions() else {
+    let [inner_instruction, outer_instruction] = block.instructions() else {
         panic!("nested should lower its inner call before its outer call")
     };
-    let LIRTerminator::Return(returned) = block.terminator();
+    let (inner, inner_arguments) = function_call(&program, inner_instruction);
+    let (outer, outer_arguments) = function_call(&program, outer_instruction);
 
-    assert_eq!(inner.callee(), sink.id());
-    assert_eq!(inner.arguments(), &[parameter.value()]);
-    assert_eq!(inner.value_type(), LIRType::Int32);
-    assert_eq!(outer.callee(), sink.id());
-    assert_eq!(outer.arguments(), &[inner.result()]);
-    assert_eq!(outer.value_type(), LIRType::Int32);
-    assert_eq!(returned.value(), outer.result());
-    assert_ne!(parameter.value(), inner.result());
-    assert_ne!(parameter.value(), outer.result());
-    assert_ne!(inner.result(), outer.result());
-    assert_eq!(inner.result().function(), nested.id());
-    assert_eq!(outer.result().function(), nested.id());
+    assert_eq!(inner.template(), sink.id());
+    assert_eq!(inner_arguments, &[parameter.value()]);
+    assert_int32_type(&program, inner_instruction.result_type());
+    assert_eq!(outer.template(), sink.id());
+    assert_eq!(outer_arguments, &[inner_instruction.result()]);
+    assert_int32_type(&program, outer_instruction.result_type());
+    assert_eq!(
+        returned_value(block.terminator().kind()),
+        outer_instruction.result()
+    );
+    assert_ne!(parameter.value(), inner_instruction.result());
+    assert_ne!(parameter.value(), outer_instruction.result());
+    assert_ne!(inner_instruction.result(), outer_instruction.result());
+    assert_eq!(inner_instruction.result().function(), nested.id());
+    assert_eq!(outer_instruction.result().function(), nested.id());
 }
 
 #[test]
@@ -180,39 +205,44 @@ fn overloads_share_a_display_name_but_not_identity_or_linkage() {
     let select_one = function_named(&program, "select_one", 1);
     let select_two = function_named(&program, "select_two", 2);
 
-    assert_eq!(unary.display_name(), binary.display_name());
+    assert_eq!(
+        function_name(&program, unary),
+        function_name(&program, binary)
+    );
     assert_ne!(unary.id(), binary.id());
-    assert_ne!(unary.linkage_name(), binary.linkage_name());
+    assert_ne!(unary.linkage_stem(), binary.linkage_stem());
 
     let [select_one_block] = select_one.blocks() else {
         panic!("select_one should lower to one entry block")
     };
-    let [LIRInstruction::Call(unary_call)] = select_one_block.instructions() else {
+    let [unary_instruction] = select_one_block.instructions() else {
         panic!("select_one should call the unary overload")
     };
+    let (unary_call, _) = function_call(&program, unary_instruction);
     let [select_two_block] = select_two.blocks() else {
         panic!("select_two should lower to one entry block")
     };
-    let [LIRInstruction::Call(binary_call)] = select_two_block.instructions() else {
+    let [binary_instruction] = select_two_block.instructions() else {
         panic!("select_two should call the binary overload")
     };
+    let (binary_call, binary_arguments) = function_call(&program, binary_instruction);
 
-    assert_eq!(unary_call.callee(), unary.id());
-    assert_eq!(binary_call.callee(), binary.id());
+    assert_eq!(unary_call.template(), unary.id());
+    assert_eq!(binary_call.template(), binary.id());
     assert_eq!(
-        binary_call.arguments(),
+        binary_arguments,
         &[
             select_two.parameters()[0].value(),
             select_two.parameters()[1].value()
         ]
     );
-    assert_eq!(function_with_id(&program, unary_call.callee()), unary);
-    assert_eq!(function_with_id(&program, binary_call.callee()), binary);
+    assert_eq!(function_with_id(&program, unary_call.template()), unary);
+    assert_eq!(function_with_id(&program, binary_call.template()), binary);
 
     let linkage_names = program
         .functions()
         .iter()
-        .map(LIRFunction::linkage_name)
+        .map(GenericLIRFunction::linkage_stem)
         .collect::<HashSet<_>>();
     assert_eq!(linkage_names.len(), program.functions().len());
     assert!(linkage_names.iter().all(|name| !name.is_empty()));
@@ -221,7 +251,7 @@ fn overloads_share_a_display_name_but_not_identity_or_linkage() {
     assert!(repeated.function(unary.id()).is_none());
     assert_eq!(program.functions().len(), repeated.functions().len());
     for (function, repeated_function) in program.functions().iter().zip(repeated.functions()) {
-        assert_eq!(function.linkage_name(), repeated_function.linkage_name());
+        assert_eq!(function.linkage_stem(), repeated_function.linkage_stem());
     }
 }
 
@@ -234,23 +264,48 @@ fn only_a_unique_valid_entry_uses_the_exact_main_linkage() {
     let invalid_overload = function_named(&program, "main", 1);
     let valid_entry = function_named(&program, "main", 0);
 
-    assert_ne!(invalid_overload.linkage_name(), "main");
-    assert_eq!(valid_entry.linkage_name(), "main");
+    assert_ne!(invalid_overload.linkage_stem(), "main");
+    assert_eq!(valid_entry.linkage_stem(), "main");
 
     let invalid_only = lower("func main(value: Int32) -> Int32 { return value }\n");
-    assert_ne!(invalid_only.functions()[0].linkage_name(), "main");
+    assert_ne!(invalid_only.functions()[0].linkage_stem(), "main");
+}
+
+#[test]
+fn an_implementation_member_named_main_does_not_hide_the_module_entry() {
+    let program = lower(
+        "implement Int32 {\n\
+             func main() -> Int32 { return 1 }\n\
+         }\n\
+         func main() -> Int32 { return 0 }\n",
+    );
+    let module_functions = module_function_ids(&program, &program.modules()[0]);
+    let [module_function] = module_functions.as_slice() else {
+        panic!("the source module should present only its direct main declaration")
+    };
+    let module_function = function_with_id(&program, *module_function);
+    let implementation_member = program
+        .functions()
+        .iter()
+        .find(|function| function.id() != module_function.id())
+        .expect("the implementation member should remain in the executable inventory");
+
+    assert_eq!(function_name(&program, module_function), "main");
+    assert_eq!(function_name(&program, implementation_member), "main");
+    assert_eq!(module_function.linkage_stem(), "main");
+    assert_ne!(implementation_member.linkage_stem(), "main");
 }
 
 fn function_named<'program>(
-    program: &'program LIRProgram,
+    program: &'program GenericLIRProgram,
     display_name: &str,
     parameter_count: usize,
-) -> &'program LIRFunction {
+) -> &'program GenericLIRFunction {
     program
         .functions()
         .iter()
         .find(|function| {
-            function.display_name() == display_name
+            function_name(program, function) == display_name
                 && function.parameters().len() == parameter_count
         })
         .unwrap_or_else(|| {
@@ -258,20 +313,99 @@ fn function_named<'program>(
         })
 }
 
-fn function_with_id(program: &LIRProgram, id: LIRFunctionID) -> &LIRFunction {
+fn function_name<'program>(
+    program: &'program GenericLIRProgram,
+    function: &GenericLIRFunction,
+) -> &'program str {
+    let declaration = program
+        .declaration(function.declaration())
+        .expect("function declarations belong to their generic LIR program");
+    program
+        .binding(declaration.binding())
+        .and_then(|binding| binding.name().text())
+        .expect("source functions retain their written names")
+}
+
+fn function_with_id(program: &GenericLIRProgram, id: GenericLIRFunctionID) -> &GenericLIRFunction {
     program
         .function(id)
         .expect("a function ID published by this program should resolve")
 }
 
-fn lower(text: &str) -> LIRProgram {
+fn module_function_ids(
+    program: &GenericLIRProgram,
+    module: &GenericLIRModule,
+) -> Vec<GenericLIRFunctionID> {
+    module
+        .bindings()
+        .iter()
+        .filter_map(|binding| {
+            let binding = program.binding(*binding)?;
+            let declaration = program.declaration(binding.outermost_content())?;
+            let GenericLIRDeclarationKind::Function(function) = declaration.kind() else {
+                return None;
+            };
+            Some(function)
+        })
+        .collect()
+}
+
+fn function_call<'instruction>(
+    program: &GenericLIRProgram,
+    instruction: &'instruction GenericLIRInstruction,
+) -> (
+    GenericLIRFunctionReference,
+    &'instruction [GenericLIRValueID],
+) {
+    let GenericLIRInstructionKind::Call {
+        callable,
+        arguments,
+    } = instruction.kind()
+    else {
+        panic!("expected a direct generic-LIR call instruction")
+    };
+    let GenericLIRCallableReference::Function(function) = callable else {
+        panic!("an ordinary source call should target a Lace function template")
+    };
+    let environment = program
+        .environment(function.environment())
+        .expect("ordinary call environments belong to their generic LIR program");
+    assert!(
+        matches!(
+            environment.kind(),
+            GenericLIRSubstitutionEnvironmentKind::Empty
+        ),
+        "ordinary direct calls carry the canonical empty substitution environment"
+    );
+    (*function, arguments)
+}
+
+fn returned_value(terminator: &GenericLIRTerminatorKind) -> GenericLIRValueID {
+    match terminator {
+        GenericLIRTerminatorKind::Return(value) => *value,
+    }
+}
+
+fn assert_int32_type(program: &GenericLIRProgram, type_: GenericLIRType) {
+    let term = program
+        .term(type_.term())
+        .expect("function types belong to their generic LIR program");
+    assert!(matches!(
+        term.kind(),
+        GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::BuiltinType(
+            GenericLIRBuiltinType::Int32
+        ))
+    ));
+}
+
+fn lower(text: &str) -> GenericLIRProgram {
     let module = parse_module(text);
     let checked = lace_sema::check_module(&module).expect("the direct-call fixture should check");
 
     lace_ir::lower_checked_program(&checked).expect("the checked direct calls should lower")
 }
 
-fn lower_modules(texts: &[&str]) -> LIRProgram {
+fn lower_modules(texts: &[&str]) -> GenericLIRProgram {
     let modules = texts
         .iter()
         .map(|text| parse_module(text))

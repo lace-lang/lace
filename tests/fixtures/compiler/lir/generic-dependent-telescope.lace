@@ -1,0 +1,12 @@
+// RUN: %{lace} compile %s --emit lir | %{filecheck} %s
+
+func dependent<T: Type, N: Int32, V: T>(value: T) -> T
+{
+    return value
+}
+
+// CHECK-LABEL: module
+// CHECK-NEXT: generic dependent<T: Type, N: Int32, V: T>
+// CHECK-NEXT: function dependent(value: T) -> T
+// CHECK-NEXT: block entry
+// CHECK-NEXT: return %0

@@ -239,18 +239,22 @@ fn compile_lir_loads_plain_lace_source() {
 }
 
 #[test]
-fn compile_lir_reports_the_generic_monomorphization_boundary() {
+fn compile_lir_exposes_a_generic_template() {
     let path = temporary_path("lace");
     fs::write(&path, "func identity<T>(value: T) -> T { return value }\n").unwrap();
 
     lace()
         .args(["compile", path.to_str().unwrap(), "--emit", "lir"])
         .assert()
-        .failure()
-        .stdout("")
-        .stderr(predicate::str::contains(
-            "generic declaration `identity` cannot be lowered until monomorphization is implemented",
-        ));
+        .success()
+        .stdout(concat!(
+            "module\n",
+            "  generic identity<T: Type>\n",
+            "    function identity(value: T) -> T\n",
+            "      block entry\n",
+            "        return %0\n",
+        ))
+        .stderr("");
 
     fs::remove_file(path).unwrap();
 }
@@ -282,6 +286,23 @@ fn compile_lir_writes_output_path() {
 
     fs::remove_file(input_path).unwrap();
     fs::remove_file(output_path).unwrap();
+}
+
+#[test]
+fn compile_llvm_ir_reports_the_generic_backend_boundary() {
+    let path = temporary_path("lace");
+    fs::write(&path, "func identity<T>(value: T) -> T { return value }\n").unwrap();
+
+    lace()
+        .args(["compile", path.to_str().unwrap(), "--emit", "llvm-ir"])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains(
+            "LLVM code generator cannot lower generic LIR templates before monomorphization",
+        ));
+
+    fs::remove_file(path).unwrap();
 }
 
 #[test]

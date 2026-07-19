@@ -29,19 +29,21 @@
 /// Generates the requested target artifact from one lowered LIR program using LLVM.
 ///
 pub fn generate_target_artifact_with_llvm(
-    lir_program: &LIRProgram,
+    lir_program: &GenericLIRProgram,
     target: Target,
     target_artifact_format: TargetArtifactFormat,
 ) -> Result<TargetArtifact, LLVMCodeGenerationError> {
-    // We receive the owner that gives function and value IDs their meaning,
-    // along with a request to materialize a particular target artifact.
+    // Prove that the program belongs to the concrete subset before creating an
+    // LLVM context or module. Symbolic generic state must be consumed by
+    // monomorphization rather than interpreted opportunistically by a backend.
+    let llvm_ready_program = ordinary_subset::prepare_ordinary_subset(lir_program)?;
 
     // We can decompose the process of generating the requested artifact into two steps:
     //
     // - Generating a module of LLVM IR from the LIR program, using LLVM via the Inkwell library:
 
     let context = Context::create();
-    let llvm_module = lower_lir_to_llvm::lower_lir_to_llvm(&context, lir_program)?;
+    let llvm_module = lower_lir_to_llvm::lower_lir_to_llvm(&context, &llvm_ready_program);
 
     // - Materializing the requested target artifact from the generated LLVM module:
 
@@ -52,6 +54,7 @@ pub fn generate_target_artifact_with_llvm(
 // sub-modules:
 
 mod lower_lir_to_llvm;
+mod ordinary_subset;
 mod target_artifact;
 pub use target_artifact::{Target, TargetArtifact, TargetArtifactFormat};
 
@@ -59,7 +62,7 @@ pub use target_artifact::{Target, TargetArtifact, TargetArtifactFormat};
 // and relies on an Inkwell code-generation context in its implementation:
 
 use inkwell::context::Context;
-use lace_ir::LIRProgram;
+use lace_ir::GenericLIRProgram;
 
 // ## Error Handling
 //
