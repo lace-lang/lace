@@ -3314,7 +3314,7 @@ mod tests {
             panic!("Tagged should retain T followed by dependent N")
         };
         let terms = CompileTimeTermStore::new();
-        let normalizer = checked.compile_time_normalizer(&terms);
+        let normalizer = checked.compile_time_normalizer_with_terms(&terms);
         let environment = normalizer
             .environment_for(generic.substitutions())
             .expect("the generic declaration should retain its base environment");
@@ -3358,7 +3358,7 @@ mod tests {
     fn candidate_type_import_preserves_a_foreign_semantic_owner_failure() {
         let checked = checked_program("interface Marker {}\n");
         let terms = CompileTimeTermStore::new();
-        let normalizer = checked.compile_time_normalizer(&terms);
+        let normalizer = checked.compile_time_normalizer_with_terms(&terms);
         let environment = normalizer.empty_environment();
         let foreign_types = type_store();
         let mut solver = Solver::new(&checked.types);

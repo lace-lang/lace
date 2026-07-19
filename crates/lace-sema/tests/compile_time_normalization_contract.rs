@@ -26,7 +26,7 @@ fn concrete_integer_addition_normalizes_and_recovers_one_value() {
     let three_plus_one = terms
         .intrinsic_application(CompileTimeIntrinsic::IntegerAdd, [three, one])
         .expect("integer addition has two operands");
-    let normalizer = checked.compile_time_normalizer(&terms);
+    let normalizer = checked.compile_time_normalizer_with_terms(&terms);
     let empty = normalizer.empty_environment();
 
     let normal = normalizer
@@ -69,7 +69,7 @@ fn neutral_integer_addition_reifies_without_algebraic_reordering() {
     let one_plus_n = terms
         .intrinsic_application(CompileTimeIntrinsic::IntegerAdd, [one, n_term])
         .expect("integer addition has two operands");
-    let normalizer = checked.compile_time_normalizer(&terms);
+    let normalizer = checked.compile_time_normalizer_with_terms(&terms);
     let empty = normalizer.empty_environment();
 
     let normal = normalizer
@@ -124,7 +124,7 @@ fn explicit_substitution_reduces_rigid_operands_by_declaration_identity() {
             [n_term, int32_term(&checked, 1)],
         )
         .expect("integer addition has two operands");
-    let normalizer = checked.compile_time_normalizer(&terms);
+    let normalizer = checked.compile_time_normalizer_with_terms(&terms);
     let empty = normalizer.empty_environment();
     let three = normalizer
         .normalize(int32_term(&checked, 3), &empty)
@@ -153,7 +153,7 @@ fn substitution_values_are_recanonicalized_at_the_environment_boundary() {
     let n = value.parameters()[0].declaration();
     let n_term = value.parameters()[0].term();
     let terms = CompileTimeTermStore::new();
-    let normalizer = checked.compile_time_normalizer(&terms);
+    let normalizer = checked.compile_time_normalizer_with_terms(&terms);
     let empty = normalizer.empty_environment();
     let reducible_but_claimed_neutral =
         CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::IntrinsicApplication {
@@ -203,7 +203,7 @@ fn same_spelled_parameters_from_distinct_binders_do_not_share_substitutions() {
     let first_n = first.parameters()[0].declaration();
     let second_n = second.parameters()[0].declaration();
     let terms = CompileTimeTermStore::new();
-    let normalizer = checked.compile_time_normalizer(&terms);
+    let normalizer = checked.compile_time_normalizer_with_terms(&terms);
     let empty = normalizer.empty_environment();
     let three = normalizer
         .normalize(int32_term(&checked, 3), &empty)
@@ -248,7 +248,7 @@ fn substitution_reaches_intrinsic_children_of_a_symbolic_specialization() {
     let specialization = terms
         .specialization(target.declaration(), [n_plus_one])
         .expect("the target generic has one compile-time argument");
-    let normalizer = checked.compile_time_normalizer(&terms);
+    let normalizer = checked.compile_time_normalizer_with_terms(&terms);
     let empty = normalizer.empty_environment();
     let rigid_m = normalizer
         .normalize(m_term, &empty)
@@ -297,7 +297,7 @@ fn fully_concrete_specialization_reports_the_unimplemented_capability_boundary()
     let concrete_specialization = terms
         .specialization(target.declaration(), [int32_term(&checked, 3)])
         .expect("the target generic has one compile-time argument");
-    let normalizer = checked.compile_time_normalizer(&terms);
+    let normalizer = checked.compile_time_normalizer_with_terms(&terms);
     let empty = normalizer.empty_environment();
 
     assert_eq!(
@@ -317,7 +317,7 @@ fn concrete_recovery_distinguishes_neutral_knowledge_from_poison() {
     let value = generic_named(&checked, "value");
     let n_term = value.parameters()[0].term();
     let terms = CompileTimeTermStore::new();
-    let normalizer = checked.compile_time_normalizer(&terms);
+    let normalizer = checked.compile_time_normalizer_with_terms(&terms);
     let empty = normalizer.empty_environment();
     let neutral = normalizer
         .normalize(n_term, &empty)
@@ -368,7 +368,7 @@ fn a_non_integer_intrinsic_operand_returns_a_structured_kernel_error() {
             [type_value, int32_term(&checked, 1)],
         )
         .expect("arity is a term-shape property; operand meaning is checked by normalization");
-    let normalizer = checked.compile_time_normalizer(&terms);
+    let normalizer = checked.compile_time_normalizer_with_terms(&terms);
     let empty = normalizer.empty_environment();
 
     let error = normalizer
@@ -396,7 +396,7 @@ fn a_type_valued_rigid_parameter_is_not_a_symbolic_integer_operand() {
             [type_value.parameters()[0].term(), int32_term(&checked, 1)],
         )
         .expect("arity is valid even though the first operand has type Type");
-    let normalizer = checked.compile_time_normalizer(&terms);
+    let normalizer = checked.compile_time_normalizer_with_terms(&terms);
     let empty = normalizer.empty_environment();
 
     assert!(matches!(
@@ -425,9 +425,9 @@ fn normalization_rejects_handles_owned_by_other_programs_and_term_stores() {
         )
         .expect("integer addition has two operands");
     let second_terms = CompileTimeTermStore::new();
-    let first_normalizer = first.compile_time_normalizer(&second_terms);
+    let first_normalizer = first.compile_time_normalizer_with_terms(&second_terms);
     let first_empty = first_normalizer.empty_environment();
-    let second_normalizer = second.compile_time_normalizer(&second_terms);
+    let second_normalizer = second.compile_time_normalizer_with_terms(&second_terms);
     let second_empty = second_normalizer.empty_environment();
 
     assert!(matches!(
@@ -466,7 +466,7 @@ fn checked_integer_overflow_is_reported_without_wrapping() {
             [int32_term(&checked, i32::MAX), int32_term(&checked, 1)],
         )
         .expect("integer addition has two operands");
-    let normalizer = checked.compile_time_normalizer(&terms);
+    let normalizer = checked.compile_time_normalizer_with_terms(&terms);
     let empty = normalizer.empty_environment();
 
     let error = normalizer
@@ -506,7 +506,7 @@ fn poisoned_intrinsic_operands_propagate_without_cascading_errors() {
             [otherwise_invalid_type_operand, poison],
         )
         .expect("the application has the correct arity");
-    let normalizer = checked.compile_time_normalizer(&terms);
+    let normalizer = checked.compile_time_normalizer_with_terms(&terms);
     let empty = normalizer.empty_environment();
 
     let inner_normal = normalizer
@@ -549,7 +549,7 @@ fn poisoned_intrinsic_operands_propagate_without_cascading_errors() {
 fn definitional_equality_remains_distinct_from_true_subtyping() {
     let checked = check("func main() -> Int32 { return 0 }\n");
     let terms = CompileTimeTermStore::new();
-    let normalizer = checked.compile_time_normalizer(&terms);
+    let normalizer = checked.compile_time_normalizer_with_terms(&terms);
     let empty = normalizer.empty_environment();
     let type_classifier = checked.types().type_classifier();
     let universe_one = checked.types().universe(UniverseLevel::new(1));

@@ -260,7 +260,7 @@ impl fmt::Display for CompileTimeTermStoreError {
 impl Error for CompileTimeTermStoreError {}
 
 /// Unique append-only owner for compound compile-time terms.
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct CompileTimeTermStore {
     id: CompileTimeTermStoreID,
     compounds: Vec<CompoundCompileTimeTerm>,

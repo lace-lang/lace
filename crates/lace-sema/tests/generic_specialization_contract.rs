@@ -55,7 +55,7 @@ fn mixed_type_and_value_arguments_specialize_one_dependent_telescope() {
         "type- and value-valued arguments should inhabit one frame representation"
     );
 
-    let normalizer = checked.compile_time_normalizer(&terms);
+    let normalizer = checked.compile_time_normalizer_with_terms(&terms);
     let specialized_environment = normalizer
         .environment_for(specialized.substitutions())
         .expect("the canonical frame should be usable for normalization");
@@ -188,7 +188,7 @@ fn nested_specialization_contexts_retain_every_binder_layer() {
         "the focused context API must not fabricate lexical namespace containment"
     );
 
-    let normalizer = checked.compile_time_normalizer(&terms);
+    let normalizer = checked.compile_time_normalizer_with_terms(&terms);
     let final_environment = normalizer
         .environment_for(final_reference.substitutions())
         .expect("the final reference should expose both substitution frames");

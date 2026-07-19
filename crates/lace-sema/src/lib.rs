@@ -204,6 +204,7 @@ pub struct CheckedProgram {
     declarations: DeclarationIndex,
     protocols: ProtocolStore,
     semantic_database: SemanticDatabase,
+    compile_time_terms: CompileTimeTermStore,
     prelude: Option<CheckedPrelude>,
     modules: Vec<HIRModule>,
 }
@@ -229,13 +230,26 @@ impl CheckedProgram {
         &self.semantic_database
     }
 
-    /// Creates a read-only evaluator for program-owned compile-time terms.
+    /// Creates a read-only evaluator for this program's compile-time terms.
     ///
-    /// Compound term storage is supplied explicitly because it is a semantic
-    /// kernel input rather than part of type identity. The resulting normalizer
-    /// borrows both owners and validates their handles without moving evaluation
-    /// into [`TypeStore`].
-    pub fn compile_time_normalizer<'program>(
+    /// Successful semantic checking transfers its compound-term DAG into the
+    /// checked program alongside every HIR handle that may refer to it. This
+    /// operation therefore resolves program-produced compound terms without an
+    /// external owner and still keeps normalization separate from [`TypeStore`].
+    pub fn compile_time_normalizer(&self) -> CompileTimeNormalizer<'_> {
+        self.compile_time_normalizer_with_terms(&self.compile_time_terms)
+    }
+
+    /// Creates a read-only evaluator using an explicitly supplied term store.
+    ///
+    /// This seam supports semantic-kernel tests and tools that construct their
+    /// own compound terms against an otherwise checked program. Only compound
+    /// handles allocated by `terms` resolve through the returned normalizer;
+    /// passing a handle owned by this program or another store instead produces
+    /// the normalizer's structured foreign-store error. Type, declaration,
+    /// protocol, and semantic-fact identities must still belong to this checked
+    /// program.
+    pub fn compile_time_normalizer_with_terms<'program>(
         &'program self,
         terms: &'program CompileTimeTermStore,
     ) -> CompileTimeNormalizer<'program> {
@@ -246,6 +260,44 @@ impl CheckedProgram {
             &self.semantic_database,
             terms,
         )
+    }
+
+    /// Returns a parametrically checked function body by inner content identity.
+    ///
+    /// Generic functions return the one body checked under their rigid
+    /// parameters; this operation never specializes or rechecks it. Module,
+    /// prelude, and implementation-member functions use the same lookup, so
+    /// clients need not infer definition ownership from module presentation.
+    /// `None` means that the content belongs to another program, is unknown, is
+    /// not an inner function definition, or has no completed healthy body fact.
+    pub fn function_definition(&self, content: DeclContentID) -> Option<&HIRFunction> {
+        let record = self
+            .semantic_database
+            .record(SemanticQuery::CheckedFunction(content))?;
+        let SemanticFact::CheckedFunction(function) = record.fact() else {
+            unreachable!("a checked-function query stores its matching fact")
+        };
+
+        function.as_ref()
+    }
+
+    /// Returns the completed dependent signature for an exact generic reference.
+    ///
+    /// The declaration reference includes its enclosing substitution environment;
+    /// callers must preserve that complete identity for nested specializations.
+    /// This operation observes only facts already completed during semantic
+    /// checking and never creates a new demand. `None` means that the reference
+    /// belongs to another program, is unknown, does not denote generic content,
+    /// or has no completed signature fact under that exact environment.
+    pub fn generic_signature(&self, declaration: DeclRef) -> Option<&GenericSignature> {
+        let record = self
+            .semantic_database
+            .record(SemanticQuery::GenericSignature(declaration))?;
+        let SemanticFact::GenericSignature(signature) = record.fact() else {
+            unreachable!("a generic-signature query stores its matching fact")
+        };
+
+        Some(signature)
     }
 
     /// Returns the unordered declaration scope shared by the program's chunks.
@@ -4139,6 +4191,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 declarations: self.declarations,
                 protocols: self.protocols,
                 semantic_database: self.semantic_database,
+                compile_time_terms: self.compile_time_terms,
                 prelude,
                 modules,
             })
@@ -6371,6 +6424,29 @@ mod tests {
     use super::*;
     use lace_literate::{DocumentCodeBlock, TokenRange};
     use lace_source::{BytePosition, SourceManager};
+
+    #[test]
+    fn checked_program_retains_the_term_store_that_gives_its_compound_handles_meaning() {
+        let mut checker = SemanticChecker::new(&[], &[]);
+        let one = CompileTimeTerm::Concrete(checker.types.int32_value(1));
+        let three = CompileTimeTerm::Concrete(checker.types.int32_value(3));
+        let sum = checker
+            .compile_time_terms
+            .intrinsic_application(CompileTimeIntrinsic::IntegerAdd, [three, one])
+            .expect("the checker should allocate a well-formed compound term");
+        let checked = checker
+            .finish(None, Vec::new())
+            .expect("a quiescent checker without source diagnostics should finish");
+        let normalizer = checked.compile_time_normalizer();
+
+        assert_eq!(
+            normalizer.normalize(sum, &normalizer.empty_environment()),
+            Ok(CompileTimeNormalForm::Concrete(
+                checked.types().int32_value(4)
+            )),
+            "the successful program must retain the exact DAG owner used during checking",
+        );
+    }
 
     fn first_ordinary_function(module: &HIRModule) -> &HIRFunction {
         let Some(HIRDeclaration::Function(function)) = module.declarations().first() else {
