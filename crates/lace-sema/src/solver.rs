@@ -22,8 +22,10 @@
 
 #![allow(
     dead_code,
-    reason = "later implementation establishes the solver kernel before later implementation integrates it into elaboration"
+    reason = "later implementation steps establish the solver kernel before later implementation integrates it into elaboration"
 )]
+
+mod solving;
 
 use std::error::Error;
 use std::fmt;
@@ -34,6 +36,8 @@ use lace_source::Span;
 use crate::{
     CheckedTypeTerm, CompileTimeTerm, TrueSubtypeRelation, TypeID, TypeStore, TypeStoreError,
 };
+
+use self::solving::{BoundContradiction, ExistentialBounds};
 
 static NEXT_SOLVER_OWNER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -173,6 +177,7 @@ struct ExistentialVariable {
     declared_type: SolverTypeTerm,
     preference: SolutionPreference,
     origin: InferenceOrigin,
+    bounds: ExistentialBounds,
     state: ExistentialState,
 }
 
@@ -344,6 +349,7 @@ impl Solver {
             declared_type,
             preference,
             origin,
+            bounds: ExistentialBounds::default(),
             state: ExistentialState::Unsolved,
         });
         self.terms.push(SolverTerm {
@@ -460,6 +466,9 @@ impl Solver {
         if record.state != ExistentialState::Unsolved {
             return Err(SolverError::VariableAlreadyResolved { variable });
         }
+        if !record.bounds.is_empty() {
+            return Err(SolverError::VariableHasConstraints { variable });
+        }
 
         let actual_type = self.term(solution)?.checked_type;
         if !self.solution_types_match(types, record.declared_type, actual_type)? {
@@ -521,38 +530,6 @@ impl Solver {
             return Err(SolverError::VariableAlreadyResolved { variable });
         }
         record.state = ExistentialState::Poisoned;
-        Ok(())
-    }
-
-    /// Closes the innermost scope only when all of its variables are resolved.
-    fn close_scope(&mut self, scope: SolverScopeID) -> Result<(), SolverError> {
-        self.validate_scope(scope)?;
-        let Some(active) = self.active_scopes.last().copied() else {
-            return Err(SolverError::ScopeNotActive { scope });
-        };
-        if active != scope {
-            return Err(SolverError::ScopeNotInnermost {
-                requested: scope,
-                innermost: active,
-            });
-        }
-
-        let unresolved = self.scopes[scope.index]
-            .variables
-            .iter()
-            .copied()
-            .filter(|variable| self.variables[variable.index].state == ExistentialState::Unsolved)
-            .map(|variable| UnsolvedExistential {
-                variable,
-                origin: self.variables[variable.index].origin,
-            })
-            .collect::<Vec<_>>();
-        if !unresolved.is_empty() {
-            return Err(SolverError::UnsolvedExistentials { scope, unresolved });
-        }
-
-        self.scopes[scope.index].open = false;
-        self.active_scopes.pop();
         Ok(())
     }
 
@@ -880,6 +857,16 @@ impl Solver {
 struct UnsolvedExistential {
     variable: ExistentialVariableID,
     origin: InferenceOrigin,
+    reason: UnsolvedExistentialReason,
+}
+
+/// Why scope-exit solving could not produce a ground answer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UnsolvedExistentialReason {
+    /// No relation supplied an endpoint from which to choose an answer.
+    Unconstrained,
+    /// At least one relation or comparison still lacks ground evidence.
+    Indeterminate,
 }
 
 /// Structured failure at a solver ownership or scope boundary.
@@ -938,6 +925,13 @@ enum SolverError {
     VariableAlreadyResolved {
         variable: ExistentialVariableID,
     },
+    VariableHasConstraints {
+        variable: ExistentialVariableID,
+    },
+    ConstraintRequiresTypeValuedVariable {
+        variable: ExistentialVariableID,
+    },
+    ContradictoryBounds(BoundContradiction),
     NotTypeValued {
         term: SolverTermID,
     },
@@ -1013,6 +1007,13 @@ impl fmt::Display for SolverError {
             Self::VariableAlreadyResolved { .. } => {
                 formatter.write_str("existential variable is already resolved")
             }
+            Self::VariableHasConstraints { .. } => {
+                formatter.write_str("explicit solution cannot bypass existential constraints")
+            }
+            Self::ConstraintRequiresTypeValuedVariable { .. } => {
+                formatter.write_str("type relation requires a type-valued existential")
+            }
+            Self::ContradictoryBounds(contradiction) => contradiction.fmt(formatter),
             Self::NotTypeValued { .. } => formatter.write_str("solver term does not denote a type"),
             Self::TypeValueIndeterminate { .. } => {
                 formatter.write_str("solver cannot yet determine whether the term denotes a type")
@@ -1045,7 +1046,9 @@ mod tests {
     use lace_source::SourceManager;
 
     use super::*;
-    use crate::SemanticProgramID;
+    use crate::{
+        DeclContentID, DeclRef, SemanticProgramID, SubstitutionEnvironmentID, UniverseLevel,
+    };
 
     fn type_store() -> TypeStore {
         TypeStore::new(SemanticProgramID::fresh())
@@ -1061,6 +1064,10 @@ mod tests {
 
     fn synthetic_origin() -> InferenceOrigin {
         InferenceOrigin::synthetic()
+    }
+
+    fn role_origin(role: InferenceRole) -> InferenceOrigin {
+        InferenceOrigin { role, span: None }
     }
 
     #[test]
@@ -1122,7 +1129,9 @@ mod tests {
             SolverTypeTerm::Poisoned
         );
         solver.poison(value_variable).expect("N is unresolved");
-        solver.close_scope(scope).expect("poison is resolved state");
+        solver
+            .close_scope(&types, scope)
+            .expect("poison is resolved state");
     }
 
     #[test]
@@ -1196,7 +1205,7 @@ mod tests {
             value
         );
         solver
-            .close_scope(scope)
+            .close_scope(&types, scope)
             .expect("all variables are resolved");
     }
 
@@ -1267,7 +1276,7 @@ mod tests {
             .expect("Int is a type value");
         solver.solve(&types, first, int_term).expect("Int : Type");
         solver
-            .close_scope(scope)
+            .close_scope(&types, scope)
             .expect("both variables are solved");
     }
 
@@ -1301,7 +1310,7 @@ mod tests {
             )
             .expect("an ancestor variable is visible in a child scope");
         assert_eq!(
-            solver.close_scope(outer),
+            solver.close_scope(&types, outer),
             Err(SolverError::ScopeNotInnermost {
                 requested: outer,
                 innermost: inner,
@@ -1321,14 +1330,14 @@ mod tests {
             })
         );
 
-        solver.close_scope(inner).expect("inner is solved");
+        solver.close_scope(&types, inner).expect("inner is solved");
         let (int_term, _) = solver
             .ground_type_value(&types, types.int())
             .expect("Int is a type value");
         solver
             .solve(&types, outer_variable, int_term)
             .expect("outer can solve independently");
-        solver.close_scope(outer).expect("outer is solved");
+        solver.close_scope(&types, outer).expect("outer is solved");
     }
 
     #[test]
@@ -1379,17 +1388,19 @@ mod tests {
             Err(SolverError::ForeignSemanticProgram)
         );
         assert!(matches!(
-            local.close_scope(foreign_scope),
+            local.close_scope(&local_types, foreign_scope),
             Err(SolverError::ForeignSolverScope { .. })
         ));
 
         local.poison(local_variable).expect("local is unresolved");
-        local.close_scope(local_scope).expect("local scope closes");
+        local
+            .close_scope(&local_types, local_scope)
+            .expect("local scope closes");
         foreign
             .poison(foreign_variable)
             .expect("foreign is unresolved");
         foreign
-            .close_scope(foreign_scope)
+            .close_scope(&local_types, foreign_scope)
             .expect("foreign scope closes");
     }
 
@@ -1446,7 +1457,1446 @@ mod tests {
             solver.checked_type(local_value).expect("the term is owned"),
             SolverTypeTerm::Ground(local_types.int32())
         );
-        solver.close_scope(scope).expect("the empty scope closes");
+        solver
+            .close_scope(&local_types, scope)
+            .expect("the empty scope closes");
+    }
+
+    #[test]
+    fn ground_value_equality_solves_at_scope_exit() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let scope = solver
+            .open_scope(&types, InferenceIsland::Synthetic)
+            .expect("scope opens");
+        let int32_type = solver
+            .ground_type(&types, types.int32())
+            .expect("Int32 is owned");
+        let variable = solver
+            .introduce_existential(int32_type, SolutionPreference::Least, synthetic_origin())
+            .expect("N : Int32 is well formed");
+        let value = CompileTimeTerm::Concrete(types.int32_value(4));
+        let endpoint = solver
+            .ground_term(&types, value, types.int32())
+            .expect("4 : Int32 is owned");
+
+        solver
+            .require_value_equality(&types, variable, endpoint, synthetic_origin())
+            .expect("the exact value bound is visible");
+        assert_eq!(
+            solver.solve(&types, variable, endpoint),
+            Err(SolverError::VariableHasConstraints { variable })
+        );
+        assert_eq!(
+            solver.variable(variable).expect("N is owned").state,
+            ExistentialState::Unsolved
+        );
+        solver
+            .close_scope(&types, scope)
+            .expect("the exact endpoint solves N");
+
+        assert_eq!(
+            solver
+                .finalize_term(
+                    &types,
+                    solver
+                        .existential_term(variable)
+                        .expect("N has an occurrence term")
+                )
+                .expect("N is ground after scope exit"),
+            value
+        );
+    }
+
+    #[test]
+    fn ground_type_identity_solves_at_scope_exit() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let scope = solver
+            .open_scope(&types, InferenceIsland::Synthetic)
+            .expect("scope opens");
+        let type_classifier = solver
+            .ground_type(&types, types.type_classifier())
+            .expect("Type is owned");
+        let variable = solver
+            .introduce_existential(
+                type_classifier,
+                SolutionPreference::Least,
+                synthetic_origin(),
+            )
+            .expect("T : Type is well formed");
+        let (int32_term, _) = solver
+            .ground_type_value(&types, types.int32())
+            .expect("Int32 is a type value");
+
+        solver
+            .require_type_identity(&types, variable, int32_term, synthetic_origin())
+            .expect("the type identity is well formed");
+        solver
+            .close_scope(&types, scope)
+            .expect("the exact type endpoint solves T");
+
+        assert_eq!(
+            solver
+                .finalize_type_term(&types, SolverTypeTerm::Existential(variable))
+                .expect("T finalizes as a durable type"),
+            types.int32()
+        );
+    }
+
+    #[test]
+    fn compatible_mixed_exact_constraints_prefer_value_equality_in_either_order() {
+        let types = type_store();
+        let value_origin = role_origin(InferenceRole::Declaration);
+        let identity_origin = role_origin(InferenceRole::Statement);
+        for identity_first in [true, false] {
+            let mut solver = Solver::new(&types);
+            let scope = solver
+                .open_scope(&types, InferenceIsland::Synthetic)
+                .expect("scope opens");
+            let type_classifier = solver
+                .ground_type(&types, types.type_classifier())
+                .expect("Type is owned");
+            let variable = solver
+                .introduce_existential(
+                    type_classifier,
+                    SolutionPreference::Least,
+                    synthetic_origin(),
+                )
+                .expect("X : Type is well formed");
+            let (value_endpoint, _) = solver
+                .ground_type_value(&types, types.int())
+                .expect("the equality endpoint is Int");
+            let (identity_endpoint, _) = solver
+                .ground_type_value(&types, types.int())
+                .expect("the identity endpoint is also Int");
+
+            if identity_first {
+                solver
+                    .require_type_identity(&types, variable, identity_endpoint, identity_origin)
+                    .expect("the type identity records first");
+                solver
+                    .require_value_equality(&types, variable, value_endpoint, value_origin)
+                    .expect("the value equality records second");
+            } else {
+                solver
+                    .require_value_equality(&types, variable, value_endpoint, value_origin)
+                    .expect("the value equality records first");
+                solver
+                    .require_type_identity(&types, variable, identity_endpoint, identity_origin)
+                    .expect("the type identity records second");
+            }
+            let bounds = &solver.variable(variable).expect("X is owned").bounds;
+            assert_eq!(bounds.value_equalities[0].origin, value_origin);
+            assert_eq!(bounds.type_identities[0].origin, identity_origin);
+
+            solver
+                .close_scope(&types, scope)
+                .expect("compatible mixed exact constraints solve X");
+            assert_eq!(
+                solver.variable(variable).expect("X is owned").state,
+                ExistentialState::Solved(value_endpoint),
+                "value equality supplies the more specific representative"
+            );
+        }
+    }
+
+    #[test]
+    fn incompatible_mixed_exact_constraints_retain_origins_in_either_order() {
+        let types = type_store();
+        let value_origin = role_origin(InferenceRole::Declaration);
+        let identity_origin = role_origin(InferenceRole::Statement);
+        for identity_first in [true, false] {
+            let mut solver = Solver::new(&types);
+            let scope = solver
+                .open_scope(&types, InferenceIsland::Synthetic)
+                .expect("scope opens");
+            let type_classifier = solver
+                .ground_type(&types, types.type_classifier())
+                .expect("Type is owned");
+            let variable = solver
+                .introduce_existential(
+                    type_classifier,
+                    SolutionPreference::Least,
+                    synthetic_origin(),
+                )
+                .expect("X : Type is well formed");
+            let (value_endpoint, _) = solver
+                .ground_type_value(&types, types.int())
+                .expect("the equality endpoint is Int");
+            let (identity_endpoint, _) = solver
+                .ground_type_value(&types, types.int32())
+                .expect("the identity endpoint is Int32");
+
+            if identity_first {
+                solver
+                    .require_type_identity(&types, variable, identity_endpoint, identity_origin)
+                    .expect("the type identity records first");
+                solver
+                    .require_value_equality(&types, variable, value_endpoint, value_origin)
+                    .expect("the value equality records second");
+            } else {
+                solver
+                    .require_value_equality(&types, variable, value_endpoint, value_origin)
+                    .expect("the value equality records first");
+                solver
+                    .require_type_identity(&types, variable, identity_endpoint, identity_origin)
+                    .expect("the type identity records second");
+            }
+
+            let Err(SolverError::ContradictoryBounds(contradiction)) =
+                solver.close_scope(&types, scope)
+            else {
+                panic!("Int value equality and Int32 identity must conflict");
+            };
+            assert_eq!(
+                contradiction.kind,
+                solving::BoundContradictionKind::ConflictingExactConstraints
+            );
+            assert_eq!(
+                (contradiction.first.relation, contradiction.first.origin),
+                (solving::ConstraintRelation::ValueEquality, value_origin)
+            );
+            assert_eq!(
+                (contradiction.second.relation, contradiction.second.origin),
+                (solving::ConstraintRelation::TypeIdentity, identity_origin)
+            );
+            assert_eq!(
+                solver.variable(variable).expect("X is owned").state,
+                ExistentialState::Unsolved
+            );
+            assert!(solver.scopes[scope.index].open);
+        }
+    }
+
+    #[test]
+    fn conflicting_exact_constraints_are_atomic_and_retain_origins() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let scope = solver
+            .open_scope(&types, InferenceIsland::Synthetic)
+            .expect("scope opens");
+        let int32_type = solver
+            .ground_type(&types, types.int32())
+            .expect("Int32 is owned");
+        let variable = solver
+            .introduce_existential(int32_type, SolutionPreference::Least, synthetic_origin())
+            .expect("N : Int32 is well formed");
+        let first = solver
+            .ground_term(
+                &types,
+                CompileTimeTerm::Concrete(types.int32_value(1)),
+                types.int32(),
+            )
+            .expect("1 is owned");
+        let second = solver
+            .ground_term(
+                &types,
+                CompileTimeTerm::Concrete(types.int32_value(2)),
+                types.int32(),
+            )
+            .expect("2 is owned");
+        let first_origin = role_origin(InferenceRole::Declaration);
+        let second_origin = role_origin(InferenceRole::Statement);
+        solver
+            .require_value_equality(&types, variable, first, first_origin)
+            .expect("the first exact bound records");
+        solver
+            .require_value_equality(&types, variable, second, second_origin)
+            .expect("the second exact bound records");
+
+        let Err(SolverError::ContradictoryBounds(contradiction)) =
+            solver.close_scope(&types, scope)
+        else {
+            panic!("different exact ground values must contradict");
+        };
+        assert_eq!(
+            contradiction.kind,
+            solving::BoundContradictionKind::ConflictingExactConstraints
+        );
+        assert_eq!(
+            (contradiction.first.relation, contradiction.first.origin),
+            (solving::ConstraintRelation::ValueEquality, first_origin)
+        );
+        assert_eq!(
+            (contradiction.second.relation, contradiction.second.origin),
+            (solving::ConstraintRelation::ValueEquality, second_origin)
+        );
+        assert_eq!(
+            solver.variable(variable).expect("N is owned").state,
+            ExistentialState::Unsolved
+        );
+        assert!(solver.scopes[scope.index].open);
+    }
+
+    #[test]
+    fn indeterminate_exact_constraint_does_not_hide_ground_conflict() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let scope = solver
+            .open_scope(&types, InferenceIsland::Synthetic)
+            .expect("scope opens");
+        let int32_type = solver
+            .ground_type(&types, types.int32())
+            .expect("Int32 is owned");
+        let variable = solver
+            .introduce_existential(int32_type, SolutionPreference::Least, synthetic_origin())
+            .expect("N : Int32 is well formed");
+        let first = solver
+            .ground_term(
+                &types,
+                CompileTimeTerm::Concrete(types.int32_value(1)),
+                types.int32(),
+            )
+            .expect("1 is owned");
+        let second = solver
+            .ground_term(
+                &types,
+                CompileTimeTerm::Concrete(types.int32_value(2)),
+                types.int32(),
+            )
+            .expect("2 is owned");
+        let compound = solver
+            .application(first, [first], int32_type)
+            .expect("the solver compound is well formed");
+
+        solver
+            .require_value_equality(&types, variable, first, synthetic_origin())
+            .expect("the first ground exact records");
+        solver
+            .require_value_equality(&types, variable, compound, synthetic_origin())
+            .expect("the intervening symbolic exact records");
+        solver
+            .require_value_equality(&types, variable, second, synthetic_origin())
+            .expect("the conflicting ground exact records");
+
+        assert!(matches!(
+            solver.close_scope(&types, scope),
+            Err(SolverError::ContradictoryBounds(
+                solving::BoundContradiction {
+                    kind: solving::BoundContradictionKind::ConflictingExactConstraints,
+                    ..
+                }
+            ))
+        ));
+        assert_eq!(
+            solver.variable(variable).expect("N is owned").state,
+            ExistentialState::Unsolved
+        );
+    }
+
+    #[test]
+    fn symbolic_exact_endpoint_does_not_hide_concrete_conflict_in_either_order() {
+        let program = SemanticProgramID::fresh();
+        let parameter = DeclRef::new(
+            DeclContentID::new(program, 0),
+            SubstitutionEnvironmentID::new(program, 0),
+        );
+        let mut types = TypeStore::new(program);
+        types
+            .rigid_parameter_type(parameter, "T")
+            .expect("T is registered as a rigid type parameter");
+
+        for symbolic_first in [true, false] {
+            let mut solver = Solver::new(&types);
+            let scope = solver
+                .open_scope(&types, InferenceIsland::Synthetic)
+                .expect("scope opens");
+            let type_classifier = solver
+                .ground_type(&types, types.type_classifier())
+                .expect("Type is owned");
+            let variable = solver
+                .introduce_existential(
+                    type_classifier,
+                    SolutionPreference::Least,
+                    synthetic_origin(),
+                )
+                .expect("X : Type is well formed");
+            let symbolic = solver
+                .ground_term(
+                    &types,
+                    CompileTimeTerm::RigidParameter(parameter),
+                    types.type_classifier(),
+                )
+                .expect("T is an owned type value");
+            let (int, _) = solver
+                .ground_type_value(&types, types.int())
+                .expect("Int is a type value");
+            let (int32, _) = solver
+                .ground_type_value(&types, types.int32())
+                .expect("Int32 is a type value");
+            let endpoints = if symbolic_first {
+                [symbolic, int, int32]
+            } else {
+                [int, symbolic, int32]
+            };
+            for endpoint in endpoints {
+                solver
+                    .require_value_equality(&types, variable, endpoint, synthetic_origin())
+                    .expect("the exact endpoint records");
+            }
+
+            assert!(matches!(
+                solver.close_scope(&types, scope),
+                Err(SolverError::ContradictoryBounds(
+                    solving::BoundContradiction {
+                        kind: solving::BoundContradictionKind::ConflictingExactConstraints,
+                        ..
+                    }
+                ))
+            ));
+            assert_eq!(
+                solver.variable(variable).expect("X is owned").state,
+                ExistentialState::Unsolved
+            );
+        }
+    }
+
+    #[test]
+    fn compound_exact_equality_waits_for_normalization() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let scope = solver
+            .open_scope(&types, InferenceIsland::Synthetic)
+            .expect("scope opens");
+        let int32_type = solver
+            .ground_type(&types, types.int32())
+            .expect("Int32 is owned");
+        let variable = solver
+            .introduce_existential(int32_type, SolutionPreference::Least, synthetic_origin())
+            .expect("N : Int32 is well formed");
+        let callee = solver
+            .ground_term(
+                &types,
+                CompileTimeTerm::Concrete(types.int32_value(0)),
+                types.int32(),
+            )
+            .expect("the placeholder callee is owned");
+        let argument = solver
+            .ground_term(
+                &types,
+                CompileTimeTerm::Concrete(types.int32_value(1)),
+                types.int32(),
+            )
+            .expect("the argument is owned");
+        let compound = solver
+            .application(callee, [argument], int32_type)
+            .expect("the solver compound is well formed");
+        solver
+            .require_value_equality(&types, variable, compound, synthetic_origin())
+            .expect("the symbolic exact bound records");
+
+        let Err(SolverError::UnsolvedExistentials { unresolved, .. }) =
+            solver.close_scope(&types, scope)
+        else {
+            panic!("an unreified compound must not be guessed or compared as unequal");
+        };
+        assert_eq!(
+            unresolved,
+            vec![UnsolvedExistential {
+                variable,
+                origin: synthetic_origin(),
+                reason: UnsolvedExistentialReason::Indeterminate,
+            }]
+        );
+        assert_eq!(
+            solver.variable(variable).expect("N is owned").state,
+            ExistentialState::Unsolved
+        );
+
+        solver.poison(variable).expect("N remains unresolved");
+        solver
+            .close_scope(&types, scope)
+            .expect("recovery can close the retained scope");
+    }
+
+    #[test]
+    fn exact_answer_refuted_by_ground_bound_is_contradictory() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let scope = solver
+            .open_scope(&types, InferenceIsland::Synthetic)
+            .expect("scope opens");
+        let universe_two = solver
+            .ground_type(&types, types.universe(UniverseLevel::new(2)))
+            .expect("Universe(2) is owned");
+        let variable = solver
+            .introduce_existential(universe_two, SolutionPreference::Least, synthetic_origin())
+            .expect("X is well formed");
+        let (universe_one_term, _) = solver
+            .ground_type_value(&types, types.universe(UniverseLevel::new(1)))
+            .expect("Universe(1) is a type value");
+        let (type_term, _) = solver
+            .ground_type_value(&types, types.type_classifier())
+            .expect("Type is a type value");
+        let exact_origin = role_origin(InferenceRole::Declaration);
+        let upper_origin = role_origin(InferenceRole::Statement);
+        solver
+            .require_type_identity(&types, variable, universe_one_term, exact_origin)
+            .expect("the exact answer records");
+        solver
+            .require_true_subtype_upper_bound(&types, variable, type_term, upper_origin)
+            .expect("the incompatible upper bound records");
+
+        let Err(SolverError::ContradictoryBounds(contradiction)) =
+            solver.close_scope(&types, scope)
+        else {
+            panic!("the exact Universe(1) answer cannot satisfy X <: Type");
+        };
+        assert_eq!(
+            contradiction.kind,
+            solving::BoundContradictionKind::ExactConstraintRefuted
+        );
+        assert_eq!(
+            (contradiction.first.relation, contradiction.first.origin),
+            (solving::ConstraintRelation::TypeIdentity, exact_origin)
+        );
+        assert_eq!(
+            (
+                contradiction.second.relation,
+                contradiction.second.direction,
+                contradiction.second.origin,
+            ),
+            (
+                solving::ConstraintRelation::TrueSubtyping,
+                solving::ConstraintDirection::Upper,
+                upper_origin,
+            )
+        );
+        assert_eq!(
+            solver.variable(variable).expect("X is owned").state,
+            ExistentialState::Unsolved
+        );
+    }
+
+    #[test]
+    fn universe_bounds_select_least_and_greatest_admissible_endpoints() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let scope = solver
+            .open_scope(&types, InferenceIsland::Synthetic)
+            .expect("scope opens");
+        let universe_two = solver
+            .ground_type(&types, types.universe(UniverseLevel::new(2)))
+            .expect("Universe(2) is owned");
+        let least = solver
+            .introduce_existential(universe_two, SolutionPreference::Least, synthetic_origin())
+            .expect("the least type variable is well formed");
+        let greatest = solver
+            .introduce_existential(
+                universe_two,
+                SolutionPreference::Greatest,
+                synthetic_origin(),
+            )
+            .expect("the greatest type variable is well formed");
+        let (type_term, _) = solver
+            .ground_type_value(&types, types.type_classifier())
+            .expect("Type is a type value");
+        let universe_one_type = types.universe(UniverseLevel::new(1));
+        let (universe_one_term, _) = solver
+            .ground_type_value(&types, universe_one_type)
+            .expect("Universe(1) is a type value");
+
+        for variable in [least, greatest] {
+            solver
+                .require_true_subtype_lower_bound(&types, variable, type_term, synthetic_origin())
+                .expect("Type is a lower endpoint");
+            solver
+                .require_true_subtype_upper_bound(
+                    &types,
+                    variable,
+                    universe_one_term,
+                    synthetic_origin(),
+                )
+                .expect("Universe(1) is an upper endpoint");
+        }
+
+        solver
+            .close_scope(&types, scope)
+            .expect("both preferences have a unique extremal endpoint");
+        assert_eq!(
+            solver
+                .finalize_type_term(&types, SolverTypeTerm::Existential(least))
+                .expect("least is ground"),
+            types.type_classifier()
+        );
+        assert_eq!(
+            solver
+                .finalize_type_term(&types, SolverTypeTerm::Existential(greatest))
+                .expect("greatest is ground"),
+            universe_one_type
+        );
+    }
+
+    #[test]
+    fn preference_does_not_invent_a_candidate_from_the_wrong_polarity() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let scope = solver
+            .open_scope(&types, InferenceIsland::Synthetic)
+            .expect("scope opens");
+        let universe_two = solver
+            .ground_type(&types, types.universe(UniverseLevel::new(2)))
+            .expect("Universe(2) is owned");
+        let least = solver
+            .introduce_existential(universe_two, SolutionPreference::Least, synthetic_origin())
+            .expect("least is well formed");
+        let greatest = solver
+            .introduce_existential(
+                universe_two,
+                SolutionPreference::Greatest,
+                synthetic_origin(),
+            )
+            .expect("greatest is well formed");
+        let (type_term, _) = solver
+            .ground_type_value(&types, types.type_classifier())
+            .expect("Type is a type value");
+        let (universe_one_term, _) = solver
+            .ground_type_value(&types, types.universe(UniverseLevel::new(1)))
+            .expect("Universe(1) is a type value");
+
+        solver
+            .require_true_subtype_upper_bound(&types, least, universe_one_term, synthetic_origin())
+            .expect("the upper bound records");
+        solver
+            .require_true_subtype_lower_bound(&types, greatest, type_term, synthetic_origin())
+            .expect("the lower bound records");
+
+        let Err(SolverError::UnsolvedExistentials { unresolved, .. }) =
+            solver.close_scope(&types, scope)
+        else {
+            panic!("one-sided opposite-polarity bounds must remain unsolved");
+        };
+        assert_eq!(
+            unresolved
+                .iter()
+                .map(|entry| (entry.variable, entry.reason))
+                .collect::<Vec<_>>(),
+            vec![
+                (least, UnsolvedExistentialReason::Indeterminate),
+                (greatest, UnsolvedExistentialReason::Indeterminate),
+            ]
+        );
+    }
+
+    #[test]
+    fn crossed_true_subtype_bounds_are_contradictory() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let scope = solver
+            .open_scope(&types, InferenceIsland::Synthetic)
+            .expect("scope opens");
+        let universe_two = solver
+            .ground_type(&types, types.universe(UniverseLevel::new(2)))
+            .expect("Universe(2) is owned");
+        let variable = solver
+            .introduce_existential(universe_two, SolutionPreference::Least, synthetic_origin())
+            .expect("X is well formed");
+        let (type_term, _) = solver
+            .ground_type_value(&types, types.type_classifier())
+            .expect("Type is a type value");
+        let (universe_one_term, _) = solver
+            .ground_type_value(&types, types.universe(UniverseLevel::new(1)))
+            .expect("Universe(1) is a type value");
+        let lower_origin = role_origin(InferenceRole::Candidate);
+        let upper_origin = role_origin(InferenceRole::Statement);
+        solver
+            .require_true_subtype_lower_bound(&types, variable, universe_one_term, lower_origin)
+            .expect("the lower bound records");
+        solver
+            .require_true_subtype_upper_bound(&types, variable, type_term, upper_origin)
+            .expect("the upper bound records");
+        solver
+            .require_conformance(&types, variable, type_term, synthetic_origin())
+            .expect("an unsupported proposition may coexist with ground bounds");
+
+        let Err(SolverError::ContradictoryBounds(contradiction)) =
+            solver.close_scope(&types, scope)
+        else {
+            panic!("an indeterminate proposition must not hide crossed ground bounds");
+        };
+        assert_eq!(
+            contradiction.kind,
+            solving::BoundContradictionKind::CrossedTrueSubtypeBounds
+        );
+        assert_eq!(contradiction.first.origin, lower_origin);
+        assert_eq!(contradiction.second.origin, upper_origin);
+        assert_eq!(
+            solver.variable(variable).expect("X is owned").state,
+            ExistentialState::Unsolved
+        );
+    }
+
+    #[test]
+    fn poisoned_directional_endpoint_dominates_indeterminate_in_either_order() {
+        let types = type_store();
+        for poison_first in [true, false] {
+            let mut solver = Solver::new(&types);
+            let scope = solver
+                .open_scope(&types, InferenceIsland::Synthetic)
+                .expect("scope opens");
+            let type_classifier = solver
+                .ground_type(&types, types.type_classifier())
+                .expect("Type is owned");
+            let variable = solver
+                .introduce_existential(
+                    type_classifier,
+                    SolutionPreference::Least,
+                    synthetic_origin(),
+                )
+                .expect("X : Type is well formed");
+            let (type_term, _) = solver
+                .ground_type_value(&types, types.type_classifier())
+                .expect("Type is a type value");
+            let symbolic = solver
+                .application(type_term, [type_term], type_classifier)
+                .expect("the symbolic type endpoint is well formed");
+            let poisoned = solver
+                .poisoned_term(type_classifier)
+                .expect("the poisoned type endpoint is well formed");
+            let endpoints = if poison_first {
+                [poisoned, symbolic]
+            } else {
+                [symbolic, poisoned]
+            };
+            for endpoint in endpoints {
+                solver
+                    .require_true_subtype_lower_bound(
+                        &types,
+                        variable,
+                        endpoint,
+                        synthetic_origin(),
+                    )
+                    .expect("the lower endpoint records");
+            }
+
+            solver
+                .close_scope(&types, scope)
+                .expect("poison dominates an indeterminate candidate pool");
+            assert_eq!(
+                solver.variable(variable).expect("X is owned").state,
+                ExistentialState::Poisoned
+            );
+        }
+    }
+
+    #[test]
+    fn poisoned_crossed_bound_dominates_refutation_in_either_order() {
+        let types = type_store();
+        for poison_first in [true, false] {
+            let mut solver = Solver::new(&types);
+            let scope = solver
+                .open_scope(&types, InferenceIsland::Synthetic)
+                .expect("scope opens");
+            let universe_three = solver
+                .ground_type(&types, types.universe(UniverseLevel::new(3)))
+                .expect("Universe(3) is owned");
+            let variable = solver
+                .introduce_existential(
+                    universe_three,
+                    SolutionPreference::Least,
+                    synthetic_origin(),
+                )
+                .expect("X : Universe(3) is well formed");
+            let (universe_one, _) = solver
+                .ground_type_value(&types, types.universe(UniverseLevel::new(1)))
+                .expect("Universe(1) is a type value");
+            let (type_term, _) = solver
+                .ground_type_value(&types, types.type_classifier())
+                .expect("Type is a type value");
+            let poisoned = solver
+                .poisoned_term(universe_three)
+                .expect("the poisoned type endpoint is well formed");
+            let lower_endpoints = if poison_first {
+                [poisoned, universe_one]
+            } else {
+                [universe_one, poisoned]
+            };
+            for endpoint in lower_endpoints {
+                solver
+                    .require_true_subtype_lower_bound(
+                        &types,
+                        variable,
+                        endpoint,
+                        synthetic_origin(),
+                    )
+                    .expect("the lower endpoint records");
+            }
+            solver
+                .require_true_subtype_upper_bound(&types, variable, type_term, synthetic_origin())
+                .expect("the refuting upper endpoint records");
+
+            solver
+                .close_scope(&types, scope)
+                .expect("poison dominates a crossed ground refutation");
+            assert_eq!(
+                solver.variable(variable).expect("X is owned").state,
+                ExistentialState::Poisoned
+            );
+        }
+    }
+
+    #[test]
+    fn poisoned_noncandidate_constraints_recover_without_a_preferred_endpoint() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let scope = solver
+            .open_scope(&types, InferenceIsland::Synthetic)
+            .expect("scope opens");
+        let type_classifier = solver
+            .ground_type(&types, types.type_classifier())
+            .expect("Type is owned");
+        let least = solver
+            .introduce_existential(
+                type_classifier,
+                SolutionPreference::Least,
+                synthetic_origin(),
+            )
+            .expect("the least variable is well formed");
+        let greatest = solver
+            .introduce_existential(
+                type_classifier,
+                SolutionPreference::Greatest,
+                synthetic_origin(),
+            )
+            .expect("the greatest variable is well formed");
+        let conformance = solver
+            .introduce_existential(
+                type_classifier,
+                SolutionPreference::Least,
+                synthetic_origin(),
+            )
+            .expect("the conformance variable is well formed");
+        let poisoned = solver
+            .poisoned_term(type_classifier)
+            .expect("the poisoned endpoint is well formed");
+
+        solver
+            .require_true_subtype_upper_bound(&types, least, poisoned, synthetic_origin())
+            .expect("a least variable may have only a nonpreferred upper endpoint");
+        solver
+            .require_convertible_lower_bound(&types, greatest, poisoned, synthetic_origin())
+            .expect("a greatest variable may have only a nonpreferred lower endpoint");
+        solver
+            .require_conformance(&types, conformance, poisoned, synthetic_origin())
+            .expect("the poisoned protocol proposition records");
+
+        solver
+            .close_scope(&types, scope)
+            .expect("all noncandidate poison propagates as recovery");
+        for variable in [least, greatest, conformance] {
+            assert_eq!(
+                solver
+                    .variable(variable)
+                    .expect("the variable is owned")
+                    .state,
+                ExistentialState::Poisoned
+            );
+        }
+    }
+
+    #[test]
+    fn cross_lane_poison_suppresses_crossed_subtype_refutation() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let scope = solver
+            .open_scope(&types, InferenceIsland::Synthetic)
+            .expect("scope opens");
+        let universe_three = solver
+            .ground_type(&types, types.universe(UniverseLevel::new(3)))
+            .expect("Universe(3) is owned");
+        let variable = solver
+            .introduce_existential(
+                universe_three,
+                SolutionPreference::Least,
+                synthetic_origin(),
+            )
+            .expect("X : Universe(3) is well formed");
+        let (universe_one, _) = solver
+            .ground_type_value(&types, types.universe(UniverseLevel::new(1)))
+            .expect("Universe(1) is a type value");
+        let (type_term, _) = solver
+            .ground_type_value(&types, types.type_classifier())
+            .expect("Type is a type value");
+        let poisoned = solver
+            .poisoned_term(universe_three)
+            .expect("the poisoned conversion endpoint is well formed");
+        solver
+            .require_true_subtype_lower_bound(&types, variable, universe_one, synthetic_origin())
+            .expect("the refuting lower endpoint records");
+        solver
+            .require_true_subtype_upper_bound(&types, variable, type_term, synthetic_origin())
+            .expect("the refuting upper endpoint records");
+        solver
+            .require_convertible_upper_bound(&types, variable, poisoned, synthetic_origin())
+            .expect("the poisoned conversion endpoint records in another lane");
+
+        solver
+            .close_scope(&types, scope)
+            .expect("cross-lane poison suppresses a crossed-bound diagnostic");
+        assert_eq!(
+            solver.variable(variable).expect("X is owned").state,
+            ExistentialState::Poisoned
+        );
+    }
+
+    #[test]
+    fn cross_lane_poison_suppresses_conflicting_exacts() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let scope = solver
+            .open_scope(&types, InferenceIsland::Synthetic)
+            .expect("scope opens");
+        let type_classifier = solver
+            .ground_type(&types, types.type_classifier())
+            .expect("Type is owned");
+        let variable = solver
+            .introduce_existential(
+                type_classifier,
+                SolutionPreference::Least,
+                synthetic_origin(),
+            )
+            .expect("X : Type is well formed");
+        let (int, _) = solver
+            .ground_type_value(&types, types.int())
+            .expect("Int is a type value");
+        let (int32, _) = solver
+            .ground_type_value(&types, types.int32())
+            .expect("Int32 is a type value");
+        let poisoned_protocol = solver
+            .poisoned_term(type_classifier)
+            .expect("the poisoned protocol is well formed");
+        solver
+            .require_type_identity(&types, variable, int, synthetic_origin())
+            .expect("the first exact records");
+        solver
+            .require_type_identity(&types, variable, int32, synthetic_origin())
+            .expect("the conflicting exact records");
+        solver
+            .require_conformance(&types, variable, poisoned_protocol, synthetic_origin())
+            .expect("the poisoned proposition records in another lane");
+
+        solver
+            .close_scope(&types, scope)
+            .expect("cross-lane poison suppresses an exact-conflict diagnostic");
+        assert_eq!(
+            solver.variable(variable).expect("X is owned").state,
+            ExistentialState::Poisoned
+        );
+    }
+
+    #[test]
+    fn poisoned_classifier_recovers_with_or_without_conflicting_exacts() {
+        let types = type_store();
+        for add_conflict in [false, true] {
+            let mut solver = Solver::new(&types);
+            let scope = solver
+                .open_scope(&types, InferenceIsland::Synthetic)
+                .expect("scope opens");
+            let variable = solver
+                .introduce_existential(
+                    SolverTypeTerm::Poisoned,
+                    SolutionPreference::Least,
+                    synthetic_origin(),
+                )
+                .expect("a recovery classifier is a valid solver type");
+
+            if add_conflict {
+                let first = solver
+                    .ground_term(
+                        &types,
+                        CompileTimeTerm::Concrete(types.int32_value(1)),
+                        types.int32(),
+                    )
+                    .expect("1 : Int32 is owned");
+                let second = solver
+                    .ground_term(
+                        &types,
+                        CompileTimeTerm::Concrete(types.int32_value(2)),
+                        types.int32(),
+                    )
+                    .expect("2 : Int32 is owned");
+                solver
+                    .require_value_equality(&types, variable, first, synthetic_origin())
+                    .expect("the first exact records");
+                solver
+                    .require_value_equality(&types, variable, second, synthetic_origin())
+                    .expect("the conflicting exact records");
+            }
+
+            solver
+                .close_scope(&types, scope)
+                .expect("classifier poison suppresses inference diagnostics");
+            assert_eq!(
+                solver.variable(variable).expect("X is owned").state,
+                ExistentialState::Poisoned
+            );
+        }
+    }
+
+    #[test]
+    fn conformance_and_direct_convertibility_gaps_remain_indeterminate() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let scope = solver
+            .open_scope(&types, InferenceIsland::Synthetic)
+            .expect("scope opens");
+        let type_classifier = solver
+            .ground_type(&types, types.type_classifier())
+            .expect("Type is owned");
+        let conformance = solver
+            .introduce_existential(
+                type_classifier,
+                SolutionPreference::Least,
+                synthetic_origin(),
+            )
+            .expect("T is well formed");
+        let universe_two = solver
+            .ground_type(&types, types.universe(UniverseLevel::new(2)))
+            .expect("Universe(2) is owned");
+        let conversion = solver
+            .introduce_existential(universe_two, SolutionPreference::Least, synthetic_origin())
+            .expect("X is well formed");
+        // Interface terms are not reified in the solver kernel yet. This
+        // owned, visible term is only a placeholder for testing lane
+        // retention; conformance insertion must not project it as a type.
+        let (protocol_placeholder, _) = solver
+            .ground_type_value(&types, types.int())
+            .expect("the placeholder term is owned and visible");
+        let (type_term, _) = solver
+            .ground_type_value(&types, types.type_classifier())
+            .expect("Type is a type value");
+        let (universe_one_term, _) = solver
+            .ground_type_value(&types, types.universe(UniverseLevel::new(1)))
+            .expect("Universe(1) is a type value");
+
+        solver
+            .require_conformance(
+                &types,
+                conformance,
+                protocol_placeholder,
+                role_origin(InferenceRole::Declaration),
+            )
+            .expect("the proposition records without assigning the protocol a type category");
+        solver
+            .require_convertible_lower_bound(
+                &types,
+                conversion,
+                universe_one_term,
+                role_origin(InferenceRole::Candidate),
+            )
+            .expect("the conversion lower bound records");
+        solver
+            .require_convertible_upper_bound(
+                &types,
+                conversion,
+                type_term,
+                role_origin(InferenceRole::Statement),
+            )
+            .expect("the conversion upper bound records");
+
+        let Err(SolverError::UnsolvedExistentials { unresolved, .. }) =
+            solver.close_scope(&types, scope)
+        else {
+            panic!("unsupported conformance and a direct conversion gap are indeterminate");
+        };
+        assert_eq!(
+            unresolved
+                .iter()
+                .map(|entry| (entry.variable, entry.reason))
+                .collect::<Vec<_>>(),
+            vec![
+                (conformance, UnsolvedExistentialReason::Indeterminate),
+                (conversion, UnsolvedExistentialReason::Indeterminate),
+            ]
+        );
+    }
+
+    #[test]
+    fn prospective_earlier_solutions_zonk_dependent_later_constraints() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let scope = solver
+            .open_scope(&types, InferenceIsland::Synthetic)
+            .expect("scope opens");
+        let type_classifier = solver
+            .ground_type(&types, types.type_classifier())
+            .expect("Type is owned");
+        let type_variable = solver
+            .introduce_existential(
+                type_classifier,
+                SolutionPreference::Least,
+                synthetic_origin(),
+            )
+            .expect("T is well formed");
+        let dependent_type = solver
+            .project_type_term(
+                &types,
+                solver
+                    .existential_term(type_variable)
+                    .expect("T has an occurrence term"),
+            )
+            .expect("T is type-valued");
+        let value_variable = solver
+            .introduce_existential(
+                dependent_type,
+                SolutionPreference::Least,
+                synthetic_origin(),
+            )
+            .expect("V : T is well formed");
+        let (int32_type_term, _) = solver
+            .ground_type_value(&types, types.int32())
+            .expect("Int32 is a type value");
+        let value = CompileTimeTerm::Concrete(types.int32_value(17));
+        let value_term = solver
+            .ground_term(&types, value, types.int32())
+            .expect("17 : Int32 is owned");
+        solver
+            .require_type_identity(&types, type_variable, int32_type_term, synthetic_origin())
+            .expect("T = Int32 records");
+        solver
+            .require_value_equality(&types, value_variable, value_term, synthetic_origin())
+            .expect("V = 17 records before T is solved");
+
+        solver
+            .close_scope(&types, scope)
+            .expect("the scratch T answer types the later V answer");
+        assert_eq!(
+            solver
+                .finalize_term(
+                    &types,
+                    solver
+                        .existential_term(value_variable)
+                        .expect("V has an occurrence term")
+                )
+                .expect("V is ground"),
+            value
+        );
+    }
+
+    #[test]
+    fn prospective_poisoned_classifier_recovers_a_dependent_variable() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let scope = solver
+            .open_scope(&types, InferenceIsland::Synthetic)
+            .expect("scope opens");
+        let type_classifier = solver
+            .ground_type(&types, types.type_classifier())
+            .expect("Type is owned");
+        let earlier = solver
+            .introduce_existential(
+                type_classifier,
+                SolutionPreference::Least,
+                synthetic_origin(),
+            )
+            .expect("T : Type is well formed");
+        let dependent_type = solver
+            .project_type_term(
+                &types,
+                solver
+                    .existential_term(earlier)
+                    .expect("T has an occurrence term"),
+            )
+            .expect("T is a valid dependent classifier");
+        let later = solver
+            .introduce_existential(
+                dependent_type,
+                SolutionPreference::Least,
+                synthetic_origin(),
+            )
+            .expect("V : T is well formed");
+        let poisoned = solver
+            .poisoned_term(type_classifier)
+            .expect("the poisoned type endpoint is well formed");
+        solver
+            .require_type_identity(&types, earlier, poisoned, synthetic_origin())
+            .expect("the earlier variable records recovery knowledge");
+
+        solver
+            .close_scope(&types, scope)
+            .expect("the prospective T poison recovers unconstrained V");
+        for variable in [earlier, later] {
+            assert_eq!(
+                solver
+                    .variable(variable)
+                    .expect("the variable is owned")
+                    .state,
+                ExistentialState::Poisoned
+            );
+        }
+    }
+
+    #[test]
+    fn prospective_answer_supplies_a_later_candidates_checked_type() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let scope = solver
+            .open_scope(&types, InferenceIsland::Synthetic)
+            .expect("scope opens");
+        let universe_three = solver
+            .ground_type(&types, types.universe(UniverseLevel::new(3)))
+            .expect("Universe(3) is owned");
+        let earlier = solver
+            .introduce_existential(
+                universe_three,
+                SolutionPreference::Least,
+                synthetic_origin(),
+            )
+            .expect("X : Universe(3) is well formed");
+        let universe_two = solver
+            .ground_type(&types, types.universe(UniverseLevel::new(2)))
+            .expect("Universe(2) is owned");
+        let later = solver
+            .introduce_existential(universe_two, SolutionPreference::Least, synthetic_origin())
+            .expect("Y : Universe(2) is well formed");
+        let (type_term, _) = solver
+            .ground_type_value(&types, types.type_classifier())
+            .expect("Type is a type value");
+
+        solver
+            .require_true_subtype_lower_bound(&types, earlier, type_term, synthetic_origin())
+            .expect("Type supplies the least answer for X");
+        solver
+            .require_value_equality(
+                &types,
+                later,
+                solver
+                    .existential_term(earlier)
+                    .expect("X has an occurrence term"),
+                synthetic_origin(),
+            )
+            .expect("Y may equal the visible earlier variable");
+
+        solver
+            .close_scope(&types, scope)
+            .expect("Y uses the checked type of X's prospective Type answer");
+        assert_eq!(
+            solver
+                .finalize_type_term(&types, SolverTypeTerm::Existential(later))
+                .expect("Y finalizes as the Type value"),
+            types.type_classifier()
+        );
+    }
+
+    #[test]
+    fn failed_scope_plan_never_commits_earlier_solutions() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let scope = solver
+            .open_scope(&types, InferenceIsland::Synthetic)
+            .expect("scope opens");
+        let type_classifier = solver
+            .ground_type(&types, types.type_classifier())
+            .expect("Type is owned");
+        let first = solver
+            .introduce_existential(
+                type_classifier,
+                SolutionPreference::Least,
+                synthetic_origin(),
+            )
+            .expect("T is well formed");
+        let universe_two = solver
+            .ground_type(&types, types.universe(UniverseLevel::new(2)))
+            .expect("Universe(2) is owned");
+        let second = solver
+            .introduce_existential(universe_two, SolutionPreference::Least, synthetic_origin())
+            .expect("X is well formed");
+        let (int_term, _) = solver
+            .ground_type_value(&types, types.int())
+            .expect("Int is a type value");
+        let (type_term, _) = solver
+            .ground_type_value(&types, types.type_classifier())
+            .expect("Type is a type value");
+        let (universe_one_term, _) = solver
+            .ground_type_value(&types, types.universe(UniverseLevel::new(1)))
+            .expect("Universe(1) is a type value");
+        solver
+            .require_type_identity(&types, first, int_term, synthetic_origin())
+            .expect("T = Int records");
+        solver
+            .require_true_subtype_lower_bound(&types, second, universe_one_term, synthetic_origin())
+            .expect("the lower bound records");
+        solver
+            .require_true_subtype_upper_bound(&types, second, type_term, synthetic_origin())
+            .expect("the upper bound records");
+
+        assert!(matches!(
+            solver.close_scope(&types, scope),
+            Err(SolverError::ContradictoryBounds(_))
+        ));
+        assert_eq!(
+            solver.variable(first).expect("T is owned").state,
+            ExistentialState::Unsolved
+        );
+        assert_eq!(
+            solver.variable(second).expect("X is owned").state,
+            ExistentialState::Unsolved
+        );
+    }
+
+    #[test]
+    fn relation_lanes_remain_distinct_and_reject_non_type_variables() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let scope = solver
+            .open_scope(&types, InferenceIsland::Synthetic)
+            .expect("scope opens");
+        let type_classifier = solver
+            .ground_type(&types, types.type_classifier())
+            .expect("Type is owned");
+        let type_variable = solver
+            .introduce_existential(
+                type_classifier,
+                SolutionPreference::Least,
+                synthetic_origin(),
+            )
+            .expect("T is well formed");
+        let int32_classifier = solver
+            .ground_type(&types, types.int32())
+            .expect("Int32 is owned");
+        let value_variable = solver
+            .introduce_existential(
+                int32_classifier,
+                SolutionPreference::Least,
+                synthetic_origin(),
+            )
+            .expect("N is well formed");
+        let (int_term, _) = solver
+            .ground_type_value(&types, types.int())
+            .expect("Int is a type value");
+        let origin = synthetic_origin();
+
+        solver
+            .require_value_equality(&types, type_variable, int_term, origin)
+            .expect("value equality records");
+        solver
+            .require_type_identity(&types, type_variable, int_term, origin)
+            .expect("type identity records");
+        solver
+            .require_true_subtype_lower_bound(&types, type_variable, int_term, origin)
+            .expect("true-subtype lower records");
+        solver
+            .require_true_subtype_upper_bound(&types, type_variable, int_term, origin)
+            .expect("true-subtype upper records");
+        solver
+            .require_convertible_lower_bound(&types, type_variable, int_term, origin)
+            .expect("convertibility lower records");
+        solver
+            .require_convertible_upper_bound(&types, type_variable, int_term, origin)
+            .expect("convertibility upper records");
+        solver
+            .require_conformance(&types, type_variable, int_term, origin)
+            .expect("conformance proposition records");
+
+        let bounds = &solver.variable(type_variable).expect("T is owned").bounds;
+        assert_eq!(
+            (
+                bounds.value_equalities.len(),
+                bounds.type_identities.len(),
+                bounds.true_subtyping.lower.len(),
+                bounds.true_subtyping.upper.len(),
+                bounds.convertibility.lower.len(),
+                bounds.convertibility.upper.len(),
+                bounds.conformances.len(),
+            ),
+            (1, 1, 1, 1, 1, 1, 1)
+        );
+        assert_eq!(
+            solver.require_type_identity(&types, value_variable, int_term, origin),
+            Err(SolverError::ConstraintRequiresTypeValuedVariable {
+                variable: value_variable
+            })
+        );
+        assert!(solver
+            .variable(value_variable)
+            .expect("N is owned")
+            .bounds
+            .type_identities
+            .is_empty());
+
+        let mut foreign = Solver::new(&types);
+        let (foreign_int_term, _) = foreign
+            .ground_type_value(&types, types.int())
+            .expect("the foreign solver can own the same semantic type");
+        assert!(matches!(
+            solver.require_value_equality(&types, type_variable, foreign_int_term, origin),
+            Err(SolverError::ForeignSolverTerm { .. })
+        ));
+
+        let later_type_variable = solver
+            .introduce_existential(
+                type_classifier,
+                SolutionPreference::Least,
+                synthetic_origin(),
+            )
+            .expect("a later type variable is well formed");
+        let later_type_term = solver
+            .existential_term(later_type_variable)
+            .expect("the later variable has an occurrence term");
+        assert_eq!(
+            solver.require_type_identity(&types, type_variable, later_type_term, origin),
+            Err(SolverError::InvisibleVariable {
+                variable: type_variable,
+                referenced: later_type_variable,
+            })
+        );
+        let bounds = &solver.variable(type_variable).expect("T is owned").bounds;
+        assert_eq!(
+            (
+                bounds.value_equalities.len(),
+                bounds.type_identities.len(),
+                bounds.true_subtyping.lower.len(),
+                bounds.true_subtyping.upper.len(),
+                bounds.convertibility.lower.len(),
+                bounds.convertibility.upper.len(),
+                bounds.conformances.len(),
+            ),
+            (1, 1, 1, 1, 1, 1, 1),
+            "failed pre-mutation validation must append to no relation lane"
+        );
+
+        solver.poison(type_variable).expect("T remains unresolved");
+        solver.poison(value_variable).expect("N remains unresolved");
+        solver
+            .poison(later_type_variable)
+            .expect("the inspection-only later variable remains unresolved");
+        solver
+            .close_scope(&types, scope)
+            .expect("explicit poison closes the inspection scope");
+    }
+
+    #[test]
+    fn universe_zero_does_not_admit_a_type_relation_lane() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let scope = solver
+            .open_scope(&types, InferenceIsland::Synthetic)
+            .expect("scope opens");
+        let universe_zero = solver
+            .ground_type(&types, types.universe(UniverseLevel::new(0)))
+            .expect("Universe(0) is owned");
+        let variable = solver
+            .introduce_existential(universe_zero, SolutionPreference::Least, synthetic_origin())
+            .expect("N : Universe(0) is well formed");
+        let (int_term, _) = solver
+            .ground_type_value(&types, types.int())
+            .expect("Int is a type value");
+
+        assert_eq!(
+            solver.require_type_identity(&types, variable, int_term, synthetic_origin()),
+            Err(SolverError::ConstraintRequiresTypeValuedVariable { variable })
+        );
+        assert!(solver
+            .variable(variable)
+            .expect("N is owned")
+            .bounds
+            .is_empty());
+
+        solver.poison(variable).expect("N remains unresolved");
+        solver
+            .close_scope(&types, scope)
+            .expect("recovery closes the inspection scope");
     }
 
     #[test]
@@ -1471,7 +2921,8 @@ mod tests {
             .introduce_existential(int_type, SolutionPreference::Greatest, synthetic_origin())
             .expect("second variable is well formed");
 
-        let Err(SolverError::UnsolvedExistentials { unresolved, .. }) = solver.close_scope(scope)
+        let Err(SolverError::UnsolvedExistentials { unresolved, .. }) =
+            solver.close_scope(&types, scope)
         else {
             panic!("the unsolved statement must fail its inference boundary");
         };
@@ -1481,10 +2932,12 @@ mod tests {
                 UnsolvedExistential {
                     variable: first,
                     origin: first_origin,
+                    reason: UnsolvedExistentialReason::Unconstrained,
                 },
                 UnsolvedExistential {
                     variable: second,
                     origin: synthetic_origin(),
+                    reason: UnsolvedExistentialReason::Unconstrained,
                 },
             ]
         );
@@ -1493,7 +2946,7 @@ mod tests {
         solver.poison(first).expect("first remains unresolved");
         solver.poison(second).expect("second remains unresolved");
         solver
-            .close_scope(scope)
+            .close_scope(&types, scope)
             .expect("the repaired scope closes");
     }
 
@@ -1535,7 +2988,7 @@ mod tests {
             })
         );
         solver.poison(variable).expect("N remains unresolved");
-        solver.close_scope(scope).expect("the scope closes");
+        solver.close_scope(&types, scope).expect("the scope closes");
     }
 
     #[test]
@@ -1573,6 +3026,6 @@ mod tests {
 
         solver.poison(least).expect("least is unresolved");
         solver.poison(greatest).expect("greatest is unresolved");
-        solver.close_scope(scope).expect("the scope closes");
+        solver.close_scope(&types, scope).expect("the scope closes");
     }
 }
