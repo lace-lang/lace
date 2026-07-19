@@ -34,9 +34,10 @@
 // that signature without rechecking source. An `ImplementationSignature` checks
 // only the implementation header, which gives members enough context without
 // depending on them. Finally, a `ConformanceTemplate` pairs specialized
-// requirements with checked members. This ordering makes the dependency from
-// headers to member signatures to requirement maps explicit, while poison flows
-// in the same direction as ordinary knowledge.
+// requirements with declarations selected only by their callable signatures.
+// Bodies remain a later fact. This ordering makes the dependency from headers
+// to member signatures to requirement maps explicit, while poison flows in the
+// same direction as ordinary knowledge.
 
 use lace_diagnostics::{Diagnostic, Label, Severity};
 use lace_syntax::ExpressionSyntax;
@@ -288,10 +289,13 @@ impl ImplementationSignature {
 
 // ### Parametric Requirement Maps
 
-/// A parametrically checked map from requirements to satisfying declarations.
+/// A signature-checked map from requirements to satisfying declarations.
 ///
-/// The proposition may still contain rigid implementation parameters, so this map is a reusable conformance template rather than evidence for one concrete goal.
-/// Conformance selection can instantiate the pattern and its mapped declarations in one context without rechecking the implementation body.
+/// The proposition may still contain rigid implementation parameters, so this
+/// map is a reusable conformance shape rather than evidence for one concrete
+/// goal. Its mapped declarations have exact callable contracts, but their
+/// bodies remain independent semantic facts checked after declaration-wide
+/// validation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConformanceTemplate {
     declaration: DeclRef,
@@ -1456,9 +1460,9 @@ impl<'syntax> SemanticChecker<'syntax> {
     //
     // A conformance template joins the preceding fact layers. Its header yields
     // a proposition, proposition specialization yields the required contracts,
-    // and checked callable declarations yield possible implementations. The
-    // operation succeeds only when every requirement selects one healthy body;
-    // no partial map is published.
+    // and callable signatures yield possible implementations. The operation
+    // succeeds only when every requirement selects one exact signature; no
+    // partial map is published and no selected body is demanded here.
 
     /// Demands one complete parametric requirement map.
     pub(super) fn query_conformance_template(
@@ -1524,10 +1528,11 @@ impl<'syntax> SemanticChecker<'syntax> {
             .find(|indexed| indexed.exposed_content == declaration.content())
             .expect("a conformance template targets indexed implementation content");
 
-        // Build the mapping in protocol declaration order. Selection also
-        // validates each chosen function body; `?` discards the local vector on
-        // the first failure, so the semantic database never publishes partial
-        // conformance evidence.
+        // Build the shape-only mapping in protocol declaration order. `?`
+        // discards the local vector on the first signature-selection failure,
+        // so the semantic database never publishes a partial template. Body
+        // checking follows whole-declaration validation and cannot make this
+        // inventory source-order dependent.
         let mut mappings = Vec::with_capacity(protocol.requirements().len());
         for requirement in protocol.requirements() {
             let selected =
@@ -1582,12 +1587,10 @@ impl<'syntax> SemanticChecker<'syntax> {
         let direct_exact = self.exact_requirement_matches(&direct, &expected);
         match direct_exact.as_slice() {
             [selected] => {
-                return self
-                    .validate_requirement_body(inference_root, *selected)
-                    .map(|declaration| SelectedRequirementImplementation {
-                        declaration,
-                        provenance: RequirementImplementationProvenance::DirectMember,
-                    });
+                return Some(SelectedRequirementImplementation {
+                    declaration: *selected,
+                    provenance: RequirementImplementationProvenance::DirectMember,
+                });
             }
             [_, _, ..] => {
                 self.diagnose_ambiguous_requirement(
@@ -1613,12 +1616,10 @@ impl<'syntax> SemanticChecker<'syntax> {
         );
         let visible_exact = self.exact_requirement_matches(&visible, &expected);
         match visible_exact.as_slice() {
-            [selected] => self
-                .validate_requirement_body(inference_root, *selected)
-                .map(|declaration| SelectedRequirementImplementation {
-                    declaration,
-                    provenance: RequirementImplementationProvenance::LexicalFallback,
-                }),
+            [selected] => Some(SelectedRequirementImplementation {
+                declaration: *selected,
+                provenance: RequirementImplementationProvenance::LexicalFallback,
+            }),
             [_, _, ..] => {
                 self.diagnose_ambiguous_requirement(
                     inference_root,
@@ -1761,25 +1762,6 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::Implementation(_)
             | DeclContentKind::BuiltinType(_) => None,
         }
-    }
-
-    fn validate_requirement_body(
-        &mut self,
-        inference_root: &ActiveInferenceRoot,
-        declaration: DeclRef,
-    ) -> Option<DeclRef> {
-        let callable = match self
-            .declarations
-            .content(declaration.content())
-            .expect("a requirement candidate should resolve")
-            .kind()
-        {
-            DeclContentKind::Function(_) => declaration.content(),
-            DeclContentKind::Generic(generic) => generic.inner_content(),
-            _ => unreachable!("only callable candidates reach body validation"),
-        };
-        self.query_checked_function(Some(inference_root), callable)
-            .map(|_| declaration)
     }
 
     fn diagnose_unsatisfied_requirement(

@@ -904,15 +904,33 @@ evidence, or one exact user-defined conversion edge. It does not compose a
 user-defined edge with a built-in subtype/conversion step, and it does not chain
 two user-defined conversions merely because `A` converts to `B` and `B` converts
 to `C`. Code that needs either composition must make an intermediate conversion
-explicit or declare a direct conversion from `A` to `C`.
+explicit or declare a direct conversion from `A` to `C`. This remains true even
+when the compiler knows every declaration in an acyclic path from `A` through
+`B` to `C`: the path may explain why a direct declaration would be useful, but
+it never proves `A: ImplicitlyConvertibleTo<C>` and cannot justify the
+coercion.
 
-Visible user-declared conversion edges must form a directed acyclic graph.
-Whenever the compiler can prove that a declaration creates a cycle, it reports
-the declarations as an error. Generic and conditional conversions may prevent a
-complete global check, so the compiler must also reject a cycle discovered
-during conversion resolution. A future diagnostic may identify a multi-edge
-path when no admissible direct conversion exists, helping library authors find a
-missing direct declaration without silently accepting the chain.
+The visible declared conversion edges, including edges supplied by the
+standard prelude, must form a directed acyclic graph. For nongeneric
+declarations whose source and destination are concrete types, the compiler
+rejects every self-loop and every strongly connected component containing more
+than one type. It diagnoses each such component once and identifies the
+participating conversion declarations. A generic declaration remains subject
+to guarded use-site validation even when its written endpoints happen not to
+mention every parameter, because an uninferred parameter may prevent it from
+supplying evidence at all. A self-loop remains invalid even though an ordinary
+use of a value at the same type would select identity evidence before consulting
+user-defined conversions.
+
+Generic and conditional conversion declarations may prevent a complete static
+graph check. Conversion resolution must therefore guard its exact proposition
+search against re-entry and reject any cycle exposed by specializing or using
+such a declaration. This guard does not authorize a search through intermediate
+conversion edges: both static validation and guarded use-site rejection preserve
+the rule that only a unique direct conformance to the exact requested
+proposition supplies conversion evidence. A diagnostic may mention a known
+multi-edge path to help locate a missing direct declaration, but that path has
+no role in deciding whether the conversion succeeds.
 
 Reference Types
 ---------------

@@ -10,6 +10,7 @@ mod declarations;
 mod elaboration;
 mod generic_constraints;
 mod identity;
+mod implicit_conversions;
 mod overload;
 mod prelude;
 mod protocol_checking;
@@ -81,6 +82,7 @@ pub use types::{
 
 use declarations::DeclarationSyntaxDomain;
 use elaboration::{CheckedExpressionDraft, DeferredExpression, PrecheckedExpression};
+use implicit_conversions::{ImplicitConversionGraph, ImplicitConversionSearchSession};
 use overload::{DeferredCall, DeferredExplicitGenericArguments, DeferredOverloadSet};
 use solver::{
     ActiveInferenceRoot, InferenceRootBoundary, InferenceRootClosureReason, SolvedInferenceRoot,
@@ -1674,6 +1676,25 @@ struct SemanticChecker<'syntax> {
     /// the result on the checker lets coercion use exact declaration identity
     /// without reaching forward to the not-yet-assembled `CheckedPrelude`.
     compiler_prelude_roles: Option<CompilerPreludeRoles>,
+    /// Validated concrete conversion knowledge at each demanded lexical scope.
+    ///
+    /// Every conformance-bearing scope is built after all shape-only templates
+    /// and before any function body. Other use-site scopes inherit the same
+    /// graph lazily from their exact lexical parents, so speculative overload
+    /// checking never discovers declaration cycles or emits their diagnostics.
+    implicit_conversion_graphs: HashMap<ScopeID, ImplicitConversionGraph>,
+    /// Normalized direct-conversion goals active on the checker call stack.
+    ///
+    /// The stack is shared across nested conversion work but is restored before
+    /// any speculative candidate returns, so re-entry is detected without
+    /// leaking candidate-local state into a later probe.
+    implicit_conversion_search: ImplicitConversionSearchSession,
+    /// Conversion templates whose direct requirement body is being checked.
+    ///
+    /// Shape-only templates intentionally precede bodies. This stack prevents
+    /// a generic conversion member from using that same template as evidence
+    /// for its own result before the member has become valid knowledge.
+    active_implicit_conversion_providers: Vec<DeclRef>,
     indexed_aliases: Vec<IndexedAlias<'syntax>>,
     indexed_functions: Vec<IndexedFunction<'syntax>>,
     indexed_interfaces: Vec<IndexedInterface<'syntax>>,
@@ -1768,6 +1789,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             semantic_database: SemanticDatabase::new(),
             compile_time_terms: CompileTimeTermStore::new(),
             compiler_prelude_roles: None,
+            implicit_conversion_graphs: HashMap::new(),
+            implicit_conversion_search: ImplicitConversionSearchSession::new(),
+            active_implicit_conversion_providers: Vec::new(),
             indexed_aliases: Vec::new(),
             indexed_functions: Vec::new(),
             indexed_interfaces: Vec::new(),
@@ -1866,6 +1890,39 @@ impl<'syntax> SemanticChecker<'syntax> {
             self.query_implementation_signature(None, declaration);
             if implementation.syntax.conformance().is_some() {
                 self.query_conformance_template(None, declaration);
+            }
+        }
+
+        // Conversion cycles are declaration-graph errors, not discoveries to
+        // make while checking a coercion. Demand every conformance-bearing
+        // scope before bodies; each graph recursively inherits its lexical
+        // parent, so a component is diagnosed exactly where its closing edge
+        // first becomes visible.
+        if self.compiler_prelude_roles.is_some() {
+            let mut conversion_graph_scopes = vec![
+                self.declarations.prelude_scope(),
+                self.declarations.module_scope(),
+            ];
+            for implementation in &self.indexed_implementations {
+                if implementation.syntax.conformance().is_none() {
+                    continue;
+                }
+                let binding = self
+                    .declarations
+                    .content(implementation.exposed_content)
+                    .expect("an indexed implementation retains exposed content")
+                    .binding();
+                let scope = self
+                    .declarations
+                    .binding(binding)
+                    .expect("an indexed implementation retains its binding")
+                    .containing_scope();
+                if !conversion_graph_scopes.contains(&scope) {
+                    conversion_graph_scopes.push(scope);
+                }
+            }
+            for scope in conversion_graph_scopes {
+                self.query_implicit_conversion_graph(ConformanceVisibilityContext::new(scope));
             }
         }
 
@@ -4288,13 +4345,25 @@ impl<'syntax> SemanticChecker<'syntax> {
             generic_requirements,
             function_parameters: &parameters,
         };
+        let active_conversion_providers = self.implicit_conversion_providers_for_function(indexed);
+        let active_conversion_depth = self.active_implicit_conversion_providers.len();
+        self.active_implicit_conversion_providers
+            .extend(active_conversion_providers.iter().copied());
         let body = self.check_block(
             declaration_root,
             indexed.code_block_index,
             function.body(),
             signature.return_type,
             &environment,
-        )?;
+        );
+        assert_eq!(
+            &self.active_implicit_conversion_providers[active_conversion_depth..],
+            active_conversion_providers,
+            "conversion provider scopes preserve their complete nested set",
+        );
+        self.active_implicit_conversion_providers
+            .truncate(active_conversion_depth);
+        let body = body?;
 
         if has_duplicate_parameters || self.diagnostics_changed_since(diagnostics_before) {
             return None;

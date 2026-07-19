@@ -29,10 +29,10 @@ use lace_source::Span;
 use lace_syntax::ExpressionSyntax;
 
 use super::{
-    compile_time::CompileTimeNormalizer,
-    conformance_resolution::{
-        PreparedGroundConformanceResolution, PreparedGroundConformanceWitness,
-        StructuralProtocolProposition,
+    implicit_conversions::{
+        DirectImplicitConversionFailure, DirectImplicitConversionIndeterminacy,
+        DirectImplicitConversionResolution, KnownImplicitConversionPath,
+        PreparedDirectImplicitConversion,
     },
     overload::{DeferredCall, DeferredOverloadSet},
     solver::{
@@ -40,10 +40,10 @@ use super::{
         InferenceDraftOwner, InferenceOrigin, InferenceTerm, RelationEnforcement,
         SolutionPreference, SolvedInferenceRoot, SolverError, TypeConvertibilityEvidence,
     },
-    BuiltinType, CheckedTypeTerm, ConformanceResolutionError, ConformanceVisibilityContext,
-    DeclRef, FunctionBodyEnvironment, HIRCoercionExpression, HIRErrorExpression, HIRExpression,
-    HIRIntegerLiteralExpression, SemanticChecker, TypeConvertibilityClassification,
-    TypeConvertibilityWitness, UserDefinedTypeConversionWitness,
+    BuiltinType, CheckedTypeTerm, ConformanceVisibilityContext, DeclRef, FunctionBodyEnvironment,
+    HIRCoercionExpression, HIRErrorExpression, HIRExpression, HIRIntegerLiteralExpression,
+    SemanticChecker, TypeConvertibilityClassification, TypeConvertibilityWitness,
+    UserDefinedTypeConversionWitness,
 };
 
 /// Checked expression meaning retained until its inference island is solved.
@@ -183,27 +183,17 @@ pub(super) enum PreparedCoercion {
     /// Adapt an already-checked operand using durable convertibility evidence.
     Checked(TypeConvertibilityWitness),
     /// Apply one exact language-defined conversion after committing its proof.
-    UserDefined(PreparedUserDefinedConversion),
+    UserDefined(PreparedDirectImplicitConversion),
     /// Materialize a contextual integer literal directly at this type.
     IntegerLiteral(CheckedTypeTerm),
-}
-
-/// Solver-free recipe for one exact prelude-defined conversion edge.
-///
-/// The conformance resolver has selected a unique provider, but no proposition,
-/// specialization frame, or witness has entered the append-only semantic
-/// stores. A direct coercion consumes this plan immediately; an overload
-/// candidate owns it until that candidate wins.
-pub(super) struct PreparedUserDefinedConversion {
-    source_type: CheckedTypeTerm,
-    destination_type: CheckedTypeTerm,
-    conformance: Box<PreparedGroundConformanceWitness>,
 }
 
 /// Applicability of one prechecked argument to a required parameter type.
 pub(super) enum CoercionPreparation {
     Ready(PreparedCoercion),
     AmbiguousUserConversion { implementations: Box<[DeclRef]> },
+    MissingDirectUserConversion(KnownImplicitConversionPath),
+    RecursiveUserConversion { provider: Option<DeclRef> },
     Refuted,
     Indeterminate,
     Poisoned,
@@ -450,6 +440,20 @@ impl<'syntax> SemanticChecker<'syntax> {
                     expected_type,
                     &implementations,
                 ),
+            CoercionPreparation::MissingDirectUserConversion(path) => self
+                .diagnose_missing_direct_user_conversion(
+                    inference_root,
+                    expression,
+                    expected_type,
+                    &path,
+                ),
+            CoercionPreparation::RecursiveUserConversion { provider } => self
+                .diagnose_recursive_user_conversion(
+                    inference_root,
+                    expression,
+                    expected_type,
+                    provider,
+                ),
             CoercionPreparation::Poisoned => CheckedExpressionDraft::durable(
                 owner,
                 HIRExpression::Error(HIRErrorExpression::new(expression.span(), expected_type)),
@@ -610,7 +614,10 @@ impl<'syntax> SemanticChecker<'syntax> {
         expected_type: CheckedTypeTerm,
         preparation: CoercionPreparation,
     ) -> CoercionPreparation {
-        if !matches!(preparation, CoercionPreparation::Refuted) {
+        let should_probe = matches!(preparation, CoercionPreparation::Refuted)
+            || (matches!(preparation, CoercionPreparation::Indeterminate)
+                && !self.active_implicit_conversion_providers.is_empty());
+        if !should_probe {
             return preparation;
         }
         let PrecheckedExpression::Checked(expression) = expression else {
@@ -637,73 +644,61 @@ impl<'syntax> SemanticChecker<'syntax> {
         source_type: CheckedTypeTerm,
         destination_type: CheckedTypeTerm,
     ) -> CoercionPreparation {
-        let Some(roles) = self.compiler_prelude_roles else {
-            return CoercionPreparation::Refuted;
-        };
-        for argument in [source_type, destination_type] {
-            let Ok(classifier) = self.types.most_specific_type_of(argument) else {
-                return CoercionPreparation::Indeterminate;
-            };
-            if self.types.is_error(classifier) {
-                return CoercionPreparation::Poisoned;
+        match self.prepare_direct_implicit_conversion(
+            parent_root,
+            visibility,
+            source_type,
+            destination_type,
+        ) {
+            DirectImplicitConversionResolution::Unique(prepared) => {
+                CoercionPreparation::Ready(PreparedCoercion::UserDefined(prepared))
             }
-            if !self.types.is_builtin(classifier, BuiltinType::Type) {
-                // `ImplicitlyConvertibleTo` currently quantifies over `Type`.
-                // Conversion probing must therefore refute (rather than form)
-                // an ill-kinded proposition for higher-meta-level values such
-                // as `Type` itself.
-                return CoercionPreparation::Refuted;
+            DirectImplicitConversionResolution::Failure(
+                DirectImplicitConversionFailure::MissingDirectEdge {
+                    known_path: Some(path),
+                },
+            ) => CoercionPreparation::MissingDirectUserConversion(path),
+            DirectImplicitConversionResolution::Failure(
+                DirectImplicitConversionFailure::MissingDirectEdge { known_path: None },
+            ) => CoercionPreparation::Refuted,
+            DirectImplicitConversionResolution::Failure(
+                DirectImplicitConversionFailure::Ambiguous { providers },
+            ) => CoercionPreparation::AmbiguousUserConversion {
+                implementations: providers,
+            },
+            DirectImplicitConversionResolution::Failure(
+                DirectImplicitConversionFailure::RecursiveProvider { provider },
+            ) => CoercionPreparation::RecursiveUserConversion {
+                provider: Some(provider),
+            },
+            DirectImplicitConversionResolution::Failure(
+                DirectImplicitConversionFailure::Recursive(search),
+            ) => {
+                debug_assert!(search.goals().len() >= 2);
+                CoercionPreparation::RecursiveUserConversion { provider: None }
             }
-        }
-        let conversion_role = roles.implicit_conversion();
-        let normalized_arguments = {
-            let normalizer = CompileTimeNormalizer::new(
-                &self.types,
-                &self.declarations,
-                &self.protocols,
-                &self.semantic_database,
-                &self.compile_time_terms,
-            );
-            let environment = normalizer.empty_environment();
-            let source = normalizer.normalize(source_type.as_compile_time_term(), &environment);
-            let destination =
-                normalizer.normalize(destination_type.as_compile_time_term(), &environment);
-            match (source, destination) {
-                (Ok(source), Ok(destination)) => [source, destination],
-                (Err(_), _) | (_, Err(_)) => return CoercionPreparation::Indeterminate,
+            DirectImplicitConversionResolution::Failure(
+                DirectImplicitConversionFailure::Quarantined { providers },
+            ) => {
+                debug_assert!(!providers.is_empty());
+                CoercionPreparation::Poisoned
             }
-        };
-        if normalized_arguments
-            .iter()
-            .any(|argument| matches!(argument, super::CompileTimeNormalForm::Poisoned { .. }))
-        {
-            return CoercionPreparation::Poisoned;
-        }
-        let proposition =
-            StructuralProtocolProposition::new(conversion_role.constructor(), normalized_arguments);
-
-        match self.prepare_structural_conformance_resolution(parent_root, visibility, proposition) {
-            Ok(PreparedGroundConformanceResolution::Unique(conformance)) => {
-                CoercionPreparation::Ready(PreparedCoercion::UserDefined(
-                    PreparedUserDefinedConversion {
-                        source_type,
-                        destination_type,
-                        conformance,
-                    },
-                ))
+            DirectImplicitConversionResolution::Failure(
+                DirectImplicitConversionFailure::Poisoned,
+            ) => CoercionPreparation::Poisoned,
+            DirectImplicitConversionResolution::Failure(
+                DirectImplicitConversionFailure::Indeterminate(reason),
+            ) => {
+                match reason {
+                    DirectImplicitConversionIndeterminacy::UnsupportedCapability(capability) => {
+                        let _ = capability;
+                    }
+                    DirectImplicitConversionIndeterminacy::Candidate { provider } => {
+                        let _ = provider;
+                    }
+                }
+                CoercionPreparation::Indeterminate
             }
-            Ok(PreparedGroundConformanceResolution::Unsatisfied) => CoercionPreparation::Refuted,
-            Ok(PreparedGroundConformanceResolution::Ambiguous { implementations }) => {
-                CoercionPreparation::AmbiguousUserConversion { implementations }
-            }
-            Err(ConformanceResolutionError::PoisonedPrerequisite) => CoercionPreparation::Poisoned,
-            Err(
-                ConformanceResolutionError::UnsupportedCapability { .. }
-                | ConformanceResolutionError::IndeterminateCandidate { .. },
-            ) => CoercionPreparation::Indeterminate,
-            Err(error) => panic!(
-                "checked implicit-conversion lookup formed an invalid conformance request: {error}"
-            ),
         }
     }
 
@@ -772,8 +767,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                 PrecheckedExpression::Checked(expression),
                 PreparedCoercion::UserDefined(prepared),
             ) => {
-                assert_eq!(expression.checked_type(), prepared.source_type);
-                let conformance = self.commit_prepared_ground_conformance(*prepared.conformance);
+                let source_type = prepared.source_type();
+                let destination_type = prepared.destination_type();
+                assert_eq!(expression.checked_type(), source_type);
+                let conformance =
+                    self.commit_prepared_ground_conformance(*prepared.into_conformance());
                 let role = self
                     .compiler_prelude_roles
                     .expect("a prepared user conversion retains validated prelude roles")
@@ -797,8 +795,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                     "one conformance cannot implement the conversion requirement twice"
                 );
                 let witness = UserDefinedTypeConversionWitness::new(
-                    prepared.source_type,
-                    prepared.destination_type,
+                    source_type,
+                    destination_type,
                     conformance,
                     requirement,
                 );
@@ -871,6 +869,122 @@ impl<'syntax> SemanticChecker<'syntax> {
             owner,
             HIRExpression::Error(HIRErrorExpression::new(span, expected_type)),
         )
+    }
+
+    /// Explains why a visible transitive route cannot satisfy one coercion.
+    fn diagnose_missing_direct_user_conversion(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        expression: PrecheckedExpression,
+        expected_type: CheckedTypeTerm,
+        path: &KnownImplicitConversionPath,
+    ) -> CheckedExpressionDraft {
+        let span = expression.span();
+        self.emit_missing_direct_user_conversion_diagnostic(
+            inference_root,
+            span,
+            path.source_type(),
+            path.destination_type(),
+            path,
+        );
+        let owner = self
+            .solver
+            .draft_owner(inference_root)
+            .expect("missing direct conversion recovery belongs to the active root");
+        CheckedExpressionDraft::durable(
+            owner,
+            HIRExpression::Error(HIRErrorExpression::new(span, expected_type)),
+        )
+    }
+
+    /// Emits the terminal diagnostic for an inadmissible transitive route.
+    pub(super) fn emit_missing_direct_user_conversion_diagnostic(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        span: Span,
+        source_type: CheckedTypeTerm,
+        destination_type: CheckedTypeTerm,
+        path: &KnownImplicitConversionPath,
+    ) {
+        let source_display = format_diagnostic_display(&self.types.display(source_type));
+        let destination_display = format_diagnostic_display(&self.types.display(destination_type));
+        let mut diagnostic = Diagnostic::new(
+            Severity::Error,
+            format!(
+                "implicit conversion from `{source_display}` to `{destination_display}` requires a direct declaration"
+            ),
+            Label::new(
+                span,
+                "visible transitive conversion paths are not admissible evidence",
+            ),
+        );
+        for edge in path.edges() {
+            let binding = self
+                .declarations
+                .content(edge.provider().content())
+                .map(|content| content.binding());
+            if let Some(provider_span) =
+                binding.and_then(|binding| self.declarations.declaration_span_for_binding(binding))
+            {
+                diagnostic = diagnostic.with_secondary_label(Label::new(
+                    provider_span,
+                    "this declaration contributes one edge to the known path",
+                ));
+            }
+        }
+        self.emit_inference_diagnostic(inference_root, diagnostic);
+    }
+
+    /// Rejects a conversion requirement that attempts to prove itself.
+    fn diagnose_recursive_user_conversion(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        expression: PrecheckedExpression,
+        expected_type: CheckedTypeTerm,
+        provider: Option<DeclRef>,
+    ) -> CheckedExpressionDraft {
+        let span = expression.span();
+        self.emit_recursive_user_conversion_diagnostic(inference_root, span, provider);
+        let owner = self
+            .solver
+            .draft_owner(inference_root)
+            .expect("recursive conversion recovery belongs to the active root");
+        CheckedExpressionDraft::durable(
+            owner,
+            HIRExpression::Error(HIRErrorExpression::new(span, expected_type)),
+        )
+    }
+
+    /// Emits the terminal diagnostic for a re-entrant direct conversion proof.
+    pub(super) fn emit_recursive_user_conversion_diagnostic(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        span: Span,
+        provider: Option<DeclRef>,
+    ) {
+        let mut diagnostic = Diagnostic::new(
+            Severity::Error,
+            "implicit conversion implementation depends on itself",
+            Label::new(
+                span,
+                "this conversion implementation would need its own unfinished evidence",
+            ),
+        );
+        if let Some(provider) = provider {
+            let binding = self
+                .declarations
+                .content(provider.content())
+                .map(|content| content.binding());
+            if let Some(provider_span) =
+                binding.and_then(|binding| self.declarations.declaration_span_for_binding(binding))
+            {
+                diagnostic = diagnostic.with_secondary_label(Label::new(
+                    provider_span,
+                    "this conformance is the recursively selected conversion provider",
+                ));
+            }
+        }
+        self.emit_inference_diagnostic(inference_root, diagnostic);
     }
 
     fn diagnose_failed_coercion(

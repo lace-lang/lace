@@ -213,11 +213,15 @@ fn implicit_conversion_search_never_composes_two_user_defined_edges() {
         panic!("one forbidden composed conversion should produce one diagnostic");
     };
 
-    assert_eq!(diagnostic.message(), "expected `Unit`, found `Int32`");
+    assert_eq!(
+        diagnostic.message(),
+        "implicit conversion from `Int32` to `Unit` requires a direct declaration"
+    );
     assert_eq!(
         diagnostic.primary().message(),
-        "expression has the wrong type"
+        "visible transitive conversion paths are not admissible evidence"
     );
+    assert_eq!(diagnostic.secondary_labels().len(), 2);
 }
 
 struct Fixture {

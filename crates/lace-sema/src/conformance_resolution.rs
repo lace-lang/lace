@@ -1527,6 +1527,18 @@ pub(crate) struct PreparedGroundConformanceWitness {
     requirements: Box<[ConformanceTemplateMapping]>,
 }
 
+impl PreparedGroundConformanceWitness {
+    /// Returns the unspecialized provider selected while preparing this recipe.
+    ///
+    /// The declaration identity remains stable even when `implementation`
+    /// carries a not-yet-interned generic specialization. Conversion search
+    /// uses this provenance to recognize a provider that recursively attempts
+    /// to define itself, without committing the recipe merely to inspect it.
+    pub(crate) fn source_template(&self) -> DeclRef {
+        self.source_template
+    }
+}
+
 /// How unique commitment will obtain the concrete implementation declaration.
 enum PreparedConformanceImplementation {
     /// A non-generic implementation already has its exact declaration reference.

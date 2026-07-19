@@ -40,6 +40,7 @@ use super::{
         StructuralProtocolProposition,
     },
     elaboration::{CoercionPreparation, PrecheckedExpression, PreparedCoercion},
+    implicit_conversions::KnownImplicitConversionPath,
     solver::{
         ActiveInferenceRoot, CandidateConstraintOutcome, CandidateImportedTypeValue,
         CandidateInferenceClosure, CandidateInferenceTransaction, CandidateInferenceWorld,
@@ -499,6 +500,22 @@ struct AmbiguousUserConversionRejection {
     implementations: Box<[DeclRef]>,
 }
 
+struct MissingDirectUserConversionRejection {
+    site: ConversionSite,
+    span: Span,
+    source: CheckedTypeTerm,
+    destination: CheckedTypeTerm,
+    path: KnownImplicitConversionPath,
+}
+
+struct RecursiveUserConversionRejection {
+    site: ConversionSite,
+    span: Span,
+    source: CheckedTypeTerm,
+    destination: CheckedTypeTerm,
+    provider: Option<DeclRef>,
+}
+
 enum CandidateRejectionReason {
     WrongArity {
         expected: usize,
@@ -514,6 +531,8 @@ enum CandidateRejectionReason {
         expected: super::CheckedTypeTerm,
     },
     AmbiguousUserConversion(Box<AmbiguousUserConversionRejection>),
+    MissingDirectUserConversion(Box<MissingDirectUserConversionRejection>),
+    RecursiveUserConversion(Box<RecursiveUserConversionRejection>),
     ExplicitGenericArgumentsOnNonGeneric {
         application_span: Span,
     },
@@ -631,6 +650,34 @@ impl<'syntax> SemanticChecker<'syntax> {
                 }] = rejected.as_slice()
                 {
                     self.diagnose_ambiguous_candidate_conversion(inference_root, reason);
+                    self.recover_deferred_argument_questions(inference_root, &arguments);
+                    return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
+                }
+                if let [CandidateRejection {
+                    reason: CandidateRejectionReason::MissingDirectUserConversion(rejection),
+                    ..
+                }] = rejected.as_slice()
+                {
+                    self.emit_missing_direct_user_conversion_diagnostic(
+                        inference_root,
+                        rejection.span,
+                        rejection.source,
+                        rejection.destination,
+                        &rejection.path,
+                    );
+                    self.recover_deferred_argument_questions(inference_root, &arguments);
+                    return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
+                }
+                if let [CandidateRejection {
+                    reason: CandidateRejectionReason::RecursiveUserConversion(rejection),
+                    ..
+                }] = rejected.as_slice()
+                {
+                    self.emit_recursive_user_conversion_diagnostic(
+                        inference_root,
+                        rejection.span,
+                        rejection.provider,
+                    );
                     self.recover_deferred_argument_questions(inference_root, &arguments);
                     return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
                 }
@@ -1070,6 +1117,48 @@ impl<'syntax> SemanticChecker<'syntax> {
                         )),
                     }));
                 }
+                CoercionPreparation::MissingDirectUserConversion(path) => {
+                    let source = match argument {
+                        PrecheckedExpression::Checked(expression) => expression.checked_type(),
+                        PrecheckedExpression::Deferred(_) => {
+                            unreachable!("an indirect conversion path requires a checked argument")
+                        }
+                    };
+                    self.close_unselected_ground_candidate(candidate);
+                    return CandidateDisposition::Refuted(Box::new(CandidateRejection {
+                        declaration,
+                        reason: CandidateRejectionReason::MissingDirectUserConversion(Box::new(
+                            MissingDirectUserConversionRejection {
+                                site: ConversionSite::Argument(ordinal),
+                                span: argument.span(),
+                                source,
+                                destination: parameter_type,
+                                path,
+                            },
+                        )),
+                    }));
+                }
+                CoercionPreparation::RecursiveUserConversion { provider } => {
+                    let source = match argument {
+                        PrecheckedExpression::Checked(expression) => expression.checked_type(),
+                        PrecheckedExpression::Deferred(_) => unreachable!(
+                            "recursive conversion evidence requires a checked argument"
+                        ),
+                    };
+                    self.close_unselected_ground_candidate(candidate);
+                    return CandidateDisposition::Refuted(Box::new(CandidateRejection {
+                        declaration,
+                        reason: CandidateRejectionReason::RecursiveUserConversion(Box::new(
+                            RecursiveUserConversionRejection {
+                                site: ConversionSite::Argument(ordinal),
+                                span: argument.span(),
+                                source,
+                                destination: parameter_type,
+                                provider,
+                            },
+                        )),
+                    }));
+                }
                 CoercionPreparation::Refuted => {
                     self.close_unselected_ground_candidate(candidate);
                     return CandidateDisposition::Refuted(Box::new(CandidateRejection {
@@ -1121,6 +1210,36 @@ impl<'syntax> SemanticChecker<'syntax> {
                                 source: signature.return_type(),
                                 destination: expected_result,
                                 implementations,
+                            },
+                        )),
+                    }));
+                }
+                CoercionPreparation::MissingDirectUserConversion(path) => {
+                    self.close_unselected_ground_candidate(candidate);
+                    return CandidateDisposition::Refuted(Box::new(CandidateRejection {
+                        declaration,
+                        reason: CandidateRejectionReason::MissingDirectUserConversion(Box::new(
+                            MissingDirectUserConversionRejection {
+                                site: ConversionSite::Result,
+                                span: call_span,
+                                source: signature.return_type(),
+                                destination: expected_result,
+                                path,
+                            },
+                        )),
+                    }));
+                }
+                CoercionPreparation::RecursiveUserConversion { provider } => {
+                    self.close_unselected_ground_candidate(candidate);
+                    return CandidateDisposition::Refuted(Box::new(CandidateRejection {
+                        declaration,
+                        reason: CandidateRejectionReason::RecursiveUserConversion(Box::new(
+                            RecursiveUserConversionRejection {
+                                site: ConversionSite::Result,
+                                span: call_span,
+                                source: signature.return_type(),
+                                destination: expected_result,
+                                provider,
                             },
                         )),
                     }));
@@ -1780,6 +1899,16 @@ impl<'syntax> SemanticChecker<'syntax> {
                     CandidateRejectionReason::AmbiguousUserConversion(ambiguity)
                         if ambiguity.site == ConversionSite::Result
                 )
+                || matches!(
+                    &rejection.reason,
+                    CandidateRejectionReason::MissingDirectUserConversion(conversion)
+                        if conversion.site == ConversionSite::Result
+                )
+                || matches!(
+                    &rejection.reason,
+                    CandidateRejectionReason::RecursiveUserConversion(conversion)
+                        if conversion.site == ConversionSite::Result
+                )
         });
         let (message, primary) = if let (Some(expected_result), true) =
             (expected_result, rejected_on_result)
@@ -2258,6 +2387,18 @@ impl<'syntax> SemanticChecker<'syntax> {
                 format_diagnostic_display(&self.types.display(ambiguity.source)),
                 format_diagnostic_display(&self.types.display(ambiguity.destination))
             ),
+            CandidateRejectionReason::MissingDirectUserConversion(conversion) => format!(
+                "{} conversion from `{}` to `{}` requires a direct declaration",
+                conversion.site.description(),
+                format_diagnostic_display(&self.types.display(conversion.source)),
+                format_diagnostic_display(&self.types.display(conversion.destination))
+            ),
+            CandidateRejectionReason::RecursiveUserConversion(conversion) => format!(
+                "{} conversion from `{}` to `{}` recursively depends on its own provider",
+                conversion.site.description(),
+                format_diagnostic_display(&self.types.display(conversion.source)),
+                format_diagnostic_display(&self.types.display(conversion.destination))
+            ),
             CandidateRejectionReason::ExplicitGenericArgumentsOnNonGeneric { .. } => {
                 "candidate is not generic and cannot accept explicit generic arguments".to_owned()
             }
@@ -2318,6 +2459,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             | CandidateRejectionReason::Argument { .. }
             | CandidateRejectionReason::Result { .. }
             | CandidateRejectionReason::AmbiguousUserConversion(_)
+            | CandidateRejectionReason::MissingDirectUserConversion(_)
+            | CandidateRejectionReason::RecursiveUserConversion(_)
             | CandidateRejectionReason::GenericSpecialization {
                 argument_span: None,
                 ..
