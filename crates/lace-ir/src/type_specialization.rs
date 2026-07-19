@@ -383,6 +383,15 @@ impl TypeSpecializationDraft<'_> {
                 environment_evidence(self.plan, planned.key().environment()),
                 "a draft retains the exact closed evidence supplied to its instance"
             );
+            assert_eq!(
+                function.evidence,
+                planned
+                    .evidence()
+                    .iter()
+                    .map(|evidence| evidence.witness())
+                    .collect::<Vec<_>>(),
+                "planned dispatch tables and materialized evidence stay positionally aligned"
+            );
             for witness in &function.evidence {
                 self.plan
                     .witness(*witness)

@@ -108,6 +108,12 @@ pub enum PlannedFunctionOrigin {
         instruction: GenericLIRValueID,
         source_span: Option<Span>,
     },
+    /// A concrete witness table made this requirement implementation reachable.
+    Evidence {
+        consumer: PlannedFunctionInstanceID,
+        witness: CanonicalSpecializationWitnessID,
+        source_span: Option<Span>,
+    },
 }
 
 /// A callable selected for one call in the reachable graph.
@@ -122,6 +128,25 @@ pub enum PlannedCallable {
 pub struct PlannedCall {
     instruction: GenericLIRValueID,
     target: PlannedCallable,
+}
+
+/// One closed conformance table retained for static requirement dispatch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlannedConformanceEvidence {
+    witness: CanonicalSpecializationWitnessID,
+    requirement_targets: Vec<PlannedCallable>,
+}
+
+impl PlannedConformanceEvidence {
+    /// Returns the canonical closed witness that owns this requirement table.
+    pub const fn witness(&self) -> CanonicalSpecializationWitnessID {
+        self.witness
+    }
+
+    /// Returns targets in protocol requirement declaration order.
+    pub fn requirement_targets(&self) -> &[PlannedCallable] {
+        &self.requirement_targets
+    }
 }
 
 impl PlannedCall {
@@ -142,6 +167,7 @@ pub struct PlannedFunctionInstance {
     id: PlannedFunctionInstanceID,
     key: MonomorphicSpecializationKey,
     origin: PlannedFunctionOrigin,
+    evidence: Vec<PlannedConformanceEvidence>,
     calls: Vec<PlannedCall>,
     closure: Option<PlannedFunctionClosure>,
 }
@@ -157,6 +183,11 @@ impl PlannedFunctionInstance {
 
     pub const fn origin(&self) -> PlannedFunctionOrigin {
         self.origin
+    }
+
+    /// Returns closed witnesses in enclosing-to-inner substitution-frame order.
+    pub fn evidence(&self) -> &[PlannedConformanceEvidence] {
+        &self.evidence
     }
 
     pub fn calls(&self) -> &[PlannedCall] {
@@ -615,6 +646,7 @@ impl<'program> Planner<'program> {
             id,
             key,
             origin,
+            evidence: Vec::new(),
             calls: Vec::new(),
             closure: None,
         });
@@ -634,6 +666,17 @@ impl<'program> Planner<'program> {
             .expect("planned template belongs to its generic LIR program");
         let context = self.context_for_environment(key.environment);
         let declaration_span = function.source_span();
+
+        let evidence =
+            self.plan_conformance_evidence(instance_id, key.environment, declaration_span)?;
+        self.instances[instance_id.index].evidence = evidence;
+        if let Some(recursive_span) = self.changing_key_path_span() {
+            return Err(self.diagnostic(
+                "recursive conformance evidence expands to a different specialization",
+                Some(recursive_span),
+                "this selected requirement changes the active specialization key",
+            ));
+        }
 
         let parameter_types = function
             .parameters()
@@ -726,6 +769,124 @@ impl<'program> Planner<'program> {
             blocks: closed_blocks,
         });
         Ok(())
+    }
+
+    /// Makes every selected requirement implementation addressable in the
+    /// eventual monomorphic graph. Selection has already happened in semantic
+    /// analysis; this operation only follows the closed positional map.
+    fn plan_conformance_evidence(
+        &mut self,
+        consumer: PlannedFunctionInstanceID,
+        environment: CanonicalSpecializationEnvironmentID,
+        source_span: Option<Span>,
+    ) -> Result<Vec<PlannedConformanceEvidence>, MonomorphizationPlanningError> {
+        self.environment_witnesses(environment)
+            .into_iter()
+            .map(|witness_id| {
+                let requirements = self
+                    .witnesses
+                    .get(witness_id.index)
+                    .filter(|_| witness_id.owner == self.id)
+                    .expect("closed environment evidence belongs to its plan")
+                    .requirements
+                    .clone();
+                let requirement_targets = requirements
+                    .into_iter()
+                    .map(|mapping| {
+                        self.plan_requirement_target(
+                            consumer,
+                            witness_id,
+                            mapping.implementation(),
+                            source_span,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(PlannedConformanceEvidence {
+                    witness: witness_id,
+                    requirement_targets,
+                })
+            })
+            .collect()
+    }
+
+    fn environment_witnesses(
+        &self,
+        environment: CanonicalSpecializationEnvironmentID,
+    ) -> Vec<CanonicalSpecializationWitnessID> {
+        let mut frames = Vec::new();
+        let mut cursor = environment;
+        loop {
+            match self
+                .environments
+                .get(cursor.index)
+                .filter(|_| cursor.owner == self.id)
+                .expect("planned evidence uses a canonical environment")
+                .kind()
+            {
+                CanonicalSpecializationEnvironmentKind::Empty => break,
+                CanonicalSpecializationEnvironmentKind::Frame {
+                    parent, evidence, ..
+                } => {
+                    frames.push(evidence.as_slice());
+                    cursor = *parent;
+                }
+            }
+        }
+        frames
+            .into_iter()
+            .rev()
+            .flat_map(|evidence| evidence.iter().copied())
+            .collect()
+    }
+
+    fn plan_requirement_target(
+        &mut self,
+        consumer: PlannedFunctionInstanceID,
+        witness: CanonicalSpecializationWitnessID,
+        implementation: CanonicalRequirementImplementationReference,
+        source_span: Option<Span>,
+    ) -> Result<PlannedCallable, MonomorphizationPlanningError> {
+        let (template, environment) = match implementation {
+            CanonicalRequirementImplementationReference::Function {
+                template,
+                environment,
+            } => (template, environment),
+            CanonicalRequirementImplementationReference::Generic {
+                generic,
+                environment: _,
+            } => {
+                let generic_span = self
+                    .program
+                    .generic(generic)
+                    .expect("a generic requirement target belongs to its generic LIR program")
+                    .source_span()
+                    .or(source_span);
+                return Err(self.diagnostic(
+                    "native specialization cannot seal a generic protocol requirement implementation",
+                    generic_span,
+                    "this selected implementation still requires call-site generic arguments",
+                ));
+            }
+            CanonicalRequirementImplementationReference::KernelIntrinsic(intrinsic) => {
+                return Ok(PlannedCallable::KernelIntrinsic(intrinsic));
+            }
+        };
+        let target = self.reserve(
+            MonomorphicSpecializationKey {
+                template,
+                environment,
+            },
+            PlannedFunctionOrigin::Evidence {
+                consumer,
+                witness,
+                source_span,
+            },
+        );
+        self.edges[consumer.index].push(PlanningEdge {
+            target,
+            source_span,
+        });
+        Ok(PlannedCallable::Function(target))
     }
 
     fn request_call_target(
@@ -1299,6 +1460,37 @@ impl MonomorphizationPlan {
                 .expect("a specialization key names a program-owned template");
             self.environment(instance.key.environment)
                 .expect("a specialization key names a plan-owned environment");
+            match instance.origin {
+                PlannedFunctionOrigin::Root { .. } => {}
+                PlannedFunctionOrigin::Call { caller, .. } => {
+                    self.instance(caller)
+                        .expect("a call-discovered instance retains its planned caller");
+                }
+                PlannedFunctionOrigin::Evidence {
+                    consumer, witness, ..
+                } => {
+                    self.instance(consumer)
+                        .expect("an evidence-discovered instance retains its consumer");
+                    self.witness(witness)
+                        .expect("an evidence-discovered instance retains its closed witness");
+                }
+            }
+            for evidence in &instance.evidence {
+                let witness = self
+                    .witness(evidence.witness)
+                    .expect("planned conformance evidence retains its closed witness");
+                assert_eq!(
+                    evidence.requirement_targets.len(),
+                    witness.requirements.len(),
+                    "planned evidence preserves every positional requirement target"
+                );
+                for target in &evidence.requirement_targets {
+                    if let PlannedCallable::Function(target) = target {
+                        self.instance(*target)
+                            .expect("a planned evidence target belongs to the same graph");
+                    }
+                }
+            }
             for call in &instance.calls {
                 assert_eq!(
                     call.instruction.function(),

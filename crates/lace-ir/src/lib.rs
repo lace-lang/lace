@@ -16,12 +16,16 @@
 //! translated once under rigid binders; calls retain a template identity plus
 //! the exact substitution environment at that occurrence. A later explicit
 //! phase can therefore discover and materialize concrete instances without
-//! rechecking source-level meaning.
+//! rechecking source-level meaning. [`MonomorphicLIRProgram`] is the sealed
+//! native boundary: its distinct runtime-only vocabulary makes residual
+//! generic operations unrepresentable to backend clients.
 
 mod generic;
 mod generic_dump;
 mod generic_lowering;
 mod lowering_error;
+mod monomorphic;
+mod monomorphic_dump;
 mod monomorphization_error;
 mod specialization_plan;
 mod specialization_plan_dump;
@@ -32,7 +36,9 @@ pub use generic::*;
 pub use generic_dump::dump_lir_program;
 pub use generic_lowering::lower_checked_program;
 pub use lowering_error::LoweringError;
-pub use monomorphization_error::MonomorphizationPlanningError;
+pub use monomorphic::*;
+pub use monomorphic_dump::dump_monomorphic_lir;
+pub use monomorphization_error::{MonomorphizationError, MonomorphizationPlanningError};
 pub use specialization_plan::*;
 pub use specialization_plan_dump::dump_monomorphization_plan;
 pub use type_specialization_dump::dump_type_specialized_lir;

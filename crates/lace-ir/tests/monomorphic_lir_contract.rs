@@ -1,0 +1,291 @@
+//! Public contracts for the sealed native LIR boundary.
+//!
+//! These tests consume only `MonomorphicLIRProgram` APIs. Exhaustive matches on
+//! its runtime types, instructions, callables, and terminators are compile-time
+//! evidence that backend clients have no binder, substitution-frame, abstract-
+//! evidence, or compile-time-materialization case to handle.
+
+use lace_ir::{
+    dump_monomorphic_lir, monomorphize_lir, GenericLIRProgram, MonomorphicLIRCallable,
+    MonomorphicLIRFunction, MonomorphicLIRFunctionOrigin, MonomorphicLIRInstructionKind,
+    MonomorphicLIRKernelIntrinsic, MonomorphicLIRProgram, MonomorphicLIRTerminatorKind,
+    MonomorphicLIRType,
+};
+use lace_literate::TokenRange;
+use lace_source::{BytePosition, SourceManager};
+use lace_syntax::ModuleSyntax;
+
+#[test]
+fn sealed_program_exposes_only_runtime_operations_after_type_value_and_evidence_specialization() {
+    let program = monomorphize(
+        "interface Marker {}\n\
+         implement Marker for Int32 {}\n\
+         func choose<T: Marker, N: Int32>(value: T) -> Int32 {\n\
+             let _ = value\n\
+             return N\n\
+         }\n\
+         func main() -> Int32 { return choose<Int32, 3>(0) }\n",
+    );
+
+    for function in program.functions() {
+        assert_runtime_type(function.return_type());
+        for parameter in function.parameters() {
+            assert_runtime_type(parameter.type_());
+            assert_eq!(parameter.value().function(), function.id());
+        }
+        for block in function.blocks() {
+            for instruction in block.instructions() {
+                assert_runtime_type(instruction.result_type());
+                match instruction.kind() {
+                    MonomorphicLIRInstructionKind::IntegerConstant(_) => {}
+                    MonomorphicLIRInstructionKind::Call {
+                        callable,
+                        arguments,
+                    } => {
+                        assert_callable_is_closed(&program, *callable);
+                        assert!(arguments
+                            .iter()
+                            .all(|argument| argument.function() == function.id()));
+                    }
+                }
+            }
+            match block.terminator().kind() {
+                MonomorphicLIRTerminatorKind::Return(value) => {
+                    assert_eq!(value.function(), function.id());
+                }
+            }
+        }
+    }
+
+    let dump = dump_monomorphic_lir(&program);
+    assert!(dump.contains("function choose"));
+    assert!(dump.contains("integer 3 : Int32"));
+    for forbidden in ["materialize", "binder", "abstract evidence", "frame "] {
+        assert!(
+            !dump.contains(forbidden),
+            "sealed dump must not contain residual `{forbidden}` state:\n{dump}"
+        );
+    }
+}
+
+#[test]
+fn witness_requirements_target_reachable_monomorphic_functions_by_position() {
+    let program = monomorphize(
+        "interface Unary { func apply(value: This) -> This }\n\
+         implement Unary for Int32 {\n\
+             func apply(value: Int32) -> Int32 { return value }\n\
+         }\n\
+         func inner<T: Unary>(value: T) -> T { return value }\n\
+         func caller(value: Int32) -> Int32 { return inner(value) }\n",
+    );
+    let inner = function_named(&program, "inner");
+    let [evidence] = inner.evidence() else {
+        panic!("inner<Int32> should retain its selected Unary witness")
+    };
+    let [requirement_target] = evidence.requirement_targets() else {
+        panic!("Unary's one requirement should target a monomorphic function")
+    };
+    assert_callable_is_closed(&program, *requirement_target);
+    let MonomorphicLIRCallable::Function(requirement_target) = requirement_target else {
+        panic!("Unary's source requirement should map to a function")
+    };
+    let apply = program
+        .function(*requirement_target)
+        .expect("the requirement target should resolve in the sealed program");
+
+    assert_eq!(apply.display_name(), "apply");
+    assert!(matches!(
+        apply.origin(),
+        MonomorphicLIRFunctionOrigin::Evidence { consumer, .. } if consumer == inner.id()
+    ));
+    assert!(evidence.description().contains("Unary<Int32>"));
+    assert!(evidence.description().contains("apply"));
+}
+
+#[test]
+fn direct_calls_and_specialization_origins_use_only_monomorphic_function_ids() {
+    let program = monomorphize(
+        "func identity<T>(value: T) -> T { return value }\n\
+         func main() -> Int32 { return identity<Int32>(7) }\n",
+    );
+    let main = function_named(&program, "main");
+    let identity = function_named(&program, "identity");
+    let [block] = main.blocks() else {
+        panic!("main should have one block")
+    };
+    let [constant, call] = block.instructions() else {
+        panic!("main should materialize its literal and call identity")
+    };
+
+    assert!(matches!(
+        constant.kind(),
+        MonomorphicLIRInstructionKind::IntegerConstant(7)
+    ));
+    let MonomorphicLIRInstructionKind::Call {
+        callable: MonomorphicLIRCallable::Function(target),
+        arguments,
+    } = call.kind()
+    else {
+        panic!("the sealed call should name a monomorphic function")
+    };
+    assert_eq!(*target, identity.id());
+    assert_eq!(arguments, &[constant.result()]);
+    assert!(matches!(
+        identity.origin(),
+        MonomorphicLIRFunctionOrigin::Call { caller, .. } if caller == main.id()
+    ));
+}
+
+#[test]
+fn unsupported_concrete_runtime_types_fail_before_a_program_is_published() {
+    const SOURCE: &str = "func keep(value: Int) -> Int { return value }\n";
+    let generic = lower(SOURCE);
+    let error = monomorphize_lir(&generic)
+        .expect_err("the sealed native subset does not yet represent Int");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("unsupported runtime type should produce one focused diagnostic")
+    };
+
+    assert_eq!(
+        diagnostic.message(),
+        "monomorphic LIR currently supports only Int32 runtime values"
+    );
+    assert_eq!(
+        diagnostic.primary().message(),
+        "this runtime type is outside the sealed Int32 subset"
+    );
+    assert_eq!(diagnostic.primary().span().start().offset(), 0);
+    assert_eq!(
+        diagnostic.primary().span().end().offset(),
+        SOURCE.trim_end().len()
+    );
+}
+
+#[test]
+fn generic_requirement_implementations_report_their_call_site_specialization_boundary() {
+    const SOURCE: &str = "interface Projector {\n\
+             func project<N: This>(this) -> This\n\
+         }\n\
+         implement<T: Type> Projector for T {\n\
+             func project<N: T>(this) -> T { return this }\n\
+         }\n\
+         func retain<T: Projector>(value: T) -> T { return value }\n\
+         func main() -> Int32 { return retain<Int32>(0) }\n";
+    let generic = lower(SOURCE);
+    let error = monomorphize_lir(&generic)
+        .expect_err("generic requirement dispatch needs call-site generic arguments");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("the generic requirement boundary should produce one focused diagnostic")
+    };
+
+    assert_eq!(
+        diagnostic.message(),
+        "native specialization cannot seal a generic protocol requirement implementation"
+    );
+    assert_eq!(
+        diagnostic.primary().message(),
+        "this selected implementation still requires call-site generic arguments"
+    );
+    assert_eq!(
+        diagnostic.primary().span().start().offset(),
+        SOURCE
+            .rfind("func project<N: T>")
+            .expect("the implementation method occurs in the fixture")
+            + "func ".len()
+    );
+}
+
+#[test]
+fn dumps_are_deterministic_across_independent_program_owners() {
+    const SOURCE: &str = "interface Unary { func apply(value: This) -> This }\n\
+         implement Unary for Int32 {\n\
+             func apply(value: Int32) -> Int32 { return value }\n\
+         }\n\
+         func inner<T: Unary>(value: T) -> T { return value }\n\
+         func identity<T>(value: T) -> T { return value }\n\
+         func call_inner(value: Int32) -> Int32 { return inner<Int32>(value) }\n\
+         func call_identity(value: Int32) -> Int32 { return identity<Int32>(value) }\n";
+
+    let first = monomorphize(SOURCE);
+    let second = monomorphize(SOURCE);
+
+    assert_eq!(dump_monomorphic_lir(&first), dump_monomorphic_lir(&second));
+}
+
+#[test]
+fn function_ids_from_independent_monomorphic_programs_never_alias() {
+    let first = monomorphize("func main() -> Int32 { return 0 }\n");
+    let second = monomorphize("func main() -> Int32 { return 0 }\n");
+    let first_id = first.functions()[0].id();
+    let second_id = second.functions()[0].id();
+
+    assert!(first.function(second_id).is_none());
+    assert!(second.function(first_id).is_none());
+}
+
+fn function_named<'program>(
+    program: &'program MonomorphicLIRProgram,
+    name: &str,
+) -> &'program MonomorphicLIRFunction {
+    let matching = program
+        .functions()
+        .iter()
+        .filter(|function| function.display_name() == name)
+        .collect::<Vec<_>>();
+    let [function] = matching.as_slice() else {
+        panic!("expected one monomorphic `{name}`, found {matching:#?}")
+    };
+    function
+}
+
+fn assert_runtime_type(type_: MonomorphicLIRType) {
+    match type_ {
+        MonomorphicLIRType::Int32 => {}
+    }
+}
+
+fn assert_callable_is_closed(program: &MonomorphicLIRProgram, callable: MonomorphicLIRCallable) {
+    match callable {
+        MonomorphicLIRCallable::Function(target) => {
+            program
+                .function(target)
+                .expect("sealed calls use program-owned function identities");
+        }
+        MonomorphicLIRCallable::KernelIntrinsic(intrinsic) => match intrinsic {
+            MonomorphicLIRKernelIntrinsic::WidenInt32ToInt => {}
+        },
+    }
+}
+
+fn monomorphize(text: &str) -> MonomorphicLIRProgram {
+    let generic = lower(text);
+    monomorphize_lir(&generic).unwrap_or_else(|error| {
+        panic!(
+            "the contract source should seal as monomorphic LIR: {:?}",
+            error.diagnostics()
+        )
+    })
+}
+
+fn lower(text: &str) -> GenericLIRProgram {
+    let module = parse_module(text);
+    let checked = lace_sema::check_module(&module)
+        .expect("the monomorphic-LIR contract source should pass semantic analysis");
+    lace_ir::lower_checked_program(&checked)
+        .expect("checked source should lower to generic LIR before monomorphization")
+}
+
+fn parse_module(text: &str) -> ModuleSyntax {
+    let mut sources = SourceManager::new();
+    let source_id = sources.add_source("monomorphic-lir-contract.lace", text);
+    let source = sources.source(source_id).expect("test source should exist");
+    let whole_file_span = source
+        .span(BytePosition::new(0), source.text().end_position())
+        .expect("the whole test source should form a valid span");
+    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
+    let chunks = lace_literate::chunk_code_block(&lexed);
+    let module_chunk = chunks
+        .module_chunk()
+        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
+    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("test source should parse")
+}

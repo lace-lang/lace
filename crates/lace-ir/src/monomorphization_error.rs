@@ -42,3 +42,48 @@ impl fmt::Display for MonomorphizationPlanningError {
 }
 
 impl Error for MonomorphizationPlanningError {}
+
+/// Failure to construct one complete sealed monomorphic LIR program.
+///
+/// Planning failures and final runtime-representation failures share the same
+/// diagnostic vocabulary, but this type names the whole atomic operation
+/// rather than implying that every error arose during graph discovery.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MonomorphizationError {
+    pub(crate) diagnostics: Vec<Diagnostic>,
+}
+
+impl MonomorphizationError {
+    /// Returns the source-anchored reasons no complete program was published.
+    pub fn diagnostics(&self) -> &[Diagnostic] {
+        &self.diagnostics
+    }
+}
+
+impl From<MonomorphizationPlanningError> for MonomorphizationError {
+    fn from(error: MonomorphizationPlanningError) -> Self {
+        Self {
+            diagnostics: error.diagnostics,
+        }
+    }
+}
+
+impl fmt::Display for MonomorphizationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.diagnostics.as_slice() {
+            [] => formatter.write_str("monomorphization failed"),
+            [diagnostic] => write!(
+                formatter,
+                "monomorphization failed: {}",
+                diagnostic.message()
+            ),
+            diagnostics => write!(
+                formatter,
+                "monomorphization failed with {} diagnostics",
+                diagnostics.len()
+            ),
+        }
+    }
+}
+
+impl Error for MonomorphizationError {}
