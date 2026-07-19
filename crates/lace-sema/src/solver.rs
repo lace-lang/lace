@@ -37,7 +37,8 @@ use lace_diagnostics::Diagnostic;
 use lace_source::Span;
 
 use crate::{
-    CheckedTypeTerm, CompileTimeTerm, TrueSubtypeRelation, TypeID, TypeStore, TypeStoreError,
+    CheckedTypeTerm, CompileTimeIntrinsic, CompileTimeTerm, TrueSubtypeRelation, TypeID, TypeStore,
+    TypeStoreError,
 };
 
 use self::solving::{BoundContradiction, ExistentialBounds};
@@ -121,15 +122,24 @@ enum SolverCompoundTerm {
         callee: SolverTermID,
         arguments: Box<[SolverTermID]>,
     },
+    /// A compiler-known operation with compile-time semantics.
+    ///
+    /// Intrinsics are named operations, not values in the term language.  A
+    /// dedicated case prevents shape inference from inventing a fictitious
+    /// first-class callee for an operation such as integer addition.
+    IntrinsicApplication {
+        intrinsic: CompileTimeIntrinsic,
+        arguments: Box<[SolverTermID]>,
+    },
 }
 
 impl SolverCompoundTerm {
     fn children(&self) -> impl Iterator<Item = SolverTermID> + '_ {
-        match self {
-            Self::Application { callee, arguments } => {
-                std::iter::once(*callee).chain(arguments.iter().copied())
-            }
-        }
+        let (callee, arguments) = match self {
+            Self::Application { callee, arguments } => (Some(*callee), arguments.as_ref()),
+            Self::IntrinsicApplication { arguments, .. } => (None, arguments.as_ref()),
+        };
+        callee.into_iter().chain(arguments.iter().copied())
     }
 }
 
@@ -175,10 +185,23 @@ enum InferenceIsland {
     Synthetic,
 }
 
+/// How one existential enters its owning scope's explicit context order.
+///
+/// Arena indexes remain append-only handles.  This separate placement record
+/// explains intentional non-append ordering to world transactions, including
+/// when an articulation introduced in a nested probe must later cross another
+/// parent boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExistentialPlacement {
+    ScopeEdge,
+    ArticulatedBefore { target: ExistentialVariableID },
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ExistentialVariable {
     scope: SolverScopeID,
     term: SolverTermID,
+    placement: ExistentialPlacement,
     declared_type: SolverTypeTerm,
     preference: SolutionPreference,
     origin: InferenceOrigin,
@@ -325,6 +348,37 @@ impl Solver {
         }))
     }
 
+    /// Allocates a typed compiler-known operation after validating its shape.
+    fn intrinsic_application(
+        &mut self,
+        intrinsic: CompileTimeIntrinsic,
+        arguments: impl IntoIterator<Item = SolverTermID>,
+        checked_type: SolverTypeTerm,
+    ) -> Result<SolverTermID, SolverError> {
+        let arguments = arguments.into_iter().collect::<Vec<_>>();
+        let expected = intrinsic.arity();
+        let actual = arguments.len();
+        if actual != expected {
+            return Err(SolverError::WrongIntrinsicArity {
+                intrinsic,
+                expected,
+                actual,
+            });
+        }
+        self.validate_type_term(checked_type)?;
+        for argument in &arguments {
+            self.validate_term(*argument)?;
+        }
+
+        Ok(self.allocate_term(SolverTerm {
+            kind: SolverTermKind::Compound(SolverCompoundTerm::IntrinsicApplication {
+                intrinsic,
+                arguments: arguments.into_boxed_slice(),
+            }),
+            checked_type,
+        }))
+    }
+
     /// Allocates poisoned solver knowledge without treating it as a solution.
     fn poisoned_term(&mut self, checked_type: SolverTypeTerm) -> Result<SolverTermID, SolverError> {
         self.validate_type_term(checked_type)?;
@@ -361,6 +415,7 @@ impl Solver {
         self.variables.push(ExistentialVariable {
             scope,
             term,
+            placement: ExistentialPlacement::ScopeEdge,
             declared_type,
             preference,
             origin,
@@ -374,6 +429,74 @@ impl Solver {
         self.scopes[scope.index].variables.push(variable);
         self.bump_revision();
 
+        Ok(variable)
+    }
+
+    /// Introduces a fresh variable immediately before an existing question.
+    ///
+    /// Allocation remains append-only, while the scope vector records the
+    /// ordered context used by visibility and solving.  Repeated calls before
+    /// one target therefore form a telescope in call order: introducing `U`
+    /// and then `V : U` yields `U, V, target` even though both fresh handles
+    /// have arena indexes greater than the target's.
+    fn introduce_articulation_before(
+        &mut self,
+        target: ExistentialVariableID,
+        declared_type: SolverTypeTerm,
+        preference: SolutionPreference,
+        origin: InferenceOrigin,
+    ) -> Result<ExistentialVariableID, SolverError> {
+        self.validate_variable(target)?;
+        self.validate_type_term(declared_type)?;
+        let target_record = self.variable(target)?;
+        if target_record.state != ExistentialState::Unsolved {
+            return Err(SolverError::VariableAlreadyResolved { variable: target });
+        }
+        let scope = target_record.scope;
+        self.validate_scope(scope)?;
+        if !self.scopes[scope.index].open || !self.active_scopes.contains(&scope) {
+            return Err(SolverError::ScopeNotActive { scope });
+        }
+        for referenced in self.type_term_references(declared_type)? {
+            if !self.variable_is_visible_to(referenced, target)? {
+                return Err(SolverError::InvisibleDeclaredTypeVariable { scope, referenced });
+            }
+        }
+
+        let position = self.scopes[scope.index]
+            .variables
+            .iter()
+            .position(|variable| *variable == target)
+            .ok_or(SolverError::VariableMissingFromScopeOrder {
+                variable: target,
+                scope,
+            })?;
+        let variable = ExistentialVariableID {
+            owner: self.owner,
+            index: self.variables.len(),
+        };
+        let term = SolverTermID {
+            owner: self.owner,
+            index: self.terms.len(),
+        };
+        self.variables.push(ExistentialVariable {
+            scope,
+            term,
+            placement: ExistentialPlacement::ArticulatedBefore { target },
+            declared_type,
+            preference,
+            origin,
+            bounds: ExistentialBounds::default(),
+            state: ExistentialState::Unsolved,
+        });
+        self.terms.push(SolverTerm {
+            kind: SolverTermKind::Existential(variable),
+            checked_type: declared_type,
+        });
+        self.scopes[scope.index]
+            .variables
+            .insert(position, variable);
+        self.bump_revision();
         Ok(variable)
     }
 
@@ -774,12 +897,321 @@ impl Solver {
         Ok(())
     }
 
+    /// Revalidates one declaration against its final position in the context.
+    fn validate_variable_declared_type_visibility(
+        &self,
+        variable: ExistentialVariableID,
+    ) -> Result<(), SolverError> {
+        let record = self.variable(variable)?;
+        self.validate_scope(record.scope)?;
+        for referenced in self.type_term_references(record.declared_type)? {
+            if !self.variable_is_visible_to(referenced, variable)? {
+                return Err(SolverError::InvisibleDeclaredTypeVariable {
+                    scope: record.scope,
+                    referenced,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Proves that every arena edge is safe before semantic recursion begins.
+    ///
+    /// Solver worlds are mutable implementation objects, and a transaction is
+    /// deliberately opaque rather than trusted.  Validation at that boundary
+    /// must therefore establish the graph invariants on which normalization,
+    /// prospective solving, and reference collection rely.  Keeping this pass
+    /// structural is important: it cannot itself follow existential answers or
+    /// ask a semantic oracle, so a malformed self-cycle is reported instead of
+    /// overflowing while trying to diagnose it.
+    fn validate_structure(&self) -> Result<(), SolverError> {
+        self.validate_scope_structure()?;
+
+        let mut term_states = vec![TermVisitState::Unvisited; self.terms.len()];
+        for index in 0..self.terms.len() {
+            self.validate_term_graph(
+                SolverTermID {
+                    owner: self.owner,
+                    index,
+                },
+                &mut term_states,
+            )?;
+        }
+
+        let mut memberships = vec![0usize; self.variables.len()];
+        for (scope_index, scope) in self.scopes.iter().enumerate() {
+            let scope_id = SolverScopeID {
+                owner: self.owner,
+                index: scope_index,
+            };
+            for variable in &scope.variables {
+                self.validate_variable(*variable)?;
+                let record = self.variable(*variable)?;
+                if record.scope != scope_id {
+                    return Err(SolverError::VariableMissingFromScopeOrder {
+                        variable: *variable,
+                        scope: record.scope,
+                    });
+                }
+                memberships[variable.index] = memberships[variable.index].checked_add(1).ok_or(
+                    SolverError::VariableMissingFromScopeOrder {
+                        variable: *variable,
+                        scope: scope_id,
+                    },
+                )?;
+            }
+        }
+        self.validate_scope_order_replay()?;
+
+        for (index, membership_count) in memberships.iter().copied().enumerate() {
+            let variable = ExistentialVariableID {
+                owner: self.owner,
+                index,
+            };
+            let record = self.variable(variable)?;
+            self.validate_scope(record.scope)?;
+            if membership_count != 1 {
+                return Err(SolverError::VariableMissingFromScopeOrder {
+                    variable,
+                    scope: record.scope,
+                });
+            }
+
+            let occurrence = self.term(record.term)?;
+            if occurrence.kind != SolverTermKind::Existential(variable)
+                || occurrence.checked_type != record.declared_type
+            {
+                return Err(SolverError::MalformedExistentialOccurrence {
+                    variable,
+                    term: record.term,
+                });
+            }
+            self.validate_variable_declared_type_visibility(variable)?;
+            self.validate_placement(variable)?;
+            self.validate_variable_edges(variable)?;
+        }
+
+        // A variable owns exactly one occurrence.  Checking the reverse edge
+        // catches a duplicate occurrence that is not named by `variable.term`.
+        for (index, term) in self.terms.iter().enumerate() {
+            if let SolverTermKind::Existential(variable) = term.kind {
+                self.validate_variable(variable)?;
+                let term_id = SolverTermID {
+                    owner: self.owner,
+                    index,
+                };
+                if self.variable(variable)?.term != term_id {
+                    return Err(SolverError::MalformedExistentialOccurrence {
+                        variable,
+                        term: term_id,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reconstructs context order solely from persistent placement metadata.
+    ///
+    /// This is stronger than proving that an articulation is somewhere to an
+    /// anchor's left. The allocation-time log must explain the exact immediate
+    /// insertion, including in closed candidate-local scopes that will be
+    /// compacted away rather than exported.
+    fn validate_scope_order_replay(&self) -> Result<(), SolverError> {
+        let mut replayed = vec![Vec::new(); self.scopes.len()];
+        for index in 0..self.variables.len() {
+            let variable = ExistentialVariableID {
+                owner: self.owner,
+                index,
+            };
+            let record = self.variable(variable)?;
+            self.validate_scope(record.scope)?;
+            let order = &mut replayed[record.scope.index];
+            match record.placement {
+                ExistentialPlacement::ScopeEdge => order.push(variable),
+                ExistentialPlacement::ArticulatedBefore { target } => {
+                    self.validate_variable(target)?;
+                    if self.variable(target)?.scope != record.scope {
+                        return Err(SolverError::InvalidExistentialPlacement { variable, target });
+                    }
+                    let position = order
+                        .iter()
+                        .position(|candidate| *candidate == target)
+                        .ok_or(SolverError::InvalidExistentialPlacement { variable, target })?;
+                    order.insert(position, variable);
+                }
+            }
+        }
+        for (index, replayed) in replayed.into_iter().enumerate() {
+            if self.scopes[index].variables != replayed {
+                return Err(SolverError::MalformedScopeOrder {
+                    scope: SolverScopeID {
+                        owner: self.owner,
+                        index,
+                    },
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_scope_structure(&self) -> Result<(), SolverError> {
+        for (index, scope) in self.scopes.iter().enumerate() {
+            if let Some(parent) = scope.parent {
+                self.validate_scope(parent)?;
+                let mut cursor = Some(parent);
+                let mut remaining = self.scopes.len();
+                while let Some(ancestor) = cursor {
+                    self.validate_scope(ancestor)?;
+                    if ancestor.index == index || remaining == 0 {
+                        return Err(SolverError::CyclicSolverScope {
+                            scope: SolverScopeID {
+                                owner: self.owner,
+                                index,
+                            },
+                        });
+                    }
+                    remaining -= 1;
+                    cursor = self.scopes[ancestor.index].parent;
+                }
+            }
+        }
+
+        for (position, scope) in self.active_scopes.iter().copied().enumerate() {
+            self.validate_scope(scope)?;
+            if !self.scopes[scope.index].open {
+                return Err(SolverError::ScopeNotActive { scope });
+            }
+            let expected_parent = position
+                .checked_sub(1)
+                .map(|parent| self.active_scopes[parent]);
+            if self.scopes[scope.index].parent != expected_parent {
+                return Err(SolverError::MalformedActiveScopeStack { scope });
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_term_graph(
+        &self,
+        term: SolverTermID,
+        states: &mut [TermVisitState],
+    ) -> Result<(), SolverError> {
+        self.validate_term(term)?;
+        match states[term.index] {
+            TermVisitState::Visited => return Ok(()),
+            TermVisitState::Visiting => return Err(SolverError::CyclicSolverTerm { term }),
+            TermVisitState::Unvisited => states[term.index] = TermVisitState::Visiting,
+        }
+
+        let data = self.term(term)?;
+        self.validate_type_term_graph(data.checked_type, states)?;
+        match &data.kind {
+            SolverTermKind::Ground(_) | SolverTermKind::Poisoned => {}
+            SolverTermKind::Existential(variable) => self.validate_variable(*variable)?,
+            SolverTermKind::Compound(compound) => {
+                if let SolverCompoundTerm::IntrinsicApplication {
+                    intrinsic,
+                    arguments,
+                } = compound
+                {
+                    let expected = intrinsic.arity();
+                    let actual = arguments.len();
+                    if actual != expected {
+                        return Err(SolverError::WrongIntrinsicArity {
+                            intrinsic: *intrinsic,
+                            expected,
+                            actual,
+                        });
+                    }
+                }
+                for child in compound.children() {
+                    self.validate_term_graph(child, states)?;
+                }
+            }
+        }
+        states[term.index] = TermVisitState::Visited;
+        Ok(())
+    }
+
+    fn validate_type_term_graph(
+        &self,
+        type_term: SolverTypeTerm,
+        states: &mut [TermVisitState],
+    ) -> Result<(), SolverError> {
+        match type_term {
+            SolverTypeTerm::Ground(_) | SolverTypeTerm::Poisoned => {
+                self.validate_type_term(type_term)
+            }
+            SolverTypeTerm::Existential(variable) => self.validate_variable(variable),
+            SolverTypeTerm::Compound(term) => self.validate_term_graph(term, states),
+        }
+    }
+
+    fn validate_placement(&self, variable: ExistentialVariableID) -> Result<(), SolverError> {
+        let record = self.variable(variable)?;
+        let ExistentialPlacement::ArticulatedBefore { target } = record.placement else {
+            return Ok(());
+        };
+        self.validate_variable(target)?;
+        if self.variable(target)?.scope != record.scope
+            || !self.variable_is_visible_to(variable, target)?
+        {
+            return Err(SolverError::InvalidExistentialPlacement { variable, target });
+        }
+        Ok(())
+    }
+
+    fn validate_variable_edges(&self, variable: ExistentialVariableID) -> Result<(), SolverError> {
+        let record = self.variable(variable)?;
+        for goal in &record.bounds.conformances {
+            if goal.subject != variable {
+                return Err(SolverError::ConformanceSubjectMismatch {
+                    variable,
+                    subject: goal.subject,
+                });
+            }
+        }
+        for endpoint in record
+            .bounds
+            .value_equalities
+            .iter()
+            .chain(&record.bounds.type_identities)
+            .chain(&record.bounds.true_subtyping.lower)
+            .chain(&record.bounds.true_subtyping.upper)
+            .chain(&record.bounds.convertibility.lower)
+            .chain(&record.bounds.convertibility.upper)
+            .map(|bound| bound.endpoint)
+            .chain(record.bounds.conformances.iter().map(|goal| goal.protocol))
+            .chain(match record.state {
+                ExistentialState::Solved(solution) => Some(solution),
+                ExistentialState::Unsolved | ExistentialState::Poisoned => None,
+            })
+        {
+            let references = self.term_references(endpoint)?;
+            if references.contains(&variable) {
+                return Err(SolverError::OccursCheck { variable });
+            }
+            for referenced in references {
+                if !self.variable_is_visible_to(referenced, variable)? {
+                    return Err(SolverError::InvisibleVariable {
+                        variable,
+                        referenced,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn variable_is_visible_at_scope_edge(
         &self,
         referenced: ExistentialVariableID,
         target_scope: SolverScopeID,
     ) -> Result<bool, SolverError> {
         let referenced_scope = self.variable(referenced)?.scope;
+        self.validate_scope(referenced_scope)?;
+        self.validate_scope(target_scope)?;
         if referenced_scope == target_scope {
             return Ok(self.scopes[target_scope.index]
                 .variables
@@ -795,16 +1227,24 @@ impl Solver {
     ) -> Result<bool, SolverError> {
         let referenced_scope = self.variable(referenced)?.scope;
         let target_scope = self.variable(target)?.scope;
+        self.validate_scope(referenced_scope)?;
+        self.validate_scope(target_scope)?;
         if referenced_scope == target_scope {
             let order = &self.scopes[target_scope.index].variables;
             let referenced_position = order
                 .iter()
                 .position(|candidate| *candidate == referenced)
-                .expect("a variable must occur in its owning scope order");
+                .ok_or(SolverError::VariableMissingFromScopeOrder {
+                    variable: referenced,
+                    scope: referenced_scope,
+                })?;
             let target_position = order
                 .iter()
                 .position(|candidate| *candidate == target)
-                .expect("a variable must occur in its owning scope order");
+                .ok_or(SolverError::VariableMissingFromScopeOrder {
+                    variable: target,
+                    scope: target_scope,
+                })?;
             return Ok(referenced_position < target_position);
         }
         self.scope_is_ancestor(referenced_scope, target_scope)
@@ -884,6 +1324,13 @@ impl Solver {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TermVisitState {
+    Unvisited,
+    Visiting,
+    Visited,
+}
+
 /// One unresolved variable reported in explicit context order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct UnsolvedExistential {
@@ -946,6 +1393,39 @@ pub(super) enum SolverError {
         scope: SolverScopeID,
         referenced: ExistentialVariableID,
     },
+    VariableMissingFromScopeOrder {
+        variable: ExistentialVariableID,
+        scope: SolverScopeID,
+    },
+    WrongIntrinsicArity {
+        intrinsic: CompileTimeIntrinsic,
+        expected: usize,
+        actual: usize,
+    },
+    CyclicSolverTerm {
+        term: SolverTermID,
+    },
+    CyclicSolverScope {
+        scope: SolverScopeID,
+    },
+    MalformedActiveScopeStack {
+        scope: SolverScopeID,
+    },
+    MalformedScopeOrder {
+        scope: SolverScopeID,
+    },
+    MalformedExistentialOccurrence {
+        variable: ExistentialVariableID,
+        term: SolverTermID,
+    },
+    InvalidExistentialPlacement {
+        variable: ExistentialVariableID,
+        target: ExistentialVariableID,
+    },
+    ConformanceSubjectMismatch {
+        variable: ExistentialVariableID,
+        subject: ExistentialVariableID,
+    },
     OccursCheck {
         variable: ExistentialVariableID,
     },
@@ -957,6 +1437,9 @@ pub(super) enum SolverError {
         variable: ExistentialVariableID,
         expected: Box<SolverTypeTerm>,
         actual: Box<SolverTypeTerm>,
+    },
+    ResolvedVariableViolatesConstraints {
+        variable: ExistentialVariableID,
     },
     VariableAlreadyResolved {
         variable: ExistentialVariableID,
@@ -1048,6 +1531,32 @@ impl fmt::Display for SolverError {
             Self::InvisibleDeclaredTypeVariable { .. } => {
                 formatter.write_str("declared type references an invisible existential")
             }
+            Self::VariableMissingFromScopeOrder { .. } => {
+                formatter.write_str("existential is missing from its owning scope order")
+            }
+            Self::WrongIntrinsicArity { .. } => {
+                formatter.write_str("solver intrinsic application has the wrong arity")
+            }
+            Self::CyclicSolverTerm { .. } => {
+                formatter.write_str("solver term graph contains a cycle")
+            }
+            Self::CyclicSolverScope { .. } => {
+                formatter.write_str("solver scope graph contains a cycle")
+            }
+            Self::MalformedActiveScopeStack { .. } => {
+                formatter.write_str("active solver scopes do not form a nesting stack")
+            }
+            Self::MalformedScopeOrder { .. } => {
+                formatter.write_str("solver scope order does not match variable placement")
+            }
+            Self::MalformedExistentialOccurrence { .. } => {
+                formatter.write_str("existential declaration and occurrence term are inconsistent")
+            }
+            Self::InvalidExistentialPlacement { .. } => {
+                formatter.write_str("existential articulation placement is inconsistent")
+            }
+            Self::ConformanceSubjectMismatch { .. } => formatter
+                .write_str("conformance goal subject does not match its owning existential"),
             Self::OccursCheck { .. } => {
                 formatter.write_str("an existential solution contains the variable itself")
             }
@@ -1055,6 +1564,9 @@ impl fmt::Display for SolverError {
                 .write_str("an existential solution references a variable outside its visibility"),
             Self::SolutionTypeMismatch { .. } => {
                 formatter.write_str("existential solution has the wrong solver type")
+            }
+            Self::ResolvedVariableViolatesConstraints { .. } => {
+                formatter.write_str("resolved existential violates its retained constraints")
             }
             Self::VariableAlreadyResolved { .. } => {
                 formatter.write_str("existential variable is already resolved")
@@ -1125,7 +1637,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        DeclContentID, DeclRef, SemanticProgramID, SubstitutionEnvironmentID, UniverseLevel,
+        CompileTimeIntrinsic, DeclContentID, DeclRef, SemanticProgramID, SubstitutionEnvironmentID,
+        UniverseLevel,
     };
 
     fn type_store() -> TypeStore {
@@ -1285,6 +1798,177 @@ mod tests {
         solver
             .close_scope(&types, scope)
             .expect("all variables are resolved");
+    }
+
+    #[test]
+    fn articulation_uses_context_order_and_accepts_a_dependent_telescope() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let scope = solver
+            .open_scope(&types, InferenceIsland::Synthetic)
+            .expect("the inference island opens");
+        let classifier = solver
+            .ground_type(&types, types.type_classifier())
+            .expect("Type is owned");
+        let target = solver
+            .introduce_existential(classifier, SolutionPreference::Least, synthetic_origin())
+            .expect("the target is well formed");
+        let later = solver
+            .introduce_existential(classifier, SolutionPreference::Least, synthetic_origin())
+            .expect("the later variable is well formed");
+
+        let first = solver
+            .introduce_articulation_before(
+                target,
+                classifier,
+                SolutionPreference::Least,
+                synthetic_origin(),
+            )
+            .expect("U : Type is inserted before the target");
+        let first_type = solver
+            .project_type_term(&types, solver.existential_term(first).unwrap())
+            .expect("U is type-valued");
+        let second = solver
+            .introduce_articulation_before(
+                target,
+                first_type,
+                SolutionPreference::Least,
+                synthetic_origin(),
+            )
+            .expect("V : U observes the preceding articulation variable");
+
+        assert!(first.index > later.index);
+        assert!(second.index > first.index);
+        assert_eq!(
+            solver.scopes[scope.index].variables,
+            vec![first, second, target, later]
+        );
+        assert_eq!(
+            solver.variable(second).unwrap().declared_type,
+            SolverTypeTerm::Existential(first)
+        );
+
+        let later_type = solver
+            .project_type_term(&types, solver.existential_term(later).unwrap())
+            .expect("the later variable is type-valued");
+        let baseline_revision = solver.revision();
+        let baseline_terms = solver.terms.len();
+        let baseline_variables = solver.variables.len();
+        let baseline_order = solver.scopes[scope.index].variables.clone();
+        assert_eq!(
+            solver.introduce_articulation_before(
+                target,
+                later_type,
+                SolutionPreference::Least,
+                synthetic_origin(),
+            ),
+            Err(SolverError::InvisibleDeclaredTypeVariable {
+                scope,
+                referenced: later,
+            })
+        );
+        assert_eq!(solver.revision(), baseline_revision);
+        assert_eq!(solver.terms.len(), baseline_terms);
+        assert_eq!(solver.variables.len(), baseline_variables);
+        assert_eq!(solver.scopes[scope.index].variables, baseline_order);
+
+        let Err(SolverError::UnsolvedExistentials { unresolved, .. }) =
+            solver.close_scope(&types, scope)
+        else {
+            panic!("scope exit reports unresolved variables in logical context order");
+        };
+        assert_eq!(
+            unresolved
+                .iter()
+                .map(|entry| entry.variable)
+                .collect::<Vec<_>>(),
+            vec![first, second, target, later]
+        );
+
+        for variable in [first, second, target, later] {
+            solver.poison(variable).unwrap();
+        }
+        solver.close_scope(&types, scope).unwrap();
+    }
+
+    #[test]
+    fn solver_intrinsic_application_is_typed_and_checks_arity_atomically() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let scope = solver
+            .open_scope(&types, InferenceIsland::Synthetic)
+            .unwrap();
+        let int32_type = solver.ground_type(&types, types.int32()).unwrap();
+        let operand = solver
+            .introduce_existential(int32_type, SolutionPreference::Least, synthetic_origin())
+            .unwrap();
+        let operand_term = solver.existential_term(operand).unwrap();
+        let one = solver
+            .ground_term(
+                &types,
+                CompileTimeTerm::Concrete(types.int32_value(1)),
+                types.int32(),
+            )
+            .unwrap();
+        let sum = solver
+            .intrinsic_application(
+                CompileTimeIntrinsic::IntegerAdd,
+                [operand_term, one],
+                int32_type,
+            )
+            .expect("integer addition has two owned operands");
+
+        assert_eq!(solver.checked_type(sum).unwrap(), int32_type);
+        assert!(matches!(
+            &solver.term(sum).unwrap().kind,
+            SolverTermKind::Compound(SolverCompoundTerm::IntrinsicApplication {
+                intrinsic: CompileTimeIntrinsic::IntegerAdd,
+                arguments,
+            }) if arguments.as_ref() == [operand_term, one]
+        ));
+
+        let baseline_revision = solver.revision();
+        let baseline_terms = solver.terms.len();
+        assert_eq!(
+            solver.intrinsic_application(
+                CompileTimeIntrinsic::IntegerAdd,
+                [operand_term],
+                int32_type,
+            ),
+            Err(SolverError::WrongIntrinsicArity {
+                intrinsic: CompileTimeIntrinsic::IntegerAdd,
+                expected: 2,
+                actual: 1,
+            })
+        );
+        assert_eq!(solver.revision(), baseline_revision);
+        assert_eq!(solver.terms.len(), baseline_terms);
+
+        let mut foreign = Solver::new(&types);
+        let foreign_scope = foreign
+            .open_scope(&types, InferenceIsland::Synthetic)
+            .unwrap();
+        let foreign_operand = foreign
+            .ground_term(
+                &types,
+                CompileTimeTerm::Concrete(types.int32_value(2)),
+                types.int32(),
+            )
+            .unwrap();
+        assert!(matches!(
+            solver.intrinsic_application(
+                CompileTimeIntrinsic::IntegerAdd,
+                [operand_term, foreign_operand],
+                int32_type,
+            ),
+            Err(SolverError::ForeignSolverTerm { .. })
+        ));
+        assert_eq!(solver.revision(), baseline_revision);
+        assert_eq!(solver.terms.len(), baseline_terms);
+        foreign.close_scope(&types, foreign_scope).unwrap();
+
+        solver.poison(operand).unwrap();
+        solver.close_scope(&types, scope).unwrap();
     }
 
     #[test]

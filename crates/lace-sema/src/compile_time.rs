@@ -95,7 +95,7 @@ pub enum CompileTimeIntrinsic {
 }
 
 impl CompileTimeIntrinsic {
-    fn arity(self) -> usize {
+    pub(crate) fn arity(self) -> usize {
         match self {
             Self::IntegerAdd => 2,
         }

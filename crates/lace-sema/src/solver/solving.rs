@@ -472,6 +472,11 @@ impl Solver {
         active_inherited_scopes: &[SolverScopeID],
         inherited_variable_count: usize,
     ) -> Result<(), SolverError> {
+        // No semantic oracle below is allowed to discover malformed graph
+        // structure by recursively traversing it. In particular, a forged
+        // solved self-cycle must report an occurs check rather than recurse in
+        // `prospective_checked_type` or ground normalization.
+        self.validate_structure()?;
         let mut prospective = ProspectiveState::new(self);
         for scope in active_inherited_scopes {
             let variables = prospective.scope(*scope)?.variables.clone();
@@ -489,17 +494,24 @@ impl Solver {
             }
         }
 
-        for index in inherited_variable_count..self.variables.len() {
+        for index in 0..self.variables.len() {
             let variable = ExistentialVariableID {
                 owner: self.owner,
                 index,
             };
-            if let ExistentialState::Solved(solution) = prospective.variable(variable)?.state {
-                if self.ground_term_knowledge(types, solution, &prospective)?
-                    == GroundTermKnowledge::Poisoned
-                {
-                    return Err(SolverError::PoisonedChildVariable { variable });
-                }
+            let Some(PlannedResolution::Solved(solution)) = prospective.resolution(variable) else {
+                continue;
+            };
+            let check = self.check_candidate(types, variable, solution, &prospective)?;
+            if check.outcome == GroundOracleOutcome::Refuted {
+                return Err(SolverError::ResolvedVariableViolatesConstraints { variable });
+            }
+            if index >= inherited_variable_count
+                && (check.outcome == GroundOracleOutcome::Poisoned
+                    || self.ground_term_knowledge(types, solution, &prospective)?
+                        == GroundTermKnowledge::Poisoned)
+            {
+                return Err(SolverError::PoisonedChildVariable { variable });
             }
         }
         Ok(())
@@ -1150,7 +1162,12 @@ impl Solver {
             );
         }
         for goal in &record.bounds.conformances {
-            debug_assert_eq!(goal.subject, variable);
+            if goal.subject != variable {
+                return Err(SolverError::ConformanceSubjectMismatch {
+                    variable,
+                    subject: goal.subject,
+                });
+            }
             let _protocol = prospective.term(goal.protocol)?;
             // later implementation supplies the conformance oracle. Until then, retaining
             // the proposition blocks a guess but does not hide a contradiction
