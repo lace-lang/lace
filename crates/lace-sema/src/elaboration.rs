@@ -20,9 +20,10 @@ use lace_source::Span;
 use lace_syntax::ExpressionSyntax;
 
 use super::{
+    solver::{RelationEnforcement, TypeConvertibilityEvidence},
     BuiltinType, CheckedTypeTerm, FunctionBodyEnvironment, HIRCoercionExpression,
     HIRErrorExpression, HIRExpression, HIRIntegerLiteralExpression, SemanticChecker,
-    TypeConvertibilityClassification, TypeConvertibilityWitness,
+    TypeConvertibilityWitness,
 };
 
 /// The result of bottom-up expression checking before context is imposed.
@@ -243,10 +244,11 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     /// Applies contextual type convertibility to one complete checked operand.
     ///
-    /// Classification is a pure observation of current type knowledge. A
-    /// successful classification becomes explicit HIR evidence; unrelated
+    /// Ground enforcement is a pure observation of current type knowledge. A
+    /// durable proof becomes explicit HIR evidence; refuted or indeterminate
     /// types produce the source mismatch; poison retains recovery without
-    /// duplicating the diagnostic that introduced it.
+    /// duplicating the diagnostic that introduced it. Deferred evidence cannot
+    /// enter HIR and is reserved for later inference-island integration.
     fn coerce_checked_expression(
         &mut self,
         expression: HIRExpression,
@@ -257,16 +259,19 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
 
         let source_type = expression.checked_type();
-        let classification = self
-            .types
-            .classify_type_convertibility(source_type, expected_type)
+        let enforcement = self
+            .solver
+            .enforce_checked_type_convertibility(&self.types, source_type, expected_type)
             .expect("checked coercion endpoints must belong to this semantic program");
 
-        match classification {
-            TypeConvertibilityClassification::Convertible(witness) => {
+        match enforcement {
+            RelationEnforcement::Proven(TypeConvertibilityEvidence::Ground(witness)) => {
                 apply_type_convertibility_witness(expression, witness)
             }
-            TypeConvertibilityClassification::Unrelated => {
+            RelationEnforcement::Proven(TypeConvertibilityEvidence::Reflexive) => {
+                unreachable!("checked ground convertibility must produce durable evidence")
+            }
+            RelationEnforcement::Refuted | RelationEnforcement::Indeterminate => {
                 self.emit_diagnostic(Diagnostic::new(
                     Severity::Error,
                     format!(
@@ -279,8 +284,11 @@ impl<'syntax> SemanticChecker<'syntax> {
 
                 HIRExpression::Error(HIRErrorExpression::new(expression.span(), expected_type))
             }
-            TypeConvertibilityClassification::Poisoned => {
+            RelationEnforcement::Poisoned => {
                 HIRExpression::Error(HIRErrorExpression::new(expression.span(), expected_type))
+            }
+            RelationEnforcement::Deferred(_) => {
+                unreachable!("checked ground coercion cannot defer a solver obligation")
             }
         }
     }
@@ -354,7 +362,10 @@ mod tests {
     use lace_source::{BytePosition, SourceManager};
 
     use super::*;
-    use crate::{check_module, CheckedProgram, HIRDeclaration, HIRStatement, UniverseLevel};
+    use crate::{
+        check_module, CheckedProgram, HIRDeclaration, HIRStatement,
+        TypeConvertibilityClassification, UniverseLevel,
+    };
 
     fn test_span(text: &str) -> Span {
         let mut sources = SourceManager::new();

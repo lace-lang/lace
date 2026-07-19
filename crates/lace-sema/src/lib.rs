@@ -1048,6 +1048,7 @@ impl CallableSignature {
 
 struct SemanticChecker<'syntax> {
     types: TypeStore,
+    solver: solver::Solver,
     declarations: DeclarationIndex,
     semantic_database: SemanticDatabase,
     compile_time_terms: CompileTimeTermStore,
@@ -1075,10 +1076,12 @@ impl<'syntax> SemanticChecker<'syntax> {
     ) -> Self {
         let program = SemanticProgramID::fresh();
         let types = TypeStore::new(program);
+        let solver = solver::Solver::new(&types);
         let declarations = DeclarationIndex::new(program, &types);
 
         Self {
             types,
+            solver,
             declarations,
             semantic_database: SemanticDatabase::new(),
             compile_time_terms: CompileTimeTermStore::new(),

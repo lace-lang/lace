@@ -145,7 +145,7 @@ enum GroundOracleOutcome {
 
 /// Durable term knowledge available without normalization or solver identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum GroundTermKnowledge {
+pub(super) enum GroundTermKnowledge {
     Known(CompileTimeTerm),
     Poisoned,
     Indeterminate,
@@ -153,7 +153,7 @@ enum GroundTermKnowledge {
 
 /// Type-valued knowledge available to the ground relation classifiers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum GroundTypeKnowledge {
+pub(super) enum GroundTypeKnowledge {
     Known(CheckedTypeTerm),
     NotTypeValued,
     Poisoned,
@@ -286,6 +286,33 @@ impl<View: SolverStateView + ?Sized> SolverStateView for ProspectiveState<'_, Vi
 }
 
 impl Solver {
+    /// Returns current durable or recovery knowledge for one solver term.
+    pub(super) fn current_ground_term_knowledge(
+        &self,
+        types: &TypeStore,
+        term: SolverTermID,
+    ) -> Result<GroundTermKnowledge, SolverError> {
+        self.ground_term_knowledge(types, term, self)
+    }
+
+    /// Returns current type-valued knowledge for one solver term.
+    pub(super) fn current_ground_type_value_knowledge(
+        &self,
+        types: &TypeStore,
+        term: SolverTermID,
+    ) -> Result<GroundTypeKnowledge, SolverError> {
+        self.ground_type_value_knowledge(types, term, self)
+    }
+
+    /// Returns current ground knowledge about a term's checked classifier.
+    pub(super) fn current_ground_type_term_knowledge(
+        &self,
+        types: &TypeStore,
+        type_term: SolverTypeTerm,
+    ) -> Result<GroundTypeKnowledge, SolverError> {
+        self.ground_type_term_knowledge(types, type_term, self)
+    }
+
     pub(super) fn require_value_equality(
         &mut self,
         types: &TypeStore,

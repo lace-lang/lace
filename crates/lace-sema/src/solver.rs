@@ -22,9 +22,10 @@
 
 #![allow(
     dead_code,
-    reason = "the relevant implementation steps establish the solver kernel before later implementation integrates it into elaboration"
+    reason = "the relation kernel is integrated for ground coercion while later implementation still owns inference-island threading"
 )]
 
+mod relations;
 mod solving;
 mod world;
 
@@ -41,6 +42,8 @@ use crate::{
 
 use self::solving::{BoundContradiction, ExistentialBounds};
 
+pub(super) use self::relations::{RelationEnforcement, TypeConvertibilityEvidence};
+
 static NEXT_SOLVER_OWNER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Identifies one root or speculative solver world within the compiler process.
@@ -55,7 +58,7 @@ impl SolverOwnerID {
 
 /// Identifies one solver-local term.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-struct SolverTermID {
+pub(super) struct SolverTermID {
     owner: SolverOwnerID,
     index: usize,
 }
@@ -149,7 +152,7 @@ enum InferenceRole {
 
 /// Durable source context for a solver-local question.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct InferenceOrigin {
+pub(super) struct InferenceOrigin {
     role: InferenceRole,
     span: Option<Span>,
 }
@@ -200,7 +203,7 @@ struct SolverScope {
 
 /// Mutable owner of all ephemeral inference state for one checking request.
 #[derive(Clone, Debug)]
-struct Solver {
+pub(super) struct Solver {
     owner: SolverOwnerID,
     semantic_owner: TypeID,
     revision: u64,
@@ -213,7 +216,7 @@ struct Solver {
 
 impl Solver {
     /// Creates an inference owner tied to one program-owned semantic model.
-    fn new(types: &TypeStore) -> Self {
+    pub(super) fn new(types: &TypeStore) -> Self {
         Self {
             owner: SolverOwnerID::fresh(),
             semantic_owner: types.type_classifier().type_id(),
@@ -224,6 +227,11 @@ impl Solver {
             active_scopes: Vec::new(),
             diagnostics: Vec::new(),
         }
+    }
+
+    /// Returns the current mutation revision of this inference owner.
+    pub(super) fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Opens a scope nested beneath the current active scope.
@@ -894,8 +902,12 @@ enum UnsolvedExistentialReason {
 }
 
 /// Structured failure at a solver ownership or scope boundary.
+#[allow(
+    private_interfaces,
+    reason = "crate-visible solver errors retain solver-private structured context"
+)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum SolverError {
+pub(super) enum SolverError {
     ForeignSemanticProgram,
     ForeignGroundType,
     ForeignGroundTerm,
