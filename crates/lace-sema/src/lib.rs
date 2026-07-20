@@ -131,12 +131,12 @@ use std::fmt::{self, Write};
 use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_source::Span;
 use lace_syntax::{
-    AliasDeclarationSyntax, BindingStatementSyntax, BlockSyntax, CallExpressionSyntax,
-    DeclarationSyntax, ExpressionStatementSyntax, ExpressionSyntax, FunctionDeclarationSyntax,
-    FunctionRequirementSyntax, FunctionSignatureSyntax, GenericApplicationExpressionSyntax,
-    GenericParameterSyntax, IdentifierExpressionSyntax, IfStatementSyntax,
-    ImplementationDeclarationSyntax, InfixOperatorSequenceExpressionSyntax,
-    InterfaceDeclarationSyntax, InterfaceRequirementSyntax, ModuleSyntax,
+    AliasDeclarationSyntax, BindingStatementSyntax, BlockSyntax, CallArgumentSyntax,
+    CallExpressionSyntax, DeclarationSyntax, ExpressionStatementSyntax, ExpressionSyntax,
+    FunctionDeclarationSyntax, FunctionRequirementSyntax, FunctionSignatureSyntax,
+    GenericApplicationExpressionSyntax, GenericParameterSyntax, IdentifierExpressionSyntax,
+    IfStatementSyntax, ImplementationDeclarationSyntax, InfixOperatorSequenceExpressionSyntax,
+    InterfaceDeclarationSyntax, InterfaceRequirementSyntax, ModuleSyntax, ParameterSyntax,
     ParsedDeclarationScrapReference, ParsedStatementScrapReference, ReturnStatementSyntax,
     ScrapReferenceStatementSyntax, ScrapReferenceSyntax, SimpleBindingPatternAtomSyntax,
     SomeExpressionSyntax, StatementSequenceSyntax, StatementSyntax, WhereClauseSyntax,
@@ -4073,7 +4073,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 IndexedOpaqueParameterSource {
                     parameter_ordinal,
                     parameter_name: indexed.syntax.parameters().parameters()[parameter_ordinal]
-                        .name()
+                        .internal_name()
                         .text(),
                     syntax,
                     binding,
@@ -4728,6 +4728,28 @@ impl<'syntax> SemanticChecker<'syntax> {
         contextual_this_type: Option<CheckedTypeTerm>,
         opaque_parameter_types: &[Option<CheckedTypeTerm>],
     ) -> CallableSignature {
+        // Source syntax lands before canonical callable identity. This checker
+        // does not represent an external label in that identity, so reject the
+        // first preserved label instead of accidentally erasing it.
+        //
+        let unsupported_external_label = signature
+            .parameters()
+            .parameters()
+            .iter()
+            .find_map(ParameterSyntax::external_label);
+        if let Some(label) = unsupported_external_label {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "external argument labels are not checked yet",
+                    Label::new(
+                        label.span(),
+                        "the parser preserves this label, but callable signature semantics are not available yet",
+                    ),
+                ),
+            );
+        }
         let parameter_types = signature
             .parameters()
             .parameters()
@@ -4767,7 +4789,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                         generic_parameters,
                     );
                 }
-                if parameter.name().text() == "this" {
+                if parameter.internal_name().text() == "this" {
                     if let Some(contextual_this_type) = contextual_this_type {
                         return contextual_this_type;
                     }
@@ -4783,7 +4805,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                         ),
                     );
                 } else {
-                    let name = parameter.name().text();
+                    let name = parameter.internal_name().text();
                     self.emit_inference_diagnostic(
                         inference_root,
                         Diagnostic::new(
@@ -4843,7 +4865,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         // A module-level generic owns its trailing constraints in the outer
         // `GenericSignature`; callable checking therefore has no independent
         // constraint payload to elaborate here.
-        let poisoned = false;
+        let poisoned = unsupported_external_label.is_some();
 
         CallableSignature {
             parameter_types,
@@ -5417,11 +5439,13 @@ impl<'syntax> SemanticChecker<'syntax> {
             return None;
         }
 
-        // A poisoned signature cannot contribute HIR to a successful program,
+        // An invalid signature cannot contribute HIR to a successful program,
         // but its body may contain independent errors that remain useful to the
-        // author.  Check the body under the error type to preserve those
-        // diagnostics, then withhold the function fact regardless of whether
-        // the body itself recovered cleanly.
+        // author. Preserve every surviving parameter and result type during
+        // body checking; an individually invalid type is already represented by
+        // the error type. Withhold the function fact afterward regardless of
+        // whether the body itself recovered cleanly.
+        //
         let function = self.check_function_hir(
             inference_root,
             indexed,
@@ -5479,8 +5503,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                 HIRParameter {
                     declaration: DeclRef::new(parameter_content, declaration.substitutions()),
                     span: parameter.span(),
-                    name: parameter.name().text().to_owned(),
-                    name_span: parameter.name().span(),
+                    name: parameter.internal_name().text().to_owned(),
+                    name_span: parameter.internal_name().span(),
                     checked_type,
                 }
             })
@@ -5527,9 +5551,10 @@ impl<'syntax> SemanticChecker<'syntax> {
             return None;
         }
 
-        // A poisoned signature has already emitted its defining diagnostic.
+        // An invalid result type has already emitted its defining diagnostic.
         // The body was still checked above for independent failures, but no
         // completion judgment can be meaningful without a valid result type.
+        //
         if signature.return_type.contains_error() {
             return None;
         }
@@ -5596,7 +5621,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let mut found_duplicate = false;
 
         for parameter in function.parameters().parameters() {
-            let name = parameter.name().text();
+            let name = parameter.internal_name().text();
             if let Some(first_span) = first_bindings.get(name) {
                 found_duplicate = true;
                 self.emit_inference_diagnostic(
@@ -5604,12 +5629,12 @@ impl<'syntax> SemanticChecker<'syntax> {
                     Diagnostic::new(
                         Severity::Error,
                         format!("duplicate function parameter `{name}`"),
-                        Label::new(parameter.name().span(), "this name is repeated"),
+                        Label::new(parameter.internal_name().span(), "this name is repeated"),
                     )
                     .with_secondary_label(Label::new(*first_span, "first declared here")),
                 );
             } else {
-                first_bindings.insert(name.to_owned(), parameter.name().span());
+                first_bindings.insert(name.to_owned(), parameter.internal_name().span());
             }
         }
 
@@ -5779,6 +5804,10 @@ impl<'syntax> SemanticChecker<'syntax> {
             ExpressionSyntax::Call(_) => (
                 "compile-time calls in type annotations are not implemented yet",
                 "the syntax is valid, but the prototype cannot evaluate this type expression",
+            ),
+            ExpressionSyntax::FunctionType(_) => (
+                "function types are not checked yet",
+                "the parser preserves this function type, but semantic type identity is not available yet",
             ),
             ExpressionSyntax::GenericApplication(_) => (
                 "generic applications in type annotations are not implemented yet",
@@ -6981,6 +7010,32 @@ impl<'syntax> SemanticChecker<'syntax> {
         expression: &CallExpressionSyntax,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
+        // Checked call matching has neither candidate-independent label
+        // evidence nor a shared ordinal matcher. Stop before any unique or
+        // overloaded path can reinterpret a label as positional.
+        //
+        if let Some(label) = expression
+            .arguments()
+            .iter()
+            .find_map(CallArgumentSyntax::external_label)
+        {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "external argument labels are not matched yet",
+                    Label::new(
+                        label.span(),
+                        "the parser preserves this label, but call matching is not available yet",
+                    ),
+                ),
+            );
+            return PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
+                expression.span(),
+                self.types.error(),
+            )));
+        }
+
         let (callee_name, callee_span, callee, signature) = match expression
             .callee()
             .unparenthesized()
@@ -7028,7 +7083,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                         .arguments()
                         .iter()
                         .map(|argument| {
-                            self.precheck_expression(inference_root, argument, environment)
+                            self.precheck_expression(
+                                inference_root,
+                                argument.expression(),
+                                environment,
+                            )
                         })
                         .collect::<Vec<_>>();
                     let callee = DeferredOverloadSet::new(
@@ -7075,7 +7134,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                             .arguments()
                             .iter()
                             .map(|argument| {
-                                self.precheck_expression(inference_root, argument, environment)
+                                self.precheck_expression(
+                                    inference_root,
+                                    argument.expression(),
+                                    environment,
+                                )
                             })
                             .collect::<Vec<_>>();
                         let callee = DeferredOverloadSet::new(
@@ -7237,8 +7300,13 @@ impl<'syntax> SemanticChecker<'syntax> {
             .iter()
             .zip(signature.parameter_types.iter().copied())
             .map(|(argument, parameter_type)| {
-                self.fully_check_expression(inference_root, argument, parameter_type, environment)
-                    .into_subexpression(self, inference_root)
+                self.fully_check_expression(
+                    inference_root,
+                    argument.expression(),
+                    parameter_type,
+                    environment,
+                )
+                .into_subexpression(self, inference_root)
             })
             .collect();
 
@@ -7335,7 +7403,9 @@ impl<'syntax> SemanticChecker<'syntax> {
         let arguments = call
             .arguments()
             .iter()
-            .map(|argument| self.precheck_expression(inference_root, argument, environment))
+            .map(|argument| {
+                self.precheck_expression(inference_root, argument.expression(), environment)
+            })
             .collect::<Vec<_>>();
         let callee = DeferredOverloadSet::new(
             base.name().text(),
@@ -7560,6 +7630,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | ExpressionSyntax::Tuple(_)
             | ExpressionSyntax::EmptyArrayLiteral(_)
             | ExpressionSyntax::Call(_)
+            | ExpressionSyntax::FunctionType(_)
             | ExpressionSyntax::GenericApplication(_)
             | ExpressionSyntax::MemberAccess(_)
             | ExpressionSyntax::Some(_)

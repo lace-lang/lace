@@ -384,7 +384,8 @@ impl SemanticChecker<'_> {
                 .signature()
                 .parameters()
                 .parameters();
-            if source_parameters.len() != 1 || source_parameters[0].name().text() != "this" {
+            if source_parameters.len() != 1 || source_parameters[0].internal_name().text() != "this"
+            {
                 return Err((
                     indexed_requirement.syntax.signature().parameters().span(),
                     "conversion requirement must have exactly one `this` receiver",

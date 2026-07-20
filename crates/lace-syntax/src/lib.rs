@@ -214,6 +214,40 @@ impl ColonAnnotationSyntax {
     }
 }
 
+/// Concrete syntax for an external argument label followed by its colon.
+///
+/// Label position has its own word namespace: every identifier-shaped spelling
+/// is preserved here without being interpreted as a literal, keyword, or word
+/// operator. Declaration parameters use a different two-name spelling and
+/// therefore store their optional label token directly on [`ParameterSyntax`].
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExternalLabelClauseSyntax {
+    span: Span,
+    label: SyntaxToken,
+    colon: SyntaxToken,
+}
+
+impl ExternalLabelClauseSyntax {
+    /// Returns the source span from the label through the colon.
+    ///
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the identifier-shaped external label token.
+    ///
+    pub fn label(&self) -> &SyntaxToken {
+        &self.label
+    }
+
+    /// Returns the colon separating the label from its argument or type.
+    ///
+    pub fn colon(&self) -> &SyntaxToken {
+        &self.colon
+    }
+}
+
 /// Syntax shared by declarations and clauses that end without an enclosed body.
 ///
 /// Aliases, operator metadata, precedence clauses, and interface requirements
@@ -928,7 +962,8 @@ impl ParameterListSyntax {
         &self.left_parenthesis
     }
 
-    /// Returns positional parameters in source order.
+    /// Returns declaration parameters in source order.
+    ///
     pub fn parameters(&self) -> &[ParameterSyntax] {
         &self.parameters
     }
@@ -944,11 +979,18 @@ impl ParameterListSyntax {
     }
 }
 
-/// Concrete syntax for a simple positional function parameter.
+/// Concrete syntax for one declaration parameter.
+///
+/// The one-name form introduces an internal binding without an external label.
+/// The two-name form stores its first word as the label and its second word as
+/// the internal binding. Keeping the fields distinct prevents body lookup from
+/// accidentally treating a source-facing label as a local name.
+///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ParameterSyntax {
     span: Span,
-    name: SyntaxToken,
+    external_label: Option<SyntaxToken>,
+    internal_name: SyntaxToken,
     annotation: Option<ColonAnnotationSyntax>,
 }
 
@@ -958,9 +1000,16 @@ impl ParameterSyntax {
         self.span
     }
 
-    /// Returns the internal parameter name.
-    pub fn name(&self) -> &SyntaxToken {
-        &self.name
+    /// Returns the external argument label, if the two-name form was written.
+    ///
+    pub fn external_label(&self) -> Option<&SyntaxToken> {
+        self.external_label.as_ref()
+    }
+
+    /// Returns the internal parameter name introduced into the function body.
+    ///
+    pub fn internal_name(&self) -> &SyntaxToken {
+        &self.internal_name
     }
 
     /// Returns the separating colon token.
@@ -982,7 +1031,7 @@ impl ParameterSyntax {
 
     /// Returns whether this is the contextual, annotation-free `this` form.
     pub fn has_elided_this_annotation(&self) -> bool {
-        self.name.text() == "this" && self.annotation.is_none()
+        self.internal_name.text() == "this" && self.annotation.is_none()
     }
 }
 
@@ -1788,6 +1837,9 @@ pub enum ExpressionSyntax {
     Identifier(IdentifierExpressionSyntax),
     /// A function-call expression.
     Call(Box<CallExpressionSyntax>),
+    /// A source-level function type introduced by trivia-separated `Func`.
+    ///
+    FunctionType(Box<FunctionTypeExpressionSyntax>),
     /// A postfix generic application with ordinary expression arguments.
     GenericApplication(Box<GenericApplicationExpressionSyntax>),
     /// A postfix member selection.
@@ -1814,6 +1866,7 @@ impl ExpressionSyntax {
             ExpressionSyntax::BooleanLiteral(expression) => expression.span(),
             ExpressionSyntax::Identifier(expression) => expression.span(),
             ExpressionSyntax::Call(expression) => expression.span(),
+            ExpressionSyntax::FunctionType(expression) => expression.span(),
             ExpressionSyntax::GenericApplication(expression) => expression.span(),
             ExpressionSyntax::MemberAccess(expression) => expression.span(),
             ExpressionSyntax::Some(expression) => expression.span(),
@@ -1836,6 +1889,141 @@ impl ExpressionSyntax {
             expression = parenthesized.expression();
         }
         expression
+    }
+}
+
+/// Concrete syntax for a `Func (...) -> Result` function type.
+///
+/// A function type owns external labels and parameter type expressions, but it
+/// has no internal parameter bindings. This is intentionally distinct from a
+/// declaration [`ParameterListSyntax`].
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FunctionTypeExpressionSyntax {
+    span: Span,
+    func_token: SyntaxToken,
+    parameters: FunctionTypeParameterListSyntax,
+    arrow: SyntaxToken,
+    result_type: ExpressionSyntax,
+}
+
+impl FunctionTypeExpressionSyntax {
+    /// Returns the complete source span of this function type.
+    ///
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the required `Func` introducer.
+    ///
+    pub fn func_token(&self) -> &SyntaxToken {
+        &self.func_token
+    }
+
+    /// Returns the function-type parameter list.
+    ///
+    pub fn parameters(&self) -> &FunctionTypeParameterListSyntax {
+        &self.parameters
+    }
+
+    /// Returns the arrow separating parameters from the result type.
+    ///
+    pub fn arrow(&self) -> &SyntaxToken {
+        &self.arrow
+    }
+
+    /// Returns the ordinary expression written as the result type.
+    ///
+    pub fn result_type(&self) -> &ExpressionSyntax {
+        &self.result_type
+    }
+}
+
+/// Parenthesized parameters belonging to a function type.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FunctionTypeParameterListSyntax {
+    span: Span,
+    left_parenthesis: SyntaxToken,
+    parameters: Vec<FunctionTypeParameterSyntax>,
+    comma_tokens: Vec<SyntaxToken>,
+    right_parenthesis: SyntaxToken,
+}
+
+impl FunctionTypeParameterListSyntax {
+    /// Returns the source span covered by the parameter list.
+    ///
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the opening parenthesis.
+    ///
+    pub fn left_parenthesis(&self) -> &SyntaxToken {
+        &self.left_parenthesis
+    }
+
+    /// Returns function-type parameters in source order.
+    ///
+    pub fn parameters(&self) -> &[FunctionTypeParameterSyntax] {
+        &self.parameters
+    }
+
+    /// Returns comma separators in source order.
+    ///
+    pub fn comma_tokens(&self) -> &[SyntaxToken] {
+        &self.comma_tokens
+    }
+
+    /// Returns the closing parenthesis.
+    ///
+    pub fn right_parenthesis(&self) -> &SyntaxToken {
+        &self.right_parenthesis
+    }
+}
+
+/// One optional external label and type expression inside a function type.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FunctionTypeParameterSyntax {
+    span: Span,
+    label_clause: Option<ExternalLabelClauseSyntax>,
+    type_expression: ExpressionSyntax,
+}
+
+impl FunctionTypeParameterSyntax {
+    /// Returns the complete source span of this parameter.
+    ///
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the optional external-label clause.
+    ///
+    pub fn label_clause(&self) -> Option<&ExternalLabelClauseSyntax> {
+        self.label_clause.as_ref()
+    }
+
+    /// Returns the external label token, if one was written.
+    ///
+    pub fn external_label(&self) -> Option<&SyntaxToken> {
+        self.label_clause
+            .as_ref()
+            .map(ExternalLabelClauseSyntax::label)
+    }
+
+    /// Returns the label colon, if one was written.
+    ///
+    pub fn colon(&self) -> Option<&SyntaxToken> {
+        self.label_clause
+            .as_ref()
+            .map(ExternalLabelClauseSyntax::colon)
+    }
+
+    /// Returns the ordinary expression written as the parameter type.
+    ///
+    pub fn type_expression(&self) -> &ExpressionSyntax {
+        &self.type_expression
     }
 }
 
@@ -1884,8 +2072,10 @@ impl ParenthesizedExpressionSyntax {
 ///
 /// Lexing deliberately leaves `true` and `false` in the common identifier-word
 /// category. The expression parser assigns their reserved literal meaning only
-/// after the surrounding grammar has selected expression position, preserving
-/// the ability of future label syntax to classify label position first.
+/// after the surrounding grammar has selected expression position. External-
+/// label grammar classifies label position first and therefore retains these
+/// spellings as label tokens.
+///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BooleanLiteralExpressionSyntax {
     token: SyntaxToken,
@@ -2229,7 +2419,7 @@ pub struct CallExpressionSyntax {
     span: Span,
     callee: ExpressionSyntax,
     left_parenthesis: SyntaxToken,
-    arguments: Vec<ExpressionSyntax>,
+    arguments: Vec<CallArgumentSyntax>,
     comma_tokens: Vec<SyntaxToken>,
     right_parenthesis: SyntaxToken,
 }
@@ -2251,7 +2441,8 @@ impl CallExpressionSyntax {
     }
 
     /// Returns call arguments in source order.
-    pub fn arguments(&self) -> &[ExpressionSyntax] {
+    ///
+    pub fn arguments(&self) -> &[CallArgumentSyntax] {
         &self.arguments
     }
 
@@ -2263,6 +2454,55 @@ impl CallExpressionSyntax {
     /// Returns the closing parenthesis.
     pub fn right_parenthesis(&self) -> &SyntaxToken {
         &self.right_parenthesis
+    }
+}
+
+/// One optional external label and value expression at a call site.
+///
+/// Keeping label punctuation and the value in one record preserves source
+/// provenance and prevents semantic clients from accidentally pairing parallel
+/// label and expression arrays by index.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CallArgumentSyntax {
+    span: Span,
+    label_clause: Option<ExternalLabelClauseSyntax>,
+    expression: ExpressionSyntax,
+}
+
+impl CallArgumentSyntax {
+    /// Returns the complete source span of this argument.
+    ///
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the optional external-label clause.
+    ///
+    pub fn label_clause(&self) -> Option<&ExternalLabelClauseSyntax> {
+        self.label_clause.as_ref()
+    }
+
+    /// Returns the external label token, if one was written.
+    ///
+    pub fn external_label(&self) -> Option<&SyntaxToken> {
+        self.label_clause
+            .as_ref()
+            .map(ExternalLabelClauseSyntax::label)
+    }
+
+    /// Returns the label colon, if one was written.
+    ///
+    pub fn colon(&self) -> Option<&SyntaxToken> {
+        self.label_clause
+            .as_ref()
+            .map(ExternalLabelClauseSyntax::colon)
+    }
+
+    /// Returns the value expression supplied by this argument.
+    ///
+    pub fn expression(&self) -> &ExpressionSyntax {
+        &self.expression
     }
 }
 
@@ -3451,7 +3691,27 @@ impl<'code> Parser<'code> {
     }
 
     fn parse_parameter(&mut self) -> Result<ParameterSyntax, ParseError> {
-        let name = self.expect_user_defined_name("parameter name")?;
+        if self.current_token_kind() == Some(&TokenKind::Wildcard)
+            && self.next_token_kind() == Some(&TokenKind::Identifier)
+        {
+            return Err(self.error_at_current(
+                "`_` cannot be used as an external argument label",
+                "omit the external label by writing only the internal parameter name",
+            ));
+        }
+
+        // The two-name form is structurally unambiguous. Its first word belongs
+        // to the label-only namespace, so consume it without applying the
+        // reserved-literal restrictions that govern the internal binding.
+        //
+        let external_label = if self.current_token_kind() == Some(&TokenKind::Identifier)
+            && self.next_token_kind() == Some(&TokenKind::Identifier)
+        {
+            Some(self.consume_current_token()?)
+        } else {
+            None
+        };
+        let internal_name = self.expect_user_defined_name("parameter name")?;
         let annotation = if self.current_token_kind() == Some(&TokenKind::Colon) {
             let colon = self.consume_current_token()?;
             let type_expression = self.parse_expression()?;
@@ -3461,7 +3721,7 @@ impl<'code> Parser<'code> {
                 colon,
                 expression: type_expression,
             })
-        } else if name.text() == "this" {
+        } else if internal_name.text() == "this" {
             None
         } else {
             return Err(self.error_at_current(
@@ -3471,12 +3731,16 @@ impl<'code> Parser<'code> {
         };
         let end_span = annotation
             .as_ref()
-            .map_or_else(|| name.span(), ColonAnnotationSyntax::span);
-        let span = span_between(name.span(), end_span);
+            .map_or_else(|| internal_name.span(), ColonAnnotationSyntax::span);
+        let start_span = external_label
+            .as_ref()
+            .map_or_else(|| internal_name.span(), SyntaxToken::span);
+        let span = span_between(start_span, end_span);
 
         Ok(ParameterSyntax {
             span,
-            name,
+            external_label,
+            internal_name,
             annotation,
         })
     }
@@ -4590,6 +4854,13 @@ impl<'code> Parser<'code> {
         &mut self,
         boundary: ExpressionBoundary,
     ) -> Result<ExpressionSyntax, ParseError> {
+        if self.current_tokens_begin_function_type() {
+            return self
+                .parse_function_type_expression()
+                .map(Box::new)
+                .map(ExpressionSyntax::FunctionType);
+        }
+
         match self.current_token_kind() {
             Some(TokenKind::LeftParenthesis) => self.parse_parenthesized_or_tuple_expression(),
             Some(TokenKind::IntegerLiteral) => {
@@ -4756,7 +5027,7 @@ impl<'code> Parser<'code> {
 
         if self.current_token_kind() != Some(&TokenKind::RightParenthesis) {
             loop {
-                arguments.push(self.parse_expression()?);
+                arguments.push(self.parse_call_argument()?);
 
                 if self.current_token_kind() != Some(&TokenKind::Comma) {
                     break;
@@ -4778,6 +5049,146 @@ impl<'code> Parser<'code> {
             comma_tokens,
             right_parenthesis,
         })
+    }
+
+    /// Parses one source argument after call grammar has selected label position.
+    ///
+    fn parse_call_argument(&mut self) -> Result<CallArgumentSyntax, ParseError> {
+        if self.current_token_kind() == Some(&TokenKind::Wildcard)
+            && self.next_token_kind() == Some(&TokenKind::Colon)
+        {
+            return Err(self.error_at_current(
+                "`_` cannot be used as an external argument label",
+                "an unlabeled argument is written without a label and colon",
+            ));
+        }
+
+        let label_clause = if self.current_token_kind() == Some(&TokenKind::Identifier)
+            && self.next_token_kind() == Some(&TokenKind::Colon)
+        {
+            Some(self.parse_external_label_clause()?)
+        } else {
+            None
+        };
+        let expression = self.parse_expression()?;
+        let span = label_clause.as_ref().map_or_else(
+            || expression.span(),
+            |clause| span_between(clause.span(), expression.span()),
+        );
+
+        Ok(CallArgumentSyntax {
+            span,
+            label_clause,
+            expression,
+        })
+    }
+
+    /// Parses a function type after trivia-separated `Func (` has committed it.
+    ///
+    fn parse_function_type_expression(
+        &mut self,
+    ) -> Result<FunctionTypeExpressionSyntax, ParseError> {
+        debug_assert!(self.current_tokens_begin_function_type());
+        let func_token = self.expect_contextual_identifier("Func", "`Func`")?;
+        let parameters = self.parse_function_type_parameter_list()?;
+        let arrow = self.expect_token_kind(TokenKind::Arrow, "`->` in function type")?;
+        if !self.current_token_can_start_primary_expression() {
+            return Err(self.error_at_current(
+                "expected a result type after `->`",
+                "this function type has no result type",
+            ));
+        }
+        let result_type = self.parse_expression()?;
+        let span = span_between(func_token.span(), result_type.span());
+
+        Ok(FunctionTypeExpressionSyntax {
+            span,
+            func_token,
+            parameters,
+            arrow,
+            result_type,
+        })
+    }
+
+    fn parse_function_type_parameter_list(
+        &mut self,
+    ) -> Result<FunctionTypeParameterListSyntax, ParseError> {
+        let left_parenthesis = self.expect_token_kind(
+            TokenKind::LeftParenthesis,
+            "opening function-type parenthesis",
+        )?;
+        let mut parameters = Vec::new();
+        let mut comma_tokens = Vec::new();
+
+        if self.current_token_kind() != Some(&TokenKind::RightParenthesis) {
+            loop {
+                parameters.push(self.parse_function_type_parameter()?);
+                if self.current_token_kind() != Some(&TokenKind::Comma) {
+                    break;
+                }
+                comma_tokens.push(self.consume_current_token()?);
+            }
+        }
+
+        let right_parenthesis = self.expect_token_kind(
+            TokenKind::RightParenthesis,
+            "closing function-type parenthesis",
+        )?;
+        let span = span_between(left_parenthesis.span(), right_parenthesis.span());
+
+        Ok(FunctionTypeParameterListSyntax {
+            span,
+            left_parenthesis,
+            parameters,
+            comma_tokens,
+            right_parenthesis,
+        })
+    }
+
+    fn parse_function_type_parameter(&mut self) -> Result<FunctionTypeParameterSyntax, ParseError> {
+        if self.current_token_kind() == Some(&TokenKind::Wildcard)
+            && self.next_token_kind() == Some(&TokenKind::Colon)
+        {
+            return Err(self.error_at_current(
+                "`_` cannot be used as a function-type parameter label",
+                "an unlabeled function-type parameter is written as only its type",
+            ));
+        }
+
+        let label_clause = if self.current_token_kind() == Some(&TokenKind::Identifier)
+            && self.next_token_kind() == Some(&TokenKind::Colon)
+        {
+            Some(self.parse_external_label_clause()?)
+        } else {
+            None
+        };
+        if !self.current_token_can_start_primary_expression() {
+            return Err(self.error_at_current(
+                "expected a function-type parameter type",
+                "this parameter has no type expression",
+            ));
+        }
+        let type_expression = self.parse_expression()?;
+        let span = label_clause.as_ref().map_or_else(
+            || type_expression.span(),
+            |clause| span_between(clause.span(), type_expression.span()),
+        );
+
+        Ok(FunctionTypeParameterSyntax {
+            span,
+            label_clause,
+            type_expression,
+        })
+    }
+
+    /// Consumes an identifier-shaped label and its colon without name semantics.
+    ///
+    fn parse_external_label_clause(&mut self) -> Result<ExternalLabelClauseSyntax, ParseError> {
+        let label = self.expect_token_kind(TokenKind::Identifier, "external argument label")?;
+        let colon = self.expect_token_kind(TokenKind::Colon, "`:` after external label")?;
+        let span = span_between(label.span(), colon.span());
+
+        Ok(ExternalLabelClauseSyntax { span, label, colon })
     }
 
     fn parse_generic_application_expression(
@@ -5079,8 +5490,9 @@ impl<'code> Parser<'code> {
     ///
     /// The lexer intentionally keeps literal words identifier-shaped. Name
     /// grammar therefore performs the reservation after its position has been
-    /// selected. Future external-label parsing can classify its label position
-    /// first and deliberately bypass this user-binding restriction.
+    /// selected. External-label parsers instead classify label position first
+    /// and deliberately bypass this user-binding restriction.
+    ///
     fn expect_user_defined_name(&mut self, role: &'static str) -> Result<SyntaxToken, ParseError> {
         let name = self.expect_token_kind(TokenKind::Identifier, role)?;
         self.validate_user_defined_name(name, role)
@@ -5242,6 +5654,31 @@ impl<'code> Parser<'code> {
         self.next_token_info().is_some_and(|info| {
             info.kind() == &LexemeKind::Token(TokenKind::Identifier) && info.text() == expected
         })
+    }
+
+    /// Reports whether `Func` and `(` select the function-type special form.
+    ///
+    /// The required trivia gap keeps `Func(...)` available as an ordinary call
+    /// through a user-defined value named `Func`. Comparing source offsets is
+    /// intentionally independent of trivia ownership: spaces and comments can
+    /// be attached to either neighboring lexical token without changing this
+    /// grammatical distinction.
+    ///
+    fn current_tokens_begin_function_type(&self) -> bool {
+        if self.pending_token_fragment.is_some()
+            || !self.current_token_is_contextual_identifier("Func")
+            || self.next_token_kind() != Some(&TokenKind::LeftParenthesis)
+        {
+            return false;
+        }
+
+        let current = self.lexed_code_block.tokens()[self.cursor]
+            .raw_token()
+            .span();
+        let next = self.lexed_code_block.tokens()[self.cursor + 1]
+            .raw_token()
+            .span();
+        current.end().offset() < next.start().offset()
     }
 
     /// Reports whether the next token can extend the current identifier.
@@ -5660,11 +6097,11 @@ mod tests {
         assert_eq!(call.comma_tokens().len(), 1);
         assert_eq!(call.comma_tokens()[0].text(), ",");
         assert!(matches!(
-            call.arguments()[0],
+            call.arguments()[0].expression(),
             ExpressionSyntax::StringLiteral(_)
         ));
         assert!(matches!(
-            call.arguments()[1],
+            call.arguments()[1].expression(),
             ExpressionSyntax::IntegerLiteral(_)
         ));
     }
@@ -6034,13 +6471,13 @@ mod tests {
         let left = &parameters.parameters()[0];
         let right = &parameters.parameters()[1];
 
-        assert_eq!(left.name().text(), "left");
+        assert_eq!(left.internal_name().text(), "left");
         assert_eq!(left.colon().unwrap().text(), ":");
         let Some(ExpressionSyntax::Identifier(left_type)) = left.type_expression() else {
             panic!("the left parameter type should be an identifier expression");
         };
         assert_eq!(left_type.name().text(), "Int32");
-        assert_eq!(right.name().text(), "right");
+        assert_eq!(right.internal_name().text(), "right");
         assert_eq!(right.colon().unwrap().text(), ":");
         let Some(ExpressionSyntax::Identifier(right_type)) = right.type_expression() else {
             panic!("the right parameter type should be an identifier expression");

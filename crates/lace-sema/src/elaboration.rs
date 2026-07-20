@@ -368,6 +368,23 @@ impl<'syntax> SemanticChecker<'syntax> {
             ExpressionSyntax::Call(expression) => {
                 self.precheck_call_expression(inference_root, expression, environment)
             }
+            ExpressionSyntax::FunctionType(expression) => {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "function-type values are not checked yet",
+                        Label::new(
+                            expression.span(),
+                            "the parser preserves this function type, but semantic type identity is not available yet",
+                        ),
+                    ),
+                );
+                PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
+                    expression.span(),
+                    self.types.error(),
+                )))
+            }
             ExpressionSyntax::GenericApplication(_) | ExpressionSyntax::MemberAccess(_) => {
                 self.emit_inference_diagnostic(
                     inference_root,

@@ -216,7 +216,10 @@ fn binding_initializer_uses_the_ordinary_call_argument_expression_grammar() {
     let ExpressionSyntax::Call(call) = binding.initializer() else {
         panic!("the initializer should remain a call expression");
     };
-    let [ExpressionSyntax::EmptyArrayLiteral(array)] = call.arguments() else {
+    let [argument] = call.arguments() else {
+        panic!("the call should receive one ordinary empty-array expression");
+    };
+    let ExpressionSyntax::EmptyArrayLiteral(array) = argument.expression() else {
         panic!("the call should receive one ordinary empty-array expression");
     };
 

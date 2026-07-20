@@ -58,7 +58,10 @@ fn zero_element_tuple_uses_the_ordinary_postfix_expression_grammar() {
     let Some(ExpressionSyntax::Call(call)) = return_statement.expression() else {
         panic!("the return operand should remain a call expression");
     };
-    let [ExpressionSyntax::Tuple(tuple)] = call.arguments() else {
+    let [argument] = call.arguments() else {
+        panic!("the call should receive one zero-element tuple expression");
+    };
+    let ExpressionSyntax::Tuple(tuple) = argument.expression() else {
         panic!("the call should receive one zero-element tuple expression");
     };
 

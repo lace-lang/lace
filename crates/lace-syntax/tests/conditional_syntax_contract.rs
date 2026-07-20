@@ -53,7 +53,7 @@ fn boolean_words_remain_identifier_shaped_but_form_literals_in_expressions() {
     let [argument] = call.arguments() else {
         panic!("the call should retain its single argument");
     };
-    assert_boolean(argument, false, "false");
+    assert_boolean(argument.expression(), false, "false");
     assert!(matches!(
         conditional.condition(),
         ExpressionSyntax::Identifier(identifier) if identifier.name().text() == "flag"

@@ -100,7 +100,7 @@ fn generic_interface_preserves_constraints_and_bodyless_requirements() {
     let [this_parameter, value_parameter] = contains_signature.parameters().parameters() else {
         panic!("contains should preserve both parameters");
     };
-    assert_eq!(this_parameter.name().text(), "this");
+    assert_eq!(this_parameter.internal_name().text(), "this");
     assert!(this_parameter.annotation().is_none());
     assert!(this_parameter.colon().is_none());
     assert!(this_parameter.type_expression().is_none());
@@ -378,7 +378,7 @@ fn elided_this_context_is_deferred_but_other_missing_annotations_are_malformed()
     let parameter = &only_function(&module).parameters().parameters()[0];
 
     assert!(parameter.has_elided_this_annotation());
-    assert_contextual_token(parameter.name(), "this");
+    assert_contextual_token(parameter.internal_name(), "this");
 
     assert_parse_error_at("func omitted(value) {}\n", ")");
     assert_ordinary_parameter_requires_an_annotation(

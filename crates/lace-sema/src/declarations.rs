@@ -64,7 +64,8 @@ pub enum IndexedSyntaxKind {
     ImplementationDeclaration,
     /// One bodyless callable requirement inside an interface.
     FunctionRequirement,
-    /// One positional parameter occurrence in a function requirement.
+    /// One parameter occurrence in a function requirement.
+    ///
     FunctionRequirementParameter,
     /// One parameter occurrence in a generic declaration's telescope.
     GenericParameter,
@@ -206,7 +207,8 @@ pub enum SynthesizedDeclRole {
     InterfaceThisParameter,
     /// The fresh hidden type parameter introduced for one `some` function parameter.
     ArgumentPositionSomeTypeParameter {
-        /// The positional runtime parameter whose annotation introduced the binder.
+        /// The runtime parameter whose annotation introduced the binder.
+        ///
         parameter_ordinal: usize,
     },
 }
@@ -334,7 +336,8 @@ pub enum DeclContentKind {
     Protocol(ProtocolDeclContent),
     /// One bodyless callable requirement owned by protocol content.
     FunctionRequirement(FunctionRequirementDeclContent),
-    /// One positional parameter introduced by a function requirement.
+    /// One runtime parameter introduced by a function requirement.
+    ///
     FunctionRequirementParameter(FunctionRequirementParameterDeclContent),
     /// One anonymous plain or conformance implementation body.
     Implementation(ImplementationDeclContent),
@@ -514,22 +517,25 @@ impl FunctionRequirementDeclContent {
         self.ordinal
     }
 
-    /// Returns positional parameter bindings in signature order.
+    /// Returns requirement parameter bindings in signature order.
+    ///
     pub fn parameters(&self) -> &[DeclBindingID] {
         &self.parameters
     }
 
-    /// Returns the scope containing all positional parameter bindings.
+    /// Returns the scope containing all requirement parameter bindings.
     ///
     /// This scope has the requirement's completed generic telescope as its
     /// parent. It is retained for future checked requirement facts even though
     /// a bodyless requirement has no executable body.
+    ///
     pub fn parameter_scope(&self) -> ScopeID {
         self.parameter_scope
     }
 }
 
-/// One positional parameter declared by a bodyless function requirement.
+/// One runtime parameter declared by a bodyless function requirement.
+///
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FunctionRequirementParameterDeclContent {
     requirement_content: DeclContentID,
@@ -1962,7 +1968,10 @@ impl DeclarationIndex {
             });
             indexed_runtime_parameter_bindings.push(DeclBinding {
                 origin: parameter_origin,
-                name: DeclName::named(parameter.name().text(), Some(parameter.name().span())),
+                name: DeclName::named(
+                    parameter.internal_name().text(),
+                    Some(parameter.internal_name().span()),
+                ),
                 containing_scope: body_scope,
                 outermost_content: parameter_content_id,
             });
@@ -2313,8 +2322,8 @@ impl DeclarationIndex {
                     .parameters()
                     .parameters()
                     .iter()
-                    .find(|parameter| parameter.name().text() == "This")
-                    .map(|parameter| parameter.name().span())
+                    .find(|parameter| parameter.internal_name().text() == "This")
+                    .map(|parameter| parameter.internal_name().span())
             })
     }
 
@@ -2341,19 +2350,19 @@ impl DeclarationIndex {
             .generic_parameters()
             .map(|parameters| parameters.parameters())
             .unwrap_or_default();
-        let positional_parameter_syntax = signature.parameters().parameters();
+        let requirement_parameter_syntax = signature.parameters().parameters();
         let generic_layer_count = usize::from(signature.generic_parameters().is_some());
         let generic_parameter_count = generic_parameter_syntax.len();
-        let positional_parameter_count = positional_parameter_syntax.len();
+        let requirement_parameter_count = requirement_parameter_syntax.len();
 
         let requirement_binding_id = DeclBindingID::new(self.program, self.bindings.len());
         let generic_binding_start = self.bindings.len() + 1;
-        let positional_binding_start = generic_binding_start + generic_parameter_count;
+        let requirement_binding_start = generic_binding_start + generic_parameter_count;
         let generic_parameter_bindings = (0..generic_parameter_count)
             .map(|ordinal| DeclBindingID::new(self.program, generic_binding_start + ordinal))
             .collect::<Vec<_>>();
-        let positional_parameter_bindings = (0..positional_parameter_count)
-            .map(|ordinal| DeclBindingID::new(self.program, positional_binding_start + ordinal))
+        let requirement_parameter_bindings = (0..requirement_parameter_count)
+            .map(|ordinal| DeclBindingID::new(self.program, requirement_binding_start + ordinal))
             .collect::<Vec<_>>();
 
         let generic_content_id = signature
@@ -2369,10 +2378,10 @@ impl DeclarationIndex {
             self.program,
             generic_parameter_content_start + generic_parameter_count,
         );
-        let positional_parameter_content_start = requirement_content_id.index() + 1;
-        let positional_parameter_contents = (0..positional_parameter_count)
+        let requirement_parameter_content_start = requirement_content_id.index() + 1;
+        let requirement_parameter_contents = (0..requirement_parameter_count)
             .map(|ordinal| {
-                DeclContentID::new(self.program, positional_parameter_content_start + ordinal)
+                DeclContentID::new(self.program, requirement_parameter_content_start + ordinal)
             })
             .collect::<Vec<_>>();
 
@@ -2410,11 +2419,11 @@ impl DeclarationIndex {
         let signature_scope = annotation_scope;
         let parameter_scope = self.allocate_scope(Some(signature_scope));
 
-        let mut indexed_positional_parameter_bindings =
-            Vec::with_capacity(positional_parameter_count);
-        let mut indexed_positional_parameter_contents =
-            Vec::with_capacity(positional_parameter_count);
-        for (ordinal, parameter) in positional_parameter_syntax.iter().enumerate() {
+        let mut indexed_requirement_parameter_bindings =
+            Vec::with_capacity(requirement_parameter_count);
+        let mut indexed_requirement_parameter_contents =
+            Vec::with_capacity(requirement_parameter_count);
+        for (ordinal, parameter) in requirement_parameter_syntax.iter().enumerate() {
             let parameter_syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
             self.syntaxes.push(IndexedSyntax {
                 origin: SourceSyntaxOrigin {
@@ -2423,14 +2432,17 @@ impl DeclarationIndex {
                 },
                 kind: IndexedSyntaxKind::FunctionRequirementParameter,
             });
-            indexed_positional_parameter_bindings.push(DeclBinding {
+            indexed_requirement_parameter_bindings.push(DeclBinding {
                 origin: site.origin(parameter_syntax_id),
-                name: DeclName::named(parameter.name().text(), Some(parameter.name().span())),
+                name: DeclName::named(
+                    parameter.internal_name().text(),
+                    Some(parameter.internal_name().span()),
+                ),
                 containing_scope: parameter_scope,
-                outermost_content: positional_parameter_contents[ordinal],
+                outermost_content: requirement_parameter_contents[ordinal],
             });
-            indexed_positional_parameter_contents.push(DeclContent {
-                binding: positional_parameter_bindings[ordinal],
+            indexed_requirement_parameter_contents.push(DeclContent {
+                binding: requirement_parameter_bindings[ordinal],
                 outer_content: None,
                 kind: DeclContentKind::FunctionRequirementParameter(
                     FunctionRequirementParameterDeclContent {
@@ -2449,7 +2461,7 @@ impl DeclarationIndex {
             outermost_content: exposed_content,
         });
         self.bindings.extend(indexed_generic_parameter_bindings);
-        self.bindings.extend(indexed_positional_parameter_bindings);
+        self.bindings.extend(indexed_requirement_parameter_bindings);
 
         if let Some(generic_content_id) = generic_content_id {
             self.contents.push(DeclContent {
@@ -2474,17 +2486,17 @@ impl DeclarationIndex {
             kind: DeclContentKind::FunctionRequirement(FunctionRequirementDeclContent {
                 protocol_content,
                 ordinal: requirement_ordinal,
-                parameters: positional_parameter_bindings.clone(),
+                parameters: requirement_parameter_bindings.clone(),
                 parameter_scope,
             }),
         });
-        self.contents.extend(indexed_positional_parameter_contents);
+        self.contents.extend(indexed_requirement_parameter_contents);
 
         self.insert_binding_into_scope(requirement_binding_id);
         for parameter in &generic_parameter_bindings {
             self.insert_binding_into_scope(*parameter);
         }
-        for parameter in &positional_parameter_bindings {
+        for parameter in &requirement_parameter_bindings {
             self.insert_binding_into_scope(*parameter);
         }
 
@@ -3319,11 +3331,11 @@ mod tests {
             assert_eq!(parameter_binding.containing_scope(), body_scope);
             assert_eq!(
                 parameter_binding.name().text(),
-                Some(parameter_syntax.name().text())
+                Some(parameter_syntax.internal_name().text())
             );
             assert_eq!(
                 parameter_binding.name().written_span(),
-                Some(parameter_syntax.name().span())
+                Some(parameter_syntax.internal_name().span())
             );
             assert_eq!(
                 declarations.declaration_span_for_binding(parameter_binding_id),
@@ -3341,7 +3353,7 @@ mod tests {
             assert_eq!(indexed_syntax.origin().span(), parameter_syntax.span());
 
             let NameLookup::Unique(candidate) =
-                declarations.lookup(body_scope, parameter_syntax.name().text())
+                declarations.lookup(body_scope, parameter_syntax.internal_name().text())
             else {
                 panic!("each distinct runtime parameter should resolve in the body scope");
             };
@@ -3902,7 +3914,7 @@ mod tests {
             panic!("test interface should contain exactly one function requirement");
         };
         let written_this = requirement.signature().parameters().parameters()[0]
-            .name()
+            .internal_name()
             .span();
 
         assert_reserved_interface_this_rejection_is_atomic(

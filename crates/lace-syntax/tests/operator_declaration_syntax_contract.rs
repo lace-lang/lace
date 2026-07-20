@@ -409,7 +409,7 @@ fn contextual_operator_words_remain_identifiers_outside_exact_declaration_heads(
     assert!(function.signature().fixity_modifier().is_none());
     assert_identifier_token(function.name(), "infix");
     let parameter = &function.parameters().parameters()[0];
-    assert_identifier_token(parameter.name(), "operator");
+    assert_identifier_token(parameter.internal_name(), "operator");
     assert_identifier(parameter.type_expression().unwrap(), "precedence");
     assert_identifier(
         function.return_type().unwrap().type_expression(),

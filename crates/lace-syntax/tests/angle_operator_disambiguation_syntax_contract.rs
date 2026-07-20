@@ -275,7 +275,10 @@ fn a_closer_after_an_unmatched_group_boundary_cannot_enable_angle_replay() {
     else {
         panic!("the source should retain a call and the right-hand operand");
     };
-    let [ExpressionSyntax::InfixOperatorSequence(argument)] = call.arguments() else {
+    let [call_argument] = call.arguments() else {
+        panic!("the call argument should remain one flat infix sequence");
+    };
+    let ExpressionSyntax::InfixOperatorSequence(argument) = call_argument.expression() else {
         panic!("the call argument should remain one flat infix sequence");
     };
 
@@ -360,7 +363,7 @@ fn an_inner_infix_probe_cannot_borrow_a_closer_across_parentheses() {
                 let [argument] = call.arguments() else {
                     panic!("the nested call should retain one argument");
                 };
-                argument
+                argument.expression()
             }
             _ => panic!("the generic argument should retain its grouping construct"),
         };
