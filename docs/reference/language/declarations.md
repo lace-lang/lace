@@ -228,25 +228,80 @@ In all cases, explicit type annotations on `this` are permitted and override the
 ### Operator Functions
 
 A function may implement an operator by using the operator symbol as its name.
-All operator functions require a fixity modifier---`infix`, `prefix`, or `postfix`---before the `func` keyword.
+An operator function does not itself declare that operator. Its fixity modifier
+and spelling must resolve to the one visible operator declaration with the
+same exact key, and the function remains associated with that declaration's
+stable identity thereafter. Thus an unrelated function named `+` cannot gain
+operator meaning merely from its spelling.
 
-An infix operator function takes two parameters:
+The currently specified executable subset consists of `infix` functions with
+exactly two explicit, ordinary by-value operand parameters:
 
 ```
-infix func +(left: Int, right: Int) -> Int { ... }
+infix func **(base: Int32, exponent: Int32) -> Int32 { ... }
 infix func +<T: Addable>(left: T, right: T) -> T { ... }
 ```
 
-For generic operator functions, the generic parameter clause follows the operator symbol, just as it would follow an alphabetic function name.
+The two operands are the explicit value parameters in the function's parameter
+list. Generic parameters and compiler-synthesized conformance evidence do not
+count toward that arity. A parameter named `this` does count as an operand, just
+like any other explicit parameter. External argument labels are ignored at an
+operator use site because the left and right positions supply the arguments:
 
-A prefix or postfix operator function takes one parameter:
+```
+infix operator ∈ : ComparisonPrecedence
+
+func contains(value: Int32, within this: Set<Int32>) -> Bool { ... }
+infix func ∈(value: Int32, within this: Set<Int32>) -> Bool
+{
+    return contains(value, within: this)
+}
+
+item ∈ collection
+```
+
+The example's internal names and labels do not reverse the positional mapping:
+`item` is the first operand and `collection` is the second. A default value also
+does not change the declared arity, and operator syntax always supplies both
+operands rather than omitting one by default.
+
+Functions with one or three explicit parameters do not implement an infix
+declaration:
+
+```
+infix func **(only: Int32) -> Int32 { ... } // error: one operand
+infix func **(a: Int32, b: Int32, c: Int32) -> Int32 { ... } // error: three operands
+```
+
+This subset does not admit explicit `borrow`, `inout`, `out`, `consume`, or
+`ref` operand modes. In particular, it does not yet define place-consuming
+compound-update behavior. Prefix and postfix declaration identities are
+reserved by the model, but their operator-function arity and execution
+semantics are deferred. Declarations such as the following therefore describe
+future surface, not part of the currently executable subset:
 
 ```
 prefix func -(n: Int) -> Int { ... }
 postfix func ++(n: inout Int) -> Int { ... }
 ```
 
-The modifier must match the fixity declared for the operator (see [Operator Declarations](#operator-declarations)).
+Operator functions participate in ordinary overload sets. After expression
+association, the two operands and expected result type are checked using the
+same generic inference, conversions, conformance evidence, default comparison,
+and ambiguity rules as a two-argument function call. There is no separate
+operator-overload ranking system.
+
+Failure to find visible metadata for the exact `(infix, spelling)` key is an
+*unknown operator* error. If the metadata exists but none of its ordinary
+function overloads applies to the two operands, the error is instead the usual
+no-applicable-overload error. An ambiguous best implementation is likewise an
+ordinary overload ambiguity. These distinctions keep declaration authority
+separate from callable applicability.
+
+For generic operator functions, the generic parameter clause follows the
+operator symbol, just as it would follow an alphabetic function name. See
+[Operator Declarations](#operator-declarations) for metadata visibility and
+identity.
 
 Lace does not support user-defined named infix functions (using ordinary identifiers as infix operators).
 The logical operators `and` and `or` are built-in syntax with hardcoded short-circuit semantics (see [Expressions](./expressions.md#infix-operator-expressions)), not user-defined operators.
@@ -1094,7 +1149,8 @@ property func parsed_value<T>(this: JSONField) -> T
 Operator Declarations
 ---------------------
 
-An `operator` declaration introduces a new operator symbol and specifies its fixity and precedence group.
+An `operator` declaration introduces a new operator symbol and specifies its
+fixity and, for infix operators, its precedence group.
 This design follows Swift's model of separating operator *declaration* (which establishes the symbol, fixity, and precedence) from operator *implementation* (which is an ordinary `func` declaration using the operator symbol as its name; see [Operator Functions](#operator-functions)).
 
 An infix operator is declared with the `infix` modifier and a precedence group:
@@ -1103,7 +1159,8 @@ An infix operator is declared with the `infix` modifier and a precedence group:
 infix operator ** : ExponentiationPrecedence
 ```
 
-Prefix and postfix operators are declared with the corresponding modifier:
+The identity model reserves corresponding prefix and postfix declaration forms
+for their future metadata-backed features:
 
 ```
 prefix operator √
@@ -1112,16 +1169,65 @@ postfix operator °
 
 Prefix and postfix operators do not belong to a precedence group, since precedence only governs the relative binding of infix operators.
 
-Once an operator is declared, it can be implemented by writing a function with the matching symbol and fixity:
+An operator declaration is non-overloadable metadata keyed by the exact pair
+`(fixity, spelling)`. Consequently, `prefix operator -` and `infix operator -`
+have distinct keys, while two visible `infix operator -` declarations conflict.
+Each valid declaration owns a stable program identity. An infix declaration records the
+stable identity of its precedence group rather than merely retaining the
+group's source spelling.
+
+The named precedence group must resolve to exactly one visible group declaration
+under the provider-closure rules below. A missing or multiply provided group is
+a declaration error rather than a reason to invent a group or choose one by
+source order:
+
+```
+infix operator ** : MissingPrecedence // error: no such precedence group
+```
+
+Metadata visibility is determined from the complete *provider closure* of the
+document containing the use: all module declarations supplied by that document
+and by its visible imported or built-in providers, followed transitively
+through those providers. Every operator key must identify exactly one distinct
+declaration throughout that closure. Reaching the same declaration identity
+through more than one import or re-export path still finds one declaration;
+reaching distinct declarations with the same key is an error even if their
+source text is structurally identical.
+
+Operator metadata does not participate in ordinary lexical shadowing. A nested
+or more local declaration cannot replace metadata supplied by the provider
+closure, and source or import order cannot choose among duplicates. In
+particular, code may add ordinary function overloads that implement a visible
+standard operator, but it may not redeclare that operator's metadata or create
+a second declaration that impersonates it.
+
+For example, the second declaration here is an error rather than a harmless
+redeclaration or a new overload:
+
+```
+infix operator ** : ExponentiationPrecedence
+infix operator ** : ExponentiationPrecedence // error: duplicate metadata
+```
+
+Once an infix operator is declared, it can be implemented by writing a
+function with the matching symbol and fixity:
 
 ```
 infix func **(base: Float, exponent: Float) -> Float { ... }
-prefix func √(n: Float) -> Float { ... }
-postfix func °(degrees: Float) -> Float { ... }
 ```
 
-The standard library declares the common arithmetic, comparison, logical, and bitwise operators.
-User-defined operators follow the same mechanism: declare the operator, then implement it with one or more `func` declarations (potentially generic).
+The standard library uses this mechanism for the currently selected arithmetic
+and comparison operators. Additional arithmetic, logical, and bitwise metadata
+is deferred. User-defined infix operators follow the same mechanism: declare
+the operator, then implement it with one or more `func` declarations
+(potentially generic).
+
+The initial implementation parses, indexes, and executes only infix operator
+declarations and their by-value functions. A token classified as prefix or
+postfix, apart from dedicated language syntax such as `not`, is diagnosed as an
+unsupported fixity until the corresponding metadata-backed feature is
+specified and implemented. Its familiar spelling does not provide fallback
+built-in meaning.
 
 Precedence Group Declarations
 -----------------------------
@@ -1142,8 +1248,51 @@ A precedence group may specify:
 * **`higher_than`** and/or **`lower_than`**: one or more other precedence groups that this group binds more tightly or more loosely than. These define a partial order on precedence.
 * **`associativity`**: one of `left`, `right`, or `none`. Determines how a chain of operators from the same group is parenthesized. An associativity of `none` means the operators cannot be chained without explicit parentheses.
 
-The standard library defines precedence groups for the common arithmetic, comparison, logical, and bitwise operators.
-The complete listing of standard precedence groups and their member operators is in the [Expressions](./expressions.md#standard-operators-and-precedence-groups) chapter.
+Omitting `associativity` means `none`. A group may have at most one
+associativity clause; repeating it is a declaration error even when the values
+agree, and conflicting values are also errors.
+
+Precedence-group metadata is non-overloadable and keyed by its declared name.
+It has the same provider-closure uniqueness and no-shadowing rules as operator
+metadata: repeated paths to one stable declaration identity are harmless, but
+two distinct visible declarations named `AdditionPrecedence` conflict.
+
+Precedence declarations are unordered and may refer to groups declared later:
+
+```
+precedence AdditionPrecedence
+{
+    lower_than: MultiplicationPrecedence
+    higher_than: ComparisonPrecedence
+    associativity: left
+}
+
+precedence ComparisonPrecedence { associativity: none }
+precedence MultiplicationPrecedence { associativity: left }
+```
+
+Each `higher_than` or `lower_than` item contributes a directed, identity-based
+edge from the more tightly binding group to the less tightly binding group.
+Repeating the same directed relation is idempotent, including when one clause
+says `A higher_than B` and another says `B lower_than A`. Implementations may
+lint that redundancy, but it is not a conflicting declaration. An unknown group
+name, a self-edge, or any direct or indirect cycle is an error:
+
+```
+precedence A { higher_than: B }
+precedence B { higher_than: A } // error: A and B form a cycle
+```
+
+The resulting graph is a partial order, and comparisons use its transitive
+closure. Declaration order and table order never supply an unstated edge. See
+[Operator Precedence](./expressions.md#operator-precedence) for the association
+algorithm and examples.
+
+The currently selected standard precedence groups and their member operators
+are listed in the
+[Expressions](./expressions.md#standard-operators-and-precedence-groups)
+chapter. Further arithmetic, logical, and bitwise groups remain future library
+surface rather than implicit members of this partial order.
 
 Generic Declarations
 --------------------

@@ -91,6 +91,17 @@ Adding a new ranking rule carries a burden of proof. It should correspond to
 evidence that a human reader would recognize, not merely make more programs pass
 type checking.
 
+Symbolic operators apply the same discipline in two distinct stages. Their
+fixity and spelling must resolve one stable metadata declaration across the
+complete visible provider closure; lexical nesting, import order, source order,
+or a familiar spelling cannot shadow or choose among competing metadata.
+Association then follows only the explicitly declared partial order of exact
+precedence-group identities. If two neighboring operators genuinely require an
+undeclared comparison, the source is ambiguous and must use parentheses. A
+compiler must not manufacture a total order merely to accept more expressions.
+After association, implementation selection is ordinary overload resolution,
+so it remains subject to the contextual-evidence rule above.
+
 Correctness before Performance
 ------------------------------
 
@@ -113,9 +124,14 @@ options in this order:
 Integer arithmetic illustrates the ladder. Arbitrary-precision integers have
 the cleanest mathematical behavior but are too expensive as the universal
 default. Fixed-width arithmetic may therefore be the ordinary representation,
-while overflow traps rather than silently changing the mathematical result.
-Explicit wrapping operations and arbitrary-precision types serve code that needs
-those different policies.
+while checked standard operations preserve their mathematical contract: a
+required compile-time evaluation diagnoses an out-of-range concrete result,
+and execution in runtime context traps on overflow. Neither context silently
+wraps, and an optimizer may not replace the promised trap with poison,
+undefined behavior, or an assumption that overflow never occurs. These
+semantics belong to the selected standard operation's exact identity, not to a
+familiar spelling that user code may overload. Explicit wrapping operations
+and arbitrary-precision types serve code that needs those different policies.
 
 Undefined behavior is the last and least desirable escape hatch. Lace should
 avoid it to the greatest extent practical. An operation that cannot uphold its

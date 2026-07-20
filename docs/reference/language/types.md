@@ -64,7 +64,7 @@ nested categories:
   `"hello"`, `Int`, or a fully specialized type such as `Array<3, Int>`.
 * A **compile-time term** may be used where compilation requires a value but
   need not denote a single concrete value in isolation. Inside a declaration
-  parameterized by `N: Int`, for example, `N` and `N + 1` are symbolic
+  parameterized by `N: Int32`, for example, `N` and `N + 1` are symbolic
   compile-time terms. Types used in declarations and arguments supplied to
   generic parameters must be compile-time terms.
 * An **arbitrary term** is an unrestricted typed computation. It may depend on runtime
@@ -193,19 +193,76 @@ edges unless the standard library declares them explicitly.
 
 The default type for integer literals is `Int`.
 
-Operations on integer values panic on overflow or underflow.
+The default policy intended for standard fixed-width and platform-integer
+arithmetic is checked arithmetic. The currently specified executable contract
+is narrower: it covers the exact standard-library function declaration
+identities for `Int32` addition, subtraction, multiplication, and less-than
+comparison. Ordinary association and overload resolution must first select one
+of those declarations:
 
-Integer addition is a compile-time-evaluable operation. When an addition is
-used in a context that requires a compile-time term, the compiler evaluates it
-whenever its operands are concrete. The evaluation uses the range of the
-operation's integer type and never wraps: overflow during required compile-time
-evaluation is a compile-time error. If an operand remains symbolic, as in
-`N + 1` inside a generic declaration parameterized by `N: Int`, the addition
-remains a symbolic compile-time term for later substitution and evaluation.
+```
+infix func +(left: Int32, right: Int32) -> Int32
+infix func -(left: Int32, right: Int32) -> Int32
+infix func *(left: Int32, right: Int32) -> Int32
+infix func <(left: Int32, right: Int32) -> Bool
+```
+
+Spelling, operand type, or result type alone does not confer checked-intrinsic
+semantics. A user overload named `+` has the contract expressed by that
+function, not the standard `Int32` addition contract. Broader checked behavior
+for `Int`, the other fixed-width types, and other operations remains intended
+but is not specified by this initial executable subset.
+
+Of these initial declarations, only standard `Int32` addition is designated as
+compile-time evaluable. In a context that requires a compile-time term, a
+selected addition with concrete operands is evaluated in the mathematical range
+of `Int32`. An out-of-range result is a compile-time error and never wraps. If
+an operand remains symbolic, as in `N + 1` inside a generic declaration
+parameterized by `N: Int32`, the selected addition remains a symbolic
+compile-time term. Substitution that makes the operands concrete performs the
+same checked evaluation and can diagnose overflow then. Subtraction,
+multiplication, and less-than comparison remain runtime-only in this initial
+executable subset.
+
+For example:
+
+```
+struct Slots<N: Int32> {}
+
+alias FiveSlots = Slots<2 + 3>
+alias TooManySlots = Slots<2147483647 + 1> // error: checked addition overflows
+alias BadLiteral = Slots<2147483648>       // error: literal is not Int32-representable
+```
+
+Compile-time source uses the same operator metadata, association, and ordinary
+overload decision as runtime source. Only after the exact standard function
+identity has been selected may compile-time evaluation use the corresponding
+intrinsic operation. Representability of an integer literal is a separate
+check: an out-of-range literal is diagnosed while materializing the literal as
+`Int32`, before an enclosing arithmetic operation is evaluated.
+
+At runtime, executing any of the three selected standard arithmetic operations
+traps when its mathematical result is outside the `Int32` range. It never
+wraps, and its implementation may not turn overflow into LLVM poison,
+undefined behavior, or any other optimization assumption that erases the trap.
+An expression in runtime context is not rejected merely because its operands
+look constant or an optimizer can fold it; if execution reaches that operation,
+the checked runtime behavior remains observable. Whether an overflow trap is
+catchable is not yet specified. The selected less-than declaration performs an
+ordinary signed mathematical comparison and returns `Bool`; it cannot overflow.
+
+```
+func increment(value: Int32) -> Int32
+{
+    return value + 1 // traps at runtime when value is 2147483647
+}
+```
 
 > Note:
 >
-> Wrapping variants of the arithmetic operators (that silently wrap on overflow rather than panicking) will be provided in a future revision.
+> Explicit wrapping variants of integer arithmetic will be provided in a
+> future revision. They will be different operations rather than alternate
+> lowering selected by optimization or compilation context.
 
 #### Arbitrary-Precision Integer Types
 

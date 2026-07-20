@@ -301,9 +301,13 @@ by the simple-local assignment contract above.
 
 > Note:
 >
-> Compound assignment expressions like `a += b` are ordinary infix expressions, not a distinct statement form.
-> The operator `+=` is a regular infix operator whose result type is `Unit`, making `a += b` a valid expression statement.
-> The same applies to `-=`, `*=`, `/=`, `%=`, and any other user-defined compound assignment operators.
+> A spelling such as `+=` forms an ordinary symbolic infix operator token, not
+> a distinct assignment statement. It is usable only when the exact infix
+> metadata and an applicable ordinary function implementation are visible;
+> neither its suffix nor a `Unit` result gives it built-in meaning. Standard
+> compound-update declarations and the place-consuming operand behavior needed
+> for `a += b` to update `a` are deferred. By contrast, the single `=` token is
+> assignment punctuation and can never be declared as an operator.
 
 Conditional Statements
 ----------------------

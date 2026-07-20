@@ -276,15 +276,22 @@ Operator Expressions
 
 ### Prefix Operator Expressions
 
-A prefix operator precedes its operand:
+A prefix operator token precedes its operand:
 
 ```
 -x
 !condition
 ```
 
-The prefix `-` performs arithmetic negation.
-The prefix `!` (or equivalently, the keyword `not`) performs logical negation.
+The declaration-backed prefix-operator feature is reserved but not yet
+specified for execution. A symbolic token classified as prefix, including `-`
+or `!`, therefore receives a targeted unsupported-fixity diagnostic rather
+than acquiring meaning from a familiar spelling.
+
+The keyword form `not condition` is separate, dedicated syntax for logical
+negation. It is not an operator token and does not resolve a `prefix operator`
+declaration. A future standard symbolic `!` may provide the same value-level
+operation, but it must do so through the metadata-backed prefix feature.
 
 ### Infix Operator Expressions
 
@@ -293,38 +300,111 @@ An infix operator appears between two operands:
 ```
 a + b
 x * y
-left == right
+left < right
 ```
 
-The logical operators `and` and `or` are built-in with short-circuit evaluation: the right operand is not evaluated if the left operand determines the result.
-Unlike symbolic operators, `and` and `or` are not user-definable---they are hardcoded syntax with their own precedence rules.
+The logical keyword forms `and` and `or` are a deliberate built-in exception.
+They short-circuit: the right operand is not evaluated when the left operand
+determines the result. They are not symbolic operator tokens, are not
+user-definable, and do not resolve operator metadata. Their complete
+association contract, including how an unparenthesized use mixes with symbolic
+operators, remains deferred; source must use explicit parentheses whenever
+more than one association would otherwise be possible.
 
 ### Operator Precedence
 
 Operator precedence in Lace is defined using named *precedence groups* with a partial ordering, rather than numeric precedence levels.
-When the relative precedence of two operators is not defined by the partial order, parentheses are required to disambiguate; omitting them is a compile error.
+Operators and precedence groups are declared using the `operator` and
+`precedence` declaration syntax described in the
+[Declarations](./declarations.md#operator-declarations) chapter. Lexing a
+symbol or recognizing familiar punctuation supplies no precedence.
 
-Operators and precedence groups are declared in the standard library using the `operator` and `precedence` declaration syntax described in the [Declarations](./declarations.md#operator-declarations) chapter.
+Before type checking or overload selection, each classified infix occurrence
+must resolve exactly one visible operator declaration for its `(infix,
+spelling)` key. That declaration supplies one exact precedence-group identity.
+An absent declaration is an unknown-operator error; multiple distinct visible
+metadata providers are a duplicate-metadata error. Neither condition is an
+operator-function overload failure.
+
+Each flat, unparenthesized infix sequence is then associated by iterative
+neighboring reduction:
+
+1. Compare only operator occurrences that currently neighbor one another,
+   using the transitive closure of the precedence-group graph.
+2. A strictly higher group reduces before its lower neighbor. For identical
+   groups, `left` associativity selects the left occurrence, `right` selects
+   the right occurrence, and `none` diagnoses the unparenthesized chain.
+   An occurrence can reduce only when no remaining neighbor binds more tightly;
+   otherwise it waits for that neighbor.
+3. Reduction combines that occurrence and its adjacent operands into one
+   expression node. Continue with the newly neighboring occurrences until one
+   expression remains.
+4. If two neighboring groups are incomparable when their relative binding is
+   required, diagnose both occurrences rather than selecting by declaration
+   order, table order, spelling, or source order.
+
+Independent local reductions may commute. In particular, suppose groups `A`
+and `C` are both higher than `B`, while `A` and `C` are incomparable:
+
+```
+a ^^ b %% c &&& d
+```
+
+For `^^` in `A`, `%%` in `B`, and `&&&` in `C`, the expression uniquely means
+`(a ^^ b) %% (c &&& d)`. The `A` and `C` occurrences never compete as
+neighbors, so their missing relation is not an error. By contrast, the shorter
+sequence `a ^^ b &&& c` directly requires a choice between `A` and `C` and is
+invalid. Either `(a ^^ b) &&& c` or `a ^^ (b &&& c)` supplies that choice.
+
+Parentheses create a nested expression whose interior is associated
+independently. They can therefore resolve incomparability and
+non-associativity, but they do not invent missing operator metadata. Ordinary
+type checking may still accept or reject the calls in the explicitly selected
+tree.
+
+Only after association does each occurrence enter ordinary overload
+resolution as a positional two-argument call. The operands, expected result,
+generic substitutions, conversions, conformance witnesses, and ambiguity
+rules are exactly those of an ordinary function call. The selected declaration
+is retained by stable identity with its conversion and conformance evidence for
+later lowering; an operator-specific overload engine or a second selection by
+spelling would change the program's meaning and is not permitted.
+
+Consequently, declared metadata with no applicable implementation produces an
+ordinary no-applicable-overload error, while two equally good implementations
+produce the ordinary ambiguity diagnostic.
 
 ### Standard Operators and Precedence Groups
 
-The standard library defines the following precedence groups, listed from highest to lowest binding strength:
+The currently normative standard symbolic graph contains only these groups and
+operator declarations:
 
 | Group | Associativity | Operators |
 |-------|---------------|-----------|
-| `ShiftPrecedence` | none | `<<`, `>>` |
-| `MultiplicationPrecedence` | left | `*`, `/`, `%`, `&` |
-| `AdditionPrecedence` | left | `+`, `-`, `\|`, `^` |
-| `RangeFormingPrecedence` | none | `..=`, `..<` |
-| `ComparisonPrecedence` | none | `==`, `!=`, `<`, `>`, `<=`, `>=` |
-| `LogicalAndPrecedence` | left | `and` (built-in) |
-| `LogicalOrPrecedence` | left | `or` (built-in) |
-| `AssignmentPrecedence` | right | `=`, `+=`, `-=`, ... |
+| `MultiplicationPrecedence` | left | `*` |
+| `AdditionPrecedence` | left | `+`, `-` |
+| `ComparisonPrecedence` | none | `<` |
 
-> Note:
->
-> The exact set of standard precedence groups and their relationships is still being refined.
-> The table above is representative of the intended design, not a final specification.
+The declared edges are exactly
+`MultiplicationPrecedence > AdditionPrecedence` and
+`AdditionPrecedence > ComparisonPrecedence`; transitivity also makes
+`MultiplicationPrecedence` higher than `ComparisonPrecedence`. Row order has no
+semantic force. For example, `a + b * c < d` means
+`(a + (b * c)) < d`, while `a < b < c` is invalid because comparison
+associativity is `none`.
+
+The standard division, remainder, shift, range, equality, other relational,
+logical, bitwise, and compound-update operators are intended future library
+surface, but the selected executable graph does not yet install their metadata
+or group relationships. Value-level APIs described elsewhere remain future
+library contracts until that metadata exists. Adding rows to a presentation
+table cannot create such relationships; declarations must do so explicitly.
+
+A single `=` is punctuation belonging to assignment-statement syntax, never an
+operator, and has no precedence-group row. A spelling such as `+=` is an
+operator token and can eventually have its own ordinary metadata and function
+implementations. The place-consuming behavior expected of standard compound
+updates remains deferred; it is not inferred from a spelling ending in `=`.
 
 Function Call Expressions
 ------------------------
@@ -702,12 +782,15 @@ Arms that use predicates the compiler cannot reason about for exhaustiveness (su
 
 ### As Expressions (Type Ascription)
 
-The `as` operator is a *type ascription*: the expression `x as T` checks `x` against the type `T`, and the resulting expression has type `T`.
-
-Type ascription has lower precedence than user-defined symbolic infix
-operators: `a + b as T` ascribes the result of `a + b`. It is
-non-associative, so `value as T as U` is an error; separate conversions must be
-written as separate, explicitly grouped expressions or statements.
+The contextual-keyword form `as` is a *type ascription*: the expression `x as
+T` checks `x` against the type `T`, and the resulting expression has type `T`.
+Despite the conventional name “cast operator,” `as` is dedicated grammar, not
+a symbolic operator token. The same is true of `as?` and `as!`; no
+`operator` declaration gives these forms authority. All three have the same
+language-defined, non-associative precedence below symbolic infix operators;
+they do not obtain that precedence from the symbolic graph. Thus `a + b as T`
+ascribes the result of `a + b`, while `value as T as U` is an error. Separate
+conversions must be written as explicitly grouped expressions or statements.
 
 ```
 let value = 42 as Int64
@@ -727,7 +810,7 @@ If `T` is not a valid type for `x`---that is, if `x` cannot be typed as `T` thro
 
 ### As? Expressions (Conditional Dynamic Cast)
 
-The `as?` operator performs a dynamic cast, returning a value of type `Optional<T>`:
+The `as?` form performs a dynamic cast, returning a value of type `Optional<T>`:
 
 ```
 let add = expr as? AddExpr
@@ -743,7 +826,7 @@ If the cast fails, the result is `null`.
 
 ### As! Expressions (Forced Dynamic Cast)
 
-The `as!` operator performs a dynamic cast that panics if the cast fails at runtime:
+The `as!` form performs a dynamic cast that panics if the cast fails at runtime:
 
 ```
 let add = expr as! AddExpr
@@ -768,6 +851,9 @@ A single expression enclosed in parentheses is a parenthesized expression, which
 ```
 
 A parenthesized expression is not a tuple; `(x)` has exactly the same type and value as `x`.
+The operators inside the parentheses form an independently associated infix
+sequence. The completed parenthesized expression is one operand when the
+surrounding sequence is associated.
 For tuple expressions (two or more comma-separated elements, or zero elements), see [Tuple Expressions](#tuple-expressions) under Literals.
 
 If-Else Expressions

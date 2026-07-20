@@ -74,10 +74,11 @@ See [Built-In Literals](./expressions.md#built-in-literals).
 
 ### Built-In Operator Keywords
 
-The identifiers `and` and `or` are reserved as built-in infix operators with short-circuit evaluation semantics.
-They are not user-definable.
-The identifier `not` is reserved as a built-in prefix operator (equivalent to `!`).
-See [Infix Operator Expressions](./expressions.md#infix-operator-expressions).
+The identifiers `and` and `or` are reserved short-circuit expression forms,
+and `not` is a reserved logical-negation expression form. They are dedicated
+keyword syntax rather than symbolic operator tokens: user declarations cannot
+define them, and symbolic operator lookup does not give them meaning. See
+[Operator Expressions](./expressions.md#operator-expressions).
 
 ### Semi-Keywords
 
@@ -207,6 +208,13 @@ The set of starting and continuation code points need not be the same, but both 
 
 The precise sets of starting and continuation code points will be specified as the language design is finalized.
 
+Forming an operator token establishes only its spelling and, later, its
+whitespace-based fixity classification. It does not declare the operator,
+assign precedence, or give the spelling any built-in meaning. Semantic use of
+a symbolic operator requires visible declaration metadata for the exact
+classified fixity and spelling. For example, lexing `**` does not make `a ** b`
+valid unless an `infix operator **` declaration is visible there.
+
 ### Special Cases
 
 Certain sequences of operator code points are recognized as punctuation rather than operators, as described in the Punctuation section above.
@@ -253,8 +261,11 @@ The intent of these rules is that an operator's classification always matches ho
 
 > Note:
 >
-> The valid operator tokens include typical C-family operators like `+`, `==`, `&&`, and `+=`, but also allow for additional operators, including user-defined ones.
-> The specific set of operators with built-in meaning is largely a matter of the Lace standard library rather than the core language definition, and will be documented separately.
+> The valid operator tokens include typical C-family spellings such as `+`,
+> `==`, `&&`, and `+=`, but also allow user-defined spellings. Except for the
+> dedicated keyword and punctuation forms documented above, familiar spelling
+> confers no authority: the visible operator declaration and selected ordinary
+> function determine meaning.
 
 Scrap Tokens
 ------------
