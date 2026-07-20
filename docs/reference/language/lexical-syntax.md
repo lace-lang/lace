@@ -235,14 +235,25 @@ The lexer does not distinguish these roles and continues to form operator
 tokens by maximal munch. Disambiguation is performed during parsing based on
 context.
 
-When parsing determines that a `<` opens a generic parameter or argument list,
-a corresponding closing delimiter is found by looking for a `>` that balances
-the nesting. Only while expecting such a delimiter may the parser consume one
-leading `>` from an operator token. The consumed delimiter retains its exact
-source subspan, and any operator or punctuation suffix remains available to
-the enclosing parse. Thus the two closers in `Array<3, Array<5, Int32>>` need
-no separating whitespace even though the lexer formed one `>>` token. Outside
-this contextual delimiter operation, `>>` remains one operator token.
+When parsing commits a `<` to a generic parameter or argument list, a
+corresponding closing delimiter is found by looking for a `>` that balances the
+nesting. Only after a generic-application candidate is committable may the
+parser consume leading angle fragments from operator tokens. A speculative
+candidate that falls back to operator grammar does not fragment the token.
+Each consumed delimiter retains its exact source subspan, and any operator or
+punctuation suffix remains available to the enclosing parse. Thus the two
+closers in `Array<3, Array<5, Int32>>` need no separating whitespace even though
+the lexer formed one `>>` token. Outside a committed contextual delimiter
+operation, `>>` remains one operator token.
+
+If a surviving suffix is subsequently used as an operator occurrence, its
+fixity is classified at the fragment's actual edges. The last consumed
+delimiter is its immediately preceding neighbor and follows the ordinary
+directional rule: an opening `<` makes the suffix's left side space-like, while
+a closing `>` is token-like there. The right side uses the raw lexeme following
+the original maximal-munch token. Consequently `Foo<+value>` contains a prefix
+`+`, while the `+` in `Foo<T >+value` is unspaced infix even though trivia
+precedes the original `>+` token.
 
 Operators
 ---------
@@ -270,16 +281,30 @@ In addition, the following special rules apply:
 
 * A single `.` is punctuation. However, an operator may start with *two or more* `.` code points (e.g., `..=` and `..<` are valid operators). The `.` code point is not otherwise allowed in operators.
 
+* A `//` or `/*` comment opener takes priority over continuing a preceding
+  operator token. Thus `value+/* note */other` contains the operator `+`
+  followed by block-comment trivia; it does not contain an operator spelled
+  `+/*`.
+
 ### Operator Classification
 
 Lace classifies each operator token as prefix, postfix, or infix based on the lexemes immediately surrounding it, following a model similar to Swift.
 
-The classification works by examining the lexeme directly to the left and right of the operator and determining whether each side is *space-like* or *token-like*:
+The classification is a property of each operator-token occurrence, not of its
+spelling. It examines the lexeme directly to the left and right of that
+occurrence and determines whether each side is *space-like* or *token-like*:
 
 * All trivia (whitespace, line breaks, comments) is space-like.
-* The beginning and end of the source text are space-like.
-* Certain punctuation tokens are space-like when they appear on the side of the operator that faces them. Opening delimiters (`(`, `[`, `{`) and separators (`,`, `;`, `:`) are space-like on the right side of an operator (i.e., when they precede it). Closing delimiters (`)`, `]`, `}`) and separators are space-like on the left side (i.e., when they follow it).
-* All other tokens are token-like.
+* The beginning and end of the lexed code extent are space-like. For a
+  literate source file, prose outside that code block does not participate.
+* An immediately preceding opening delimiter (`(`, `[`, `{`) or separator
+  (`,`, `;`, `:`) makes the operator's left side space-like.
+* An immediately following closing delimiter (`)`, `]`, `}`) or separator
+  makes the operator's right side space-like.
+* A delimiter facing the other direction remains token-like: an opening
+  delimiter immediately after an operator is token-like on the right, and a
+  closing delimiter immediately before an operator is token-like on the left.
+  All other immediately adjacent tokens are likewise token-like.
 
 Given this, the classification is:
 
@@ -287,6 +312,10 @@ Given this, the classification is:
 * **Postfix operator**: token-like on the left, space-like on the right.
 * **Spaced infix operator**: space-like on both sides.
 * **Unspaced infix operator**: token-like on both sides.
+
+Spaced and unspaced infix occurrences have the same `infix` fixity for
+declaration lookup and all later semantic work. The distinction only explains
+how the lexical classification was reached.
 
 Some examples:
 
@@ -299,11 +328,6 @@ a+b         // + is an unspaced infix operator
 ```
 
 The intent of these rules is that an operator's classification always matches how a reader would naturally interpret it from the surrounding context.
-
-> Note:
->
-> The precise details of which punctuation tokens count as space-like in which positions are still being refined during implementation.
-> The rules above describe the intended behavior; edge cases will be resolved as they arise.
 
 > Note:
 >

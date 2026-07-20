@@ -300,7 +300,6 @@ fn malformed_generic_lists_report_the_precise_unexpected_position() {
     assert_parse_error_at("func bad<T U>(value: T) {}\n", "U");
     assert_parse_error_at("func bad<T(value: T) {}\n", "(");
     assert_parse_error_at("alias Bad = Array<, Int32>\n", ",");
-    assert_parse_error_at("alias Bad = Array<Int32\n", "");
 }
 
 fn only_function(module: &ModuleSyntax) -> &lace_syntax::FunctionDeclarationSyntax {

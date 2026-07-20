@@ -271,6 +271,51 @@ The first example is a sequence of ordinary generic-application and
 member-access expressions; it is not parsed as a special qualified type path.
 Whitespace around angle brackets does not select a different grammar.
 
+The symbolic spellings `<`, `>`, and longer operators containing those code
+points create a syntactic overlap between generic application and infix
+operators. A generic-application candidate is *committable* when the parser can
+recognize a complete angle-delimited argument suffix through its closing `>`
+and the completed postfix expression can then legally end or continue. An
+adjacent ordinary operand or prefix operator is not such a continuation; calls,
+member access, infix or postfix operators, and the delimiters and separators of
+the surrounding grammar are. Commitment contextually splits only the delimiter
+fragments. If the candidate is not committable, the original maximal-munch
+token remains intact for operator parsing.
+
+The viability test covers the complete enclosing candidate rather than greedily
+committing each nested angle pair in isolation. It may therefore revisit an
+inner generic/`<` choice or a closing-delimiter/`>` choice when the greedy form
+would consume a delimiter needed by an enclosing list. This permits ordinary
+operator expressions inside generic arguments, including:
+
+```
+Outer<Foo<left < right>>
+Outer<Middle<Inner<T>> > right>
+```
+
+For focused error recovery, a conservatively closed angle shell with malformed
+arguments may also commit to generic parsing. That diagnostic commitment does
+not make the malformed form valid; it ensures, for example, that
+`Array<, Int32>` reports the unexpected comma rather than reinterpreting `<`.
+Recovery never crosses an unmatched parenthesis, bracket, brace, or statement
+boundary to borrow a closing `>` from an outer construct.
+
+When both interpretations are viable, postfix generic application wins over
+infix parsing. Whitespace never changes that decision:
+
+```
+Foo<Arg>              // generic application
+Foo < Arg >           // the same generic application
+left < right          // infix: there is no complete generic suffix
+left < middle > right // infix: `right` cannot directly follow `left<middle>`
+```
+
+Consequently an unclosed expression-shaped form such as `Foo<Bar` is parsed as
+an infix sequence, just like `Foo < Bar`. Those two forms are intentionally
+indistinguishable at the syntax layer. A checker that knows `Foo` denotes a
+generic value may provide a missing-delimiter suggestion, but the parser must
+not use name lookup, capitalization, or trivia to guess the author's intent.
+
 Operator Expressions
 --------------------
 

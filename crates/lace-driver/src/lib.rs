@@ -1647,7 +1647,9 @@ fn collect_scrap_references_in_declarations(
                 function.body().statements(),
                 parsed_input,
             )?,
-            DeclarationSyntax::Interface(_) => {}
+            DeclarationSyntax::Interface(_)
+            | DeclarationSyntax::Operator(_)
+            | DeclarationSyntax::PrecedenceGroup(_) => {}
             DeclarationSyntax::Implementation(implementation) => {
                 collect_scrap_references_in_declarations(
                     source_manager,

@@ -1387,6 +1387,22 @@ enum IndexedTopLevelPlacement {
     Module(usize),
 }
 
+/// Source role of a parsed operator-function signature at the staging boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OperatorFunctionSyntaxRole {
+    Declaration,
+    Requirement,
+}
+
+impl OperatorFunctionSyntaxRole {
+    fn description(self) -> &'static str {
+        match self {
+            Self::Declaration => "declaration",
+            Self::Requirement => "requirement",
+        }
+    }
+}
+
 impl IndexedTopLevelPlacement {
     fn function_placement(self) -> IndexedFunctionPlacement {
         match self {
@@ -2219,7 +2235,12 @@ struct SemanticChecker<'syntax> {
     indexed_interfaces: Vec<IndexedInterface<'syntax>>,
     indexed_requirements: Vec<IndexedRequirement<'syntax>>,
     indexed_implementations: Vec<IndexedImplementation<'syntax>>,
-    indexed_declaration_spans: HashSet<Span>,
+    /// Source declarations already indexed or rejected during discovery.
+    ///
+    /// Literate traversal may present the same syntax occurrence through more
+    /// than one path. Claiming its span makes indexing and staging diagnostics
+    /// both obey a one-occurrence rule.
+    claimed_declaration_spans: HashSet<Span>,
     diagnostics: Vec<Diagnostic>,
     declaration_scrap_references: &'syntax [ParsedDeclarationScrapReference],
     statement_scrap_references: &'syntax [ParsedStatementScrapReference],
@@ -2401,7 +2422,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             indexed_interfaces: Vec::new(),
             indexed_requirements: Vec::new(),
             indexed_implementations: Vec::new(),
-            indexed_declaration_spans: HashSet::new(),
+            claimed_declaration_spans: HashSet::new(),
             diagnostics: Vec::new(),
             declaration_scrap_references,
             statement_scrap_references,
@@ -2744,6 +2765,19 @@ impl<'syntax> SemanticChecker<'syntax> {
                     );
                 }
                 DeclarationSyntax::Function(function) => {
+                    if function.signature().fixity_modifier().is_some() {
+                        // Repeated literate references may present this exact
+                        // syntax occurrence more than once. Claim its span
+                        // before diagnosing so rejected declarations preserve
+                        // the same one-occurrence rule as indexed declarations.
+                        if self.claimed_declaration_spans.insert(function.span()) {
+                            self.diagnose_unimplemented_operator_function_signature(
+                                function.signature(),
+                                OperatorFunctionSyntaxRole::Declaration,
+                            );
+                        }
+                        continue;
+                    }
                     self.index_function(
                         domain,
                         top_level_placement,
@@ -2754,6 +2788,28 @@ impl<'syntax> SemanticChecker<'syntax> {
                     );
                 }
                 DeclarationSyntax::Interface(interface) => {
+                    let contains_operator_requirement =
+                        interface.body().requirements().iter().any(|requirement| {
+                            let InterfaceRequirementSyntax::Function(requirement) = requirement;
+                            requirement.signature().fixity_modifier().is_some()
+                        });
+                    if contains_operator_requirement {
+                        if self.claimed_declaration_spans.insert(interface.span()) {
+                            for requirement in interface.body().requirements() {
+                                let InterfaceRequirementSyntax::Function(requirement) = requirement;
+                                if requirement.signature().fixity_modifier().is_some() {
+                                    self.diagnose_unimplemented_operator_function_signature(
+                                        requirement.signature(),
+                                        OperatorFunctionSyntaxRole::Requirement,
+                                    );
+                                }
+                            }
+                        }
+                        // A partially indexed interface would publish a
+                        // different contract from its source. Reject the whole
+                        // declaration until every requirement has meaning.
+                        continue;
+                    }
                     self.index_interface(
                         domain,
                         code_block_index,
@@ -2772,6 +2828,36 @@ impl<'syntax> SemanticChecker<'syntax> {
                         implementation,
                     );
                 }
+                DeclarationSyntax::Operator(operator) => {
+                    if !self.claimed_declaration_spans.insert(operator.span()) {
+                        continue;
+                    }
+                    // Operator metadata must never be allocated in ordinary
+                    // lexical declaration lookup. Until a dedicated metadata
+                    // identity exists, rejection is the only honest boundary:
+                    // successful checking must not discard source meaning.
+                    self.emit_diagnostic(Diagnostic::new(
+                        Severity::Error,
+                        "operator declarations are not semantically implemented yet",
+                        Label::new(
+                            operator.infix_token().span(),
+                            "semantic checking cannot index this `infix operator` declaration",
+                        ),
+                    ));
+                }
+                DeclarationSyntax::PrecedenceGroup(precedence) => {
+                    if !self.claimed_declaration_spans.insert(precedence.span()) {
+                        continue;
+                    }
+                    self.emit_diagnostic(Diagnostic::new(
+                        Severity::Error,
+                        "precedence-group declarations are not semantically implemented yet",
+                        Label::new(
+                            precedence.precedence_token().span(),
+                            "semantic checking cannot index this `precedence` declaration",
+                        ),
+                    ));
+                }
                 DeclarationSyntax::ScrapReference(reference) => {
                     self.index_declaration_scrap_reference(
                         domain,
@@ -2786,6 +2872,35 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
     }
 
+    /// Diagnoses a parsed infix function that lacks operator metadata meaning.
+    ///
+    /// A symbolic function requires an exact operator-metadata identity in
+    /// addition to its ordinary callable identity. Treating the spelling as a
+    /// normal function name would publish an incomplete overload contract, so
+    /// this staging boundary emits a source diagnostic. The caller must first
+    /// claim the containing declaration span and invoke this helper only for a
+    /// signature known to carry a fixity modifier.
+    fn diagnose_unimplemented_operator_function_signature(
+        &mut self,
+        signature: &FunctionSignatureSyntax,
+        role: OperatorFunctionSyntaxRole,
+    ) {
+        let fixity_modifier = signature
+            .fixity_modifier()
+            .expect("the staging diagnostic requires an operator-function signature");
+        self.emit_diagnostic(Diagnostic::new(
+            Severity::Error,
+            "operator functions are not semantically implemented yet",
+            Label::new(
+                fixity_modifier.span(),
+                format!(
+                    "semantic checking cannot associate this `infix func` {} with operator metadata",
+                    role.description()
+                ),
+            ),
+        ));
+    }
+
     fn index_alias(
         &mut self,
         domain: DeclarationSyntaxDomain,
@@ -2794,7 +2909,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         implementation_content: Option<DeclContentID>,
         alias: &'syntax AliasDeclarationSyntax,
     ) {
-        if !self.indexed_declaration_spans.insert(alias.span()) {
+        if !self.claimed_declaration_spans.insert(alias.span()) {
             return;
         }
 
@@ -2825,7 +2940,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         // presentation reference.  Its source span identifies the one syntax
         // occurrence within this compiler request, so it receives one semantic
         // binding no matter how many references expose it.
-        if !self.indexed_declaration_spans.insert(function.span()) {
+        if !self.claimed_declaration_spans.insert(function.span()) {
             return;
         }
 
@@ -2860,7 +2975,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         implementation_content: Option<DeclContentID>,
         interface: &'syntax InterfaceDeclarationSyntax,
     ) {
-        if !self.indexed_declaration_spans.insert(interface.span()) {
+        if !self.claimed_declaration_spans.insert(interface.span()) {
             return;
         }
 
@@ -2958,7 +3073,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         owning_implementation: Option<DeclContentID>,
         implementation: &'syntax ImplementationDeclarationSyntax,
     ) {
-        if !self.indexed_declaration_spans.insert(implementation.span()) {
+        if !self.claimed_declaration_spans.insert(implementation.span()) {
             return;
         }
 
@@ -8956,6 +9071,56 @@ mod tests {
         );
     }
 
+    #[test]
+    fn repeated_declaration_scrap_presentation_deduplicates_operator_staging_diagnostics() {
+        let parsed = parse_source_with_scraps(
+            "<<operator surface>>\n\
+             <<operator surface>>=\n\
+                 precedence Arithmetic { associativity: left }\n\
+                 infix operator + : Arithmetic\n\
+                 infix func +(left: Int32, right: Int32) -> Int32 { return left }\n\
+                 interface Addable { infix func +(left: This, right: This) -> This }\n",
+        );
+        let [DeclarationSyntax::ScrapReference(reference)] = parsed.module.declarations() else {
+            panic!("the module should contain one declaration scrap reference");
+        };
+        let mut checker = SemanticChecker::new(&parsed.declaration_scraps, &[]);
+        let module_scope = checker.declarations.module_scope();
+
+        // A higher-level traversal can rediscover a resolved definition through
+        // more than one presentation path. Exercise that seam directly: the
+        // source occurrences, not the number of visits, own diagnostics.
+        for _ in 0..2 {
+            checker.index_declaration_scrap_reference(
+                DeclarationSyntaxDomain::Source,
+                IndexedTopLevelPlacement::Module(0),
+                0,
+                module_scope,
+                None,
+                reference,
+            );
+        }
+
+        assert_eq!(
+            checker.diagnostics.len(),
+            4,
+            "the second presentation must not duplicate the four source diagnostics"
+        );
+        assert_eq!(
+            checker
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.message())
+                .collect::<Vec<_>>(),
+            [
+                "precedence-group declarations are not semantically implemented yet",
+                "operator declarations are not semantically implemented yet",
+                "operator functions are not semantically implemented yet",
+                "operator functions are not semantically implemented yet",
+            ]
+        );
+    }
+
     fn parse_module(text: &str) -> ModuleSyntax {
         let mut sources = SourceManager::new();
         let source_id = sources.add_source("test.lace", text);
@@ -9047,7 +9212,10 @@ mod tests {
                         statement_scraps.push(parsed_reference);
                     }
                 }
-                DeclarationSyntax::Interface(_) | DeclarationSyntax::Implementation(_) => {}
+                DeclarationSyntax::Interface(_)
+                | DeclarationSyntax::Implementation(_)
+                | DeclarationSyntax::Operator(_)
+                | DeclarationSyntax::PrecedenceGroup(_) => {}
                 DeclarationSyntax::ScrapReference(reference) => {
                     let parsed_reference = lace_syntax::parse_resolved_declaration_scrap_reference(
                         &lexed_code_blocks,

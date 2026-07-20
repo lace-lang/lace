@@ -10,6 +10,13 @@
 //! the lexer's span contract. Source-backed failures can therefore carry
 //! ordinary structured diagnostics, while structural failures remain internal
 //! at the driver boundary.
+//!
+//! It also classifies the fixity of an exact symbolic-operator occurrence from
+//! its immediate raw-lexeme neighbors. Parser-facing trivia attachment is not
+//! authoritative for that query. When contextual generic parsing consumes
+//! leading angle-delimiter fragments from a maximal-munch operator token, the
+//! parser supplies the validated suffix boundary so the lexer can classify the
+//! surviving occurrence from its actual left and right edges.
 
 use std::error::Error;
 use std::fmt;
@@ -69,11 +76,148 @@ impl LexedCodeBlock {
             .info(lexeme.info_id())
             .expect("raw lexeme should refer to this code block's pool")
     }
+
+    /// Returns the lexical fixity of the exact token occurrence at `token_index`.
+    ///
+    /// Fixity belongs to an occurrence rather than to an operator spelling:
+    /// the same pooled `+` information can be prefix, infix, and postfix at
+    /// different source positions. The query therefore accepts the parser's
+    /// token-stream index and returns `None` for an out-of-range position or a
+    /// token that is not a symbolic operator.
+    ///
+    /// Classification examines the immediate raw lexemes so that all trivia is
+    /// space-like regardless of how [`Token`] attaches it for presentation.
+    /// The beginning and end of this code block are also space-like.
+    pub fn operator_fixity(&self, token_index: usize) -> Option<OperatorFixity> {
+        let token = self.tokens.get(token_index)?;
+        let info = self.lexeme_info(token.raw_token());
+        if info.kind() != &LexemeKind::Token(TokenKind::Operator) {
+            return None;
+        }
+
+        let left_is_space_like = token
+            .raw_lexeme_index
+            .checked_sub(1)
+            .and_then(|index| self.raw_lexemes.get(index))
+            .is_none_or(|lexeme| self.lexeme_is_space_like_on_operator_left(*lexeme));
+        let right_is_space_like = self
+            .raw_lexemes
+            .get(token.raw_lexeme_index + 1)
+            .is_none_or(|lexeme| self.lexeme_is_space_like_on_operator_right(*lexeme));
+
+        Some(classify_operator_sides(
+            left_is_space_like,
+            right_is_space_like,
+        ))
+    }
+
+    /// Returns fixity for a suffix left after consuming leading angles.
+    ///
+    /// Contextual generic syntax can consume one or more leading `<` or `>`
+    /// delimiters from a maximal-munch operator token and leave the nonempty
+    /// suffix as an operator occurrence. `suffix_start` is its UTF-8 byte offset
+    /// within that token. Every byte before the suffix must be a consumed angle;
+    /// the immediately preceding angle controls the suffix's left side. `<`
+    /// makes that side space-like, while `>` is token-like, in accordance with
+    /// the directional delimiter rules. The right side uses the raw lexeme
+    /// following the complete lexical token.
+    ///
+    /// Returns `None` for any other token or byte range, including a surviving
+    /// `=` that contextual splitting classifies as punctuation. In particular,
+    /// this is not a facility for inventing arbitrary operator substrings.
+    pub fn operator_suffix_fixity_after_leading_angles(
+        &self,
+        token_index: usize,
+        suffix_start: usize,
+    ) -> Option<OperatorFixity> {
+        let token = self.tokens.get(token_index)?;
+        let info = self.lexeme_info(token.raw_token());
+        if info.kind() != &LexemeKind::Token(TokenKind::Operator)
+            || suffix_start == 0
+            || suffix_start >= info.len()
+            || !info.text().is_char_boundary(suffix_start)
+        {
+            return None;
+        }
+        let consumed_prefix = &info.text().as_bytes()[..suffix_start];
+        if !consumed_prefix
+            .iter()
+            .all(|byte| matches!(byte, b'<' | b'>'))
+        {
+            return None;
+        }
+        if &info.text()[suffix_start..] == "=" {
+            // Contextual angle splitting reclassifies this one surviving
+            // punctuation spelling exactly as the parser does. It is not an
+            // operator occurrence and therefore has no operator fixity.
+            return None;
+        }
+        let consumed_angle = consumed_prefix[suffix_start - 1];
+
+        let left_is_space_like = consumed_angle == b'<';
+        let right_is_space_like = self
+            .raw_lexemes
+            .get(token.raw_lexeme_index + 1)
+            .is_none_or(|lexeme| self.lexeme_is_space_like_on_operator_right(*lexeme));
+
+        Some(classify_operator_sides(
+            left_is_space_like,
+            right_is_space_like,
+        ))
+    }
+
+    /// Reports whether a raw lexeme makes the following operator's left side
+    /// space-like.
+    fn lexeme_is_space_like_on_operator_left(&self, lexeme: RawLexeme) -> bool {
+        matches!(
+            self.lexeme_info(lexeme).kind(),
+            LexemeKind::Trivia(_)
+                | LexemeKind::Token(
+                    TokenKind::LeftParenthesis
+                        | TokenKind::LeftBrace
+                        | TokenKind::LeftBracket
+                        | TokenKind::Comma
+                        | TokenKind::Semicolon
+                        | TokenKind::Colon
+                )
+        )
+    }
+
+    /// Reports whether a raw lexeme makes the preceding operator's right side
+    /// space-like.
+    fn lexeme_is_space_like_on_operator_right(&self, lexeme: RawLexeme) -> bool {
+        matches!(
+            self.lexeme_info(lexeme).kind(),
+            LexemeKind::Trivia(_)
+                | LexemeKind::Token(
+                    TokenKind::RightParenthesis
+                        | TokenKind::RightBrace
+                        | TokenKind::RightBracket
+                        | TokenKind::Comma
+                        | TokenKind::Semicolon
+                        | TokenKind::Colon
+                )
+        )
+    }
+}
+
+/// Maps the two lexical side classifications to Lace's three fixities.
+fn classify_operator_sides(left_is_space_like: bool, right_is_space_like: bool) -> OperatorFixity {
+    match (left_is_space_like, right_is_space_like) {
+        (true, false) => OperatorFixity::Prefix,
+        (false, true) => OperatorFixity::Postfix,
+        (true, true) | (false, false) => OperatorFixity::Infix,
+    }
 }
 
 /// A parser-facing token with nearby trivia attached.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Token {
+    /// Position of `raw_token` in its code block's flat raw-lexeme stream.
+    ///
+    /// Retaining this private bridge lets occurrence-sensitive queries inspect
+    /// exact neighboring lexemes without repeatedly searching the stream.
+    raw_lexeme_index: usize,
     leading_trivia: Vec<RawLexeme>,
     raw_token: RawLexeme,
     trailing_trivia: Vec<RawLexeme>,
@@ -247,6 +391,21 @@ pub enum TokenKind {
     ScrapDefinition { append: bool },
     /// A source character that the current lexer does not classify.
     Invalid,
+}
+
+/// Lexical fixity of one exact symbolic operator occurrence.
+///
+/// Both spaced and unspaced infix occurrences use [`Self::Infix`]. Whitespace
+/// only determines the classification; it does not create distinct semantic
+/// fixities or declaration keys.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum OperatorFixity {
+    /// Space-like on the left and token-like on the right.
+    Prefix,
+    /// Space-like on both sides or token-like on both sides.
+    Infix,
+    /// Token-like on the left and space-like on the right.
+    Postfix,
 }
 
 /// Trivia kinds produced by the raw code-block lexer.
@@ -749,14 +908,34 @@ impl<'source> Lexer<'source> {
 
         if self.remaining_text().starts_with("..") {
             self.take_while(|character| character == '.');
-            self.take_while(is_operator_continue);
+            self.take_operator_continuations_before_comment();
         } else if self.remaining_text().starts_with('=') {
             self.take_while(|character| character == '=');
         } else {
-            self.take_while(is_operator_continue);
+            // Comment openers have lexical priority over continuing an
+            // operator. The first character cannot itself begin a comment here
+            // because `lex_one` tries both comment forms before operators.
+            self.advance_char();
+            self.take_operator_continuations_before_comment();
         }
 
         self.push_lexeme(start, TokenKind::Operator.into());
+    }
+
+    /// Consumes operator continuations until a comment opener or another token.
+    ///
+    /// Without the explicit comment boundary, maximal munch would turn source
+    /// such as `+/* explanation */` into a `+/*` operator followed by unrelated
+    /// tokens. Lace instead gives both comment openers lexical priority wherever
+    /// they begin, so the comment remains one trivia lexeme and consequently a
+    /// space-like side of the preceding operator.
+    fn take_operator_continuations_before_comment(&mut self) {
+        while self.peek_char().is_some_and(is_operator_continue)
+            && !self.remaining_text().starts_with("//")
+            && !self.remaining_text().starts_with("/*")
+        {
+            self.advance_char();
+        }
     }
 
     fn scrap_opener_is_allowed(&self) -> bool {
@@ -863,6 +1042,7 @@ fn attach_trivia(lexeme_pool: &LexemePool, raw_lexemes: &[RawLexeme]) -> Attache
         }
 
         let leading_trivia = std::mem::take(&mut pending_leading_trivia);
+        let raw_lexeme_index = index;
         let raw_token = raw_lexeme;
         let mut trailing_trivia = Vec::new();
         index += 1;
@@ -888,6 +1068,7 @@ fn attach_trivia(lexeme_pool: &LexemePool, raw_lexemes: &[RawLexeme]) -> Attache
         }
 
         tokens.push(Token {
+            raw_lexeme_index,
             leading_trivia,
             raw_token,
             trailing_trivia,

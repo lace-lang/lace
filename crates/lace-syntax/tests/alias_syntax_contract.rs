@@ -7,7 +7,9 @@
 
 use lace_literate::TokenRange;
 use lace_source::{BytePosition, SourceManager};
-use lace_syntax::{DeclarationSyntax, DeclarationTerminatorSyntax, ExpressionSyntax, ModuleSyntax};
+use lace_syntax::{
+    BodylessFormTerminatorSyntax, DeclarationSyntax, ExpressionSyntax, ModuleSyntax,
+};
 
 #[test]
 fn alias_initializer_uses_the_ordinary_call_expression_syntax() {
@@ -30,7 +32,7 @@ fn alias_initializer_uses_the_ordinary_call_expression_syntax() {
     assert_eq!(alias.span(), module.span());
     assert!(matches!(
         alias.terminator(),
-        DeclarationTerminatorSyntax::Implicit
+        BodylessFormTerminatorSyntax::Implicit
     ));
 }
 
@@ -71,7 +73,7 @@ fn alias_preserves_an_expression_annotation_and_explicit_terminator() {
     ));
     assert!(matches!(
         other.terminator(),
-        DeclarationTerminatorSyntax::Implicit
+        BodylessFormTerminatorSyntax::Implicit
     ));
 }
 

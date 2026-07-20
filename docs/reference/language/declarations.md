@@ -1464,8 +1464,13 @@ precedence ExponentiationPrecedence
 
 A precedence group may specify:
 
-* **`higher_than`** and/or **`lower_than`**: one or more other precedence groups that this group binds more tightly or more loosely than. These define a partial order on precedence.
+* **`higher_than`** and/or **`lower_than`**: one or more other precedence groups that this group binds more tightly or more loosely than. Multiple names in one clause are separated by commas; the initial grammar does not admit a trailing comma. These define a partial order on precedence.
 * **`associativity`**: one of `left`, `right`, or `none`. Determines how a chain of operators from the same group is parenthesized. An associativity of `none` means the operators cannot be chained without explicit parentheses.
+
+A clause ends with an explicit semicolon, a line break before the next clause,
+or the closing brace. A semicolon permits another clause on the same line.
+Either relation clause may be repeated; syntax preserves every written clause
+and semantic validation combines all of their directed edges.
 
 Omitting `associativity` means `none`. A group may have at most one
 associativity clause; repeating it is a declaration error even when the values

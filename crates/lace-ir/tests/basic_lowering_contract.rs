@@ -242,7 +242,10 @@ fn parse_source_with_scraps(text: &str) -> ParsedSourceWithScraps {
                     );
                 }
             }
-            DeclarationSyntax::Interface(_) | DeclarationSyntax::Implementation(_) => {}
+            DeclarationSyntax::Interface(_)
+            | DeclarationSyntax::Implementation(_)
+            | DeclarationSyntax::Operator(_)
+            | DeclarationSyntax::PrecedenceGroup(_) => {}
             DeclarationSyntax::ScrapReference(reference) => declaration_scraps.push(
                 lace_syntax::parse_resolved_declaration_scrap_reference(
                     &lexed_code_blocks,

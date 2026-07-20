@@ -3,7 +3,7 @@ use std::error::Error;
 use std::fmt;
 
 use lace_diagnostics::{Diagnostic, Label, Severity};
-use lace_lex::{LexedCodeBlock, LexemeKind, TokenKind, TriviaKind};
+use lace_lex::{LexedCodeBlock, LexemeKind, OperatorFixity, TokenKind, TriviaKind};
 use lace_literate::{ResolvedScrapGraph, TokenRange};
 use lace_source::{BytePosition, Span};
 
@@ -105,6 +105,10 @@ pub enum DeclarationSyntax {
     Interface(Box<InterfaceDeclarationSyntax>),
     /// An `implement` declaration.
     Implementation(Box<ImplementationDeclarationSyntax>),
+    /// An infix operator-metadata declaration.
+    Operator(Box<InfixOperatorDeclarationSyntax>),
+    /// A named precedence-group declaration.
+    PrecedenceGroup(Box<PrecedenceGroupDeclarationSyntax>),
     /// A declaration-position literate scrap reference.
     ScrapReference(ScrapReferenceSyntax),
 }
@@ -117,6 +121,8 @@ impl DeclarationSyntax {
             DeclarationSyntax::Function(function) => function.span(),
             DeclarationSyntax::Interface(interface) => interface.span(),
             DeclarationSyntax::Implementation(implementation) => implementation.span(),
+            DeclarationSyntax::Operator(operator) => operator.span(),
+            DeclarationSyntax::PrecedenceGroup(precedence) => precedence.span(),
             DeclarationSyntax::ScrapReference(reference) => reference.span(),
         }
     }
@@ -136,7 +142,7 @@ pub struct AliasDeclarationSyntax {
     annotation: Option<ColonAnnotationSyntax>,
     equals: SyntaxToken,
     value: ExpressionSyntax,
-    terminator: DeclarationTerminatorSyntax,
+    terminator: BodylessFormTerminatorSyntax,
 }
 
 impl AliasDeclarationSyntax {
@@ -171,7 +177,7 @@ impl AliasDeclarationSyntax {
     }
 
     /// Returns how the declaration was terminated.
-    pub fn terminator(&self) -> &DeclarationTerminatorSyntax {
+    pub fn terminator(&self) -> &BodylessFormTerminatorSyntax {
         &self.terminator
     }
 }
@@ -206,21 +212,269 @@ impl ColonAnnotationSyntax {
     }
 }
 
-/// Syntax that terminates a declaration-shaped form without an enclosed body.
+/// Syntax shared by declarations and clauses that end without an enclosed body.
+///
+/// Aliases, operator metadata, precedence clauses, and interface requirements
+/// all preserve the same source-exact distinction between a written semicolon
+/// and an implicit grammar boundary.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum DeclarationTerminatorSyntax {
+pub enum BodylessFormTerminatorSyntax {
     /// An explicit semicolon token.
     Semicolon(SyntaxToken),
     /// An implicit terminator at a line break, closing brace, or end of input.
     Implicit,
 }
 
-impl DeclarationTerminatorSyntax {
+impl BodylessFormTerminatorSyntax {
     /// Returns the explicit semicolon token, if present.
     pub fn semicolon(&self) -> Option<&SyntaxToken> {
         match self {
-            DeclarationTerminatorSyntax::Semicolon(token) => Some(token),
-            DeclarationTerminatorSyntax::Implicit => None,
+            BodylessFormTerminatorSyntax::Semicolon(token) => Some(token),
+            BodylessFormTerminatorSyntax::Implicit => None,
+        }
+    }
+}
+
+/// Concrete syntax for an infix operator-metadata declaration.
+///
+/// This declaration gives a symbolic spelling its infix identity and names the
+/// precedence group that will govern association. It does not implement the
+/// operation; a [`FunctionDeclarationSyntax`] with a matching symbolic name
+/// remains an ordinary callable declaration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InfixOperatorDeclarationSyntax {
+    span: Span,
+    infix_token: SyntaxToken,
+    operator_token: SyntaxToken,
+    symbol: SyntaxToken,
+    colon: SyntaxToken,
+    precedence_group_name: SyntaxToken,
+    terminator: BodylessFormTerminatorSyntax,
+}
+
+impl InfixOperatorDeclarationSyntax {
+    /// Returns the source span covered by the complete declaration.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the contextual `infix` fixity modifier.
+    pub fn infix_token(&self) -> &SyntaxToken {
+        &self.infix_token
+    }
+
+    /// Returns the contextual `operator` introducer.
+    pub fn operator_token(&self) -> &SyntaxToken {
+        &self.operator_token
+    }
+
+    /// Returns the exact symbolic spelling being declared.
+    pub fn symbol(&self) -> &SyntaxToken {
+        &self.symbol
+    }
+
+    /// Returns the colon separating the symbol from its precedence group.
+    pub fn colon(&self) -> &SyntaxToken {
+        &self.colon
+    }
+
+    /// Returns the written precedence-group name before semantic resolution.
+    pub fn precedence_group_name(&self) -> &SyntaxToken {
+        &self.precedence_group_name
+    }
+
+    /// Returns the written semicolon or implicit declaration boundary.
+    pub fn terminator(&self) -> &BodylessFormTerminatorSyntax {
+        &self.terminator
+    }
+}
+
+/// Concrete syntax for one named precedence-group declaration.
+///
+/// Syntax retains the ordered clause body and every written token. Semantic
+/// indexing later owns name resolution, duplicate detection, and graph
+/// validation; none of those unordered meanings are inferred here.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PrecedenceGroupDeclarationSyntax {
+    span: Span,
+    precedence_token: SyntaxToken,
+    name: SyntaxToken,
+    body: PrecedenceGroupBodySyntax,
+}
+
+impl PrecedenceGroupDeclarationSyntax {
+    /// Returns the source span covered by the complete declaration.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the contextual `precedence` introducer.
+    pub fn precedence_token(&self) -> &SyntaxToken {
+        &self.precedence_token
+    }
+
+    /// Returns the declared precedence-group name.
+    pub fn name(&self) -> &SyntaxToken {
+        &self.name
+    }
+
+    /// Returns the brace-delimited source-order clause body.
+    pub fn body(&self) -> &PrecedenceGroupBodySyntax {
+        &self.body
+    }
+}
+
+/// Brace-delimited clauses of a precedence-group declaration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PrecedenceGroupBodySyntax {
+    span: Span,
+    left_brace: SyntaxToken,
+    clauses: Vec<PrecedenceGroupClauseSyntax>,
+    right_brace: SyntaxToken,
+}
+
+impl PrecedenceGroupBodySyntax {
+    /// Returns the source span from the opening through the closing brace.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the opening brace.
+    pub fn left_brace(&self) -> &SyntaxToken {
+        &self.left_brace
+    }
+
+    /// Returns the typed clauses in written order, including repetitions.
+    pub fn clauses(&self) -> &[PrecedenceGroupClauseSyntax] {
+        &self.clauses
+    }
+
+    /// Returns the closing brace.
+    pub fn right_brace(&self) -> &SyntaxToken {
+        &self.right_brace
+    }
+}
+
+/// One grammatically classified precedence-group clause.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PrecedenceGroupClauseSyntax {
+    /// A `higher_than: ...` relation list.
+    HigherThan(PrecedenceRelationClauseSyntax),
+    /// A `lower_than: ...` relation list.
+    LowerThan(PrecedenceRelationClauseSyntax),
+    /// An `associativity: ...` clause.
+    Associativity(PrecedenceAssociativityClauseSyntax),
+}
+
+impl PrecedenceGroupClauseSyntax {
+    /// Returns the source span covered by this clause and its terminator.
+    pub fn span(&self) -> Span {
+        match self {
+            Self::HigherThan(clause) | Self::LowerThan(clause) => clause.span(),
+            Self::Associativity(clause) => clause.span(),
+        }
+    }
+}
+
+/// Concrete syntax for a precedence relation and its nonempty name list.
+///
+/// Repeated names and clauses are preserved deliberately. Whether those names
+/// exist and which identity edges they contribute are semantic questions.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PrecedenceRelationClauseSyntax {
+    span: Span,
+    relation_token: SyntaxToken,
+    colon: SyntaxToken,
+    group_names: Vec<SyntaxToken>,
+    comma_tokens: Vec<SyntaxToken>,
+    terminator: BodylessFormTerminatorSyntax,
+}
+
+impl PrecedenceRelationClauseSyntax {
+    /// Returns the source span covered by the clause and its terminator.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the written `higher_than` or `lower_than` token.
+    pub fn relation_token(&self) -> &SyntaxToken {
+        &self.relation_token
+    }
+
+    /// Returns the colon separating the relation from its names.
+    pub fn colon(&self) -> &SyntaxToken {
+        &self.colon
+    }
+
+    /// Returns the referenced group-name tokens in source order.
+    pub fn group_names(&self) -> &[SyntaxToken] {
+        &self.group_names
+    }
+
+    /// Returns the commas separating group names in source order.
+    pub fn comma_tokens(&self) -> &[SyntaxToken] {
+        &self.comma_tokens
+    }
+
+    /// Returns the written semicolon or implicit clause boundary.
+    pub fn terminator(&self) -> &BodylessFormTerminatorSyntax {
+        &self.terminator
+    }
+}
+
+/// Concrete syntax for one associativity clause.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PrecedenceAssociativityClauseSyntax {
+    span: Span,
+    associativity_token: SyntaxToken,
+    colon: SyntaxToken,
+    value: PrecedenceAssociativitySyntax,
+    terminator: BodylessFormTerminatorSyntax,
+}
+
+impl PrecedenceAssociativityClauseSyntax {
+    /// Returns the source span covered by the clause and its terminator.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the contextual `associativity` clause name.
+    pub fn associativity_token(&self) -> &SyntaxToken {
+        &self.associativity_token
+    }
+
+    /// Returns the colon separating the clause name from its value.
+    pub fn colon(&self) -> &SyntaxToken {
+        &self.colon
+    }
+
+    /// Returns the grammatically classified associativity value.
+    pub fn value(&self) -> &PrecedenceAssociativitySyntax {
+        &self.value
+    }
+
+    /// Returns the written semicolon or implicit clause boundary.
+    pub fn terminator(&self) -> &BodylessFormTerminatorSyntax {
+        &self.terminator
+    }
+}
+
+/// One of the three allowed precedence associativity values.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PrecedenceAssociativitySyntax {
+    /// The contextual value `left`.
+    Left(SyntaxToken),
+    /// The contextual value `right`.
+    Right(SyntaxToken),
+    /// The contextual value `none`.
+    None(SyntaxToken),
+}
+
+impl PrecedenceAssociativitySyntax {
+    /// Returns the exact contextual value token.
+    pub fn token(&self) -> &SyntaxToken {
+        match self {
+            Self::Left(token) | Self::Right(token) | Self::None(token) => token,
         }
     }
 }
@@ -234,6 +488,7 @@ impl DeclarationTerminatorSyntax {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FunctionSignatureSyntax {
     span: Span,
+    fixity_modifier: Option<SyntaxToken>,
     func_token: SyntaxToken,
     name: SyntaxToken,
     generic_parameters: Option<GenericParameterClauseSyntax>,
@@ -246,6 +501,15 @@ impl FunctionSignatureSyntax {
     /// Returns the source span covered by the callable signature.
     pub fn span(&self) -> Span {
         self.span
+    }
+
+    /// Returns the written symbolic-function fixity modifier, if any.
+    ///
+    /// The current executable declaration subset accepts only `infix`; using a
+    /// fixity-neutral accessor keeps the shared signature representation ready
+    /// for the reserved prefix and postfix forms without misnaming its meaning.
+    pub fn fixity_modifier(&self) -> Option<&SyntaxToken> {
+        self.fixity_modifier.as_ref()
     }
 
     /// Returns the `func` introducer token.
@@ -436,7 +700,7 @@ impl InterfaceRequirementSyntax {
 pub struct FunctionRequirementSyntax {
     span: Span,
     signature: FunctionSignatureSyntax,
-    terminator: DeclarationTerminatorSyntax,
+    terminator: BodylessFormTerminatorSyntax,
 }
 
 impl FunctionRequirementSyntax {
@@ -450,8 +714,8 @@ impl FunctionRequirementSyntax {
         &self.signature
     }
 
-    /// Returns the explicit or line-delimited requirement terminator.
-    pub fn terminator(&self) -> &DeclarationTerminatorSyntax {
+    /// Returns the written semicolon or implicit requirement boundary.
+    pub fn terminator(&self) -> &BodylessFormTerminatorSyntax {
         &self.terminator
     }
 }
@@ -2105,6 +2369,7 @@ enum SyntaxConstruct {
     IfStatement,
     InterfaceDeclaration,
     ImplementationDeclaration,
+    PrecedenceGroupDeclaration,
     ReturnStatement,
 }
 
@@ -2116,10 +2381,54 @@ enum SyntaxConstruct {
 /// leading angle of `>>`) as an infix operation.  Keeping this boundary as an
 /// explicit parser input confines that exception to angle-delimited lists;
 /// ordinary expressions remain free to use `>` as an operator.
+///
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ExpressionBoundary {
     Ordinary,
     ClosingAngle,
+}
+
+/// Whether expression parsing is producing committed CST or probing structure.
+///
+/// A generic-application probe admits the reserved shapes of prefix and postfix
+/// operators so `Foo<+value>` can establish its complete angle suffix before
+/// the selected-subset diagnostic for `+` is emitted. Each failed attempt rolls
+/// back; a successful attempt may publish only ordinary CST, never the
+/// probe-only placeholder shapes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExpressionParsePurpose {
+    Committed,
+    GenericApplicationProbe,
+}
+
+/// One ambiguous structural choice explored by generic-application probing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GenericProbeDecisionKind {
+    NestedApplication,
+    ClosingAngle,
+}
+
+/// A prescribed choice for one decision encountered during a probe attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct GenericProbeDecision {
+    kind: GenericProbeDecisionKind,
+    choose_delimited_form: bool,
+}
+
+/// Backtracking state shared by every nested choice in one outer probe.
+#[derive(Debug, Default)]
+struct GenericApplicationProbeState {
+    decisions: Vec<GenericProbeDecision>,
+    next_decision: usize,
+    reserved_operator_error: Option<ParseError>,
+}
+
+/// Non-angle grouping tracked by malformed generic-candidate recovery.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GroupingDelimiter {
+    Parenthesis,
+    Bracket,
+    Brace,
 }
 
 impl SyntaxConstruct {
@@ -2128,7 +2437,8 @@ impl SyntaxConstruct {
             SyntaxConstruct::AliasDeclaration
             | SyntaxConstruct::FunctionDeclaration
             | SyntaxConstruct::InterfaceDeclaration
-            | SyntaxConstruct::ImplementationDeclaration => SyntaxCategory::Declaration,
+            | SyntaxConstruct::ImplementationDeclaration
+            | SyntaxConstruct::PrecedenceGroupDeclaration => SyntaxCategory::Declaration,
             SyntaxConstruct::BindingStatement
             | SyntaxConstruct::IfStatement
             | SyntaxConstruct::ReturnStatement => SyntaxCategory::Statement,
@@ -2151,6 +2461,7 @@ impl SyntaxRegistry {
         registry.register("func", SyntaxConstruct::FunctionDeclaration);
         registry.register("interface", SyntaxConstruct::InterfaceDeclaration);
         registry.register("implement", SyntaxConstruct::ImplementationDeclaration);
+        registry.register("precedence", SyntaxConstruct::PrecedenceGroupDeclaration);
         registry.register("if", SyntaxConstruct::IfStatement);
         registry.register("let", SyntaxConstruct::BindingStatement);
         registry.register("return", SyntaxConstruct::ReturnStatement);
@@ -2186,6 +2497,8 @@ struct Parser<'code> {
     /// cursor while allowing nested parsers to consume adjacent angle brackets
     /// one at a time.
     pending_token_fragment: Option<SyntaxToken>,
+    expression_parse_purpose: ExpressionParsePurpose,
+    generic_application_probe: Option<GenericApplicationProbeState>,
     registry: SyntaxRegistry,
     context_stack: Vec<&'static str>,
 }
@@ -2197,6 +2510,8 @@ impl<'code> Parser<'code> {
             cursor: range.start(),
             range,
             pending_token_fragment: None,
+            expression_parse_purpose: ExpressionParsePurpose::Committed,
+            generic_application_probe: None,
             registry: SyntaxRegistry::standard(),
             context_stack: Vec::new(),
         }
@@ -2244,6 +2559,13 @@ impl<'code> Parser<'code> {
                 .map(DeclarationSyntax::ScrapReference);
         }
 
+        if matches!(
+            self.current_token_text(),
+            Some("infix" | "prefix" | "postfix")
+        ) {
+            return self.parse_fixity_modified_declaration();
+        }
+
         let Some(construct) = self.construct_for_lookahead(SyntaxCategory::Declaration) else {
             return Err(self.error_at_current(
                 "expected a declaration",
@@ -2268,12 +2590,228 @@ impl<'code> Parser<'code> {
                 .parse_implementation_declaration()
                 .map(Box::new)
                 .map(DeclarationSyntax::Implementation),
+            SyntaxConstruct::PrecedenceGroupDeclaration => self
+                .parse_precedence_group_declaration()
+                .map(Box::new)
+                .map(DeclarationSyntax::PrecedenceGroup),
             SyntaxConstruct::BindingStatement
             | SyntaxConstruct::IfStatement
             | SyntaxConstruct::ReturnStatement => {
                 unreachable!("statements are not declarations")
             }
         }
+    }
+
+    /// Parses a declaration whose first token is a contextual fixity word.
+    ///
+    /// Only the exact `infix operator` and `infix func` heads enter the selected
+    /// syntax subset. Prefix and postfix heads receive explicit deferral
+    /// diagnostics, while any other second token is diagnosed as a malformed
+    /// head. The words remain ordinary identifiers in positions that have not
+    /// already selected declaration grammar.
+    fn parse_fixity_modified_declaration(&mut self) -> Result<DeclarationSyntax, ParseError> {
+        let fixity = self
+            .current_token_text()
+            .expect("fixity-modified lookahead starts on an identifier")
+            .to_owned();
+        let begins_operator = self.next_token_is_contextual_identifier("operator");
+        let begins_function = self.next_token_is_contextual_identifier("func");
+
+        if fixity != "infix" && (begins_operator || begins_function) {
+            let construct = if begins_operator {
+                "operator declarations"
+            } else {
+                "operator functions"
+            };
+            let role = if begins_operator {
+                "declaration"
+            } else {
+                "function"
+            };
+            return Err(self.error_at_current(
+                format!("{fixity} {construct} are not implemented yet"),
+                format!("this {role} has {fixity} fixity"),
+            ));
+        }
+
+        if begins_operator {
+            return self
+                .parse_infix_operator_declaration()
+                .map(Box::new)
+                .map(DeclarationSyntax::Operator);
+        }
+        if begins_function {
+            return self
+                .parse_function_declaration()
+                .map(Box::new)
+                .map(DeclarationSyntax::Function);
+        }
+
+        self.consume_current_token()?;
+        Err(self.error_at_current(
+            "expected `operator` or `func` after fixity modifier",
+            "this token cannot complete a fixity-modified declaration head",
+        ))
+    }
+
+    /// Parses the selected source-exact infix operator metadata form.
+    fn parse_infix_operator_declaration(
+        &mut self,
+    ) -> Result<InfixOperatorDeclarationSyntax, ParseError> {
+        self.context_stack
+            .push("while parsing an infix operator declaration");
+
+        let result = (|| {
+            let infix_token = self.expect_contextual_identifier("infix", "`infix`")?;
+            let operator_token = self.expect_contextual_identifier("operator", "`operator`")?;
+            let symbol = self.expect_token_kind(TokenKind::Operator, "operator symbol")?;
+            let colon = self.expect_token_kind(TokenKind::Colon, "`:` after operator symbol")?;
+            let precedence_group_name = self.expect_user_defined_name("precedence-group name")?;
+            let terminator = self.parse_declaration_terminator()?;
+            let end_span = terminator
+                .semicolon()
+                .map_or_else(|| precedence_group_name.span(), SyntaxToken::span);
+
+            Ok(InfixOperatorDeclarationSyntax {
+                span: span_between(infix_token.span(), end_span),
+                infix_token,
+                operator_token,
+                symbol,
+                colon,
+                precedence_group_name,
+                terminator,
+            })
+        })();
+
+        self.context_stack.pop();
+        result
+    }
+
+    /// Parses one named precedence group without assigning graph meaning.
+    fn parse_precedence_group_declaration(
+        &mut self,
+    ) -> Result<PrecedenceGroupDeclarationSyntax, ParseError> {
+        self.context_stack
+            .push("while parsing a precedence-group declaration");
+
+        let result = (|| {
+            let precedence_token =
+                self.expect_contextual_identifier("precedence", "`precedence`")?;
+            let name = self.expect_user_defined_name("precedence-group name")?;
+            let body = self.parse_precedence_group_body()?;
+            let span = span_between(precedence_token.span(), body.span());
+
+            Ok(PrecedenceGroupDeclarationSyntax {
+                span,
+                precedence_token,
+                name,
+                body,
+            })
+        })();
+
+        self.context_stack.pop();
+        result
+    }
+
+    /// Parses the ordered source clauses inside one precedence-group body.
+    fn parse_precedence_group_body(&mut self) -> Result<PrecedenceGroupBodySyntax, ParseError> {
+        let left_brace = self.expect_token_kind(TokenKind::LeftBrace, "`{`")?;
+        let mut clauses = Vec::new();
+
+        while !self.is_at_end() && self.current_token_kind() != Some(&TokenKind::RightBrace) {
+            clauses.push(self.parse_precedence_group_clause()?);
+        }
+
+        let right_brace = self.expect_token_kind(TokenKind::RightBrace, "`}`")?;
+        let span = span_between(left_brace.span(), right_brace.span());
+        Ok(PrecedenceGroupBodySyntax {
+            span,
+            left_brace,
+            clauses,
+            right_brace,
+        })
+    }
+
+    /// Selects a typed precedence clause from its exact contextual introducer.
+    fn parse_precedence_group_clause(&mut self) -> Result<PrecedenceGroupClauseSyntax, ParseError> {
+        match self.current_token_text() {
+            Some("higher_than") => self
+                .parse_precedence_relation_clause()
+                .map(PrecedenceGroupClauseSyntax::HigherThan),
+            Some("lower_than") => self
+                .parse_precedence_relation_clause()
+                .map(PrecedenceGroupClauseSyntax::LowerThan),
+            Some("associativity") => self
+                .parse_precedence_associativity_clause()
+                .map(PrecedenceGroupClauseSyntax::Associativity),
+            _ => Err(self.error_at_current(
+                "expected a precedence-group clause",
+                "expected `higher_than`, `lower_than`, or `associativity` here",
+            )),
+        }
+    }
+
+    /// Parses one nonempty comma-separated precedence relation list.
+    fn parse_precedence_relation_clause(
+        &mut self,
+    ) -> Result<PrecedenceRelationClauseSyntax, ParseError> {
+        let relation_token = self.consume_current_token()?;
+        let colon = self.expect_token_kind(TokenKind::Colon, "`:` after precedence relation")?;
+        let mut group_names = vec![self.expect_user_defined_name("precedence-group name")?];
+        let mut comma_tokens = Vec::new();
+
+        while self.current_token_kind() == Some(&TokenKind::Comma) {
+            comma_tokens.push(self.consume_current_token()?);
+            group_names.push(self.expect_user_defined_name("precedence-group name after comma")?);
+        }
+
+        let terminator = self.parse_precedence_clause_terminator()?;
+        let last_name = group_names
+            .last()
+            .expect("a parsed precedence relation has at least one name");
+        let end_span = terminator
+            .semicolon()
+            .map_or_else(|| last_name.span(), SyntaxToken::span);
+        Ok(PrecedenceRelationClauseSyntax {
+            span: span_between(relation_token.span(), end_span),
+            relation_token,
+            colon,
+            group_names,
+            comma_tokens,
+            terminator,
+        })
+    }
+
+    /// Parses one grammatically closed associativity clause.
+    fn parse_precedence_associativity_clause(
+        &mut self,
+    ) -> Result<PrecedenceAssociativityClauseSyntax, ParseError> {
+        let associativity_token =
+            self.expect_contextual_identifier("associativity", "`associativity`")?;
+        let colon = self.expect_token_kind(TokenKind::Colon, "`:` after `associativity`")?;
+        let value = match self.current_token_text() {
+            Some("left") => PrecedenceAssociativitySyntax::Left(self.consume_current_token()?),
+            Some("right") => PrecedenceAssociativitySyntax::Right(self.consume_current_token()?),
+            Some("none") => PrecedenceAssociativitySyntax::None(self.consume_current_token()?),
+            _ => {
+                return Err(self.error_at_current(
+                    "expected a precedence associativity",
+                    "expected `left`, `right`, or `none` here",
+                ));
+            }
+        };
+        let terminator = self.parse_precedence_clause_terminator()?;
+        let end_span = terminator
+            .semicolon()
+            .map_or_else(|| value.token().span(), SyntaxToken::span);
+
+        Ok(PrecedenceAssociativityClauseSyntax {
+            span: span_between(associativity_token.span(), end_span),
+            associativity_token,
+            colon,
+            value,
+            terminator,
+        })
     }
 
     fn parse_alias_declaration(&mut self) -> Result<AliasDeclarationSyntax, ParseError> {
@@ -2300,8 +2838,8 @@ impl<'code> Parser<'code> {
             let value = self.parse_expression()?;
             let terminator = self.parse_declaration_terminator()?;
             let end_span = match &terminator {
-                DeclarationTerminatorSyntax::Semicolon(semicolon) => semicolon.span(),
-                DeclarationTerminatorSyntax::Implicit => value.span(),
+                BodylessFormTerminatorSyntax::Semicolon(semicolon) => semicolon.span(),
+                BodylessFormTerminatorSyntax::Implicit => value.span(),
             };
             let span = span_between(alias_token.span(), end_span);
 
@@ -2343,8 +2881,17 @@ impl<'code> Parser<'code> {
     }
 
     fn parse_function_signature(&mut self) -> Result<FunctionSignatureSyntax, ParseError> {
-        let func_token = self.expect_token_kind(TokenKind::Identifier, "`func`")?;
-        let name = self.expect_user_defined_name("function name")?;
+        let fixity_modifier = if self.current_token_is_contextual_identifier("infix") {
+            Some(self.consume_current_token()?)
+        } else {
+            None
+        };
+        let func_token = self.expect_contextual_identifier("func", "`func`")?;
+        let name = if fixity_modifier.is_some() {
+            self.consume_operator_function_name()?
+        } else {
+            self.expect_user_defined_name("function name")?
+        };
         let generic_parameters = if self.current_token_starts_with_opening_angle() {
             Some(self.parse_generic_parameter_clause()?)
         } else {
@@ -2365,10 +2912,14 @@ impl<'code> Parser<'code> {
             },
             WhereClauseSyntax::span,
         );
-        let span = span_between(func_token.span(), end_span);
+        let start_span = fixity_modifier
+            .as_ref()
+            .map_or_else(|| func_token.span(), SyntaxToken::span);
+        let span = span_between(start_span, end_span);
 
         Ok(FunctionSignatureSyntax {
             span,
+            fixity_modifier,
             func_token,
             name,
             generic_parameters,
@@ -2376,6 +2927,56 @@ impl<'code> Parser<'code> {
             return_type,
             where_clause,
         })
+    }
+
+    /// Consumes the symbolic name of an infix function signature.
+    ///
+    /// Maximal-munch lexing combines an operator with an adjacent generic
+    /// opener, so `+<T>` begins with one `+<` token. When the following lexical
+    /// token can begin or close a generic parameter clause, this operation
+    /// returns the operator prefix and leaves the final `<` as an exact pending
+    /// fragment. A spelling such as `<<(` has no such generic evidence and
+    /// therefore remains the complete `<<` operator name.
+    fn consume_operator_function_name(&mut self) -> Result<SyntaxToken, ParseError> {
+        let token = self.expect_token_kind(TokenKind::Operator, "operator function name")?;
+        let followed_by_generic_content = self.current_token_kind() == Some(&TokenKind::Identifier)
+            || self.current_token_starts_with_closing_angle();
+        if token.text().len() == 1 || !token.text().ends_with('<') || !followed_by_generic_content {
+            return Ok(token);
+        }
+
+        let split_offset = token.text().len() - 1;
+        let split_position = BytePosition::new(token.span().start().offset() + split_offset);
+        let name_span = Span::new(
+            token.span().source_id(),
+            token.span().start(),
+            split_position,
+        )
+        .expect("an operator-name prefix should form a valid source span");
+        let opener_span = Span::new(token.span().source_id(), split_position, token.span().end())
+            .expect("a trailing generic opener should form a valid source span");
+        let name = SyntaxToken {
+            origin: SyntaxTokenOrigin {
+                lexical_token_index: token.origin.lexical_token_index,
+                fragment_start: token.origin.fragment_start,
+                fragment_end: token.origin.fragment_end - 1,
+            },
+            kind: TokenKind::Operator,
+            text: token.text[..split_offset].to_owned(),
+            span: name_span,
+        };
+        self.pending_token_fragment = Some(SyntaxToken {
+            origin: SyntaxTokenOrigin {
+                lexical_token_index: token.origin.lexical_token_index,
+                fragment_start: token.origin.fragment_end - 1,
+                fragment_end: token.origin.fragment_end,
+            },
+            kind: TokenKind::Operator,
+            text: "<".to_owned(),
+            span: opener_span,
+        });
+
+        Ok(name)
     }
 
     fn parse_interface_declaration(&mut self) -> Result<InterfaceDeclarationSyntax, ParseError> {
@@ -2416,20 +3017,33 @@ impl<'code> Parser<'code> {
         let mut requirements = Vec::new();
 
         while !self.is_at_end() && self.current_token_kind() != Some(&TokenKind::RightBrace) {
-            if self.current_token_kind() != Some(&TokenKind::Identifier)
-                || self.current_token_text() != Some("func")
+            if matches!(self.current_token_text(), Some("prefix" | "postfix"))
+                && self.next_token_is_contextual_identifier("func")
             {
+                let fixity = self
+                    .current_token_text()
+                    .expect("operator-function lookahead starts on its modifier");
+                return Err(self.error_at_current(
+                    format!("{fixity} operator functions are not implemented yet"),
+                    format!("this function has {fixity} fixity"),
+                ));
+            }
+
+            let begins_plain_function = self.current_token_is_contextual_identifier("func");
+            let begins_infix_function = self.current_token_is_contextual_identifier("infix")
+                && self.next_token_is_contextual_identifier("func");
+            if !begins_plain_function && !begins_infix_function {
                 return Err(self.error_at_current(
                     "expected an interface requirement",
-                    "the current interface surface admits only bodyless `func` requirements",
+                    "expected a bodyless `func` or `infix func` requirement",
                 ));
             }
 
             let signature = self.parse_function_signature()?;
             let terminator = self.parse_interface_requirement_terminator()?;
             let end_span = match &terminator {
-                DeclarationTerminatorSyntax::Semicolon(semicolon) => semicolon.span(),
-                DeclarationTerminatorSyntax::Implicit => signature.span(),
+                BodylessFormTerminatorSyntax::Semicolon(semicolon) => semicolon.span(),
+                BodylessFormTerminatorSyntax::Implicit => signature.span(),
             };
             let span = span_between(signature.span(), end_span);
             requirements.push(InterfaceRequirementSyntax::Function(Box::new(
@@ -2766,7 +3380,8 @@ impl<'code> Parser<'code> {
                 SyntaxConstruct::AliasDeclaration
                 | SyntaxConstruct::FunctionDeclaration
                 | SyntaxConstruct::InterfaceDeclaration
-                | SyntaxConstruct::ImplementationDeclaration => {
+                | SyntaxConstruct::ImplementationDeclaration
+                | SyntaxConstruct::PrecedenceGroupDeclaration => {
                     unreachable!("declarations are not statements")
                 }
             };
@@ -3107,7 +3722,7 @@ impl<'code> Parser<'code> {
             ));
         }
 
-        let type_expression = self.parse_postfix_expression()?;
+        let type_expression = self.parse_postfix_expression(boundary)?;
         if self.current_token_is_contextual_identifier("as") {
             return Err(self.error_at_current(
                 "chained type ascriptions are not allowed",
@@ -3135,10 +3750,8 @@ impl<'code> Parser<'code> {
         &mut self,
         boundary: ExpressionBoundary,
     ) -> Result<ExpressionSyntax, ParseError> {
-        let first_operand = self.parse_postfix_expression()?;
-        if self.infix_sequence_ends_at(boundary)
-            || self.current_token_kind() != Some(&TokenKind::Operator)
-        {
+        let first_operand = self.parse_postfix_expression(boundary)?;
+        if !self.current_token_continues_infix_sequence(boundary)? {
             return Ok(first_operand);
         }
 
@@ -3147,13 +3760,11 @@ impl<'code> Parser<'code> {
         let mut operators = Vec::new();
         let last_span = loop {
             operators.push(self.consume_current_token()?);
-            let operand = self.parse_postfix_expression()?;
+            let operand = self.parse_postfix_expression(boundary)?;
             let operand_span = operand.span();
             operands.push(operand);
 
-            if self.infix_sequence_ends_at(boundary)
-                || self.current_token_kind() != Some(&TokenKind::Operator)
-            {
+            if !self.current_token_continues_infix_sequence(boundary)? {
                 break operand_span;
             }
         };
@@ -3168,34 +3779,586 @@ impl<'code> Parser<'code> {
         )))
     }
 
-    fn infix_sequence_ends_at(&self, boundary: ExpressionBoundary) -> bool {
-        boundary == ExpressionBoundary::ClosingAngle
+    /// Reports whether the current token is an admitted infix occurrence.
+    ///
+    /// Prefix and postfix occurrences are diagnosed here before a flat infix
+    /// node can erase their lexical intent. A closing angle that still belongs
+    /// to a generic boundary is handled before classification; any symbolic
+    /// suffix left after the final closer is classified as its own fragment.
+    fn current_token_continues_infix_sequence(
+        &mut self,
+        boundary: ExpressionBoundary,
+    ) -> Result<bool, ParseError> {
+        if boundary == ExpressionBoundary::ClosingAngle
             && self.current_token_starts_with_closing_angle()
+        {
+            if self.expression_parse_purpose == ExpressionParsePurpose::GenericApplicationProbe
+                && self.current_operator_fixity() == Some(OperatorFixity::Infix)
+                && !self.take_generic_probe_decision(GenericProbeDecisionKind::ClosingAngle)
+            {
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+
+        if self.current_token_kind() != Some(&TokenKind::Operator) {
+            return Ok(false);
+        }
+
+        match self.current_operator_fixity() {
+            Some(OperatorFixity::Infix) => Ok(true),
+            Some(fixity @ (OperatorFixity::Prefix | OperatorFixity::Postfix)) => {
+                Err(self.unsupported_operator_expression_error(fixity))
+            }
+            None => Ok(false),
+        }
     }
 
-    fn parse_postfix_expression(&mut self) -> Result<ExpressionSyntax, ParseError> {
-        let mut expression = self.parse_primary_expression()?;
+    fn parse_postfix_expression(
+        &mut self,
+        boundary: ExpressionBoundary,
+    ) -> Result<ExpressionSyntax, ParseError> {
+        let mut expression = self.parse_primary_expression(boundary)?;
 
         loop {
-            expression = if self.current_token_kind() == Some(&TokenKind::LeftParenthesis) {
-                ExpressionSyntax::Call(Box::new(self.parse_call_expression(expression)?))
-            } else if self.current_token_starts_with_opening_angle() {
-                ExpressionSyntax::GenericApplication(Box::new(
-                    self.parse_generic_application_expression(expression)?,
-                ))
-            } else if self.current_token_kind() == Some(&TokenKind::Dot) {
-                ExpressionSyntax::MemberAccess(Box::new(
+            if self.current_token_kind() == Some(&TokenKind::LeftParenthesis) {
+                expression =
+                    ExpressionSyntax::Call(Box::new(self.parse_call_expression(expression)?));
+                continue;
+            }
+
+            if self.current_token_starts_with_opening_angle() {
+                if self.expression_parse_purpose == ExpressionParsePurpose::GenericApplicationProbe
+                    && self.take_generic_probe_decision(GenericProbeDecisionKind::NestedApplication)
+                {
+                    let generic_application =
+                        self.parse_generic_application_expression(expression)?;
+                    expression =
+                        ExpressionSyntax::GenericApplication(Box::new(generic_application));
+                    continue;
+                }
+                if self.expression_parse_purpose == ExpressionParsePurpose::Committed {
+                    if let Some(generic_application) =
+                        self.try_parse_generic_application_candidate(&expression, boundary)?
+                    {
+                        expression =
+                            ExpressionSyntax::GenericApplication(Box::new(generic_application));
+                        continue;
+                    }
+                }
+            }
+
+            if self.current_token_kind() == Some(&TokenKind::Dot) {
+                expression = ExpressionSyntax::MemberAccess(Box::new(
                     self.parse_member_access_expression(expression)?,
-                ))
-            } else {
-                break;
-            };
+                ));
+                continue;
+            }
+
+            if self.expression_parse_purpose == ExpressionParsePurpose::GenericApplicationProbe
+                && self.current_operator_fixity() == Some(OperatorFixity::Postfix)
+            {
+                if boundary == ExpressionBoundary::ClosingAngle
+                    && self.current_token_starts_with_closing_angle()
+                    && self.take_generic_probe_decision(GenericProbeDecisionKind::ClosingAngle)
+                {
+                    break;
+                }
+                // The committed parser diagnoses this reserved form. During a
+                // generic-suffix probe only its structural position matters;
+                // consuming it lets a later `>` prove the surrounding suffix.
+                self.record_reserved_operator_probe_error(OperatorFixity::Postfix);
+                self.consume_current_token()?;
+                continue;
+            }
+
+            break;
         }
 
         Ok(expression)
     }
 
-    fn parse_primary_expression(&mut self) -> Result<ExpressionSyntax, ParseError> {
+    /// Parses a generic candidate by backtracking all nested angle choices.
+    ///
+    /// Generic application and infix angles deliberately overlap. Each probe
+    /// attempt prefers nested generic applications and closing delimiters, then
+    /// revisits the most recent choice when that greedy interpretation prevents
+    /// the outer candidate from reaching a valid continuation. The successful
+    /// attempt's CST and cursor are published directly, so its chosen token
+    /// fragments never need to be reconstructed by a second parse.
+    ///
+    /// Probe-only prefix/postfix placeholders establish structural viability
+    /// for forms such as `Foo<+value>`, but their focused unsupported-fixity
+    /// error is retained and returned instead of publishing placeholder CST.
+    /// If every well-formed alternative fails, conservative malformed-shell
+    /// recovery may retain the farthest argument diagnostic. Every other path
+    /// restores the exact cursor and pending token fragment.
+    fn try_parse_generic_application_candidate(
+        &mut self,
+        base: &ExpressionSyntax,
+        boundary: ExpressionBoundary,
+    ) -> Result<Option<GenericApplicationExpressionSyntax>, ParseError> {
+        debug_assert_eq!(
+            self.expression_parse_purpose,
+            ExpressionParsePurpose::Committed
+        );
+        debug_assert!(self.generic_application_probe.is_none());
+        if !self.generic_candidate_has_possible_closer() {
+            return Ok(None);
+        }
+
+        let saved_cursor = self.cursor;
+        let saved_fragment = self.pending_token_fragment.clone();
+        let saved_context_depth = self.context_stack.len();
+        // Limiting replay to the square of the remaining token count replaces
+        // exponential choice enumeration with a deterministic polynomial
+        // resource bound. Contextual angle splitting currently copies operator
+        // suffix text, so the conservative source-size bound is O(n⁴), not the
+        // tighter O(n³) bound a span-only fragment representation could provide.
+        // Ordinary generic syntax uses only a small fraction of this budget;
+        // unusually ambiguous valid source can make its roles explicit with
+        // parentheses.
+        let remaining_tokens = self.range.end().saturating_sub(saved_cursor).max(1);
+        let attempt_budget = remaining_tokens.saturating_mul(remaining_tokens);
+        let mut attempts = 0usize;
+        let mut farthest_error: Option<ParseError> = None;
+        self.expression_parse_purpose = ExpressionParsePurpose::GenericApplicationProbe;
+        self.generic_application_probe = Some(GenericApplicationProbeState::default());
+
+        loop {
+            if attempts == attempt_budget {
+                self.cursor = saved_cursor;
+                self.pending_token_fragment = saved_fragment;
+                self.expression_parse_purpose = ExpressionParsePurpose::Committed;
+                self.generic_application_probe = None;
+                return Err(self.error_at_current(
+                    "angle syntax requires excessive ambiguity exploration",
+                    "parenthesize operator expressions to make the angle roles explicit",
+                ));
+            }
+            attempts += 1;
+            self.cursor = saved_cursor;
+            self.pending_token_fragment = saved_fragment.clone();
+            let probe = self
+                .generic_application_probe
+                .as_mut()
+                .expect("a generic probe should own its decision state");
+            probe.next_decision = 0;
+            probe.reserved_operator_error = None;
+
+            let parsed = self.parse_generic_application_expression(base.clone());
+            let used_decisions = self
+                .generic_application_probe
+                .as_ref()
+                .expect("a generic probe should retain its decision state")
+                .next_decision;
+            self.generic_application_probe
+                .as_mut()
+                .expect("a generic probe should retain its decision state")
+                .decisions
+                .truncate(used_decisions);
+
+            if let Ok(application) = parsed {
+                if self.current_token_can_follow_committed_generic_application(boundary) {
+                    let reserved_error = self
+                        .generic_application_probe
+                        .as_mut()
+                        .and_then(|probe| probe.reserved_operator_error.take());
+                    self.expression_parse_purpose = ExpressionParsePurpose::Committed;
+                    self.generic_application_probe = None;
+                    debug_assert_eq!(
+                        self.context_stack.len(),
+                        saved_context_depth,
+                        "expression probing must not change diagnostic context"
+                    );
+                    if let Some(error) = reserved_error {
+                        self.cursor = saved_cursor;
+                        self.pending_token_fragment = saved_fragment;
+                        return Err(error);
+                    }
+                    return Ok(Some(application));
+                }
+            } else if let Err(error) = parsed {
+                let error_offset = error.diagnostic().primary().span().start().offset();
+                let should_replace = farthest_error.as_ref().is_none_or(|current| {
+                    current.diagnostic().primary().span().start().offset() <= error_offset
+                });
+                if should_replace {
+                    farthest_error = Some(error);
+                }
+            }
+
+            if !self.backtrack_generic_probe_decisions() {
+                break;
+            }
+        }
+
+        self.cursor = saved_cursor;
+        self.pending_token_fragment = saved_fragment.clone();
+        self.expression_parse_purpose = ExpressionParsePurpose::Committed;
+        self.generic_application_probe = None;
+        let malformed_candidate_is_committable = farthest_error.is_some()
+            && self.malformed_generic_candidate_has_conservative_closing_edge(boundary);
+        self.cursor = saved_cursor;
+        self.pending_token_fragment = saved_fragment;
+        debug_assert_eq!(
+            self.context_stack.len(),
+            saved_context_depth,
+            "expression probing must not change diagnostic context"
+        );
+
+        if malformed_candidate_is_committable {
+            return Err(farthest_error.expect("malformed commitment requires a parse error"));
+        }
+        Ok(None)
+    }
+
+    /// Rejects an unclosed candidate before entering ambiguity backtracking.
+    ///
+    /// A contextual generic closer must originate in an operator token that
+    /// contains `>` before the tentative suffix reaches a structural boundary.
+    /// The scan balances ordinary grouping and recognizes unambiguous implicit
+    /// statement edges, so a `>` in a containing expression or later statement
+    /// cannot make an unclosed candidate enter expensive ambiguity replay. It
+    /// deliberately remains permissive within that shell: spellings such as
+    /// `<+>` may pass the preflight and be rejected by the exact parser. Long
+    /// chains containing only `<` therefore remain linear ordinary infix
+    /// syntax.
+    fn generic_candidate_has_possible_closer(&self) -> bool {
+        if self
+            .current_token_text()
+            .is_some_and(|text| text.contains('>'))
+        {
+            return true;
+        }
+
+        let first_later_token = if self.pending_token_fragment.is_some() {
+            self.cursor
+        } else {
+            self.cursor.saturating_add(1)
+        };
+        let mut grouping = Vec::new();
+        // The tentative `<` requires an argument, so a primary on the next line
+        // initially continues the same expression. Scanned tokens update this
+        // bit only when they can finish the parser's implemented postfix
+        // surface; it lets `value\nnext` end a statement without misclassifying
+        // `Foo<\nT>` or `Foo<T,\nU>`.
+        let mut previous_can_end_postfix_expression = false;
+        for token_index in first_later_token..self.range.end() {
+            let token = &self.lexed_code_block.tokens()[token_index];
+            let info = self.lexed_code_block.lexeme_info(token.raw_token());
+            let kind = match info.kind() {
+                LexemeKind::Token(kind) => kind,
+                LexemeKind::Trivia(_) => unreachable!("attached parser tokens are not trivia"),
+            };
+
+            // At a line boundary after a complete postfix expression, this is
+            // the full continuation surface implemented by the expression and
+            // generic-list parsers. Every other token either starts a new
+            // statement/body or is invalid at this point, and therefore cannot
+            // lend a later `>` to the tentative suffix.
+            let continues_tentative_argument = matches!(
+                kind,
+                TokenKind::LeftParenthesis
+                    | TokenKind::Dot
+                    | TokenKind::Operator
+                    | TokenKind::Comma
+            ) || (kind == &TokenKind::Identifier
+                && info.text() == "as");
+            let starts_line = token
+                .leading_trivia()
+                .iter()
+                .any(|trivia| trivia_starts_line(self.lexed_code_block, *trivia));
+            if grouping.is_empty()
+                && previous_can_end_postfix_expression
+                && starts_line
+                && !continues_tentative_argument
+            {
+                return false;
+            }
+
+            match kind {
+                TokenKind::LeftParenthesis => grouping.push(GroupingDelimiter::Parenthesis),
+                TokenKind::LeftBracket => grouping.push(GroupingDelimiter::Bracket),
+                TokenKind::LeftBrace => grouping.push(GroupingDelimiter::Brace),
+                TokenKind::RightParenthesis
+                    if grouping.pop() != Some(GroupingDelimiter::Parenthesis) =>
+                {
+                    return false;
+                }
+                TokenKind::RightBracket if grouping.pop() != Some(GroupingDelimiter::Bracket) => {
+                    return false;
+                }
+                TokenKind::RightBrace if grouping.pop() != Some(GroupingDelimiter::Brace) => {
+                    return false;
+                }
+                TokenKind::Semicolon if grouping.is_empty() => return false,
+                TokenKind::Operator if grouping.is_empty() && info.text().contains('>') => {
+                    return true;
+                }
+                _ => {}
+            }
+
+            previous_can_end_postfix_expression = matches!(
+                kind,
+                TokenKind::Identifier
+                    | TokenKind::IntegerLiteral
+                    | TokenKind::StringLiteral
+                    | TokenKind::RightParenthesis
+                    | TokenKind::RightBracket
+            ) && !(kind == &TokenKind::Identifier
+                && info.text() == "as");
+        }
+        false
+    }
+
+    /// Returns the prescribed choice at the next point in the active attempt.
+    fn take_generic_probe_decision(&mut self, kind: GenericProbeDecisionKind) -> bool {
+        let probe = self
+            .generic_application_probe
+            .as_mut()
+            .expect("probe decisions are available only during generic probing");
+        let index = probe.next_decision;
+        if probe
+            .decisions
+            .get(index)
+            .is_some_and(|decision| decision.kind != kind)
+        {
+            probe.decisions.truncate(index);
+        }
+        if index == probe.decisions.len() {
+            probe.decisions.push(GenericProbeDecision {
+                kind,
+                choose_delimited_form: true,
+            });
+        }
+        let choice = probe.decisions[index].choose_delimited_form;
+        probe.next_decision += 1;
+        choice
+    }
+
+    /// Revisits the latest still-greedy decision for the next probe attempt.
+    fn backtrack_generic_probe_decisions(&mut self) -> bool {
+        let probe = self
+            .generic_application_probe
+            .as_mut()
+            .expect("backtracking requires an active generic probe");
+        probe.decisions.truncate(probe.next_decision);
+        let Some(index) = probe
+            .decisions
+            .iter()
+            .rposition(|decision| decision.choose_delimited_form)
+        else {
+            return false;
+        };
+        probe.decisions[index].choose_delimited_form = false;
+        probe.decisions.truncate(index + 1);
+        true
+    }
+
+    /// Retains a selected-subset error while a probe consumes its placeholder.
+    fn record_reserved_operator_probe_error(&mut self, fixity: OperatorFixity) {
+        let error = self.unsupported_operator_expression_error(fixity);
+        let probe = self
+            .generic_application_probe
+            .as_mut()
+            .expect("reserved placeholders exist only during generic probing");
+        probe.reserved_operator_error.get_or_insert(error);
+    }
+
+    /// Conservatively looks for a closing edge after malformed arguments.
+    ///
+    /// The ordinary generic parser deliberately stops at the first malformed
+    /// argument token. A plausible later `>` can still select generic
+    /// application so the committed parse reports that original argument error.
+    /// Otherwise `Array<, Int32>` would be reinterpreted as an infix sequence
+    /// and diagnosed at `<` instead of at the comma.
+    ///
+    /// This is intentionally a conservative diagnostic-recovery recognizer,
+    /// not a second generic parser. It replays from the tentative opener and
+    /// balances parentheses, brackets, braces, and nested leading angle
+    /// fragments. An unmatched group closer or top-level semicolon ends the
+    /// candidate rather than lending it a `>` from an outer construct. Only
+    /// leading angle fragments participate, so `<+>` remains one infix
+    /// occurrence: the surviving `+>` fragment is not invented into a closer.
+    fn malformed_generic_candidate_has_conservative_closing_edge(
+        &mut self,
+        boundary: ExpressionBoundary,
+    ) -> bool {
+        if self
+            .consume_opening_angle("opening generic argument angle")
+            .is_err()
+        {
+            return false;
+        }
+
+        let mut nested_angle_depth = 0usize;
+        let mut grouping = Vec::new();
+
+        while !self.is_at_end() {
+            match self.current_token_kind() {
+                Some(TokenKind::LeftParenthesis) => {
+                    grouping.push(GroupingDelimiter::Parenthesis);
+                    if self.consume_current_token().is_err() {
+                        return false;
+                    }
+                    continue;
+                }
+                Some(TokenKind::LeftBracket) => {
+                    grouping.push(GroupingDelimiter::Bracket);
+                    if self.consume_current_token().is_err() {
+                        return false;
+                    }
+                    continue;
+                }
+                Some(TokenKind::LeftBrace) => {
+                    grouping.push(GroupingDelimiter::Brace);
+                    if self.consume_current_token().is_err() {
+                        return false;
+                    }
+                    continue;
+                }
+                Some(TokenKind::RightParenthesis) => {
+                    if grouping.pop() != Some(GroupingDelimiter::Parenthesis) {
+                        return false;
+                    }
+                    if self.consume_current_token().is_err() {
+                        return false;
+                    }
+                    continue;
+                }
+                Some(TokenKind::RightBracket) => {
+                    if grouping.pop() != Some(GroupingDelimiter::Bracket) {
+                        return false;
+                    }
+                    if self.consume_current_token().is_err() {
+                        return false;
+                    }
+                    continue;
+                }
+                Some(TokenKind::RightBrace) => {
+                    if grouping.pop() != Some(GroupingDelimiter::Brace) {
+                        return false;
+                    }
+                    if self.consume_current_token().is_err() {
+                        return false;
+                    }
+                    continue;
+                }
+                Some(TokenKind::Semicolon) if grouping.is_empty() => return false,
+                _ => {}
+            }
+
+            if self.current_token_starts_with_opening_angle() {
+                if self
+                    .consume_opening_angle("nested opening generic argument angle")
+                    .is_err()
+                {
+                    return false;
+                }
+                nested_angle_depth += 1;
+                continue;
+            }
+
+            if self.current_token_starts_with_closing_angle() {
+                if !grouping.is_empty() && nested_angle_depth == 0 {
+                    // Inside an ordinary grouping construct, a leading `>` may
+                    // be an operator. Keep it whole rather than treating it as
+                    // the tentative outer shell's closer.
+                    if self.consume_current_token().is_err() {
+                        return false;
+                    }
+                    continue;
+                }
+                if self
+                    .consume_closing_angle("closing generic argument angle")
+                    .is_err()
+                {
+                    return false;
+                }
+                if nested_angle_depth == 0 && grouping.is_empty() {
+                    return self.current_token_can_follow_committed_generic_application(boundary);
+                }
+                nested_angle_depth = nested_angle_depth.saturating_sub(1);
+                continue;
+            }
+
+            if self.consume_current_token().is_err() {
+                return false;
+            }
+        }
+
+        false
+    }
+
+    /// Reports whether a parsed generic application may commit at this edge.
+    ///
+    /// An adjacent ordinary operand or a prefix operator rejects the generic
+    /// interpretation, which makes `left < middle > right` one flat infix
+    /// sequence. A leading `>` is a valid handoff to an immediately enclosing
+    /// generic list; the active outer probe then decides whether that occurrence
+    /// closes the list or remains an infix/postfix operator.
+    ///
+    /// Parentheses and member access are postfix continuations. Infix/postfix
+    /// operators are structurally valid continuations, while the selected
+    /// subset may diagnose postfix execution later. The listed separators and
+    /// delimiters are the expression/declaration boundaries implemented by the
+    /// surrounding grammar. Contextual `as`, `for`, and `where` are its only
+    /// identifier-shaped continuations or boundaries.
+    fn current_token_can_follow_committed_generic_application(
+        &self,
+        boundary: ExpressionBoundary,
+    ) -> bool {
+        if self.is_at_end() {
+            return boundary == ExpressionBoundary::Ordinary;
+        }
+        if boundary == ExpressionBoundary::ClosingAngle
+            && self.current_token_starts_with_closing_angle()
+        {
+            return true;
+        }
+        if self.current_token_starts_line() {
+            return true;
+        }
+
+        match self.current_token_kind() {
+            Some(TokenKind::Identifier) => {
+                matches!(self.current_token_text(), Some("as" | "for" | "where"))
+            }
+            Some(
+                TokenKind::IntegerLiteral
+                | TokenKind::StringLiteral
+                | TokenKind::LeftBracket
+                | TokenKind::Wildcard
+                | TokenKind::ScrapReference
+                | TokenKind::ScrapDefinition { .. }
+                | TokenKind::Invalid,
+            ) => false,
+            Some(TokenKind::Operator) => matches!(
+                self.current_operator_fixity(),
+                Some(OperatorFixity::Infix | OperatorFixity::Postfix)
+            ),
+            Some(
+                TokenKind::LeftParenthesis
+                | TokenKind::RightParenthesis
+                | TokenKind::LeftBrace
+                | TokenKind::RightBrace
+                | TokenKind::RightBracket
+                | TokenKind::Comma
+                | TokenKind::Colon
+                | TokenKind::Semicolon
+                | TokenKind::Dot
+                | TokenKind::Equals,
+            ) => true,
+            Some(TokenKind::Arrow | TokenKind::AtSign) => false,
+            None => false,
+        }
+    }
+
+    fn parse_primary_expression(
+        &mut self,
+        boundary: ExpressionBoundary,
+    ) -> Result<ExpressionSyntax, ParseError> {
         match self.current_token_kind() {
             Some(TokenKind::LeftParenthesis) => self.parse_parenthesized_or_tuple_expression(),
             Some(TokenKind::IntegerLiteral) => {
@@ -3235,7 +4398,7 @@ impl<'code> Parser<'code> {
                     && !self.current_token_starts_line()
                     && self.current_token_can_start_primary_expression()
                 {
-                    let operand = self.parse_postfix_expression()?;
+                    let operand = self.parse_postfix_expression(boundary)?;
                     let span = span_between(name.span(), operand.span());
                     if name.text() == "some" {
                         Ok(ExpressionSyntax::Some(Box::new(SomeExpressionSyntax {
@@ -3256,6 +4419,23 @@ impl<'code> Parser<'code> {
                     }))
                 }
             }
+            Some(TokenKind::Operator) => match self.current_operator_fixity() {
+                Some(OperatorFixity::Prefix)
+                    if self.expression_parse_purpose
+                        == ExpressionParsePurpose::GenericApplicationProbe =>
+                {
+                    self.record_reserved_operator_probe_error(OperatorFixity::Prefix);
+                    self.consume_current_token()?;
+                    self.parse_postfix_expression(boundary)
+                }
+                Some(fixity @ (OperatorFixity::Prefix | OperatorFixity::Postfix)) => {
+                    Err(self.unsupported_operator_expression_error(fixity))
+                }
+                Some(OperatorFixity::Infix) | None => Err(self.error_at_current(
+                    "expected an expression",
+                    "an infix operator requires a left operand",
+                )),
+            },
             _ => Err(self.error_at_current(
                 "expected an expression",
                 "this token cannot start an expression",
@@ -3454,45 +4634,55 @@ impl<'code> Parser<'code> {
         ))
     }
 
-    fn parse_declaration_terminator(&mut self) -> Result<DeclarationTerminatorSyntax, ParseError> {
-        if self.current_token_kind() == Some(&TokenKind::Semicolon) {
-            let semicolon = self.consume_current_token()?;
-            return Ok(DeclarationTerminatorSyntax::Semicolon(semicolon));
-        }
-
-        if self.is_at_end()
-            || self.current_token_kind() == Some(&TokenKind::RightBrace)
-            || self.current_token_starts_line()
-        {
-            return Ok(DeclarationTerminatorSyntax::Implicit);
-        }
-
-        Err(self.error_at_current(
+    fn parse_declaration_terminator(&mut self) -> Result<BodylessFormTerminatorSyntax, ParseError> {
+        self.parse_bodyless_form_terminator(
             "expected declaration terminator",
-            "expected `;`, a line break, or end of input",
-        ))
+            "expected `;`, a line break, a closing brace, or end of input",
+        )
+    }
+
+    fn parse_precedence_clause_terminator(
+        &mut self,
+    ) -> Result<BodylessFormTerminatorSyntax, ParseError> {
+        self.parse_bodyless_form_terminator(
+            "expected precedence-clause terminator",
+            "expected `;`, a line break, or the precedence group's closing brace",
+        )
     }
 
     fn parse_interface_requirement_terminator(
         &mut self,
-    ) -> Result<DeclarationTerminatorSyntax, ParseError> {
+    ) -> Result<BodylessFormTerminatorSyntax, ParseError> {
+        self.parse_bodyless_form_terminator(
+            "expected interface requirement terminator",
+            "expected `;`, a line break, or the interface's closing brace",
+        )
+    }
+
+    /// Parses the shared concrete terminator of one bodyless grammar form.
+    ///
+    /// Declarations, precedence clauses, and interface requirements expose the
+    /// same explicit-semicolon versus implicit-boundary representation, but
+    /// retain construct-specific diagnostics through the supplied wording.
+    fn parse_bodyless_form_terminator(
+        &mut self,
+        message: &'static str,
+        label: &'static str,
+    ) -> Result<BodylessFormTerminatorSyntax, ParseError> {
         if self.current_token_kind() == Some(&TokenKind::Semicolon) {
             return self
                 .consume_current_token()
-                .map(DeclarationTerminatorSyntax::Semicolon);
+                .map(BodylessFormTerminatorSyntax::Semicolon);
         }
 
         if self.is_at_end()
             || self.current_token_kind() == Some(&TokenKind::RightBrace)
             || self.current_token_starts_line()
         {
-            return Ok(DeclarationTerminatorSyntax::Implicit);
+            return Ok(BodylessFormTerminatorSyntax::Implicit);
         }
 
-        Err(self.error_at_current(
-            "expected interface requirement terminator",
-            "expected `;`, a line break, or the interface's closing brace",
-        ))
+        Err(self.error_at_current(message, label))
     }
 
     fn current_token_can_start_primary_expression(&self) -> bool {
@@ -3505,7 +4695,7 @@ impl<'code> Parser<'code> {
                     | TokenKind::LeftParenthesis
                     | TokenKind::LeftBracket
             )
-        )
+        ) || self.current_operator_fixity() == Some(OperatorFixity::Prefix)
     }
 
     fn next_token_can_end_statement(&self) -> bool {
@@ -3535,6 +4725,45 @@ impl<'code> Parser<'code> {
     fn current_token_is_contextual_identifier(&self, spelling: &str) -> bool {
         self.current_token_kind() == Some(&TokenKind::Identifier)
             && self.current_token_text() == Some(spelling)
+    }
+
+    /// Returns fixity for the current symbolic token or surviving fragment.
+    ///
+    /// A generic parser can consume a leading `>` from a maximal-munch token
+    /// such as `>+` and leave `+` as the next ordinary operator occurrence.
+    /// Fragment-aware classification treats the consumed closer as its
+    /// token-like left neighbor instead of reusing the whole token's spacing.
+    fn current_operator_fixity(&self) -> Option<OperatorFixity> {
+        if let Some(fragment) = &self.pending_token_fragment {
+            if fragment.kind() != &TokenKind::Operator {
+                return None;
+            }
+            return self
+                .lexed_code_block
+                .operator_suffix_fixity_after_leading_angles(
+                    fragment.origin().lexical_token_index(),
+                    fragment.origin().fragment_start(),
+                );
+        }
+        if self.cursor >= self.range.end() {
+            return None;
+        }
+        self.lexed_code_block.operator_fixity(self.cursor)
+    }
+
+    /// Builds the selected-subset diagnostic for a classified non-infix form.
+    fn unsupported_operator_expression_error(&self, fixity: OperatorFixity) -> ParseError {
+        let fixity_name = match fixity {
+            OperatorFixity::Prefix => "prefix",
+            OperatorFixity::Postfix => "postfix",
+            OperatorFixity::Infix => {
+                unreachable!("infix occurrences are admitted by the expression parser")
+            }
+        };
+        self.error_at_current(
+            format!("{fixity_name} operator expressions are not implemented yet"),
+            format!("this operator has {fixity_name} fixity"),
+        )
     }
 
     /// Reports whether the current tokens have the shape of an `else` clause.
