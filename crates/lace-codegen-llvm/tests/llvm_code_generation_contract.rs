@@ -2,17 +2,17 @@
 //
 // These tests exercise the public backend boundary with sealed monomorphic LIR.
 // Each source fixture passes through checking, generic LIR, and explicit
-// monomorphization before LLVM can observe it. The sealed vocabulary can grow
-// ahead of this backend, so these tests cover both successful translation and
-// explicit capability rejection. A valid sealed program that the backend does
-// not yet represent must return an unsupported-LIR error before LLVM lowering;
-// it must never reach an `unreachable!` arm or panic.
+// monomorphization before LLVM can observe it. These tests therefore state the
+// backend's contract in Lace terms while acknowledging a narrower LLVM value
+// model: `Int32` stays first-class, but Unit-producing and Unit-consuming
+// positions are erased consistently from function signatures, calls, and
+// returns. Either artifact format must materialize the resulting program.
 
 use std::collections::HashSet;
 
 use lace_codegen_llvm::{
-    generate_target_artifact_with_llvm, LLVMCodeGenerationError, LLVMCodeGenerationErrorKind,
-    Target, TargetArtifact, TargetArtifactFormat,
+    generate_target_artifact_with_llvm, LLVMCodeGenerationError, Target, TargetArtifact,
+    TargetArtifactFormat,
 };
 use lace_ir::{
     MonomorphicLIRCallable, MonomorphicLIRFunction, MonomorphicLIRInstructionKind,
@@ -154,27 +154,94 @@ fn distinct_type_and_value_specializations_keep_exact_stable_linkage() {
 }
 
 #[test]
-fn sealed_unit_programs_are_rejected_as_an_unsupported_backend_capability() {
-    let programs = [
-        monomorphic_program("func keep(value: Unit) -> Unit { return value }\n"),
-        monomorphic_program("func main() -> Int32 { ()\n return 0 }\n"),
-    ];
+fn explicit_bare_and_implicit_unit_completion_generate_void_returns() {
+    let program = monomorphic_program(
+        "func explicit_unit() -> Unit { return () }\n\
+         func bare_return() -> Unit { return }\n\
+         func implicit_completion() -> Unit {}\n",
+    );
+    let llvm_ir = generate_llvm_ir(&program).expect("every Unit completion form should generate");
 
-    for program in &programs {
-        for format in [
-            TargetArtifactFormat::TextualLLVMIR,
-            TargetArtifactFormat::ObjectCode,
-        ] {
-            let error = generate_target_artifact_with_llvm(program, Target::Host, format)
-                .expect_err("the current backend should reject sealed Unit without panicking");
-
-            assert_eq!(error.kind(), LLVMCodeGenerationErrorKind::UnsupportedLIR);
-            assert_eq!(
-                error.to_string(),
-                "LLVM code generation does not support Unit values yet"
-            );
-        }
+    // All three source forms produce a semantic Unit value in monomorphic LIR.
+    // LLVM does not need to materialize that zero-information value, so every
+    // form follows the same `void` return convention at this boundary.
+    //
+    for name in ["explicit_unit", "bare_return", "implicit_completion"] {
+        let function = only_function_named(&program, name);
+        assert!(
+            llvm_ir.contains(&format!("define void @{}()", function.linkage_name())),
+            "`{name}` should erase its Unit result from LLVM:\n{llvm_ir}"
+        );
     }
+    assert_eq!(llvm_ir.matches("ret void").count(), 3);
+    assert!(!llvm_ir.contains("{}"));
+}
+
+#[test]
+fn unit_parameters_arguments_and_call_results_are_erased_together() {
+    let program = monomorphic_program(
+        "func keep(value: Unit) -> Unit { return value }\n\
+         func relay(value: Unit) -> Unit { return keep(value) }\n",
+    );
+    let keep = only_function_named(&program, "keep");
+    let relay = only_function_named(&program, "relay");
+    assert_eq!(only_called_function(&program, relay).id(), keep.id());
+
+    let llvm_ir = generate_llvm_ir(&program).expect("erased Unit calls should generate");
+
+    assert!(llvm_ir.contains(&format!("define void @{}()", keep.linkage_name())));
+    assert!(llvm_ir.contains(&format!("define void @{}()", relay.linkage_name())));
+    let erased_call = format!("call void @{}()", keep.linkage_name());
+    assert!(llvm_ir.lines().any(|line| line.trim() == erased_call));
+    assert!(!llvm_ir.contains(&format!("= {erased_call}")));
+    assert_eq!(llvm_ir.matches("ret void").count(), 2);
+    assert!(!llvm_ir.contains("%value"));
+    assert!(!llvm_ir.contains("{}"));
+}
+
+#[test]
+fn erasing_unit_parameters_preserves_the_order_of_surrounding_values() {
+    let program = monomorphic_program(
+        "func select_second(leading: Unit, first: Int32, middle: Unit, second: Int32, trailing: Unit) -> Int32 { return second }\n\
+         func relay(first: Int32, second: Int32) -> Int32 { return select_second((), first, (), second, ()) }\n",
+    );
+    let select_second = only_function_named(&program, "select_second");
+    let relay = only_function_named(&program, "relay");
+    assert_eq!(
+        only_called_function(&program, relay).id(),
+        select_second.id()
+    );
+
+    let llvm_ir = generate_llvm_ir(&program).expect("mixed Unit and Int32 parameters should map");
+
+    // Erasure is a positional mapping, not a separate all-Unit calling path.
+    // Removing fields one, three, and five must leave the two Int32 values in
+    // their original relative order at both sides of the call.
+    //
+    assert!(llvm_ir.contains(&format!(
+        "define i32 @{}(i32 %first, i32 %second)",
+        select_second.linkage_name()
+    )));
+    assert!(llvm_ir.contains("ret i32 %second"));
+    assert!(llvm_ir.contains(&format!(
+        "call i32 @{}(i32 %first, i32 %second)",
+        select_second.linkage_name()
+    )));
+    for erased_parameter in ["%leading", "%middle", "%trailing"] {
+        assert!(!llvm_ir.contains(erased_parameter));
+    }
+}
+
+#[test]
+fn programs_with_erased_unit_values_materialize_as_host_object_code() {
+    let program = monomorphic_program(
+        "func keep(value: Unit) -> Unit { return value }\n\
+         func complete() -> Unit { return keep(()) }\n\
+         func main() -> Int32 { complete()\n return 23 }\n",
+    );
+    let object = generate_object(&program).expect("a program using Unit should form an object");
+
+    assert!(!object.is_empty());
 }
 
 fn generate_llvm_ir(program: &MonomorphicLIRProgram) -> Result<String, LLVMCodeGenerationError> {

@@ -373,11 +373,11 @@ fn lir_emission_succeeds_for_unit_values() {
 }
 
 #[test]
-fn json_unit_backend_capability_failure_is_an_unsupported_failure() {
+fn json_diagnostic_format_preserves_successful_unit_llvm_ir_stdout() {
     let path = temporary_path("lace");
     fs::write(&path, "func main() -> Unit\n{\n}\n").unwrap();
 
-    let output = lace()
+    lace()
         .args([
             "compile",
             path.to_str().unwrap(),
@@ -386,20 +386,14 @@ fn json_unit_backend_capability_failure_is_an_unsupported_failure() {
             "--diagnostic-format",
             "json",
         ])
-        .output()
-        .unwrap();
-
-    assert_diagnostics_only_failure(&output);
-    let failure = parse_json_failure(&output);
-    assert_json_failure_identity(&failure, "unsupported", "codegen");
-    assert_eq!(
-        failure["message"],
-        format!(
-            "failed to generate LLVM target artifact for {}: LLVM code generation does not support Unit values yet",
-            path.display()
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("define void @main.overload.0()")
+                .and(predicate::str::contains("ret void"))
+                .and(predicate::str::contains("zeroinitializer").not()),
         )
-    );
-    assert!(failure["diagnostics"].as_array().unwrap().is_empty());
+        .stderr("");
 
     fs::remove_file(path).unwrap();
 }

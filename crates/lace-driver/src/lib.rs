@@ -776,7 +776,6 @@ impl CompileFailure {
                 self.source_failure_class(CompileFailureClass::Unsupported)
             }
             GenerateLLVMTargetArtifact { source, .. } => match source.kind() {
-                LLVMCodeGenerationErrorKind::UnsupportedLIR => CompileFailureClass::Unsupported,
                 LLVMCodeGenerationErrorKind::TargetUnavailable => CompileFailureClass::Environment,
                 LLVMCodeGenerationErrorKind::LLVMFailure => CompileFailureClass::Internal,
             },
@@ -3477,28 +3476,20 @@ mod tests {
     }
 
     #[test]
-    fn compile_llvm_ir_rejects_unit_values_as_an_unsupported_backend_capability() {
+    fn compile_llvm_ir_erases_unit_values() {
         let path = temporary_path("lace");
         fs::write(&path, "func main() -> Unit\n{\n}\n").unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::LLVMIR).unwrap_err();
+        let compiled = compile_source_files(vec![path.clone()], EmitKind::LLVMIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
-        assert_eq!(error.class(), CompileFailureClass::Unsupported);
-        assert_eq!(error.domain(), CompileFailureDomain::LLVMCodeGeneration);
-        let CompileError::GenerateLLVMTargetArtifact { source, .. } = error.error() else {
-            panic!("sealed Unit should stop at the LLVM backend capability boundary")
-        };
-        assert_eq!(source.kind(), LLVMCodeGenerationErrorKind::UnsupportedLIR);
-        assert_eq!(
-            source.to_string(),
-            "LLVM code generation does not support Unit values yet"
-        );
-        assert!(
-            error.diagnostics().is_empty(),
-            "backend capability errors are not source-program diagnostics"
-        );
+        let llvm_ir = compiled
+            .llvm_ir()
+            .expect("LLVM IR emit should retain the lowered Unit program");
+        assert!(llvm_ir.contains("define void @main.overload.0()"));
+        assert!(llvm_ir.contains("ret void"));
+        assert!(!llvm_ir.contains("zeroinitializer"));
     }
 
     #[test]

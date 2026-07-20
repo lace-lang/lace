@@ -1,0 +1,42 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --emit executable -o %{artifact}
+// RUN: exit 23 -- %{artifact}
+
+// Unit has one semantic value even though source functions can produce it
+// explicitly, with a bare return, or by reaching their closing brace.
+//
+func explicit_unit() -> Unit
+{
+    return ()
+}
+
+func bare_return() -> Unit
+{
+    return
+}
+
+func implicit_completion() -> Unit
+{
+}
+
+// Passing the result through ordinary parameters and return positions proves
+// that LLVM's value-level erasure preserves the source program's Unit flow.
+//
+func keep(value: Unit) -> Unit
+{
+    return value
+}
+
+func relay(value: Unit) -> Unit
+{
+    return keep(value)
+}
+
+func main() -> Int32
+{
+    explicit_unit()
+    bare_return()
+    implicit_completion()
+    relay(())
+    return 23
+}

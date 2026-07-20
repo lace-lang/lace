@@ -1,14 +1,18 @@
-//! Translation from LLVM-capability-approved monomorphic LIR into LLVM IR.
+//! Translation from sealed monomorphic LIR into LLVM IR.
 //!
-//! The public code-generation entry point runs the backend capability check
-//! before calling this private lowerer. Consequently, every callable and SSA
-//! value arrives both structurally sealed and supported by this backend. The
-//! lowerer preserves owner-qualified identities in two deliberately separate
-//! tables: a program-wide function table supports calls regardless of
-//! declaration order, while a fresh value table for each function prevents
-//! operands from leaking across function boundaries. Arms for sealed but not
-//! yet supported forms, such as Unit, are invariant checks for that phase
-//! precondition rather than user-facing rejection paths.
+//! Every callable and SSA value arrives structurally sealed: its owner and
+//! concrete runtime type have already been established. The lowerer preserves
+//! those owner-qualified identities in two deliberately separate tables: a
+//! program-wide function table supports calls regardless of declaration order,
+//! while a fresh value table for each function prevents operands from leaking
+//! across function boundaries.
+//!
+//! Lace Unit remains a real singleton value through monomorphic LIR, but it
+//! carries no runtime information. This boundary therefore erases Unit values:
+//! Unit-returning functions use LLVM `void`, Unit parameters and arguments are
+//! omitted, and Unit constants and call results occupy the value ledger without
+//! producing LLVM SSA values. That value-level convention does not decide how
+//! future addressable Unit storage or pointers to Unit are represented.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -16,7 +20,7 @@ use std::fmt;
 use inkwell::builder::Builder;
 use inkwell::context::Context;
 use inkwell::module::Module;
-use inkwell::types::{BasicMetadataTypeEnum, FunctionType};
+use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType};
 use inkwell::values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue};
 use lace_ir::{
     MonomorphicLIRBlock, MonomorphicLIRCallable, MonomorphicLIRFunction, MonomorphicLIRFunctionID,
@@ -25,7 +29,7 @@ use lace_ir::{
     MonomorphicLIRType, MonomorphicLIRValueID,
 };
 
-/// Emits an LLVM module from a sealed program approved by the backend capability check.
+/// Emits an LLVM module from one structurally valid sealed program.
 pub(super) fn lower_lir_to_llvm<'ctx>(
     context: &'ctx Context,
     program: &MonomorphicLIRProgram,
@@ -50,6 +54,30 @@ struct LLVMModuleLowerer<'ctx, 'request> {
     module: &'request Module<'ctx>,
     builder: &'request Builder<'ctx>,
     functions: HashMap<MonomorphicLIRFunctionID, FunctionValue<'ctx>>,
+}
+
+/// The LLVM-boundary representation of one semantically real LIR value.
+///
+/// Unit definitions remain in this ledger so later uses resolve through the
+/// same owner-qualified identities as materialized values. `ErasedUnit` means
+/// only that the singleton carries no LLVM operand; it is not a statement that
+/// Unit has no language-level value or can have no future storage address.
+#[derive(Clone, Copy, Debug)]
+enum LoweredRuntimeValue<'ctx> {
+    /// An ordinary value represented by one LLVM basic value.
+    Materialized(BasicValueEnum<'ctx>),
+    /// The unique Unit value, intentionally absent from LLVM SSA.
+    ErasedUnit,
+}
+
+impl<'ctx> LoweredRuntimeValue<'ctx> {
+    /// Returns the LLVM operand for a call, omitting erased Unit arguments.
+    fn as_call_argument(self) -> Option<BasicMetadataValueEnum<'ctx>> {
+        match self {
+            Self::Materialized(value) => Some(value.into()),
+            Self::ErasedUnit => None,
+        }
+    }
 }
 
 impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
@@ -104,56 +132,84 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         }
     }
 
+    /// Builds a function signature after erasing zero-information Unit traffic.
     fn llvm_function_type(&self, function: &MonomorphicLIRFunction) -> FunctionType<'ctx> {
         let parameter_types = function
             .parameters()
             .iter()
-            .map(|parameter| self.llvm_parameter_type(parameter.type_()))
+            .filter_map(|parameter| {
+                self.llvm_materialized_type(parameter.type_())
+                    .map(BasicMetadataTypeEnum::from)
+            })
             .collect::<Vec<BasicMetadataTypeEnum<'ctx>>>();
 
-        match function.return_type() {
-            MonomorphicLIRType::Unit => {
-                unreachable!("LLVM backend capability preflight excludes Unit function results")
-            }
-            MonomorphicLIRType::Int32 => self.context.i32_type().fn_type(&parameter_types, false),
+        match self.llvm_materialized_type(function.return_type()) {
+            Some(result_type) => result_type.fn_type(&parameter_types, false),
+            None => self.context.void_type().fn_type(&parameter_types, false),
         }
     }
 
-    fn llvm_parameter_type(&self, type_: MonomorphicLIRType) -> BasicMetadataTypeEnum<'ctx> {
+    /// Maps runtime types that carry information to LLVM basic types.
+    ///
+    /// `None` is the explicit value-erasure contract for Unit. It must never be
+    /// interpreted as evidence about addressable Unit storage or pointer ABI.
+    fn llvm_materialized_type(&self, type_: MonomorphicLIRType) -> Option<BasicTypeEnum<'ctx>> {
         match type_ {
-            MonomorphicLIRType::Unit => {
-                unreachable!("LLVM backend capability preflight excludes Unit parameters")
-            }
-            MonomorphicLIRType::Int32 => self.context.i32_type().into(),
+            MonomorphicLIRType::Unit => None,
+            MonomorphicLIRType::Int32 => Some(self.context.i32_type().into()),
         }
     }
 
+    /// Seeds every LIR parameter while consuming only materialized LLVM values.
+    ///
+    /// A simple `zip` would bind the wrong LLVM value after the first erased
+    /// Unit parameter. Walking the LIR parameters and advancing the LLVM
+    /// iterator selectively preserves the order and names of surrounding
+    /// materialized parameters.
     fn seed_parameters(
         &self,
         function: &MonomorphicLIRFunction,
         llvm_function: FunctionValue<'ctx>,
-        values: &mut HashMap<MonomorphicLIRValueID, BasicValueEnum<'ctx>>,
+        values: &mut HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
     ) {
+        let materialized_parameter_count = function
+            .parameters()
+            .iter()
+            .filter(|parameter| self.llvm_materialized_type(parameter.type_()).is_some())
+            .count();
         assert_eq!(
             llvm_function.count_params() as usize,
-            function.parameters().len(),
-            "a predeclared LLVM signature preserves every monomorphic parameter"
+            materialized_parameter_count,
+            "a predeclared LLVM signature preserves every materialized parameter"
         );
-        for (llvm_parameter, parameter) in llvm_function.get_param_iter().zip(function.parameters())
-        {
-            llvm_parameter.set_name(parameter.name());
+        let mut llvm_parameters = llvm_function.get_param_iter();
+        for parameter in function.parameters() {
+            let lowered = match parameter.type_() {
+                MonomorphicLIRType::Unit => LoweredRuntimeValue::ErasedUnit,
+                MonomorphicLIRType::Int32 => {
+                    let llvm_parameter = llvm_parameters
+                        .next()
+                        .expect("every materialized parameter was predeclared");
+                    llvm_parameter.set_name(parameter.name());
+                    LoweredRuntimeValue::Materialized(llvm_parameter)
+                }
+            };
             assert!(
-                values.insert(parameter.value(), llvm_parameter).is_none(),
-                "sealed monomorphic parameters define distinct SSA values"
+                values.insert(parameter.value(), lowered).is_none(),
+                "sealed monomorphic parameters define distinct LIR SSA values"
             );
         }
+        assert!(
+            llvm_parameters.next().is_none(),
+            "every predeclared LLVM parameter corresponds to one materialized LIR parameter"
+        );
     }
 
     fn lower_block(
         &self,
         llvm_function: FunctionValue<'ctx>,
         block: &MonomorphicLIRBlock,
-        values: &mut HashMap<MonomorphicLIRValueID, BasicValueEnum<'ctx>>,
+        values: &mut HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
     ) {
         let llvm_block = self.context.append_basic_block(llvm_function, block.name());
         self.builder.position_at_end(llvm_block);
@@ -162,7 +218,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             let value = self.lower_instruction(instruction, values);
             assert!(
                 values.insert(instruction.result(), value).is_none(),
-                "sealed monomorphic instructions define distinct SSA values"
+                "sealed monomorphic instructions define distinct LIR SSA values"
             );
         }
         self.lower_terminator(block.terminator(), values);
@@ -171,31 +227,35 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
     fn lower_instruction(
         &self,
         instruction: &MonomorphicLIRInstruction,
-        values: &HashMap<MonomorphicLIRValueID, BasicValueEnum<'ctx>>,
-    ) -> BasicValueEnum<'ctx> {
+        values: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
+    ) -> LoweredRuntimeValue<'ctx> {
         match instruction.kind() {
-            MonomorphicLIRInstructionKind::UnitConstant => {
-                unreachable!("LLVM backend capability preflight excludes Unit constants")
-            }
+            MonomorphicLIRInstructionKind::UnitConstant => LoweredRuntimeValue::ErasedUnit,
             MonomorphicLIRInstructionKind::IntegerConstant(value) => {
                 // Inkwell accepts raw bits plus a signed interpretation flag.
                 // Casting through `u64` preserves the two's-complement pattern.
-                self.context
-                    .i32_type()
-                    .const_int(*value as u64, true)
-                    .as_basic_value_enum()
+                LoweredRuntimeValue::Materialized(
+                    self.context
+                        .i32_type()
+                        .const_int(*value as u64, true)
+                        .as_basic_value_enum(),
+                )
             }
             MonomorphicLIRInstructionKind::Call {
                 callable,
                 arguments,
             } => {
+                // Validation already proved argument/parameter agreement. The
+                // value ledger now applies the same Unit erasure used when the
+                // target signature was declared.
                 let llvm_arguments = arguments
                     .iter()
-                    .map(|argument| {
-                        let value = *values
+                    .filter_map(|argument| {
+                        values
                             .get(argument)
-                            .expect("a monomorphic call operand is already defined");
-                        BasicMetadataValueEnum::from(value)
+                            .copied()
+                            .expect("a monomorphic call operand is already defined")
+                            .as_call_argument()
                     })
                     .collect::<Vec<_>>();
                 let target = match callable {
@@ -212,16 +272,35 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 assert_eq!(
                     target.count_params() as usize,
                     llvm_arguments.len(),
-                    "a monomorphic call preserves the exact target arity"
+                    "a monomorphic call preserves the target's materialized arity"
                 );
-                let result_name = format!("lace.value.{}", instruction.result().index());
-                expect_llvm_builder_result(
+                // LLVM void calls cannot define named SSA results. Passing an
+                // empty name prevents the builder from suggesting otherwise;
+                // the erased result still enters the LIR value ledger below.
+                let result_name = match instruction.result_type() {
+                    MonomorphicLIRType::Unit => String::new(),
+                    MonomorphicLIRType::Int32 => {
+                        format!("lace.value.{}", instruction.result().index())
+                    }
+                };
+                let call = expect_llvm_builder_result(
                     "direct call",
                     self.builder
                         .build_call(target, &llvm_arguments, &result_name),
-                )
-                .try_as_basic_value()
-                .expect_basic("monomorphic LIR calls return runtime values")
+                );
+                match instruction.result_type() {
+                    MonomorphicLIRType::Unit => {
+                        assert!(
+                            call.try_as_basic_value().is_instruction(),
+                            "an erased Unit call must lower to an LLVM void call"
+                        );
+                        LoweredRuntimeValue::ErasedUnit
+                    }
+                    MonomorphicLIRType::Int32 => LoweredRuntimeValue::Materialized(
+                        call.try_as_basic_value()
+                            .expect_basic("a materialized LIR call returns an LLVM value"),
+                    ),
+                }
             }
         }
     }
@@ -229,17 +308,20 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
     fn lower_terminator(
         &self,
         terminator: &MonomorphicLIRTerminator,
-        values: &HashMap<MonomorphicLIRValueID, BasicValueEnum<'ctx>>,
+        values: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
     ) {
         match terminator.kind() {
             MonomorphicLIRTerminatorKind::Return(value) => {
-                let value = values
+                let value = *values
                     .get(value)
                     .expect("a monomorphic return operand is already defined");
-                expect_llvm_builder_result(
-                    "return terminator",
-                    self.builder.build_return(Some(value)),
-                );
+                let llvm_return = match value {
+                    LoweredRuntimeValue::Materialized(value) => {
+                        self.builder.build_return(Some(&value))
+                    }
+                    LoweredRuntimeValue::ErasedUnit => self.builder.build_return(None),
+                };
+                expect_llvm_builder_result("return terminator", llvm_return);
             }
         }
     }

@@ -1,0 +1,11 @@
+// PROFILE: hosted-native-test
+// RUN: not %{lace} compile %s --emit executable -o %{artifact} 2>&1 | %{filecheck} %s
+
+// Unit is an ordinary first-class function result, but the current hosted
+// executable profile still requires its process entry point to return Int32.
+//
+func main() -> Unit
+{
+}
+
+// CHECK: lace: emit kind `executable` requires entry point `main() -> Int32`
