@@ -1,0 +1,28 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --emit executable -o %{artifact}
+// RUN: exit 73 -- %{artifact}
+
+// This program obtains a value through an explicitly specialized identity call
+// whose `true` label is ordinarily a reserved literal word. It then selects
+// between otherwise identical overloads by external label.
+//
+func identity<T: Type>(true value: T) -> T
+{
+    return value
+}
+
+func choose(left first: Int32, then second: Int32) -> Int32
+{
+    return 11
+}
+
+func choose(right first: Int32, then second: Int32) -> Int32
+{
+    return second
+}
+
+func main() -> Int32
+{
+    let identity_result = identity<Int32>(true: 73)
+    return choose(right: 19, then: identity_result)
+}

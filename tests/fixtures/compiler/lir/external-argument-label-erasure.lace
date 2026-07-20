@@ -1,0 +1,46 @@
+// RUN: %{lace} compile %s --emit lir | %{filecheck} %s
+
+// Runtime function and call records below use internal parameter names and
+// positional operands. The source labels have completed their job in semantic
+// selection before generic LIR is formed.
+//
+func identity<T: Type>(in value: T) -> T
+{
+    return value
+}
+
+func choose(left first: Int32, then second: Int32) -> Int32
+{
+    return 11
+}
+
+func choose(right first: Int32, then second: Int32) -> Int32
+{
+    return second
+}
+
+func main() -> Int32
+{
+    let identity_result = identity<Int32>(in: 73)
+    return choose(right: 19, then: identity_result)
+}
+
+// CHECK-LABEL: module
+// CHECK-NEXT: generic identity<T: Type>
+// CHECK-NEXT: function identity(value: T) -> T
+// CHECK-NEXT: block block<0>() [entry] [display: entry]
+// CHECK-NEXT: return %0
+// CHECK-NEXT: function choose(first: Int32, second: Int32) -> Int32
+// CHECK-NEXT: block block<0>() [entry] [display: entry]
+// CHECK-NEXT: %2 = integer 11 : Int32
+// CHECK-NEXT: return %2
+// CHECK-NEXT: function choose(first: Int32, second: Int32) -> Int32
+// CHECK-NEXT: block block<0>() [entry] [display: entry]
+// CHECK-NEXT: return %1
+// CHECK-NEXT: function main -> Int32
+// CHECK-NEXT: block block<0>() [entry] [display: entry]
+// CHECK-NEXT: %0 = integer 73 : Int32
+// CHECK-NEXT: %1 = call identity(%0) [substitutions: frame identity<Int32>] : Int32
+// CHECK-NEXT: %2 = integer 19 : Int32
+// CHECK-NEXT: %3 = call choose(%2, %1) : Int32
+// CHECK-NEXT: return %3

@@ -384,6 +384,27 @@ fn an_extra_positional_argument_uses_the_ordinary_too_many_diagnostic() {
     );
 }
 
+#[test]
+fn an_extra_argument_after_a_labeled_match_uses_the_ordinary_too_many_diagnostic() {
+    let text = "func consume(in value: Int32) -> Int32 { return value }\n\
+                func main() -> Int32 { return consume(in: 1, 2) }\n";
+    let error = check_error(text);
+    let diagnostic = only_diagnostic(&error);
+    let call_start = text
+        .rfind("consume(in: 1, 2)")
+        .expect("the fixture should contain the oversized call");
+
+    assert_wrong_argument_count_diagnostic(
+        diagnostic,
+        text,
+        "function `consume` expects 1 argument, but 2 were provided",
+        call_start,
+        "consume(in: 1, 2)".len(),
+        text.find("consume")
+            .expect("the fixture should contain the declaration"),
+    );
+}
+
 // ## The Wildcard Is Not Label Evidence
 //
 // `_` is rejected while parsing a call argument, before semantic matching can

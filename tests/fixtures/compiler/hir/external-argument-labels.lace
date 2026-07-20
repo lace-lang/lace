@@ -1,0 +1,53 @@
+// RUN: %{lace} compile %s --emit hir | %{filecheck} %s
+
+// Source-facing HIR retains each external/internal parameter-name pair, while
+// selected calls contain only checked positional operands in parameter order.
+//
+func identity<T: Type>(in value: T) -> T
+{
+    return value
+}
+
+func choose(left first: Int32, then second: Int32) -> Int32
+{
+    return 11
+}
+
+func choose(right first: Int32, then second: Int32) -> Int32
+{
+    return second
+}
+
+func main() -> Int32
+{
+    let identity_result = identity<Int32>(in: 73)
+    return choose(right: 19, then: identity_result)
+}
+
+// CHECK-LABEL: module
+// CHECK-NEXT: generic identity<T: Type>
+// CHECK-NEXT: function identity(in value: T) -> T
+// CHECK-NEXT: block
+// CHECK-NEXT: return
+// CHECK-NEXT: coercion identity : T
+// CHECK-NEXT: parameter value : T
+// CHECK-NEXT: function choose(left first: Int32, then second: Int32) -> Int32
+// CHECK-NEXT: block
+// CHECK-NEXT: return
+// CHECK-NEXT: integer 11 : Int32
+// CHECK-NEXT: function choose(right first: Int32, then second: Int32) -> Int32
+// CHECK-NEXT: block
+// CHECK-NEXT: return
+// CHECK-NEXT: coercion identity : Int32
+// CHECK-NEXT: parameter second : Int32
+// CHECK-NEXT: function main -> Int32
+// CHECK-NEXT: block
+// CHECK-NEXT: let identity_result local#0 : Int32
+// CHECK-NEXT: call identity<Int32> : Int32
+// CHECK-NEXT: integer 73 : Int32
+// CHECK-NEXT: return
+// CHECK-NEXT: coercion identity : Int32
+// CHECK-NEXT: call choose : Int32
+// CHECK-NEXT: integer 19 : Int32
+// CHECK-NEXT: coercion identity : Int32
+// CHECK-NEXT: read local#0 : Int32
