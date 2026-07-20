@@ -398,6 +398,27 @@ impl TypeStore {
         type_term.contains_error() || self.data(type_term.type_id()) == Some(TypeData::Error)
     }
 
+    /// Returns whether this semantic type describes values that may be stored in a place.
+    ///
+    /// Data-ness is a property of the denoted type, not of place access. The
+    /// bootstrap scalar types and a rigid parameter proven to denote a type
+    /// are data types. Classifiers, universes, and protocol propositions
+    /// instead describe compile-time or evidence terms and cannot become a
+    /// local's stored type merely by appearing in a binding initializer.
+    pub fn is_data_type(&self, type_term: CheckedTypeTerm) -> bool {
+        if type_term.contains_error() {
+            return false;
+        }
+
+        matches!(
+            self.data(type_term.type_id()),
+            Some(
+                TypeData::Builtin(BuiltinType::Unit | BuiltinType::Int | BuiltinType::Int32)
+                    | TypeData::RigidParameterType(_)
+            )
+        )
+    }
+
     /// Formats an owned checked type term for diagnostics and debug dumps.
     pub fn display(&self, type_term: CheckedTypeTerm) -> TypeDisplay<'_> {
         TypeDisplay {

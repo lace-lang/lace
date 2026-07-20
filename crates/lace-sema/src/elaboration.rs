@@ -42,8 +42,8 @@ use super::{
     },
     BuiltinType, CheckedTypeTerm, ConformanceVisibilityContext, DeclRef, FunctionBodyEnvironment,
     HIRCoercionExpression, HIRErrorExpression, HIRExpression, HIRIntegerLiteralExpression,
-    HIRUnitExpression, SemanticChecker, TypeConvertibilityClassification,
-    TypeConvertibilityWitness, UserDefinedTypeConversionWitness,
+    HIRPlace, HIRPlaceReadExpression, HIRUnitExpression, SemanticChecker,
+    TypeConvertibilityClassification, TypeConvertibilityWitness, UserDefinedTypeConversionWitness,
 };
 
 /// Checked expression meaning retained until its inference island is solved.
@@ -130,16 +130,43 @@ impl CheckedExpressionDraft {
 pub(super) enum PrecheckedExpression {
     /// A term whose declaration meaning and semantic type are already known.
     Checked(HIRExpression),
+    /// A typed storage designation awaiting a place- or value-required consumer.
+    ///
+    /// Candidate probing may inspect the stored type, but only a selected
+    /// value consumer materializes the explicit place read in checked HIR.
+    Place(HIRPlace),
     /// A term that still needs an expected or default type.
     Deferred(DeferredExpression),
 }
 
 impl PrecheckedExpression {
-    /// Returns the source span shared by either elaboration state.
+    /// Returns the source span carried by any elaboration state.
     pub(super) fn span(&self) -> Span {
         match self {
             Self::Checked(expression) => expression.span(),
+            Self::Place(place) => place.span(),
             Self::Deferred(expression) => expression.span(),
+        }
+    }
+
+    /// Returns the known type supplied to a value consumer before conversion.
+    ///
+    /// A place contributes its stored type, while genuinely deferred syntax
+    /// has no source type until contextual materialization selects one.
+    pub(super) fn value_source_type(&self) -> Option<CheckedTypeTerm> {
+        match self {
+            Self::Checked(expression) => Some(expression.checked_type()),
+            Self::Place(place) => Some(place.stored_type()),
+            Self::Deferred(_) => None,
+        }
+    }
+
+    /// Reports poisoned durable meaning without forcing a place read.
+    pub(super) fn contains_error(&self) -> bool {
+        match self {
+            Self::Checked(expression) => expression.contains_error(),
+            Self::Place(place) => place.stored_type().contains_error(),
+            Self::Deferred(_) => false,
         }
     }
 }
@@ -575,6 +602,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 self.recover_deferred_argument_questions(inference_root, call.arguments());
             }
             PrecheckedExpression::Checked(_)
+            | PrecheckedExpression::Place(_)
             | PrecheckedExpression::Deferred(DeferredExpression::Integer { .. })
             | PrecheckedExpression::Deferred(DeferredExpression::String { .. })
             | PrecheckedExpression::Deferred(DeferredExpression::OverloadSet(_)) => {}
@@ -670,16 +698,11 @@ impl<'syntax> SemanticChecker<'syntax> {
         if !should_probe {
             return preparation;
         }
-        let PrecheckedExpression::Checked(expression) = expression else {
+        let Some(source_type) = expression.value_source_type() else {
             return preparation;
         };
 
-        self.prepare_user_defined_checked_types(
-            parent_root,
-            visibility,
-            expression.checked_type(),
-            expected_type,
-        )
+        self.prepare_user_defined_checked_types(parent_root, visibility, source_type, expected_type)
     }
 
     /// Probes only `Source: ImplicitlyConvertibleTo<Destination>`.
@@ -780,6 +803,18 @@ impl<'syntax> SemanticChecker<'syntax> {
                     CandidateTypeConvertibility::Poisoned => CoercionPreparation::Poisoned,
                 }
             }
+            PrecheckedExpression::Place(place) => {
+                match classify_checked(place.stored_type(), expected_type)? {
+                    CandidateTypeConvertibility::Proven(witness) => {
+                        CoercionPreparation::Ready(PreparedCoercion::Checked(witness))
+                    }
+                    CandidateTypeConvertibility::Refuted => CoercionPreparation::Refuted,
+                    CandidateTypeConvertibility::Indeterminate => {
+                        CoercionPreparation::Indeterminate
+                    }
+                    CandidateTypeConvertibility::Poisoned => CoercionPreparation::Poisoned,
+                }
+            }
             PrecheckedExpression::Deferred(DeferredExpression::Integer { .. })
                 if self.types.is_builtin(expected_type, BuiltinType::Int)
                     || self.types.is_builtin(expected_type, BuiltinType::Int32) =>
@@ -809,6 +844,15 @@ impl<'syntax> SemanticChecker<'syntax> {
             .solver
             .draft_owner(inference_root)
             .expect("prepared coercion belongs to the selected root");
+        // Candidate probing leaves a local as a place. Only the committed
+        // candidate reaches this point, so this is the precise boundary at
+        // which a value-required argument performs its place read.
+        let expression = match expression {
+            PrecheckedExpression::Place(place) => PrecheckedExpression::Checked(
+                HIRExpression::PlaceRead(Box::new(HIRPlaceReadExpression::new(place))),
+            ),
+            expression => expression,
+        };
         let expression = match (expression, plan) {
             (PrecheckedExpression::Checked(expression), PreparedCoercion::Checked(witness)) => {
                 apply_type_convertibility_witness(expression, witness)
@@ -876,12 +920,9 @@ impl<'syntax> SemanticChecker<'syntax> {
         implementations: &[DeclRef],
     ) -> CheckedExpressionDraft {
         let span = expression.span();
-        let source_type = match &expression {
-            PrecheckedExpression::Checked(expression) => expression.checked_type(),
-            _ => unreachable!(
-                "only a checked ground expression can have ambiguous conversion evidence"
-            ),
-        };
+        let source_type = expression
+            .value_source_type()
+            .expect("only a ground value source can have ambiguous conversion evidence");
         let source_display = format_diagnostic_display(&self.types.display(source_type));
         let destination_display = format_diagnostic_display(&self.types.display(expected_type));
         let mut diagnostic = Diagnostic::new(
@@ -1053,6 +1094,14 @@ impl<'syntax> SemanticChecker<'syntax> {
                 ),
                 "expression has the wrong type",
             ),
+            PrecheckedExpression::Place(place) => (
+                format!(
+                    "expected `{}`, found `{}`",
+                    format_diagnostic_display(&self.types.display(expected_type)),
+                    format_diagnostic_display(&self.types.display(place.stored_type()))
+                ),
+                "expression has the wrong type",
+            ),
             PrecheckedExpression::Deferred(DeferredExpression::Integer { .. }) => (
                 format!(
                     "expected `{}`, found integer literal",
@@ -1106,10 +1155,10 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     /// Completes a prechecked expression without an expected type.
     ///
-    /// Checked terms pass through unchanged.  Contextual terms use their
-    /// language defaults when the bootstrap type vocabulary can express them;
-    /// otherwise synthesis diagnoses the capability boundary and produces
-    /// checked error recovery.
+    /// Checked values pass through unchanged, while a readable place becomes
+    /// an explicit HIR read. Contextual terms use their language defaults when
+    /// the bootstrap type vocabulary can express them; otherwise synthesis
+    /// diagnoses the capability boundary and produces checked error recovery.
     pub(super) fn synthesize_expression(
         &mut self,
         inference_root: &ActiveInferenceRoot,
@@ -1123,6 +1172,10 @@ impl<'syntax> SemanticChecker<'syntax> {
             PrecheckedExpression::Checked(expression) => {
                 CheckedExpressionDraft::durable(owner, expression)
             }
+            PrecheckedExpression::Place(place) => CheckedExpressionDraft::durable(
+                owner,
+                HIRExpression::PlaceRead(Box::new(HIRPlaceReadExpression::new(place))),
+            ),
             PrecheckedExpression::Deferred(DeferredExpression::EmptyArray {
                 span,
                 element_type_question,

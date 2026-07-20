@@ -39,7 +39,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use lace_diagnostics::Diagnostic;
+use lace_diagnostics::{Diagnostic, Label, Severity};
 use lace_sema::{
     BuiltinType, CheckedProgram, CheckedTypeTerm, CompileTimeIntrinsic, CompileTimeNormalForm,
     ConcreteValue, ConformanceEvidence, ConformanceWitnessID, DeclBindingID, DeclContentID,
@@ -1600,6 +1600,7 @@ impl<'program> Lowerer<'program> {
                 HIRStatement::Expression(statement) => {
                     self.discover_expression(statement.expression())
                 }
+                HIRStatement::Binding(binding) => self.discover_expression(binding.initializer()),
                 HIRStatement::Discard(discard) => self.discover_expression(discard.initializer()),
                 HIRStatement::Return(returned) => self.discover_expression(returned.expression()),
                 HIRStatement::ScrapReference(scrap) => {
@@ -1613,8 +1614,10 @@ impl<'program> Lowerer<'program> {
 
     fn discover_expression(&mut self, expression: &HIRExpression) {
         match expression {
-            HIRExpression::Error(_) | HIRExpression::Unit(_) | HIRExpression::IntegerLiteral(_) => {
-            }
+            HIRExpression::Error(_)
+            | HIRExpression::Unit(_)
+            | HIRExpression::IntegerLiteral(_)
+            | HIRExpression::PlaceRead(_) => {}
             HIRExpression::ParameterReference(reference) => {
                 self.ensure_reference(reference.declaration());
             }
@@ -1725,6 +1728,16 @@ impl BlockLowerer {
             HIRStatement::Expression(statement) => {
                 let _ = self.lower_expression(statement.expression(), lowerer);
             }
+            HIRStatement::Binding(binding) => {
+                lowerer.diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    "immutable local value flow is not lowered yet",
+                    Label::new(
+                        binding.span(),
+                        "generic LIR support for local bindings belongs to later implementation",
+                    ),
+                ));
+            }
             HIRStatement::Discard(discard) => {
                 let _ = self.lower_expression(discard.initializer(), lowerer);
             }
@@ -1783,6 +1796,7 @@ impl BlockLowerer {
             HIRExpression::Error(_) => panic!("error HIR cannot enter generic LIR"),
             HIRExpression::Unit(unit) => Some(self.lower_unit(unit, lowerer)),
             HIRExpression::IntegerLiteral(literal) => Some(self.lower_integer(literal, lowerer)),
+            HIRExpression::PlaceRead(_) => None,
             HIRExpression::ParameterReference(reference) => {
                 Some(self.lower_parameter(reference, lowerer))
             }

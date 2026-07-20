@@ -57,30 +57,7 @@ fn wildcard_discard_synthesizes_an_int_literal_before_recording_discard_intent()
 }
 
 #[test]
-fn named_and_ascribed_bindings_report_their_deferred_semantic_capabilities() {
-    let named_text = "func main() -> Int32 { let value = missing\nreturn 0 }\n";
-    let named_error = check_module(&parse_module(named_text))
-        .expect_err("named bindings remain outside the current semantic subset");
-    let [named_diagnostic] = named_error.diagnostics() else {
-        panic!("the named binding should produce one non-cascading diagnostic");
-    };
-    assert_eq!(
-        named_diagnostic.message(),
-        "named binding patterns are not implemented yet"
-    );
-    assert_eq!(
-        named_diagnostic.primary().message(),
-        "this binding would introduce a local name"
-    );
-    assert_eq!(
-        named_diagnostic.primary().span().start().offset(),
-        named_text.find("value").unwrap()
-    );
-    assert!(!named_error
-        .diagnostics()
-        .iter()
-        .any(|diagnostic| diagnostic.message() == "unknown name `missing`"));
-
+fn ascribed_bindings_report_their_deferred_semantic_capability() {
     let ascribed_text = "func main() -> Int32 { let _: Int32 = missing\nreturn 0 }\n";
     let ascribed_error = check_module(&parse_module(ascribed_text))
         .expect_err("ascribed patterns remain outside the current semantic subset");

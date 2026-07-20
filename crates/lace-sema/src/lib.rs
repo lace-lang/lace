@@ -3,6 +3,7 @@
     reason = "HIR and ID are repository-wide spellings for compiler acronyms."
 )]
 
+mod binding_checking;
 mod compile_time;
 mod conformance_resolution;
 mod control_flow;
@@ -12,6 +13,7 @@ mod elaboration;
 mod generic_constraints;
 mod identity;
 mod implicit_conversions;
+mod locals;
 mod overload;
 mod prelude;
 mod protocol_checking;
@@ -60,6 +62,10 @@ pub use identity::{
     ConformanceWitnessID, DeclBindingID, DeclContentID, ProtocolConstructorID,
     ProtocolPropositionID, ScopeID, SemanticProgramID, SubstitutionEnvironmentID, SyntaxID, TypeID,
 };
+pub use locals::{
+    HIRBindingStatement, HIRLocalBinding, HIRLocalPlace, HIRPlace, HIRPlaceCapabilities,
+    HIRPlaceReadExpression, LocalBindingID,
+};
 pub use prelude::{
     CheckedPrelude, CompilerPreludeRoles, ImplicitConvertibilityRole, PreludeSyntaxInput,
     EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
@@ -84,9 +90,11 @@ pub use types::{
     UniverseLevelOverflow,
 };
 
+use binding_checking::CheckedBindingStatementDraft;
 use declarations::DeclarationSyntaxDomain;
 use elaboration::{CheckedExpressionDraft, DeferredExpression, PrecheckedExpression};
 use implicit_conversions::{ImplicitConversionGraph, ImplicitConversionSearchSession};
+use locals::LocalBindingEnvironment;
 use overload::{DeferredCall, DeferredExplicitGenericArguments, DeferredOverloadSet};
 use solver::{
     ActiveInferenceRoot, InferenceRootBoundary, InferenceRootClosureReason, SolvedInferenceRoot,
@@ -741,6 +749,8 @@ impl HIRBlock {
 pub enum HIRStatement {
     /// An ordinary expression admitted in statement position without result context.
     Expression(HIRExpressionStatement),
+    /// An immutable local introduced after its initializer has been evaluated.
+    Binding(HIRBindingStatement),
     /// An initializer evaluated before its value is explicitly discarded.
     Discard(HIRDiscardStatement),
     /// A return statement checked against the surrounding function result type.
@@ -754,6 +764,7 @@ impl HIRStatement {
     pub fn span(&self) -> Span {
         match self {
             HIRStatement::Expression(statement) => statement.span(),
+            HIRStatement::Binding(statement) => statement.span(),
             HIRStatement::Discard(statement) => statement.span(),
             HIRStatement::Return(statement) => statement.span(),
             HIRStatement::ScrapReference(statement) => statement.span(),
@@ -764,6 +775,7 @@ impl HIRStatement {
     pub fn control_flow_summary(&self) -> &HIRControlFlowSummary {
         match self {
             HIRStatement::Expression(statement) => statement.control_flow_summary(),
+            HIRStatement::Binding(statement) => statement.control_flow_summary(),
             HIRStatement::Discard(statement) => statement.control_flow_summary(),
             HIRStatement::Return(statement) => statement.control_flow_summary(),
             HIRStatement::ScrapReference(statement) => statement.control_flow_summary(),
@@ -774,6 +786,7 @@ impl HIRStatement {
     fn contains_error(&self) -> bool {
         match self {
             Self::Expression(statement) => statement.expression.contains_error(),
+            Self::Binding(statement) => statement.initializer().contains_error(),
             Self::Discard(statement) => statement.initializer.contains_error(),
             Self::Return(statement) => statement.expression.contains_error(),
             Self::ScrapReference(statement) => statement
@@ -923,6 +936,8 @@ pub enum HIRExpression {
     IntegerLiteral(HIRIntegerLiteralExpression),
     /// A runtime or compile-time parameter selected by declaration identity.
     ParameterReference(HIRParameterReferenceExpression),
+    /// A value loaded explicitly from a typed storage place.
+    PlaceRead(Box<HIRPlaceReadExpression>),
     /// A direct call whose selected declaration is preserved by identity.
     Call(Box<HIRCallExpression>),
 }
@@ -936,6 +951,7 @@ impl HIRExpression {
             HIRExpression::Unit(expression) => expression.span(),
             HIRExpression::IntegerLiteral(expression) => expression.span(),
             HIRExpression::ParameterReference(expression) => expression.span(),
+            HIRExpression::PlaceRead(expression) => expression.span(),
             HIRExpression::Call(expression) => expression.span(),
         }
     }
@@ -948,6 +964,7 @@ impl HIRExpression {
             HIRExpression::Unit(expression) => expression.checked_type(),
             HIRExpression::IntegerLiteral(expression) => expression.checked_type(),
             HIRExpression::ParameterReference(expression) => expression.checked_type(),
+            HIRExpression::PlaceRead(expression) => expression.checked_type(),
             HIRExpression::Call(expression) => expression.checked_type(),
         }
     }
@@ -962,7 +979,10 @@ impl HIRExpression {
             Self::Error(_) => true,
             Self::Coercion(expression) => expression.operand.contains_error(),
             Self::Call(expression) => expression.arguments.iter().any(Self::contains_error),
-            Self::Unit(_) | Self::IntegerLiteral(_) | Self::ParameterReference(_) => false,
+            Self::Unit(_)
+            | Self::IntegerLiteral(_)
+            | Self::ParameterReference(_)
+            | Self::PlaceRead(_) => false,
         }
     }
 }
@@ -1486,6 +1506,35 @@ struct FunctionBodyEnvironment<'hir> {
     generic_parameters: &'hir [GenericParameterSignature],
     generic_requirements: &'hir [GenericConformanceRequirement],
     function_parameters: &'hir [HIRParameter],
+    /// Active sequential locals for the statement currently being checked.
+    ///
+    /// Signature checking and focused semantic tests have no function-local
+    /// sequence, so they retain `None`.  Function-body statement checking
+    /// constructs a short-lived view over the separately threaded mutable
+    /// environment after any prospective binding identity has been reserved.
+    local_bindings: Option<&'hir LocalBindingEnvironment>,
+}
+
+impl<'hir> FunctionBodyEnvironment<'hir> {
+    /// Borrows the active local prefix for one source statement.
+    fn with_local_bindings<'statement>(
+        &'statement self,
+        local_bindings: &'statement LocalBindingEnvironment,
+    ) -> FunctionBodyEnvironment<'statement> {
+        FunctionBodyEnvironment {
+            body_scope: self.body_scope,
+            exit_target: self.exit_target,
+            generic_parameters: self.generic_parameters,
+            generic_requirements: self.generic_requirements,
+            function_parameters: self.function_parameters,
+            local_bindings: Some(local_bindings),
+        }
+    }
+
+    /// Resolves an active local before declaration-index lookup.
+    fn lookup_local_place(&self, name: &str, span: Span) -> Option<HIRPlace> {
+        self.local_bindings?.lookup_place(name, span)
+    }
 }
 
 /// Reachability state shared by one effective source sequence.
@@ -1497,6 +1546,27 @@ struct FunctionBodyEnvironment<'hir> {
 struct SequenceReachability {
     next_is_reachable: bool,
     unreachable_suffix_diagnosed: bool,
+}
+
+/// Mutable state shared by one effective function-body statement sequence.
+///
+/// A literate scrap reference splices each definition body into the caller's
+/// semantic order.  Both lexical visibility and reachability must therefore
+/// advance through those definitions before checking the following source
+/// statement.  Bundling the two cursors prevents recursive scrap checking from
+/// accidentally sharing one while resetting the other.
+struct EffectiveStatementSequence {
+    local_bindings: LocalBindingEnvironment,
+    reachability: SequenceReachability,
+}
+
+impl EffectiveStatementSequence {
+    fn new(owner: DeclRef) -> Self {
+        Self {
+            local_bindings: LocalBindingEnvironment::new(owner),
+            reachability: SequenceReachability::reachable_entry(),
+        }
+    }
 }
 
 /// Syntax identity and contents of one statement sequence being checked.
@@ -2032,6 +2102,7 @@ enum CheckedStatementDraft {
         span: Span,
         initializer: CheckedExpressionDraft,
     },
+    Binding(CheckedBindingStatementDraft),
     Return {
         owner: solver::InferenceDraftOwner,
         span: Span,
@@ -2079,6 +2150,7 @@ impl CheckedStatementDraft {
                     control_flow_summary,
                 })
             }
+            Self::Binding(binding) => HIRStatement::Binding(binding.zonk(checker, solved)?),
             Self::Return {
                 owner,
                 span,
@@ -3736,6 +3808,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 generic_parameters: parameters,
                 generic_requirements: available_requirements,
                 function_parameters: &[],
+                local_bindings: None,
             };
             let Some(subject) = self.pre_check_compile_time_argument(
                 inference_root,
@@ -4826,7 +4899,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             generic_parameters,
             generic_requirements,
             function_parameters: &parameters,
+            local_bindings: None,
         };
+        let mut statement_sequence = EffectiveStatementSequence::new(declaration);
         let active_conversion_providers = self.implicit_conversion_providers_for_function(indexed);
         let active_conversion_depth = self.active_implicit_conversion_providers.len();
         self.active_implicit_conversion_providers
@@ -4837,6 +4912,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             function.body(),
             signature.return_type,
             &environment,
+            &mut statement_sequence,
         );
         assert_eq!(
             &self.active_implicit_conversion_providers[active_conversion_depth..],
@@ -5226,8 +5302,8 @@ impl<'syntax> SemanticChecker<'syntax> {
         block: &BlockSyntax,
         return_type: CheckedTypeTerm,
         environment: &FunctionBodyEnvironment<'_>,
+        sequence: &mut EffectiveStatementSequence,
     ) -> Option<HIRBlock> {
-        let mut reachability = SequenceReachability::reachable_entry();
         self.check_statement_slice(
             declaration_root,
             StatementSliceInput {
@@ -5237,7 +5313,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             },
             return_type,
             environment,
-            &mut reachability,
+            sequence,
         )
     }
 
@@ -5248,7 +5324,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         sequence: &StatementSequenceSyntax,
         return_type: CheckedTypeTerm,
         environment: &FunctionBodyEnvironment<'_>,
-        reachability: &mut SequenceReachability,
+        effective_sequence: &mut EffectiveStatementSequence,
     ) -> Option<HIRBlock> {
         self.check_statement_slice(
             parent_statement_root,
@@ -5259,7 +5335,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             },
             return_type,
             environment,
-            reachability,
+            effective_sequence,
         )
     }
 
@@ -5269,7 +5345,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         input: StatementSliceInput<'_>,
         return_type: CheckedTypeTerm,
         environment: &FunctionBodyEnvironment<'_>,
-        reachability: &mut SequenceReachability,
+        sequence: &mut EffectiveStatementSequence,
     ) -> Option<HIRBlock> {
         let diagnostics_before = self.diagnostic_checkpoint();
         let mut statements = Vec::new();
@@ -5283,7 +5359,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 statement,
                 return_type,
                 environment,
-                reachability,
+                sequence,
             ) {
                 if statement.contains_error() {
                     every_statement_is_valid = false;
@@ -5315,7 +5391,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         statement: &StatementSyntax,
         return_type: CheckedTypeTerm,
         environment: &FunctionBodyEnvironment<'_>,
-        reachability: &mut SequenceReachability,
+        sequence: &mut EffectiveStatementSequence,
     ) -> Option<HIRStatement> {
         let mut statement_root = self
             .solver
@@ -5325,7 +5401,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 InferenceRootBoundary::Statement(statement.span()),
             )
             .expect("a source statement must nest under its enclosing inference root");
-        if reachability.claim_unreachable_suffix_diagnostic() {
+        if sequence.reachability.claim_unreachable_suffix_diagnostic() {
             self.emit_diagnostic(Diagnostic::new(
                 Severity::Error,
                 "statement is unreachable",
@@ -5338,7 +5414,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             statement,
             return_type,
             environment,
-            reachability,
+            sequence,
         );
 
         let mut solved = match self
@@ -5362,6 +5438,11 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
         };
 
+        // Publication is deliberately a statement-commit operation. First
+        // solve and zonk every draft-owned type, then finish the root so its
+        // diagnostics are routed, and only then expose a durable binding to
+        // later lexical lookup. Reachability is not a publication condition:
+        // unreachable source still participates in sequential name recovery.
         let statement = draft.map(|draft| {
             draft
                 .zonk(self, &solved)
@@ -5372,6 +5453,11 @@ impl<'syntax> SemanticChecker<'syntax> {
             .finish_inference_root(&mut solved)
             .expect("a zonked statement root must finish exactly once");
         self.route_inference_diagnostics(diagnostics);
+        if let Some(HIRStatement::Binding(binding)) = &statement {
+            if !binding.initializer().contains_error() {
+                sequence.local_bindings.commit(binding.binding().clone());
+            }
+        }
         if let Some(statement) = &statement {
             // A scrap definition has already advanced this shared effective-
             // sequence cursor while it was checked. Advancing by the wrapper's
@@ -5380,7 +5466,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             // this source-sequence walk.
             if !statement.contains_error() && !matches!(statement, HIRStatement::ScrapReference(_))
             {
-                reachability.advance(statement.control_flow_summary());
+                sequence
+                    .reachability
+                    .advance(statement.control_flow_summary());
             }
         }
         statement
@@ -5393,21 +5481,28 @@ impl<'syntax> SemanticChecker<'syntax> {
         statement: &StatementSyntax,
         return_type: CheckedTypeTerm,
         environment: &FunctionBodyEnvironment<'_>,
-        reachability: &mut SequenceReachability,
+        sequence: &mut EffectiveStatementSequence,
     ) -> Option<CheckedStatementDraft> {
         match statement {
             StatementSyntax::Expression(statement) => {
-                self.check_expression_statement(statement_root, statement, environment)
+                let environment = environment.with_local_bindings(&sequence.local_bindings);
+                self.check_expression_statement(statement_root, statement, &environment)
             }
-            StatementSyntax::Binding(statement) => {
-                self.check_binding_statement(statement_root, statement, environment)
-            }
-            StatementSyntax::Return(statement) => Some(self.check_return_statement(
+            StatementSyntax::Binding(statement) => self.check_binding_statement(
                 statement_root,
                 statement,
-                return_type,
                 environment,
-            )),
+                &mut sequence.local_bindings,
+            ),
+            StatementSyntax::Return(statement) => {
+                let environment = environment.with_local_bindings(&sequence.local_bindings);
+                Some(self.check_return_statement(
+                    statement_root,
+                    statement,
+                    return_type,
+                    &environment,
+                ))
+            }
             StatementSyntax::ScrapReference(reference) => self
                 .check_statement_scrap_reference(
                     statement_root,
@@ -5415,7 +5510,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     reference,
                     return_type,
                     environment,
-                    reachability,
+                    sequence,
                 )
                 .map(|reference| {
                     let owner = self
@@ -5520,7 +5615,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .then(&self.summarize_expression_result_control_flow(expression.checked_type())),
             HIRExpression::Unit(_)
             | HIRExpression::IntegerLiteral(_)
-            | HIRExpression::ParameterReference(_) => {
+            | HIRExpression::ParameterReference(_)
+            | HIRExpression::PlaceRead(_) => {
                 self.summarize_expression_result_control_flow(expression.checked_type())
             }
         }
@@ -5546,42 +5642,40 @@ impl<'syntax> SemanticChecker<'syntax> {
         false
     }
 
-    /// Checks the currently implemented subset of simple binding patterns.
+    /// Selects the implemented semantic path for a simple binding pattern.
     ///
-    /// Syntax accepts the complete identifier-or-wildcard, optionally
-    /// ascribed subset so the CST remains stable as local semantics arrive.
-    /// Semantic checking currently admits only an unannotated wildcard. Every
-    /// other parsed form receives one explicit capability diagnostic here,
-    /// before its initializer could introduce unrelated cascading failures.
-    ///
+    /// An inferred named binding reserves its stable identity before checking
+    /// the initializer, but the current active-local prefix deliberately omits
+    /// that reservation.  Wildcards allocate no identity. Pattern type
+    /// ascriptions remain the explicit later implementation capability boundary and are
+    /// rejected before checking their initializer.
     fn check_binding_statement(
         &mut self,
         statement_root: &ActiveInferenceRoot,
         statement: &BindingStatementSyntax,
         environment: &FunctionBodyEnvironment<'_>,
+        local_bindings: &mut LocalBindingEnvironment,
     ) -> Option<CheckedStatementDraft> {
         match (
             statement.pattern().atom(),
             statement.pattern().type_ascription(),
         ) {
             (SimpleBindingPatternAtomSyntax::Wildcard(_), None) => {
-                Some(self.check_wildcard_discard_binding(statement_root, statement, environment))
+                let environment = environment.with_local_bindings(local_bindings);
+                Some(self.check_wildcard_discard_binding(statement_root, statement, &environment))
             }
-            (SimpleBindingPatternAtomSyntax::Identifier(identifier), _) => {
-                self.emit_inference_diagnostic(
+            (SimpleBindingPatternAtomSyntax::Identifier(identifier), None) => {
+                let reserved = local_bindings.reserve(identifier.text(), identifier.span());
+                let environment = environment.with_local_bindings(local_bindings);
+                self.check_named_binding_statement(
                     statement_root,
-                    Diagnostic::new(
-                        Severity::Error,
-                        "named binding patterns are not implemented yet",
-                        Label::new(
-                            identifier.span(),
-                            "this binding would introduce a local name",
-                        ),
-                    ),
-                );
-                None
+                    statement,
+                    reserved,
+                    &environment,
+                )
+                .map(CheckedStatementDraft::Binding)
             }
-            (SimpleBindingPatternAtomSyntax::Wildcard(_), Some(ascription)) => {
+            (_, Some(ascription)) => {
                 self.emit_inference_diagnostic(
                     statement_root,
                     Diagnostic::new(
@@ -5632,7 +5726,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         reference: &ScrapReferenceStatementSyntax,
         return_type: CheckedTypeTerm,
         environment: &FunctionBodyEnvironment<'_>,
-        reachability: &mut SequenceReachability,
+        sequence: &mut EffectiveStatementSequence,
     ) -> Option<HIRStatementScrapReference> {
         let Some(parsed_reference) =
             self.parsed_statement_scrap_reference(code_block_index, reference)
@@ -5666,7 +5760,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 definition.body(),
                 return_type,
                 environment,
-                reachability,
+                sequence,
             ) {
                 checked_bodies.push(body);
             } else {
@@ -5773,6 +5867,9 @@ impl<'syntax> SemanticChecker<'syntax> {
         environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
         let name = expression.name().text();
+        if let Some(place) = environment.lookup_local_place(name, expression.span()) {
+            return PrecheckedExpression::Place(place);
+        }
         let lookup = self.declarations.lookup(environment.body_scope, name);
         let declaration = match lookup {
             NameLookup::Unique(candidate) => candidate.declaration(),
@@ -5939,6 +6036,16 @@ impl<'syntax> SemanticChecker<'syntax> {
     ) -> PrecheckedExpression {
         let (callee_name, callee_span, callee, signature) = match expression.callee() {
             ExpressionSyntax::Identifier(callee_syntax) => {
+                if environment
+                    .lookup_local_place(callee_syntax.name().text(), callee_syntax.span())
+                    .is_some()
+                {
+                    return self.diagnose_unsupported_local_call(
+                        inference_root,
+                        expression,
+                        callee_syntax,
+                    );
+                }
                 if let NameLookup::Overloaded(overloads) = self
                     .declarations
                     .lookup(environment.body_scope, callee_syntax.name().text())
@@ -6039,6 +6146,16 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
             ExpressionSyntax::GenericApplication(application) => {
                 if let ExpressionSyntax::Identifier(base) = application.base() {
+                    if environment
+                        .lookup_local_place(base.name().text(), base.span())
+                        .is_some()
+                    {
+                        return self.diagnose_unsupported_local_call(
+                            inference_root,
+                            expression,
+                            base,
+                        );
+                    }
                     match self
                         .declarations
                         .lookup(environment.body_scope, base.name().text())
@@ -6152,6 +6269,35 @@ impl<'syntax> SemanticChecker<'syntax> {
             evidence_arguments: Vec::new(),
             checked_type: signature.return_type,
         })))
+    }
+
+    /// Rejects a call whose callee name has already selected local storage.
+    ///
+    /// Local-first lookup is a shadowing rule, not a fallback preference.  The
+    /// declaration index must therefore remain unobserved even though calls
+    /// through local function values are not implemented yet.
+    fn diagnose_unsupported_local_call(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        call: &CallExpressionSyntax,
+        callee: &IdentifierExpressionSyntax,
+    ) -> PrecheckedExpression {
+        let name = callee.name().text();
+        self.emit_inference_diagnostic(
+            inference_root,
+            Diagnostic::new(
+                Severity::Error,
+                format!("cannot call local binding `{name}` yet"),
+                Label::new(
+                    callee.span(),
+                    "calls through local values are not implemented yet",
+                ),
+            ),
+        );
+        PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
+            call.span(),
+            self.types.error(),
+        )))
     }
 
     /// Preserves one overloaded explicit application for transactional selection.
@@ -6437,6 +6583,11 @@ impl<'syntax> SemanticChecker<'syntax> {
         environment: &FunctionBodyEnvironment<'_>,
     ) -> Option<SpecializationArgument> {
         let name = identifier.name().text();
+        if let Some(place) = environment.lookup_local_place(name, identifier.span()) {
+            return Some(SpecializationArgument::RuntimeOnly {
+                checked_type: place.stored_type(),
+            });
+        }
         let declaration = match self.declarations.lookup(environment.body_scope, name) {
             NameLookup::NotFound => {
                 self.diagnose_unknown_name(inference_root, identifier);
@@ -6978,6 +7129,7 @@ impl<'program> HIRTreeDumper<'program> {
     fn dump_statement(&mut self, statement: &HIRStatement) {
         match statement {
             HIRStatement::Expression(statement) => self.dump_expression_statement(statement),
+            HIRStatement::Binding(statement) => self.dump_binding_statement(statement),
             HIRStatement::Discard(statement) => self.dump_discard_statement(statement),
             HIRStatement::Return(statement) => self.dump_return_statement(statement),
             HIRStatement::ScrapReference(statement) => self.dump_scrap_reference(statement),
@@ -6987,6 +7139,17 @@ impl<'program> HIRTreeDumper<'program> {
     fn dump_expression_statement(&mut self, statement: &HIRExpressionStatement) {
         self.line("expression statement");
         self.indented(|dumper| dumper.dump_expression(statement.expression()));
+    }
+
+    fn dump_binding_statement(&mut self, statement: &HIRBindingStatement) {
+        let binding = statement.binding();
+        self.line(format_args!(
+            "binding {} local#{} : {}",
+            binding.name(),
+            binding.id().ordinal(),
+            format_diagnostic_display(&self.types.display(binding.stored_type())),
+        ));
+        self.indented(|dumper| dumper.dump_expression(statement.initializer()));
     }
 
     fn dump_discard_statement(&mut self, statement: &HIRDiscardStatement) {
@@ -7030,6 +7193,14 @@ impl<'program> HIRTreeDumper<'program> {
                 expression.name(),
                 format_diagnostic_display(&self.types.display(expression.checked_type()))
             )),
+            HIRExpression::PlaceRead(expression) => {
+                let HIRPlace::Local(place) = expression.place();
+                self.line(format_args!(
+                    "read local#{} : {}",
+                    place.binding().ordinal(),
+                    format_diagnostic_display(&self.types.display(expression.checked_type()))
+                ));
+            }
             HIRExpression::Call(expression) => {
                 let callee = self.format_call_callee(expression);
                 let evidence = self.format_call_evidence(expression.evidence_arguments());
@@ -7246,6 +7417,7 @@ mod tests {
             generic_parameters: &[],
             generic_requirements: &[],
             function_parameters: &[],
+            local_bindings: None,
         }
     }
 

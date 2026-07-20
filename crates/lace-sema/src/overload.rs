@@ -1097,12 +1097,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                     plans.push(plan);
                 }
                 CoercionPreparation::AmbiguousUserConversion { implementations } => {
-                    let source = match argument {
-                        PrecheckedExpression::Checked(expression) => expression.checked_type(),
-                        PrecheckedExpression::Deferred(_) => unreachable!(
-                            "ambiguous conversion evidence requires a checked argument"
-                        ),
-                    };
+                    let source = argument
+                        .value_source_type()
+                        .expect("ambiguous conversion evidence requires a ground value source");
                     self.close_unselected_ground_candidate(candidate);
                     return CandidateDisposition::Refuted(Box::new(CandidateRejection {
                         declaration,
@@ -1118,12 +1115,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                     }));
                 }
                 CoercionPreparation::MissingDirectUserConversion(path) => {
-                    let source = match argument {
-                        PrecheckedExpression::Checked(expression) => expression.checked_type(),
-                        PrecheckedExpression::Deferred(_) => {
-                            unreachable!("an indirect conversion path requires a checked argument")
-                        }
-                    };
+                    let source = argument
+                        .value_source_type()
+                        .expect("an indirect conversion path requires a ground value source");
                     self.close_unselected_ground_candidate(candidate);
                     return CandidateDisposition::Refuted(Box::new(CandidateRejection {
                         declaration,
@@ -1139,12 +1133,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                     }));
                 }
                 CoercionPreparation::RecursiveUserConversion { provider } => {
-                    let source = match argument {
-                        PrecheckedExpression::Checked(expression) => expression.checked_type(),
-                        PrecheckedExpression::Deferred(_) => unreachable!(
-                            "recursive conversion evidence requires a checked argument"
-                        ),
-                    };
+                    let source = argument
+                        .value_source_type()
+                        .expect("recursive conversion evidence requires a ground value source");
                     self.close_unselected_ground_candidate(candidate);
                     return CandidateDisposition::Refuted(Box::new(CandidateRejection {
                         declaration,
@@ -1597,18 +1588,18 @@ impl<'syntax> SemanticChecker<'syntax> {
                 if !parameter_type.flexible {
                     continue;
                 }
-                let PrecheckedExpression::Checked(argument) = argument else {
+                let Some(argument_type) = argument.value_source_type() else {
                     // A deferred literal has no source type to invent. Another
                     // site may still solve the telescope before the ground pass
                     // contextually materializes it.
                     continue;
                 };
-                if argument.contains_error() || argument.checked_type().contains_error() {
+                if argument.contains_error() || argument_type.contains_error() {
                     self.close_unselected_candidate(candidate);
                     return InferredGenericPreparation::Poisoned;
                 }
                 let source = candidate
-                    .import_type_value(&self.types, argument.checked_type())
+                    .import_type_value(&self.types, argument_type)
                     .expect("a checked argument type belongs to this semantic program");
                 match candidate
                     .enforce_type_convertibility(
@@ -1865,6 +1856,9 @@ impl<'syntax> SemanticChecker<'syntax> {
         match argument {
             PrecheckedExpression::Checked(expression) => {
                 format_diagnostic_display(&self.types.display(expression.checked_type()))
+            }
+            PrecheckedExpression::Place(place) => {
+                format_diagnostic_display(&self.types.display(place.stored_type()))
             }
             PrecheckedExpression::Deferred(super::elaboration::DeferredExpression::Integer {
                 ..

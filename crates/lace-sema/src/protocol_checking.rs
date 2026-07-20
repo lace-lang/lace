@@ -1281,6 +1281,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             generic_parameters: parameters,
             generic_requirements: &[],
             function_parameters: &[],
+            local_bindings: None,
         };
         let mut checked_arguments = Vec::with_capacity(arguments.len());
         for argument in arguments {
