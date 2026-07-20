@@ -74,6 +74,102 @@ x = x + 1
 A `let` binding may not.
 Once a `let` binding has been initialized, neither the binding itself nor the storage it names may be modified.
 
+### Sequential Statement Scopes
+
+A function body and every nested statement block have a **sequential statement
+scope**. A `let` or `var` statement is checked in the environment immediately
+before that statement: none of the names in its binding pattern is visible in
+the pattern's annotations or initializer. After the complete statement has
+been checked, all names introduced by its pattern enter the scope together and
+remain active through the rest of that scope. This semantic order is
+independent of runtime reachability; it also governs name resolution while the
+compiler checks unreachable code for diagnostic recovery.
+
+```
+func choose(outer: Int)
+{
+    let inner = outer // `outer` is the parameter
+    do
+    {
+        use(inner) // the active local from the enclosing body
+        let inner = inner + 1 // the initializer sees that outer local
+        use(inner) // the nested local
+    }
+    use(inner) // the outer local again
+}
+```
+
+All names introduced by one pattern must be distinct. Introducing a name that
+already belongs to the same statement scope is also an error, even when the
+later statement would not execute. A nested statement scope may shadow an
+active binding from an enclosing scope. Because a new binding does not become
+active retroactively, a use earlier in the nested scope continues to resolve
+to an active outer binding rather than to the later shadow:
+
+```
+func invalid_duplicates()
+{
+    let (left, left) = pair() // error: `left` repeats in one pattern
+    let value = 1
+    let value = 2 // error: duplicate in this statement scope
+}
+
+func shadowing(value: Int)
+{
+    do
+    {
+        consume(value) // the parameter remains active here
+        let value = value + 1
+        consume(value) // the nested local is active here
+    }
+}
+```
+
+Ordinary identifier lookup searches active lexical value bindings from the
+innermost scope outward. An active local or value parameter shadows declaration
+lookup completely; the compiler does not add a same-named module declaration
+as an overload candidate. Only when ordinary lookup finds no meaning may the
+compiler look ahead to report a focused use-before-binding diagnostic. That
+diagnostic lookahead is limited to a later binding whose lexical region would
+have covered the use had the binding appeared earlier. It never makes the
+future binding visible and never changes the meaning of a use that already
+resolves:
+
+```
+func invalid_order()
+{
+    consume(answer) // error: use of `answer` before its binding
+    let answer = 42
+}
+```
+
+A local remains local to its lexical statement scopes. It does not enter the
+containing document or module, and it is never visible in an unrelated
+function body. A lexically nested closure may capture an active local according
+to the [closure capture rules](./expressions.md#closures-and-captures); that is ordinary
+lexical nesting, not escape into an unrelated function.
+
+```
+func owner()
+{
+    let private_to_owner = 1
+}
+
+func unrelated()
+{
+    consume(private_to_owner) // error: no such binding is visible here
+}
+```
+
+The binding points settled here are the internal names of ordinary function
+value parameters and names introduced by `let`, `var`, and `guard` bindings.
+The wildcard `_` introduces no name. Labels, generic parameters, loop binders,
+branch-condition binders other than `guard`, catch bindings, match-arm
+bindings, and closure parameters follow the rules of their owning features;
+this section does not settle their exact introduction points. The type,
+value-versus-place, and mutability behavior of a resolved local are separate
+from this lexical-scope contract.
+
 Expression Statements
 ---------------------
 
@@ -242,6 +338,34 @@ guard let value = optional_value else
 }
 // value is available here
 ```
+
+The binding condition is checked in the environment immediately before the
+`guard`, so its initializer cannot see the names it is about to introduce. The
+failure `else` block is checked in that same pre-guard environment, extended
+only by the block's own nested statement scope. On the success path, all names
+from the binding pattern must be distinct and enter together in a new
+continuation scope that contains the remaining statements of the surrounding
+scope. Consequently,
+`guard let value = value` is ordinary shadowing: the initializer and failure
+block see the previously active `value`, while subsequent statements see the
+new one.
+
+```
+func require(value: Int?) -> Int
+{
+    guard let value = value else
+    {
+        report_missing(value) // the original optional parameter
+        return 0
+    }
+    return value // the unwrapped guard binding
+}
+```
+
+A later binding in that continuation scope conflicts with the guard binding,
+just like any other duplicate in one sequential statement scope. A later
+`guard` creates another nested continuation scope and may therefore shadow an
+active name again.
 
 Loop Statements
 ---------------
@@ -490,7 +614,7 @@ Each arm is independent; control does not flow from one arm's body into the next
 Do Blocks
 ---------
 
-A `do` statement introduces a new scope:
+A `do` statement introduces a new nested sequential statement scope:
 
 ```
 do
@@ -784,7 +908,13 @@ func process(items: Array<_, Item>)
 }
 ```
 
-Each scrap reference is a placeholder that will be filled by the corresponding scrap definition(s) elsewhere in the document or package.
+Each scrap reference is a placeholder that will be filled by the corresponding scrap definition(s) elsewhere in the same module.
+A statement scrap does not introduce a lexical scope of its own. Its expanded
+statements participate in the surrounding sequential statement scope at the
+reference position, so locals may flow into, through, and out of scrap
+definitions just as they do across directly written statements. Blocks and
+other scope-introducing constructs written inside a definition still introduce
+their ordinary nested scopes.
 See the [Scraps](../literate/scraps.md) chapter for details.
 
 > Note:

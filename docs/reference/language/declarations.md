@@ -45,7 +45,32 @@ expression after `->` in a return type clause.
 If a parameter is declared with a single name, it has no external label and is passed positionally at the call site.
 If a parameter is declared with two names, the first is the external label and the second is the internal name.
 The internal parameter names of one function must be unique, because they are
-simultaneously visible as bindings throughout the function body.
+introduced together in the same parameter scope.
+
+#### Parameter Scope
+
+The internal names of an ordinary function's value parameters occupy a
+**parameter scope** whose lexical region is exactly the function body. All of
+those names enter the parameter scope together. The body's braces introduce a
+separate, nested [sequential statement
+scope](./statements.md#sequential-statement-scopes), so a local in the body may
+shadow a parameter without being a duplicate parameter:
+
+```
+func normalize(value: Int) -> Int
+{
+    inspect(value) // the parameter
+    let value = clamp(value) // the initializer still sees the parameter
+    return value // the local
+}
+```
+
+The parameter scope does not extend to the declaration header. In particular,
+it does not change lookup in the generic telescope, any parameter annotation,
+the result annotation, or a default-value expression; each of those regions
+obeys the lookup rules of its owning construct. An external argument label is
+part of the function's callable interface, not a value binding in the
+parameter scope.
 
 ```
 func add(left: Int, right: Int) -> Int

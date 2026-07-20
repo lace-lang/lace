@@ -106,7 +106,10 @@ This restriction is intentional: scraps control presentation order, not the
 grammar of the language.
 
 This process repeats transitively: if a scrap definition itself contains scrap references, those are resolved and parsed in turn.
-The result is a complete AST in which all scraps have been folded in, as if the programmer had written all the code in a single file in the order the language requires.
+The result is a complete AST in which the syntactic nesting and effective order
+are the same as if each definition had appeared at its reference. That analogy
+does not erase document boundaries: every parsed node retains its original
+source and document provenance for diagnostics and declaration visibility.
 
 > Note:
 >
@@ -138,12 +141,42 @@ A system that simply pasted text or tokens into place would produce a different 
 
 ### Compilation
 
-Once parsing is complete, the compiler has an ordinary AST with source-location information that points back to the original positions in the Markdown documents.
-Subsequent stages---type checking, optimization, code generation---proceed as they would for any Lace program, and error messages reference the correct locations in the original source.
+Once parsing is complete, the compiler has an ordinary AST whose nodes retain
+source spans and original-document provenance from the Markdown syntax that
+formed them. In particular, every expanded statement continues to identify
+the definition document and source span where it was written. Diagnostics
+therefore point to the original syntax rather than to a synthesized expansion.
 
-The scrap mechanism is largely transparent to these later stages, with one important exception: the **document hierarchy influences what names are in scope**.
-Code in a scrap definition is checked in the visibility context of the document where the definition appears, not the document containing the corresponding reference.
-This means a scrap definition may be able to refer to declarations that would not be visible at the site of its reference.
+Semantic checking of an expanded node has two independent lookup inputs:
+
+* Its active **lexical environment** comes from the effective expansion
+  position. A statement definition used inside a function can therefore read
+  an active parameter or local at the reference, and bindings introduced by
+  the definition can remain active in following statements.
+* Its set of visible **module declarations** comes from the document containing
+  that node's original syntax. A declaration visible from a definition
+  document may be used even when it is not visible from the reference
+  document, while a declaration visible only from the reference document is
+  not thereby exposed to the definition.
+
+Ordinary lookup applies those inputs in that order: an active lexical binding
+shadows the same spelling in the originating document's declaration set. For a
+nested reference, syntax supplied by the nested definition uses that nested
+definition's document provenance, while retaining the lexical environment of
+its recursively computed expansion position.
+
+For example, suppose a function in a public parent document defines an active
+local and then references a statement scrap. A definition in a private part
+may use both that local and a private module declaration visible from the part.
+The code after the reference may use a local introduced by the definition, but
+it cannot directly name that private module declaration merely because an
+expanded statement used it. More generally, a declaration is not imported into
+a definition merely because it is visible at the reference. In each case
+lexical scope follows the reference position, while declaration visibility
+follows the document containing each identifier use.
+
+Subsequent stages---type checking, optimization, and code generation---otherwise
+proceed as they would for the corresponding ordinary AST.
 
 The visibility rules that govern this behavior are described in the [Packages](./packages.md) chapter.
 
@@ -202,6 +235,13 @@ This deliberate restriction keeps the structure of a literate program predictabl
 
 As described under [Parsing](#parsing), the compiler infers the appropriate grammar rule for each scrap definition from the syntactic context of its corresponding reference.
 
+A reference in statement-sequence position and the definitions that replace it
+do not add implicit braces or a lexical scope. The contributed statements
+belong directly to the surrounding sequence at the reference position. A
+definition may itself contain a `do` block, closure, or other construct that
+introduces a scope in the ordinary way; the absence of an implicit scrap scope
+does not suppress scopes explicitly present in the parsed syntax.
+
 ### Uniqueness
 
 It is an error for two scrap references with matching names to appear within the same module (the set of `.lace.md` files in a single directory).
@@ -240,12 +280,85 @@ It is an error to have multiple definitions for a scrap reference if any of them
 
 ### Definition Order
 
-When appending definitions from multiple documents contribute to the same scrap reference, they are combined using a depth-first preorder traversal of the document hierarchy, starting at the document containing the scrap reference:
+When multiple appending definitions contribute to the same scrap reference,
+they are combined in a durable **definition order**. The compiler traverses the
+document hierarchy in depth-first preorder, starting at the document containing
+the scrap reference:
 
 1. Definitions within a document are collected top-to-bottom.
 2. After a document's own definitions are collected, each of its parts (from the **Parts** list) is visited in the order listed, recursively.
 
 This means a parent document's definitions always precede those of its parts, and parts are visited in their declared order.
+
+For a statement scrap, **effective statement order** is computed recursively.
+At each reference position, replace the reference with its definitions in the
+definition order above, concatenating their statement sequences. Within each
+definition, replace nested statement references at their own positions by the
+same rule. Direct statements retain their relative positions throughout this
+recursive expansion.
+
+Lexical flow and same-scope duplicate or use-before-binding checks use this
+effective order, crossing boundaries between direct code and definitions. For
+example, a local written immediately before a reference is active in every
+definition expanded there; a local in the first `+=` definition is active in
+the next definition and after the reference; and a same-named local in either
+location is a duplicate. Runtime reachability does not reorder definitions or
+change when their bindings enter the semantic environment.
+
+Here the first appending definition sees `before`, the nested definition
+introduces `between`, and the second appending definition introduces `after`.
+All three names are active after the reference:
+
+```
+func assembled()
+{
+    let before = 1
+    <<middle>>
+    consume(before)
+    consume(between)
+    consume(after)
+}
+
+<<middle>>+=
+    consume(before)
+    <<nested middle>>
+
+<<middle>>+=
+    consume(between)
+    let after = 3
+
+<<nested middle>>=
+    let between = 2
+```
+
+The same effective order makes these appending definitions invalid; the scrap
+adds no nested scope in which the second `value` could shadow the first:
+
+```
+func duplicate_across_appends()
+{
+    <<duplicate value>>
+}
+
+<<duplicate value>>+=
+    let value = 1
+
+<<duplicate value>>+=
+    let value = 2 // error: duplicate across appended definitions
+```
+
+Direct statements and expanded definitions share that same scope as well:
+
+```
+func duplicate_at_expansion()
+{
+    let value = 1
+    <<rebind value>>
+}
+
+<<rebind value>>=
+    let value = 2 // error: duplicate of the directly written local
+```
 
 > Note:
 >

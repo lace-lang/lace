@@ -228,6 +228,13 @@ Private and tests siblings are not visible through this path.
 Semantic checking of code respects these visibility boundaries.
 Code generation, however, may need to incorporate code from private parts (e.g., scrap definitions that fill in references visible in the public interface) even though that code is not visible at the semantic-checking level.
 
+Syntax contributed by a scrap definition keeps the declaration visibility of
+its original document even though its lexical environment comes from the
+reference's expansion position. This two-axis rule is specified under [Scrap
+Compilation](./scraps.md#compilation); it allows a definition to use an active
+reference-site local without exposing declarations that its document could not
+otherwise see.
+
 ### The Public Interface
 
 The **public interface** of a document D is defined by the set D+: the transitive closure of D and all its `(public)` parts.
