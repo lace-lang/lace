@@ -34,7 +34,7 @@ use inkwell::context::Context;
 use inkwell::module::Module;
 use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType};
 use inkwell::values::{
-    BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, PhiValue,
+    BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, IntValue, PhiValue,
 };
 use lace_ir::{
     MonomorphicLIRBlock, MonomorphicLIRBlockID, MonomorphicLIRBranchDestination,
@@ -45,6 +45,7 @@ use lace_ir::{
 };
 
 mod checked_int32_arithmetic;
+mod signed_int32_comparison;
 
 /// Emits an LLVM module from one structurally valid sealed program.
 pub(super) fn lower_lir_to_llvm<'ctx>(
@@ -598,7 +599,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
     ) -> LoweredRuntimeValue<'ctx> {
         let [left, right] = arguments else {
-            panic!("sealed checked Int32 arithmetic has exactly two operands")
+            panic!("a sealed binary Int32 kernel call has exactly two operands")
         };
         let operand = |value| {
             let LoweredRuntimeValue::Materialized(value) = values_by_id
@@ -606,24 +607,69 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 .copied()
                 .expect("a monomorphic kernel-call operand is already defined")
             else {
-                panic!("sealed checked Int32 arithmetic operands are materialized")
+                panic!("sealed binary Int32 kernel operands are materialized")
             };
             let value = value.into_int_value();
             assert_eq!(value.get_type().get_bit_width(), 32);
             value
         };
+        let left = operand(left);
+        let right = operand(right);
+        match intrinsic {
+            MonomorphicLIRKernelIntrinsic::WidenInt32ToInt => {
+                unreachable!("unrepresentable widening cannot enter sealed LLVM lowering")
+            }
+            MonomorphicLIRKernelIntrinsic::CheckedAddInt32 => self.lower_checked_int32_arithmetic(
+                llvm_function,
+                checked_int32_arithmetic::CheckedInt32ArithmeticOperation::Add,
+                left,
+                right,
+                instruction.result(),
+            ),
+            MonomorphicLIRKernelIntrinsic::CheckedSubtractInt32 => self
+                .lower_checked_int32_arithmetic(
+                    llvm_function,
+                    checked_int32_arithmetic::CheckedInt32ArithmeticOperation::Subtract,
+                    left,
+                    right,
+                    instruction.result(),
+                ),
+            MonomorphicLIRKernelIntrinsic::CheckedMultiplyInt32 => self
+                .lower_checked_int32_arithmetic(
+                    llvm_function,
+                    checked_int32_arithmetic::CheckedInt32ArithmeticOperation::Multiply,
+                    left,
+                    right,
+                    instruction.result(),
+                ),
+            MonomorphicLIRKernelIntrinsic::SignedLessThanInt32 => {
+                let value = signed_int32_comparison::lower_signed_less_than(
+                    self.builder,
+                    left,
+                    right,
+                    instruction.result(),
+                );
+                LoweredRuntimeValue::Materialized(value.as_basic_value_enum())
+            }
+        }
+    }
+
+    /// Expands one checked operation and advances to its non-overflow continuation.
+    fn lower_checked_int32_arithmetic(
+        &self,
+        llvm_function: FunctionValue<'ctx>,
+        operation: checked_int32_arithmetic::CheckedInt32ArithmeticOperation,
+        left: IntValue<'ctx>,
+        right: IntValue<'ctx>,
+        result: MonomorphicLIRValueID,
+    ) -> LoweredRuntimeValue<'ctx> {
         let lowered = checked_int32_arithmetic::CheckedInt32ArithmeticLowerer::new(
             self.context,
             self.module,
             self.builder,
             llvm_function,
         )
-        .lower(
-            intrinsic,
-            operand(left),
-            operand(right),
-            instruction.result(),
-        );
+        .lower(operation, left, right, result);
         self.builder.position_at_end(lowered.continuation());
         LoweredRuntimeValue::Materialized(lowered.value().as_basic_value_enum())
     }

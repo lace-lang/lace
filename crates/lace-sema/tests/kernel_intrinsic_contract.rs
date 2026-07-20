@@ -23,6 +23,7 @@ fn the_intrinsic_identity_owns_its_hidden_name_and_builtin_signature() {
             KernelIntrinsic::CheckedAddInt32,
             KernelIntrinsic::CheckedSubtractInt32,
             KernelIntrinsic::CheckedMultiplyInt32,
+            KernelIntrinsic::SignedLessThanInt32,
         ]
     );
 
@@ -50,6 +51,12 @@ fn the_intrinsic_identity_owns_its_hidden_name_and_builtin_signature() {
             "__lace_checked_multiply_int32",
             &[BuiltinType::Int32, BuiltinType::Int32][..],
             BuiltinType::Int32,
+        ),
+        (
+            KernelIntrinsic::SignedLessThanInt32,
+            "__lace_signed_less_than_int32",
+            &[BuiltinType::Int32, BuiltinType::Int32][..],
+            BuiltinType::Bool,
         ),
     ] {
         let signature = intrinsic.signature();

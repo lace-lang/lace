@@ -1,6 +1,6 @@
-//! Cross-phase contracts for prelude-only checked `Int32` arithmetic calls.
+//! Cross-phase contracts for prelude-only executable `Int32` kernel calls.
 //!
-//! Standard arithmetic operators intentionally remain outside this increment.
+//! Standard arithmetic and comparison operators remain outside this increment.
 //! A test-only extension of the ordinary Lace prelude makes the hidden kernel
 //! declarations reachable through trusted source, proving semantic selection
 //! and every later identity map without publishing a temporary user API.
@@ -21,8 +21,8 @@ use lace_source::{BytePosition, SourceID, SourceManager};
 use lace_syntax::ModuleSyntax;
 
 #[test]
-fn trusted_prelude_calls_preserve_exact_checked_arithmetic_identities_through_every_lir() {
-    let generic = checked_arithmetic_program();
+fn trusted_prelude_calls_preserve_exact_int32_kernel_identities_through_every_lir() {
+    let generic = executable_int32_kernel_program();
     let cases = [
         (
             "test_checked_add",
@@ -41,6 +41,12 @@ fn trusted_prelude_calls_preserve_exact_checked_arithmetic_identities_through_ev
             GenericLIRKernelIntrinsic::CheckedMultiplyInt32,
             MonomorphicLIRKernelIntrinsic::CheckedMultiplyInt32,
             "checked_multiply_int32",
+        ),
+        (
+            "test_signed_less_than",
+            GenericLIRKernelIntrinsic::SignedLessThanInt32,
+            MonomorphicLIRKernelIntrinsic::SignedLessThanInt32,
+            "signed_less_than_int32",
         ),
     ];
 
@@ -65,9 +71,9 @@ fn trusted_prelude_calls_preserve_exact_checked_arithmetic_identities_through_ev
     }
 
     let plan = plan_monomorphic_specializations(&generic)
-        .expect("the test-only checked arithmetic wrappers should form a closed plan");
+        .expect("the test-only executable Int32 wrappers should form a closed plan");
     let monomorphic = monomorphize_lir(&generic)
-        .expect("all checked arithmetic contracts belong to monomorphic LIR");
+        .expect("all executable Int32 kernel contracts belong to monomorphic LIR");
     let plan_dump = dump_monomorphization_plan(&generic, &plan);
     let specialized_dump = dump_type_specialized_lir(&generic, &plan);
     let monomorphic_dump = dump_monomorphic_lir(&monomorphic);
@@ -101,7 +107,7 @@ fn trusted_prelude_calls_preserve_exact_checked_arithmetic_identities_through_ev
     }
 }
 
-fn checked_arithmetic_program() -> GenericLIRProgram {
+fn executable_int32_kernel_program() -> GenericLIRProgram {
     let mut sources = SourceManager::new();
     let prelude_text = format!(
         "{EMBEDDED_PRELUDE_SOURCE}\n\
@@ -113,13 +119,17 @@ fn checked_arithmetic_program() -> GenericLIRProgram {
          }}\n\
          func test_checked_multiply(left: Int32, right: Int32) -> Int32 {{\n\
              return __lace_checked_multiply_int32(left, right)\n\
+         }}\n\
+         func test_signed_less_than(left: Int32, right: Int32) -> Bool {{\n\
+             return __lace_signed_less_than_int32(left, right)\n\
          }}\n"
     );
     let user_text = "func add(left: Int32, right: Int32) -> Int32 { return test_checked_add(left, right) }\n\
                      func subtract(left: Int32, right: Int32) -> Int32 { return test_checked_subtract(left, right) }\n\
-                     func multiply(left: Int32, right: Int32) -> Int32 { return test_checked_multiply(left, right) }\n";
-    let prelude_source = sources.add_source("<checked-arithmetic-test-prelude>", prelude_text);
-    let user_source = sources.add_source("checked-arithmetic-lowering-contract.lace", user_text);
+                     func multiply(left: Int32, right: Int32) -> Int32 { return test_checked_multiply(left, right) }\n\
+                     func compare(left: Int32, right: Int32) -> Bool { return test_signed_less_than(left, right) }\n";
+    let prelude_source = sources.add_source("<int32-kernel-test-prelude>", prelude_text);
+    let user_source = sources.add_source("int32-kernel-lowering-contract.lace", user_text);
     let prelude = parse_module(&sources, prelude_source);
     let user = parse_module(&sources, user_source);
     let checked = check_modules_with_prelude_and_scraps(
@@ -128,7 +138,7 @@ fn checked_arithmetic_program() -> GenericLIRProgram {
         &[],
         &[],
     )
-    .expect("trusted prelude source should resolve every hidden arithmetic identity");
+    .expect("trusted prelude source should resolve every hidden Int32 kernel identity");
     lower_checked_program(&checked)
 }
 

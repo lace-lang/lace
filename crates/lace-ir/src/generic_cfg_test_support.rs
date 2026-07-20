@@ -19,7 +19,7 @@ use crate::GenericLIRBlock;
 use crate::{
     GenericLIRBranchDestination, GenericLIRCallableReference, GenericLIRFunction,
     GenericLIRInstructionKind, GenericLIRKernelIntrinsic, GenericLIRProgram,
-    GenericLIRTerminatorKind,
+    GenericLIRTerminatorKind, LIRKernelRuntimeReadiness, LIRKernelValueType,
 };
 
 /// Controls presentation without changing any allocated block identity.
@@ -215,22 +215,41 @@ pub(crate) fn forward_dominated_use_program() -> GenericLIRProgram {
     program
 }
 
-/// Builds one checked binary `Int32` call whose result crosses a block parameter.
+/// Builds one executable binary-`Int32` kernel call across a block parameter.
 ///
 /// The third function parameter supplies an honest Unit value for validation
 /// mutation tests. The production call uses only `left` and `right`. Carrying
-/// the result through `successor` also exercises the backend rule that a
-/// checked operation's generated continuation, rather than the LIR block's
-/// physical entry, is the predecessor of the resulting LLVM phi edge.
-pub(crate) fn checked_int32_kernel_program(
+/// the result through `successor` exercises result typing and phi lowering. For
+/// checked arithmetic it additionally proves that a generated continuation,
+/// rather than the LIR block's physical entry, owns the outgoing LLVM edge.
+pub(crate) fn executable_binary_int32_kernel_program(
     intrinsic: GenericLIRKernelIntrinsic,
 ) -> GenericLIRProgram {
-    let mut program = lower_program(
-        "func checked(left: Int32, right: Int32, wrong: Unit) -> Int32 { return 0 }\n",
+    let contract = intrinsic.call_contract();
+    assert_eq!(
+        contract.parameter_types(),
+        &[LIRKernelValueType::Int32, LIRKernelValueType::Int32],
+        "the fixture accepts only binary Int32 kernel contracts"
     );
-    let source = function_named(&program, "checked");
+    assert_eq!(
+        contract.runtime_readiness(),
+        LIRKernelRuntimeReadiness::Executable,
+        "the fixture publishes only executable kernel contracts"
+    );
+    let (result_type_name, result_literal) = match contract.result_type() {
+        LIRKernelValueType::Bool => ("Bool", "false"),
+        LIRKernelValueType::Int32 => ("Int32", "0"),
+        LIRKernelValueType::Unit | LIRKernelValueType::Int => {
+            panic!("the binary Int32 fixture supports only Bool and Int32 results")
+        }
+    };
+    let source_text = format!(
+        "func kernel_binary(left: Int32, right: Int32, wrong: Unit) -> {result_type_name} {{ return {result_literal} }}\n"
+    );
+    let mut program = lower_program(&source_text);
+    let source = function_named(&program, "kernel_binary");
     let [left, right, _wrong] = source.parameters() else {
-        panic!("the checked-arithmetic fixture has two Int32 values and one Unit value")
+        panic!("the binary kernel fixture has two Int32 values and one Unit value")
     };
     let mut builder = GenericLIRFunctionBuilder::replacing_body(source);
     let entry = builder.create_block(Some("entry".to_owned()), source.source_span());
@@ -262,6 +281,57 @@ pub(crate) fn checked_int32_kernel_program(
         .unwrap();
     builder
         .terminate_block(successor, None, GenericLIRTerminatorKind::Return(carried))
+        .unwrap();
+    program.replace_test_function(builder.seal_function().unwrap());
+    program
+}
+
+/// Builds signed less-than over exact `Int32` constants in operand order.
+///
+/// Keeping constants in generic LIR lets downstream black-box tests cover
+/// negative, equal, and both ordered cases before standard source operators
+/// can name the hidden comparison declaration.
+pub(crate) fn signed_less_than_int32_constant_program(left: i32, right: i32) -> GenericLIRProgram {
+    let mut program = lower_program(
+        "func kernel_constants() -> Bool { return false }\n\
+         func int32_identity(value: Int32) -> Int32 { return value }\n",
+    );
+    let source = function_named(&program, "kernel_constants");
+    let int32_type = function_named(&program, "int32_identity").return_type();
+    let mut builder = GenericLIRFunctionBuilder::replacing_body(source);
+    let entry = builder.create_block(Some("entry".to_owned()), source.source_span());
+    builder.select_entry_block(entry).unwrap();
+    let left = builder
+        .append_instruction(
+            entry,
+            int32_type,
+            None,
+            GenericLIRInstructionKind::IntegerConstant(left.into()),
+        )
+        .unwrap();
+    let right = builder
+        .append_instruction(
+            entry,
+            int32_type,
+            None,
+            GenericLIRInstructionKind::IntegerConstant(right.into()),
+        )
+        .unwrap();
+    let compared = builder
+        .append_instruction(
+            entry,
+            source.return_type(),
+            None,
+            GenericLIRInstructionKind::Call {
+                callable: GenericLIRCallableReference::KernelIntrinsic(
+                    GenericLIRKernelIntrinsic::SignedLessThanInt32,
+                ),
+                arguments: vec![left, right],
+            },
+        )
+        .unwrap();
+    builder
+        .terminate_block(entry, None, GenericLIRTerminatorKind::Return(compared))
         .unwrap();
     program.replace_test_function(builder.seal_function().unwrap());
     program
@@ -386,5 +456,33 @@ mod tests {
             successor.terminator().kind(),
             &GenericLIRTerminatorKind::Return(entry_value.result())
         );
+    }
+
+    #[test]
+    fn signed_less_than_constant_fixture_preserves_values_and_operand_order() {
+        for (expected_left, expected_right) in [(-1, 0), (4, 4), (2, 7), (7, 2)] {
+            let program = signed_less_than_int32_constant_program(expected_left, expected_right);
+            let function = function_named(&program, "kernel_constants");
+            let [left, right, comparison] = function.blocks()[0].instructions() else {
+                panic!("the constant comparison fixture should define two operands and one call")
+            };
+            assert_eq!(
+                left.kind(),
+                &GenericLIRInstructionKind::IntegerConstant(expected_left.into())
+            );
+            assert_eq!(
+                right.kind(),
+                &GenericLIRInstructionKind::IntegerConstant(expected_right.into())
+            );
+            assert_eq!(
+                comparison.kind(),
+                &GenericLIRInstructionKind::Call {
+                    callable: GenericLIRCallableReference::KernelIntrinsic(
+                        GenericLIRKernelIntrinsic::SignedLessThanInt32,
+                    ),
+                    arguments: vec![left.result(), right.result()],
+                }
+            );
+        }
     }
 }

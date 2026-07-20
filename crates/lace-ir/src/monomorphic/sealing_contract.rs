@@ -15,7 +15,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use crate::generic_cfg_test_support::{function_named, generic_diamond_program, BlockPresentation};
 use crate::kernel_intrinsic_test_support::{
     first_type_specialized_instruction_mut, type_specialized_function_named,
-    type_specialized_function_named_mut, with_test_checked_int32_draft, with_test_widening_draft,
+    type_specialized_function_named_mut, with_test_executable_binary_int32_draft,
+    with_test_widening_draft,
 };
 use crate::type_specialization::{materialize_type_specializations, TypeSpecializedTerminatorKind};
 use crate::{GenericLIRFunction, GenericLIRKernelIntrinsic, GenericLIRTerminatorKind};
@@ -110,16 +111,17 @@ fn monomorphic_publication_repeats_closed_kernel_result_validation() {
 }
 
 #[test]
-fn every_checked_arithmetic_identity_enters_monomorphic_lir_exactly() {
-    for generic in checked_arithmetic_intrinsics() {
-        with_test_checked_int32_draft(generic, |draft| {
-            let monomorphic = seal_monomorphic_lir(draft)
-                .expect("checked Int32 arithmetic belongs to the sealed runtime subset");
+fn every_executable_binary_int32_identity_enters_monomorphic_lir_exactly() {
+    for generic in executable_binary_int32_intrinsics() {
+        with_test_executable_binary_int32_draft(generic, |draft| {
+            let monomorphic = seal_monomorphic_lir(draft).expect(
+                "the executable binary Int32 contract belongs to the sealed runtime subset",
+            );
             let function = monomorphic
                 .functions()
                 .iter()
-                .find(|function| function.display_name() == "checked")
-                .expect("the checked fixture should publish its function");
+                .find(|function| function.display_name() == "kernel_binary")
+                .expect("the binary kernel fixture should publish its function");
             let MonomorphicLIRInstructionKind::Call {
                 callable: MonomorphicLIRCallable::KernelIntrinsic(actual),
                 ..
@@ -136,43 +138,43 @@ fn every_checked_arithmetic_identity_enters_monomorphic_lir_exactly() {
 }
 
 #[test]
-fn every_checked_arithmetic_identity_rejects_wrong_arity_at_publication() {
-    assert_each_checked_arithmetic_publication_failure(
+fn every_executable_binary_int32_identity_rejects_wrong_arity_at_publication() {
+    assert_each_executable_binary_int32_publication_failure(
         |draft| {
-            checked_arguments_mut(draft).pop();
+            binary_kernel_arguments_mut(draft).pop();
         },
         "a type-specialized kernel call supplies exactly one operand per intrinsic parameter",
     );
 }
 
 #[test]
-fn every_checked_arithmetic_identity_rejects_wrong_left_operand_at_publication() {
-    assert_each_checked_arithmetic_publication_failure(
+fn every_executable_binary_int32_identity_rejects_wrong_left_operand_at_publication() {
+    assert_each_executable_binary_int32_publication_failure(
         |draft| {
-            let wrong = type_specialized_function_named(draft, "checked").parameters[2].value;
-            checked_arguments_mut(draft)[0] = wrong;
+            let wrong = type_specialized_function_named(draft, "kernel_binary").parameters[2].value;
+            binary_kernel_arguments_mut(draft)[0] = wrong;
         },
         "a type-specialized kernel-call operand has its intrinsic parameter type",
     );
 }
 
 #[test]
-fn every_checked_arithmetic_identity_rejects_wrong_right_operand_at_publication() {
-    assert_each_checked_arithmetic_publication_failure(
+fn every_executable_binary_int32_identity_rejects_wrong_right_operand_at_publication() {
+    assert_each_executable_binary_int32_publication_failure(
         |draft| {
-            let wrong = type_specialized_function_named(draft, "checked").parameters[2].value;
-            checked_arguments_mut(draft)[1] = wrong;
+            let wrong = type_specialized_function_named(draft, "kernel_binary").parameters[2].value;
+            binary_kernel_arguments_mut(draft)[1] = wrong;
         },
         "a type-specialized kernel-call operand has its intrinsic parameter type",
     );
 }
 
 #[test]
-fn every_checked_arithmetic_identity_rejects_wrong_result_at_publication() {
-    assert_each_checked_arithmetic_publication_failure(
+fn every_executable_binary_int32_identity_rejects_wrong_result_at_publication() {
+    assert_each_executable_binary_int32_publication_failure(
         |draft| {
-            let wrong = type_specialized_function_named(draft, "checked").parameters[2].type_;
-            let function = type_specialized_function_named_mut(draft, "checked");
+            let wrong = type_specialized_function_named(draft, "kernel_binary").parameters[2].type_;
+            let function = type_specialized_function_named_mut(draft, "kernel_binary");
             first_type_specialized_instruction_mut(function).result_type = wrong;
             // Preserve the branch interface so the publication gate observes
             // the intentionally malformed kernel result contract first.
@@ -182,21 +184,22 @@ fn every_checked_arithmetic_identity_rejects_wrong_result_at_publication() {
     );
 }
 
-fn checked_arithmetic_intrinsics() -> [GenericLIRKernelIntrinsic; 3] {
+fn executable_binary_int32_intrinsics() -> [GenericLIRKernelIntrinsic; 4] {
     [
         GenericLIRKernelIntrinsic::CheckedAddInt32,
         GenericLIRKernelIntrinsic::CheckedSubtractInt32,
         GenericLIRKernelIntrinsic::CheckedMultiplyInt32,
+        GenericLIRKernelIntrinsic::SignedLessThanInt32,
     ]
 }
 
-fn assert_each_checked_arithmetic_publication_failure(
+fn assert_each_executable_binary_int32_publication_failure(
     mutate: impl Fn(&mut TypeSpecializationDraft<'_>) + std::panic::RefUnwindSafe,
     expected: &str,
 ) {
-    for intrinsic in checked_arithmetic_intrinsics() {
+    for intrinsic in executable_binary_int32_intrinsics() {
         let panic = catch_unwind(AssertUnwindSafe(|| {
-            with_test_checked_int32_draft(intrinsic, |draft| {
+            with_test_executable_binary_int32_draft(intrinsic, |draft| {
                 mutate(draft);
                 let _ = seal_monomorphic_lir(draft);
             });
@@ -210,18 +213,19 @@ fn assert_each_checked_arithmetic_publication_failure(
     }
 }
 
-fn checked_arguments_mut<'draft, 'input>(
+fn binary_kernel_arguments_mut<'draft, 'input>(
     draft: &'draft mut TypeSpecializationDraft<'input>,
 ) -> &'draft mut Vec<TypeSpecializedValueID> {
     let instruction = first_type_specialized_instruction_mut(type_specialized_function_named_mut(
-        draft, "checked",
+        draft,
+        "kernel_binary",
     ));
     let TypeSpecializedInstructionKind::Call {
         callable: TypeSpecializedCallable::KernelIntrinsic(_),
         arguments,
     } = &mut instruction.kind
     else {
-        panic!("the checked-arithmetic fixture should contain one kernel call")
+        panic!("the executable binary fixture should contain one kernel call")
     };
     arguments
 }

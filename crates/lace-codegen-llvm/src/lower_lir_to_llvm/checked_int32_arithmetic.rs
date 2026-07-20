@@ -14,9 +14,30 @@ use inkwell::intrinsics::Intrinsic;
 use inkwell::module::Module;
 use inkwell::types::BasicType;
 use inkwell::values::{BasicValue, FunctionValue, IntValue};
-use lace_ir::{MonomorphicLIRKernelIntrinsic, MonomorphicLIRValueID};
+use lace_ir::MonomorphicLIRValueID;
 
 use super::expect_llvm_builder_result;
+
+/// One checked signed-`Int32` arithmetic operation understood by LLVM.
+pub(super) enum CheckedInt32ArithmeticOperation {
+    /// Mathematical addition with a trap on an out-of-range result.
+    Add,
+    /// Mathematical subtraction with a trap on an out-of-range result.
+    Subtract,
+    /// Mathematical multiplication with a trap on an out-of-range result.
+    Multiply,
+}
+
+impl CheckedInt32ArithmeticOperation {
+    /// Returns the overloaded LLVM intrinsic selected by this exact operation.
+    const fn llvm_intrinsic_name(&self) -> &'static str {
+        match self {
+            Self::Add => "llvm.sadd.with.overflow",
+            Self::Subtract => "llvm.ssub.with.overflow",
+            Self::Multiply => "llvm.smul.with.overflow",
+        }
+    }
+}
 
 /// The value and physical continuation produced by one checked operation.
 pub(super) struct LoweredCheckedInt32Arithmetic<'ctx> {
@@ -60,10 +81,10 @@ impl<'ctx, 'request> CheckedInt32ArithmeticLowerer<'ctx, 'request> {
         }
     }
 
-    /// Expands one exact checked-arithmetic identity into overflow-aware LLVM CFG.
+    /// Expands one checked-arithmetic operation into overflow-aware LLVM CFG.
     pub(super) fn lower(
         &self,
-        intrinsic: MonomorphicLIRKernelIntrinsic,
+        operation: CheckedInt32ArithmeticOperation,
         left: IntValue<'ctx>,
         right: IntValue<'ctx>,
         result: MonomorphicLIRValueID,
@@ -71,17 +92,8 @@ impl<'ctx, 'request> CheckedInt32ArithmeticLowerer<'ctx, 'request> {
         assert_eq!(left.get_type().get_bit_width(), 32);
         assert_eq!(right.get_type().get_bit_width(), 32);
 
-        // Dispatch uses the sealed kernel identity, never a source or dump name.
-        let llvm_intrinsic_name = match intrinsic {
-            MonomorphicLIRKernelIntrinsic::CheckedAddInt32 => "llvm.sadd.with.overflow",
-            MonomorphicLIRKernelIntrinsic::CheckedSubtractInt32 => "llvm.ssub.with.overflow",
-            MonomorphicLIRKernelIntrinsic::CheckedMultiplyInt32 => "llvm.smul.with.overflow",
-            MonomorphicLIRKernelIntrinsic::WidenInt32ToInt => {
-                unreachable!("unrepresentable widening cannot reach checked arithmetic lowering")
-            }
-        };
         let i32_type = self.context.i32_type();
-        let operation = Intrinsic::find(llvm_intrinsic_name)
+        let operation = Intrinsic::find(operation.llvm_intrinsic_name())
             .expect("LLVM 18 provides signed overflow intrinsics")
             .get_declaration(self.module, &[i32_type.as_basic_type_enum()])
             .expect("an i32 overload uniquely declares signed checked arithmetic");

@@ -30,6 +30,10 @@ pub enum KernelIntrinsic {
     CheckedSubtractInt32,
     /// Multiplies two `Int32` values and traps when their mathematical product is out of range.
     CheckedMultiplyInt32,
+    /// Returns true exactly when the left `Int32` is less than the right one.
+    ///
+    /// Comparison uses signed mathematical ordering and cannot overflow.
+    SignedLessThanInt32,
 }
 
 impl KernelIntrinsic {
@@ -40,6 +44,7 @@ impl KernelIntrinsic {
         Self::CheckedAddInt32,
         Self::CheckedSubtractInt32,
         Self::CheckedMultiplyInt32,
+        Self::SignedLessThanInt32,
     ];
 
     /// Returns the hidden declaration name visible only to embedded prelude source.
@@ -50,6 +55,7 @@ impl KernelIntrinsic {
             Self::CheckedAddInt32 => "__lace_checked_add_int32",
             Self::CheckedSubtractInt32 => "__lace_checked_subtract_int32",
             Self::CheckedMultiplyInt32 => "__lace_checked_multiply_int32",
+            Self::SignedLessThanInt32 => "__lace_signed_less_than_int32",
         }
     }
 
@@ -62,6 +68,9 @@ impl KernelIntrinsic {
             }
             Self::CheckedAddInt32 | Self::CheckedSubtractInt32 | Self::CheckedMultiplyInt32 => {
                 KernelIntrinsicSignature::new(INT32_BINARY_PARAMETERS, BuiltinType::Int32)
+            }
+            Self::SignedLessThanInt32 => {
+                KernelIntrinsicSignature::new(INT32_BINARY_PARAMETERS, BuiltinType::Bool)
             }
         }
     }

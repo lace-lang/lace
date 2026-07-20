@@ -12,7 +12,7 @@ use lace_literate::TokenRange;
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
 
-use crate::generic_cfg_test_support::checked_int32_kernel_program;
+use crate::generic_cfg_test_support::executable_binary_int32_kernel_program;
 use crate::type_specialization::{
     materialize_type_specializations, TypeSpecializationDraft, TypeSpecializedFunction,
     TypeSpecializedInstruction,
@@ -23,13 +23,13 @@ use crate::{
 };
 
 /// Builds one valid closed binary-`Int32` kernel call, then lends its draft to a test.
-pub(crate) fn with_test_checked_int32_draft(
+pub(crate) fn with_test_executable_binary_int32_draft(
     intrinsic: GenericLIRKernelIntrinsic,
     test: impl FnOnce(&mut TypeSpecializationDraft<'_>),
 ) {
-    let program = checked_int32_kernel_program(intrinsic);
+    let program = executable_binary_int32_kernel_program(intrinsic);
     let plan = plan_monomorphic_specializations(&program)
-        .expect("the checked-arithmetic fixture should have a finite closed plan");
+        .expect("the executable binary fixture should have a finite closed plan");
     let mut draft = materialize_type_specializations(&program, &plan);
     test(&mut draft);
 }

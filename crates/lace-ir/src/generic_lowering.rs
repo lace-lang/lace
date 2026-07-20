@@ -1743,6 +1743,7 @@ fn lower_kernel(intrinsic: KernelIntrinsic) -> GenericLIRKernelIntrinsic {
         KernelIntrinsic::CheckedAddInt32 => GenericLIRKernelIntrinsic::CheckedAddInt32,
         KernelIntrinsic::CheckedSubtractInt32 => GenericLIRKernelIntrinsic::CheckedSubtractInt32,
         KernelIntrinsic::CheckedMultiplyInt32 => GenericLIRKernelIntrinsic::CheckedMultiplyInt32,
+        KernelIntrinsic::SignedLessThanInt32 => GenericLIRKernelIntrinsic::SignedLessThanInt32,
     }
 }
 

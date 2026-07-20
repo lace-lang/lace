@@ -433,6 +433,52 @@ fn checked_arithmetic_continuation_is_the_phi_predecessor() {
     assert!(!object.is_empty());
 }
 
+#[test]
+fn signed_int32_less_than_uses_slt_and_canonical_i1_without_a_trap_path() {
+    use lace_ir::cfg_test_support::signed_less_than_int32_with_successor_parameter;
+
+    let program = signed_less_than_int32_with_successor_parameter();
+    let llvm_ir = generate_llvm_ir(&program).expect("signed less-than should generate");
+    let object = generate_object(&program).expect("signed less-than should form an object");
+
+    assert!(llvm_ir.contains("icmp slt i32 %left, %right"));
+    assert!(llvm_ir.contains(" = phi i1 "));
+    assert!(llvm_ir.contains("ret i1"));
+    for forbidden in [
+        "icmp ult",
+        "with.overflow",
+        "llvm.trap",
+        "unreachable",
+        "lace.checked.",
+    ] {
+        assert!(
+            !llvm_ir.contains(forbidden),
+            "signed comparison must not introduce `{forbidden}`:\n{llvm_ir}"
+        );
+    }
+    assert!(!object.is_empty());
+}
+
+#[test]
+fn signed_int32_less_than_evaluates_negative_equal_and_ordered_constant_operands() {
+    use lace_ir::cfg_test_support::signed_less_than_int32_constants;
+
+    for (left, right, expected) in [(-1, 0, true), (4, 4, false), (2, 7, true), (7, 2, false)] {
+        let program = signed_less_than_int32_constants(left, right);
+        let llvm_ir =
+            generate_llvm_ir(&program).expect("constant signed less-than should generate");
+        let object =
+            generate_object(&program).expect("constant signed less-than should form an object");
+
+        assert!(
+            llvm_ir.contains(&format!("ret i1 {expected}")),
+            "signed less-than should evaluate {left} < {right} as {expected}:\n{llvm_ir}"
+        );
+        assert!(!llvm_ir.contains("llvm.trap"));
+        assert!(!object.is_empty());
+    }
+}
+
 fn generate_llvm_ir(program: &MonomorphicLIRProgram) -> Result<String, LLVMCodeGenerationError> {
     let artifact = generate_target_artifact_with_llvm(
         program,

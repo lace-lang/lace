@@ -970,7 +970,7 @@ mod tests {
     use lace_syntax::ModuleSyntax;
 
     use super::*;
-    use crate::generic_cfg_test_support::checked_int32_kernel_program;
+    use crate::generic_cfg_test_support::executable_binary_int32_kernel_program;
     use crate::GenericLIRKernelIntrinsic;
 
     #[test]
@@ -1112,16 +1112,16 @@ mod tests {
     }
 
     #[test]
-    fn every_checked_arithmetic_identity_accepts_its_exact_generic_contract() {
-        for intrinsic in checked_arithmetic_intrinsics() {
-            let program = checked_int32_kernel_program(intrinsic);
-            let function = function_named(&program, "checked");
+    fn every_executable_binary_int32_identity_accepts_its_exact_generic_contract() {
+        for intrinsic in executable_binary_int32_intrinsics() {
+            let program = executable_binary_int32_kernel_program(intrinsic);
+            let function = function_named(&program, "kernel_binary");
             let GenericLIRInstructionKind::Call {
                 callable,
                 arguments,
             } = &function.blocks[0].instructions[0].kind
             else {
-                panic!("the fixture should contain a checked kernel call")
+                panic!("the fixture should contain an executable binary kernel call")
             };
             assert_eq!(
                 *callable,
@@ -1141,40 +1141,40 @@ mod tests {
     }
 
     #[test]
-    fn every_checked_arithmetic_identity_rejects_wrong_generic_arity() {
-        assert_each_checked_arithmetic_mutation_fails(
+    fn every_executable_binary_int32_identity_rejects_wrong_generic_arity() {
+        assert_each_executable_binary_int32_mutation_fails(
             |function| {
-                checked_kernel_arguments_mut(function).pop();
+                binary_kernel_arguments_mut(function).pop();
             },
             "a generic LIR kernel call supplies exactly one operand per intrinsic parameter",
         );
     }
 
     #[test]
-    fn every_checked_arithmetic_identity_rejects_wrong_generic_left_operand() {
-        assert_each_checked_arithmetic_mutation_fails(
+    fn every_executable_binary_int32_identity_rejects_wrong_generic_left_operand() {
+        assert_each_executable_binary_int32_mutation_fails(
             |function| {
                 let wrong = function.parameters[2].value;
-                checked_kernel_arguments_mut(function)[0] = wrong;
+                binary_kernel_arguments_mut(function)[0] = wrong;
             },
             "a generic LIR kernel-call operand has its intrinsic parameter type",
         );
     }
 
     #[test]
-    fn every_checked_arithmetic_identity_rejects_wrong_generic_right_operand() {
-        assert_each_checked_arithmetic_mutation_fails(
+    fn every_executable_binary_int32_identity_rejects_wrong_generic_right_operand() {
+        assert_each_executable_binary_int32_mutation_fails(
             |function| {
                 let wrong = function.parameters[2].value;
-                checked_kernel_arguments_mut(function)[1] = wrong;
+                binary_kernel_arguments_mut(function)[1] = wrong;
             },
             "a generic LIR kernel-call operand has its intrinsic parameter type",
         );
     }
 
     #[test]
-    fn every_checked_arithmetic_identity_rejects_wrong_generic_result() {
-        assert_each_checked_arithmetic_mutation_fails(
+    fn every_executable_binary_int32_identity_rejects_wrong_generic_result() {
+        assert_each_executable_binary_int32_mutation_fails(
             |function| {
                 let wrong = function.parameters[2].type_;
                 function.blocks[0].instructions[0].result_type = wrong;
@@ -1311,21 +1311,22 @@ mod tests {
             .unwrap_or_else(|| panic!("{name} should lower to a function"))
     }
 
-    fn checked_arithmetic_intrinsics() -> [GenericLIRKernelIntrinsic; 3] {
+    fn executable_binary_int32_intrinsics() -> [GenericLIRKernelIntrinsic; 4] {
         [
             GenericLIRKernelIntrinsic::CheckedAddInt32,
             GenericLIRKernelIntrinsic::CheckedSubtractInt32,
             GenericLIRKernelIntrinsic::CheckedMultiplyInt32,
+            GenericLIRKernelIntrinsic::SignedLessThanInt32,
         ]
     }
 
-    fn assert_each_checked_arithmetic_mutation_fails(
+    fn assert_each_executable_binary_int32_mutation_fails(
         mutate: impl Fn(&mut GenericLIRFunction),
         expected: &str,
     ) {
-        for intrinsic in checked_arithmetic_intrinsics() {
-            let mut program = checked_int32_kernel_program(intrinsic);
-            let mut function = function_named(&program, "checked").clone();
+        for intrinsic in executable_binary_int32_intrinsics() {
+            let mut program = executable_binary_int32_kernel_program(intrinsic);
+            let mut function = function_named(&program, "kernel_binary").clone();
             mutate(&mut function);
             let panic = catch_unwind(AssertUnwindSafe(|| {
                 program.replace_test_function(function);
@@ -1339,7 +1340,7 @@ mod tests {
         }
     }
 
-    fn checked_kernel_arguments_mut(
+    fn binary_kernel_arguments_mut(
         function: &mut GenericLIRFunction,
     ) -> &mut Vec<GenericLIRValueID> {
         let GenericLIRInstructionKind::Call {
@@ -1347,7 +1348,7 @@ mod tests {
             arguments,
         } = &mut function.blocks[0].instructions[0].kind
         else {
-            panic!("the checked-arithmetic fixture should contain one kernel call")
+            panic!("the binary Int32 fixture should contain one kernel call")
         };
         arguments
     }

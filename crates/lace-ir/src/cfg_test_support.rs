@@ -14,8 +14,9 @@
 //! All are intended for compiler-crate contracts, not production construction.
 
 use crate::generic_cfg_test_support::{
-    body_defined_backedge_program, checked_int32_kernel_program, forward_dominated_use_program,
-    generic_diamond_program, BlockPresentation,
+    body_defined_backedge_program, executable_binary_int32_kernel_program,
+    forward_dominated_use_program, generic_diamond_program,
+    signed_less_than_int32_constant_program, BlockPresentation,
 };
 use crate::{
     monomorphize_lir, GenericLIRKernelIntrinsic, GenericLIRProgram, MonomorphicLIRProgram,
@@ -43,21 +44,31 @@ pub fn forward_dominated_use_in_reversed_presentation() -> MonomorphicLIRProgram
 
 /// Returns a checked-add call whose result enters a successor block parameter.
 pub fn checked_add_int32_with_successor_parameter() -> MonomorphicLIRProgram {
-    checked_int32_kernel_fixture(GenericLIRKernelIntrinsic::CheckedAddInt32)
+    binary_int32_kernel_fixture(GenericLIRKernelIntrinsic::CheckedAddInt32)
 }
 
 /// Returns a checked-subtract call whose result enters a successor block parameter.
 pub fn checked_subtract_int32_with_successor_parameter() -> MonomorphicLIRProgram {
-    checked_int32_kernel_fixture(GenericLIRKernelIntrinsic::CheckedSubtractInt32)
+    binary_int32_kernel_fixture(GenericLIRKernelIntrinsic::CheckedSubtractInt32)
 }
 
 /// Returns a checked-multiply call whose result enters a successor block parameter.
 pub fn checked_multiply_int32_with_successor_parameter() -> MonomorphicLIRProgram {
-    checked_int32_kernel_fixture(GenericLIRKernelIntrinsic::CheckedMultiplyInt32)
+    binary_int32_kernel_fixture(GenericLIRKernelIntrinsic::CheckedMultiplyInt32)
 }
 
-fn checked_int32_kernel_fixture(intrinsic: GenericLIRKernelIntrinsic) -> MonomorphicLIRProgram {
-    seal_fixture(checked_int32_kernel_program(intrinsic))
+/// Returns signed Int32 less-than whose Bool result enters a successor parameter.
+pub fn signed_less_than_int32_with_successor_parameter() -> MonomorphicLIRProgram {
+    binary_int32_kernel_fixture(GenericLIRKernelIntrinsic::SignedLessThanInt32)
+}
+
+/// Returns signed Int32 less-than over caller-provided constants in exact order.
+pub fn signed_less_than_int32_constants(left: i32, right: i32) -> MonomorphicLIRProgram {
+    seal_fixture(signed_less_than_int32_constant_program(left, right))
+}
+
+fn binary_int32_kernel_fixture(intrinsic: GenericLIRKernelIntrinsic) -> MonomorphicLIRProgram {
+    seal_fixture(executable_binary_int32_kernel_program(intrinsic))
 }
 
 /// Runs the production atomic monomorphization boundary for one trusted fixture.
@@ -84,6 +95,8 @@ mod tests {
             checked_add_int32_with_successor_parameter(),
             checked_subtract_int32_with_successor_parameter(),
             checked_multiply_int32_with_successor_parameter(),
+            signed_less_than_int32_with_successor_parameter(),
+            signed_less_than_int32_constants(-1, 0),
         ] {
             assert!(!program.functions().is_empty());
             assert!(!program.roots().is_empty());

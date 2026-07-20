@@ -74,6 +74,31 @@ fn checked_int32_arithmetic_has_exact_executable_cross_lir_contracts() {
 }
 
 #[test]
+fn signed_int32_less_than_has_one_exact_executable_cross_lir_contract() {
+    let generic = GenericLIRKernelIntrinsic::SignedLessThanInt32;
+    let expected = LIRKernelCallContract::new(
+        &[LIRKernelValueType::Int32, LIRKernelValueType::Int32],
+        LIRKernelValueType::Bool,
+    );
+
+    assert_eq!(generic.call_contract(), expected);
+    assert_eq!(generic.stable_code(), "signed_less_than_int32");
+    assert_eq!(
+        generic.runtime_readiness(),
+        LIRKernelRuntimeReadiness::Executable
+    );
+
+    let monomorphic = MonomorphicLIRKernelIntrinsic::from_generic_lir(generic);
+    assert_eq!(monomorphic.generic_lir_identity(), generic);
+    assert_eq!(monomorphic.call_contract(), expected);
+    assert_eq!(monomorphic.stable_code(), generic.stable_code());
+    assert_eq!(
+        monomorphic.runtime_readiness(),
+        LIRKernelRuntimeReadiness::Executable
+    );
+}
+
+#[test]
 fn current_runtime_readiness_accepts_exactly_the_sealed_type_closure() {
     const UNIT_PARAMETER: &[LIRKernelValueType] = &[LIRKernelValueType::Unit];
     const BOOL_PARAMETER: &[LIRKernelValueType] = &[LIRKernelValueType::Bool];

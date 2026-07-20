@@ -1338,6 +1338,10 @@ pub enum GenericLIRKernelIntrinsic {
     CheckedSubtractInt32,
     /// Multiplies two `Int32` values and traps if their mathematical product is out of range.
     CheckedMultiplyInt32,
+    /// Returns true exactly when the left `Int32` is less than the right one.
+    ///
+    /// Comparison uses signed mathematical ordering and cannot overflow.
+    SignedLessThanInt32,
 }
 
 /// One exact declaration-content layer.
