@@ -69,15 +69,15 @@ impl CheckedExpressionDraft {
         Self::Durable { owner, expression }
     }
 
-    /// Returns a ground source type that semantic policy may inspect before solving.
+    /// Returns durable source meaning that semantic policy may inspect before solving.
     ///
-    /// This operation borrows type knowledge without releasing the enclosed HIR
-    /// from its inference island. A contextual expression whose type remains an
-    /// inference question returns `None`; root closure continues to own the
-    /// resulting missing-context diagnostic.
-    pub(super) fn known_checked_type(&self) -> Option<CheckedTypeTerm> {
+    /// This operation borrows the complete checked expression meaning without
+    /// releasing the enclosed HIR from its inference island. A contextual
+    /// expression whose type remains an inference question returns `None`; root
+    /// closure continues to own the resulting missing-context diagnostic.
+    pub(super) fn known_expression(&self) -> Option<&HIRExpression> {
         match self {
-            Self::Durable { expression, .. } => Some(expression.checked_type()),
+            Self::Durable { expression, .. } => Some(expression),
             Self::UnresolvedEmptyArray { .. } => None,
         }
     }
@@ -218,11 +218,16 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// Callers decide whether to synthesize the result without context or send
     /// it through ordinary coercion. Keeping construction before that fork
     /// prevents bare return from acquiring a separate conversion rule.
-    pub(super) fn prechecked_unit_expression(&self, span: Span) -> PrecheckedExpression {
-        PrecheckedExpression::Checked(HIRExpression::Unit(HIRUnitExpression {
+    pub(super) fn checked_unit_expression(&self, span: Span) -> HIRExpression {
+        HIRExpression::Unit(HIRUnitExpression {
             span,
             checked_type: self.types.unit(),
-        }))
+        })
+    }
+
+    /// Wraps canonical Unit meaning for an ordinary elaboration path.
+    pub(super) fn prechecked_unit_expression(&self, span: Span) -> PrecheckedExpression {
+        PrecheckedExpression::Checked(self.checked_unit_expression(span))
     }
 
     /// Completes one expression against an expected type.

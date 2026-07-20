@@ -91,48 +91,25 @@ fn statement_scrap_definitions_expand_into_the_entry_block() {
 }
 
 #[test]
-fn a_function_body_without_a_return_reports_a_lowering_diagnostic() {
-    let checked = checked_program("func main() -> Int32\n{\n}\n");
-
-    let error = lace_ir::lower_checked_program(&checked)
-        .expect_err("a missing generic-LIR terminator should fail lowering");
-
-    let [diagnostic] = error.diagnostics() else {
-        panic!("a missing return should produce one focused diagnostic")
-    };
-    assert_eq!(
-        diagnostic.message(),
-        "function body did not produce an LIR terminator"
-    );
-    assert_eq!(
-        diagnostic.primary().message(),
-        "expected a return terminator"
+fn implicit_unit_completion_stops_at_the_explicit_generic_lir_capability_boundary() {
+    assert_unit_lowering_boundary(
+        "func make_unit() -> Unit\n{\n}\n",
+        "generic LIR should reject implicit Unit until it can represent the value",
     );
 }
 
 #[test]
-fn a_statement_after_return_reports_an_unreachable_diagnostic() {
-    let checked = checked_program("func main() -> Int32\n{\n    return 0\n    return 1\n}\n");
-
-    let error = lace_ir::lower_checked_program(&checked)
-        .expect_err("a statement after the block terminator should fail lowering");
-
-    let [diagnostic] = error.diagnostics() else {
-        panic!("an unreachable return should produce one focused diagnostic")
-    };
-    assert_eq!(
-        diagnostic.message(),
-        "statement is unreachable after an LIR terminator"
+fn explicit_unit_values_retain_the_same_generic_lir_capability_boundary() {
+    assert_unit_lowering_boundary(
+        "func make_unit() -> Unit\n{\n    return ()\n}\n",
+        "generic LIR should reject explicit Unit until it can represent the value",
     );
-    assert_eq!(diagnostic.primary().message(), "unreachable statement");
 }
 
-#[test]
-fn unit_values_stop_at_the_explicit_generic_lir_capability_boundary() {
-    let checked = checked_program("func make_unit() -> Unit\n{\n    return ()\n}\n");
+fn assert_unit_lowering_boundary(source: &str, expectation: &str) {
+    let checked = checked_program(source);
 
-    let error = lace_ir::lower_checked_program(&checked)
-        .expect_err("generic LIR should reject Unit values until it can represent them");
+    let error = lace_ir::lower_checked_program(&checked).expect_err(expectation);
 
     let [diagnostic] = error.diagnostics() else {
         panic!("an unsupported Unit value should produce one focused diagnostic")

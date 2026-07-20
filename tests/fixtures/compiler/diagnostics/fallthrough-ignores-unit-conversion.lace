@@ -1,0 +1,18 @@
+// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+
+implement ImplicitlyConvertibleTo<Int> for Unit
+{
+    func convert_implicitly(this) -> Int
+    {
+        return 0
+    }
+}
+
+func converted_fallthrough() -> Int
+{
+}
+
+// CHECK: error: function body may reach its closing brace without producing `Int`
+// CHECK: fallthrough-ignores-unit-conversion.lace:13:1: this closing brace is reachable
+// CHECK-NOT: implicit conversion from `Unit` to `Int`
+// CHECK-NOT: function body did not produce an LIR terminator

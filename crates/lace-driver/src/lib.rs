@@ -3432,23 +3432,36 @@ mod tests {
     }
 
     #[test]
-    fn compile_hir_does_not_require_lir_terminators() {
+    fn compile_hir_reports_missing_return_as_a_semantic_error() {
         let path = temporary_path("lace");
         fs::write(&path, "func main() -> Int32\n{\n}\n").unwrap();
 
-        let compiled = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap();
+        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
-        assert_eq!(compiled.checked_programs().len(), 1);
-        assert_eq!(compiled.checked_programs()[0].modules().len(), 1);
-        assert!(compiled.lowered_programs().is_none());
+        assert_eq!(error.class(), CompileFailureClass::Source);
+        assert_eq!(error.domain(), CompileFailureDomain::SemanticAnalysis);
+        let CompileError::CheckSource { source, .. } = error.error() else {
+            panic!("missing return should fail during semantic checking")
+        };
+        let [diagnostic] = source.diagnostics() else {
+            panic!("the reachable closing brace should produce one diagnostic")
+        };
+        assert_eq!(
+            diagnostic.message(),
+            "function body may reach its closing brace without producing `Int32`"
+        );
+        assert_eq!(
+            diagnostic.primary().message(),
+            "this closing brace is reachable"
+        );
     }
 
     #[test]
     fn compile_lir_reports_lowering_errors() {
         let path = temporary_path("lace");
-        fs::write(&path, "func main() -> Int32\n{\n}\n").unwrap();
+        fs::write(&path, "func main() -> Unit\n{\n}\n").unwrap();
 
         let error = compile_source_files(vec![path.clone()], EmitKind::LIR).unwrap_err();
 
@@ -3469,7 +3482,11 @@ mod tests {
         assert_eq!(source.diagnostics().len(), 1);
         assert_eq!(
             source.diagnostics()[0].message(),
-            "function body did not produce an LIR terminator"
+            "generic LIR does not represent Unit values yet"
+        );
+        assert_eq!(
+            source.diagnostics()[0].primary().message(),
+            "Unit SSA values are not available in this lowering phase"
         );
     }
 

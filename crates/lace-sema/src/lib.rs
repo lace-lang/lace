@@ -5,6 +5,7 @@
 
 mod compile_time;
 mod conformance_resolution;
+mod control_flow;
 mod convertibility;
 mod declarations;
 mod elaboration;
@@ -34,6 +35,9 @@ pub use compile_time::{
 pub use conformance_resolution::{
     ConformanceResolution, ConformanceResolutionCapability, ConformanceResolutionError,
     ConformanceVisibilityContext,
+};
+pub use control_flow::{
+    HIRControlFlowSummary, HIRControlTransfer, HIRControlTransferKind, HIRControlTransferTargetID,
 };
 pub use convertibility::{
     TypeConvertibilityClassification, TypeConvertibilityWitness, UserDefinedTypeConversionWitness,
@@ -565,6 +569,8 @@ pub struct HIRFunction {
     parameters: Vec<HIRParameter>,
     return_type: CheckedTypeTerm,
     body: HIRBlock,
+    exit_target: HIRControlTransferTargetID,
+    completion: HIRFunctionCompletion,
 }
 
 impl HIRFunction {
@@ -609,6 +615,61 @@ impl HIRFunction {
     pub fn body(&self) -> &HIRBlock {
         &self.body
     }
+
+    /// Returns the semantic destination of every return from this function.
+    pub fn exit_target(&self) -> HIRControlTransferTargetID {
+        self.exit_target
+    }
+
+    /// Returns how evaluation completes after the source body statements.
+    pub fn completion(&self) -> &HIRFunctionCompletion {
+        &self.completion
+    }
+}
+
+/// Semantic completion of a checked function after its source statements.
+///
+/// The source block stays source-exact: implicit function completion is a
+/// separate fact rather than a fabricated entry in [`HIRBlock::statements`].
+/// Lowering may therefore translate the selected variant without rediscovering
+/// whether the closing brace is reachable.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HIRFunctionCompletion {
+    /// No path from the body reaches the closing brace.
+    ClosingBraceUnreachable,
+    /// A reachable brace supplies the canonical Unit value and returns it.
+    ImplicitUnitReturn(Box<HIRImplicitFunctionCompletion>),
+}
+
+/// The implicit Unit return supplied by a reachable function closing brace.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HIRImplicitFunctionCompletion {
+    span: Span,
+    expression: HIRExpression,
+    target: HIRControlTransferTargetID,
+    control_flow_summary: HIRControlFlowSummary,
+}
+
+impl HIRImplicitFunctionCompletion {
+    /// Returns the exact closing-brace span that supplied this completion.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the direct canonical Unit value supplied at the brace.
+    pub fn expression(&self) -> &HIRExpression {
+        &self.expression
+    }
+
+    /// Returns the surrounding function exit selected by this return.
+    pub fn target(&self) -> HIRControlTransferTargetID {
+        self.target
+    }
+
+    /// Returns the structural flow caused by implicit completion.
+    pub fn control_flow_summary(&self) -> &HIRControlFlowSummary {
+        &self.control_flow_summary
+    }
 }
 
 /// HIR for a checked positional function parameter.
@@ -652,6 +713,7 @@ impl HIRParameter {
 pub struct HIRBlock {
     span: Span,
     statements: Vec<HIRStatement>,
+    control_flow_summary: HIRControlFlowSummary,
 }
 
 impl HIRBlock {
@@ -660,9 +722,17 @@ impl HIRBlock {
         self.span
     }
 
-    /// Returns checked statements in source order.
+    /// Returns source-written checked statements in source order.
+    ///
+    /// An implicit Unit return belongs to [`HIRFunction::completion`] and is
+    /// deliberately absent from this slice.
     pub fn statements(&self) -> &[HIRStatement] {
         &self.statements
+    }
+
+    /// Returns the structural outcomes of the source statement sequence.
+    pub fn control_flow_summary(&self) -> &HIRControlFlowSummary {
+        &self.control_flow_summary
     }
 }
 
@@ -690,6 +760,16 @@ impl HIRStatement {
         }
     }
 
+    /// Returns the structural outcomes of evaluating this statement.
+    pub fn control_flow_summary(&self) -> &HIRControlFlowSummary {
+        match self {
+            HIRStatement::Expression(statement) => statement.control_flow_summary(),
+            HIRStatement::Discard(statement) => statement.control_flow_summary(),
+            HIRStatement::Return(statement) => statement.control_flow_summary(),
+            HIRStatement::ScrapReference(statement) => statement.control_flow_summary(),
+        }
+    }
+
     /// Reports recovery HIR that must not enter a successful semantic fact.
     fn contains_error(&self) -> bool {
         match self {
@@ -708,16 +788,18 @@ impl HIRStatement {
 /// HIR for an ordinary expression used as a statement.
 ///
 /// Semantic checking completes the expression without a destination type and
-/// admits it only when its source type makes an ordinary statement legal. The
-/// current checked-HIR subset admits `Unit`; a later control-flow increment
-/// will also admit statically uninhabited expressions. This representation
-/// remains distinct from [`HIRDiscardStatement`], which records an explicit
-/// request to discard a synthesized value of any type.
+/// admits it only when the source meaning either continues with `Unit` or does
+/// not continue normally. The latter rule is already part of the flow contract;
+/// a later type-system increment will make statically uninhabited source types
+/// expressible. This representation remains distinct from
+/// [`HIRDiscardStatement`], which records an explicit request to discard a
+/// synthesized value of any type.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRExpressionStatement {
     span: Span,
     expression: HIRExpression,
+    control_flow_summary: HIRControlFlowSummary,
 }
 
 impl HIRExpressionStatement {
@@ -730,6 +812,11 @@ impl HIRExpressionStatement {
     pub fn expression(&self) -> &HIRExpression {
         &self.expression
     }
+
+    /// Returns the structural outcomes of evaluating the expression.
+    pub fn control_flow_summary(&self) -> &HIRControlFlowSummary {
+        &self.control_flow_summary
+    }
 }
 
 /// HIR for a checked `let _ = initializer` statement.
@@ -741,6 +828,7 @@ impl HIRExpressionStatement {
 pub struct HIRDiscardStatement {
     span: Span,
     initializer: HIRExpression,
+    control_flow_summary: HIRControlFlowSummary,
 }
 
 impl HIRDiscardStatement {
@@ -753,6 +841,11 @@ impl HIRDiscardStatement {
     pub fn initializer(&self) -> &HIRExpression {
         &self.initializer
     }
+
+    /// Returns the structural outcomes of evaluating the initializer.
+    pub fn control_flow_summary(&self) -> &HIRControlFlowSummary {
+        &self.control_flow_summary
+    }
 }
 
 /// HIR for a checked `return` statement.
@@ -760,6 +853,8 @@ impl HIRDiscardStatement {
 pub struct HIRReturnStatement {
     span: Span,
     expression: HIRExpression,
+    target: HIRControlTransferTargetID,
+    control_flow_summary: HIRControlFlowSummary,
 }
 
 impl HIRReturnStatement {
@@ -772,6 +867,16 @@ impl HIRReturnStatement {
     pub fn expression(&self) -> &HIRExpression {
         &self.expression
     }
+
+    /// Returns the surrounding function exit selected by this return.
+    pub fn target(&self) -> HIRControlTransferTargetID {
+        self.target
+    }
+
+    /// Returns the structural outcomes of evaluating and returning the value.
+    pub fn control_flow_summary(&self) -> &HIRControlFlowSummary {
+        &self.control_flow_summary
+    }
 }
 
 /// HIR for a statement-position literate scrap reference.
@@ -780,6 +885,7 @@ pub struct HIRStatementScrapReference {
     span: Span,
     raw_name: String,
     definition_bodies: Vec<HIRBlock>,
+    control_flow_summary: HIRControlFlowSummary,
 }
 
 impl HIRStatementScrapReference {
@@ -796,6 +902,11 @@ impl HIRStatementScrapReference {
     /// Returns checked statement bodies matched to this reference.
     pub fn definition_bodies(&self) -> &[HIRBlock] {
         &self.definition_bodies
+    }
+
+    /// Returns the sequential outcomes of the referenced definition bodies.
+    pub fn control_flow_summary(&self) -> &HIRControlFlowSummary {
+        &self.control_flow_summary
     }
 }
 
@@ -1370,9 +1481,59 @@ impl GenericSignature {
 /// later speculative checking independent of mutable ambient checker state.
 struct FunctionBodyEnvironment<'hir> {
     body_scope: ScopeID,
+    /// Present only in contexts where statement-level `return` is legal.
+    exit_target: Option<HIRControlTransferTargetID>,
     generic_parameters: &'hir [GenericParameterSignature],
     generic_requirements: &'hir [GenericConformanceRequirement],
     function_parameters: &'hir [HIRParameter],
+}
+
+/// Reachability state shared by one effective source sequence.
+///
+/// Literate statement definitions borrow the same cursor as their reference
+/// site, so appended definitions and the surrounding block form one sequence
+/// for diagnostics. Once a suffix has been reported, semantic checking still
+/// visits every statement but does not repeat the reachability consequence.
+struct SequenceReachability {
+    next_is_reachable: bool,
+    unreachable_suffix_diagnosed: bool,
+}
+
+/// Syntax identity and contents of one statement sequence being checked.
+struct StatementSliceInput<'syntax> {
+    code_block_index: usize,
+    span: Span,
+    statements: &'syntax [StatementSyntax],
+}
+
+impl SequenceReachability {
+    fn reachable_entry() -> Self {
+        Self {
+            next_is_reachable: true,
+            unreachable_suffix_diagnosed: false,
+        }
+    }
+
+    /// Claims the one diagnostic for the current unreachable suffix.
+    ///
+    /// The result is true only for the first statement observed after normal
+    /// continuation was lost. Later statements remain checked, but they share
+    /// the already-reported reachability consequence.
+    fn claim_unreachable_suffix_diagnostic(&mut self) -> bool {
+        if self.next_is_reachable || self.unreachable_suffix_diagnosed {
+            return false;
+        }
+
+        self.unreachable_suffix_diagnosed = true;
+        true
+    }
+
+    /// Advances reachable flow through one valid checked statement.
+    fn advance(&mut self, summary: &HIRControlFlowSummary) {
+        if self.next_is_reachable {
+            self.next_is_reachable = summary.has_normal_continuation();
+        }
+    }
 }
 
 /// The visible prefix and lexical scope used to interpret one telescope type.
@@ -1875,6 +2036,7 @@ enum CheckedStatementDraft {
         owner: solver::InferenceDraftOwner,
         span: Span,
         expression: CheckedExpressionDraft,
+        target: HIRControlTransferTargetID,
     },
     ScrapReference {
         owner: solver::InferenceDraftOwner,
@@ -1895,9 +2057,12 @@ impl CheckedStatementDraft {
                 expression,
             } => {
                 checker.solver.validate_draft_owner(solved, owner)?;
+                let expression = expression.zonk(checker, solved)?;
+                let control_flow_summary = checker.summarize_expression_control_flow(&expression);
                 HIRStatement::Expression(HIRExpressionStatement {
                     span,
-                    expression: expression.zonk(checker, solved)?,
+                    expression,
+                    control_flow_summary,
                 })
             }
             Self::Discard {
@@ -1906,20 +2071,30 @@ impl CheckedStatementDraft {
                 initializer,
             } => {
                 checker.solver.validate_draft_owner(solved, owner)?;
+                let initializer = initializer.zonk(checker, solved)?;
+                let control_flow_summary = checker.summarize_expression_control_flow(&initializer);
                 HIRStatement::Discard(HIRDiscardStatement {
                     span,
-                    initializer: initializer.zonk(checker, solved)?,
+                    initializer,
+                    control_flow_summary,
                 })
             }
             Self::Return {
                 owner,
                 span,
                 expression,
+                target,
             } => {
                 checker.solver.validate_draft_owner(solved, owner)?;
+                let expression = expression.zonk(checker, solved)?;
+                let control_flow_summary = checker
+                    .summarize_expression_control_flow(&expression)
+                    .then_transfer(HIRControlTransferKind::Return, target);
                 HIRStatement::Return(HIRReturnStatement {
                     span,
-                    expression: expression.zonk(checker, solved)?,
+                    expression,
+                    target,
+                    control_flow_summary,
                 })
             }
             Self::ScrapReference { owner, reference } => {
@@ -3557,6 +3732,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             let WhereConstraintSyntax::Conformance(constraint) = constraint;
             let environment = FunctionBodyEnvironment {
                 body_scope: scope,
+                exit_target: None,
                 generic_parameters: parameters,
                 generic_requirements: available_requirements,
                 function_parameters: &[],
@@ -4643,8 +4819,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                 }
             })
             .collect::<Vec<_>>();
+        let exit_target = HIRControlTransferTargetID::function_exit(declaration);
         let environment = FunctionBodyEnvironment {
             body_scope: function_kind.body_scope(),
+            exit_target: Some(exit_target),
             generic_parameters,
             generic_requirements,
             function_parameters: &parameters,
@@ -4673,6 +4851,53 @@ impl<'syntax> SemanticChecker<'syntax> {
             return None;
         }
 
+        // A poisoned signature has already emitted its defining diagnostic.
+        // The body was still checked above for independent failures, but no
+        // completion judgment can be meaningful without a valid result type.
+        if signature.return_type.contains_error() {
+            return None;
+        }
+
+        let completion = if body.control_flow_summary().has_normal_continuation() {
+            if !self
+                .types
+                .is_builtin(signature.return_type, BuiltinType::Unit)
+            {
+                let return_type =
+                    format_diagnostic_display(&self.types.display(signature.return_type));
+                self.emit_inference_diagnostic(
+                    declaration_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!(
+                            "function body may reach its closing brace without producing `{return_type}`"
+                        ),
+                        Label::new(
+                            function.body().right_brace().span(),
+                            "this closing brace is reachable",
+                        ),
+                    )
+                    .with_note(
+                        "only a result definitionally equal to `Unit` receives implicit closing-brace completion",
+                    ),
+                );
+                return None;
+            }
+
+            let span = function.body().right_brace().span();
+            HIRFunctionCompletion::ImplicitUnitReturn(Box::new(HIRImplicitFunctionCompletion {
+                span,
+                expression: self.checked_unit_expression(span),
+                target: exit_target,
+                control_flow_summary: HIRControlFlowSummary::transfer(
+                    HIRControlTransferKind::Return,
+                    exit_target,
+                ),
+            }))
+        } else {
+            HIRFunctionCompletion::ClosingBraceUnreachable
+        };
+
         Some(HIRFunction {
             declaration,
             span: function.span(),
@@ -4681,6 +4906,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             parameters,
             return_type: signature.return_type,
             body,
+            exit_target,
+            completion,
         })
     }
 
@@ -5000,13 +5227,17 @@ impl<'syntax> SemanticChecker<'syntax> {
         return_type: CheckedTypeTerm,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> Option<HIRBlock> {
+        let mut reachability = SequenceReachability::reachable_entry();
         self.check_statement_slice(
             declaration_root,
-            code_block_index,
-            block.span(),
-            block.statements(),
+            StatementSliceInput {
+                code_block_index,
+                span: block.span(),
+                statements: block.statements(),
+            },
             return_type,
             environment,
+            &mut reachability,
         )
     }
 
@@ -5017,41 +5248,48 @@ impl<'syntax> SemanticChecker<'syntax> {
         sequence: &StatementSequenceSyntax,
         return_type: CheckedTypeTerm,
         environment: &FunctionBodyEnvironment<'_>,
+        reachability: &mut SequenceReachability,
     ) -> Option<HIRBlock> {
         self.check_statement_slice(
             parent_statement_root,
-            code_block_index,
-            sequence.span(),
-            sequence.statements(),
+            StatementSliceInput {
+                code_block_index,
+                span: sequence.span(),
+                statements: sequence.statements(),
+            },
             return_type,
             environment,
+            reachability,
         )
     }
 
     fn check_statement_slice(
         &mut self,
         parent_root: &ActiveInferenceRoot,
-        code_block_index: usize,
-        span: Span,
-        statement_syntax: &[StatementSyntax],
+        input: StatementSliceInput<'_>,
         return_type: CheckedTypeTerm,
         environment: &FunctionBodyEnvironment<'_>,
+        reachability: &mut SequenceReachability,
     ) -> Option<HIRBlock> {
         let diagnostics_before = self.diagnostic_checkpoint();
         let mut statements = Vec::new();
         let mut every_statement_is_valid = true;
+        let mut control_flow_summary = HIRControlFlowSummary::normal();
 
-        for statement in statement_syntax {
+        for statement in input.statements {
             if let Some(statement) = self.check_statement(
                 parent_root,
-                code_block_index,
+                input.code_block_index,
                 statement,
                 return_type,
                 environment,
+                reachability,
             ) {
                 if statement.contains_error() {
                     every_statement_is_valid = false;
                 } else {
+                    control_flow_summary =
+                        control_flow_summary.then(statement.control_flow_summary());
                     statements.push(statement);
                 }
             } else {
@@ -5062,7 +5300,11 @@ impl<'syntax> SemanticChecker<'syntax> {
         if !every_statement_is_valid || self.diagnostics_changed_since(diagnostics_before) {
             None
         } else {
-            Some(HIRBlock { span, statements })
+            Some(HIRBlock {
+                span: input.span,
+                statements,
+                control_flow_summary,
+            })
         }
     }
 
@@ -5073,6 +5315,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         statement: &StatementSyntax,
         return_type: CheckedTypeTerm,
         environment: &FunctionBodyEnvironment<'_>,
+        reachability: &mut SequenceReachability,
     ) -> Option<HIRStatement> {
         let mut statement_root = self
             .solver
@@ -5082,12 +5325,20 @@ impl<'syntax> SemanticChecker<'syntax> {
                 InferenceRootBoundary::Statement(statement.span()),
             )
             .expect("a source statement must nest under its enclosing inference root");
+        if reachability.claim_unreachable_suffix_diagnostic() {
+            self.emit_diagnostic(Diagnostic::new(
+                Severity::Error,
+                "statement is unreachable",
+                Label::new(statement.span(), "control cannot reach this statement"),
+            ));
+        }
         let draft = self.check_statement_draft(
             &statement_root,
             code_block_index,
             statement,
             return_type,
             environment,
+            reachability,
         );
 
         let mut solved = match self
@@ -5121,6 +5372,17 @@ impl<'syntax> SemanticChecker<'syntax> {
             .finish_inference_root(&mut solved)
             .expect("a zonked statement root must finish exactly once");
         self.route_inference_diagnostics(diagnostics);
+        if let Some(statement) = &statement {
+            // A scrap definition has already advanced this shared effective-
+            // sequence cursor while it was checked. Advancing by the wrapper's
+            // aggregate summary would replay the same flow. The wrapper still
+            // retains that summary in HIR for consumers that inspect it outside
+            // this source-sequence walk.
+            if !statement.contains_error() && !matches!(statement, HIRStatement::ScrapReference(_))
+            {
+                reachability.advance(statement.control_flow_summary());
+            }
+        }
         statement
     }
 
@@ -5131,6 +5393,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         statement: &StatementSyntax,
         return_type: CheckedTypeTerm,
         environment: &FunctionBodyEnvironment<'_>,
+        reachability: &mut SequenceReachability,
     ) -> Option<CheckedStatementDraft> {
         match statement {
             StatementSyntax::Expression(statement) => {
@@ -5152,6 +5415,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     reference,
                     return_type,
                     environment,
+                    reachability,
                 )
                 .map(|reference| {
                     let owner = self
@@ -5170,9 +5434,10 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// overloads and authorize user-defined conversions. A source type that is
     /// still deferred remains the inference root's responsibility, while an
     /// earlier error type suppresses a redundant value-handling diagnostic.
-    /// The source-type decision is the extension point through which a later
-    /// control-flow increment will admit statically uninhabited expressions
-    /// without converting their type or restoring normal continuation.
+    /// The source-type decision delegates noncontinuation to the expression-flow
+    /// summary. Its result-type predicate is the seam through which later implementation
+    /// will admit `Never` and structurally uninhabited types without converting
+    /// them to Unit or restoring normal continuation.
     fn check_expression_statement(
         &mut self,
         statement_root: &ActiveInferenceRoot,
@@ -5183,8 +5448,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             self.precheck_expression(statement_root, statement.expression(), environment);
         let expression = self.synthesize_expression(statement_root, expression);
 
-        if let Some(source_type) = expression.known_checked_type() {
-            if !self.expression_statement_source_type_is_admissible(source_type) {
+        if let Some(source_expression) = expression.known_expression() {
+            let source_type = source_expression.checked_type();
+            if !self.expression_statement_source_is_admissible(source_expression) {
                 let source_type = format_diagnostic_display(&self.types.display(source_type));
                 self.emit_inference_diagnostic(
                     statement_root,
@@ -5220,8 +5486,64 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// value to discard. Statically uninhabited types will extend this policy at
     /// the same boundary: they may end the current continuation, but must not be
     /// converted to Unit or otherwise acquire a normal successor.
-    fn expression_statement_source_type_is_admissible(&self, source_type: CheckedTypeTerm) -> bool {
-        self.types.is_error(source_type) || self.types.is_builtin(source_type, BuiltinType::Unit)
+    fn expression_statement_source_is_admissible(&self, expression: &HIRExpression) -> bool {
+        let source_type = expression.checked_type();
+        self.types.is_error(source_type)
+            || self.types.is_builtin(source_type, BuiltinType::Unit)
+            || !self
+                .summarize_expression_control_flow(expression)
+                .has_normal_continuation()
+    }
+
+    /// Computes source-order flow without committing HIR to a CFG shape.
+    ///
+    /// Calls evaluate arguments from left to right, and coercions cannot
+    /// restore continuation lost while evaluating their operand. Invalid HIR
+    /// deliberately continues normally so error recovery cannot manufacture
+    /// an unreachable suffix. The result-type predicate is the single seam for
+    /// adding Lace's future statically uninhabited type.
+    fn summarize_expression_control_flow(
+        &self,
+        expression: &HIRExpression,
+    ) -> HIRControlFlowSummary {
+        match expression {
+            HIRExpression::Error(_) => HIRControlFlowSummary::normal(),
+            HIRExpression::Coercion(expression) => self
+                .summarize_expression_control_flow(expression.operand())
+                .then(&self.summarize_expression_result_control_flow(expression.checked_type())),
+            HIRExpression::Call(expression) => expression
+                .arguments()
+                .iter()
+                .fold(HIRControlFlowSummary::normal(), |summary, argument| {
+                    summary.then(&self.summarize_expression_control_flow(argument))
+                })
+                .then(&self.summarize_expression_result_control_flow(expression.checked_type())),
+            HIRExpression::Unit(_)
+            | HIRExpression::IntegerLiteral(_)
+            | HIRExpression::ParameterReference(_) => {
+                self.summarize_expression_result_control_flow(expression.checked_type())
+            }
+        }
+    }
+
+    fn summarize_expression_result_control_flow(
+        &self,
+        source_type: CheckedTypeTerm,
+    ) -> HIRControlFlowSummary {
+        if self.source_type_is_statically_uninhabited(source_type) {
+            HIRControlFlowSummary::untargeted_noncontinuation()
+        } else {
+            HIRControlFlowSummary::normal()
+        }
+    }
+
+    /// Reports whether a checked source type is statically known to have no values.
+    ///
+    /// The current semantic vocabulary has no source-expressible uninhabited
+    /// type. later implementation extends this single policy boundary when `Never` and
+    /// structural uninhabitedness acquire checked type representations.
+    fn source_type_is_statically_uninhabited(&self, _source_type: CheckedTypeTerm) -> bool {
+        false
     }
 
     /// Checks the initializer of an explicit wildcard discard without context.
@@ -5258,6 +5580,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         reference: &ScrapReferenceStatementSyntax,
         return_type: CheckedTypeTerm,
         environment: &FunctionBodyEnvironment<'_>,
+        reachability: &mut SequenceReachability,
     ) -> Option<HIRStatementScrapReference> {
         let Some(parsed_reference) =
             self.parsed_statement_scrap_reference(code_block_index, reference)
@@ -5291,6 +5614,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 definition.body(),
                 return_type,
                 environment,
+                reachability,
             ) {
                 checked_bodies.push(body);
             } else {
@@ -5301,10 +5625,20 @@ impl<'syntax> SemanticChecker<'syntax> {
         if !every_definition_is_valid || self.diagnostics_changed_since(diagnostics_before) {
             None
         } else {
+            // Checking each definition body has already advanced the caller's
+            // shared effective-sequence cursor. This aggregate is retained on
+            // the scrap-reference HIR for lowering and other structural clients;
+            // the surrounding source walk must not apply it a second time.
+            let control_flow_summary = checked_bodies
+                .iter()
+                .fold(HIRControlFlowSummary::normal(), |summary, body| {
+                    summary.then(body.control_flow_summary())
+                });
             Some(HIRStatementScrapReference {
                 span: reference.span(),
                 raw_name: reference.reference().raw_name().to_owned(),
                 definition_bodies: checked_bodies,
+                control_flow_summary,
             })
         }
     }
@@ -5368,6 +5702,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             owner,
             span: statement.span(),
             expression,
+            target: environment
+                .exit_target
+                .expect("return statements are checked only inside a function body"),
         }
     }
 
@@ -6568,7 +6905,13 @@ impl<'program> HIRTreeDumper<'program> {
                 format_diagnostic_display(&self.types.display(function.return_type()))
             ));
         }
-        self.indented(|dumper| dumper.dump_block(function.body()));
+        self.indented(|dumper| {
+            dumper.dump_block(function.body());
+            if let HIRFunctionCompletion::ImplicitUnitReturn(completion) = function.completion() {
+                dumper.line("implicit function completion");
+                dumper.indented(|dumper| dumper.dump_expression(completion.expression()));
+            }
+        });
     }
 
     fn dump_block(&mut self, block: &HIRBlock) {
@@ -6847,6 +7190,7 @@ mod tests {
     fn empty_body_environment(body_scope: ScopeID) -> FunctionBodyEnvironment<'static> {
         FunctionBodyEnvironment {
             body_scope,
+            exit_target: None,
             generic_parameters: &[],
             generic_requirements: &[],
             function_parameters: &[],
@@ -7134,6 +7478,19 @@ mod tests {
         assert_eq!(error.diagnostics().len(), 2);
         assert_eq!(error.diagnostics()[0].message(), "unknown type `Number`");
         assert_eq!(error.diagnostics()[1].message(), "unknown name `answer`");
+    }
+
+    #[test]
+    fn poisoned_return_type_does_not_add_a_closing_brace_completion_cascade() {
+        let module = parse_module("func main() -> Mystery\n{\n}\n");
+
+        let error = check_module(&module)
+            .expect_err("the unknown result type should remain the only source failure");
+
+        let [diagnostic] = error.diagnostics() else {
+            panic!("poisoned completion should not add a missing-return diagnostic")
+        };
+        assert_eq!(diagnostic.message(), "unknown type `Mystery`");
     }
 
     #[test]
@@ -7436,7 +7793,16 @@ mod tests {
         let statement = first_return_statement(&module);
         let mut checker = SemanticChecker::new(&[], &[]);
         let int32 = checker.types.int32();
-        let environment = empty_body_environment(checker.declarations.module_scope());
+        let mut environment = empty_body_environment(checker.declarations.module_scope());
+        let NameLookup::Unique(unit_declaration) = checker
+            .declarations
+            .lookup(checker.declarations.kernel_scope(), "Unit")
+        else {
+            panic!("the focused checker should have one kernel Unit declaration")
+        };
+        environment.exit_target = Some(HIRControlTransferTargetID::function_exit(
+            unit_declaration.declaration(),
+        ));
         let root = begin_test_statement_root(&mut checker, statement.span());
 
         let draft = checker.check_return_statement(&root, statement, int32, &environment);

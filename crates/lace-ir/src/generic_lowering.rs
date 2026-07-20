@@ -44,12 +44,12 @@ use lace_sema::{
     BuiltinType, CheckedProgram, CheckedTypeTerm, CompileTimeIntrinsic, CompileTimeNormalForm,
     ConcreteValue, ConformanceEvidence, ConformanceWitnessID, DeclBindingID, DeclContentID,
     DeclContentKind, DeclName, DeclOrigin, DeclRef, GenericConformanceRequirement,
-    GenericParameterSignature, HIRBlock, HIRCoercionExpression, HIRDeclaration, HIRExpression,
-    HIRFunction, HIRIntegerLiteralExpression, HIRParameterReferenceExpression, HIRStatement,
-    ImplementationKind, KernelIntrinsic, NeutralCompileTimeTerm, NormalizationEnvironment,
-    ProtocolConstructorID, ProtocolPropositionID, ProtocolSignature, SemanticFact, SemanticQuery,
-    SubstitutionEnvironment, SubstitutionEnvironmentID, SynthesizedDeclRole,
-    TypeConvertibilityWitness, TypeData, TypeID,
+    GenericParameterSignature, HIRBlock, HIRCoercionExpression, HIRControlTransferTargetID,
+    HIRDeclaration, HIRExpression, HIRFunction, HIRFunctionCompletion, HIRIntegerLiteralExpression,
+    HIRParameterReferenceExpression, HIRStatement, ImplementationKind, KernelIntrinsic,
+    NeutralCompileTimeTerm, NormalizationEnvironment, ProtocolConstructorID, ProtocolPropositionID,
+    ProtocolSignature, SemanticFact, SemanticQuery, SubstitutionEnvironment,
+    SubstitutionEnvironmentID, SynthesizedDeclRole, TypeConvertibilityWitness, TypeData, TypeID,
 };
 use lace_source::Span;
 
@@ -969,6 +969,7 @@ impl<'program> Lowerer<'program> {
         let return_type = self.lower_checked_type(function.return_type(), &normalization);
         let mut body = BlockLowerer {
             function: id,
+            semantic_exit_target: function.exit_target(),
             normalization,
             parameter_values,
             next_value,
@@ -976,11 +977,24 @@ impl<'program> Lowerer<'program> {
             terminator: None,
             span: function.body().span(),
         };
+        // Source statements remain intact in the body, while semantic checking
+        // records reachable closing-brace completion separately. Lowering them
+        // in that order preserves source execution and gives both explicit and
+        // implicit returns the same checked-target validation.
         body.lower_block(function.body(), self);
-        let block = body.finish(self, diagnostics_before);
+        match function.completion() {
+            HIRFunctionCompletion::ClosingBraceUnreachable => {}
+            HIRFunctionCompletion::ImplicitUnitReturn(completion) => body.lower_return(
+                completion.target(),
+                completion.expression(),
+                completion.span(),
+                self,
+            ),
+        }
         if diagnostics_before != self.diagnostics.len() {
             return None;
         }
+        let block = body.finish();
         Some(GenericLIRFunction {
             id,
             declaration: self.ensure_content(function.declaration_content()),
@@ -988,7 +1002,7 @@ impl<'program> Lowerer<'program> {
             linkage_stem: linkage_stem.to_owned(),
             parameters,
             return_type,
-            blocks: vec![block.expect("diagnostic-free body has a terminator")],
+            blocks: vec![block],
         })
     }
 
@@ -1573,6 +1587,9 @@ impl<'program> Lowerer<'program> {
                 .expect("preindexed function has checked HIR")
                 .clone();
             self.discover_block(function.body());
+            if let HIRFunctionCompletion::ImplicitUnitReturn(completion) = function.completion() {
+                self.discover_expression(completion.expression());
+            }
             index += 1;
         }
     }
@@ -1683,6 +1700,7 @@ impl<'program> Lowerer<'program> {
 /// compile-time parameters cross to runtime through an explicit materialization.
 struct BlockLowerer {
     function: GenericLIRFunctionID,
+    semantic_exit_target: HIRControlTransferTargetID,
     normalization: NormalizationEnvironment,
     parameter_values: HashMap<DeclRef, GenericLIRValueID>,
     next_value: usize,
@@ -1699,14 +1717,10 @@ impl BlockLowerer {
     }
 
     fn lower_statement(&mut self, statement: &HIRStatement, lowerer: &mut Lowerer<'_>) {
-        if self.terminator.is_some() {
-            lowerer.diagnostics.push(Diagnostic::new(
-                Severity::Error,
-                "statement is unreachable after an LIR terminator",
-                Label::new(statement.span(), "unreachable statement"),
-            ));
-            return;
-        }
+        assert!(
+            self.terminator.is_none(),
+            "checked HIR cannot contain a statement after a block terminator"
+        );
         match statement {
             HIRStatement::Expression(statement) => {
                 let _ = self.lower_expression(statement.expression(), lowerer);
@@ -1714,21 +1728,48 @@ impl BlockLowerer {
             HIRStatement::Discard(discard) => {
                 let _ = self.lower_expression(discard.initializer(), lowerer);
             }
-            HIRStatement::Return(returned) => {
-                let before = lowerer.diagnostics.len();
-                if let Some(value) = self.lower_expression(returned.expression(), lowerer) {
-                    if before == lowerer.diagnostics.len() {
-                        self.terminator = Some(GenericLIRTerminator {
-                            source_span: Some(returned.span()),
-                            kind: GenericLIRTerminatorKind::Return(value),
-                        });
-                    }
-                }
-            }
+            HIRStatement::Return(returned) => self.lower_return(
+                returned.target(),
+                returned.expression(),
+                returned.span(),
+                lowerer,
+            ),
             HIRStatement::ScrapReference(scrap) => {
                 for body in scrap.definition_bodies() {
                     self.lower_block(body, lowerer);
                 }
+            }
+        }
+    }
+
+    /// Lowers one semantically resolved transfer to this function's exit.
+    ///
+    /// Semantic checking owns target resolution and whether the transfer is
+    /// reachable. Lowering validates those checked facts before translating the
+    /// already-contextualized operand into a value-bearing LIR terminator.
+    fn lower_return(
+        &mut self,
+        target: HIRControlTransferTargetID,
+        expression: &HIRExpression,
+        span: Span,
+        lowerer: &mut Lowerer<'_>,
+    ) {
+        assert_eq!(
+            target, self.semantic_exit_target,
+            "a checked return targets its enclosing function exit"
+        );
+        assert!(
+            self.terminator.is_none(),
+            "checked HIR cannot produce two terminators in one block"
+        );
+
+        let before = lowerer.diagnostics.len();
+        if let Some(value) = self.lower_expression(expression, lowerer) {
+            if before == lowerer.diagnostics.len() {
+                self.terminator = Some(GenericLIRTerminator {
+                    source_span: Some(span),
+                    kind: GenericLIRTerminatorKind::Return(value),
+                });
             }
         }
     }
@@ -1889,33 +1930,21 @@ impl BlockLowerer {
         value
     }
 
-    /// Finalizes a lowered block without obscuring an earlier body error.
+    /// Finalizes one block whose completion was proven by checked HIR.
     ///
-    /// A failed expression cannot supply a return value, so diagnosing the
-    /// resulting absent terminator as well would report one lowering limitation
-    /// twice. A genuinely diagnostic-free unterminated body still owns the
-    /// ordinary missing-terminator error.
-    fn finish(
-        self,
-        lowerer: &mut Lowerer<'_>,
-        diagnostics_before_body: usize,
-    ) -> Option<GenericLIRBlock> {
-        let Some(terminator) = self.terminator else {
-            if lowerer.diagnostics.len() == diagnostics_before_body {
-                lowerer.diagnostics.push(Diagnostic::new(
-                    Severity::Error,
-                    "function body did not produce an LIR terminator",
-                    Label::new(self.span, "expected a return terminator"),
-                ));
-            }
-            return None;
-        };
-        Some(GenericLIRBlock {
+    /// Genuine lowering-capability failures leave the function before this
+    /// boundary. A missing terminator here is therefore an invalid checked-HIR
+    /// contract, not a source diagnostic owned by lowering.
+    fn finish(self) -> GenericLIRBlock {
+        let terminator = self
+            .terminator
+            .expect("checked function completion must produce an LIR terminator");
+        GenericLIRBlock {
             name: "entry".to_owned(),
             source_span: Some(self.span),
             instructions: self.instructions,
             terminator,
-        })
+        }
     }
 }
 

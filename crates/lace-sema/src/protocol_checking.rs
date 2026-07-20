@@ -1277,6 +1277,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         };
         let environment = FunctionBodyEnvironment {
             body_scope: scope,
+            exit_target: None,
             generic_parameters: parameters,
             generic_requirements: &[],
             function_parameters: &[],

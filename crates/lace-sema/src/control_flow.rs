@@ -1,0 +1,247 @@
+//! Structural control-flow facts retained by checked HIR.
+//!
+//! Semantic checking owns the point at which source statements acquire
+//! execution meaning. Keeping a small flow algebra here lets that judgment be
+//! recorded once, before lowering, without committing HIR to a particular CFG
+//! representation. A summary distinguishes three ways an evaluated construct
+//! can finish:
+//!
+//! - normal continuation reaches the following source construct;
+//! - an explicit transfer reaches one resolved semantic target; and
+//! - untargeted noncontinuation leaves no statically named successor.
+//!
+//! Sequential composition replaces only the left operand's normal path. Its
+//! already-completed transfers and untargeted exits remain facts, while a left
+//! operand with no normal continuation prevents the right operand from being
+//! evaluated at all.
+
+use crate::DeclRef;
+
+/// Stable identity of one semantic control-transfer destination.
+///
+/// The owning declaration reference carries the semantic-program identity, so
+/// targets from independent checking requests cannot compare equal even when
+/// their source declarations have the same spelling and position. `ordinal`
+/// leaves room for declaration-local targets beyond the function exit.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct HIRControlTransferTargetID {
+    owner: DeclRef,
+    ordinal: usize,
+}
+
+impl HIRControlTransferTargetID {
+    pub(crate) fn function_exit(owner: DeclRef) -> Self {
+        Self { owner, ordinal: 0 }
+    }
+
+    /// Returns the declaration whose control-flow graph owns this target.
+    pub fn owner(self) -> DeclRef {
+        self.owner
+    }
+
+    /// Returns the target's stable position within its owning declaration.
+    pub fn ordinal(self) -> usize {
+        self.ordinal
+    }
+}
+
+/// The source-level operation performed by an explicit control transfer.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum HIRControlTransferKind {
+    /// Complete the surrounding function with its result value.
+    Return,
+}
+
+/// One resolved explicit transfer retained by a structural flow summary.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct HIRControlTransfer {
+    kind: HIRControlTransferKind,
+    target: HIRControlTransferTargetID,
+}
+
+impl HIRControlTransfer {
+    /// Returns the operation performed by this transfer.
+    pub fn kind(&self) -> HIRControlTransferKind {
+        self.kind
+    }
+
+    /// Returns the semantic destination selected for this transfer.
+    pub fn target(&self) -> HIRControlTransferTargetID {
+        self.target
+    }
+}
+
+/// Compact structural outcomes for evaluating one checked HIR construct.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HIRControlFlowSummary {
+    has_normal_continuation: bool,
+    transfers: Vec<HIRControlTransfer>,
+    has_untargeted_noncontinuation: bool,
+}
+
+impl HIRControlFlowSummary {
+    /// Returns whether evaluation may reach the following construct.
+    pub fn has_normal_continuation(&self) -> bool {
+        self.has_normal_continuation
+    }
+
+    /// Returns distinct resolved transfer outcomes in first-discovery order.
+    ///
+    /// Multiple paths to the same kind and target contribute one outcome rather
+    /// than one entry per transfer occurrence.
+    pub fn transfers(&self) -> &[HIRControlTransfer] {
+        &self.transfers
+    }
+
+    /// Returns whether evaluation may stop without a statically named target.
+    pub fn has_untargeted_noncontinuation(&self) -> bool {
+        self.has_untargeted_noncontinuation
+    }
+
+    pub(crate) fn normal() -> Self {
+        Self {
+            has_normal_continuation: true,
+            transfers: Vec::new(),
+            has_untargeted_noncontinuation: false,
+        }
+    }
+
+    pub(crate) fn untargeted_noncontinuation() -> Self {
+        Self {
+            has_normal_continuation: false,
+            transfers: Vec::new(),
+            has_untargeted_noncontinuation: true,
+        }
+    }
+
+    pub(crate) fn transfer(
+        kind: HIRControlTransferKind,
+        target: HIRControlTransferTargetID,
+    ) -> Self {
+        Self {
+            has_normal_continuation: false,
+            transfers: vec![HIRControlTransfer { kind, target }],
+            has_untargeted_noncontinuation: false,
+        }
+    }
+
+    /// Summarizes evaluating `self` and then `following` on every normal path.
+    pub(crate) fn then(mut self, following: &Self) -> Self {
+        if !self.has_normal_continuation {
+            return self;
+        }
+
+        self.has_normal_continuation = following.has_normal_continuation;
+        self.has_untargeted_noncontinuation |= following.has_untargeted_noncontinuation;
+        for transfer in &following.transfers {
+            if !self.transfers.contains(transfer) {
+                self.transfers.push(*transfer);
+            }
+        }
+        self
+    }
+
+    pub(crate) fn then_transfer(
+        self,
+        kind: HIRControlTransferKind,
+        target: HIRControlTransferTargetID,
+    ) -> Self {
+        self.then(&Self::transfer(kind, target))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DeclarationIndex, NameLookup, SemanticProgramID, TypeStore};
+
+    fn targets() -> (HIRControlTransferTargetID, HIRControlTransferTargetID) {
+        let program = SemanticProgramID::fresh();
+        let types = TypeStore::new(program);
+        let declarations = DeclarationIndex::new(program, &types);
+        let NameLookup::Unique(unit) = declarations.lookup(declarations.kernel_scope(), "Unit")
+        else {
+            panic!("the kernel should define exactly one Unit declaration")
+        };
+        let owner = unit.declaration();
+        (
+            HIRControlTransferTargetID { owner, ordinal: 0 },
+            HIRControlTransferTargetID { owner, ordinal: 1 },
+        )
+    }
+
+    #[test]
+    fn noncontinuing_left_operand_ignores_every_right_outcome() {
+        let (first, second) = targets();
+        assert_eq!(first.owner(), second.owner());
+        assert_eq!(first.ordinal(), 0);
+        assert_eq!(second.ordinal(), 1);
+        let left = HIRControlFlowSummary::transfer(HIRControlTransferKind::Return, first);
+        let right = HIRControlFlowSummary {
+            has_normal_continuation: true,
+            transfers: vec![HIRControlTransfer {
+                kind: HIRControlTransferKind::Return,
+                target: second,
+            }],
+            has_untargeted_noncontinuation: true,
+        };
+
+        assert_eq!(left.clone().then(&right), left);
+    }
+
+    #[test]
+    fn transfer_is_not_added_after_an_untargeted_noncontinuation() {
+        let (target, _) = targets();
+        let summary = HIRControlFlowSummary::untargeted_noncontinuation()
+            .then_transfer(HIRControlTransferKind::Return, target);
+
+        assert!(!summary.has_normal_continuation());
+        assert!(summary.transfers().is_empty());
+        assert!(summary.has_untargeted_noncontinuation());
+    }
+
+    #[test]
+    fn composition_preserves_order_deduplicates_and_accumulates_exit_forms() {
+        let (first, second) = targets();
+        let initial = HIRControlFlowSummary {
+            has_normal_continuation: true,
+            transfers: vec![HIRControlTransfer {
+                kind: HIRControlTransferKind::Return,
+                target: first,
+            }],
+            has_untargeted_noncontinuation: false,
+        };
+        let following = HIRControlFlowSummary {
+            has_normal_continuation: false,
+            transfers: vec![
+                HIRControlTransfer {
+                    kind: HIRControlTransferKind::Return,
+                    target: first,
+                },
+                HIRControlTransfer {
+                    kind: HIRControlTransferKind::Return,
+                    target: second,
+                },
+            ],
+            has_untargeted_noncontinuation: true,
+        };
+
+        let composed = initial.then(&following);
+        assert!(!composed.has_normal_continuation());
+        assert!(composed.has_untargeted_noncontinuation());
+        assert_eq!(
+            composed.transfers(),
+            [
+                HIRControlTransfer {
+                    kind: HIRControlTransferKind::Return,
+                    target: first,
+                },
+                HIRControlTransfer {
+                    kind: HIRControlTransferKind::Return,
+                    target: second,
+                },
+            ]
+        );
+    }
+}

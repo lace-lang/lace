@@ -358,7 +358,7 @@ fn default_human_diagnostic_format_renders_structured_source_evidence() {
 #[test]
 fn json_lowering_failure_is_an_unsupported_failure() {
     let path = temporary_path("lace");
-    fs::write(&path, "func main() -> Int32\n{\n}\n").unwrap();
+    fs::write(&path, "func main() -> Unit\n{\n}\n").unwrap();
 
     let output = lace()
         .args([
@@ -378,18 +378,18 @@ fn json_lowering_failure_is_an_unsupported_failure() {
     assert_eq!(
         failure["message"],
         format!(
-            "failed to lower {}: lowering failed: function body did not produce an LIR terminator",
+            "failed to lower {}: lowering failed: generic LIR does not represent Unit values yet",
             path.display()
         )
     );
     assert_eq!(failure["diagnostics"].as_array().unwrap().len(), 1);
     assert_eq!(
         failure["diagnostics"][0]["message"],
-        "function body did not produce an LIR terminator"
+        "generic LIR does not represent Unit values yet"
     );
     assert_eq!(
         failure["diagnostics"][0]["primary"]["message"],
-        "expected a return terminator"
+        "Unit SSA values are not available in this lowering phase"
     );
 
     fs::remove_file(path).unwrap();
