@@ -3,9 +3,18 @@
     reason = "ID is the repository-wide spelling for identifier handles."
 )]
 
+//! Source-backed lexical structure for Lace code blocks.
+//!
+//! This crate preserves raw lexemes, shared token/trivia information, and exact
+//! source spans while separating malformed user constructs from violations of
+//! the lexer's span contract. Source-backed failures can therefore carry
+//! ordinary structured diagnostics, while structural failures remain internal
+//! at the driver boundary.
+
 use std::error::Error;
 use std::fmt;
 
+use lace_diagnostics::{Diagnostic, Label, Severity};
 use lace_source::{BytePosition, SourceFile, SourceID, Span};
 
 /// Raw lexemes and their shared information for one Lace code block.
@@ -273,6 +282,39 @@ pub enum LexError {
     UnterminatedStringLiteral { span: Span },
     /// A nested block comment reached end of input before closing.
     UnterminatedBlockComment { span: Span },
+}
+
+impl LexError {
+    /// Builds the structured diagnostic for a source-backed lexer error.
+    ///
+    /// Span-validation variants represent broken compiler-owned call contracts,
+    /// so they return `None` and remain internal failures. Unterminated source
+    /// constructs retain their complete lexer span regardless of whether the
+    /// source is user-authored or compiler-owned; the driver classifies that
+    /// provenance before a client renders the diagnostic.
+    pub fn diagnostic(&self) -> Option<Diagnostic> {
+        match self {
+            LexError::UnterminatedStringLiteral { span } => Some(
+                Diagnostic::new(
+                    Severity::Error,
+                    "unterminated string literal",
+                    Label::new(*span, "this string literal is not closed"),
+                )
+                .with_note("add a closing quote before the line break or end of input"),
+            ),
+            LexError::UnterminatedBlockComment { span } => Some(
+                Diagnostic::new(
+                    Severity::Error,
+                    "unterminated block comment",
+                    Label::new(*span, "this block comment is not closed"),
+                )
+                .with_note("add a closing `*/` before the end of input"),
+            ),
+            LexError::SpanSourceMismatch { .. }
+            | LexError::SpanOutOfBounds { .. }
+            | LexError::SpanNotCharBoundary { .. } => None,
+        }
+    }
 }
 
 impl fmt::Display for LexError {
@@ -1138,6 +1180,27 @@ mod tests {
         let error = lex_code_block(source, span).unwrap_err();
 
         assert!(matches!(error, LexError::UnterminatedStringLiteral { .. }));
+        let diagnostic = error
+            .diagnostic()
+            .expect("unterminated source constructs should have source diagnostics");
+        assert_eq!(diagnostic.message(), "unterminated string literal");
+        assert_eq!(
+            diagnostic.primary().message(),
+            "this string literal is not closed"
+        );
+    }
+
+    #[test]
+    fn structural_lexer_errors_do_not_masquerade_as_source_diagnostics() {
+        let mut sources = SourceManager::new();
+        let source_id = sources.add_source("first.lace", "");
+        let other_source_id = sources.add_source("second.lace", "");
+        let error = LexError::SpanSourceMismatch {
+            source_id,
+            span_source_id: other_source_id,
+        };
+
+        assert!(error.diagnostic().is_none());
     }
 
     #[test]

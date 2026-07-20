@@ -3,7 +3,8 @@
 alias First = Second
 alias Second = First
 
-// CHECK: failed to check
-// CHECK: semantic analysis failed
-// CHECK: recursive alias definition
+// CHECK: error: recursive alias definition
+// CHECK: this alias participates in its own value
+// CHECK: this alias is another member of the cycle
+// CHECK: alias cycle: First -> Second -> First
 // CHECK-NOT: recursive alias definition

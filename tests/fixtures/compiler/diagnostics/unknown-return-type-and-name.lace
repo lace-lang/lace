@@ -5,5 +5,7 @@ func main() -> Mystery
     return answer
 }
 
-// CHECK: failed to check
-// CHECK: semantic analysis failed with 2 diagnostics
+// CHECK: error: unknown type `Mystery`
+// CHECK: this name does not resolve to a type in the current scope
+// CHECK: error: unknown name `answer`
+// CHECK: name is not bound in this scope

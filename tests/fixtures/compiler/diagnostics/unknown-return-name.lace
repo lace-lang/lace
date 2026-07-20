@@ -5,7 +5,6 @@ func main() -> Int32
     return answer
 }
 
-// CHECK: failed to check
-// CHECK: semantic analysis failed
-// CHECK: unknown name `answer`
+// CHECK: error: unknown name `answer`
+// CHECK: name is not bound in this scope
 // CHECK-NOT: expected `Int32`

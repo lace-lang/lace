@@ -7,4 +7,5 @@ description = "Lexemes, tokens, and trivia for Lace code blocks."
 publish = false
 
 [dependencies]
+lace-diagnostics = { path = "../lace-diagnostics" }
 lace-source = { path = "../lace-source" }

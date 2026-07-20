@@ -1,4 +1,12 @@
+//! Library boundary for the `lace` command-line frontend.
+//!
+//! [`run`] parses process arguments and dispatches compilation through the
+//! driver. Successful artifacts flow to standard output or the requested file;
+//! failures retain their driver-owned source context until the private
+//! diagnostic presentation module renders the selected human or JSON format.
+
 mod cli;
+mod diagnostics;
 
 pub use cli::run;
 

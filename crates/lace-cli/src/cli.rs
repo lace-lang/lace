@@ -1,3 +1,11 @@
+//! Command parsing and compilation dispatch for the `lace` executable.
+//!
+//! Clap owns failures that occur while interpreting arguments. Once a compile
+//! command has been parsed, this module translates its options into a driver
+//! request, writes successful artifacts, and delegates every later failure to
+//! the selected diagnostic renderer. That separation keeps command policy here
+//! without flattening compiler diagnostics into presentation strings.
+
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
@@ -6,6 +14,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use lace_driver::{CompileFailureClass, CompileFailureDomain};
+
+use crate::diagnostics::{report_compile_failure, report_unlocated_failure, DiagnosticFormat};
 
 /// Parses command-line arguments, dispatches the selected command, and returns
 /// the process exit code for the Lace executable.
@@ -97,10 +108,13 @@ impl CompileCommand {
             output,
             diagnostic_format,
         } = self;
-        let _reserved_options = diagnostic_format;
-
         if emit == EmitKind::Object && output.is_none() {
-            eprintln!("lace: --emit object requires -o <PATH>");
+            report_unlocated_failure(
+                diagnostic_format,
+                CompileFailureClass::Invocation,
+                CompileFailureDomain::Invocation,
+                "--emit object requires -o <PATH>",
+            );
             return ExitCode::FAILURE;
         }
 
@@ -132,7 +146,7 @@ impl CompileCommand {
                         };
 
                         if let Err(error) = write_text_output(output.as_deref(), &text_output) {
-                            report_output_error(output.as_deref(), error);
+                            report_output_error(diagnostic_format, output.as_deref(), error);
                             return ExitCode::FAILURE;
                         }
                     }
@@ -143,7 +157,7 @@ impl CompileCommand {
                         let object = result.object().expect("object emit should produce bytes");
 
                         if let Err(error) = fs::write(output_path, object) {
-                            report_output_error(Some(output_path), error);
+                            report_output_error(diagnostic_format, Some(output_path), error);
                             return ExitCode::FAILURE;
                         }
                     }
@@ -154,8 +168,8 @@ impl CompileCommand {
 
                 ExitCode::SUCCESS
             }
-            Err(error) => {
-                eprintln!("lace: {error}");
+            Err(failure) => {
+                report_compile_failure(diagnostic_format, &failure);
                 ExitCode::FAILURE
             }
         }
@@ -169,11 +183,18 @@ fn write_text_output(output_path: Option<&Path>, text: &str) -> io::Result<()> {
     }
 }
 
-fn report_output_error(output_path: Option<&Path>, error: io::Error) {
-    match output_path {
-        Some(path) => eprintln!("lace: failed to write {}: {error}", path.display()),
-        None => eprintln!("lace: failed to write standard output: {error}"),
-    }
+fn report_output_error(format: DiagnosticFormat, output_path: Option<&Path>, error: io::Error) {
+    let message = match output_path {
+        Some(path) => format!("failed to write {}: {error}", path.display()),
+        None => format!("failed to write standard output: {error}"),
+    };
+
+    report_unlocated_failure(
+        format,
+        CompileFailureClass::Environment,
+        CompileFailureDomain::ArtifactIO,
+        message,
+    );
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -192,18 +213,6 @@ enum EmitKind {
     Object,
     #[value(name = "executable")]
     Executable,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
-#[allow(
-    clippy::upper_case_acronyms,
-    reason = "JSON is the established name of the diagnostic format."
-)]
-enum DiagnosticFormat {
-    #[value(name = "human")]
-    Human,
-    #[value(name = "json")]
-    JSON,
 }
 
 impl From<EmitKind> for lace_driver::EmitKind {

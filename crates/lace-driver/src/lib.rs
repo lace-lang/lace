@@ -1,3 +1,11 @@
+//! Orchestration boundary for complete Lace compilation requests.
+//!
+//! The driver loads explicit inputs and the compiler-owned prelude, advances
+//! them through the requested front-end, IR, backend, and link stages, and
+//! publishes a result only after the full request succeeds. On failure it keeps
+//! the concrete stage error together with the exact source manager that gives
+//! diagnostic spans meaning, leaving human and machine presentation to clients.
+
 use std::error::Error;
 use std::fmt;
 use std::fs;
@@ -5,9 +13,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use lace_codegen_llvm::{
-    generate_target_artifact_with_llvm, LLVMCodeGenerationError, Target, TargetArtifact,
-    TargetArtifactFormat,
+    generate_target_artifact_with_llvm, LLVMCodeGenerationError, LLVMCodeGenerationErrorKind,
+    Target, TargetArtifact, TargetArtifactFormat,
 };
+use lace_diagnostics::Diagnostic;
 use lace_ir::{GenericLIRProgram, LoweringError, MonomorphicLIRProgram, MonomorphizationError};
 use lace_lex::{LexError, LexedCodeBlock};
 use lace_link::LinkError;
@@ -599,6 +608,282 @@ impl Error for DiscoverPackageError {
     }
 }
 
+// # Preserving Compilation Failures
+//
+// Compilation failures cross two distinct boundaries. The pipeline identifies
+// a concrete cause, while clients decide how to present that cause. Source
+// diagnostics cannot survive that handoff as spans alone: their source IDs only
+// have meaning together with the source manager that assigned them.
+//
+// A **compile failure** therefore preserves the error and the complete source
+// context accumulated before it. Its **class** tells clients what kind of
+// remedy is appropriate, while its **domain** identifies which part of the
+// compile request or pipeline reported it. These dimensions remain separate so
+// that, for example, user syntax and a broken compiler-supplied prelude both
+// belong to parsing even though only the latter is an internal failure.
+
+/// A client-facing category that describes why compilation failed.
+///
+/// The class distinguishes invalid requests and invalid source from unsupported
+/// prototype surface, host-environment problems, and compiler defects. Clients
+/// can use it to choose stable presentation or automation policy without
+/// reconstructing intent from concrete [`CompileError`] variants.
+///
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompileFailureClass {
+    /// The compile request is missing or combines required inputs incorrectly.
+    ///
+    Invocation,
+    /// User-authored source does not satisfy the accepted language contract.
+    ///
+    Source,
+    /// The request reaches language or runtime surface outside the prototype.
+    ///
+    Unsupported,
+    /// A filesystem, target toolchain, or host process prevented compilation.
+    ///
+    Environment,
+    /// Compiler-owned input or an internal pipeline contract is invalid.
+    ///
+    Internal,
+}
+
+/// The compile request or pipeline domain that reported a failure.
+///
+/// Domains identify responsibility independently of [`CompileFailureClass`].
+/// They are intentionally broader than individual error variants so clients do
+/// not need to mirror the driver's internal decomposition.
+///
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(
+    clippy::upper_case_acronyms,
+    reason = "LIR, LLVM, and IO are established compiler and systems acronyms."
+)]
+pub enum CompileFailureDomain {
+    /// Validation of the requested inputs, output, or emit stage.
+    ///
+    Invocation,
+    /// Loading an explicit source file from its requested path.
+    ///
+    SourceLoading,
+    /// Converting Markdown documents or resolving literate scrap structure.
+    ///
+    LiterateSource,
+    /// Partitioning Lace source into lexemes and tokens.
+    ///
+    Lexing,
+    /// Parsing tokens into Lace syntax.
+    ///
+    Parsing,
+    /// Checking parsed syntax and executable entry-point requirements.
+    ///
+    SemanticAnalysis,
+    /// Lowering checked HIR into generic LIR.
+    ///
+    LIRLowering,
+    /// Sealing generic LIR into a finite monomorphic runtime program.
+    ///
+    Monomorphization,
+    /// Materializing LLVM IR or target-specific object code.
+    ///
+    LLVMCodeGeneration,
+    /// Creating or writing requested output and compiler-owned artifact files.
+    ///
+    ArtifactIO,
+    /// Invoking the host linker and interpreting its result.
+    ///
+    Linking,
+}
+
+/// A failed compilation together with the source context needed to report it.
+///
+/// The failure borrows no pipeline state: it owns every source loaded before
+/// the failure and the concrete [`CompileError`] that stopped compilation.
+/// Structured diagnostics already owned by a compiler stage remain there and
+/// are exposed by reference. A stage error that retains only a source span is
+/// converted once when the failure is formed. Neither path flattens labels,
+/// ranges, or notes before a client chooses a renderer.
+///
+#[derive(Debug)]
+pub struct CompileFailure {
+    source_manager: SourceManager,
+    compiler_owned_source_ids: Vec<SourceID>,
+    materialized_diagnostics: Vec<Diagnostic>,
+    error: Box<CompileError>,
+}
+
+impl CompileFailure {
+    fn new(
+        source_manager: SourceManager,
+        compiler_owned_source_ids: Vec<SourceID>,
+        error: CompileError,
+    ) -> Self {
+        // Lexer errors historically store source spans directly instead of
+        // owning diagnostics. Materialize their user-facing form once here so
+        // every client sees one honest borrowed diagnostic interface.
+        let materialized_diagnostics = match &error {
+            CompileError::LexSource { source, .. } => source.diagnostic().into_iter().collect(),
+            _ => Vec::new(),
+        };
+
+        Self {
+            source_manager,
+            compiler_owned_source_ids,
+            materialized_diagnostics,
+            error: Box::new(error),
+        }
+    }
+
+    /// Returns the source manager that resolves diagnostic source IDs and spans.
+    ///
+    pub fn source_manager(&self) -> &SourceManager {
+        &self.source_manager
+    }
+
+    /// Returns the concrete driver error that stopped compilation.
+    ///
+    pub fn error(&self) -> &CompileError {
+        self.error.as_ref()
+    }
+
+    /// Returns the client-facing category of this failure.
+    ///
+    pub fn class(&self) -> CompileFailureClass {
+        use CompileError::*;
+
+        match self.error.as_ref() {
+            NoInputs | MissingOutput { .. } => CompileFailureClass::Invocation,
+            UnsupportedMultipleInputs { .. } => CompileFailureClass::Unsupported,
+            MissingExecutableEntryPoint => CompileFailureClass::Source,
+            LoadSource { source } => match source {
+                LoadSourceError::UnsupportedInput { .. } => CompileFailureClass::Invocation,
+                LoadSourceError::ReadFailed { .. } => CompileFailureClass::Environment,
+                LoadSourceError::ParseMarkdown { .. } => CompileFailureClass::Internal,
+            },
+            LexSource { source, .. } => match source {
+                LexError::SpanSourceMismatch { .. }
+                | LexError::SpanOutOfBounds { .. }
+                | LexError::SpanNotCharBoundary { .. } => CompileFailureClass::Internal,
+                LexError::UnterminatedStringLiteral { .. }
+                | LexError::UnterminatedBlockComment { .. } => {
+                    self.source_failure_class(CompileFailureClass::Source)
+                }
+            },
+            ResolveScraps { .. } | ParseSource { .. } | CheckSource { .. } => {
+                self.source_failure_class(CompileFailureClass::Source)
+            }
+            LowerSource { .. } | MonomorphizeLIR { .. } => {
+                self.source_failure_class(CompileFailureClass::Unsupported)
+            }
+            GenerateLLVMTargetArtifact { source, .. } => match source.kind() {
+                LLVMCodeGenerationErrorKind::TargetUnavailable => CompileFailureClass::Environment,
+                LLVMCodeGenerationErrorKind::LLVMFailure => CompileFailureClass::Internal,
+            },
+            CreateTemporaryObjectDirectory { .. } | WriteTemporaryObject { .. } => {
+                CompileFailureClass::Environment
+            }
+            LinkExecutable { source } => match source {
+                LinkError::NoObjectFiles { .. } => CompileFailureClass::Internal,
+                LinkError::InvokeFailed { .. } | LinkError::LinkerFailed { .. } => {
+                    CompileFailureClass::Environment
+                }
+            },
+        }
+    }
+
+    /// Returns the compile request or pipeline domain that reported this failure.
+    ///
+    pub fn domain(&self) -> CompileFailureDomain {
+        match self.error.as_ref() {
+            CompileError::NoInputs
+            | CompileError::MissingOutput { .. }
+            | CompileError::UnsupportedMultipleInputs { .. } => CompileFailureDomain::Invocation,
+            CompileError::LoadSource {
+                source: LoadSourceError::ParseMarkdown { .. },
+            }
+            | CompileError::ResolveScraps { .. } => CompileFailureDomain::LiterateSource,
+            CompileError::LoadSource { .. } => CompileFailureDomain::SourceLoading,
+            CompileError::LexSource { .. } => CompileFailureDomain::Lexing,
+            CompileError::ParseSource { .. } => CompileFailureDomain::Parsing,
+            CompileError::CheckSource { .. } | CompileError::MissingExecutableEntryPoint => {
+                CompileFailureDomain::SemanticAnalysis
+            }
+            CompileError::LowerSource { .. } => CompileFailureDomain::LIRLowering,
+            CompileError::MonomorphizeLIR { .. } => CompileFailureDomain::Monomorphization,
+            CompileError::GenerateLLVMTargetArtifact { .. } => {
+                CompileFailureDomain::LLVMCodeGeneration
+            }
+            CompileError::CreateTemporaryObjectDirectory { .. }
+            | CompileError::WriteTemporaryObject { .. } => CompileFailureDomain::ArtifactIO,
+            CompileError::LinkExecutable { .. } => CompileFailureDomain::Linking,
+        }
+    }
+
+    /// Returns structured source diagnostics supplied by the failing stage.
+    ///
+    /// Some failures, including invocation and environment errors, have no
+    /// source diagnostic and return an empty slice. The returned diagnostics
+    /// retain their stage-defined order and resolve through [`Self::source_manager`].
+    ///
+    pub fn diagnostics(&self) -> &[Diagnostic] {
+        match self.error.as_ref() {
+            CompileError::ResolveScraps { source, .. } => source.diagnostics(),
+            CompileError::ParseSource { source, .. } => source.diagnostics(),
+            CompileError::CheckSource { source, .. } => source.diagnostics(),
+            CompileError::LowerSource { source, .. } => source.diagnostics(),
+            CompileError::MonomorphizeLIR { source, .. } => source.diagnostics(),
+            CompileError::LexSource { .. } => &self.materialized_diagnostics,
+            CompileError::NoInputs
+            | CompileError::MissingOutput { .. }
+            | CompileError::UnsupportedMultipleInputs { .. }
+            | CompileError::MissingExecutableEntryPoint
+            | CompileError::LoadSource { .. }
+            | CompileError::GenerateLLVMTargetArtifact { .. }
+            | CompileError::CreateTemporaryObjectDirectory { .. }
+            | CompileError::WriteTemporaryObject { .. }
+            | CompileError::LinkExecutable { .. } => &[],
+        }
+    }
+
+    /// Classifies a source-backed failure without treating compiler input as user input.
+    ///
+    fn source_failure_class(
+        &self,
+        non_compiler_source_class: CompileFailureClass,
+    ) -> CompileFailureClass {
+        let unstructured_source_is_compiler_owned = self
+            .error
+            .unstructured_source_id()
+            .is_some_and(|source_id| self.compiler_owned_source_ids.contains(&source_id));
+        // A secondary label may legitimately point into the prelude while
+        // explaining a user-source error. The primary label establishes which
+        // source owns the failure itself.
+        let any_diagnostic_primary_is_compiler_owned =
+            self.diagnostics().iter().any(|diagnostic| {
+                self.compiler_owned_source_ids
+                    .contains(&diagnostic.primary().span().source_id())
+            });
+
+        if unstructured_source_is_compiler_owned || any_diagnostic_primary_is_compiler_owned {
+            CompileFailureClass::Internal
+        } else {
+            non_compiler_source_class
+        }
+    }
+}
+
+impl fmt::Display for CompileFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(formatter)
+    }
+}
+
+impl Error for CompileFailure {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.error.as_ref())
+    }
+}
+
 /// Error returned when the compile driver cannot complete the requested stage.
 #[derive(Debug)]
 pub enum CompileError {
@@ -773,6 +1058,40 @@ impl Error for CompileError {
     }
 }
 
+impl CompileError {
+    /// Finds source identity carried outside a structured diagnostic, when available.
+    ///
+    /// Structured producer errors expose their source identities through
+    /// [`CompileFailure::diagnostics`]. Lexer errors currently retain spans
+    /// directly, so this query keeps their source ownership equally visible to
+    /// failure classification without manufacturing a diagnostic in the driver.
+    fn unstructured_source_id(&self) -> Option<SourceID> {
+        match self {
+            CompileError::LexSource { source, .. } => Some(match source {
+                LexError::SpanSourceMismatch { source_id, .. }
+                | LexError::SpanOutOfBounds { source_id, .. } => *source_id,
+                LexError::SpanNotCharBoundary { span }
+                | LexError::UnterminatedStringLiteral { span }
+                | LexError::UnterminatedBlockComment { span } => span.source_id(),
+            }),
+            CompileError::NoInputs
+            | CompileError::MissingOutput { .. }
+            | CompileError::UnsupportedMultipleInputs { .. }
+            | CompileError::MissingExecutableEntryPoint
+            | CompileError::LoadSource { .. }
+            | CompileError::ResolveScraps { .. }
+            | CompileError::ParseSource { .. }
+            | CompileError::CheckSource { .. }
+            | CompileError::LowerSource { .. }
+            | CompileError::MonomorphizeLIR { .. }
+            | CompileError::GenerateLLVMTargetArtifact { .. }
+            | CompileError::CreateTemporaryObjectDirectory { .. }
+            | CompileError::WriteTemporaryObject { .. }
+            | CompileError::LinkExecutable { .. } => None,
+        }
+    }
+}
+
 impl EmitKind {
     fn name(self) -> &'static str {
         match self {
@@ -799,10 +1118,15 @@ pub fn load_plain_source_file(
 }
 
 /// Compiles explicit source-file inputs through the requested compiler stage.
+///
+/// A failed request returns its concrete driver error together with every
+/// source loaded before that error, so clients can render structured diagnostic
+/// spans through [`CompileFailure::source_manager`].
+///
 pub fn compile_source_files<I, P>(
     input_paths: I,
     emit: EmitKind,
-) -> Result<CompileResult, CompileError>
+) -> Result<CompileResult, CompileFailure>
 where
     I: IntoIterator<Item = P>,
     P: AsRef<Path>,
@@ -811,10 +1135,15 @@ where
 }
 
 /// Compiles explicit source-file inputs with the given driver options.
+///
+/// A failed request returns its concrete driver error together with every
+/// source loaded before that error, so clients can render structured diagnostic
+/// spans through [`CompileFailure::source_manager`].
+///
 pub fn compile_source_files_with_options<I, P>(
     input_paths: I,
     options: CompileOptions,
-) -> Result<CompileResult, CompileError>
+) -> Result<CompileResult, CompileFailure>
 where
     I: IntoIterator<Item = P>,
     P: AsRef<Path>,
@@ -823,44 +1152,82 @@ where
         .into_iter()
         .map(|path| path.as_ref().to_path_buf())
         .collect::<Vec<_>>();
-    let emit = options.emit();
+    let mut source_manager = SourceManager::new();
 
     if input_paths.is_empty() {
-        return Err(CompileError::NoInputs);
+        return Err(CompileFailure::new(
+            source_manager,
+            Vec::new(),
+            CompileError::NoInputs,
+        ));
     }
 
-    validate_emit_request(input_paths.len(), &options)?;
+    if let Err(error) = validate_emit_request(input_paths.len(), &options) {
+        return Err(CompileFailure::new(source_manager, Vec::new(), error));
+    }
 
-    let mut source_manager = SourceManager::new();
-    let embedded_prelude = load_embedded_prelude(&mut source_manager)?;
+    let embedded_prelude_source_id =
+        source_manager.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE);
+    let compiler_owned_source_ids = vec![embedded_prelude_source_id];
+    let compile_attempt = compile_validated_source_files(
+        input_paths,
+        options,
+        &mut source_manager,
+        embedded_prelude_source_id,
+    );
+
+    match compile_attempt {
+        Ok(result) => Ok(result),
+        Err(error) => Err(CompileFailure::new(
+            source_manager,
+            compiler_owned_source_ids,
+            error,
+        )),
+    }
+}
+
+/// Compiles a validated request while leaving source ownership at the outer boundary.
+///
+/// This routine borrows the source manager throughout the fallible pipeline. It
+/// transfers that manager into [`CompileResult`] only after every requested
+/// stage succeeds, so any early return leaves the complete source context
+/// available for [`CompileFailure`].
+fn compile_validated_source_files(
+    input_paths: Vec<PathBuf>,
+    options: CompileOptions,
+    source_manager: &mut SourceManager,
+    embedded_prelude_source_id: SourceID,
+) -> Result<CompileResult, CompileError> {
+    let emit = options.emit();
+    let embedded_prelude = prepare_embedded_prelude(source_manager, embedded_prelude_source_id)?;
     let mut inputs = Vec::with_capacity(input_paths.len());
 
     for path in input_paths {
-        let input = load_source_file_into(&path, &mut source_manager)
+        let input = load_source_file_into(&path, source_manager)
             .map_err(|source| CompileError::LoadSource { source })?;
 
         inputs.push(input);
     }
 
-    let lexed_code_blocks = lex_compile_inputs(&source_manager, &inputs)?;
+    let lexed_code_blocks = lex_compile_inputs(source_manager, &inputs)?;
     let chunked_code_blocks = chunk_lexed_code_blocks(&lexed_code_blocks);
     let resolved_scrap_graphs = resolve_compile_inputs(
-        &source_manager,
+        source_manager,
         &inputs,
         &lexed_code_blocks,
         &chunked_code_blocks,
     )?;
     let parsed_module_chunks =
-        parse_module_chunks(&source_manager, &lexed_code_blocks, &chunked_code_blocks)?;
+        parse_module_chunks(source_manager, &lexed_code_blocks, &chunked_code_blocks)?;
     let parsed_scrap_references = parse_scrap_references(
-        &source_manager,
+        source_manager,
         &inputs,
         &lexed_code_blocks,
         &resolved_scrap_graphs,
         &parsed_module_chunks,
     )?;
     let checked_programs = check_parsed_modules(
-        &source_manager,
+        source_manager,
         &embedded_prelude,
         &inputs,
         &parsed_module_chunks,
@@ -868,17 +1235,17 @@ where
     )?;
     validate_executable_entry_point(emit, &checked_programs)?;
     let lowered_programs =
-        lower_checked_programs(&source_manager, &inputs, emit, &checked_programs)?;
+        lower_checked_programs(source_manager, &inputs, emit, &checked_programs)?;
     let monomorphic_programs =
-        monomorphize_lowered_programs(&source_manager, &inputs, emit, lowered_programs.as_deref())?;
+        monomorphize_lowered_programs(source_manager, &inputs, emit, lowered_programs.as_deref())?;
     let llvm_ir = emit_llvm_ir(
-        &source_manager,
+        source_manager,
         &inputs,
         emit,
         monomorphic_programs.as_deref(),
     )?;
     let object = emit_object_code(
-        &source_manager,
+        source_manager,
         &inputs,
         emit,
         monomorphic_programs.as_deref(),
@@ -890,7 +1257,7 @@ where
         None
     };
     let compile_result = CompileResult {
-        source_manager,
+        source_manager: std::mem::take(source_manager),
         embedded_prelude,
         inputs,
         lexed_code_blocks,
@@ -910,17 +1277,16 @@ where
     Ok(compile_result)
 }
 
-/// Loads and parses the compiler-supplied prelude through ordinary front-end operations.
+/// Prepares a registered compiler-supplied prelude through ordinary front-end operations.
 ///
-/// The virtual source is inserted before user inputs so its source identity is
-/// stable within every invocation. Unlike an explicit [`CompileInput`], this
-/// dependency has exactly one whole-file code block and cannot define or
-/// reference literate scraps.
-fn load_embedded_prelude(
+/// The caller registers the virtual source before user inputs so its source
+/// identity is stable and can be recognized on failure. Unlike an explicit
+/// [`CompileInput`], this dependency has exactly one whole-file code block and
+/// cannot define or reference literate scraps.
+fn prepare_embedded_prelude(
     source_manager: &mut SourceManager,
+    source_id: SourceID,
 ) -> Result<EmbeddedPrelude, CompileError> {
-    let source_id =
-        source_manager.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE);
     let source = source_manager
         .source(source_id)
         .expect("embedded prelude source was just inserted");
@@ -2509,14 +2875,17 @@ mod tests {
 
         fs::remove_file(&path).unwrap();
 
+        assert_eq!(error.class(), CompileFailureClass::Unsupported);
+        assert_eq!(error.domain(), CompileFailureDomain::Monomorphization);
+
         let CompileError::MonomorphizeLIR {
             source_name,
             source,
-        } = error
+        } = error.error()
         else {
             panic!("unsupported runtime types should stop during monomorphization")
         };
-        assert_eq!(source_name, path.display().to_string());
+        assert_eq!(source_name, &path.display().to_string());
         let [diagnostic] = source.diagnostics() else {
             panic!("the runtime-type boundary should produce one focused diagnostic")
         };
@@ -2550,8 +2919,9 @@ mod tests {
             error.to_string(),
             "emit kind `llvm-ir` currently supports exactly one input source file, but 2 were provided"
         );
+        assert_eq!(error.class(), CompileFailureClass::Unsupported);
         assert!(matches!(
-            error,
+            error.error(),
             CompileError::UnsupportedMultipleInputs {
                 emit: EmitKind::LLVMIR,
                 input_count: 2
@@ -2598,7 +2968,7 @@ mod tests {
             "emit kind `object` currently supports exactly one input source file, but 2 were provided"
         );
         assert!(matches!(
-            error,
+            error.error(),
             CompileError::UnsupportedMultipleInputs {
                 emit: EmitKind::Object,
                 input_count: 2
@@ -2620,7 +2990,7 @@ mod tests {
             "emit kind `executable` requires an output path"
         );
         assert!(matches!(
-            error,
+            error.error(),
             CompileError::MissingOutput {
                 emit: EmitKind::Executable
             }
@@ -2649,7 +3019,7 @@ mod tests {
             "emit kind `executable` currently supports exactly one input source file, but 2 were provided"
         );
         assert!(matches!(
-            error,
+            error.error(),
             CompileError::UnsupportedMultipleInputs {
                 emit: EmitKind::Executable,
                 input_count: 2
@@ -2676,7 +3046,10 @@ mod tests {
             error.to_string(),
             "emit kind `executable` requires entry point `main() -> Int32`"
         );
-        assert!(matches!(error, CompileError::MissingExecutableEntryPoint));
+        assert!(matches!(
+            error.error(),
+            CompileError::MissingExecutableEntryPoint
+        ));
         assert!(!output_path.exists());
     }
 
@@ -2702,7 +3075,10 @@ mod tests {
             error.to_string(),
             "emit kind `executable` requires entry point `main() -> Int32`"
         );
-        assert!(matches!(error, CompileError::MissingExecutableEntryPoint));
+        assert!(matches!(
+            error.error(),
+            CompileError::MissingExecutableEntryPoint
+        ));
         assert!(!output_path.exists());
     }
 
@@ -2864,7 +3240,27 @@ mod tests {
     fn compile_requires_at_least_one_source_file() {
         let error = compile_source_files(Vec::<PathBuf>::new(), EmitKind::HIR).unwrap_err();
 
-        assert!(matches!(error, CompileError::NoInputs));
+        assert!(matches!(error.error(), CompileError::NoInputs));
+        assert_eq!(error.class(), CompileFailureClass::Invocation);
+        assert_eq!(error.domain(), CompileFailureDomain::Invocation);
+        assert!(error.diagnostics().is_empty());
+    }
+
+    #[test]
+    fn compile_failure_classifies_unreadable_source_as_environmental() {
+        let path = temporary_path("missing.lace");
+
+        let error = compile_source_files(vec![path], EmitKind::HIR).unwrap_err();
+
+        assert!(matches!(
+            error.error(),
+            CompileError::LoadSource {
+                source: LoadSourceError::ReadFailed { .. }
+            }
+        ));
+        assert_eq!(error.class(), CompileFailureClass::Environment);
+        assert_eq!(error.domain(), CompileFailureDomain::SourceLoading);
+        assert!(error.diagnostics().is_empty());
     }
 
     #[test]
@@ -2880,16 +3276,70 @@ mod tests {
 
         fs::remove_file(&path).unwrap();
 
+        assert_eq!(error.class(), CompileFailureClass::Source);
+        assert_eq!(error.domain(), CompileFailureDomain::Lexing);
+        assert_eq!(error.diagnostics().len(), 1);
+        assert_eq!(
+            error.diagnostics()[0].message(),
+            "unterminated string literal"
+        );
+
         let CompileError::LexSource {
             source_name,
             source,
-        } = error
+        } = error.error()
         else {
             panic!("compile HIR should report lexer errors")
         };
 
-        assert_eq!(source_name, path.display().to_string());
+        assert_eq!(source_name, &path.display().to_string());
         assert!(matches!(source, LexError::UnterminatedStringLiteral { .. }));
+    }
+
+    #[test]
+    fn compiler_owned_lexer_failure_is_internal() {
+        let mut source_manager = SourceManager::new();
+        let source_id = source_manager.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, "\"");
+        let span = source_manager
+            .span(source_id, BytePosition::new(0), BytePosition::new(1))
+            .unwrap();
+        let error = CompileError::LexSource {
+            source_name: EMBEDDED_PRELUDE_SOURCE_NAME.to_owned(),
+            source: LexError::UnterminatedStringLiteral { span },
+        };
+        let failure = CompileFailure::new(source_manager, vec![source_id], error);
+
+        assert_eq!(failure.class(), CompileFailureClass::Internal);
+        assert_eq!(failure.domain(), CompileFailureDomain::Lexing);
+        assert_eq!(failure.diagnostics().len(), 1);
+    }
+
+    #[test]
+    fn compiler_owned_parse_failure_is_internal() {
+        let mut source_manager = SourceManager::new();
+        let source_id = source_manager.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, "return 0\n");
+        let source = source_manager.source(source_id).unwrap();
+        let span = source
+            .span(BytePosition::new(0), source.text().end_position())
+            .unwrap();
+        let lexed_code_block = lace_lex::lex_code_block(source, span).unwrap();
+        let chunks = lace_literate::chunk_code_block(&lexed_code_block);
+        let parse_error = lace_syntax::parse_module_chunk(
+            &lexed_code_block,
+            chunks
+                .module_chunk()
+                .expect("source should be a module chunk"),
+        )
+        .unwrap_err();
+        let error = CompileError::ParseSource {
+            source_name: EMBEDDED_PRELUDE_SOURCE_NAME.to_owned(),
+            source: parse_error,
+        };
+        let failure = CompileFailure::new(source_manager, vec![source_id], error);
+
+        assert_eq!(failure.class(), CompileFailureClass::Internal);
+        assert_eq!(failure.domain(), CompileFailureDomain::Parsing);
+        assert_eq!(failure.diagnostics().len(), 1);
     }
 
     #[test]
@@ -2901,15 +3351,19 @@ mod tests {
 
         fs::remove_file(&path).unwrap();
 
+        assert_eq!(error.class(), CompileFailureClass::Source);
+        assert_eq!(error.domain(), CompileFailureDomain::Parsing);
+        assert_eq!(error.diagnostics().len(), 1);
+
         let CompileError::ParseSource {
             source_name,
             source,
-        } = error
+        } = error.error()
         else {
             panic!("compile HIR should report parse errors")
         };
 
-        assert_eq!(source_name, path.display().to_string());
+        assert_eq!(source_name, &path.display().to_string());
         assert_eq!(source.diagnostic().message(), "expected a declaration");
     }
 
@@ -2925,12 +3379,12 @@ mod tests {
         let CompileError::ResolveScraps {
             source_name,
             source,
-        } = error
+        } = error.error()
         else {
             panic!("compile HIR should report scrap resolution errors")
         };
 
-        assert_eq!(source_name, path.display().to_string());
+        assert_eq!(source_name, &path.display().to_string());
         assert_eq!(source.diagnostics().len(), 1);
         assert_eq!(
             source.diagnostics()[0].message(),
@@ -2947,17 +3401,34 @@ mod tests {
 
         fs::remove_file(&path).unwrap();
 
+        assert_eq!(error.class(), CompileFailureClass::Source);
+        assert_eq!(error.domain(), CompileFailureDomain::SemanticAnalysis);
+
         let CompileError::CheckSource {
             source_name,
             source,
-        } = error
+        } = error.error()
         else {
             panic!("compile HIR should report semantic errors")
         };
 
-        assert_eq!(source_name, path.display().to_string());
+        assert_eq!(source_name, &path.display().to_string());
         assert_eq!(source.diagnostics().len(), 1);
         assert_eq!(source.diagnostics()[0].message(), "unknown type `Number`");
+        assert!(std::ptr::eq(
+            &error.diagnostics()[0],
+            &source.diagnostics()[0]
+        ));
+
+        let diagnostic_source = error
+            .source_manager()
+            .source(error.diagnostics()[0].primary().span().source_id())
+            .expect("compile failure should retain the diagnosed source");
+        assert_eq!(diagnostic_source.name(), path.display().to_string());
+        assert_eq!(
+            diagnostic_source.text().as_str(),
+            "func main() -> Number\n{\n    return 0\n}\n"
+        );
     }
 
     #[test]
@@ -2983,15 +3454,18 @@ mod tests {
 
         fs::remove_file(&path).unwrap();
 
+        assert_eq!(error.class(), CompileFailureClass::Unsupported);
+        assert_eq!(error.domain(), CompileFailureDomain::LIRLowering);
+
         let CompileError::LowerSource {
             source_name,
             source,
-        } = error
+        } = error.error()
         else {
             panic!("LIR emit should report lowering errors")
         };
 
-        assert_eq!(source_name, path.display().to_string());
+        assert_eq!(source_name, &path.display().to_string());
         assert_eq!(source.diagnostics().len(), 1);
         assert_eq!(
             source.diagnostics()[0].message(),
@@ -3024,7 +3498,7 @@ mod tests {
 
         fs::remove_file(&path).unwrap();
 
-        let CompileError::CheckSource { source, .. } = error else {
+        let CompileError::CheckSource { source, .. } = error.error() else {
             panic!("compile HIR should reject duplicate functions across code blocks")
         };
 
@@ -3063,7 +3537,7 @@ mod tests {
             let CompileError::CheckSource {
                 source_name,
                 source,
-            } = error
+            } = error.error()
             else {
                 panic!("compile HIR should reject a non-callable same-name group")
             };
@@ -3071,7 +3545,7 @@ mod tests {
                 panic!("one cross-block pair should produce one declaration diagnostic")
             };
 
-            assert_eq!(source_name, path.display().to_string());
+            assert_eq!(source_name, &path.display().to_string());
             assert_eq!(diagnostic.message(), "duplicate declaration `Shared`");
             assert_eq!(
                 diagnostic.primary().span().start().offset(),
@@ -3141,12 +3615,12 @@ mod tests {
         let CompileError::ParseSource {
             source_name,
             source,
-        } = error
+        } = error.error()
         else {
             panic!("compile HIR should report malformed statement scrap bodies as parse errors")
         };
 
-        assert_eq!(source_name, path.display().to_string());
+        assert_eq!(source_name, &path.display().to_string());
         assert_eq!(source.diagnostic().message(), "expected a statement");
         assert_eq!(
             source.diagnostic().primary().message(),
@@ -3173,7 +3647,7 @@ mod tests {
 
         fs::remove_file(&path).unwrap();
 
-        let CompileError::ParseSource { source, .. } = error else {
+        let CompileError::ParseSource { source, .. } = error.error() else {
             panic!("the nested scrap must be parsed before the implementation capability check")
         };
         assert_eq!(source.diagnostic().message(), "expected a statement");
@@ -3256,12 +3730,12 @@ mod tests {
         let CompileError::ParseSource {
             source_name,
             source,
-        } = error
+        } = error.error()
         else {
             panic!("compile HIR should report malformed declaration scrap bodies as parse errors")
         };
 
-        assert_eq!(source_name, path.display().to_string());
+        assert_eq!(source_name, &path.display().to_string());
         assert_eq!(source.diagnostic().message(), "expected a declaration");
         assert_eq!(
             source.diagnostic().primary().message(),
@@ -3382,12 +3856,12 @@ mod tests {
         let CompileError::ParseSource {
             source_name,
             source,
-        } = error
+        } = error.error()
         else {
             panic!("compile HIR should report malformed nested statement scrap bodies")
         };
 
-        assert_eq!(source_name, path.display().to_string());
+        assert_eq!(source_name, &path.display().to_string());
         assert_eq!(source.diagnostic().message(), "expected a statement");
         assert_eq!(
             source.diagnostic().primary().message(),
@@ -3416,12 +3890,12 @@ mod tests {
         let CompileError::CheckSource {
             source_name,
             source,
-        } = error
+        } = error.error()
         else {
             panic!("compile HIR should report semantic errors in statement scrap bodies")
         };
 
-        assert_eq!(source_name, path.display().to_string());
+        assert_eq!(source_name, &path.display().to_string());
         assert_eq!(source.diagnostics().len(), 1);
         assert_eq!(source.diagnostics()[0].message(), "unknown name `answer`");
     }
@@ -3445,12 +3919,12 @@ mod tests {
         let CompileError::ResolveScraps {
             source_name,
             source,
-        } = error
+        } = error.error()
         else {
             panic!("compile HIR should resolve each input independently")
         };
 
-        assert_eq!(source_name, missing_path.display().to_string());
+        assert_eq!(source_name, &missing_path.display().to_string());
         assert_eq!(source.diagnostics().len(), 1);
         assert_eq!(
             source.diagnostics()[0].message(),

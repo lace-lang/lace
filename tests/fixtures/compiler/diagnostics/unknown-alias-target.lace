@@ -2,7 +2,6 @@
 
 alias Result = Missing
 
-// CHECK: failed to check
-// CHECK: semantic analysis failed
-// CHECK: unknown name `Missing` in alias value
+// CHECK: error: unknown name `Missing` in alias value
+// CHECK: this name is not bound in the alias scope
 // CHECK-NOT: recursive alias definition

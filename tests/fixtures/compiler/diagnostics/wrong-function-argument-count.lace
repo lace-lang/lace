@@ -10,5 +10,6 @@ func main() -> Int32
     return identity()
 }
 
-// CHECK: failed to check
-// CHECK: function `identity` expects 1 argument, but 0 were provided
+// CHECK: error: function `identity` expects 1 argument, but 0 were provided
+// CHECK: call has the wrong number of arguments
+// CHECK: function declared here

@@ -5,7 +5,6 @@ func main() -> Int32
     return missing()
 }
 
-// CHECK: failed to check
-// CHECK: semantic analysis failed
-// CHECK: unknown name `missing`
+// CHECK: error: unknown name `missing`
+// CHECK: name is not bound in this scope
 // CHECK-NOT: function calls are not supported

@@ -1,7 +1,17 @@
+//! Black-box contracts for the public `lace` process boundary.
+//!
+//! These tests keep successful artifacts separate from failure diagnostics and
+//! exercise both the terminal-oriented human format and the versioned JSON wire
+//! format. JSON assertions parse field values instead of depending on object
+//! key order, while exact source ranges and diagnostic array order remain part
+//! of the client contract.
+
 use assert_cmd::Command;
 use predicates::prelude::*;
+use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
+use std::process::Output;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn lace() -> Command {
@@ -86,13 +96,382 @@ fn invalid_diagnostic_format_is_rejected() {
             "xml",
         ])
         .assert()
-        .failure()
+        .code(2)
+        .stdout("")
         .stderr(
-            predicate::str::contains("invalid value")
+            predicate::str::starts_with("error:")
+                .and(predicate::str::contains("invalid value"))
                 .and(predicate::str::contains("xml"))
                 .and(predicate::str::contains("human"))
-                .and(predicate::str::contains("json")),
+                .and(predicate::str::contains("json"))
+                .and(predicate::str::contains("\"schema_version\"").not()),
         );
+}
+
+#[test]
+fn json_diagnostic_format_preserves_successful_hir_stdout() {
+    let path = temporary_path("lace");
+    fs::write(&path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
+
+    lace()
+        .args([
+            "compile",
+            path.to_str().unwrap(),
+            "--emit",
+            "hir",
+            "--diagnostic-format",
+            "json",
+        ])
+        .assert()
+        .code(0)
+        .stdout("module\n  function main -> Int32\n    block\n      return\n        integer 0 : Int32\n")
+        .stderr("");
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn json_parse_failure_has_a_stable_v1_envelope() {
+    let path = temporary_path("lace");
+    fs::write(&path, "return 0\n").unwrap();
+
+    let output = lace()
+        .args([
+            "compile",
+            path.to_str().unwrap(),
+            "--emit",
+            "hir",
+            "--diagnostic-format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+
+    assert_diagnostics_only_failure(&output);
+    assert_eq!(
+        parse_json_failure(&output),
+        json!({
+            "schema_version": 1,
+            "kind": "failure",
+            "failure_class": "source",
+            "domain": "parse",
+            "message": format!("failed to parse {}: expected a declaration", path.display()),
+            "diagnostics": [{
+                "severity": "error",
+                "code": null,
+                "message": "expected a declaration",
+                "primary": {
+                    "message": "this token cannot start a declaration",
+                    "source": { "name": path.display().to_string() },
+                    "range": {
+                        "start": { "byte_offset": 0, "line": 1, "byte_column": 1 },
+                        "end": { "byte_offset": 6, "line": 1, "byte_column": 7 }
+                    }
+                },
+                "secondary": [],
+                "notes": [{ "message": "while parsing a module chunk" }]
+            }]
+        })
+    );
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn json_lexer_failure_preserves_its_source_range() {
+    let path = temporary_path("lace");
+    fs::write(&path, "\"unfinished\n").unwrap();
+
+    let output = lace()
+        .args([
+            "compile",
+            path.to_str().unwrap(),
+            "--emit",
+            "hir",
+            "--diagnostic-format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+
+    assert_diagnostics_only_failure(&output);
+    let failure = parse_json_failure(&output);
+    assert_json_failure_identity(&failure, "source", "lex");
+    assert_eq!(
+        failure["diagnostics"][0]["message"],
+        "unterminated string literal"
+    );
+    assert_eq!(
+        failure["diagnostics"][0]["primary"],
+        json!({
+            "message": "this string literal is not closed",
+            "source": { "name": path.display().to_string() },
+            "range": {
+                "start": { "byte_offset": 0, "line": 1, "byte_column": 1 },
+                "end": { "byte_offset": 11, "line": 1, "byte_column": 12 }
+            }
+        })
+    );
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn json_semantic_failure_preserves_secondary_labels_and_notes() {
+    let path = temporary_path("lace");
+    fs::write(&path, "alias First = Second\nalias Second = First\n").unwrap();
+
+    let output = lace()
+        .args([
+            "compile",
+            path.to_str().unwrap(),
+            "--emit",
+            "hir",
+            "--diagnostic-format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+
+    assert_diagnostics_only_failure(&output);
+    assert_eq!(
+        parse_json_failure(&output),
+        json!({
+            "schema_version": 1,
+            "kind": "failure",
+            "failure_class": "source",
+            "domain": "semantic",
+            "message": format!(
+                "failed to check {}: semantic analysis failed: recursive alias definition",
+                path.display()
+            ),
+            "diagnostics": [{
+                "severity": "error",
+                "code": null,
+                "message": "recursive alias definition",
+                "primary": {
+                    "message": "this alias participates in its own value",
+                    "source": { "name": path.display().to_string() },
+                    "range": {
+                        "start": { "byte_offset": 6, "line": 1, "byte_column": 7 },
+                        "end": { "byte_offset": 11, "line": 1, "byte_column": 12 }
+                    }
+                },
+                "secondary": [{
+                    "message": "this alias is another member of the cycle",
+                    "source": { "name": path.display().to_string() },
+                    "range": {
+                        "start": { "byte_offset": 27, "line": 2, "byte_column": 7 },
+                        "end": { "byte_offset": 33, "line": 2, "byte_column": 13 }
+                    }
+                }],
+                "notes": [{ "message": "alias cycle: First -> Second -> First" }]
+            }]
+        })
+    );
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn json_semantic_failure_preserves_diagnostic_array_order() {
+    let path = temporary_path("lace");
+    fs::write(&path, "func main() -> Number\n{\n    return answer\n}\n").unwrap();
+
+    let output = lace()
+        .args([
+            "compile",
+            path.to_str().unwrap(),
+            "--emit",
+            "hir",
+            "--diagnostic-format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+
+    assert_diagnostics_only_failure(&output);
+    assert_eq!(
+        parse_json_failure(&output),
+        json!({
+            "schema_version": 1,
+            "kind": "failure",
+            "failure_class": "source",
+            "domain": "semantic",
+            "message": format!(
+                "failed to check {}: semantic analysis failed with 2 diagnostics",
+                path.display()
+            ),
+            "diagnostics": [{
+                "severity": "error",
+                "code": null,
+                "message": "unknown type `Number`",
+                "primary": {
+                    "message": "this name does not resolve to a type in the current scope",
+                    "source": { "name": path.display().to_string() },
+                    "range": {
+                        "start": { "byte_offset": 15, "line": 1, "byte_column": 16 },
+                        "end": { "byte_offset": 21, "line": 1, "byte_column": 22 }
+                    }
+                },
+                "secondary": [],
+                "notes": []
+            }, {
+                "severity": "error",
+                "code": null,
+                "message": "unknown name `answer`",
+                "primary": {
+                    "message": "name is not bound in this scope",
+                    "source": { "name": path.display().to_string() },
+                    "range": {
+                        "start": { "byte_offset": 35, "line": 3, "byte_column": 12 },
+                        "end": { "byte_offset": 41, "line": 3, "byte_column": 18 }
+                    }
+                },
+                "secondary": [],
+                "notes": []
+            }]
+        })
+    );
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn default_human_diagnostic_format_renders_structured_source_evidence() {
+    let path = temporary_path("lace");
+    fs::write(&path, "return 0\n").unwrap();
+
+    lace()
+        .args(["compile", path.to_str().unwrap(), "--emit", "hir"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(format!(
+            "error: expected a declaration\n  --> {}:1:1: this token cannot start a declaration\n  = note: while parsing a module chunk\n",
+            path.display()
+        ));
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn json_lowering_failure_is_an_unsupported_failure() {
+    let path = temporary_path("lace");
+    fs::write(&path, "func main() -> Int32\n{\n}\n").unwrap();
+
+    let output = lace()
+        .args([
+            "compile",
+            path.to_str().unwrap(),
+            "--emit",
+            "lir",
+            "--diagnostic-format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+
+    assert_diagnostics_only_failure(&output);
+    let failure = parse_json_failure(&output);
+    assert_json_failure_identity(&failure, "unsupported", "lowering");
+    assert_eq!(
+        failure["message"],
+        format!(
+            "failed to lower {}: lowering failed: function body did not produce an LIR terminator",
+            path.display()
+        )
+    );
+    assert_eq!(failure["diagnostics"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        failure["diagnostics"][0]["message"],
+        "function body did not produce an LIR terminator"
+    );
+    assert_eq!(
+        failure["diagnostics"][0]["primary"]["message"],
+        "expected a return terminator"
+    );
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn json_monomorphization_failure_is_an_unsupported_failure() {
+    let path = temporary_path("lace");
+    fs::write(&path, "func keep(value: Int) -> Int { return value }\n").unwrap();
+
+    let output = lace()
+        .args([
+            "compile",
+            path.to_str().unwrap(),
+            "--emit",
+            "llvm-ir",
+            "--diagnostic-format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+
+    assert_diagnostics_only_failure(&output);
+    let failure = parse_json_failure(&output);
+    assert_json_failure_identity(&failure, "unsupported", "monomorphization");
+    assert_eq!(
+        failure["message"],
+        format!(
+            "failed to monomorphize LIR for {}: monomorphization failed: monomorphic LIR currently supports only Int32 runtime values",
+            path.display()
+        )
+    );
+    assert_eq!(failure["diagnostics"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        failure["diagnostics"][0]["message"],
+        "monomorphic LIR currently supports only Int32 runtime values"
+    );
+    assert_eq!(
+        failure["diagnostics"][0]["primary"]["message"],
+        "this runtime type is outside the sealed Int32 subset"
+    );
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn json_missing_linker_failure_is_an_environment_failure() {
+    let input_path = temporary_path("lace");
+    let output_path = temporary_path("executable");
+    let missing_linker = temporary_path("missing-linker");
+    fs::write(&input_path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
+
+    let output = lace()
+        .env("LACE_LINKER", &missing_linker)
+        .args([
+            "compile",
+            input_path.to_str().unwrap(),
+            "--emit",
+            "executable",
+            "-o",
+            output_path.to_str().unwrap(),
+            "--diagnostic-format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+
+    assert_diagnostics_only_failure(&output);
+    let failure = parse_json_failure(&output);
+    assert_json_failure_identity(&failure, "environment", "link");
+    assert!(failure["message"]
+        .as_str()
+        .unwrap()
+        .contains("failed to invoke linker"));
+    assert!(failure["message"]
+        .as_str()
+        .unwrap()
+        .contains(&missing_linker.display().to_string()));
+    assert_eq!(failure["diagnostics"], json!([]));
+    assert!(!output_path.exists());
+
+    fs::remove_file(input_path).unwrap();
 }
 
 #[test]
@@ -475,11 +854,52 @@ fn compile_hir_reports_unresolved_scraps() {
         .assert()
         .failure()
         .stderr(
-            predicate::str::contains("failed to resolve scraps")
-                .and(predicate::str::contains("missing")),
+            predicate::str::contains("error: missing scrap definition `missing`")
+                .and(predicate::str::contains("this reference has no definition")),
         );
 
     fs::remove_file(path).unwrap();
+}
+
+fn assert_diagnostics_only_failure(output: &Output) {
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        output.stdout.is_empty(),
+        "failed compilation wrote to stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        !output.stderr.is_empty(),
+        "failed compilation produced no diagnostic on stderr"
+    );
+}
+
+fn parse_json_failure(output: &Output) -> Value {
+    let stderr = String::from_utf8(output.stderr.clone()).expect("JSON failure should be UTF-8");
+    assert!(
+        stderr.ends_with('\n'),
+        "JSON failure envelope must end with a newline: {stderr:?}"
+    );
+    let lines = stderr.lines().collect::<Vec<_>>();
+    assert_eq!(
+        lines.len(),
+        1,
+        "one failed invocation must emit exactly one JSON line: {stderr:?}"
+    );
+    assert!(
+        !lines[0].trim().is_empty(),
+        "JSON failure line must not be empty"
+    );
+
+    serde_json::from_str(lines[0])
+        .unwrap_or_else(|error| panic!("invalid JSON failure `{}`: {error}", lines[0]))
+}
+
+fn assert_json_failure_identity(failure: &Value, failure_class: &str, domain: &str) {
+    assert_eq!(failure["schema_version"], 1);
+    assert_eq!(failure["kind"], "failure");
+    assert_eq!(failure["failure_class"], failure_class);
+    assert_eq!(failure["domain"], domain);
 }
 
 fn temporary_path(extension: &str) -> PathBuf {

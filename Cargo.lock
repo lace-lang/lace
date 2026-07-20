@@ -498,9 +498,13 @@ version = "0.1.0"
 dependencies = [
  "assert_cmd",
  "clap",
+ "lace-diagnostics",
  "lace-driver",
+ "lace-source",
  "litcheck-filecheck",
  "predicates",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -528,6 +532,7 @@ name = "lace-driver"
 version = "0.1.0"
 dependencies = [
  "lace-codegen-llvm",
+ "lace-diagnostics",
  "lace-ir",
  "lace-lex",
  "lace-link",
@@ -555,6 +560,7 @@ dependencies = [
 name = "lace-lex"
 version = "0.1.0"
 dependencies = [
+ "lace-diagnostics",
  "lace-source",
 ]
 

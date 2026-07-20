@@ -10,6 +10,6 @@ func choose(value: Int32) -> Int32
     return 1
 }
 
-// CHECK: failed to check
-// CHECK: semantic analysis failed
-// CHECK: duplicate declaration `choose`
+// CHECK: error: duplicate declaration `choose`
+// CHECK: callable signature is already declared in this scope
+// CHECK: first declared here

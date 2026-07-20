@@ -1525,6 +1525,15 @@ impl ParseError {
         &self.diagnostic
     }
 
+    /// Returns the structured parse diagnostics as a borrowed singleton slice.
+    ///
+    /// Parsing stops at the first error. The slice-shaped view lets compiler
+    /// clients consume that error through the same interface as phases that can
+    /// report multiple diagnostics without allocating or cloning it.
+    pub fn diagnostics(&self) -> &[Diagnostic] {
+        std::slice::from_ref(self.diagnostic.as_ref())
+    }
+
     fn with_secondary_label(self, label: Label) -> Self {
         let diagnostic = *self.diagnostic;
 
@@ -3666,6 +3675,15 @@ mod tests {
             diagnostic.notes()[0].message(),
             "while parsing a module chunk"
         );
+    }
+
+    #[test]
+    fn parse_error_exposes_its_diagnostic_as_a_borrowed_singleton_slice() {
+        let error = parse_source("return 0\n").unwrap_err();
+        let diagnostics = error.diagnostics();
+
+        assert_eq!(diagnostics.len(), 1);
+        assert!(std::ptr::eq(&diagnostics[0], error.diagnostic()));
     }
 
     #[test]
