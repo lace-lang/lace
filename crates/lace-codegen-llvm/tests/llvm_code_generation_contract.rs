@@ -33,10 +33,14 @@ fn generates_textual_llvm_ir_and_host_object_for_a_linkable_main() {
 #[test]
 fn returned_parameters_are_seeded_for_textual_and_object_emission() {
     let program = monomorphic_program("func forward(value: Int32) -> Int32 { return value }\n");
+    let forward = only_function_named(&program, "forward");
     let llvm_ir = generate_llvm_ir(&program).expect("a returned parameter should generate");
     let object = generate_object(&program).expect("a returned parameter should form an object");
 
-    assert!(llvm_ir.contains("define i32 @forward(i32 %value)"));
+    assert!(llvm_ir.contains(&format!(
+        "define i32 @{}(i32 %value)",
+        forward.linkage_name()
+    )));
     assert!(llvm_ir.contains("ret i32 %value"));
     assert!(!object.is_empty());
 }

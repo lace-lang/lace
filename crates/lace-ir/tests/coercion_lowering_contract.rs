@@ -96,7 +96,7 @@ fn assert_user_defined_conversion_lowering(text: &str, conversion_extent: &str) 
     let caller = lir
         .functions()
         .iter()
-        .find(|function| function.linkage_stem() == "caller")
+        .find(|function| function_name(&lir, function) == Some("caller"))
         .expect("caller should lower as a function template");
     let [caller_parameter] = caller.parameters() else {
         panic!("caller should retain its source parameter")
@@ -132,7 +132,10 @@ fn assert_user_defined_conversion_lowering(text: &str, conversion_extent: &str) 
     let implementation = lir
         .function(conversion_reference.template())
         .expect("the selected conversion function should be program-owned");
-    assert_eq!(implementation.linkage_stem(), "convert_implicitly");
+    assert_eq!(
+        function_name(&lir, implementation),
+        Some("convert_implicitly")
+    );
     let [implementation_parameter] = implementation.parameters() else {
         panic!("the prelude conversion should retain its source parameter")
     };
@@ -153,6 +156,17 @@ fn assert_user_defined_conversion_lowering(text: &str, conversion_extent: &str) 
         panic!("the prelude conversion should name the selected kernel intrinsic")
     };
     assert_eq!(arguments, &[implementation_parameter.value()]);
+}
+
+/// Returns the source-facing name independently of backend linkage encoding.
+fn function_name<'program>(
+    program: &'program lace_ir::GenericLIRProgram,
+    function: &lace_ir::GenericLIRFunction,
+) -> Option<&'program str> {
+    program
+        .declaration(function.declaration())
+        .and_then(|declaration| program.binding(declaration.binding()))
+        .and_then(|binding| binding.name().text())
 }
 
 fn check_with_embedded_prelude(text: &str) -> lace_sema::CheckedProgram {

@@ -25,24 +25,22 @@ fn both_boolean_constants_survive_sealing_and_dump_deterministically() {
          func falsehood() -> Bool { return false }\n",
     );
 
-    assert_eq!(
-        dump_monomorphic_lir(&first),
-        concat!(
-            "function truth [linkage: truth]() -> Bool\n",
-            "  origin root\n",
-            "  block block<0>() [entry] [display: entry]\n",
-            "    %0 = boolean true : Bool\n",
-            "    return %0\n",
-            "function falsehood [linkage: falsehood]() -> Bool\n",
-            "  origin root\n",
-            "  block block<0>() [entry] [display: entry]\n",
-            "    %0 = boolean false : Bool\n",
-            "    return %0\n",
-        )
-    );
-    assert_eq!(dump_monomorphic_lir(&first), dump_monomorphic_lir(&second));
-    assert_boolean_function(function_named(&first, "truth"), true);
-    assert_boolean_function(function_named(&first, "falsehood"), false);
+    let truth = function_named(&first, "truth");
+    let falsehood = function_named(&first, "falsehood");
+    let dump = dump_monomorphic_lir(&first);
+    assert_eq!(dump, dump_monomorphic_lir(&second));
+    assert!(dump.contains(&format!(
+        "function truth [linkage: {}]() -> Bool",
+        truth.linkage_name()
+    )));
+    assert!(dump.contains("%0 = boolean true : Bool"));
+    assert!(dump.contains(&format!(
+        "function falsehood [linkage: {}]() -> Bool",
+        falsehood.linkage_name()
+    )));
+    assert!(dump.contains("%0 = boolean false : Bool"));
+    assert_boolean_function(truth, true);
+    assert_boolean_function(falsehood, false);
 }
 
 #[test]

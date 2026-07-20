@@ -389,7 +389,7 @@ fn json_diagnostic_format_preserves_successful_unit_llvm_ir_stdout() {
         .assert()
         .success()
         .stdout(
-            predicate::str::contains("define void @main.overload.0()")
+            predicate::str::contains("define void @lace_fn_")
                 .and(predicate::str::contains("ret void"))
                 .and(predicate::str::contains("zeroinitializer").not()),
         )
@@ -685,9 +685,9 @@ fn compile_llvm_ir_monomorphizes_a_reachable_generic_call() {
         .assert()
         .success()
         .stdout(
-            predicate::str::contains("define i32 @main()").and(predicate::str::contains(
-                "call i32 @identity.__lace_specialization_",
-            )),
+            predicate::str::contains("define i32 @main()")
+                .and(predicate::str::contains("call i32 @lace_fn_"))
+                .and(predicate::str::contains("_lace_specialization_")),
         )
         .stderr("");
 

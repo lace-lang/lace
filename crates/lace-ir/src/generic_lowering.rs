@@ -1006,10 +1006,6 @@ impl<'program> Lowerer<'program> {
             })
             .map(|(content, _)| *content)
             .collect::<Vec<_>>();
-        let mut counts = HashMap::<&str, usize>::new();
-        for (_, function) in &functions {
-            *counts.entry(function.name()).or_default() += 1;
-        }
         let mut ordinals = HashMap::<&str, usize>::new();
         functions
             .into_iter()
@@ -1017,10 +1013,8 @@ impl<'program> Lowerer<'program> {
                 let ordinal = ordinals.entry(function.name()).or_default();
                 let stem = if eligible_main.as_slice() == [content] {
                     "main".to_owned()
-                } else if function.name() != "main" && counts[function.name()] == 1 {
-                    function.name().to_owned()
                 } else {
-                    format!("{}.overload.{}", function.name(), *ordinal)
+                    encoded_linkage_stem(function.name(), *ordinal)
                 };
                 *ordinal += 1;
                 (content, stem)
@@ -1692,6 +1686,24 @@ impl<'program> Lowerer<'program> {
             .declarations()
             .diagnostic_span_for_binding(self.content(content).binding())
     }
+}
+
+/// Encodes one source spelling and same-spelling ordinal as an injective symbol.
+///
+/// Full UTF-8 bytes avoid hash collisions and keep arbitrary symbolic operator
+/// names out of backend-specific identifier grammars. Encoding every non-entry
+/// callable, rather than only punctuation, also prevents an ordinary source
+/// identifier from impersonating the escape chosen for an operator. The sole
+/// unmangled spelling is the separately validated hosted entry point `main`.
+fn encoded_linkage_stem(name: &str, ordinal: usize) -> String {
+    use std::fmt::Write as _;
+
+    let mut encoded = format!("lace_fn_n{}_", name.len());
+    for byte in name.as_bytes() {
+        write!(&mut encoded, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    write!(&mut encoded, "_o{ordinal}").expect("writing to a String cannot fail");
+    encoded
 }
 
 fn hir_reference(declaration: &HIRDeclaration) -> DeclRef {

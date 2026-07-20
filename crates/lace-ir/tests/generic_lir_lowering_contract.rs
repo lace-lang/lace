@@ -80,7 +80,9 @@ fn type_template_retains_its_wrapper_binder_and_symbolic_signature() {
     assert_eq!(
         lir.functions()
             .iter()
-            .filter(|candidate| candidate.linkage_stem() == "identity")
+            .filter(|candidate| {
+                declaration_name(&lir, candidate.declaration()) == Some("identity")
+            })
             .count(),
         1,
         "generic lowering must retain one template, not synthesize an instance"
@@ -315,7 +317,7 @@ fn definitionally_equal_concrete_calls_share_one_environment_and_template() {
     assert_eq!(
         lir.functions()
             .iter()
-            .filter(|candidate| candidate.linkage_stem() == "value")
+            .filter(|candidate| declaration_name(&lir, candidate.declaration()) == Some("value"))
             .count(),
         1,
         "the generic LIR must not contain a value<4> function instance"
@@ -370,7 +372,9 @@ fn generic_forwarding_uses_the_callers_rigid_term_without_duplicating_a_template
     assert_eq!(
         lir.functions()
             .iter()
-            .filter(|candidate| candidate.linkage_stem() == "identity")
+            .filter(|candidate| {
+                declaration_name(&lir, candidate.declaration()) == Some("identity")
+            })
             .count(),
         1,
         "forwarding must reference identity's template rather than clone it"

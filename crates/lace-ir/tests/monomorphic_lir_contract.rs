@@ -290,7 +290,10 @@ fn unit_values_survive_sealing_as_ordinary_typed_ssa_values() {
         3,
         "all three Unit completion forms must remain visible in the runtime dump:\n{dump}"
     );
-    assert!(dump.contains("function keep [linkage: keep](%0 value: Unit) -> Unit"));
+    assert!(dump.contains(&format!(
+        "function keep [linkage: {}](%0 value: Unit) -> Unit",
+        keep.linkage_name()
+    )));
 }
 
 #[test]

@@ -87,12 +87,12 @@ fn wildcard_binding_evaluates_a_call_once_without_publishing_an_alias() {
     let observe = lir
         .functions()
         .iter()
-        .find(|function| function.linkage_stem() == "observe")
+        .find(|function| function_name(&lir, function) == Some("observe"))
         .expect("observe should lower as a callable template");
     let main = lir
         .functions()
         .iter()
-        .find(|function| function.linkage_stem() == "main")
+        .find(|function| function_name(&lir, function) == Some("main"))
         .expect("main should lower as the entry function");
     let [block] = main.blocks() else {
         panic!("main should lower to one entry block")
@@ -123,6 +123,17 @@ fn wildcard_binding_evaluates_a_call_once_without_publishing_an_alias() {
         panic!("the straight-line discard fixture should end by returning")
     };
     assert_eq!(*returned_value, returned.result());
+}
+
+/// Returns the source-facing name independently of backend linkage encoding.
+fn function_name<'program>(
+    program: &'program lace_ir::GenericLIRProgram,
+    function: &lace_ir::GenericLIRFunction,
+) -> Option<&'program str> {
+    program
+        .declaration(function.declaration())
+        .and_then(|declaration| program.binding(declaration.binding()))
+        .and_then(|binding| binding.name().text())
 }
 
 fn parse_module(text: &str) -> ModuleSyntax {

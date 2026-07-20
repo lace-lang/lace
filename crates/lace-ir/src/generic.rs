@@ -1992,7 +1992,12 @@ impl GenericLIRFunction {
     pub fn source_span(&self) -> Option<Span> {
         self.source_span
     }
-    /// Returns a diagnostic/linkage seed, not a final backend symbol.
+    /// Returns the deterministic target-safe base of this function's native symbol.
+    ///
+    /// A closed non-generic function can use this value directly. Specialized
+    /// instances append their structural environment encoding, while the one
+    /// validated program entry point alone retains the exact stem `main`.
+    /// Source-facing diagnostics obtain the declaration spelling separately.
     pub fn linkage_stem(&self) -> &str {
         &self.linkage_stem
     }

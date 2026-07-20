@@ -43,10 +43,6 @@ use crate::{
 /// Application nodes retain the exact metadata and source occurrence selected
 /// before the later expression-elaboration phase examines operand types.
 ///
-#[allow(
-    dead_code,
-    reason = "operator-call elaboration is the consumer of the association boundary"
-)]
 #[derive(Debug)]
 pub(crate) enum AssociatedInfixExpression<'syntax> {
     /// One original postfix operand, including an independently grouped expression.
@@ -55,10 +51,6 @@ pub(crate) enum AssociatedInfixExpression<'syntax> {
     Application(Box<AssociatedInfixApplication<'syntax>>),
 }
 
-#[allow(
-    dead_code,
-    reason = "operator-call elaboration is the consumer of the association boundary"
-)]
 impl<'syntax> AssociatedInfixExpression<'syntax> {
     /// Returns the complete source extent represented by this subtree.
     ///
@@ -95,10 +87,6 @@ impl<'syntax> AssociatedInfixExpression<'syntax> {
 /// diagnostics and checked call-site data use the original spelling and token
 /// span. `span` covers both associated operands and the operator between them.
 ///
-#[allow(
-    dead_code,
-    reason = "operator-call elaboration is the consumer of the association boundary"
-)]
 #[derive(Debug)]
 pub(crate) struct AssociatedInfixApplication<'syntax> {
     span: Span,
@@ -109,10 +97,6 @@ pub(crate) struct AssociatedInfixApplication<'syntax> {
     right: AssociatedInfixExpression<'syntax>,
 }
 
-#[allow(
-    dead_code,
-    reason = "operator-call elaboration is the consumer of the association boundary"
-)]
 impl<'syntax> AssociatedInfixApplication<'syntax> {
     /// Returns the source extent from the left subtree through the right subtree.
     ///

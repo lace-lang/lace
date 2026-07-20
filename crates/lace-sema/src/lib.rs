@@ -1265,17 +1265,69 @@ impl HIRParameterReferenceExpression {
     }
 }
 
+/// Source notation retained for one checked direct call.
+///
+/// Named and operator calls select the same ordinary callable representation,
+/// but an operator occurrence additionally carries the exact metadata identity
+/// that fixed its meaning before overload resolution. Keeping those alternatives
+/// sum-typed prevents a symbolic spelling from impersonating operator meaning
+/// and gives source-facing tools one coherent diagnostic anchor.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HIRCallSite {
+    /// An ordinary direct call whose callee was written as a name.
+    Named {
+        /// Reader-facing source spelling of the selected name.
+        spelling: String,
+        /// Exact source extent of the written callee name.
+        callee_span: Span,
+    },
+    /// An infix occurrence associated through one exact operator declaration.
+    InfixOperator {
+        /// Stable metadata identity selected before overload resolution.
+        declaration: OperatorDeclarationID,
+        /// Reader-facing symbolic spelling retained for diagnostics and dumps.
+        spelling: String,
+        /// Exact source extent of this operator occurrence.
+        operator_span: Span,
+    },
+}
+
+impl HIRCallSite {
+    /// Returns the reader-facing source spelling of the callee.
+    pub fn spelling(&self) -> &str {
+        match self {
+            Self::Named { spelling, .. } | Self::InfixOperator { spelling, .. } => spelling,
+        }
+    }
+
+    /// Returns the source extent of the written name or operator occurrence.
+    pub fn source_span(&self) -> Span {
+        match self {
+            Self::Named { callee_span, .. } => *callee_span,
+            Self::InfixOperator { operator_span, .. } => *operator_span,
+        }
+    }
+
+    /// Returns the exact operator metadata identity, when operator notation was used.
+    pub fn operator_declaration(&self) -> Option<OperatorDeclarationID> {
+        match self {
+            Self::Named { .. } => None,
+            Self::InfixOperator { declaration, .. } => Some(*declaration),
+        }
+    }
+}
+
 /// HIR for a direct call after one function declaration has been selected.
 ///
-/// `callee_name` preserves reader-facing source text for dumps and diagnostics.
-/// Later compiler phases must use `callee`, which is the stable semantic link
-/// and already includes the specialization environment required by generic
-/// declaration references.
+/// `call_site` preserves reader-facing source notation for dumps and
+/// diagnostics. Later compiler phases must use `callee`, which is the stable
+/// semantic link and already includes the specialization environment required
+/// by generic declaration references. Both call-site forms lower through that
+/// exact same ordinary-call path.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRCallExpression {
     span: Span,
-    callee_name: String,
-    callee_span: Span,
+    call_site: HIRCallSite,
     callee: DeclRef,
     arguments: Vec<HIRExpression>,
     evidence_arguments: Vec<ConformanceEvidence>,
@@ -1288,14 +1340,23 @@ impl HIRCallExpression {
         self.span
     }
 
-    /// Returns the callee spelling retained for diagnostics and debug output.
-    pub fn callee_name(&self) -> &str {
-        &self.callee_name
+    /// Returns the complete source notation retained for this call.
+    pub fn call_site(&self) -> &HIRCallSite {
+        &self.call_site
     }
 
-    /// Returns the source span covered by the callee identifier.
+    /// Returns the callee spelling retained for diagnostics and debug output.
+    ///
+    /// Prefer [`Self::call_site`] when operator identity matters.
+    pub fn callee_name(&self) -> &str {
+        self.call_site.spelling()
+    }
+
+    /// Returns the source span covered by the callee name or operator token.
+    ///
+    /// Prefer [`Self::call_site`] when operator identity matters.
     pub fn callee_span(&self) -> Span {
-        self.callee_span
+        self.call_site.source_span()
     }
 
     /// Returns the selected semantic declaration reference.
@@ -6620,7 +6681,14 @@ impl<'syntax> SemanticChecker<'syntax> {
                     ));
                 };
                 return PrecheckedExpression::Deferred(DeferredExpression::OverloadSet(
-                    DeferredOverloadSet::new(name, expression.span(), candidates),
+                    DeferredOverloadSet::new(
+                        name,
+                        expression.span(),
+                        candidates
+                            .iter()
+                            .map(|candidate| candidate.declaration())
+                            .collect::<Vec<_>>(),
+                    ),
                 ));
             }
             NameLookup::NotFound => {
@@ -6825,7 +6893,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                     let callee = DeferredOverloadSet::new(
                         callee_syntax.name().text(),
                         callee_syntax.span(),
-                        candidates,
+                        candidates
+                            .iter()
+                            .map(|candidate| candidate.declaration())
+                            .collect::<Vec<_>>(),
                     );
                     return PrecheckedExpression::Deferred(DeferredExpression::Call(Box::new(
                         DeferredCall::new(
@@ -6869,7 +6940,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                         let callee = DeferredOverloadSet::new(
                             callee_syntax.name().text(),
                             callee_syntax.span(),
-                            [candidate],
+                            [candidate.declaration()],
                         );
                         return PrecheckedExpression::Deferred(DeferredExpression::Call(Box::new(
                             DeferredCall::new(
@@ -6943,7 +7014,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                                 expression,
                                 application,
                                 base,
-                                candidates,
+                                &candidates,
                                 environment,
                             );
                         }
@@ -6966,7 +7037,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                                     expression,
                                     application,
                                     base,
-                                    Box::new([candidate]),
+                                    &[candidate],
                                     environment,
                                 );
                             }
@@ -7032,8 +7103,10 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         PrecheckedExpression::Checked(HIRExpression::Call(Box::new(HIRCallExpression {
             span: expression.span(),
-            callee_name,
-            callee_span,
+            call_site: HIRCallSite::Named {
+                spelling: callee_name,
+                callee_span,
+            },
             callee,
             arguments,
             evidence_arguments: Vec::new(),
@@ -7082,7 +7155,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         call: &CallExpressionSyntax,
         application: &GenericApplicationExpressionSyntax,
         base: &IdentifierExpressionSyntax,
-        candidates: Box<[LookupCandidate]>,
+        candidates: &[LookupCandidate],
         environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
         let mut generic_arguments = Vec::with_capacity(application.arguments().len());
@@ -7123,7 +7196,14 @@ impl<'syntax> SemanticChecker<'syntax> {
             .iter()
             .map(|argument| self.precheck_expression(inference_root, argument, environment))
             .collect::<Vec<_>>();
-        let callee = DeferredOverloadSet::new(base.name().text(), application.span(), candidates);
+        let callee = DeferredOverloadSet::new(
+            base.name().text(),
+            base.span(),
+            candidates
+                .iter()
+                .map(|candidate| candidate.declaration())
+                .collect::<Vec<_>>(),
+        );
 
         PrecheckedExpression::Deferred(DeferredExpression::Call(Box::new(DeferredCall::new(
             call.span(),
@@ -7269,12 +7349,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             "the durable direct specialization fact agrees with pure preparation",
         );
 
-        Some((
-            generic_name.to_owned(),
-            application.span(),
-            specialized,
-            signature,
-        ))
+        Some((generic_name.to_owned(), base.span(), specialized, signature))
     }
 
     /// Crosses one ordinary source expression into the compile-time category.
@@ -8698,8 +8773,10 @@ mod tests {
             .reference_to_content(indexed.function_content);
         let expression = HIRExpression::Call(Box::new(HIRCallExpression {
             span: indexed.syntax.span(),
-            callee_name: indexed.syntax.name().text().to_owned(),
-            callee_span: indexed.syntax.name().span(),
+            call_site: HIRCallSite::Named {
+                spelling: indexed.syntax.name().text().to_owned(),
+                callee_span: indexed.syntax.name().span(),
+            },
             callee,
             arguments: Vec::new(),
             evidence_arguments: Vec::new(),

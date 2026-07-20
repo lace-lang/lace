@@ -116,6 +116,30 @@ fn one_source_application_carries_type_and_dependent_value_arguments_into_a_call
 }
 
 #[test]
+fn explicit_generic_calls_retain_only_the_written_name_as_the_callee_span() {
+    for declarations in [
+        "func choose<T>(value: T) -> T { return value }\n",
+        "func choose<T>(value: T) -> T { return value }\n\
+         func choose<T>(value: Int) -> Int { return value }\n",
+    ] {
+        let text = format!(
+            "{declarations}func main(value: Int32) -> Int32 {{\n\
+                 return choose<Int32>(value)\n\
+             }}\n"
+        );
+        let checked = check(&text);
+        let call = returned_call(function_named(&checked, "main"));
+        let call_name_start = text
+            .rfind("choose<Int32>")
+            .expect("the fixture should contain its explicit call");
+
+        assert_eq!(call.callee_name(), "choose");
+        assert_eq!(call.callee_span().start().offset(), call_name_start);
+        assert_eq!(call.callee_span().len(), "choose".len());
+    }
+}
+
+#[test]
 fn rigid_type_argument_specializes_a_call_without_losing_parametric_types() {
     let checked = check(
         "func identity<T>(value: T) -> T { return value }\n\

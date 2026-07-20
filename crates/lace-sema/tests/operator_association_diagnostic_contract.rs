@@ -2,8 +2,8 @@
 //!
 //! Operator metadata decides a flat sequence's tree before ordinary overload
 //! resolution begins. These contracts distinguish errors owned by that
-//! association step from valid trees that reach the deliberately unimplemented
-//! operator-call elaboration boundary. In particular, an absent declaration,
+//! association step from valid trees that reach ordinary operator-call
+//! overload resolution. In particular, an absent declaration,
 //! non-associative chain, or necessary incomparable comparison must be
 //! diagnosed at the exact operator occurrences, while independent reductions
 //! and explicit grouping must not acquire an association error.
@@ -115,7 +115,7 @@ fn cyclic_metadata_remains_the_only_error_when_its_spelling_is_used() {
 }
 
 #[test]
-fn incomparable_independent_high_sides_reach_operator_call_elaboration() {
+fn incomparable_independent_high_sides_reach_operator_overload_resolution() {
     let text = "precedence A { higher_than: B }\n\
                 precedence B {}\n\
                 precedence C { higher_than: B }\n\
@@ -126,7 +126,7 @@ fn incomparable_independent_high_sides_reach_operator_call_elaboration() {
                     return a ^^ b %% c &&& d\n\
                 }\n";
 
-    assert_only_operator_call_staging_diagnostic(text);
+    assert_only_operator_overload_diagnostic(text);
 }
 
 #[test]
@@ -142,12 +142,12 @@ fn either_explicit_parenthesization_avoids_an_incomparable_comparison() {
              }}\n"
         );
 
-        assert_only_operator_call_staging_diagnostic(&text);
+        assert_only_operator_overload_diagnostic(&text);
     }
 }
 
 #[test]
-fn transitive_and_same_group_associations_reach_operator_call_elaboration() {
+fn transitive_and_same_group_associations_reach_operator_overload_resolution() {
     let transitive = "precedence High { higher_than: Middle }\n\
                       precedence Middle { higher_than: Low }\n\
                       precedence Low {}\n\
@@ -156,7 +156,7 @@ fn transitive_and_same_group_associations_reach_operator_call_elaboration() {
                       func transitive(a: Int32, b: Int32, c: Int32) -> Int32 {\n\
                           return a %% b ^^ c\n\
                       }\n";
-    assert_only_operator_call_staging_diagnostic(transitive);
+    assert_only_operator_overload_diagnostic(transitive);
 
     for associativity in ["left", "right"] {
         let text = format!(
@@ -168,7 +168,7 @@ fn transitive_and_same_group_associations_reach_operator_call_elaboration() {
              }}\n"
         );
 
-        assert_only_operator_call_staging_diagnostic(&text);
+        assert_only_operator_overload_diagnostic(&text);
     }
 }
 
@@ -201,21 +201,19 @@ fn assert_relation_diagnostic(
     assert_source_extent(left_occurrence.span(), left_start, left_operator);
 }
 
-/// Proves that a valid association reached the next intentionally absent phase.
+/// Proves that a valid association reached ordinary overload resolution.
 ///
-/// Each fixture omits operator functions on purpose. later implementation stops after
-/// constructing an identity-bearing tree, so all valid trees share one staging
-/// diagnostic rather than attempting overload selection or producing an
-/// association error.
-fn assert_only_operator_call_staging_diagnostic(text: &str) {
+/// Each fixture omits operator functions on purpose. A valid identity-bearing
+/// tree therefore produces one no-applicable-overload diagnostic for its root
+/// call rather than an association error or an implementation staging error.
+fn assert_only_operator_overload_diagnostic(text: &str) {
     let error = check_error(text);
-    assert_eq!(
-        error
-            .diagnostics()
-            .iter()
-            .map(|diagnostic| diagnostic.message())
-            .collect::<Vec<_>>(),
-        ["operator-call elaboration is not implemented yet"]
+    let [diagnostic] = error.diagnostics() else {
+        panic!("a valid tree without functions should produce one overload diagnostic")
+    };
+    assert!(
+        diagnostic.message().starts_with("no overload of `"),
+        "a valid tree must reach ordinary overload resolution: {diagnostic:?}"
     );
 }
 

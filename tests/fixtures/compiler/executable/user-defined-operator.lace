@@ -1,0 +1,20 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --emit executable -o %{artifact}
+// RUN: exit 73 -- %{artifact}
+
+// The unfamiliar spelling and deliberately asymmetric implementation make
+// this a proof of declaration-backed dispatch, not hidden arithmetic. The
+// operator must lower through its ordinary Lace function and preserve the
+// written left-to-right operand order all the way to native execution.
+precedence Selection { associativity: left }
+infix operator %% : Selection
+
+infix func %%(left: Int32, right: Int32) -> Int32
+{
+    return right
+}
+
+func main() -> Int32
+{
+    return 19 %% 73
+}

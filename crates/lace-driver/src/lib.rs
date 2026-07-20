@@ -2643,8 +2643,12 @@ mod tests {
 
         assert_eq!(first_binding.name().text(), Some("first"));
         assert_eq!(second_binding.name().text(), Some("second"));
-        assert_eq!(first_function.linkage_stem(), "first");
-        assert_eq!(second_function.linkage_stem(), "second");
+        assert!(first_function.linkage_stem().starts_with("lace_fn_"));
+        assert!(second_function.linkage_stem().starts_with("lace_fn_"));
+        assert_ne!(
+            first_function.linkage_stem(),
+            second_function.linkage_stem()
+        );
         assert!(second_program.function(first_function.id()).is_none());
         assert!(first_program.function(second_function.id()).is_none());
         assert_eq!(
@@ -2693,7 +2697,8 @@ mod tests {
             .llvm_ir()
             .expect("LLVM IR emit should produce textual output");
 
-        assert!(llvm_ir.contains("define i32 @ignored(i32 %value)"));
+        assert!(llvm_ir.contains("define i32 @lace_fn_"));
+        assert!(llvm_ir.contains("(i32 %value)"));
         assert!(llvm_ir.contains("ret i32 0"));
     }
 
@@ -2715,8 +2720,9 @@ mod tests {
             .llvm_ir()
             .expect("LLVM IR emit should produce specialized textual output");
         assert!(llvm_ir.contains("define i32 @main()"));
-        assert!(llvm_ir.contains("define i32 @identity.__lace_specialization_"));
-        assert!(llvm_ir.contains("call i32 @identity.__lace_specialization_"));
+        assert!(llvm_ir.contains("define i32 @lace_fn_"));
+        assert!(llvm_ir.contains("call i32 @lace_fn_"));
+        assert!(llvm_ir.contains("_lace_specialization_"));
     }
 
     #[test]
@@ -3489,7 +3495,7 @@ mod tests {
         let llvm_ir = compiled
             .llvm_ir()
             .expect("LLVM IR emit should retain the lowered Unit program");
-        assert!(llvm_ir.contains("define void @main.overload.0()"));
+        assert!(llvm_ir.contains("define void @lace_fn_"));
         assert!(llvm_ir.contains("ret void"));
         assert!(!llvm_ir.contains("zeroinitializer"));
     }

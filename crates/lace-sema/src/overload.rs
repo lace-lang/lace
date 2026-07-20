@@ -53,23 +53,29 @@ use super::{
     },
     CallableSignature, CheckedTypeTerm, ConformanceEvidence, ConformanceResolutionError,
     ConformanceVisibilityContext, DeclContent, DeclContentKind, DeclOrigin, DeclRef,
-    GenericConformanceRequirement, GenericSignature, HIRCallExpression, HIRErrorExpression,
-    HIRExpression, LookupCandidate, ProtocolConstructorID, SemanticChecker, SynthesizedDeclRole,
-    TypeConvertibilityWitness,
+    GenericConformanceRequirement, GenericSignature, HIRCallExpression, HIRCallSite,
+    HIRErrorExpression, HIRExpression, OperatorCallableRole, OperatorDeclarationID,
+    ProtocolConstructorID, SemanticChecker, SynthesizedDeclRole, TypeConvertibilityWitness,
 };
 
-/// A same-named declaration set preserved until contextual checking selects it.
+/// A reader-facing callable inventory preserved until contextual selection.
+///
+/// Ordinary calls populate the inventory from validated nearest-scope lookup;
+/// operator calls populate it from exact metadata identity across providers.
+/// Both retain one diagnostic spelling and source anchor, but candidate
+/// selection consumes only stable declaration references.
 pub(super) struct DeferredOverloadSet {
     name: String,
     span: Span,
-    candidates: Box<[LookupCandidate]>,
+    candidates: Box<[DeclRef]>,
 }
 
 impl DeferredOverloadSet {
+    /// Creates one immutable candidate inventory at a source use.
     pub(super) fn new(
         name: impl Into<String>,
         span: Span,
-        candidates: impl Into<Box<[LookupCandidate]>>,
+        candidates: impl Into<Box<[DeclRef]>>,
     ) -> Self {
         Self {
             name: name.into(),
@@ -78,16 +84,92 @@ impl DeferredOverloadSet {
         }
     }
 
+    /// Returns the source spelling used in overload diagnostics.
     pub(super) fn name(&self) -> &str {
         &self.name
     }
 
+    /// Returns the written callee or operator anchor.
     pub(super) fn span(&self) -> Span {
         self.span
     }
 
-    fn candidates(&self) -> &[LookupCandidate] {
+    fn candidates(&self) -> &[DeclRef] {
         &self.candidates
+    }
+}
+
+/// Source notation that produced one deferred positional call.
+///
+/// The operator alternative deliberately has no written argument labels. Its
+/// left and right positions implicitly satisfy the two callable slots and add
+/// no label viability or ranking evidence. The named alternative can later
+/// attach written-label matching without changing operator meaning.
+enum DeferredCallSite {
+    Named,
+    InfixOperator(OperatorDeclarationID),
+}
+
+impl DeferredCallSite {
+    /// Converts deferred notation into public HIR provenance after selection.
+    fn materialize(self, callee: &DeferredOverloadSet) -> HIRCallSite {
+        match self {
+            Self::Named => HIRCallSite::Named {
+                spelling: callee.name.clone(),
+                callee_span: callee.span,
+            },
+            Self::InfixOperator(declaration) => HIRCallSite::InfixOperator {
+                declaration,
+                spelling: callee.name.clone(),
+                operator_span: callee.span,
+            },
+        }
+    }
+}
+
+/// Complete source identity of one already-associated infix occurrence.
+#[derive(Clone, Copy)]
+pub(super) struct InfixOperatorCallSource<'source> {
+    application_span: Span,
+    operator: OperatorDeclarationID,
+    spelling: &'source str,
+    operator_span: Span,
+}
+
+impl<'source> InfixOperatorCallSource<'source> {
+    /// Captures an associated application's complete semantic and source identity.
+    pub(super) fn new(
+        application_span: Span,
+        operator: OperatorDeclarationID,
+        spelling: &'source str,
+        operator_span: Span,
+    ) -> Self {
+        Self {
+            application_span,
+            operator,
+            spelling,
+            operator_span,
+        }
+    }
+}
+
+/// Lexical semantic context shared by every candidate at one operator use.
+#[derive(Clone, Copy)]
+pub(super) struct OperatorCallEnvironment<'context> {
+    visibility: ConformanceVisibilityContext,
+    available_requirements: &'context [GenericConformanceRequirement],
+}
+
+impl<'context> OperatorCallEnvironment<'context> {
+    /// Captures the lexical visibility and abstract evidence available at a call.
+    pub(super) fn new(
+        visibility: ConformanceVisibilityContext,
+        available_requirements: &'context [GenericConformanceRequirement],
+    ) -> Self {
+        Self {
+            visibility,
+            available_requirements,
+        }
     }
 }
 
@@ -95,6 +177,7 @@ impl DeferredOverloadSet {
 pub(super) struct DeferredCall {
     span: Span,
     callee: DeferredOverloadSet,
+    call_site: DeferredCallSite,
     explicit_generic_arguments: Option<DeferredExplicitGenericArguments>,
     arguments: Box<[PrecheckedExpression]>,
     visibility: ConformanceVisibilityContext,
@@ -113,7 +196,28 @@ impl DeferredCall {
         Self {
             span,
             callee,
+            call_site: DeferredCallSite::Named,
             explicit_generic_arguments,
+            arguments: arguments.into(),
+            visibility,
+            available_requirements: available_requirements.into(),
+        }
+    }
+
+    /// Creates a two-operand call whose labels are implicit in operator position.
+    pub(super) fn infix_operator(
+        span: Span,
+        operator: OperatorDeclarationID,
+        callee: DeferredOverloadSet,
+        arguments: impl Into<Box<[PrecheckedExpression]>>,
+        visibility: ConformanceVisibilityContext,
+        available_requirements: impl Into<Box<[GenericConformanceRequirement]>>,
+    ) -> Self {
+        Self {
+            span,
+            callee,
+            call_site: DeferredCallSite::InfixOperator(operator),
+            explicit_generic_arguments: None,
             arguments: arguments.into(),
             visibility,
             available_requirements: available_requirements.into(),
@@ -557,6 +661,168 @@ enum CandidateRejectionReason {
 }
 
 impl<'syntax> SemanticChecker<'syntax> {
+    /// Prechecks one associated infix application as an ordinary positional call.
+    ///
+    /// The sealed metadata inventory supplies exact declarations rather than a
+    /// spelling-based lookup. Bodyless interface requirements describe
+    /// contracts, not executable candidates, while top-level and
+    /// implementation-member functions enter the same ordinary overload
+    /// selector. A unique non-generic outer function uses the existing direct
+    /// path only when one operand is itself a deferred call; contextual checking
+    /// then lets that child consume the outer parameter type. Leaf applications
+    /// remain transactional so even one inapplicable operator implementation
+    /// receives the ordinary no-applicable-overload diagnostic.
+    pub(super) fn precheck_infix_operator_call(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        source: InfixOperatorCallSource<'_>,
+        arguments: Vec<PrecheckedExpression>,
+        environment: OperatorCallEnvironment<'_>,
+    ) -> PrecheckedExpression {
+        let candidates = self
+            .operator_metadata
+            .as_ref()
+            .expect("operator-call checking requires sealed metadata")
+            .callables(source.operator)
+            .expect("association supplies a same-program operator identity")
+            .iter()
+            .filter(|callable| callable.role() != OperatorCallableRole::InterfaceRequirement)
+            .map(|callable| callable.exposed_declaration())
+            .collect::<Vec<_>>();
+        let Some(candidates) = self.validated_operator_candidates(inference_root, candidates)
+        else {
+            return PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
+                source.application_span,
+                self.types.error(),
+            )));
+        };
+
+        let must_contextualize_nested_call = arguments.iter().any(|argument| {
+            matches!(
+                argument,
+                PrecheckedExpression::Deferred(super::elaboration::DeferredExpression::Call(_))
+            )
+        });
+        if must_contextualize_nested_call {
+            let [declaration] = candidates.as_slice() else {
+                return self.deferred_infix_operator_call(
+                    source,
+                    candidates,
+                    arguments,
+                    environment,
+                );
+            };
+            if let CandidateShape::Ordinary {
+                declaration,
+                signature,
+            } = self.overload_candidate_shape(inference_root, *declaration)
+            {
+                assert_eq!(
+                    arguments.len(),
+                    signature.parameter_types().len(),
+                    "sealed infix functions have exactly two operand slots",
+                );
+                let arguments = arguments
+                    .into_iter()
+                    .zip(signature.parameter_types().iter().copied())
+                    .map(|(argument, parameter_type)| {
+                        self.coerce_expression(
+                            inference_root,
+                            argument,
+                            parameter_type,
+                            environment.visibility,
+                        )
+                        .into_subexpression(self, inference_root)
+                    })
+                    .collect::<Vec<_>>();
+                if arguments.iter().any(HIRExpression::contains_error) {
+                    return PrecheckedExpression::Checked(HIRExpression::Error(
+                        HIRErrorExpression::new(source.application_span, self.types.error()),
+                    ));
+                }
+                return PrecheckedExpression::Checked(HIRExpression::Call(Box::new(
+                    HIRCallExpression {
+                        span: source.application_span,
+                        call_site: HIRCallSite::InfixOperator {
+                            declaration: source.operator,
+                            spelling: source.spelling.to_owned(),
+                            operator_span: source.operator_span,
+                        },
+                        callee: declaration,
+                        arguments,
+                        evidence_arguments: Vec::new(),
+                        checked_type: signature.return_type(),
+                    },
+                )));
+            }
+        }
+
+        self.deferred_infix_operator_call(source, candidates, arguments, environment)
+    }
+
+    /// Suppresses call-site cascades from invalid callable namespaces.
+    ///
+    /// Operator metadata intentionally combines functions from multiple
+    /// provider and implementation scopes, unlike a nearest-scope name bucket.
+    /// Each contributing namespace nevertheless owns ordinary redeclaration
+    /// validation. An invalid group has already diagnosed its declarations and
+    /// must not acquire a second ambiguity or no-applicable error at this use.
+    fn validated_operator_candidates(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        candidates: Vec<DeclRef>,
+    ) -> Option<Vec<DeclRef>> {
+        let mut scopes = Vec::new();
+        for declaration in &candidates {
+            let binding = self
+                .declarations
+                .binding_for_reference(*declaration)
+                .expect("sealed operator callables resolve to declarations");
+            if !scopes.contains(&binding.containing_scope()) {
+                scopes.push(binding.containing_scope());
+            }
+        }
+        for scope in scopes {
+            if self
+                .active_redeclaration_validations
+                .iter()
+                .any(|active| active.scope == scope)
+            {
+                return None;
+            }
+            let validation = self.query_redeclaration_validation(Some(inference_root), scope);
+            if candidates
+                .iter()
+                .any(|candidate| validation.is_duplicate(candidate.content()))
+            {
+                return None;
+            }
+        }
+
+        Some(candidates)
+    }
+
+    /// Preserves an operator application for ordinary transactional selection.
+    fn deferred_infix_operator_call(
+        &self,
+        source: InfixOperatorCallSource<'_>,
+        candidates: Vec<DeclRef>,
+        arguments: Vec<PrecheckedExpression>,
+        environment: OperatorCallEnvironment<'_>,
+    ) -> PrecheckedExpression {
+        let callee = DeferredOverloadSet::new(source.spelling, source.operator_span, candidates);
+        PrecheckedExpression::Deferred(super::elaboration::DeferredExpression::Call(Box::new(
+            DeferredCall::infix_operator(
+                source.application_span,
+                source.operator,
+                callee,
+                arguments,
+                environment.visibility,
+                environment.available_requirements.to_vec(),
+            ),
+        )))
+    }
+
     /// Forces one deferred call using every conversion site currently known.
     ///
     /// Synthesis supplies no result site. Coercion supplies the required result
@@ -571,6 +837,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let DeferredCall {
             span,
             callee,
+            call_site,
             explicit_generic_arguments,
             arguments,
             visibility,
@@ -742,15 +1009,21 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
         };
 
-        self.materialize_selected_candidate(inference_root, span, callee, arguments, *selected)
+        self.materialize_selected_candidate(
+            inference_root,
+            span,
+            callee,
+            call_site,
+            arguments,
+            *selected,
+        )
     }
 
     fn overload_candidate_shape(
         &mut self,
         inference_root: &ActiveInferenceRoot,
-        candidate: LookupCandidate,
+        declaration: DeclRef,
     ) -> CandidateShape {
-        let declaration = candidate.declaration();
         let content = self
             .declarations
             .content(declaration.content())
@@ -1753,6 +2026,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         inference_root: &ActiveInferenceRoot,
         span: Span,
         callee: DeferredOverloadSet,
+        call_site: DeferredCallSite,
         arguments: Box<[PrecheckedExpression]>,
         mut selected: PreparedCandidate,
     ) -> HIRExpression {
@@ -1834,8 +2108,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         let call = HIRExpression::Call(Box::new(HIRCallExpression {
             span,
-            callee_name: callee.name,
-            callee_span: callee.span,
+            call_site: call_site.materialize(&callee),
             callee: selected_declaration,
             arguments,
             evidence_arguments,

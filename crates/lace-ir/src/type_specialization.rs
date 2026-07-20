@@ -861,7 +861,7 @@ fn specialization_linkage_name(
         active_witnesses: HashSet::new(),
     };
     format!(
-        "{}.__lace_specialization_{}",
+        "{}_lace_specialization_{}",
         function.linkage_stem(),
         encoder.environment(instance.key().environment())
     )

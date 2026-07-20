@@ -36,7 +36,9 @@ use super::{
         PreparedDirectImplicitConversion,
     },
     operator_association::{associate_infix_operator_sequence, AssociatedInfixExpression},
-    overload::{DeferredCall, DeferredOverloadSet},
+    overload::{
+        DeferredCall, DeferredOverloadSet, InfixOperatorCallSource, OperatorCallEnvironment,
+    },
     solver::{
         ActiveInferenceRoot, CandidateTypeConvertibility, GroundCandidateInferenceWorld,
         InferenceDraftOwner, InferenceOrigin, InferenceTerm, RelationEnforcement,
@@ -434,7 +436,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 )
             }
             ExpressionSyntax::InfixOperatorSequence(sequence) => {
-                self.precheck_infix_operator_sequence(inference_root, sequence)
+                self.precheck_infix_operator_sequence(inference_root, sequence, environment)
             }
         }
     }
@@ -450,6 +452,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         &mut self,
         inference_root: &ActiveInferenceRoot,
         sequence: &InfixOperatorSequenceExpressionSyntax,
+        environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
         let Some(metadata) = self.operator_metadata.as_ref() else {
             return PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
@@ -461,7 +464,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             associate_infix_operator_sequence(metadata, metadata.program_closure(), sequence);
         match association {
             Ok(associated) => {
-                self.diagnose_unimplemented_associated_infix_elaboration(inference_root, associated)
+                self.precheck_associated_infix_expression(inference_root, &associated, environment)
             }
             Err(failure) => {
                 for diagnostic in failure.into_diagnostics() {
@@ -475,35 +478,53 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
     }
 
-    /// Diagnoses the unsupported call-elaboration phase after association.
+    /// Recursively turns a fixed association tree into ordinary positional calls.
     ///
-    /// The complete associated tree reaches this boundary before any operand
-    /// is checked. Current recovery emits one capability diagnostic and
-    /// returns error-typed HIR without inspecting those operands. A later
-    /// call-elaboration implementation must consume the exact identities and
-    /// structure supplied here; type or overload evidence cannot reassociate
-    /// the source sequence.
-    fn diagnose_unimplemented_associated_infix_elaboration(
+    /// Every application consumes the exact identity and occurrence retained
+    /// by association. Operand prechecking happens only after the tree exists,
+    /// so overload applicability and expected types cannot choose an alternate
+    /// grouping. Parenthesized operands recurse through ordinary expression
+    /// prechecking and therefore retain their independently associated interior.
+    fn precheck_associated_infix_expression(
         &mut self,
         inference_root: &ActiveInferenceRoot,
-        associated: AssociatedInfixExpression<'_>,
+        associated: &AssociatedInfixExpression<'_>,
+        environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
-        let span = associated.span();
-        self.emit_inference_diagnostic(
+        let Some(application) = associated.application() else {
+            return self.precheck_expression(
+                inference_root,
+                associated
+                    .operand_syntax()
+                    .expect("every non-application association node is a source operand"),
+                environment,
+            );
+        };
+        let left = self.precheck_associated_infix_expression(
             inference_root,
-            Diagnostic::new(
-                Severity::Error,
-                "operator-call elaboration is not implemented yet",
-                Label::new(
-                    span,
-                    "operator precedence is resolved, but the associated calls are not checked yet",
-                ),
-            ),
+            application.left(),
+            environment,
         );
-        PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
-            span,
-            self.types.error(),
-        )))
+        let right = self.precheck_associated_infix_expression(
+            inference_root,
+            application.right(),
+            environment,
+        );
+
+        self.precheck_infix_operator_call(
+            inference_root,
+            InfixOperatorCallSource::new(
+                application.span(),
+                application.operator(),
+                application.operator_spelling(),
+                application.operator_span(),
+            ),
+            vec![left, right],
+            OperatorCallEnvironment::new(
+                ConformanceVisibilityContext::new(environment.body_scope),
+                environment.generic_requirements,
+            ),
+        )
     }
 
     /// Completes a prechecked expression using a required destination type.
