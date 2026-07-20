@@ -4,7 +4,9 @@
 //! Bool conversion and summarized which alternatives can continue. Generic
 //! lowering consumes those facts to build function-owned CFGs: it evaluates
 //! each condition once, preserves branch-local work in its arm, and creates a
-//! zero-parameter join only when checked flow has a normal continuation.
+//! join only when checked flow has a normal continuation. Mutable outer locals
+//! whose exact SSA versions differ across continuing predecessors become typed
+//! join parameters; equal and branch-local versions contribute no edge traffic.
 //!
 //! These contracts deliberately inspect stable block/value identities and
 //! typed edges rather than treating display names as control-flow identity.
@@ -120,6 +122,192 @@ fn continuing_and_absent_else_conditionals_preserve_outer_values_without_join_pa
     assert_single_unit_then_branch(when_true, join);
     assert!(join.parameters().is_empty());
     assert_return(join, outer.value());
+}
+
+#[test]
+fn a_missing_else_merges_the_written_update_with_the_implicit_old_value_path() {
+    let program = lower(
+        "func select(condition: Bool, initial: Int32, replacement: Int32) -> Int32 {\n\
+             var current = initial\n\
+             if condition { current = replacement }\n\
+             return current\n\
+         }\n",
+    );
+    let select = function_named(&program, "select");
+    let [condition, initial, replacement] = select.parameters() else {
+        panic!("select should retain its three source parameters");
+    };
+    let [entry, when_true, join] = select.blocks() else {
+        panic!("a one-arm update should form one arm and one continuation");
+    };
+    let (lowered_condition, true_destination, false_destination) = conditional_destinations(entry);
+    assert_eq!(lowered_condition, condition.value());
+    assert_destination(true_destination, when_true, &[]);
+    assert_destination(false_destination, join, &[initial.value()]);
+
+    let [merged] = join.parameters() else {
+        panic!("the changed current value should become one join parameter");
+    };
+    let GenericLIRTerminatorKind::Branch(true_join) = when_true.terminator().kind() else {
+        panic!("the continuing written arm should branch to the join");
+    };
+    assert_destination(true_join, join, &[replacement.value()]);
+    assert_eq!(merged.type_(), select.return_type());
+    assert_return(join, merged.value());
+}
+
+#[test]
+fn merge_parameters_follow_local_identity_and_ignore_equal_or_branch_local_versions() {
+    let program = lower(
+        "func merge_many(\n\
+             condition: Bool,\n\
+             initial_first: Int32, true_first: Int32, false_first: Int32,\n\
+             initial_second: Int32, true_second: Int32, false_second: Int32,\n\
+             shared: Int32\n\
+         ) -> Int32 {\n\
+             var first = initial_first\n\
+             var second = initial_second\n\
+             var equal = initial_first\n\
+             if condition {\n\
+                 var branch_only = false_first\n\
+                 branch_only = true_first\n\
+                 first = initial_first\n\
+                 first = true_first\n\
+                 second = true_second\n\
+                 equal = shared\n\
+             } else {\n\
+                 first = false_first\n\
+                 second = false_second\n\
+                 equal = shared\n\
+             }\n\
+             let _ = first\n\
+             let _ = equal\n\
+             return second\n\
+         }\n",
+    );
+    let function = function_named(&program, "merge_many");
+    let [_, _, true_first, false_first, _, true_second, false_second, _] = function.parameters()
+    else {
+        panic!("merge_many should retain its source parameter order");
+    };
+    let when_true = block_named(function, "conditional.0.arm.0");
+    let when_false = block_named(function, "conditional.0.else");
+    let join = block_named(function, "conditional.0.join");
+    let [merged_first, merged_second] = join.parameters() else {
+        panic!("only the two differing outer locals should become join parameters");
+    };
+
+    assert_eq!(merged_first.type_(), function.return_type());
+    assert_eq!(merged_second.type_(), function.return_type());
+    assert_destination(
+        branch_destination(when_true),
+        join,
+        &[true_first.value(), true_second.value()],
+    );
+    assert_destination(
+        branch_destination(when_false),
+        join,
+        &[false_first.value(), false_second.value()],
+    );
+    assert!(
+        join.instructions().is_empty(),
+        "discarding equal and first versions should reuse SSA values"
+    );
+    assert_return(join, merged_second.value());
+}
+
+#[test]
+fn terminating_and_equal_predecessors_need_no_redundant_merge_parameters() {
+    let program = lower(
+        "func sole_continuation(condition: Bool, initial: Int32, returned: Int32, continuing: Int32) -> Int32 {\n\
+             var current = initial\n\
+             if condition {\n\
+                 current = returned\n\
+                 return current\n\
+             }\n\
+             else { current = continuing }\n\
+             return current\n\
+         }\n\
+         func equal_versions(condition: Bool, initial: Int32, shared: Int32) -> Int32 {\n\
+             var current = initial\n\
+             if condition { current = shared } else { current = shared }\n\
+             return current\n\
+         }\n",
+    );
+
+    let sole = function_named(&program, "sole_continuation");
+    let [_, _, returned, continuing] = sole.parameters() else {
+        panic!("sole_continuation should retain its source parameters");
+    };
+    let true_arm = block_named(sole, "conditional.0.arm.0");
+    let false_arm = block_named(sole, "conditional.0.else");
+    let join = block_named(sole, "conditional.0.join");
+    assert_return(true_arm, returned.value());
+    assert!(join.parameters().is_empty());
+    assert_destination(branch_destination(false_arm), join, &[]);
+    assert_return(join, continuing.value());
+
+    let equal = function_named(&program, "equal_versions");
+    let [_, _, shared] = equal.parameters() else {
+        panic!("equal_versions should retain its source parameters");
+    };
+    let true_arm = block_named(equal, "conditional.0.arm.0");
+    let false_arm = block_named(equal, "conditional.0.else");
+    let join = block_named(equal, "conditional.0.join");
+    assert!(join.parameters().is_empty());
+    assert_destination(branch_destination(true_arm), join, &[]);
+    assert_destination(branch_destination(false_arm), join, &[]);
+    assert_return(join, shared.value());
+}
+
+#[test]
+fn nested_generic_updates_feed_inner_and_outer_join_versions() {
+    let program = lower(
+        "func nested<T>(\n\
+             outer: Bool, inner: Bool, initial: T, first: T, second: T, fallback: T\n\
+         ) -> T {\n\
+             var current = initial\n\
+             if outer {\n\
+                 if inner { current = first } else { current = second }\n\
+             } else { current = fallback }\n\
+             return current\n\
+         }\n",
+    );
+    let nested = function_named(&program, "nested");
+    let [_, _, _, first, second, fallback] = nested.parameters() else {
+        panic!("nested<T> should retain its source parameters");
+    };
+    let inner_true = block_named(nested, "conditional.1.arm.0");
+    let inner_false = block_named(nested, "conditional.1.else");
+    let inner_join = block_named(nested, "conditional.1.join");
+    let outer_false = block_named(nested, "conditional.0.else");
+    let outer_join = block_named(nested, "conditional.0.join");
+    let [inner_version] = inner_join.parameters() else {
+        panic!("the nested alternatives should merge current once");
+    };
+    let [outer_version] = outer_join.parameters() else {
+        panic!("the outer alternatives should merge current once");
+    };
+
+    assert_eq!(inner_version.type_(), nested.return_type());
+    assert_eq!(outer_version.type_(), nested.return_type());
+    assert_destination(branch_destination(inner_true), inner_join, &[first.value()]);
+    assert_destination(
+        branch_destination(inner_false),
+        inner_join,
+        &[second.value()],
+    );
+    assert_destination(
+        branch_destination(inner_join),
+        outer_join,
+        &[inner_version.value()],
+    );
+    assert_destination(
+        branch_destination(outer_false),
+        outer_join,
+        &[fallback.value()],
+    );
+    assert_return(outer_join, outer_version.value());
 }
 
 #[test]
@@ -350,6 +538,24 @@ fn assert_branch(block: &GenericLIRBlock, expected_join: &GenericLIRBlock) {
         panic!("a continuing arm should branch to the join");
     };
     assert_destination(destination, expected_join, &[]);
+}
+
+fn branch_destination(block: &GenericLIRBlock) -> &GenericLIRBranchDestination {
+    let GenericLIRTerminatorKind::Branch(destination) = block.terminator().kind() else {
+        panic!("the tested continuing block should end in an unconditional branch");
+    };
+    destination
+}
+
+fn block_named<'function>(
+    function: &'function GenericLIRFunction,
+    display_name: &str,
+) -> &'function GenericLIRBlock {
+    function
+        .blocks()
+        .iter()
+        .find(|block| block.display_name() == Some(display_name))
+        .unwrap_or_else(|| panic!("expected a block displayed as `{display_name}`"))
 }
 
 fn only_function_call(

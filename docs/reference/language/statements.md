@@ -454,6 +454,11 @@ A chain with a final `else` has a normal continuation exactly when at least one 
 A chain without a final `else` also has a normal continuation through the all-false outcome whenever condition evaluation can reach that outcome.
 The analysis does not use constant values to remove written outcomes from that join.
 
+Each arm body is a nested lexical scope.
+A name introduced inside an arm is visible only within that arm, while an assignment may update a writable place from an enclosing scope.
+If the selected arm continues normally, subsequent statements observe the value established by its assignments.
+An omitted `else` leaves enclosing places unchanged on the all-false path.
+
 ### Guard Statements
 
 A `guard` statement asserts a condition that must hold for execution to continue past it.

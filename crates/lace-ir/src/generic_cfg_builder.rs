@@ -30,10 +30,6 @@ pub(crate) enum GenericLIRCFGConstructionError {
     BlockAlreadyTerminated(GenericLIRBlockID),
     EntryBlockAlreadySelected,
     FunctionParameterAfterBlockAllocation,
-    #[allow(
-        dead_code,
-        reason = "block parameters are reserved for later loop-carried or merged SSA values"
-    )]
     BlockParameterAfterInstruction(GenericLIRBlockID),
 }
 
@@ -161,10 +157,6 @@ impl GenericLIRFunctionBuilder {
     ///
     /// Returns a construction error for an unknown or terminated block, or when
     /// an instruction has already closed the block-parameter prefix.
-    #[allow(
-        dead_code,
-        reason = "the current immutable conditional subset needs only zero-parameter joins"
-    )]
     pub(crate) fn append_block_parameter(
         &mut self,
         block: GenericLIRBlockID,

@@ -1,0 +1,19 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --emit executable -o %{artifact}
+// RUN: exit 29 -- %{artifact}
+
+// The omitted-else path must carry the old version directly to the join.
+func merge<T>(condition: Bool, old: T, replacement: T) -> T
+{
+    var value = old
+    if condition
+    {
+        value = replacement
+    }
+    return value
+}
+
+func main() -> Int32
+{
+    return merge<Int32>(false, 29, 17)
+}

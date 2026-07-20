@@ -130,29 +130,11 @@ pub(super) enum ActiveLocalResolution {
 }
 
 /// Local meaning needed by a place-required assignment destination.
-///
-/// Unlike value lookup, assignment also needs to know whether a selected local
-/// belongs to the current lexical frame. Until conditional SSA joins are
-/// implemented, a write to an enclosing-frame local from inside an arm is a
-/// deliberate capability boundary rather than a version that lowering may
-/// silently discard.
 pub(super) enum ActiveLocalAssignmentResolution {
-    /// A valid local place and its relation to the current lexical frame.
-    Place {
-        place: HIRPlace,
-        scope: LocalAssignmentScope,
-    },
+    /// A valid local designates a typed place without reading its value.
+    Place(HIRPlace),
     /// Failed local meaning that blocks fallback without causing a cascade.
     Poisoned,
-}
-
-/// Lexical-frame relation relevant to temporary conditional-write support.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum LocalAssignmentScope {
-    /// The destination was introduced in the frame being checked.
-    Current,
-    /// The destination belongs to an enclosing statement scope.
-    Enclosing,
 }
 
 /// Local meaning needed when an identifier appears as a type expression.
@@ -372,7 +354,7 @@ impl LocalBindingEnvironment {
         name: &str,
         use_span: Span,
     ) -> Option<ActiveLocalResolution> {
-        let (_, binding) = self.find_active_binding(name)?;
+        let binding = self.find_active_binding(name)?;
         Some(match binding {
             ActiveLocalBinding::Checked(binding) => ActiveLocalResolution::Place(HIRPlace::Local(
                 HIRLocalPlace::at_use(binding, use_span),
@@ -398,25 +380,18 @@ impl LocalBindingEnvironment {
         name: &str,
         use_span: Span,
     ) -> Option<ActiveLocalAssignmentResolution> {
-        let (scope_index, binding) = self.find_active_binding(name)?;
-        let assignment_scope = if scope_index + 1 == self.scopes.len() {
-            LocalAssignmentScope::Current
-        } else {
-            LocalAssignmentScope::Enclosing
-        };
-
+        let binding = self.find_active_binding(name)?;
         Some(match binding {
-            ActiveLocalBinding::Checked(binding) => ActiveLocalAssignmentResolution::Place {
-                place: HIRPlace::Local(HIRLocalPlace::at_use(binding, use_span)),
-                scope: assignment_scope,
-            },
+            ActiveLocalBinding::Checked(binding) => ActiveLocalAssignmentResolution::Place(
+                HIRPlace::Local(HIRLocalPlace::at_use(binding, use_span)),
+            ),
             ActiveLocalBinding::Poisoned(_) => ActiveLocalAssignmentResolution::Poisoned,
         })
     }
 
     /// Finds an active local that shadows declaration-backed type lookup.
     pub(super) fn find_active_type_shadow(&self, name: &str) -> Option<ActiveLocalTypeShadow> {
-        let (_, binding) = self.find_active_binding(name)?;
+        let binding = self.find_active_binding(name)?;
         let stored_type = match binding {
             ActiveLocalBinding::Checked(binding) => binding.stored_type(),
             ActiveLocalBinding::Poisoned(binding) => binding.stored_type,
@@ -428,25 +403,20 @@ impl LocalBindingEnvironment {
         })
     }
 
-    /// Finds the nearest active spelling and the lexical frame that owns it.
+    /// Finds the nearest active spelling.
     ///
     /// Value lookup, assignment, and type-category diagnostics are projections
     /// of the same shadowing decision. Centralizing the inward-to-outward walk
     /// prevents those contexts from silently disagreeing about which binding
-    /// wins while still letting assignment observe its frame relationship.
-    fn find_active_binding(&self, name: &str) -> Option<(usize, &ActiveLocalBinding)> {
-        self.scopes
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, scope)| {
-                scope
-                    .active
-                    .iter()
-                    .rev()
-                    .find(|binding| binding.name() == name)
-                    .map(|binding| (index, binding))
-            })
+    /// wins.
+    fn find_active_binding(&self, name: &str) -> Option<&ActiveLocalBinding> {
+        self.scopes.iter().rev().find_map(|scope| {
+            scope
+                .active
+                .iter()
+                .rev()
+                .find(|binding| binding.name() == name)
+        })
     }
 
     /// Finds the nearest not-yet-visible introduction with this spelling.

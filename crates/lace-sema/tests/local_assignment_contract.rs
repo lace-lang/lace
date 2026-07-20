@@ -275,7 +275,7 @@ fn assignment_values_are_checked_against_the_exact_stored_type() {
 }
 
 #[test]
-fn conditional_bodies_allow_their_own_writes_but_reject_unmerged_outer_writes() {
+fn conditional_bodies_allow_writes_to_their_own_and_enclosing_locals() {
     let valid = check(
         "func valid(condition: Bool) -> Int32 {\n\
              if condition { var local: Int32 = 1\nlocal = 2 }\n\
@@ -296,17 +296,33 @@ fn conditional_bodies_allow_their_own_writes_but_reject_unmerged_outer_writes() 
         [HIRStatement::Binding(_), HIRStatement::Assignment(_)]
     ));
 
-    assert_diagnostic(
-        "func invalid(condition: Bool) -> Int32 {\n\
+    let enclosing = check(
+        "func update(condition: Bool, replacement: Int32) -> Int32 {\n\
              var outer: Int32 = 0\n\
-             if condition { outer = 1 }\n\
+             if condition { outer = replacement }\n\
              return outer\n\
          }\n",
-        "assignment to an enclosing local inside a conditional body is not implemented yet",
-        "this write needs an SSA version merged at the conditional continuation",
-        "outer = 1",
-        "outer".len(),
     );
+    let update = direct_function_named(&enclosing, "update");
+    let [HIRStatement::Binding(binding), HIRStatement::Conditional(conditional), HIRStatement::Return(returned)] =
+        update.body().statements()
+    else {
+        panic!("update should retain its local, conditional write, and return");
+    };
+    let outer = binding
+        .pattern()
+        .introduced_local()
+        .expect("outer should introduce one mutable place");
+    let [arm] = conditional.arms() else {
+        panic!("the update conditional should have one arm");
+    };
+    let [HIRStatement::Assignment(assignment)] = arm.body().statements() else {
+        panic!("the arm should retain its enclosing-place assignment");
+    };
+    let HIRPlace::Local(destination) = assignment.destination();
+
+    assert_eq!(destination.binding(), outer.id());
+    assert_place_read(returned.expression(), outer.id());
 }
 
 fn assignment_at(function: &HIRFunction, index: usize) -> &HIRAssignmentStatement {

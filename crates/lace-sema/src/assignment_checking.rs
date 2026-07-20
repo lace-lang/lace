@@ -10,10 +10,7 @@
 //!
 //! The current place vocabulary contains only locals. Calls and other values
 //! receive category diagnostics, parameters remain an explicit future place
-//! capability, and member chains are reserved for stored-field support. CFG
-//! lowering does not yet merge writes from alternative arms, so assignment to
-//! an enclosing local from a nested conditional scope is rejected here rather
-//! than accepted and silently lost at the join.
+//! capability, and member chains are reserved for stored-field support.
 
 use lace_diagnostics::{Diagnostic, Label, Severity};
 use lace_source::Span;
@@ -21,7 +18,7 @@ use lace_syntax::{AssignmentStatementSyntax, ExpressionSyntax};
 
 use super::{
     elaboration::CheckedExpressionDraft,
-    local_scope::{ActiveLocalAssignmentResolution, LocalAssignmentScope},
+    local_scope::ActiveLocalAssignmentResolution,
     solver::{ActiveInferenceRoot, InferenceDraftOwner, SolvedInferenceRoot, SolverError},
     DeclContentKind, FunctionBodyEnvironment, HIRAssignmentStatement, HIRPlace, NameLookup,
     SemanticChecker,
@@ -100,7 +97,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     environment.resolve_active_local_assignment(name, destination.span())
                 {
                     return match local {
-                        ActiveLocalAssignmentResolution::Place { place, scope } => {
+                        ActiveLocalAssignmentResolution::Place(place) => {
                             if !place.capabilities().is_writable() {
                                 self.emit_inference_diagnostic(
                                     inference_root,
@@ -110,20 +107,6 @@ impl<'syntax> SemanticChecker<'syntax> {
                                         Label::new(
                                             destination.span(),
                                             "this place was introduced by `let` and is read-only",
-                                        ),
-                                    ),
-                                );
-                                return None;
-                            }
-                            if scope == LocalAssignmentScope::Enclosing {
-                                self.emit_inference_diagnostic(
-                                    inference_root,
-                                    Diagnostic::new(
-                                        Severity::Error,
-                                        "assignment to an enclosing local inside a conditional body is not implemented yet",
-                                        Label::new(
-                                            destination.span(),
-                                            "this write needs an SSA version merged at the conditional continuation",
                                         ),
                                     ),
                                 );

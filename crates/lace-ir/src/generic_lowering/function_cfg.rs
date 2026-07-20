@@ -23,15 +23,13 @@
 //! optional else body, and finally a join only when checked HIR says a normal
 //! continuation exists. The leading condition remains in the incoming block.
 //! Preallocation gives every forward edge a stable target before nested arm CFGs
-//! allocate their own blocks. Every arm starts from the same cloned local-value
-//! environment; after it is lowered, that environment is restored. Thus
-//! pre-branch SSA versions survive because their definitions dominate the join,
-//! while branch-local versions escape to neither siblings nor the continuation.
-//! Straight-line assignment replaces one entry only after its right-hand side
-//! has read the old environment. Until conditional joins acquire value
-//! parameters, semantic checking rejects writes to enclosing locals from an
-//! arm, and lowering asserts that every continuing arm preserved those outer
-//! versions before restoring the environment.
+//! allocate their own blocks. Every arm starts from the same forked current-value
+//! environment. Continuing predecessors remain pending until all paths have
+//! lowered, when differing outer-local versions become typed join parameters in
+//! stable local-identity order. Equal versions continue directly, terminating
+//! paths contribute nothing, and branch-local versions escape to neither
+//! siblings nor the continuation. Straight-line assignment replaces one entry
+//! only after its right-hand side has read the old environment.
 //!
 //! # Expression translation
 //!
@@ -80,6 +78,51 @@ struct LoweredLocalValue {
     stored_type: CheckedTypeTerm,
 }
 
+/// Current SSA versions visible at one exact source-control-flow point.
+///
+/// Forking clones the complete lexical view for an alternative. Joining later
+/// projects only identities that existed before the fork, so bindings created
+/// inside an arm cannot escape. The same abstraction is intentionally suitable
+/// for loop lowering: a loop header will publish versions before its condition,
+/// while its backedges will supply later snapshots of the same outer identities.
+#[derive(Clone, Debug, Default)]
+struct CurrentLocalValues {
+    by_binding: HashMap<LocalBindingID, LoweredLocalValue>,
+}
+
+impl CurrentLocalValues {
+    /// Forks one independent alternative from this exact control-flow point.
+    fn fork(&self) -> Self {
+        self.clone()
+    }
+
+    /// Resets a sibling path to the same pre-branch lexical and SSA view.
+    fn reset_to(&mut self, snapshot: &Self) {
+        self.clone_from(snapshot);
+    }
+
+    /// Returns the current version for one exact semantic local identity.
+    fn get(&self, binding: LocalBindingID) -> Option<LoweredLocalValue> {
+        self.by_binding.get(&binding).copied()
+    }
+
+    /// Publishes a first version or replaces an already-visible version.
+    fn insert(
+        &mut self,
+        binding: LocalBindingID,
+        value: LoweredLocalValue,
+    ) -> Option<LoweredLocalValue> {
+        self.by_binding.insert(binding, value)
+    }
+
+    /// Lists visible identities in their function-wide source order.
+    fn bindings_in_source_order(&self) -> Vec<LocalBindingID> {
+        let mut bindings: Vec<_> = self.by_binding.keys().copied().collect();
+        bindings.sort_by_key(|binding| binding.ordinal());
+        bindings
+    }
+}
+
 /// Stable blocks allocated for one source conditional before its bodies lower.
 ///
 /// The incoming active block is `condition_blocks[0]`; later entries are the
@@ -92,10 +135,34 @@ struct ConditionalSkeleton {
     join_block: Option<GenericLIRBlockID>,
 }
 
+/// One normally continuing path withheld until its join signature is known.
+///
+/// A pending predecessor owns its final block, its exact post-body local
+/// versions, and the terminator that will eventually target the join. Deferral
+/// preserves the CFG builder's one-shot terminator contract while allowing a
+/// no-else false edge to receive arguments discovered only after arm lowering.
+struct PendingConditionalPredecessor {
+    block: GenericLIRBlockID,
+    source_span: Span,
+    local_values: CurrentLocalValues,
+    terminator: PendingJoinTerminator,
+}
+
+/// Shape of a pending edge whose join destination is not complete yet.
+enum PendingJoinTerminator {
+    /// A continuing arm or else body branches directly to the join.
+    Branch,
+    /// The final condition's true edge enters its arm and false edge joins.
+    NoElseCondition {
+        condition: GenericLIRValueID,
+        true_target: GenericLIRBlockID,
+    },
+}
+
 /// Lowers one checked function body into an explicit generic-LIR CFG.
 ///
 /// Runtime parameters and local places reuse exact SSA values by stable
-/// semantic identity. The visible `local_values` map is forked across
+/// semantic identity. The visible `local_values` environment is forked across
 /// alternatives, while `published_local_ids` is never forked and proves that a
 /// semantic local identity is introduced only once anywhere in the function.
 /// Statement-scrap bodies recurse through the same state because they expand
@@ -108,7 +175,7 @@ pub(super) struct CheckedFunctionCFGLowerer {
     semantic_exit_target: HIRControlTransferTargetID,
     normalization: NormalizationEnvironment,
     parameter_values: HashMap<DeclRef, GenericLIRValueID>,
-    local_values: HashMap<LocalBindingID, LoweredLocalValue>,
+    local_values: CurrentLocalValues,
     published_local_ids: HashSet<LocalBindingID>,
     next_conditional_ordinal: usize,
 }
@@ -136,7 +203,7 @@ impl CheckedFunctionCFGLowerer {
             semantic_exit_target,
             normalization,
             parameter_values,
-            local_values: HashMap::new(),
+            local_values: CurrentLocalValues::default(),
             published_local_ids: HashSet::new(),
             next_conditional_ordinal: 0,
         }
@@ -233,21 +300,23 @@ impl CheckedFunctionCFGLowerer {
     ///
     /// Each condition is evaluated once in its false-path block. Its true body
     /// and the next condition, final else, or all-false join are distinct exact
-    /// destinations. Body summaries decide only whether to add an empty branch
-    /// to the already-allocated join; lowering never recalculates reachability.
+    /// destinations. Checked body summaries identify the continuing
+    /// predecessors; their post-body value environments determine the join's
+    /// minimal typed parameter list without recalculating reachability.
     fn lower_conditional(
         &mut self,
         conditional: &HIRConditionalStatement,
         lowerer: &mut Lowerer<'_>,
     ) {
-        let outer_local_values = self.local_values.clone();
+        let outer_local_values = self.local_values.fork();
         let skeleton = self.allocate_conditional_skeleton(conditional);
+        let mut pending_predecessors = Vec::new();
 
         for (arm_index, arm) in conditional.arms().iter().enumerate() {
             if arm_index > 0 {
                 self.activate_block(skeleton.condition_blocks[arm_index]);
             }
-            self.local_values.clone_from(&outer_local_values);
+            self.local_values.reset_to(&outer_local_values);
             let condition = self.lower_expression(arm.condition(), lowerer);
             let false_target = skeleton
                 .condition_blocks
@@ -261,27 +330,44 @@ impl CheckedFunctionCFGLowerer {
                 true_target, false_target,
                 "a source conditional has distinct true and false destinations"
             );
-            self.terminate_active(
-                Some(arm.condition().span()),
-                GenericLIRTerminatorKind::ConditionalBranch {
-                    condition,
-                    true_destination: empty_destination(true_target),
-                    false_destination: empty_destination(false_target),
-                },
-            );
+            let final_false_edge_joins =
+                skeleton.else_block.is_none() && arm_index + 1 == conditional.arms().len();
+            if final_false_edge_joins {
+                assert_eq!(
+                    Some(false_target),
+                    skeleton.join_block,
+                    "the final false edge of a no-else conditional reaches its join"
+                );
+                pending_predecessors.push(PendingConditionalPredecessor {
+                    block: self.suspend_active_block(),
+                    source_span: arm.condition().span(),
+                    local_values: outer_local_values.fork(),
+                    terminator: PendingJoinTerminator::NoElseCondition {
+                        condition,
+                        true_target,
+                    },
+                });
+            } else {
+                self.terminate_active(
+                    Some(arm.condition().span()),
+                    GenericLIRTerminatorKind::ConditionalBranch {
+                        condition,
+                        true_destination: empty_destination(true_target),
+                        false_destination: empty_destination(false_target),
+                    },
+                );
+            }
 
             self.activate_block(true_target);
-            self.local_values.clone_from(&outer_local_values);
+            self.local_values.reset_to(&outer_local_values);
             self.lower_block(arm.body(), lowerer);
             if arm.body().control_flow_summary().has_normal_continuation() {
-                self.assert_outer_local_versions_unchanged(&outer_local_values);
-                let join = skeleton
-                    .join_block
-                    .expect("a continuing conditional arm requires a checked join");
-                self.terminate_active(
-                    Some(arm.body().span()),
-                    GenericLIRTerminatorKind::Branch(empty_destination(join)),
-                );
+                pending_predecessors.push(PendingConditionalPredecessor {
+                    block: self.suspend_active_block(),
+                    source_span: arm.body().span(),
+                    local_values: self.local_values.fork(),
+                    terminator: PendingJoinTerminator::Branch,
+                });
             }
             assert!(
                 self.active_block.is_none(),
@@ -292,17 +378,15 @@ impl CheckedFunctionCFGLowerer {
         if let (Some(else_body), Some(else_block)) = (conditional.else_block(), skeleton.else_block)
         {
             self.activate_block(else_block);
-            self.local_values.clone_from(&outer_local_values);
+            self.local_values.reset_to(&outer_local_values);
             self.lower_block(else_body, lowerer);
             if else_body.control_flow_summary().has_normal_continuation() {
-                self.assert_outer_local_versions_unchanged(&outer_local_values);
-                let join = skeleton
-                    .join_block
-                    .expect("a continuing final else requires a checked join");
-                self.terminate_active(
-                    Some(else_body.span()),
-                    GenericLIRTerminatorKind::Branch(empty_destination(join)),
-                );
+                pending_predecessors.push(PendingConditionalPredecessor {
+                    block: self.suspend_active_block(),
+                    source_span: else_body.span(),
+                    local_values: self.local_values.fork(),
+                    terminator: PendingJoinTerminator::Branch,
+                });
             }
             assert!(
                 self.active_block.is_none(),
@@ -310,31 +394,128 @@ impl CheckedFunctionCFGLowerer {
             );
         }
 
-        self.local_values = outer_local_values;
         if let Some(join) = skeleton.join_block {
+            self.finish_conditional_join(
+                join,
+                conditional.span(),
+                outer_local_values,
+                pending_predecessors,
+                lowerer,
+            );
             self.activate_block(join);
+        } else {
+            assert!(
+                pending_predecessors.is_empty(),
+                "a conditional without normal continuation has no pending join predecessors"
+            );
+            self.local_values = outer_local_values;
         }
     }
 
-    /// Proves that a continuing arm has not created an unmerged outer version.
+    /// Completes pending edges and publishes the exact post-join local view.
     ///
-    /// Branch-local entries may have been introduced and are intentionally
-    /// ignored. Every identity visible before the conditional must still map
-    /// to the same value and type. Semantic checking enforces this temporary
-    /// restriction for source HIR; the assertion catches malformed HIR or a
-    /// future checker regression before restoring the outer environment could
-    /// silently discard a write.
-    fn assert_outer_local_versions_unchanged(
-        &self,
-        outer_local_values: &HashMap<LocalBindingID, LoweredLocalValue>,
+    /// Only identities visible before the conditional participate. A version
+    /// shared by every continuing predecessor already dominates the join and
+    /// is reused. A differing version receives one block parameter, allocated
+    /// in stable [`LocalBindingID`] order; every predecessor supplies arguments
+    /// in that same order. With one continuing predecessor all versions are
+    /// necessarily direct, so lowering does not manufacture redundant phis.
+    fn finish_conditional_join(
+        &mut self,
+        join: GenericLIRBlockID,
+        join_span: Span,
+        outer_local_values: CurrentLocalValues,
+        pending_predecessors: Vec<PendingConditionalPredecessor>,
+        lowerer: &mut Lowerer<'_>,
     ) {
-        for (binding, expected) in outer_local_values {
+        assert!(
+            !pending_predecessors.is_empty(),
+            "a checked conditional join has at least one continuing predecessor"
+        );
+
+        let mut continuation_values = outer_local_values.fork();
+        let mut merged_bindings = Vec::new();
+        for binding in outer_local_values.bindings_in_source_order() {
             assert_eq!(
-                self.local_values.get(binding),
-                Some(expected),
-                "a continuing conditional arm cannot change an enclosing local before SSA joins are implemented"
+                binding.owner(),
+                self.semantic_function,
+                "every joined local belongs to the lowered function"
+            );
+            let outer = outer_local_values
+                .get(binding)
+                .expect("a listed outer identity retains its pre-conditional version");
+            let first = pending_predecessors[0]
+                .local_values
+                .get(binding)
+                .expect("a continuing path retains every outer local identity");
+            assert_eq!(
+                first.stored_type, outer.stored_type,
+                "an outer local preserves its canonical stored type across a conditional"
+            );
+            for predecessor in &pending_predecessors[1..] {
+                let candidate = predecessor
+                    .local_values
+                    .get(binding)
+                    .expect("a continuing path retains every outer local identity");
+                assert_eq!(
+                    candidate.stored_type, first.stored_type,
+                    "all versions of one local preserve its canonical stored type"
+                );
+            }
+
+            let all_equal = pending_predecessors
+                .iter()
+                .all(|predecessor| predecessor.local_values.get(binding) == Some(first));
+            let joined = if all_equal {
+                first
+            } else {
+                let type_ = lowerer.lower_checked_type(first.stored_type, &self.normalization);
+                let value = self
+                    .function_builder
+                    .append_block_parameter(join, type_, Some(join_span))
+                    .expect("join parameters precede every continuation instruction");
+                merged_bindings.push(binding);
+                LoweredLocalValue {
+                    value,
+                    stored_type: first.stored_type,
+                }
+            };
+            let previous = continuation_values.insert(binding, joined);
+            assert!(
+                previous.is_some(),
+                "joining replaces one value for each pre-conditional local"
             );
         }
+
+        for predecessor in pending_predecessors {
+            let arguments = merged_bindings
+                .iter()
+                .map(|binding| {
+                    predecessor
+                        .local_values
+                        .get(*binding)
+                        .expect("every merged outer local reaches each continuing predecessor")
+                        .value
+                })
+                .collect();
+            let destination = GenericLIRBranchDestination::new(join, arguments);
+            let terminator = match predecessor.terminator {
+                PendingJoinTerminator::Branch => GenericLIRTerminatorKind::Branch(destination),
+                PendingJoinTerminator::NoElseCondition {
+                    condition,
+                    true_target,
+                } => GenericLIRTerminatorKind::ConditionalBranch {
+                    condition,
+                    true_destination: empty_destination(true_target),
+                    false_destination: destination,
+                },
+            };
+            self.function_builder
+                .terminate_block(predecessor.block, Some(predecessor.source_span), terminator)
+                .expect("each pending conditional predecessor receives one terminator");
+        }
+
+        self.local_values = continuation_values;
     }
 
     /// Allocates one conditional's outer blocks before lowering nested bodies.
@@ -432,9 +613,9 @@ impl CheckedFunctionCFGLowerer {
             destination.stored_type(),
             "a checked assignment value has its destination's stored type"
         );
-        let previous = *self
+        let previous = self
             .local_values
-            .get(&destination.binding())
+            .get(destination.binding())
             .expect("a checked assignment follows its local introduction on this CFG path");
         assert_eq!(
             previous.stored_type,
@@ -595,7 +776,7 @@ impl CheckedFunctionCFGLowerer {
         );
         let lowered = self
             .local_values
-            .get(&place.binding())
+            .get(place.binding())
             .expect("a checked local read follows its binding on the same lexical CFG path");
         assert_eq!(
             lowered.stored_type,
@@ -777,6 +958,16 @@ impl CheckedFunctionCFGLowerer {
         );
     }
 
+    /// Withholds the current block's terminator while join arguments are found.
+    ///
+    /// The block remains an unpublished builder draft. A later join-completion
+    /// step must install its sole terminator before function sealing.
+    fn suspend_active_block(&mut self) -> GenericLIRBlockID {
+        self.active_block
+            .take()
+            .expect("a continuing checked path owns one open generic-LIR block")
+    }
+
     /// Installs one terminator and consumes its block as an insertion point.
     fn terminate_active(&mut self, source_span: Option<Span>, kind: GenericLIRTerminatorKind) {
         let block = self
@@ -802,12 +993,7 @@ impl CheckedFunctionCFGLowerer {
     }
 }
 
-/// Creates one edge while continuing branches preserve every outer version.
-///
-/// Semantic checking currently prevents an arm from changing an enclosing
-/// local, so a conditional join needs no local-version arguments yet.
-/// Branch-local map entries do not escape their arm and likewise contribute no
-/// edge traffic.
+/// Creates one argument-free edge to a block with no merged local parameters.
 fn empty_destination(target: GenericLIRBlockID) -> GenericLIRBranchDestination {
     GenericLIRBranchDestination::new(target, Vec::new())
 }

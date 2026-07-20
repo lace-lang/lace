@@ -1,0 +1,19 @@
+// RUN: %{lace} compile %s --emit lir | %{filecheck} %s
+
+func merge<T>(condition: Bool, old: T, replacement: T) -> T
+{
+    var value = old
+    if condition
+    {
+        value = replacement
+    }
+    return value
+}
+
+// CHECK-LABEL: function merge(condition: Bool, old: T, replacement: T) -> T
+// CHECK: block block<0>() [entry] [display: entry]
+// CHECK-NEXT: branch_if %0 then block<1>() else block<2>(%1)
+// CHECK-NEXT: block block<1>() [display: conditional.0.arm.0]
+// CHECK-NEXT: branch block<2>(%2)
+// CHECK-NEXT: block block<2>(%3: T) [display: conditional.0.join]
+// CHECK-NEXT: return %3

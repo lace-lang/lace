@@ -4,14 +4,15 @@
 //! prove that checked conditional meaning survives generic lowering,
 //! specialization, monomorphic sealing, and LLVM emission as one verifier-clean
 //! graph. LLVM consumes exact sealed block identities; it must not flatten both
-//! arms into eager evaluation or invent phi nodes for immutable values that were
-//! defined before a branch and already dominate its continuation.
+//! arms into eager evaluation, invent phis for values that already dominate a
+//! continuation, or lose exact predecessor values for mutable-version joins.
+//! Typed Unit joins remain visible in monomorphic LIR but erase here.
 
 use lace_codegen_llvm::{
     generate_target_artifact_with_llvm, LLVMCodeGenerationError, Target, TargetArtifact,
     TargetArtifactFormat,
 };
-use lace_ir::{MonomorphicLIRFunction, MonomorphicLIRProgram};
+use lace_ir::{MonomorphicLIRFunction, MonomorphicLIRProgram, MonomorphicLIRType};
 use lace_literate::TokenRange;
 use lace_source::{BytePosition, SourceManager};
 
@@ -82,6 +83,54 @@ fn continuing_and_missing_else_paths_reuse_a_dominating_outer_value() {
     assert!(!object.is_empty());
 }
 
+#[test]
+fn mutable_generic_joins_emit_exact_int32_phis_and_erase_unit_payloads() {
+    const SOURCE: &str = "func merge<T>(condition: Bool, old: T, replacement: T) -> T {\n\
+             var value = old\n\
+             if condition { value = replacement }\n\
+             return value\n\
+         }\n\
+         func merge_i32(condition: Bool, old: Int32, replacement: Int32) -> Int32 {\n\
+             return merge<Int32>(condition, old, replacement)\n\
+         }\n\
+         func merge_unit(condition: Bool, old: Unit, replacement: Unit) -> Unit {\n\
+             return merge<Unit>(condition, old, replacement)\n\
+         }\n";
+    let program = monomorphic_program(SOURCE);
+    let llvm_ir = generate_llvm_ir(&program).expect("both mutable joins should verify");
+    let object = generate_object(&program).expect("both mutable joins should form host code");
+
+    let int32_merge = function_named_with_return_type(&program, "merge", MonomorphicLIRType::Int32);
+    let int32_body = llvm_function_definition(&llvm_ir, int32_merge);
+    let phi = int32_body
+        .lines()
+        .find(|line| line.contains(" = phi i32 "))
+        .unwrap_or_else(|| panic!("the differing Int32 versions require one phi:\n{int32_body}"));
+    assert!(phi.contains("%old") && phi.contains("%entry"), "{phi}");
+    assert!(
+        phi.contains("%replacement") && phi.contains("%conditional.0.arm.0"),
+        "{phi}"
+    );
+    assert_eq!(int32_body.matches(" = phi i32 ").count(), 1, "{int32_body}");
+    for forbidden in [" alloca ", " load ", " store "] {
+        assert!(
+            !int32_body.contains(forbidden),
+            "mutable source locals remain SSA and must not emit `{forbidden}`:\n{int32_body}"
+        );
+    }
+
+    let unit_merge = function_named_with_return_type(&program, "merge", MonomorphicLIRType::Unit);
+    let unit_body = llvm_function_definition(&llvm_ir, unit_merge);
+    assert!(unit_body.starts_with("define void "), "{unit_body}");
+    assert!(unit_body.contains("br i1 %condition"), "{unit_body}");
+    assert!(unit_body.contains("ret void"), "{unit_body}");
+    assert!(
+        !unit_body.contains(" phi "),
+        "typed Unit join payloads erase at the LLVM boundary:\n{unit_body}"
+    );
+    assert!(!object.is_empty());
+}
+
 fn monomorphic_program(source: &str) -> MonomorphicLIRProgram {
     let mut sources = SourceManager::new();
     let source_id = sources.add_source("source-conditional-cfg-contract.lace", source);
@@ -118,6 +167,22 @@ fn function_named<'program>(
         .collect::<Vec<_>>();
     let [function] = matching.as_slice() else {
         panic!("expected one monomorphic `{name}`, found {matching:#?}")
+    };
+    function
+}
+
+fn function_named_with_return_type<'program>(
+    program: &'program MonomorphicLIRProgram,
+    name: &str,
+    return_type: MonomorphicLIRType,
+) -> &'program MonomorphicLIRFunction {
+    let matching = program
+        .functions()
+        .iter()
+        .filter(|function| function.display_name() == name && function.return_type() == return_type)
+        .collect::<Vec<_>>();
+    let [function] = matching.as_slice() else {
+        panic!("expected one monomorphic `{name}` returning {return_type:?}, found {matching:#?}")
     };
     function
 }

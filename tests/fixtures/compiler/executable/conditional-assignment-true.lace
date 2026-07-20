@@ -1,0 +1,19 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --emit executable -o %{artifact}
+// RUN: exit 17 -- %{artifact}
+
+// The true path must expose the replacement version after the join.
+func merge<T>(condition: Bool, old: T, replacement: T) -> T
+{
+    var value = old
+    if condition
+    {
+        value = replacement
+    }
+    return value
+}
+
+func main() -> Int32
+{
+    return merge<Int32>(true, 29, 17)
+}
