@@ -1,0 +1,16 @@
+// RUN: %{lace} compile %s --emit lir | %{filecheck} %s
+
+func next(value: Int32) -> Int32 { return value }
+
+func advance(input: Int32) -> Int32
+{
+    var current = input
+    current = next(current)
+    current = next(current)
+    return current
+}
+
+// CHECK-LABEL: function advance(input: Int32) -> Int32
+// CHECK: %1 = call next(%0) : Int32
+// CHECK-NEXT: %2 = call next(%1) : Int32
+// CHECK-NEXT: return %2

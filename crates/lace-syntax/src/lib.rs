@@ -1256,8 +1256,10 @@ impl ParsedScrapDefinitionBody {
 pub enum StatementSyntax {
     /// An ordinary expression used as a statement.
     Expression(ExpressionStatementSyntax),
-    /// A simple binding introduced by `let`.
+    /// A simple binding introduced by `let` or `var`.
     Binding(Box<BindingStatementSyntax>),
+    /// A source destination and value separated by assignment punctuation.
+    Assignment(Box<AssignmentStatementSyntax>),
     /// A statement-position `if` / `else if` / `else` chain.
     If(Box<IfStatementSyntax>),
     /// A `return` statement.
@@ -1272,6 +1274,7 @@ impl StatementSyntax {
         match self {
             StatementSyntax::Expression(statement) => statement.span(),
             StatementSyntax::Binding(statement) => statement.span(),
+            StatementSyntax::Assignment(statement) => statement.span(),
             StatementSyntax::If(statement) => statement.span(),
             StatementSyntax::Return(statement) => statement.span(),
             StatementSyntax::ScrapReference(statement) => statement.span(),
@@ -1440,6 +1443,49 @@ impl ExpressionStatementSyntax {
     }
 
     /// Returns how the statement was terminated.
+    pub fn terminator(&self) -> &StatementTerminatorSyntax {
+        &self.terminator
+    }
+}
+
+/// Concrete syntax for one assignment statement.
+///
+/// Assignment uses the ordinary expression grammar on both sides of its one
+/// `=` punctuation token. The destination therefore retains calls, member
+/// chains, parentheses, and other expression shapes for semantic place
+/// classification instead of being restricted by a second parser grammar.
+/// Assignment itself is never an expression.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AssignmentStatementSyntax {
+    span: Span,
+    destination: ExpressionSyntax,
+    equals: SyntaxToken,
+    value: ExpressionSyntax,
+    terminator: StatementTerminatorSyntax,
+}
+
+impl AssignmentStatementSyntax {
+    /// Returns the complete source extent of this assignment statement.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the ordinary expression to be classified as a destination.
+    pub fn destination(&self) -> &ExpressionSyntax {
+        &self.destination
+    }
+
+    /// Returns the single `=` assignment-punctuation token.
+    pub fn equals(&self) -> &SyntaxToken {
+        &self.equals
+    }
+
+    /// Returns the ordinary expression supplying the replacement value.
+    pub fn value(&self) -> &ExpressionSyntax {
+        &self.value
+    }
+
+    /// Returns how the assignment statement was terminated.
     pub fn terminator(&self) -> &StatementTerminatorSyntax {
         &self.terminator
     }
@@ -3432,30 +3478,74 @@ impl<'code> Parser<'code> {
         // ordinary identifiers here. Only a statement construct selected above
         // claims its introducer before the expression grammar gets a chance.
         if !self.current_token_can_start_primary_expression() {
+            if self.current_token_kind() == Some(&TokenKind::Equals) {
+                return Err(self.error_at_current(
+                    "expected an assignment destination",
+                    "this `=` has no left-hand-side expression",
+                ));
+            }
             return Err(self.error_at_current(
                 "expected a statement",
                 "this token cannot start a statement",
             ));
         }
 
-        self.parse_expression_statement()
-            .map(StatementSyntax::Expression)
+        self.parse_expression_or_assignment_statement()
     }
 
-    fn parse_expression_statement(&mut self) -> Result<ExpressionStatementSyntax, ParseError> {
-        let expression = self.parse_expression()?;
+    /// Parses the shared expression prefix before classifying a statement.
+    ///
+    /// `=` is a punctuation token rather than an expression operator, so the
+    /// ordinary expression parser stops immediately before it. That natural
+    /// boundary lets this routine parse the destination exactly once and then
+    /// choose assignment or ordinary expression-statement syntax without
+    /// backtracking or an lvalue grammar.
+    fn parse_expression_or_assignment_statement(&mut self) -> Result<StatementSyntax, ParseError> {
+        let first_expression = self.parse_expression()?;
+        if self.current_token_kind() == Some(&TokenKind::Equals) {
+            let equals = self.consume_current_token()?;
+            if !self.current_token_can_start_primary_expression() {
+                return Err(self.error_at_span(
+                    equals.span(),
+                    "expected an assignment value",
+                    "this `=` has no right-hand-side expression",
+                ));
+            }
+            let value = self.parse_expression()?;
+            if self.current_token_kind() == Some(&TokenKind::Equals) {
+                return Err(self.error_at_current(
+                    "chained assignment is not allowed",
+                    "assignment is a statement and cannot be used as a value",
+                ));
+            }
+            let terminator = self.parse_statement_terminator()?;
+            let end_span = match &terminator {
+                StatementTerminatorSyntax::Semicolon(semicolon) => semicolon.span(),
+                StatementTerminatorSyntax::Implicit => value.span(),
+            };
+            return Ok(StatementSyntax::Assignment(Box::new(
+                AssignmentStatementSyntax {
+                    span: span_between(first_expression.span(), end_span),
+                    destination: first_expression,
+                    equals,
+                    value,
+                    terminator,
+                },
+            )));
+        }
+
         let terminator = self.parse_statement_terminator()?;
         let end_span = match &terminator {
             StatementTerminatorSyntax::Semicolon(semicolon) => semicolon.span(),
-            StatementTerminatorSyntax::Implicit => expression.span(),
+            StatementTerminatorSyntax::Implicit => first_expression.span(),
         };
-        let span = span_between(expression.span(), end_span);
+        let span = span_between(first_expression.span(), end_span);
 
-        Ok(ExpressionStatementSyntax {
+        Ok(StatementSyntax::Expression(ExpressionStatementSyntax {
             span,
-            expression,
+            expression: first_expression,
             terminator,
-        })
+        }))
     }
 
     /// Parses one source-exact statement conditional as a flat arm sequence.
@@ -4758,6 +4848,17 @@ impl<'code> Parser<'code> {
         let construct = self
             .registry
             .construct_for(self.current_token_text()?, category)?;
+
+        // A following assignment token makes the current identifier the
+        // complete destination expression, even when its spelling can
+        // introduce a statement in other shapes. This is what lets a local
+        // named `let`, `var`, `if`, or `return` be assigned without reserving
+        // those contextual words globally.
+        if category == SyntaxCategory::Statement
+            && self.next_token_kind() == Some(&TokenKind::Equals)
+        {
+            return None;
+        }
 
         // Binding introducers are contextual identifiers. An immediate call,
         // member, operator, or ascription continuation therefore belongs to

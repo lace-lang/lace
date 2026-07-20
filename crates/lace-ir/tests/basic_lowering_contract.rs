@@ -116,6 +116,33 @@ fn statement_scrap_definitions_expand_into_the_entry_block() {
     assert_eq!(returned_value(block), block.instructions()[0].result());
 }
 
+#[test]
+fn assignment_inside_a_statement_scrap_updates_its_surrounding_local_version() {
+    let checked = checked_program_with_scraps(
+        "func replace(first: Int32, second: Int32) -> Int32 {\n\
+             var current = first\n\
+             <<replacement>>\n\
+             return current\n\
+         }\n\
+         <<replacement>>=\n\
+             current = second\n",
+    );
+    let program = lace_ir::lower_checked_program(&checked);
+    let function = only_function(&program);
+    let [_, replacement] = function.parameters() else {
+        panic!("replace should retain both source parameters");
+    };
+    let [block] = function.blocks() else {
+        panic!("the expanded straight-line body should have one block");
+    };
+
+    assert!(
+        block.instructions().is_empty(),
+        "the scrap assignment should remain a pure SSA environment update"
+    );
+    assert_eq!(returned_value(block), replacement.value());
+}
+
 // Generic LIR represents `Int` explicitly; rejecting that concrete type is now
 // an LLVM ordinary-subset capability rather than a HIR-to-LIR contract. The
 // corresponding backend test belongs to `lace-codegen-llvm`, so no obsolete

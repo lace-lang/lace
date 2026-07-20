@@ -262,6 +262,66 @@ impl HIRBindingStatement {
     }
 }
 
+/// A checked write of one converted value into an existing local place.
+///
+/// The destination is retained as place meaning rather than turned into a
+/// read expression. The value has already been checked against that place's
+/// stored type, including any selected conversion evidence. Lowering can
+/// therefore evaluate it while the old local version remains visible and
+/// publish the replacement only after evaluation continues normally.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HIRAssignmentStatement {
+    span: Span,
+    destination: HIRPlace,
+    value: HIRExpression,
+    control_flow_summary: HIRControlFlowSummary,
+}
+
+impl HIRAssignmentStatement {
+    /// Forms durable assignment HIR after place and conversion checking.
+    pub(super) fn new(
+        span: Span,
+        destination: HIRPlace,
+        value: HIRExpression,
+        control_flow_summary: HIRControlFlowSummary,
+    ) -> Self {
+        assert!(
+            destination.capabilities().is_writable(),
+            "checked assignment HIR requires a writable destination place"
+        );
+        assert!(
+            value.contains_error() || value.checked_type() == destination.stored_type(),
+            "the assignment value must have the destination's stored type"
+        );
+        Self {
+            span,
+            destination,
+            value,
+            control_flow_summary,
+        }
+    }
+
+    /// Returns the complete source extent of this assignment statement.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the exact writable place selected before value checking.
+    pub fn destination(&self) -> &HIRPlace {
+        &self.destination
+    }
+
+    /// Returns the checked and converted replacement value expression.
+    pub fn value(&self) -> &HIRExpression {
+        &self.value
+    }
+
+    /// Returns the structural outcomes of evaluating the replacement value.
+    pub fn control_flow_summary(&self) -> &HIRControlFlowSummary {
+        &self.control_flow_summary
+    }
+}
+
 /// A typed storage designation retained in checked HIR.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HIRPlace {

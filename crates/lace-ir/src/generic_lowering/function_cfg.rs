@@ -27,9 +27,11 @@
 //! environment; after it is lowered, that environment is restored. Thus
 //! pre-branch SSA versions survive because their definitions dominate the join,
 //! while branch-local versions escape to neither siblings nor the continuation.
-//! The current subset can introduce a mutable place but cannot assign it yet,
-//! so joins need no value parameters until assignment lowering adds divergent
-//! versions.
+//! Straight-line assignment replaces one entry only after its right-hand side
+//! has read the old environment. Until conditional joins acquire value
+//! parameters, semantic checking rejects writes to enclosing locals from an
+//! arm, and lowering asserts that every continuing arm preserved those outer
+//! versions before restoring the environment.
 //!
 //! # Expression translation
 //!
@@ -46,12 +48,12 @@
 use std::collections::{HashMap, HashSet};
 
 use lace_sema::{
-    CheckedTypeTerm, DeclContentKind, DeclRef, HIRBindingPattern, HIRBindingStatement, HIRBlock,
-    HIRBooleanLiteralExpression, HIRCoercionExpression, HIRConditionalStatement,
-    HIRControlTransferTargetID, HIRExpression, HIRFunctionCompletion, HIRIntegerLiteralExpression,
-    HIRLocalBinding, HIRParameterReferenceExpression, HIRPlace, HIRPlaceReadExpression,
-    HIRStatement, HIRUnitExpression, LocalBindingID, NormalizationEnvironment,
-    TypeConvertibilityWitness,
+    CheckedTypeTerm, DeclContentKind, DeclRef, HIRAssignmentStatement, HIRBindingPattern,
+    HIRBindingStatement, HIRBlock, HIRBooleanLiteralExpression, HIRCoercionExpression,
+    HIRConditionalStatement, HIRControlTransferTargetID, HIRExpression, HIRFunctionCompletion,
+    HIRIntegerLiteralExpression, HIRLocalBinding, HIRParameterReferenceExpression, HIRPlace,
+    HIRPlaceReadExpression, HIRStatement, HIRUnitExpression, LocalBindingID,
+    NormalizationEnvironment, TypeConvertibilityWitness,
 };
 use lace_source::Span;
 
@@ -72,7 +74,7 @@ use super::Lowerer;
 /// assignment replaces this map entry with a new version rather than forcing
 /// every mutable binding into stack storage. The canonical stored type remains
 /// beside the value so every read validates the checked place contract.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct LoweredLocalValue {
     value: GenericLIRValueID,
     stored_type: CheckedTypeTerm,
@@ -206,6 +208,7 @@ impl CheckedFunctionCFGLowerer {
                 self.lower_expression(statement.expression(), lowerer);
             }
             HIRStatement::Binding(binding) => self.lower_binding(binding, lowerer),
+            HIRStatement::Assignment(assignment) => self.lower_assignment(assignment, lowerer),
             HIRStatement::Conditional(conditional) => self.lower_conditional(conditional, lowerer),
             HIRStatement::Return(returned) => self.lower_return(
                 returned.target(),
@@ -271,6 +274,7 @@ impl CheckedFunctionCFGLowerer {
             self.local_values.clone_from(&outer_local_values);
             self.lower_block(arm.body(), lowerer);
             if arm.body().control_flow_summary().has_normal_continuation() {
+                self.assert_outer_local_versions_unchanged(&outer_local_values);
                 let join = skeleton
                     .join_block
                     .expect("a continuing conditional arm requires a checked join");
@@ -291,6 +295,7 @@ impl CheckedFunctionCFGLowerer {
             self.local_values.clone_from(&outer_local_values);
             self.lower_block(else_body, lowerer);
             if else_body.control_flow_summary().has_normal_continuation() {
+                self.assert_outer_local_versions_unchanged(&outer_local_values);
                 let join = skeleton
                     .join_block
                     .expect("a continuing final else requires a checked join");
@@ -308,6 +313,27 @@ impl CheckedFunctionCFGLowerer {
         self.local_values = outer_local_values;
         if let Some(join) = skeleton.join_block {
             self.activate_block(join);
+        }
+    }
+
+    /// Proves that a continuing arm has not created an unmerged outer version.
+    ///
+    /// Branch-local entries may have been introduced and are intentionally
+    /// ignored. Every identity visible before the conditional must still map
+    /// to the same value and type. Semantic checking enforces this temporary
+    /// restriction for source HIR; the assertion catches malformed HIR or a
+    /// future checker regression before restoring the outer environment could
+    /// silently discard a write.
+    fn assert_outer_local_versions_unchanged(
+        &self,
+        outer_local_values: &HashMap<LocalBindingID, LoweredLocalValue>,
+    ) {
+        for (binding, expected) in outer_local_values {
+            assert_eq!(
+                self.local_values.get(binding),
+                Some(expected),
+                "a continuing conditional arm cannot change an enclosing local before SSA joins are implemented"
+            );
         }
     }
 
@@ -381,6 +407,63 @@ impl CheckedFunctionCFGLowerer {
             }
             HIRBindingPattern::Wildcard { .. } => {}
         }
+    }
+
+    /// Evaluates a replacement against the old local map and then publishes it.
+    ///
+    /// This ordering is the observable meaning of `current = next(current)`:
+    /// every local read in the right-hand side resolves before the destination
+    /// entry changes. Checked HIR guarantees that the destination is a writable
+    /// local and that the converted value has its exact stored type; lowering
+    /// restates the cross-phase invariants at the representation boundary.
+    fn lower_assignment(&mut self, statement: &HIRAssignmentStatement, lowerer: &mut Lowerer<'_>) {
+        let HIRPlace::Local(destination) = statement.destination();
+        assert_eq!(
+            destination.binding().owner(),
+            self.semantic_function,
+            "a checked assignment destination belongs to its enclosing function"
+        );
+        assert!(
+            destination.capabilities().is_writable(),
+            "generic lowering accepts only checked writable assignment places"
+        );
+        assert_eq!(
+            statement.value().checked_type(),
+            destination.stored_type(),
+            "a checked assignment value has its destination's stored type"
+        );
+        let previous = *self
+            .local_values
+            .get(&destination.binding())
+            .expect("a checked assignment follows its local introduction on this CFG path");
+        assert_eq!(
+            previous.stored_type,
+            destination.stored_type(),
+            "an assignment destination preserves its introduced storage type"
+        );
+
+        let value = self.lower_expression(statement.value(), lowerer);
+        assert!(
+            self.active_block.is_some(),
+            "a value-producing assignment right-hand side retains a continuation"
+        );
+        assert_eq!(
+            value.function(),
+            self.function,
+            "an assignment replacement is owned by its lowered function"
+        );
+        let replaced = self.local_values.insert(
+            destination.binding(),
+            LoweredLocalValue {
+                value,
+                stored_type: destination.stored_type(),
+            },
+        );
+        assert_eq!(
+            replaced,
+            Some(previous),
+            "assignment replaces exactly the previously validated local version"
+        );
     }
 
     /// Publishes an initializer as a local's first SSA version.
@@ -719,7 +802,12 @@ impl CheckedFunctionCFGLowerer {
     }
 }
 
-/// Creates one edge without local-version arguments in the pre-assignment subset.
+/// Creates one edge while continuing branches preserve every outer version.
+///
+/// Semantic checking currently prevents an arm from changing an enclosing
+/// local, so a conditional join needs no local-version arguments yet.
+/// Branch-local map entries do not escape their arm and likewise contribute no
+/// edge traffic.
 fn empty_destination(target: GenericLIRBlockID) -> GenericLIRBranchDestination {
     GenericLIRBranchDestination::new(target, Vec::new())
 }

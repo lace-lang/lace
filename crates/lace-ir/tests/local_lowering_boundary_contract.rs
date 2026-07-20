@@ -5,8 +5,9 @@
 //! Lowering evaluates the binding initializer once and records it as the
 //! local's current SSA value. These contracts observe that boundary through
 //! public LIR identities: introduction and reads must never create a second
-//! instruction, value, load, or store. Assignment will replace the current
-//! version in a later language increment.
+//! instruction, value, load, or store. Assignment evaluates its right-hand
+//! side against the old map and then replaces exactly one local entry, so
+//! successive reads observe successive SSA values without stack storage.
 
 use lace_ir::{
     GenericLIRCallableReference, GenericLIRFunction, GenericLIRInstruction,
@@ -99,6 +100,62 @@ fn a_generic_mutable_local_publishes_its_initializer_as_the_first_ssa_version() 
     );
     assert_eq!(parameter.type_(), identity.return_type());
     assert_return(block, parameter.value());
+}
+
+#[test]
+fn successive_assignments_read_and_replace_the_exact_previous_ssa_version() {
+    let program = lower(
+        "func next(value: Int32) -> Int32 { return value }\n\
+         func advance(input: Int32) -> Int32 {\n\
+             var current = input\n\
+             current = next(current)\n\
+             current = next(current)\n\
+             return current\n\
+         }\n",
+    );
+    let next = function_named(&program, "next");
+    let advance = function_named(&program, "advance");
+    let [input] = advance.parameters() else {
+        panic!("advance should retain its source parameter");
+    };
+    let block = only_block(advance);
+    let [first_version, second_version] = block.instructions() else {
+        panic!("only the two written calls should materialize instructions");
+    };
+
+    assert_direct_call(first_version, next, &[input.value()]);
+    assert_direct_call(second_version, next, &[first_version.result()]);
+    assert_return(block, second_version.result());
+}
+
+#[test]
+fn generic_and_unit_replacements_alias_the_replacement_parameters() {
+    let program = lower(
+        "func replace<T>(first: T, second: T) -> T {\n\
+             var current = first\n\
+             current = second\n\
+             return current\n\
+         }\n\
+         func replace_unit(first: Unit, second: Unit) -> Unit {\n\
+             var current = first\n\
+             current = second\n\
+             return current\n\
+         }\n",
+    );
+
+    for name in ["replace", "replace_unit"] {
+        let function = function_named(&program, name);
+        let [_, replacement] = function.parameters() else {
+            panic!("{name} should retain both source parameters");
+        };
+        let block = only_block(function);
+
+        assert!(
+            block.instructions().is_empty(),
+            "local assignment itself must not become an allocation, load, store, or copy"
+        );
+        assert_return(block, replacement.value());
+    }
 }
 
 #[test]

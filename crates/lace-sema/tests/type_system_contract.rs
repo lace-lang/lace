@@ -150,6 +150,9 @@ fn type_values_embed_through_semantic_categories_without_changing_identity() {
         lace_sema::HIRStatement::Binding(_) => {
             panic!("the source body should not contain a local binding")
         }
+        lace_sema::HIRStatement::Assignment(_) => {
+            panic!("the source body should not contain a local assignment")
+        }
         lace_sema::HIRStatement::Conditional(_) => {
             panic!("the source body should not contain a conditional statement")
         }

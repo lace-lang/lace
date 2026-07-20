@@ -1581,6 +1581,9 @@ impl<'program> Lowerer<'program> {
                     self.discover_expression(statement.expression())
                 }
                 HIRStatement::Binding(binding) => self.discover_expression(binding.initializer()),
+                HIRStatement::Assignment(assignment) => {
+                    self.discover_expression(assignment.value())
+                }
                 HIRStatement::Conditional(conditional) => {
                     for arm in conditional.arms() {
                         self.discover_expression(arm.condition());

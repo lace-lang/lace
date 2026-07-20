@@ -1,9 +1,10 @@
-//! Native-lowering contract for the first SSA version of a mutable local.
+//! Native-lowering contracts for mutable locals represented as SSA versions.
 //!
 //! The companion fixture is also compiled, linked, and executed by the hosted
 //! compiler suite. Here the same source is observed at generic LIR and LLVM:
-//! `var` introduction and reading must reuse existing values, without silently
-//! selecting addressable storage or memory traffic.
+//! `var` introduction, reading, and straight-line replacement must reuse
+//! existing values, without silently selecting addressable storage or memory
+//! traffic.
 
 use lace_codegen_llvm::{
     generate_target_artifact_with_llvm, Target, TargetArtifact, TargetArtifactFormat,
@@ -22,10 +23,12 @@ use lace_syntax::ModuleSyntax;
 
 const MUTABLE_LOCAL_SOURCE: &str =
     include_str!("../../../tests/fixtures/compiler/executable/mutable-local-binding.lace");
+const MUTABLE_ASSIGNMENT_SOURCE: &str =
+    include_str!("../../../tests/fixtures/compiler/executable/mutable-local-assignment.lace");
 
 #[test]
 fn mutable_local_introductions_remain_register_ssa_through_native_lowering() {
-    let checked = checked_program();
+    let checked = checked_program(MUTABLE_LOCAL_SOURCE, "mutable-local-binding.lace");
     let generic = lower_checked_program(&checked);
     let retain = generic_function_named(&generic, "retain");
     let [parameter] = retain.parameters() else {
@@ -96,10 +99,70 @@ fn mutable_local_introductions_remain_register_ssa_through_native_lowering() {
     );
 }
 
-fn checked_program() -> lace_sema::CheckedProgram {
+#[test]
+fn mutable_local_assignments_remain_register_ssa_through_native_lowering() {
+    let checked = checked_program(MUTABLE_ASSIGNMENT_SOURCE, "mutable-local-assignment.lace");
+    let generic = lower_checked_program(&checked);
+    let main = generic_function_named(&generic, "main");
+    let [block] = main.blocks() else {
+        panic!("the accumulator should lower to one straight-line block");
+    };
+    assert_eq!(
+        block
+            .instructions()
+            .iter()
+            .filter(|instruction| matches!(
+                instruction.kind(),
+                lace_ir::GenericLIRInstructionKind::Call { .. }
+            ))
+            .count(),
+        2,
+        "the two source additions should be the only calls in main"
+    );
+    let GenericLIRTerminatorKind::Return(returned) = block.terminator().kind() else {
+        panic!("the accumulator should return its final local version");
+    };
+    assert_eq!(
+        *returned,
+        block
+            .instructions()
+            .last()
+            .expect("the second addition should define the final version")
+            .result()
+    );
+
+    let monomorphic =
+        monomorphize_lir(&generic).expect("the Int32 accumulator should specialize completely");
+    let main = monomorphic
+        .functions()
+        .iter()
+        .find(|function| function.display_name() == "main")
+        .expect("monomorphic LIR should retain main");
+    let llvm = generate_llvm_ir(&monomorphic);
+    let definition = llvm_function_definition(&llvm, main.linkage_name());
+
+    assert_eq!(
+        definition.matches("call i32").count(),
+        2,
+        "each assignment RHS should preserve its checked Int32 addition:\n{definition}"
+    );
+    assert!(definition.contains("ret i32 %lace.value."), "{definition}");
+    for storage_operation in ["alloca ", "load ", "store "] {
+        assert!(
+            !definition.contains(storage_operation),
+            "assignment SSA versioning must not introduce `{storage_operation}`:\n{definition}"
+        );
+    }
+    assert!(
+        !generate_object(&monomorphic).is_empty(),
+        "the assigned accumulator should emit a nonempty host object"
+    );
+}
+
+fn checked_program(source: &str, source_name: &str) -> lace_sema::CheckedProgram {
     let mut sources = SourceManager::new();
     let prelude_source = sources.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE);
-    let user_source = sources.add_source("mutable-local-binding.lace", MUTABLE_LOCAL_SOURCE);
+    let user_source = sources.add_source(source_name, source);
     let prelude = parse_module(&sources, prelude_source);
     let user = parse_module(&sources, user_source);
     check_modules_with_prelude_and_scraps(

@@ -86,6 +86,53 @@ fn annotated_wildcard_lowering_preserves_the_selected_conversion_call_once() {
     );
 }
 
+#[test]
+fn assignment_lowering_discovers_and_preserves_its_selected_conversion_call() {
+    let checked = check_with_embedded_prelude(
+        "func caller(destination: Int, value: Int32) -> Int32 {\n\
+             var local = destination\n\
+             local = value\n\
+             return 0\n\
+         }\n",
+    );
+    let lir = lace_ir::lower_checked_program(&checked);
+    let caller = lir
+        .functions()
+        .iter()
+        .find(|function| function_name(&lir, function) == Some("caller"))
+        .expect("caller should lower as a function template");
+    let [_, source] = caller.parameters() else {
+        panic!("caller should retain the destination and conversion source parameters");
+    };
+    let [caller_block] = caller.blocks() else {
+        panic!("caller should lower to one entry block");
+    };
+    let [conversion, returned_constant] = caller_block.instructions() else {
+        panic!("assignment should retain its conversion call before the final constant");
+    };
+    let lace_ir::GenericLIRInstructionKind::Call {
+        callable: lace_ir::GenericLIRCallableReference::Function(conversion_reference),
+        arguments,
+    } = conversion.kind()
+    else {
+        panic!("the assignment conversion should lower to its exact implementation call");
+    };
+
+    assert_eq!(arguments, &[source.value()]);
+    assert_eq!(
+        function_name(
+            &lir,
+            lir.function(conversion_reference.template())
+                .expect("assignment dependency discovery should retain the implementation"),
+        ),
+        Some("convert_implicitly")
+    );
+    assert!(matches!(
+        returned_constant.kind(),
+        lace_ir::GenericLIRInstructionKind::IntegerConstant(0)
+    ));
+}
+
 fn assert_user_defined_conversion_lowering(text: &str, conversion_extent: &str) {
     let conversion_start = text
         .rfind(conversion_extent)

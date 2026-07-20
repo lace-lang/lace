@@ -1,0 +1,13 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --emit executable -o %{artifact}
+// RUN: exit 37 -- %{artifact}
+
+// Each right-hand side reads the current SSA version, and each assignment
+// publishes the result as the version seen by the following statement.
+func main() -> Int32
+{
+    var total: Int32 = 30
+    total = total + 5
+    total = total + 2
+    return total
+}

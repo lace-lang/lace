@@ -3,6 +3,7 @@
     reason = "HIR and ID are repository-wide spellings for compiler acronyms."
 )]
 
+mod assignment_checking;
 mod binding_checking;
 mod compile_time;
 mod conformance_resolution;
@@ -71,8 +72,8 @@ pub use identity::{
 };
 pub use kernel::{CheckedKernelIntrinsicSignature, KernelIntrinsic, KernelIntrinsicSignature};
 pub use locals::{
-    HIRBindingPattern, HIRBindingStatement, HIRLocalBinding, HIRLocalPlace, HIRPlace,
-    HIRPlaceCapabilities, HIRPlaceReadExpression, LocalBindingID, LocalBindingMutability,
+    HIRAssignmentStatement, HIRBindingPattern, HIRBindingStatement, HIRLocalBinding, HIRLocalPlace,
+    HIRPlace, HIRPlaceCapabilities, HIRPlaceReadExpression, LocalBindingID, LocalBindingMutability,
 };
 pub use operator_metadata::{
     OperatorCallable, OperatorCallableRole, OperatorDeclaration, OperatorKey,
@@ -105,14 +106,15 @@ pub use types::{
     UniverseLevelOverflow,
 };
 
+use assignment_checking::CheckedAssignmentStatementDraft;
 use binding_checking::{local_binding_mutability, CheckedBindingStatementDraft};
 use declarations::DeclarationSyntaxDomain;
 use elaboration::{CheckedExpressionDraft, DeferredExpression, PrecheckedExpression};
 use implicit_conversions::{ImplicitConversionGraph, ImplicitConversionSearchSession};
 use integer_literals::{decode_int32_literal_value, Int32LiteralDecodeError};
 use local_scope::{
-    ActiveLocalResolution, ActiveLocalTypeShadow, FutureLocalBinding, LocalBindingEnvironment,
-    LocalBindingIntroduction,
+    ActiveLocalAssignmentResolution, ActiveLocalResolution, ActiveLocalTypeShadow,
+    FutureLocalBinding, LocalBindingEnvironment, LocalBindingIntroduction,
 };
 use operator_metadata::{OperatorCallableSource, OperatorMetadataIndexer};
 use overload::{DeferredCall, DeferredExplicitGenericArguments, DeferredOverloadSet};
@@ -781,6 +783,8 @@ pub enum HIRStatement {
     Expression(HIRExpressionStatement),
     /// A named or wildcard binding applied after checking its initializer.
     Binding(HIRBindingStatement),
+    /// A checked write to an existing writable local place.
+    Assignment(HIRAssignmentStatement),
     /// An ordered statement-position conditional chain with structurally joined flow.
     Conditional(HIRConditionalStatement),
     /// A return statement checked against the surrounding function result type.
@@ -795,6 +799,7 @@ impl HIRStatement {
         match self {
             HIRStatement::Expression(statement) => statement.span(),
             HIRStatement::Binding(statement) => statement.span(),
+            HIRStatement::Assignment(statement) => statement.span(),
             HIRStatement::Conditional(statement) => statement.span(),
             HIRStatement::Return(statement) => statement.span(),
             HIRStatement::ScrapReference(statement) => statement.span(),
@@ -806,6 +811,7 @@ impl HIRStatement {
         match self {
             HIRStatement::Expression(statement) => statement.control_flow_summary(),
             HIRStatement::Binding(statement) => statement.control_flow_summary(),
+            HIRStatement::Assignment(statement) => statement.control_flow_summary(),
             HIRStatement::Conditional(statement) => statement.control_flow_summary(),
             HIRStatement::Return(statement) => statement.control_flow_summary(),
             HIRStatement::ScrapReference(statement) => statement.control_flow_summary(),
@@ -817,6 +823,7 @@ impl HIRStatement {
         match self {
             Self::Expression(statement) => statement.expression.contains_error(),
             Self::Binding(statement) => statement.initializer().contains_error(),
+            Self::Assignment(statement) => statement.value().contains_error(),
             Self::Conditional(statement) => {
                 statement.arms.iter().any(|arm| {
                     arm.condition.contains_error()
@@ -1784,6 +1791,15 @@ impl<'hir> FunctionBodyEnvironment<'hir> {
         self.local_bindings?.resolve_active(name, span)
     }
 
+    /// Resolves an identifier specifically for place-required assignment.
+    fn resolve_active_local_assignment(
+        &self,
+        name: &str,
+        span: Span,
+    ) -> Option<ActiveLocalAssignmentResolution> {
+        self.local_bindings?.resolve_active_assignment(name, span)
+    }
+
     /// Finds local meaning that categorically shadows a type declaration.
     fn find_active_local_type_shadow(&self, name: &str) -> Option<ActiveLocalTypeShadow> {
         self.local_bindings?.find_active_type_shadow(name)
@@ -2414,6 +2430,7 @@ enum CheckedStatementDraft {
         expression: CheckedExpressionDraft,
     },
     Binding(CheckedBindingStatementDraft),
+    Assignment(CheckedAssignmentStatementDraft),
     Conditional {
         owner: solver::InferenceDraftOwner,
         span: Span,
@@ -2449,6 +2466,7 @@ impl CheckedStatementDraft {
         match self {
             Self::Binding(binding) => binding.named_recovery_type(),
             Self::Expression { .. }
+            | Self::Assignment(_)
             | Self::Conditional { .. }
             | Self::Return { .. }
             | Self::ScrapReference { .. } => None,
@@ -2476,6 +2494,9 @@ impl CheckedStatementDraft {
                 })
             }
             Self::Binding(binding) => HIRStatement::Binding(binding.zonk(checker, solved)?),
+            Self::Assignment(assignment) => {
+                HIRStatement::Assignment(assignment.zonk(checker, solved)?)
+            }
             Self::Conditional {
                 owner,
                 span,
@@ -5894,6 +5915,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 // Its binders are planned when that frame is entered and must
                 // never enter the enclosing sequence's future suffix.
                 StatementSyntax::If(_)
+                | StatementSyntax::Assignment(_)
                 | StatementSyntax::Expression(_)
                 | StatementSyntax::Return(_) => {}
             }
@@ -6008,6 +6030,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 SimpleBindingPatternAtomSyntax::Wildcard(_) => (None, None),
             },
             StatementSyntax::Expression(_)
+            | StatementSyntax::Assignment(_)
             | StatementSyntax::If(_)
             | StatementSyntax::Return(_)
             | StatementSyntax::ScrapReference(_) => (None, None),
@@ -6183,6 +6206,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                 &sequence.local_bindings,
                 local_introduction,
             ),
+            StatementSyntax::Assignment(statement) => {
+                let environment = environment.with_local_bindings(&sequence.local_bindings);
+                self.check_local_assignment_statement(statement_root, statement, &environment)
+                    .map(CheckedStatementDraft::Assignment)
+            }
             StatementSyntax::If(conditional) => self.check_conditional_statement(
                 statement_root,
                 statement.code_block_index,
@@ -8143,6 +8171,7 @@ impl<'program> HIRTreeDumper<'program> {
         match statement {
             HIRStatement::Expression(statement) => self.dump_expression_statement(statement),
             HIRStatement::Binding(statement) => self.dump_binding_statement(statement),
+            HIRStatement::Assignment(statement) => self.dump_assignment_statement(statement),
             HIRStatement::Conditional(statement) => self.dump_conditional_statement(statement),
             HIRStatement::Return(statement) => self.dump_return_statement(statement),
             HIRStatement::ScrapReference(statement) => self.dump_scrap_reference(statement),
@@ -8185,6 +8214,16 @@ impl<'program> HIRTreeDumper<'program> {
             HIRBindingPattern::Wildcard { .. } => self.line("binding _"),
         }
         self.indented(|dumper| dumper.dump_expression(statement.initializer()));
+    }
+
+    fn dump_assignment_statement(&mut self, statement: &HIRAssignmentStatement) {
+        let HIRPlace::Local(destination) = statement.destination();
+        self.line(format_args!(
+            "assign local#{} : {}",
+            destination.binding().ordinal(),
+            format_diagnostic_display(&self.types.display(destination.stored_type())),
+        ));
+        self.indented(|dumper| dumper.dump_expression(statement.value()));
     }
 
     fn dump_return_statement(&mut self, statement: &HIRReturnStatement) {

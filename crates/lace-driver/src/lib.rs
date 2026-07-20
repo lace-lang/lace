@@ -1701,6 +1701,7 @@ fn collect_scrap_references_in_statements(
         match statement {
             StatementSyntax::Expression(_)
             | StatementSyntax::Binding(_)
+            | StatementSyntax::Assignment(_)
             | StatementSyntax::Return(_) => {}
             StatementSyntax::If(conditional) => {
                 // Conditional arms are nested statement containers, but their

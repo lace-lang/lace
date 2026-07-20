@@ -1,0 +1,22 @@
+// RUN: %{lace} compile %s --emit hir | %{filecheck} %s
+
+func next(value: Int32) -> Int32 { return value }
+
+func advance(input: Int32) -> Int32
+{
+    var current = input
+    current = next(current)
+    current = next(current)
+    return current
+}
+
+// CHECK-LABEL: function advance(input: Int32) -> Int32
+// CHECK: var current local#0 : Int32
+// CHECK: assign local#0 : Int32
+// CHECK: call next : Int32
+// CHECK: read local#0 : Int32
+// CHECK: assign local#0 : Int32
+// CHECK: call next : Int32
+// CHECK: read local#0 : Int32
+// CHECK: return
+// CHECK: read local#0 : Int32

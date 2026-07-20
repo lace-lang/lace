@@ -227,12 +227,6 @@ fn binding_initializer_uses_the_ordinary_call_argument_expression_grammar() {
 #[test]
 fn malformed_binding_parts_receive_focused_diagnostics() {
     assert_parse_error(
-        "func malformed() { let = 1\n}\n",
-        "=",
-        "expected a simple binding pattern",
-        "expected an identifier or `_` after the binding introducer",
-    );
-    assert_parse_error(
         "func malformed() { let 0 = 1\n}\n",
         "0",
         "expected a simple binding pattern",

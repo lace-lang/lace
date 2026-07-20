@@ -1,0 +1,27 @@
+// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+
+func non_place() -> Int32
+{
+    1 = 2
+    return 0
+}
+
+func unknown_destination() -> Int32
+{
+    missing = 1
+    return 0
+}
+
+func mismatched_value() -> Int32
+{
+    var value: Int32 = 0
+    value = ()
+    return value
+}
+
+// CHECK: error: assignment destination must be a writable place
+// CHECK: this expression does not designate a local place
+// CHECK: error: unknown name `missing`
+// CHECK: name is not bound in this scope
+// CHECK: error: expected `Int32`, found `Unit`
+// CHECK: expression has the wrong type
