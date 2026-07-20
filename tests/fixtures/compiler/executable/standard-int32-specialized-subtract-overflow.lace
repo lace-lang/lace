@@ -1,0 +1,15 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --emit executable -o %{artifact}
+// RUN: trap -- %{artifact}
+
+// The argument expression constructs Int32's minimum without needing prefix
+// negation. Subtracting the specialized value N then crosses the lower bound.
+func decrement<N: Int32>(value: Int32) -> Int32
+{
+    return value - N
+}
+
+func main() -> Int32
+{
+    return decrement<1>((0 - 2147483647) - 1)
+}

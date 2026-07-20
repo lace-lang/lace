@@ -1,0 +1,10 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --emit executable -o %{artifact}
+// RUN: trap -- %{artifact}
+
+// Both operands are representable Int32 values, but their mathematical product
+// is not. Standard multiplication must use its checked kernel and trap.
+func main() -> Int32
+{
+    return 46341 * 46341
+}

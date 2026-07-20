@@ -1,0 +1,23 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --emit executable -o %{artifact}
+// RUN: exit 2 -- %{artifact}
+
+// Specialization must preserve ordinary calls to all four standard wrappers.
+// The value argument N becomes runtime Int32 data inside the specialized body;
+// it is not permission to rewrite the surrounding operators by spelling.
+func calculate<N: Int32>(left: Int32, right: Int32) -> Int32
+{
+    if left + N * right < 15
+    {
+        return 8 - N * right
+    }
+    else
+    {
+        return 99
+    }
+}
+
+func main() -> Int32
+{
+    return calculate<3>(2, 2)
+}

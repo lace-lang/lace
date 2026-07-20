@@ -1,0 +1,18 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --emit executable -o %{artifact}
+// RUN: exit 2 -- %{artifact}
+
+// This one expression crosses every standard Int32 wrapper and the normative
+// precedence graph. Its result distinguishes multiplication-before-addition,
+// comparison after arithmetic, and the selected subtraction branch.
+func main() -> Int32
+{
+    if 2 + 3 * 4 < 15
+    {
+        return 8 - 2 * 3
+    }
+    else
+    {
+        return 99
+    }
+}

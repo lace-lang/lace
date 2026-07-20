@@ -16,7 +16,7 @@ use lace_codegen_llvm::{
 };
 use lace_ir::{
     MonomorphicLIRCallable, MonomorphicLIRFunction, MonomorphicLIRInstructionKind,
-    MonomorphicLIRProgram,
+    MonomorphicLIRKernelIntrinsic, MonomorphicLIRProgram,
 };
 
 #[test]
@@ -335,6 +335,149 @@ fn programs_with_erased_unit_values_materialize_as_host_object_code() {
 }
 
 #[test]
+fn source_standard_int32_wrappers_retain_ordinary_calls_and_checked_llvm_operations() {
+    let program = monomorphic_program_with_prelude(
+        "func evaluate(left: Int32, right: Int32, limit: Int32) -> Int32 {\n\
+             if left + right * right < limit {\n\
+                 return left - right * right\n\
+             } else {\n\
+                 return 99\n\
+             }\n\
+         }\n\
+         func main() -> Int32 { return evaluate(8, 2, 20) }\n",
+    );
+    let evaluate = only_function_named(&program, "evaluate");
+    // Exact monomorphic call targets prove that source association selected
+    // ordinary wrappers. The LLVM call assertions below separately prove that
+    // code generation preserves those edges instead of rewriting by spelling.
+    let called_by_evaluate = evaluate
+        .blocks()
+        .iter()
+        .flat_map(|block| block.instructions())
+        .filter_map(|instruction| match instruction.kind() {
+            MonomorphicLIRInstructionKind::Call {
+                callable: MonomorphicLIRCallable::Function(function),
+                ..
+            } => Some(*function),
+            _ => None,
+        })
+        .collect::<HashSet<_>>();
+    let llvm_ir = generate_llvm_ir(&program).expect("standard operators should generate");
+    let object = generate_object(&program).expect("standard operators should form an object");
+    let evaluate_llvm = llvm_function_definition(&llvm_ir, evaluate.linkage_name());
+
+    for (name, expected_kernel) in [
+        ("+", MonomorphicLIRKernelIntrinsic::CheckedAddInt32),
+        ("-", MonomorphicLIRKernelIntrinsic::CheckedSubtractInt32),
+        ("*", MonomorphicLIRKernelIntrinsic::CheckedMultiplyInt32),
+        ("<", MonomorphicLIRKernelIntrinsic::SignedLessThanInt32),
+    ] {
+        let wrapper = only_function_named(&program, name);
+        assert!(
+            called_by_evaluate.contains(&wrapper.id()),
+            "ordinary `{name}` source should call its standard wrapper"
+        );
+        let [block] = wrapper.blocks() else {
+            panic!("the standard `{name}` wrapper should retain one block")
+        };
+        let [instruction] = block.instructions() else {
+            panic!("the standard `{name}` wrapper should retain one kernel call")
+        };
+        let MonomorphicLIRInstructionKind::Call {
+            callable: MonomorphicLIRCallable::KernelIntrinsic(actual_kernel),
+            ..
+        } = instruction.kind()
+        else {
+            panic!("the standard `{name}` wrapper should preserve its kernel identity")
+        };
+        assert_eq!(*actual_kernel, expected_kernel);
+        let wrapper_llvm = llvm_function_definition(&llvm_ir, wrapper.linkage_name());
+        assert!(
+            evaluate_llvm.lines().any(|line| {
+                line.contains(" call ") && line.contains(&format!("@{}(", wrapper.linkage_name()))
+            }),
+            "`evaluate` should retain an ordinary LLVM call to `{name}`:\n{evaluate_llvm}"
+        );
+        match expected_kernel {
+            MonomorphicLIRKernelIntrinsic::CheckedAddInt32 => {
+                assert_checked_wrapper_llvm(wrapper_llvm, "llvm.sadd.with.overflow.i32")
+            }
+            MonomorphicLIRKernelIntrinsic::CheckedSubtractInt32 => {
+                assert_checked_wrapper_llvm(wrapper_llvm, "llvm.ssub.with.overflow.i32")
+            }
+            MonomorphicLIRKernelIntrinsic::CheckedMultiplyInt32 => {
+                assert_checked_wrapper_llvm(wrapper_llvm, "llvm.smul.with.overflow.i32")
+            }
+            MonomorphicLIRKernelIntrinsic::SignedLessThanInt32 => {
+                assert!(wrapper_llvm.contains("icmp slt i32 %left, %right"));
+                for forbidden in ["with.overflow", "llvm.trap", "unreachable", "lace.checked."] {
+                    assert!(
+                        !wrapper_llvm.contains(forbidden),
+                        "comparison wrapper must not contain `{forbidden}`:\n{wrapper_llvm}"
+                    );
+                }
+            }
+            MonomorphicLIRKernelIntrinsic::WidenInt32ToInt => {
+                unreachable!("the standard executable operator family has no widening role")
+            }
+        }
+    }
+    assert!(!object.is_empty());
+}
+
+/// Returns one complete LLVM function definition selected by stable linkage.
+fn llvm_function_definition<'ir>(module: &'ir str, linkage_name: &str) -> &'ir str {
+    let linkage = format!("@{linkage_name}(");
+    let start = module
+        .match_indices("define ")
+        .find_map(|(start, _)| {
+            module[start..]
+                .lines()
+                .next()
+                .is_some_and(|line| line.contains(&linkage))
+                .then_some(start)
+        })
+        .unwrap_or_else(|| panic!("LLVM module should define `{linkage_name}`:\n{module}"));
+    let definition = &module[start..];
+    let end = definition
+        .find("\n}\n")
+        .map(|end| end + "\n}\n".len())
+        .unwrap_or_else(|| panic!("LLVM definition `{linkage_name}` should close:\n{definition}"));
+
+    &definition[..end]
+}
+
+fn assert_checked_wrapper_llvm(wrapper: &str, intrinsic: &str) {
+    assert!(
+        wrapper.contains(&format!(
+            "call {{ i32, i1 }} @{intrinsic}(i32 %left, i32 %right)"
+        )),
+        "checked wrapper should call `{intrinsic}`:\n{wrapper}"
+    );
+    let extractions = wrapper
+        .lines()
+        .filter(|line| line.contains("extractvalue { i32, i1 }"))
+        .collect::<Vec<_>>();
+    assert_eq!(extractions.len(), 2, "{wrapper}");
+    assert!(extractions.iter().any(|line| line.ends_with(", 0")));
+    assert!(extractions.iter().any(|line| line.ends_with(", 1")));
+
+    let branch = wrapper
+        .lines()
+        .find(|line| line.trim_start().starts_with("br i1 %lace.checked."))
+        .expect("a checked wrapper should branch on its extracted overflow bit");
+    let destinations = branch.trim().split(", label %").collect::<Vec<_>>();
+    let [condition, when_true, when_false] = destinations.as_slice() else {
+        panic!("an overflow branch should have true and false destinations: {branch}")
+    };
+    assert!(condition.ends_with(".overflow"), "{branch}");
+    assert!(when_true.ends_with(".trap"), "{branch}");
+    assert!(when_false.ends_with(".continue"), "{branch}");
+    assert!(wrapper.contains("call void @llvm.trap()"));
+    assert!(wrapper.lines().any(|line| line.trim() == "unreachable"));
+}
+
+#[test]
 fn checked_int32_arithmetic_uses_llvm_overflow_intrinsics_and_traps() {
     use lace_ir::cfg_test_support::{
         checked_add_int32_with_successor_parameter,
@@ -504,13 +647,47 @@ fn generate_object(program: &MonomorphicLIRProgram) -> Result<Vec<u8>, LLVMCodeG
 }
 
 fn monomorphic_program(text: &str) -> MonomorphicLIRProgram {
-    use lace_ir::{lower_checked_program, monomorphize_lir};
-    use lace_literate::TokenRange;
     use lace_sema::check_module;
-    use lace_source::{BytePosition, SourceManager};
+    use lace_source::SourceManager;
 
     let mut sources = SourceManager::new();
     let source_id = sources.add_source("llvm-code-generation-contract.lace", text);
+    let syntax = parse_module(&sources, source_id);
+    let checked = check_module(&syntax).expect("test source should pass semantic analysis");
+    monomorphize_checked_program(&checked)
+}
+
+/// Checks ordinary standard-library source before sealing it for LLVM.
+fn monomorphic_program_with_prelude(text: &str) -> MonomorphicLIRProgram {
+    use lace_sema::{
+        check_modules_with_prelude_and_scraps, ModuleSyntaxInput, PreludeSyntaxInput,
+        EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
+    };
+    use lace_source::SourceManager;
+
+    let mut sources = SourceManager::new();
+    let prelude_source = sources.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE);
+    let user_source = sources.add_source("llvm-standard-int32-contract.lace", text);
+    let prelude = parse_module(&sources, prelude_source);
+    let user = parse_module(&sources, user_source);
+    let checked = check_modules_with_prelude_and_scraps(
+        PreludeSyntaxInput::new(&prelude),
+        &[ModuleSyntaxInput::new(0, &user)],
+        &[],
+        &[],
+    )
+    .expect("the embedded prelude and standard Int32 source should check");
+
+    monomorphize_checked_program(&checked)
+}
+
+fn parse_module(
+    sources: &lace_source::SourceManager,
+    source_id: lace_source::SourceID,
+) -> lace_syntax::ModuleSyntax {
+    use lace_literate::TokenRange;
+    use lace_source::BytePosition;
+
     let source = sources.source(source_id).expect("test source should exist");
     let whole_file_span = source
         .span(BytePosition::new(0), source.text().end_position())
@@ -520,10 +697,13 @@ fn monomorphic_program(text: &str) -> MonomorphicLIRProgram {
     let module_chunk = chunks
         .module_chunk()
         .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-    let syntax =
-        lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("test source should parse");
-    let checked = check_module(&syntax).expect("test source should pass semantic analysis");
-    let generic = lower_checked_program(&checked);
+    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("test source should parse")
+}
+
+fn monomorphize_checked_program(checked: &lace_sema::CheckedProgram) -> MonomorphicLIRProgram {
+    use lace_ir::{lower_checked_program, monomorphize_lir};
+
+    let generic = lower_checked_program(checked);
     monomorphize_lir(&generic).unwrap_or_else(|error| {
         panic!(
             "test source should seal as monomorphic LIR: {:?}",

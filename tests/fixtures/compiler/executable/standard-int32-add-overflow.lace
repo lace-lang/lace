@@ -1,0 +1,10 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --emit executable -o %{artifact}
+// RUN: trap -- %{artifact}
+
+// Ordinary standard addition is checked at runtime. The mathematical result
+// cannot be represented by Int32 and must trap rather than wrap to its minimum.
+func main() -> Int32
+{
+    return 2147483647 + 1
+}

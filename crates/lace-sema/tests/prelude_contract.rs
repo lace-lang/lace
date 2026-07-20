@@ -8,10 +8,10 @@
 use lace_literate::TokenRange;
 use lace_sema::{
     check_modules_with_prelude_and_scraps, CheckedProgram, DeclContentKind, DeclOrigin, DeclRef,
-    HIRExpression, HIRFunction, HIRStatement, KernelIntrinsic, ModuleSyntaxInput, NameLookup,
-    OperatorMetadataProviderSource, PrecedenceAssociativity, PrecedenceComparison,
-    PreludeSyntaxInput, ProtocolSignature, SemanticError, SemanticFact, SemanticQuery,
-    SynthesizedDeclRole, TypeConvertibilityWitness, EMBEDDED_PRELUDE_SOURCE,
+    HIRCallExpression, HIRDeclaration, HIRExpression, HIRFunction, HIRStatement, KernelIntrinsic,
+    ModuleSyntaxInput, NameLookup, OperatorMetadataProviderSource, PrecedenceAssociativity,
+    PrecedenceComparison, PreludeSyntaxInput, ProtocolSignature, SemanticError, SemanticFact,
+    SemanticQuery, SynthesizedDeclRole, TypeConvertibilityWitness, EMBEDDED_PRELUDE_SOURCE,
 };
 use lace_source::{BytePosition, SourceID, SourceManager, Span};
 use lace_syntax::{ModuleSyntax, OperatorFixity};
@@ -250,6 +250,39 @@ fn checked_prelude_publishes_exact_standard_int32_operator_roles() {
             &checked,
             checked_function(&checked, role.function()),
             intrinsic,
+        );
+    }
+}
+
+#[test]
+fn runtime_standard_operators_select_the_exact_prelude_role_functions() {
+    let fixture = Fixture::new(
+        STANDARD_PRELUDE,
+        "func add(left: Int32, right: Int32) -> Int32 { return left + right }\n\
+         func subtract(left: Int32, right: Int32) -> Int32 { return left - right }\n\
+         func multiply(left: Int32, right: Int32) -> Int32 { return left * right }\n\
+         func less_than(left: Int32, right: Int32) -> Bool { return left < right }\n",
+    );
+    let checked = fixture
+        .check()
+        .expect("ordinary runtime source should select every standard operator");
+    let roles = checked
+        .prelude()
+        .expect("standard checking should publish prelude roles")
+        .roles()
+        .standard_int32_operators();
+
+    for (function_name, role) in [
+        ("add", roles.addition()),
+        ("subtract", roles.subtraction()),
+        ("multiply", roles.multiplication()),
+        ("less_than", roles.less_than()),
+    ] {
+        let call = returned_call(user_function_named(&checked, function_name));
+        assert_eq!(call.callee(), role.function());
+        assert_eq!(
+            call.call_site().operator_declaration(),
+            Some(role.operator())
         );
     }
 }
@@ -539,6 +572,31 @@ fn checked_function(checked: &CheckedProgram, declaration: DeclRef) -> &HIRFunct
     };
 
     function
+}
+
+fn user_function_named<'program>(
+    checked: &'program CheckedProgram,
+    name: &str,
+) -> &'program HIRFunction {
+    checked.modules()[0]
+        .declarations()
+        .iter()
+        .find_map(|declaration| match declaration {
+            HIRDeclaration::Function(function) if function.name() == name => Some(function),
+            HIRDeclaration::Function(_) | HIRDeclaration::Generic(_) => None,
+        })
+        .unwrap_or_else(|| panic!("expected one user function named `{name}`"))
+}
+
+fn returned_call(function: &HIRFunction) -> &HIRCallExpression {
+    let [HIRStatement::Return(return_statement)] = function.body().statements() else {
+        panic!("the operator fixture should contain one return")
+    };
+    let HIRExpression::Call(call) = strip_identity_coercions(return_statement.expression()) else {
+        panic!("the operator fixture should return one ordinary call")
+    };
+
+    call
 }
 
 fn assert_exact_kernel_wrapper(
