@@ -796,36 +796,6 @@ fn compile_executable_writes_runnable_binary() {
 }
 
 #[test]
-fn compile_executable_runs_generic_specialization_fixture() {
-    let input_path = workspace_path(
-        "examples/generic-specialization/src/generic-specialization/generic-specialization.lace.md",
-    );
-    let output_path = temporary_path("executable");
-
-    lace()
-        .args([
-            "compile",
-            input_path.to_str().unwrap(),
-            "--emit",
-            "executable",
-            "-o",
-            output_path.to_str().unwrap(),
-        ])
-        .assert()
-        .success()
-        .stdout("")
-        .stderr("");
-
-    let output = std::process::Command::new(&output_path).output().unwrap();
-
-    fs::remove_file(output_path).unwrap();
-
-    assert_eq!(output.status.code(), Some(7));
-    assert!(output.stdout.is_empty());
-    assert!(output.stderr.is_empty());
-}
-
-#[test]
 fn compile_hir_loads_literate_markdown_source() {
     let path = temporary_path(".lace.md");
     fs::write(

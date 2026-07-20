@@ -1,0 +1,24 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --emit executable -o %{artifact}
+// RUN: exit 7 -- %{artifact}
+
+interface Marker {}
+
+implement Marker for Int32 {}
+
+func choose<T: Marker, N: Int32>(value: T) -> Int32
+{
+    let _ = value
+    return N
+}
+
+func relay<U: Marker, M: Int32>(value: U) -> Int32
+{
+    return choose<U, M>(value)
+}
+
+func main() -> Int32
+{
+    let _ = choose<Int32, 3>(0)
+    return relay<Int32, 7>(0)
+}

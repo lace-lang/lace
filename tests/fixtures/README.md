@@ -1,23 +1,13 @@
 # Compiler Fixtures
 
 Compiler fixtures live under [`compiler`](compiler). They are ordinary Lace
-source files or literate Lace Markdown files with embedded `RUN:` and `CHECK:`
-directives.
+source files or literate Lace Markdown files with embedded process and output
+contracts. The complete directive vocabulary, isolation guarantees, and rules
+for adding new proofs are documented in the [compiler fixture
+contract](compiler/README.md).
 
-The current harness is intentionally small:
-
-- `RUN:` commands may use `%{lace}` for the just-built `lace` executable and
-  `%s` for the fixture path.
-- `RUN:` commands must pipe compiler stdout to `%{filecheck} %s`.
-- `RUN:` commands may prefix the compiler command with `not` to require failure.
-  Redirect stderr with `2>&1` when checking diagnostics.
-- `CHECK:`, `CHECK-LABEL:`, `CHECK-NEXT:`, and `CHECK-NOT:` directives are
-  evaluated by `litcheck-filecheck`.
-
-For now, Lace uses the `litcheck-filecheck` library from a small Rust harness
-rather than requiring developers to install a standalone `litcheck` binary.
-`trycmd`/`snapbox` remain available later for broader CLI snapshot tests if this
-FileCheck-oriented shape stops fitting compiler behavior tests.
+Lace uses the `litcheck-filecheck` library from its Rust harness rather than
+requiring developers to install a standalone `litcheck` binary.
 
 Run all compiler fixtures with:
 

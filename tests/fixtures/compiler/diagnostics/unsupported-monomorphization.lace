@@ -1,0 +1,9 @@
+// RUN: not %{lace} compile %s --emit llvm-ir 2>&1 | %{filecheck} %s
+
+func keep(value: Int) -> Int
+{
+    return value
+}
+
+// CHECK: error: monomorphic LIR currently supports only Int32 runtime values
+// CHECK-NEXT: unsupported-monomorphization.lace:3:1: this runtime type is outside the sealed Int32 subset

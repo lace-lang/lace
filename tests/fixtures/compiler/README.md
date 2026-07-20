@@ -1,0 +1,131 @@
+# Compiler Fixture Contract
+
+Compiler fixtures are self-contained plain Lace or literate Lace Markdown
+inputs. Each file embeds the commands that exercise it and, when useful, the
+FileCheck constraints that describe the observable result. The harness runs
+fixtures from `tests/fixtures/compiler` in sorted path order and reports every
+fixture that fails.
+
+## Run Directives
+
+A `RUN:` directive has one of three status contracts:
+
+```text
+// RUN: <command>
+// RUN: not <lace-compiler-command>
+// RUN: exit <N> -- <command>
+```
+
+- A bare command must terminate normally with status `0`.
+- `not` is reserved for a Lace compiler invocation that rejects its input by
+  terminating normally with status `1`. A compiler panic, abort, signal,
+  timeout, spawn failure, or any other exit status does not satisfy `not`.
+  Every `not` directive must end in a FileCheck assertion for the intended
+  diagnostic, so an unrelated status `1` cannot satisfy the fixture silently.
+- `exit N --` requires exactly the unsigned status `N` in the range `0..=255`.
+  Use it for an executable whose intended result is nonzero; `exit 1 --` is an
+  ordinary program result and is not treated as compiler rejection.
+
+Every command has a ten-second deadline. The harness launches the producer and
+its descendants in an isolated process group, kills that group on timeout,
+reaps the producer, and distinguishes timeout, signal, abort, compiler panic,
+spawn failure, and the wrong normal status in its failure report. Standard
+input is closed; fixture-controlled input is deferred to the external tracker.
+
+Commands are parsed into arguments and launched directly, without a shell.
+Shell variables, environment assignments, globbing, command substitution,
+redirection, `&&`, and general pipelines are not supported. Quoting may group
+literal argument text according to shell-word rules, but substitutions must be
+complete arguments rather than fragments such as `--output=%{artifact}`.
+
+The harness recognizes these complete-argument substitutions:
+
+- `%{lace}` is the just-built `lace` executable.
+- `%s` is the fixture source path.
+- `%{tmp}` is a unique temporary directory shared by all commands in this one
+  fixture.
+- `%{artifact}` is the fixture's conventional primary artifact path inside
+  `%{tmp}`.
+
+Each fixture receives a different temporary directory. The harness explicitly
+cleans it after both success and failure, with drop-time cleanup as a panic
+fallback. Commands in one fixture may therefore produce `%{artifact}` and
+consume it in a later `RUN:` directive without colliding with parallel or later
+fixtures.
+
+## Output Checks
+
+A command may end with this exact optional suffix:
+
+```text
+| %{filecheck} %s
+```
+
+The harness performs the check itself; this exact suffix is the only supported
+pipeline. Without the suffix, output is captured for failure reporting but is
+not checked.
+
+FileCheck sees stdout by default. A terminal `2>&1` immediately before the
+optional FileCheck suffix merges stderr into the checked stream:
+
+```text
+// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+```
+
+`CHECK:`, `CHECK-LABEL:`, `CHECK-NEXT:`, and `CHECK-NOT:` directives in the
+fixture constrain that selected stream. General separated stdout/stderr
+schemas, fixture-provided stdin, target predicates, auxiliary native inputs,
+and deterministic explicit-link fixtures remain owned by the external tracker.
+
+## Native Artifact Profile
+
+A fixture that emits or executes a host-native artifact must state the current
+environment profile once:
+
+```text
+// PROFILE: hosted-native-test
+```
+
+This records the host target, linker-driver defaults, startup/runtime support,
+and system-library assumptions exercised by the proof. It is not a Lace source
+semantic requirement and does not make libc or C APIs implicitly available to
+Lace programs.
+
+For example, an executable proof compiles into its isolated artifact and then
+asserts the program's exact result:
+
+```text
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --emit executable -o %{artifact}
+// RUN: exit 7 -- %{artifact}
+```
+
+## Adding Procedural Proofs
+
+Add each Procedural Language Core proof as soon as its prerequisite slice
+lands. Keep the source and its public command-line contract in one fixture:
+
+1. Put phase-output proofs under the corresponding `hir` or `lir` directory
+   and check only the semantic facts the test needs.
+2. Put rejected-source or unsupported-capability proofs under `diagnostics`,
+   use `not`, and check the focused diagnostic so an unrelated status `1`
+   cannot satisfy the test silently.
+3. Put runnable programs under `executable`, declare
+   `PROFILE: hosted-native-test`, compile to `%{artifact}`, and invoke it with
+   `exit N --` even when `N` is zero.
+4. Keep fixtures self-contained. If a proof needs controlled stdin, separate
+   stream assertions, target selection, or auxiliary objects/libraries, leave
+   that extension to later implementation instead of embedding shell behavior in `RUN:`.
+
+Run the complete corpus with:
+
+```sh
+cargo test -p lace-cli --test compiler_fixtures
+```
+
+Filter by fixture path while developing with:
+
+```sh
+LACE_FIXTURE_FILTER=generic-specialization \
+    cargo test -p lace-cli --test compiler_fixtures
+```
