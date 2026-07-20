@@ -9,6 +9,7 @@
 //!
 //! ```text
 //! syntax
+//!   -> declaration-associated tree (symbolic infix expressions only)
 //!   -> prechecked (already checked or contextually deferred)
 //!   -> checked-expression draft owned by one inference root
 //!        -> solve root -> zonk with solved capability -> checked HIR
@@ -26,7 +27,7 @@
 
 use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_source::Span;
-use lace_syntax::ExpressionSyntax;
+use lace_syntax::{ExpressionSyntax, InfixOperatorSequenceExpressionSyntax};
 
 use super::{
     implicit_conversions::{
@@ -34,6 +35,7 @@ use super::{
         DirectImplicitConversionResolution, KnownImplicitConversionPath,
         PreparedDirectImplicitConversion,
     },
+    operator_association::{associate_infix_operator_sequence, AssociatedInfixExpression},
     overload::{DeferredCall, DeferredOverloadSet},
     solver::{
         ActiveInferenceRoot, CandidateTypeConvertibility, GroundCandidateInferenceWorld,
@@ -431,24 +433,77 @@ impl<'syntax> SemanticChecker<'syntax> {
                     self.record_explicit_ascription_span(checked, ascription.span()),
                 )
             }
-            ExpressionSyntax::InfixOperatorSequence(_) => {
-                self.emit_inference_diagnostic(
-                    inference_root,
-                    Diagnostic::new(
-                        Severity::Error,
-                        "runtime operator expressions are not implemented yet",
-                        Label::new(
-                            expression.span(),
-                            "the prototype resolves `+` only while checking compile-time generic arguments",
-                        ),
-                    ),
-                );
+            ExpressionSyntax::InfixOperatorSequence(sequence) => {
+                self.precheck_infix_operator_sequence(inference_root, sequence)
+            }
+        }
+    }
+
+    /// Associates one complete flat sequence before any operand is prechecked.
+    ///
+    /// Metadata sealing precedes every semantic root. If sealing failed, its
+    /// declaration diagnostics already explain the invalid program, so the use
+    /// site becomes poisoned without manufacturing an unknown-operator or
+    /// overload cascade. A sealed store instead produces either a complete
+    /// identity-bearing tree or focused association diagnostics.
+    fn precheck_infix_operator_sequence(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        sequence: &InfixOperatorSequenceExpressionSyntax,
+    ) -> PrecheckedExpression {
+        let Some(metadata) = self.operator_metadata.as_ref() else {
+            return PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
+                sequence.span(),
+                self.types.error(),
+            )));
+        };
+        let association =
+            associate_infix_operator_sequence(metadata, metadata.program_closure(), sequence);
+        match association {
+            Ok(associated) => {
+                self.diagnose_unimplemented_associated_infix_elaboration(inference_root, associated)
+            }
+            Err(failure) => {
+                for diagnostic in failure.into_diagnostics() {
+                    self.emit_inference_diagnostic(inference_root, diagnostic);
+                }
                 PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
-                    expression.span(),
+                    sequence.span(),
                     self.types.error(),
                 )))
             }
         }
+    }
+
+    /// Diagnoses the unsupported call-elaboration phase after association.
+    ///
+    /// The complete associated tree reaches this boundary before any operand
+    /// is checked. Current recovery emits one capability diagnostic and
+    /// returns error-typed HIR without inspecting those operands. A later
+    /// call-elaboration implementation must consume the exact identities and
+    /// structure supplied here; type or overload evidence cannot reassociate
+    /// the source sequence.
+    fn diagnose_unimplemented_associated_infix_elaboration(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        associated: AssociatedInfixExpression<'_>,
+    ) -> PrecheckedExpression {
+        let span = associated.span();
+        self.emit_inference_diagnostic(
+            inference_root,
+            Diagnostic::new(
+                Severity::Error,
+                "operator-call elaboration is not implemented yet",
+                Label::new(
+                    span,
+                    "operator precedence is resolved, but the associated calls are not checked yet",
+                ),
+            ),
+        );
+        PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
+            span,
+            self.types.error(),
+        )))
     }
 
     /// Completes a prechecked expression using a required destination type.

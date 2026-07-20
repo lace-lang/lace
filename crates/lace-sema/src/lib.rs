@@ -15,6 +15,7 @@ mod identity;
 mod implicit_conversions;
 mod local_scope;
 mod locals;
+mod operator_association;
 mod operator_metadata;
 mod overload;
 mod prelude;
