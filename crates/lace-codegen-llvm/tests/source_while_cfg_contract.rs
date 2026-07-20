@@ -1,16 +1,17 @@
 //! Source-driven native-lowering contract for loop-carried SSA state.
 //!
-//! This test begins with ordinary Lace source and observes the graph after
+//! These tests begin with ordinary Lace source and observe the graph after
 //! semantic checking, generic lowering, specialization, monomorphic sealing,
-//! and LLVM emission. It proves that mutable loop state remains register SSA:
-//! the header owns typed phis, the body supplies its final versions, and no
-//! stack-storage fallback is introduced.
+//! and LLVM emission. Monomorphic loop headers retain every typed semantic
+//! carrier in source order. LLVM materializes phis only for value-bearing
+//! carriers, erases Unit positions without shifting later values, and never
+//! introduces stack storage for source mutation.
 
 use lace_codegen_llvm::{
     generate_target_artifact_with_llvm, LLVMCodeGenerationError, Target, TargetArtifact,
     TargetArtifactFormat,
 };
-use lace_ir::{MonomorphicLIRFunction, MonomorphicLIRProgram};
+use lace_ir::{MonomorphicLIRFunction, MonomorphicLIRProgram, MonomorphicLIRType};
 use lace_literate::TokenRange;
 use lace_source::{BytePosition, SourceManager};
 
@@ -58,6 +59,120 @@ fn source_while_emits_verified_header_phis_and_host_object_code() {
     assert!(!object.is_empty());
 }
 
+#[test]
+fn specialized_unit_carrier_erases_without_shifting_material_loop_phis() {
+    const SOURCE: &str =
+        "interface Marker {}\n\
+         implement Marker for Int32 {}\n\
+         implement Marker for Unit {}\n\
+         func relay<T: Marker>(value: T) -> T { return value }\n\
+         func cycle<T: Marker>(condition: Bool, old: T, replacement: T, initial_count: Int32, next_count: Int32) -> T {\n\
+             var current = old\n\
+             var running = condition\n\
+             var count = initial_count\n\
+             while running {\n\
+                 current = relay<T>(replacement)\n\
+                 running = false\n\
+                 count = next_count\n\
+             }\n\
+             return current\n\
+         }\n\
+         func cycle_i32(condition: Bool, old: Int32, replacement: Int32, initial_count: Int32, next_count: Int32) -> Int32 {\n\
+             return cycle<Int32>(condition, old, replacement, initial_count, next_count)\n\
+         }\n\
+         func cycle_unit(condition: Bool, old: Unit, replacement: Unit, initial_count: Int32, next_count: Int32) -> Unit {\n\
+             return cycle<Unit>(condition, old, replacement, initial_count, next_count)\n\
+         }\n";
+    let program = monomorphic_program(SOURCE);
+    let llvm_ir = generate_llvm_ir(&program).expect("both specialized loops should verify");
+    let object = generate_object(&program).expect("both specialized loops should form host code");
+
+    let unit_cycle = function_named_with_return_type(&program, "cycle", MonomorphicLIRType::Unit);
+    let unit_header = unit_cycle
+        .blocks()
+        .iter()
+        .find(|block| block.display_name() == Some("while.0.header"))
+        .expect("cycle<Unit> should retain its loop header");
+    assert_eq!(
+        unit_header
+            .parameters()
+            .iter()
+            .map(|parameter| parameter.type_())
+            .collect::<Vec<_>>(),
+        vec![
+            MonomorphicLIRType::Unit,
+            MonomorphicLIRType::Bool,
+            MonomorphicLIRType::Int32,
+        ],
+        "Unit remains a typed, positionally aligned LIR carrier"
+    );
+    let unit_body = llvm_function_definition(&llvm_ir, unit_cycle);
+    let unit_phis = unit_body
+        .lines()
+        .filter(|line| line.contains(" = phi "))
+        .collect::<Vec<_>>();
+    assert_eq!(unit_phis.len(), 2, "{unit_body}");
+    assert!(unit_phis[0].contains(" phi i1 "), "{}", unit_phis[0]);
+    assert!(
+        unit_phis[0].contains("%condition")
+            && unit_phis[0].contains("false")
+            && unit_phis[0].contains("%while.0.body"),
+        "{}",
+        unit_phis[0]
+    );
+    assert!(unit_phis[1].contains(" phi i32 "), "{}", unit_phis[1]);
+    assert!(
+        unit_phis[1].contains("%initial_count")
+            && unit_phis[1].contains("%next_count")
+            && unit_phis[1].contains("%while.0.body"),
+        "{}",
+        unit_phis[1]
+    );
+    let unit_header_line = unit_body
+        .lines()
+        .next()
+        .expect("the Unit specialization should have an LLVM definition");
+    assert!(unit_header_line.starts_with("define void "), "{unit_body}");
+    assert!(!unit_header_line.contains("%old"), "{unit_header_line}");
+    assert!(
+        !unit_header_line.contains("%replacement"),
+        "{unit_header_line}"
+    );
+    assert!(
+        unit_body
+            .lines()
+            .any(|line| line.trim_start().starts_with("call void ") && line.ends_with("()")),
+        "the relay<Unit> call should retain control effects but no Unit operand:\n{unit_body}"
+    );
+
+    let int32_cycle = function_named_with_return_type(&program, "cycle", MonomorphicLIRType::Int32);
+    let int32_body = llvm_function_definition(&llvm_ir, int32_cycle);
+    let int32_phis = int32_body
+        .lines()
+        .filter(|line| line.contains(" = phi "))
+        .collect::<Vec<_>>();
+    assert_eq!(int32_phis.len(), 3, "{int32_body}");
+    assert!(int32_phis[0].contains(" phi i32 "), "{}", int32_phis[0]);
+    assert!(int32_phis[0].contains("%old"), "{}", int32_phis[0]);
+    assert!(int32_phis[1].contains(" phi i1 "), "{}", int32_phis[1]);
+    assert!(int32_phis[2].contains(" phi i32 "), "{}", int32_phis[2]);
+    assert!(
+        int32_phis[2].contains("%initial_count") && int32_phis[2].contains("%next_count"),
+        "{}",
+        int32_phis[2]
+    );
+
+    for body in [&unit_body, &int32_body] {
+        for storage_operation in ["alloca ", "load ", "store "] {
+            assert!(
+                !body.contains(storage_operation),
+                "specialized loop carriers must remain SSA, without `{storage_operation}`:\n{body}"
+            );
+        }
+    }
+    assert!(!object.is_empty());
+}
+
 fn monomorphic_program(source: &str) -> MonomorphicLIRProgram {
     let mut sources = SourceManager::new();
     let source_id = sources.add_source("source-while-cfg-contract.lace", source);
@@ -94,6 +209,22 @@ fn function_named<'program>(
         .collect::<Vec<_>>();
     let [function] = matching.as_slice() else {
         panic!("expected one monomorphic `{name}`, found {matching:#?}")
+    };
+    function
+}
+
+fn function_named_with_return_type<'program>(
+    program: &'program MonomorphicLIRProgram,
+    name: &str,
+    return_type: MonomorphicLIRType,
+) -> &'program MonomorphicLIRFunction {
+    let matching = program
+        .functions()
+        .iter()
+        .filter(|function| function.display_name() == name && function.return_type() == return_type)
+        .collect::<Vec<_>>();
+    let [function] = matching.as_slice() else {
+        panic!("expected one `{name}` returning {return_type:?}, found {matching:#?}")
     };
     function
 }

@@ -171,6 +171,82 @@ pub(crate) fn body_defined_backedge_program(presentation: BlockPresentation) -> 
     program
 }
 
+/// Builds a loop whose checked-add result directly supplies its backedge.
+///
+/// Checked arithmetic expands one logical LIR block into LLVM operation,
+/// trap, and continuation blocks. Making the result a header argument forces
+/// the backend to name that generated continuation as the phi predecessor;
+/// naming the source-level `body` block would produce an invalid LLVM graph.
+///
+pub(crate) fn checked_add_int32_backedge_program(
+    presentation: BlockPresentation,
+) -> GenericLIRProgram {
+    let mut program = lower_program(
+        "func checked_add_loop(condition: Bool, initial: Int32, step: Int32) -> Int32 { return initial }\n",
+    );
+    let source = function_named(&program, "checked_add_loop");
+    let [condition, initial, step] = source.parameters() else {
+        panic!("the checked-add loop fixture has condition, initial, and step parameters")
+    };
+    let mut builder = GenericLIRFunctionBuilder::replacing_body(source);
+    let entry = builder.create_block(Some("entry".to_owned()), source.source_span());
+    let header = builder.create_block(Some("header".to_owned()), None);
+    let body = builder.create_block(Some("body".to_owned()), None);
+    let exit = builder.create_block(Some("exit".to_owned()), None);
+    builder.select_entry_block(entry).unwrap();
+    let carried = builder
+        .append_block_parameter(header, source.return_type(), None)
+        .unwrap();
+    let next = builder
+        .append_instruction(
+            body,
+            source.return_type(),
+            None,
+            GenericLIRInstructionKind::Call {
+                callable: GenericLIRCallableReference::KernelIntrinsic(
+                    GenericLIRKernelIntrinsic::CheckedAddInt32,
+                ),
+                arguments: vec![carried, step.value()],
+            },
+        )
+        .unwrap();
+    builder
+        .terminate_block(
+            entry,
+            None,
+            GenericLIRTerminatorKind::Branch(GenericLIRBranchDestination::new(
+                header,
+                vec![initial.value()],
+            )),
+        )
+        .unwrap();
+    builder
+        .terminate_block(
+            header,
+            None,
+            GenericLIRTerminatorKind::ConditionalBranch {
+                condition: condition.value(),
+                true_destination: GenericLIRBranchDestination::new(body, Vec::new()),
+                false_destination: GenericLIRBranchDestination::new(exit, Vec::new()),
+            },
+        )
+        .unwrap();
+    builder
+        .terminate_block(
+            body,
+            None,
+            GenericLIRTerminatorKind::Branch(GenericLIRBranchDestination::new(header, vec![next])),
+        )
+        .unwrap();
+    builder
+        .terminate_block(exit, None, GenericLIRTerminatorKind::Return(carried))
+        .unwrap();
+    let mut replacement = builder.seal_function().unwrap();
+    apply_presentation(&mut replacement, presentation);
+    program.replace_test_function(replacement);
+    program
+}
+
 /// Builds a reversed two-block graph with an ordinary dominated value use.
 ///
 /// The entry block defines an Int32 constant, then its successor returns that

@@ -1,0 +1,89 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --emit executable -o %{artifact}
+// RUN: %{artifact}
+
+// This fixture observes the runtime cases that graph-shape contracts cannot:
+// pre-test zero iteration, an explicitly stopped single iteration, repeated
+// and nested backedges, and both exits from a loop with a terminating body.
+
+func equal(left: Int32, right: Int32) -> Bool
+{
+    if left < right
+    {
+        return false
+    }
+    if right < left
+    {
+        return false
+    }
+    return true
+}
+
+func zero_iterations() -> Int32
+{
+    var value: Int32 = 17
+    while false
+    {
+        value = 99
+    }
+    return value
+}
+
+func one_iteration() -> Int32
+{
+    var value: Int32 = 0
+    var running = true
+    while running
+    {
+        value = value + 1
+        running = false
+    }
+    return value
+}
+
+func multiple_iterations() -> Int32
+{
+    var value: Int32 = 0
+    while value < 3
+    {
+        value = value + 1
+    }
+    return value
+}
+
+func nested_iterations() -> Int32
+{
+    var total: Int32 = 0
+    var outer: Int32 = 0
+    while outer < 2
+    {
+        var inner: Int32 = 0
+        while inner < 3
+        {
+            total = total + 1
+            inner = inner + 1
+        }
+        outer = outer + 1
+    }
+    return total
+}
+
+func terminating_body(condition: Bool, body_value: Int32, exit_value: Int32) -> Int32
+{
+    while condition
+    {
+        return body_value
+    }
+    return exit_value
+}
+
+func main() -> Int32
+{
+    if equal(zero_iterations(), 17) {} else { return 1 }
+    if equal(one_iteration(), 1) {} else { return 2 }
+    if equal(multiple_iterations(), 3) {} else { return 3 }
+    if equal(nested_iterations(), 6) {} else { return 4 }
+    if equal(terminating_body(true, 23, 29), 23) {} else { return 5 }
+    if equal(terminating_body(false, 23, 29), 29) {} else { return 6 }
+    return 0
+}

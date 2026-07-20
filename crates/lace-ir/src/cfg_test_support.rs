@@ -14,8 +14,8 @@
 //! All are intended for compiler-crate contracts, not production construction.
 
 use crate::generic_cfg_test_support::{
-    body_defined_backedge_program, executable_binary_int32_kernel_program,
-    forward_dominated_use_program, generic_diamond_program,
+    body_defined_backedge_program, checked_add_int32_backedge_program,
+    executable_binary_int32_kernel_program, forward_dominated_use_program, generic_diamond_program,
     signed_less_than_int32_constant_program, BlockPresentation,
 };
 use crate::{
@@ -35,6 +35,14 @@ pub fn generic_diamond_in_reversed_presentation() -> MonomorphicLIRProgram {
 /// Returns a reversed loop whose backedge carries a body-defined Int32 value.
 pub fn body_defined_backedge_in_reversed_presentation() -> MonomorphicLIRProgram {
     seal_fixture(body_defined_backedge_program(BlockPresentation::Reversed))
+}
+
+/// Returns a reversed loop whose checked-add result directly supplies its backedge.
+///
+pub fn checked_add_int32_on_reversed_loop_backedge() -> MonomorphicLIRProgram {
+    seal_fixture(checked_add_int32_backedge_program(
+        BlockPresentation::Reversed,
+    ))
 }
 
 /// Returns a reversed forward graph whose successor uses an entry-defined value.
@@ -91,6 +99,7 @@ mod tests {
             generic_diamond_in_allocation_order(),
             generic_diamond_in_reversed_presentation(),
             body_defined_backedge_in_reversed_presentation(),
+            checked_add_int32_on_reversed_loop_backedge(),
             forward_dominated_use_in_reversed_presentation(),
             checked_add_int32_with_successor_parameter(),
             checked_subtract_int32_with_successor_parameter(),

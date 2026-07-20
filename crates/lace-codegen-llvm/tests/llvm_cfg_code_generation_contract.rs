@@ -5,21 +5,24 @@
 // those facts without rediscovering source semantics and without confusing a
 // block's vector position or display name with its stable identity.
 //
-// Surface Lace does not yet lower structured control flow, so these black-box
-// tests consume immutable fixtures from `lace-ir`'s explicit test-support
-// feature. The fixtures still cross the production specialization and sealing
-// boundaries. They let this crate specify the observable LLVM graph
-// independently of the backend implementation, while keeping builders and
-// mutation outside the backend's reach.
+// These black-box tests consume immutable fixtures from `lace-ir`'s explicit
+// test-support feature for graphs whose hidden kernel calls ordinary Lace
+// source cannot name, and for deliberately reordered block presentations. The
+// fixtures still cross the production specialization and sealing boundaries.
+// They let this crate specify the observable LLVM graph independently of the
+// backend implementation, while keeping builders and mutation outside the
+// backend's reach.
 //
-// The contracts exercise three distinct translation pressures:
+// The contracts exercise four distinct translation pressures:
 //
 // - a dominance-compatible traversal must make ordinary definitions available
 //   even when their uses appear first in the LIR presentation;
 // - block parameters become LLVM phi nodes whose incoming values are attached
 //   by exact predecessor edges; and
 // - Unit block parameters remain semantic LIR values but erase together with
-//   their incoming arguments at the LLVM boundary.
+//   their incoming arguments at the LLVM boundary; and
+// - a checked operation that splits one logical block must expose its generated
+//   continuation as the physical predecessor of any outgoing phi edge.
 
 use std::collections::BTreeMap;
 
@@ -28,8 +31,9 @@ use lace_codegen_llvm::{
     TargetArtifactFormat,
 };
 use lace_ir::cfg_test_support::{
-    body_defined_backedge_in_reversed_presentation, forward_dominated_use_in_reversed_presentation,
-    generic_diamond_in_allocation_order, generic_diamond_in_reversed_presentation,
+    body_defined_backedge_in_reversed_presentation, checked_add_int32_on_reversed_loop_backedge,
+    forward_dominated_use_in_reversed_presentation, generic_diamond_in_allocation_order,
+    generic_diamond_in_reversed_presentation,
 };
 use lace_ir::{MonomorphicLIRFunction, MonomorphicLIRProgram, MonomorphicLIRType};
 
@@ -153,6 +157,56 @@ fn body_defined_backedge_patches_a_loop_phi_and_emits_verified_object_code() {
     assert!(phi.contains("%entry"), "{phi}");
     assert!(phi.contains("1, %body"), "{phi}");
     let object = generate_object(&program).expect("the CFG should pass verification and emit");
+    assert!(!object.is_empty());
+}
+
+#[test]
+fn checked_add_continuation_is_the_physical_loop_backedge_predecessor() {
+    let program = checked_add_int32_on_reversed_loop_backedge();
+    let function =
+        only_function_named_with_result(&program, "checked_add_loop", MonomorphicLIRType::Int32);
+    let llvm_ir = generate_llvm_ir(&program).expect("the checked loop backedge should generate");
+    let body = llvm_function_definition(&llvm_ir, function);
+    let phi = body
+        .lines()
+        .find(|line| line.contains(" = phi i32 ") && line.contains("%initial"))
+        .unwrap_or_else(|| panic!("the loop header should materialize its carried value:\n{body}"));
+
+    assert!(phi.contains("%initial") && phi.contains("%entry"), "{phi}");
+    let backedge = phi
+        .split("], [ ")
+        .nth(1)
+        .and_then(|incoming| incoming.strip_suffix(" ]"))
+        .unwrap_or_else(|| panic!("the header phi should have a second incoming pair: {phi}"));
+    let (value, predecessor) = backedge
+        .split_once(", ")
+        .unwrap_or_else(|| panic!("the backedge should contain value and predecessor: {phi}"));
+    let checked_prefix = value
+        .strip_suffix(".value")
+        .unwrap_or_else(|| panic!("the checked backedge should carry its value result: {phi}"));
+    assert!(
+        checked_prefix.starts_with("%lace.checked.")
+            && predecessor == format!("{checked_prefix}.continue"),
+        "the checked result must arrive from its generated continuation:\n{phi}\n\n{body}"
+    );
+    assert!(
+        !phi.contains("%body"),
+        "the logical LIR body is not the physical backedge predecessor:\n{phi}"
+    );
+    let continuation_label = format!("{}:", predecessor.trim_start_matches('%'));
+    let mut continuation = body
+        .lines()
+        .skip_while(|line| !line.trim_start().starts_with(continuation_label.as_str()));
+    assert!(
+        continuation.next().is_some(),
+        "missing `{continuation_label}`:\n{body}"
+    );
+    assert_eq!(
+        continuation.next().map(str::trim),
+        Some("br label %header"),
+        "the checked continuation itself must own the logical backedge"
+    );
+    let object = generate_object(&program).expect("the checked loop should verify and emit");
     assert!(!object.is_empty());
 }
 
