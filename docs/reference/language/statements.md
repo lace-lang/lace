@@ -78,12 +78,15 @@ Expression Statements
 ---------------------
 
 An expression may appear as a statement.
-The expression of an expression statement must be of type `Unit`, or of an uninhabited type such as the built-in `Never` type:
+The expression of an expression statement must be of type `Unit`, or have a source type that is statically known to be uninhabited, such as the built-in `Never` type:
 
 ```
 print("hello")
 do_something()
 ```
+
+Evaluating an expression with a statically known uninhabited source type has no normal continuation.
+It therefore affects [reachability](#control-flow-summaries-and-reachability); contextual conversion does not turn it into a value that may be silently discarded.
 
 If the programmer wishes to evaluate an expression that returns a non-`Unit` value purely for its side effects, the result must be explicitly discarded with a wildcard binding:
 
@@ -213,6 +216,10 @@ else
 The `else if` and `else` clauses are optional.
 Multiple `else if` clauses may be chained.
 Each condition follows the rules described in [Conditions](#conditions).
+Control-flow analysis first accounts for whether evaluation of each condition continues normally and then joins the reachable arms.
+A chain with a final `else` has a normal continuation exactly when at least one reachable arm has one.
+A chain without a final `else` also has a normal continuation through the all-false outcome whenever condition evaluation can reach that outcome.
+The analysis does not use constant values to remove written outcomes from that join.
 
 ### Guard Statements
 
@@ -522,8 +529,160 @@ A `return` statement exits the current function, optionally providing a return v
 return result
 ```
 
-A bare `return` (with no expression) implicitly returns a value of `Unit` type.
-This is appropriate for functions without an explicit return-type clause, which have an implicit return type of `Unit`.
+The returned expression is checked against the function's result type.
+The ordinary implicit-conversion rules apply, so an expression with a statically known uninhabited source type may be returned from any function and another expression may be returned when the required conversion to the result type is available.
+
+A bare `return` (with no expression) returns the unique value of `Unit`, exactly as if the statement were `return ()`.
+It is valid only when `Unit` is implicitly convertible to the function's result type.
+In the standard environment this normally means that the result type is `Unit`, whether it was written explicitly or supplied by an omitted return-type clause:
+
+```
+func finish_explicitly()
+{
+    return
+}
+
+func invalid_answer() -> Int32
+{
+    return // error: Unit is not convertible to Int32
+}
+```
+
+An environment may define a conversion that makes bare `return` valid for some non-`Unit` result type.
+That conversion does not authorize silent fallthrough: only a result type definitionally equal to `Unit` may receive the implicit value supplied at the closing brace.
+
+When evaluation of its operand continues, a valid `return` explicitly transfers control to the exit of the current function.
+If operand evaluation does not continue, that transfer is never performed, but execution still cannot reach the following statement.
+
+Function Completion
+-------------------
+
+This section governs the braced body of an ordinary function declaration.
+[Braced closures](./expressions.md#braced-closure-completion) use the same contract, but accessor, coroutine, and other bodies whose purpose is to yield rather than return have their own completion rules.
+
+An ordinary function body **falls through** when execution reaches its closing brace.
+Fallthrough is permitted only when the function's result type is definitionally equal to `Unit`; reaching the closing brace then performs an implicit `return ()`:
+
+```
+func finish_implicitly()
+{
+}
+
+func finish_implicitly_too() -> Unit
+{
+}
+```
+
+Every other result type must have no reachable path to the closing brace because the brace supplies no implicit value of that type.
+This rule applies uniformly to inhabited types, custom uninhabited types, generic or otherwise opaque types, and `Never`.
+Each reachable path must return a suitable value or otherwise fail to reach the closing brace; an explicit `return` is not required on a path that cannot continue normally.
+
+```
+func diverge() -> Never
+{
+    return diverge()
+}
+
+func terminate_without_answer() -> Int32
+{
+    diverge()
+}
+
+func missing_answer() -> Int32
+{
+    // error: the body may reach the closing brace without producing an Int32
+}
+
+func impossible_completion() -> Never
+{
+    // error: a Never-returning function may not reach the closing brace
+}
+
+func missing_generic<T>() -> T
+{
+    // error: an opaque result type receives no implicit value
+}
+```
+
+These errors belong to semantic checking.
+A later lowering or code-generation phase may rely on every checked function body either returning the required result or not continuing normally.
+
+Control-Flow Summaries and Reachability
+---------------------------------------
+
+Semantic checking assigns each statement and statement sequence a syntax-directed **control-flow summary**.
+A **normal continuation** proceeds to the next statement in a sequence or, at the end of a function body, reaches its closing brace.
+An **explicit transfer** redirects execution to a resolved target, as `return`, `break`, `continue`, and a `raise` statement do.
+A construct **does not continue normally** when none of its reachable paths reaches the following statement, whether because of an explicit transfer, abrupt termination such as a panic, or divergence.
+Here **divergence** means nontermination, such as an infinite loop or recursion; it does not include every way that execution can fail to continue normally.
+
+The summary records whether normal continuation is possible and enough information about explicit-transfer targets for enclosing constructs to handle them.
+It is conservative over the paths established by the checked syntax and applies these composition rules:
+
+* If evaluation of a `return` operand continues, the statement transfers to the current function's exit. In all cases a valid `return` has no normal continuation to the next statement.
+* If evaluation of a `break` argument continues, or the `break` has no argument, the statement transfers to its resolved destination. A noncontinuing argument's outcome is preserved and the transfer is never performed. In all cases a valid `break` has no normal continuation to the next statement.
+* A `continue` evaluates its arguments in source order. If every argument continues, or the statement has no arguments, it transfers to its resolved destination. A noncontinuing argument's outcome is preserved and the transfer is never performed. In all cases a valid `continue` has no normal continuation to the next statement. Whether an enclosing construct can continue normally after a performed `break` or `continue` depends on that destination and the construct's own rules.
+* If evaluation of a `raise` operand continues, the statement transfers to its resolved error-handling destination. In all cases a valid `raise` has no normal continuation to the next statement; when its operand does not continue, the operand's outcome is preserved and the transfer is never performed.
+* Evaluating a subexpression whose source type is statically known to be uninhabited does not continue normally. Contextual conversion of the enclosing checked expression does not restore a continuation.
+* A sequence is checked from left to right. Once one statement does not continue normally on any reachable path, the remaining suffix is unreachable.
+* An `if`/`else if`/`else` chain first accounts for condition evaluation in source order. A path on which condition evaluation does not continue does not reach an arm. Among paths on which it does continue, every written outcome is considered reachable without constant-value reasoning. A final `else` joins the reachable arms; without one, the all-false outcome contributes a normal continuation whenever evaluation can reach it.
+* An unconditional `loop` has a normal continuation after the loop exactly when a reachable `break` whose argument evaluation can continue targets that loop. Reaching the end of its body begins another iteration, as does a performed `continue` transfer targeting the loop. By contrast, `while` and `for` loops conservatively retain their condition-false or zero-iteration continuation whenever evaluation can reach it.
+
+Other exhaustive branching constructs apply the same reachable-alternatives principle.
+For example, an exhaustive `match` has no normal continuation when every reachable arm has none.
+
+The first statement in each maximal structurally unreachable suffix is an error at that statement's source location:
+
+```
+func duplicate_answer() -> Int32
+{
+    return 1
+    return 2 // error: this statement is unreachable
+}
+
+func stop() -> Never
+{
+    stop()
+}
+
+func unreachable_after_stop()
+{
+    stop()
+    return // error: this statement is unreachable
+}
+```
+
+The compiler may continue checking later statements in that suffix to diagnose independent errors as part of recovery, but it does not issue a redundant reachability error for every statement in the same suffix.
+
+The same summaries determine whether a function body can reach its closing brace:
+
+```
+func choose(condition: Bool) -> Int32
+{
+    if condition
+    {
+        return 1
+    }
+    else
+    {
+        return 2
+    }
+}
+
+func incomplete(condition: Bool) -> Int32
+{
+    if condition
+    {
+        return 1
+    }
+    // error: the false path can reach the closing brace
+}
+```
+
+This analysis does not prove arbitrary propositions about execution.
+In particular, it does not mark a branch unreachable because its condition constant-folds to `false`, infer definite transfer because a condition constant-folds to `true`, or try to prove that a `while` or `for` loop never terminates.
+Treating an unconditional `loop` without a reachable `break` as noncontinuing follows directly from its syntax and resolved transfer targets; it requires no termination proof.
+Programmers may use an explicit control-transfer construct when a path must be visibly non-completing.
 
 Break and Continue
 ------------------

@@ -125,7 +125,7 @@ Parenthesized, comma-separated expressions form tuple values:
 
 The rules for parenthesized expressions and tuples are:
 
-* An empty pair of parentheses `()` is a zero-element tuple. The zero-element tuple is the *unit value* in Lace; the built-in type `Unit` is an alias for the zero-element tuple type.
+* An empty pair of parentheses `()` is the unique value of the zero-element tuple type. In type position, `()`, `Unit`, and `Tuple<>` are definitionally equal spellings of that same [unit type](./types.md#unit).
 * A single expression inside parentheses is a parenthesized expression, not a tuple. `(x + y)` is equivalent to `x + y`.
 * Two or more comma-separated expressions inside parentheses form an N-element tuple (N >= 2).
 
@@ -807,6 +807,39 @@ The result-type clause (`-> T`) may also be elided when the result type can be i
 let sorted = numbers.sorted(by: func (a, b) { return a < b })
 ```
 
+### Braced Closure Completion
+
+A braced closure body obeys the same [completion and reachability rules](./statements.md#function-completion) as an ordinary function body.
+After its result type is resolved, the body may reach its closing brace only when that result is definitionally equal to `Unit`; doing so implicitly returns `()`.
+
+When the result-type clause is omitted, surrounding context or explicit returned expressions may determine the result type.
+A reachable path to the closing brace fixes the closure's inferred result itself as `Unit`.
+It is not an explicit `Unit` result that may be converted to a different expected result type, so a conversion from `Unit` to a non-`Unit` type never authorizes silent fallthrough.
+The expected callable result must therefore be definitionally equal to `Unit`; values explicitly returned on other paths are checked against that result using the ordinary conversion rules:
+
+```
+let notify = func ()
+{
+    // The reachable closing brace infers Unit.
+}
+
+let invalid: Func () -> Int = func ()
+{
+    // error: the expected result is not definitionally equal to Unit
+}
+
+let also_invalid = func (condition: Bool)
+{
+    if condition
+    {
+        return 1 // error: Int is not compatible with the inferred Unit result
+    }
+    // The false path reaches the closing brace.
+}
+```
+
+If no path reaches the closing brace, the result may instead be inferred from the explicit returned expressions and surrounding context in the ordinary way.
+
 ### Expression-Body Closures
 
 When a closure's body is a single expression, the `=>` form may be used instead of a braced body with an explicit `return`:
@@ -816,7 +849,8 @@ let increment = func (x: Int) => x + 1
 let sorted = numbers.sorted(by: func (a, b) => a < b)
 ```
 
-The expression after `=>` is implicitly the return value.
+The expression after `=>` is an implicit `return` operand and is checked or inferred under the ordinary result-type rules.
+An expression-body closure has no fallthrough path, even when that expression has type `Unit`.
 This form combines naturally with parameter and result type inference to yield compact closures in common cases.
 
 > Note:

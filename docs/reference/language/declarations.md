@@ -111,7 +111,23 @@ For a detailed discussion of the underlying type-system concepts---including the
 ### Return Type
 
 The return type is specified after `->`.
-If the `-> ReturnType` clause is omitted, the function has an implicit return type of `Unit`.
+If the `-> ReturnType` clause is omitted from an ordinary function declaration, the function has an implicit return type of `Unit`.
+These declarations therefore have the same result type:
+
+```
+func finish_implicitly()
+{
+}
+
+func finish_explicitly() -> Unit
+{
+    return
+}
+```
+
+An ordinary function whose result is definitionally equal to `Unit` may fall through to the closing brace, which implicitly returns the unique `Unit` value.
+For every other result type, each reachable path must return a suitable value or otherwise fail to reach the closing brace; the brace supplies no implicit value for an inhabited, custom uninhabited, generic or opaque, or `Never` result.
+The [function-completion rules](./statements.md#function-completion) define this behavior and the corresponding reachability diagnostics.
 
 ### Generic Parameters
 

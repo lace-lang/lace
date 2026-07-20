@@ -327,10 +327,26 @@ If a one-element tuple is needed, the explicit `Tuple` constructor can be used: 
 
 ### Unit
 
-The `Unit` type is an alias for the empty tuple type `()` (equivalently, `Tuple<>`).
-It has exactly one value, also written `()`.
+In type position, `Unit`, the empty tuple type `()`, and `Tuple<>` are definitionally equal spellings of exactly the same type.
+In expression position, `()` is that type's unique value.
+These spellings cannot distinguish overload signatures, generic specialization keys, implicit conversions, or ABI identities.
+An implementation may use any internal representation, but the representation cannot make these distinctions observable by Lace code or linked code.
 
-`Unit` is the implicit return type of functions that do not declare a result type, and it is the type of expressions evaluated purely for their side effects.
+`Unit` is the implicit result type of ordinary functions that do not declare a result type.
+A function whose result type is definitionally equal to `Unit` may fall through to its closing brace, which implicitly returns `()`.
+See [Function Completion](./statements.md#function-completion) for the return and reachability rules.
+
+```
+func empty_tuple_fallthrough() -> Tuple<>
+{
+}
+
+func empty_tuple_value() -> ()
+{
+    let value: Tuple<> = ()
+    return value
+}
+```
 
 Collection Types
 ----------------
@@ -494,16 +510,29 @@ Examples of uninhabited types:
 * An `enum` type with no `case`s.
 * A `struct` or `record` type where the type of any field is uninhabited.
 
-Lace provides a canonical uninhabited type called `Never`.
-The name reflects its primary use case: a function with return type `Never` is one that never returns.
-Such a function must diverge---by panicking, looping indefinitely, or raising an error that is always propagated.
+Evaluation of an expression whose source type is statically known to be uninhabited cannot produce a value or continue normally.
+Such an expression is implicitly convertible to every other type because the conversion can never execute at runtime.
+Contextual checking may consequently assign the enclosing expression the type required by its destination, but that conversion does not manufacture a value or restore a normal continuation.
+The checked semantics preserve the noncontinuation of the uninhabited source so that enclosing statements and control-flow joins account for it.
 
-`Never` is the type of a `raise` expression and of a call to any function that returns `Never`.
-An expression of type `Never` is implicitly convertible to any other type, because the conversion can never actually occur at runtime.
-This allows diverging expressions to appear in any context without a type mismatch:
+Lace provides a canonical uninhabited type called `Never`.
+The name reflects its primary use case: a function with result type `Never` is one that never returns a value to its caller.
+Such a function must not fall through to its closing brace.
+It may explicitly transfer control by executing a valid `raise` statement, terminate abruptly by panicking, or diverge through nontermination such as an infinite loop or recursion.
+The term **diverge** refers specifically to nontermination, not to every way that evaluation can fail to continue normally.
+Reaching the closing brace is an error because there is no `Never` value that could be returned implicitly.
+
+Calling a function whose result type is `Never` produces an expression with source type `Never`.
+Evaluating such an expression need not transfer control to any destination: for example, the called function may instead run forever.
+The universal conversion from an uninhabited source allows noncontinuing expressions to appear in any context without a type mismatch:
 
 ```
-let value: Int = if condition then compute() else raise Error("unreachable")
+func stop() -> Never
+{
+    return stop()
+}
+
+let value: Int = stop()
 ```
 
 Function Types
