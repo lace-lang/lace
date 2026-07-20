@@ -27,11 +27,11 @@ fn both_literals_define_canonical_bool_ssa_values_and_dump_deterministically() {
         concat!(
             "module\n",
             "  function truth -> Bool\n",
-            "    block entry\n",
+            "    block block<0>() [entry] [display: entry]\n",
             "      %0 = boolean true : Bool\n",
             "      return %0\n",
             "  function falsehood -> Bool\n",
-            "    block entry\n",
+            "    block block<0>() [entry] [display: entry]\n",
             "      %0 = boolean false : Bool\n",
             "      return %0\n",
         )
@@ -112,7 +112,9 @@ fn bool_locals_calls_and_identity_specialization_share_ordinary_value_flow() {
     };
     assert_bool_term(&program, *bool_argument);
 
-    let GenericLIRTerminatorKind::Return(returned) = block.terminator().kind();
+    let GenericLIRTerminatorKind::Return(returned) = block.terminator().kind() else {
+        panic!("the straight-line Boolean fixture should end by returning")
+    };
     assert_eq!(*returned, identity_call.result());
 }
 
@@ -133,7 +135,9 @@ fn assert_boolean_function(
         GenericLIRInstructionKind::BooleanConstant(value) if *value == expected
     ));
     assert_bool_type(program, instruction.result_type());
-    let GenericLIRTerminatorKind::Return(returned) = block.terminator().kind();
+    let GenericLIRTerminatorKind::Return(returned) = block.terminator().kind() else {
+        panic!("the straight-line Boolean fixture should end by returning")
+    };
     assert_eq!(*returned, instruction.result());
 }
 

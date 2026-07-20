@@ -22,7 +22,7 @@ func exercise() -> Bool
 // CHECK: generic identity<T: Type>
 // CHECK: function keep(value: Bool) -> Bool
 // CHECK: function exercise -> Bool
-// CHECK-NEXT: block entry
+// CHECK-NEXT: block block<0>() [entry] [display: entry]
 // CHECK-NEXT: %0 = boolean true : Bool
 // CHECK-NEXT: %1 = boolean false : Bool
 // CHECK-NEXT: %2 = call keep(%0) : Bool

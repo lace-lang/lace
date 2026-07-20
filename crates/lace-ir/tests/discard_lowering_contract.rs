@@ -120,7 +120,10 @@ fn wildcard_binding_evaluates_a_call_once_without_publishing_an_alias() {
         returned.kind(),
         lace_ir::GenericLIRInstructionKind::IntegerConstant(9)
     ));
-    let lace_ir::GenericLIRTerminatorKind::Return(returned_value) = block.terminator().kind();
+    let lace_ir::GenericLIRTerminatorKind::Return(returned_value) = block.terminator().kind()
+    else {
+        panic!("the straight-line discard fixture should end by returning")
+    };
     assert_eq!(*returned_value, returned.result());
 }
 

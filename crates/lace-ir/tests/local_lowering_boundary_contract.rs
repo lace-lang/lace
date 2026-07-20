@@ -147,7 +147,9 @@ fn only_block(function: &GenericLIRFunction) -> &lace_ir::GenericLIRBlock {
 }
 
 fn assert_return(block: &lace_ir::GenericLIRBlock, expected: GenericLIRValueID) {
-    let GenericLIRTerminatorKind::Return(actual) = block.terminator().kind();
+    let GenericLIRTerminatorKind::Return(actual) = block.terminator().kind() else {
+        panic!("the straight-line local fixture should end by returning")
+    };
     assert_eq!(*actual, expected);
 }
 

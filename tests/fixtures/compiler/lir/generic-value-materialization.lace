@@ -8,6 +8,6 @@ func value<N: Int32>() -> Int32
 // CHECK-LABEL: module
 // CHECK-NEXT: generic value<N: Int32>
 // CHECK-NEXT: function value -> Int32
-// CHECK-NEXT: block entry
+// CHECK-NEXT: block block<0>() [entry] [display: entry]
 // CHECK-NEXT: %0 = materialize N : Int32
 // CHECK-NEXT: return %0

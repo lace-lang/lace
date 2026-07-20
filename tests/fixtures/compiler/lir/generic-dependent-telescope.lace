@@ -8,5 +8,5 @@ func dependent<T: Type, N: Int32, V: T>(value: T) -> T
 // CHECK-LABEL: module
 // CHECK-NEXT: generic dependent<T: Type, N: Int32, V: T>
 // CHECK-NEXT: function dependent(value: T) -> T
-// CHECK-NEXT: block entry
+// CHECK-NEXT: block block<0>() [entry] [display: entry]
 // CHECK-NEXT: return %0

@@ -35,25 +35,25 @@ func calls(value: Unit) -> Done
 // CHECK-LABEL: module
 // CHECK-NEXT: generic identity<T: Type>
 // CHECK-NEXT: function identity(value: T) -> T
-// CHECK-NEXT: block entry
+// CHECK-NEXT: block block<0>() [entry] [display: entry]
 // CHECK-NEXT: return %0
 // CHECK-NEXT: function explicit -> Unit
-// CHECK-NEXT: block entry
+// CHECK-NEXT: block block<0>() [entry] [display: entry]
 // CHECK-NEXT: %0 = unit : Unit
 // CHECK-NEXT: return %0
 // CHECK-NEXT: function bare -> Unit
-// CHECK-NEXT: block entry
+// CHECK-NEXT: block block<0>() [entry] [display: entry]
 // CHECK-NEXT: %0 = unit : Unit
 // CHECK-NEXT: return %0
 // CHECK-NEXT: function implicit -> Unit
-// CHECK-NEXT: block entry
+// CHECK-NEXT: block block<0>() [entry] [display: entry]
 // CHECK-NEXT: %0 = unit : Unit
 // CHECK-NEXT: return %0
 // CHECK-NEXT: function keep(value: Unit) -> Unit
-// CHECK-NEXT: block entry
+// CHECK-NEXT: block block<0>() [entry] [display: entry]
 // CHECK-NEXT: return %0
 // CHECK-NEXT: function calls(value: Unit) -> Unit
-// CHECK-NEXT: block entry
+// CHECK-NEXT: block block<0>() [entry] [display: entry]
 // CHECK-NEXT: %1 = call explicit() : Unit
 // CHECK-NEXT: %2 = call identity(%0) [substitutions: frame identity<Unit>] : Unit
 // CHECK-NEXT: return %2

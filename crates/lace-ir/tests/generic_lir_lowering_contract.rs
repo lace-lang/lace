@@ -890,7 +890,9 @@ fn only_returned_call(
 }
 
 fn assert_return(terminator: &GenericLIRTerminatorKind, expected: GenericLIRValueID) {
-    let GenericLIRTerminatorKind::Return(actual) = terminator;
+    let GenericLIRTerminatorKind::Return(actual) = terminator else {
+        panic!("the straight-line generic fixture should end by returning")
+    };
     assert_eq!(*actual, expected);
 }
 

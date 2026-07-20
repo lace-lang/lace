@@ -54,6 +54,7 @@ use lace_sema::{
 };
 use lace_source::Span;
 
+use crate::generic_cfg_builder::{GenericLIRCFGConstructionError, GenericLIRFunctionBuilder};
 use crate::*;
 
 /// Preserves a complete checked program without choosing concrete instances.
@@ -949,33 +950,40 @@ impl<'program> Lowerer<'program> {
     ) -> GenericLIRFunction {
         self.ensure_reference(function.declaration());
         let normalization = self.normalization(function.declaration().substitutions());
-        let mut next_value = 0;
+        let return_type = self.lower_checked_type(function.return_type(), &normalization);
+        let declaration = self.ensure_content(function.declaration_content());
+        let mut function_builder = GenericLIRFunctionBuilder::new(
+            id,
+            declaration,
+            Some(function.span()),
+            linkage_stem.to_owned(),
+            return_type,
+        );
         let mut parameter_values = HashMap::new();
-        let mut parameters = Vec::new();
         for parameter in function.parameters() {
-            let value = GenericLIRValueID::new(id, next_value);
-            next_value += 1;
+            let declaration = self.ensure_reference(parameter.declaration());
+            let type_ = self.lower_checked_type(parameter.checked_type(), &normalization);
+            let value = function_builder
+                .append_function_parameter(declaration, type_)
+                .expect("runtime parameters precede generic LIR block allocation");
             assert!(parameter_values
                 .insert(parameter.declaration(), value)
                 .is_none());
-            parameters.push(GenericLIRParameter {
-                value,
-                declaration: self.ensure_reference(parameter.declaration()),
-                type_: self.lower_checked_type(parameter.checked_type(), &normalization),
-            });
         }
-        let return_type = self.lower_checked_type(function.return_type(), &normalization);
-        let mut body = BlockLowerer {
+        let entry_block =
+            function_builder.create_block(Some("entry".to_owned()), Some(function.body().span()));
+        function_builder
+            .select_entry_block(entry_block)
+            .expect("the freshly allocated entry block is selected exactly once");
+        let mut body = StraightLineFunctionBodyLowerer {
             function: id,
+            function_builder,
+            active_block: entry_block,
             semantic_function: function.declaration(),
             semantic_exit_target: function.exit_target(),
             normalization,
             parameter_values,
             local_values: HashMap::new(),
-            next_value,
-            instructions: Vec::new(),
-            terminator: None,
-            span: function.body().span(),
         };
         // Source statements remain intact in the body, while semantic checking
         // records reachable closing-brace completion separately. Lowering them
@@ -991,16 +999,7 @@ impl<'program> Lowerer<'program> {
                 self,
             ),
         }
-        let block = body.finish();
-        GenericLIRFunction {
-            id,
-            declaration: self.ensure_content(function.declaration_content()),
-            source_span: Some(function.span()),
-            linkage_stem: linkage_stem.to_owned(),
-            parameters,
-            return_type,
-            blocks: vec![block],
-        }
+        body.seal_function()
     }
 
     fn linkage_stems(&self) -> HashMap<DeclContentID, String> {
@@ -1720,25 +1719,23 @@ struct LoweredLocalValue {
 /// their effective sequential order shares one function-owned value map.
 ///
 /// This map is deliberately a straight-line construction technique, not the
-/// representation of Lace places in general. Structured control flow must
-/// first define generic-LIR block identity, dominance, and incoming value
-/// merging; it must not extend this one mutable map across divergent paths.
-/// Mutable or addressable locals will likewise require a representation chosen
-/// for their place semantics rather than an accidental extension of SSA aliasing.
-struct BlockLowerer {
+/// representation of Lace places in general. Structured lowering must fork
+/// path-local environments and merge incoming values through generic-LIR block
+/// parameters; it must not extend this one mutable map across divergent paths.
+/// Mutable or addressable locals likewise require a representation chosen for
+/// their place semantics rather than an accidental extension of SSA aliasing.
+struct StraightLineFunctionBodyLowerer {
     function: GenericLIRFunctionID,
+    function_builder: GenericLIRFunctionBuilder,
+    active_block: GenericLIRBlockID,
     semantic_function: DeclRef,
     semantic_exit_target: HIRControlTransferTargetID,
     normalization: NormalizationEnvironment,
     parameter_values: HashMap<DeclRef, GenericLIRValueID>,
     local_values: HashMap<LocalBindingID, LoweredLocalValue>,
-    next_value: usize,
-    instructions: Vec<GenericLIRInstruction>,
-    terminator: Option<GenericLIRTerminator>,
-    span: Span,
 }
 
-impl BlockLowerer {
+impl StraightLineFunctionBodyLowerer {
     fn lower_block(&mut self, block: &HIRBlock, lowerer: &mut Lowerer<'_>) {
         for statement in block.statements() {
             self.lower_statement(statement, lowerer);
@@ -1747,7 +1744,10 @@ impl BlockLowerer {
 
     fn lower_statement(&mut self, statement: &HIRStatement, lowerer: &mut Lowerer<'_>) {
         assert!(
-            self.terminator.is_none(),
+            !self
+                .function_builder
+                .block_is_terminated(self.active_block)
+                .expect("the active block belongs to its function builder"),
             "checked HIR cannot contain a statement after a block terminator"
         );
         match statement {
@@ -1843,15 +1843,21 @@ impl BlockLowerer {
             "a checked return targets its enclosing function exit"
         );
         assert!(
-            self.terminator.is_none(),
+            !self
+                .function_builder
+                .block_is_terminated(self.active_block)
+                .expect("the active block belongs to its function builder"),
             "checked HIR cannot produce two terminators in one block"
         );
 
         let value = self.lower_expression(expression, lowerer);
-        self.terminator = Some(GenericLIRTerminator {
-            source_span: Some(span),
-            kind: GenericLIRTerminatorKind::Return(value),
-        });
+        self.function_builder
+            .terminate_block(
+                self.active_block,
+                Some(span),
+                GenericLIRTerminatorKind::Return(value),
+            )
+            .expect("checked HIR produces one terminator per generic LIR block");
     }
 
     fn lower_expression(
@@ -1944,14 +1950,11 @@ impl BlockLowerer {
         lowerer: &mut Lowerer<'_>,
     ) -> GenericLIRValueID {
         let result_type = lowerer.lower_checked_type(unit.checked_type(), &self.normalization);
-        let result = self.next();
-        self.instructions.push(GenericLIRInstruction {
-            result,
+        self.emit_instruction(
             result_type,
-            source_span: Some(unit.span()),
-            kind: GenericLIRInstructionKind::UnitConstant,
-        });
-        result
+            Some(unit.span()),
+            GenericLIRInstructionKind::UnitConstant,
+        )
     }
 
     /// Emits one canonical Bool value as an ordinary typed SSA definition.
@@ -1965,14 +1968,11 @@ impl BlockLowerer {
         lowerer: &mut Lowerer<'_>,
     ) -> GenericLIRValueID {
         let result_type = lowerer.lower_checked_type(literal.checked_type(), &self.normalization);
-        let result = self.next();
-        self.instructions.push(GenericLIRInstruction {
-            result,
+        self.emit_instruction(
             result_type,
-            source_span: Some(literal.span()),
-            kind: GenericLIRInstructionKind::BooleanConstant(literal.value()),
-        });
-        result
+            Some(literal.span()),
+            GenericLIRInstructionKind::BooleanConstant(literal.value()),
+        )
     }
 
     fn lower_integer(
@@ -1981,19 +1981,16 @@ impl BlockLowerer {
         lowerer: &mut Lowerer<'_>,
     ) -> GenericLIRValueID {
         let result_type = lowerer.lower_checked_type(literal.checked_type(), &self.normalization);
-        let result = self.next();
-        self.instructions.push(GenericLIRInstruction {
-            result,
+        self.emit_instruction(
             result_type,
-            source_span: Some(literal.span()),
-            kind: GenericLIRInstructionKind::IntegerConstant(
+            Some(literal.span()),
+            GenericLIRInstructionKind::IntegerConstant(
                 literal
                     .text()
                     .parse()
                     .expect("checked integer literal fits its semantic type"),
             ),
-        });
-        result
+        )
     }
 
     fn lower_parameter(
@@ -2021,14 +2018,11 @@ impl BlockLowerer {
             .expect("checked generic parameter reference normalizes");
         let result_type = lowerer.lower_checked_type(reference.checked_type(), &self.normalization);
         let term = lowerer.lower_normal(&normal, result_type);
-        let result = self.next();
-        self.instructions.push(GenericLIRInstruction {
-            result,
+        self.emit_instruction(
             result_type,
-            source_span: Some(reference.span()),
-            kind: GenericLIRInstructionKind::MaterializeCompileTimeTerm { term },
-        });
-        result
+            Some(reference.span()),
+            GenericLIRInstructionKind::MaterializeCompileTimeTerm { term },
+        )
     }
 
     fn lower_coercion(
@@ -2062,39 +2056,42 @@ impl BlockLowerer {
         lowerer: &mut Lowerer<'_>,
     ) -> GenericLIRValueID {
         let result_type = lowerer.lower_checked_type(checked_type, &self.normalization);
-        let result = self.next();
-        self.instructions.push(GenericLIRInstruction {
-            result,
+        self.emit_instruction(
             result_type,
-            source_span: Some(span),
-            kind: GenericLIRInstructionKind::Call {
+            Some(span),
+            GenericLIRInstructionKind::Call {
                 callable,
                 arguments,
             },
-        });
-        result
+        )
     }
 
-    fn next(&mut self) -> GenericLIRValueID {
-        let value = GenericLIRValueID::new(self.function, self.next_value);
-        self.next_value += 1;
-        value
+    /// Appends one instruction through the function-level value allocator.
+    fn emit_instruction(
+        &mut self,
+        result_type: GenericLIRType,
+        source_span: Option<Span>,
+        kind: GenericLIRInstructionKind,
+    ) -> GenericLIRValueID {
+        self.function_builder
+            .append_instruction(self.active_block, result_type, source_span, kind)
+            .expect("checked HIR emits instructions before its block terminator")
     }
 
-    /// Finalizes one block whose completion was proven by checked HIR.
+    /// Seals one function whose completion was proven by checked HIR.
     ///
     /// Genuine lowering-capability failures leave the function before this
     /// boundary. A missing terminator here is therefore an invalid checked-HIR
     /// contract, not a source diagnostic owned by lowering.
-    fn finish(self) -> GenericLIRBlock {
-        let terminator = self
-            .terminator
-            .expect("checked function completion must produce an LIR terminator");
-        GenericLIRBlock {
-            name: "entry".to_owned(),
-            source_span: Some(self.span),
-            instructions: self.instructions,
-            terminator,
+    fn seal_function(self) -> GenericLIRFunction {
+        match self.function_builder.seal_function() {
+            Ok(function) => function,
+            Err(GenericLIRCFGConstructionError::UnterminatedBlock(block)) => {
+                panic!("checked function completion must terminate generic LIR block {block:?}")
+            }
+            Err(error) => {
+                panic!("checked function must produce a complete generic LIR CFG: {error:?}")
+            }
         }
     }
 }

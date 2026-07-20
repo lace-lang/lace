@@ -12,10 +12,10 @@ func choose(value: Int32) -> Int32
 
 // CHECK-LABEL: module
 // CHECK-NEXT: function choose -> Int32
-// CHECK-NEXT: block entry
+// CHECK-NEXT: block block<0>() [entry] [display: entry]
 // CHECK-NEXT: %0 = integer 0 : Int32
 // CHECK-NEXT: return %0
 // CHECK-NEXT: function choose(value: Int32) -> Int32
-// CHECK-NEXT: block entry
+// CHECK-NEXT: block block<0>() [entry] [display: entry]
 // CHECK-NEXT: %1 = integer 1 : Int32
 // CHECK-NEXT: return %1

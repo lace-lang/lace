@@ -11,6 +11,12 @@
 //! sealed. Reachability planning has already proven runtime materializations
 //! representable, so this phase emits ordinary constants and never carries a
 //! symbolic compile-time operation into the executable instruction vocabulary.
+//!
+//! Generic LIR can already express multi-block control flow, but this private
+//! representation does not yet own block identities, parameters, or branch
+//! arguments. Materialization therefore admits only one return-terminated entry
+//! block. Rejecting richer CFGs at this boundary prevents an apparently
+//! successful specialization from silently discarding control-flow identity.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,7 +28,7 @@ use crate::{
     CanonicalSpecializationEnvironmentKind, CanonicalSpecializationTermID,
     CanonicalSpecializationTermKind, CanonicalSpecializationTermType, CanonicalSpecializationValue,
     CanonicalSpecializationWitnessID, GenericLIRCallableReference, GenericLIRCompileTimeIntrinsic,
-    GenericLIRDeclarationID, GenericLIRFunctionID, GenericLIRInstructionKind,
+    GenericLIRDeclarationID, GenericLIRFunction, GenericLIRFunctionID, GenericLIRInstructionKind,
     GenericLIRKernelIntrinsic, GenericLIRProgram, GenericLIRTerminatorKind, GenericLIRValueID,
     MonomorphizationPlan, PlannedCallable, PlannedFunctionInstanceID, PlannedFunctionOrigin,
     PlannedRuntimeMaterialization,
@@ -185,6 +191,7 @@ pub(crate) fn materialize_type_specializations<'input>(
             let function = source
                 .function(instance.key().template())
                 .expect("planned templates belong to the materialized generic LIR program");
+            assert_function_fits_straight_line_specialization_boundary(function);
             let linkage_name = specialization_linkage_name(source, plan, instance.id());
             assert!(
                 linkage_names.insert(linkage_name.clone()),
@@ -295,9 +302,13 @@ pub(crate) fn materialize_type_specializations<'input>(
                         GenericLIRTerminatorKind::Return(value) => {
                             TypeSpecializedTerminatorKind::Return(values.use_value(*value))
                         }
+                        GenericLIRTerminatorKind::Branch(_)
+                        | GenericLIRTerminatorKind::ConditionalBranch { .. } => unreachable!(
+                            "the straight-line specialization boundary rejects generic CFG edges"
+                        ),
                     };
                     TypeSpecializedBlock {
-                        name: block.name().to_owned(),
+                        name: block.display_name().unwrap_or("block").to_owned(),
                         source_span: block.source_span(),
                         instructions,
                         terminator: TypeSpecializedTerminator {
@@ -335,6 +346,36 @@ pub(crate) fn materialize_type_specializations<'input>(
     };
     draft.assert_structural_invariants();
     draft
+}
+
+/// Asserts that one function fits the current straight-line specialization boundary.
+///
+/// Generic LIR already models complete control-flow graphs, while the current
+/// type-specialized and monomorphic representations still model straight-line
+/// bodies by presentation. Silently copying only block names and returns would
+/// discard stable identities, block parameters, and branch arguments. Rejecting
+/// nontrivial CFGs here makes that missing phase explicit until specialization
+/// gains a one-to-one identity and edge translation.
+fn assert_function_fits_straight_line_specialization_boundary(function: &GenericLIRFunction) {
+    let [block] = function.blocks() else {
+        panic!("type specialization currently requires one generic LIR block")
+    };
+    assert_eq!(
+        function.entry_block_id(),
+        block.id(),
+        "type specialization currently requires its sole generic LIR block to be the entry"
+    );
+    assert!(
+        block.parameters().is_empty(),
+        "type specialization currently requires no generic LIR block parameters"
+    );
+    assert!(
+        matches!(
+            block.terminator().kind(),
+            GenericLIRTerminatorKind::Return(_)
+        ),
+        "type specialization currently requires a return-only generic LIR terminator"
+    );
 }
 
 struct InstanceValueMap {

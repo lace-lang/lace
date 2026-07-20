@@ -11,6 +11,9 @@
 //! evidence, and executable function templates. Nothing in the representation
 //! borrows semantic arenas or asks a later phase to repeat name lookup,
 //! inference, overload resolution, or conformance selection.
+//! Function templates carry typed control-flow graphs whose stable block IDs,
+//! block parameters, and branch arguments make SSA merging explicit without
+//! giving presentation order or display names semantic meaning.
 //!
 //! Lowering is intentionally distinct from monomorphization. A generic body is
 //! translated once under rigid binders; calls retain a template identity plus
@@ -21,6 +24,7 @@
 //! generic operations unrepresentable to backend clients.
 
 mod generic;
+mod generic_cfg_builder;
 mod generic_dump;
 mod generic_lowering;
 mod generic_validation;

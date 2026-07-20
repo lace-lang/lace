@@ -9,6 +9,6 @@ func main() -> ExitCode
 
 // CHECK-LABEL: module
 // CHECK-NEXT: function main -> Int32
-// CHECK-NEXT: block entry
+// CHECK-NEXT: block block<0>() [entry] [display: entry]
 // CHECK-NEXT: %0 = integer 0 : Int32
 // CHECK-NEXT: return %0

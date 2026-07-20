@@ -38,15 +38,15 @@ fn every_unit_completion_form_defines_the_same_typed_return_operation() {
         concat!(
             "module\n",
             "  function explicit -> Unit\n",
-            "    block entry\n",
+            "    block block<0>() [entry] [display: entry]\n",
             "      %0 = unit : Unit\n",
             "      return %0\n",
             "  function bare -> Unit\n",
-            "    block entry\n",
+            "    block block<0>() [entry] [display: entry]\n",
             "      %0 = unit : Unit\n",
             "      return %0\n",
             "  function implicit -> Unit\n",
-            "    block entry\n",
+            "    block block<0>() [entry] [display: entry]\n",
             "      %0 = unit : Unit\n",
             "      return %0\n",
         )
@@ -232,7 +232,9 @@ fn only_block(function: &GenericLIRFunction) -> &lace_ir::GenericLIRBlock {
 }
 
 fn assert_return(terminator: &GenericLIRTerminatorKind, expected: GenericLIRValueID) {
-    let GenericLIRTerminatorKind::Return(actual) = terminator;
+    let GenericLIRTerminatorKind::Return(actual) = terminator else {
+        panic!("the straight-line Unit fixture should end by returning")
+    };
     assert_eq!(*actual, expected);
 }
 

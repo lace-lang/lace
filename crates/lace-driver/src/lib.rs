@@ -2647,8 +2647,8 @@ mod tests {
         assert!(first_program.function(second_function.id()).is_none());
         assert_eq!(
             compiled.lir_dump().expect("LIR dump should be available"),
-            "module\n  function first -> Int32\n    block entry\n      %0 = integer 0 : Int32\n      return %0\n\
-             module\n  function second -> Int32\n    block entry\n      %0 = integer 0 : Int32\n      return %0\n"
+            "module\n  function first -> Int32\n    block block<0>() [entry] [display: entry]\n      %0 = integer 0 : Int32\n      return %0\n\
+             module\n  function second -> Int32\n    block block<0>() [entry] [display: entry]\n      %0 = integer 0 : Int32\n      return %0\n"
         );
         assert_eq!(compiled.llvm_ir(), None);
         assert!(compiled.monomorphic_programs().is_none());
@@ -3471,7 +3471,7 @@ mod tests {
             compiled
                 .lir_dump()
                 .expect("LIR emit should retain the lowered Unit program"),
-            "module\n  function main -> Unit\n    block entry\n      %0 = unit : Unit\n      return %0\n"
+            "module\n  function main -> Unit\n    block block<0>() [entry] [display: entry]\n      %0 = unit : Unit\n      return %0\n"
         );
     }
 

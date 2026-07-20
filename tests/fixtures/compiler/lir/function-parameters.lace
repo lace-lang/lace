@@ -7,6 +7,6 @@ func ignored(value: Int32) -> Int32
 
 // CHECK-LABEL: module
 // CHECK-NEXT: function ignored(value: Int32) -> Int32
-// CHECK-NEXT: block entry
+// CHECK-NEXT: block block<0>() [entry] [display: entry]
 // CHECK-NEXT: %1 = integer 0 : Int32
 // CHECK-NEXT: return %1

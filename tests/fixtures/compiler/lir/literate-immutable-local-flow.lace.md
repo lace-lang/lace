@@ -27,5 +27,5 @@ The aliases introduce no runtime operation, so the input parameter is the exact
 value returned by the assembled body.
 
 // CHECK-LABEL: function assembled(input: Int32) -> Int32
-// CHECK-NEXT: block entry
+// CHECK-NEXT: block block<0>() [entry] [display: entry]
 // CHECK-NEXT: return %0

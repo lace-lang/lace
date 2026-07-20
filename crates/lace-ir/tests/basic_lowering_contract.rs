@@ -29,7 +29,9 @@ fn lowers_a_constant_return_and_dumps_the_public_tree() {
     let [block] = function.blocks() else {
         panic!("main should lower to one entry block")
     };
-    assert_eq!(block.name(), "entry");
+    assert_eq!(function.entry_block_id(), block.id());
+    assert_eq!(block.display_name(), Some("entry"));
+    assert!(block.parameters().is_empty());
     let [instruction] = block.instructions() else {
         panic!("return zero should lower to one integer constant")
     };
@@ -42,7 +44,7 @@ fn lowers_a_constant_return_and_dumps_the_public_tree() {
     assert_eq!(returned_value(block), instruction.result());
     assert_eq!(
         dump_lir_program(&program),
-        "module\n  function main -> Int32\n    block entry\n      %0 = integer 0 : Int32\n      return %0\n"
+        "module\n  function main -> Int32\n    block block<0>() [entry] [display: entry]\n      %0 = integer 0 : Int32\n      return %0\n"
     );
 }
 
@@ -151,6 +153,10 @@ fn assert_int32_type(program: &GenericLIRProgram, type_: GenericLIRType) {
 fn returned_value(block: &lace_ir::GenericLIRBlock) -> lace_ir::GenericLIRValueID {
     match block.terminator().kind() {
         GenericLIRTerminatorKind::Return(value) => *value,
+        GenericLIRTerminatorKind::Branch(_)
+        | GenericLIRTerminatorKind::ConditionalBranch { .. } => {
+            panic!("the straight-line source fixture should end by returning")
+        }
     }
 }
 

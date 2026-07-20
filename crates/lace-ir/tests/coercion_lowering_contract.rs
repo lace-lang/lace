@@ -63,7 +63,9 @@ fn identity_coercion_lowering_preserves_the_parameter_value() {
     let [block] = function.blocks() else {
         panic!("keep should lower to one entry block");
     };
-    let GenericLIRTerminatorKind::Return(returned) = block.terminator().kind();
+    let GenericLIRTerminatorKind::Return(returned) = block.terminator().kind() else {
+        panic!("the straight-line coercion fixture should end by returning")
+    };
 
     assert!(block.instructions().is_empty());
     assert_eq!(*returned, parameter.value());

@@ -1,37 +1,38 @@
-//! Typed-SSA validation at the generic-LIR publication boundary.
+//! Typed-SSA and control-flow validation at the generic-LIR publication boundary.
 //!
 //! Generic lowering constructs arena records incrementally, but every client of
-//! [`GenericLIRProgram`] receives a sealed, typed program. The seal therefore
-//! validates more than handle ownership: each runtime value has one type, every
-//! use observes an earlier definition, and each operation agrees with the
-//! instantiated signature of the callable or compile-time value that produced
-//! it. A violation is a compiler bug in lowering, never a source diagnostic.
+//! [`GenericLIRProgram`] receives a sealed, typed control-flow graph. Validation
+//! cannot infer execution from block presentation order: branches name stable
+//! function-owned block IDs, and SSA availability follows dominance. A violation
+//! is a compiler bug in lowering, never a source diagnostic.
 //!
-//! The current representation presents blocks and instructions in executable
-//! order, so "earlier" means earlier in that presentation. Once later implementation introduces
-//! general control-flow graphs, the same value/type ledger remains useful, but
-//! definition-before-use must become a dominance check rather than a linear
-//! order check.
+//! The proof proceeds in dependency order. It first inventories every block and
+//! value definition so duplicates cannot make later ledgers ambiguous. It then
+//! resolves control-flow identities, checks entry and edge contracts, proves all
+//! blocks reachable, computes dominators to a fixed point, and finally validates
+//! operations and uses against the resulting graph facts. Keeping these phases
+//! explicit makes forward edges, diamonds, and backedges ordinary cases of one
+//! algorithm rather than presentation-order exceptions.
 
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    GenericLIRBinderID, GenericLIRBuiltinType, GenericLIRCallableReference,
-    GenericLIRCompileTimeIntrinsic, GenericLIRCompileTimeTermID, GenericLIRCompileTimeTermKind,
-    GenericLIRCompileTimeTermType, GenericLIRConcreteValue, GenericLIRDeclarationID,
-    GenericLIRDeclarationKind, GenericLIRFunction, GenericLIRFunctionReference,
-    GenericLIRGenericID, GenericLIRInstruction, GenericLIRInstructionKind,
-    GenericLIRKernelIntrinsic, GenericLIRProgram, GenericLIRSubstitutionEnvironmentID,
-    GenericLIRSubstitutionEnvironmentKind, GenericLIRTerminatorKind, GenericLIRType,
-    GenericLIRValueID,
+    GenericLIRBinderID, GenericLIRBlock, GenericLIRBlockID, GenericLIRBranchDestination,
+    GenericLIRBuiltinType, GenericLIRCallableReference, GenericLIRCompileTimeIntrinsic,
+    GenericLIRCompileTimeTermID, GenericLIRCompileTimeTermKind, GenericLIRCompileTimeTermType,
+    GenericLIRConcreteValue, GenericLIRDeclarationID, GenericLIRDeclarationKind,
+    GenericLIRFunction, GenericLIRFunctionReference, GenericLIRGenericID, GenericLIRInstruction,
+    GenericLIRInstructionKind, GenericLIRKernelIntrinsic, GenericLIRProgram,
+    GenericLIRSubstitutionEnvironmentID, GenericLIRSubstitutionEnvironmentKind,
+    GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID,
 };
 
-/// Proves that one function can be published as well-typed generic LIR.
+/// Proves that one function can be published as well-formed generic LIR.
 ///
 /// Arena-wide validation has already established canonical terms and
 /// well-formed substitution frames. This validator consumes those facts to
-/// check the runtime program. Its central ledger records the declared type of
-/// every SSA value at the point where that value becomes available.
+/// check the runtime CFG. Its inventories record identities and types without
+/// assuming order; later phases add reachability and dominance evidence.
 pub(crate) fn assert_function_is_well_formed(
     program: &GenericLIRProgram,
     function: &GenericLIRFunction,
@@ -39,10 +40,17 @@ pub(crate) fn assert_function_is_well_formed(
     FunctionValidator::new(program, function).validate();
 }
 
+/// Accumulates the graph facts needed to validate one generic function.
+///
+/// Each map appears only after the phase that makes its contents unambiguous;
+/// later phases consume those maps instead of repeating graph discovery.
 struct FunctionValidator<'program> {
     program: &'program GenericLIRProgram,
     function: &'program GenericLIRFunction,
-    value_types: HashMap<GenericLIRValueID, GenericLIRType>,
+    blocks: HashMap<GenericLIRBlockID, &'program GenericLIRBlock>,
+    definitions: HashMap<GenericLIRValueID, ValueDefinition>,
+    predecessors: HashMap<GenericLIRBlockID, Vec<GenericLIRBlockID>>,
+    dominators: HashMap<GenericLIRBlockID, HashSet<GenericLIRBlockID>>,
 }
 
 impl<'program> FunctionValidator<'program> {
@@ -50,24 +58,22 @@ impl<'program> FunctionValidator<'program> {
         Self {
             program,
             function,
-            value_types: HashMap::new(),
+            blocks: HashMap::new(),
+            definitions: HashMap::new(),
+            predecessors: HashMap::new(),
+            dominators: HashMap::new(),
         }
     }
 
     fn validate(mut self) {
         self.validate_declaration();
-        self.validate_parameters();
-
-        // Until generic LIR gains CFG edges in later implementation, block presentation order is
-        // its execution order. Retaining one ledger across blocks consequently
-        // captures the representation's current definition-before-use rule.
-        for block in self.function.blocks() {
-            for instruction in block.instructions() {
-                self.validate_instruction(instruction);
-                self.publish_value(instruction.result(), instruction.result_type());
-            }
-            self.validate_terminator(block.terminator().kind());
-        }
+        self.inventory_blocks_and_definitions();
+        self.resolve_control_flow();
+        self.validate_entry_and_conditional_destinations();
+        self.validate_edge_types_and_conditions();
+        self.validate_reachability();
+        self.calculate_dominators();
+        self.validate_operations_and_uses();
     }
 
     fn validate_declaration(&self) {
@@ -83,7 +89,12 @@ impl<'program> FunctionValidator<'program> {
         self.type_shape(self.function.return_type());
     }
 
-    fn validate_parameters(&mut self) {
+    /// Inventories identities and types before any graph relationship uses them.
+    ///
+    /// Detecting duplicates here is essential: allowing a later edge or
+    /// dominator phase to observe an overwritten map entry would make the proof
+    /// depend on presentation order and could validate the wrong definition.
+    fn inventory_blocks_and_definitions(&mut self) {
         for (ordinal, parameter) in self.function.parameters().iter().enumerate() {
             let declaration = self
                 .program
@@ -103,16 +114,252 @@ impl<'program> FunctionValidator<'program> {
                 "function parameters preserve owner and declaration order"
             );
             self.type_shape(parameter.type_());
-            self.publish_value(parameter.value(), parameter.type_());
+            self.record_definition(
+                parameter.value(),
+                parameter.type_(),
+                ValueDefinitionLocation::FunctionParameter,
+            );
+        }
+
+        for block in self.function.blocks() {
+            assert_eq!(
+                block.id().function(),
+                self.function.id(),
+                "a generic LIR block belongs to its enclosing function"
+            );
+            assert!(
+                self.blocks.insert(block.id(), block).is_none(),
+                "a function presents each generic LIR block exactly once"
+            );
+            self.predecessors.insert(block.id(), Vec::new());
+
+            for parameter in block.parameters() {
+                self.type_shape(parameter.type_());
+                self.record_definition(
+                    parameter.value(),
+                    parameter.type_(),
+                    ValueDefinitionLocation::BlockParameter(block.id()),
+                );
+            }
+            for (instruction_ordinal, instruction) in block.instructions().iter().enumerate() {
+                self.type_shape(instruction.result_type());
+                self.record_definition(
+                    instruction.result(),
+                    instruction.result_type(),
+                    ValueDefinitionLocation::Instruction {
+                        block: block.id(),
+                        ordinal: instruction_ordinal,
+                    },
+                );
+            }
         }
     }
 
-    fn validate_instruction(&self, instruction: &GenericLIRInstruction) {
+    /// Resolves entry and edge identities without yet depending on value types.
+    fn resolve_control_flow(&mut self) {
+        let entry = self.function.entry_block_id();
         assert_eq!(
-            instruction.result().function(),
+            entry.function(),
             self.function.id(),
-            "an instruction result belongs to its enclosing function"
+            "a generic LIR entry block belongs to its enclosing function"
         );
+        assert!(
+            self.blocks.contains_key(&entry),
+            "a generic LIR entry block resolves in its enclosing function"
+        );
+
+        for block in self.function.blocks() {
+            for destination in get_branch_destinations(block.terminator().kind()) {
+                let target = destination.target();
+                assert_eq!(
+                    target.function(),
+                    self.function.id(),
+                    "a generic LIR branch target belongs to its enclosing function"
+                );
+                let predecessors = self
+                    .predecessors
+                    .get_mut(&target)
+                    .expect("a generic LIR branch target resolves in its enclosing function");
+                predecessors.push(block.id());
+            }
+        }
+    }
+
+    /// Establishes entry and conditional-edge contracts before data-flow proof.
+    fn validate_entry_and_conditional_destinations(&self) {
+        let entry = self
+            .blocks
+            .get(&self.function.entry_block_id())
+            .expect("the resolved entry block remains in the block inventory");
+        assert!(
+            entry.parameters().is_empty(),
+            "a generic LIR entry block has no block parameters"
+        );
+        assert!(
+            self.predecessors
+                .get(&entry.id())
+                .expect("the entry block has a predecessor ledger")
+                .is_empty(),
+            "a generic LIR entry block has no predecessors"
+        );
+
+        for block in self.function.blocks() {
+            if let GenericLIRTerminatorKind::ConditionalBranch {
+                true_destination,
+                false_destination,
+                ..
+            } = block.terminator().kind()
+            {
+                assert_ne!(
+                    true_destination.target(),
+                    false_destination.target(),
+                    "a conditional branch has distinct true and false destinations"
+                );
+            }
+        }
+    }
+
+    /// Checks the typed interface at every edge and the canonical Bool condition.
+    fn validate_edge_types_and_conditions(&self) {
+        for block in self.function.blocks() {
+            match block.terminator().kind() {
+                GenericLIRTerminatorKind::Return(_) => {}
+                GenericLIRTerminatorKind::Branch(destination) => {
+                    self.validate_branch_destination(destination)
+                }
+                GenericLIRTerminatorKind::ConditionalBranch {
+                    condition,
+                    true_destination,
+                    false_destination,
+                } => {
+                    let condition_type = self.get_definition(*condition).type_;
+                    assert_eq!(
+                        self.type_shape(condition_type),
+                        RuntimeType::builtin(GenericLIRBuiltinType::Bool),
+                        "a conditional branch condition has the canonical Bool type"
+                    );
+                    self.validate_branch_destination(true_destination);
+                    self.validate_branch_destination(false_destination);
+                }
+            }
+        }
+    }
+
+    fn validate_branch_destination(&self, destination: &GenericLIRBranchDestination) {
+        let target = self
+            .blocks
+            .get(&destination.target())
+            .expect("resolved branch destinations remain in the block inventory");
+        assert_eq!(
+            destination.arguments().len(),
+            target.parameters().len(),
+            "a generic LIR branch supplies exactly one argument per target parameter"
+        );
+        for (argument, parameter) in destination.arguments().iter().zip(target.parameters()) {
+            let argument_type = self.get_definition(*argument).type_;
+            assert_eq!(
+                self.type_shape(argument_type),
+                self.type_shape(parameter.type_()),
+                "a generic LIR branch argument has its target parameter's type"
+            );
+        }
+    }
+
+    /// Proves that every presented block participates in executable control flow.
+    fn validate_reachability(&self) {
+        let mut reachable = HashSet::new();
+        let mut pending = vec![self.function.entry_block_id()];
+        while let Some(block_id) = pending.pop() {
+            if !reachable.insert(block_id) {
+                continue;
+            }
+            let block = self
+                .blocks
+                .get(&block_id)
+                .expect("reachable block IDs were resolved before traversal");
+            pending.extend(
+                get_branch_destinations(block.terminator().kind())
+                    .map(GenericLIRBranchDestination::target),
+            );
+        }
+        assert_eq!(
+            reachable.len(),
+            self.blocks.len(),
+            "every generic LIR block is reachable from the function entry"
+        );
+    }
+
+    /// Computes the standard predecessor-intersection dominance fixed point.
+    ///
+    /// Blocks are processed by stable identity rather than presentation order.
+    /// Presentation can therefore affect convergence speed but never the final
+    /// dominance relation.
+    fn calculate_dominators(&mut self) {
+        let mut block_ids = self.blocks.keys().copied().collect::<Vec<_>>();
+        block_ids.sort_by_key(|block| block.index());
+        let all_blocks = block_ids.iter().copied().collect::<HashSet<_>>();
+        let entry = self.function.entry_block_id();
+        for block in &block_ids {
+            let initial = if *block == entry {
+                HashSet::from([entry])
+            } else {
+                all_blocks.clone()
+            };
+            self.dominators.insert(*block, initial);
+        }
+
+        loop {
+            let mut changed = false;
+            for block in block_ids.iter().copied().filter(|block| *block != entry) {
+                let predecessors = self
+                    .predecessors
+                    .get(&block)
+                    .expect("every block has a predecessor ledger");
+                let mut predecessor_sets = predecessors.iter().map(|predecessor| {
+                    self.dominators
+                        .get(predecessor)
+                        .expect("a resolved predecessor has a dominator set")
+                });
+                let mut next = predecessor_sets
+                    .next()
+                    .expect("every reachable non-entry block has a predecessor")
+                    .clone();
+                for predecessor_set in predecessor_sets {
+                    next.retain(|candidate| predecessor_set.contains(candidate));
+                }
+                next.insert(block);
+                if self.dominators.get(&block) != Some(&next) {
+                    self.dominators.insert(block, next);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    /// Validates operations and proves every operand available at its use site.
+    fn validate_operations_and_uses(&self) {
+        for block in self.function.blocks() {
+            for (ordinal, instruction) in block.instructions().iter().enumerate() {
+                self.validate_instruction(
+                    instruction,
+                    ValueUseLocation::Instruction {
+                        block: block.id(),
+                        ordinal,
+                    },
+                );
+            }
+            self.validate_terminator(block);
+        }
+    }
+
+    fn validate_instruction(
+        &self,
+        instruction: &GenericLIRInstruction,
+        use_location: ValueUseLocation,
+    ) {
         let result_type = self.type_shape(instruction.result_type());
 
         match instruction.kind() {
@@ -141,7 +388,12 @@ impl<'program> FunctionValidator<'program> {
             GenericLIRInstructionKind::Call {
                 callable,
                 arguments,
-            } => self.validate_call(instruction.result_type(), *callable, arguments),
+            } => self.validate_call(
+                instruction.result_type(),
+                *callable,
+                arguments,
+                use_location,
+            ),
         }
     }
 
@@ -150,6 +402,7 @@ impl<'program> FunctionValidator<'program> {
         result_type: GenericLIRType,
         callable: GenericLIRCallableReference,
         arguments: &[GenericLIRValueID],
+        use_location: ValueUseLocation,
     ) {
         let signature = self.callable_signature(callable);
         assert_eq!(
@@ -159,7 +412,7 @@ impl<'program> FunctionValidator<'program> {
         );
 
         for (argument, expected_type) in arguments.iter().zip(&signature.parameter_types) {
-            let actual_type = self.require_available_value(*argument);
+            let actual_type = self.require_available_value(*argument, use_location);
             assert_eq!(
                 self.type_shape(actual_type),
                 *expected_type,
@@ -257,41 +510,113 @@ impl<'program> FunctionValidator<'program> {
         type_
     }
 
-    fn validate_terminator(&self, terminator: &GenericLIRTerminatorKind) {
-        match terminator {
+    fn validate_terminator(&self, block: &GenericLIRBlock) {
+        let use_location = ValueUseLocation::Terminator(block.id());
+        match block.terminator().kind() {
             GenericLIRTerminatorKind::Return(value) => {
-                let actual_type = self.require_available_value(*value);
+                let actual_type = self.require_available_value(*value, use_location);
                 self.assert_same_type(
                     actual_type,
                     self.function.return_type(),
                     "a returned value has its enclosing function's result type",
                 );
             }
+            GenericLIRTerminatorKind::Branch(destination) => {
+                self.validate_branch_argument_uses(destination, use_location)
+            }
+            GenericLIRTerminatorKind::ConditionalBranch {
+                condition,
+                true_destination,
+                false_destination,
+            } => {
+                self.require_available_value(*condition, use_location);
+                self.validate_branch_argument_uses(true_destination, use_location);
+                self.validate_branch_argument_uses(false_destination, use_location);
+            }
         }
     }
 
-    fn publish_value(&mut self, value: GenericLIRValueID, type_: GenericLIRType) {
+    fn validate_branch_argument_uses(
+        &self,
+        destination: &GenericLIRBranchDestination,
+        use_location: ValueUseLocation,
+    ) {
+        for argument in destination.arguments() {
+            self.require_available_value(*argument, use_location);
+        }
+    }
+
+    fn record_definition(
+        &mut self,
+        value: GenericLIRValueID,
+        type_: GenericLIRType,
+        location: ValueDefinitionLocation,
+    ) {
         assert_eq!(
             value.function(),
             self.function.id(),
             "a function's runtime values belong to that function"
         );
         assert!(
-            self.value_types.insert(value, type_).is_none(),
+            self.definitions
+                .insert(value, ValueDefinition { type_, location })
+                .is_none(),
             "a function defines each runtime value exactly once"
         );
     }
 
-    fn require_available_value(&self, value: GenericLIRValueID) -> GenericLIRType {
+    fn get_definition(&self, value: GenericLIRValueID) -> ValueDefinition {
         assert_eq!(
             value.function(),
             self.function.id(),
             "a runtime operand belongs to its enclosing function"
         );
-        self.value_types
+        *self
+            .definitions
             .get(&value)
-            .copied()
-            .expect("runtime operands are defined before their use")
+            .expect("every generic LIR runtime operand resolves to one exact definition")
+    }
+
+    fn require_available_value(
+        &self,
+        value: GenericLIRValueID,
+        use_location: ValueUseLocation,
+    ) -> GenericLIRType {
+        let definition = self.get_definition(value);
+        let use_block = use_location.block();
+        match definition.location {
+            ValueDefinitionLocation::FunctionParameter => {}
+            ValueDefinitionLocation::BlockParameter(definition_block) => assert!(
+                self.block_dominates(definition_block, use_block),
+                "a block parameter is used only where its block dominates"
+            ),
+            ValueDefinitionLocation::Instruction {
+                block: definition_block,
+                ordinal: definition_ordinal,
+            } if definition_block == use_block => assert!(
+                definition_ordinal < use_location.instruction_ordinal(),
+                "an instruction result precedes every use in its block"
+            ),
+            ValueDefinitionLocation::Instruction {
+                block: definition_block,
+                ..
+            } => assert!(
+                self.block_dominates(definition_block, use_block),
+                "a cross-block runtime value is defined in a block that dominates its use"
+            ),
+        }
+        definition.type_
+    }
+
+    fn block_dominates(
+        &self,
+        definition_block: GenericLIRBlockID,
+        use_block: GenericLIRBlockID,
+    ) -> bool {
+        self.dominators
+            .get(&use_block)
+            .expect("dominators are available before validating uses")
+            .contains(&definition_block)
     }
 
     fn assert_same_type(&self, actual: GenericLIRType, expected: GenericLIRType, message: &str) {
@@ -313,6 +638,67 @@ impl<'program> FunctionValidator<'program> {
     ) -> RuntimeType {
         RuntimeType(TermInstantiator::new(self.program, substitutions).instantiate(type_.term()))
     }
+}
+
+/// Records the type and exact point at which one SSA value becomes available.
+#[derive(Clone, Copy)]
+struct ValueDefinition {
+    type_: GenericLIRType,
+    location: ValueDefinitionLocation,
+}
+
+#[derive(Clone, Copy)]
+enum ValueDefinitionLocation {
+    /// A function parameter dominates every reachable block.
+    FunctionParameter,
+    /// A block parameter becomes available at the owning block's entry.
+    BlockParameter(GenericLIRBlockID),
+    /// An instruction result becomes available immediately after that instruction.
+    Instruction {
+        block: GenericLIRBlockID,
+        ordinal: usize,
+    },
+}
+
+/// Identifies the program point at which an operand is consumed.
+#[derive(Clone, Copy)]
+enum ValueUseLocation {
+    Instruction {
+        block: GenericLIRBlockID,
+        ordinal: usize,
+    },
+    Terminator(GenericLIRBlockID),
+}
+
+impl ValueUseLocation {
+    fn block(self) -> GenericLIRBlockID {
+        match self {
+            Self::Instruction { block, .. } | Self::Terminator(block) => block,
+        }
+    }
+
+    fn instruction_ordinal(self) -> usize {
+        match self {
+            Self::Instruction { ordinal, .. } => ordinal,
+            Self::Terminator(_) => usize::MAX,
+        }
+    }
+}
+
+/// Iterates over every outgoing edge without allocating a temporary vector.
+fn get_branch_destinations(
+    terminator: &GenericLIRTerminatorKind,
+) -> impl Iterator<Item = &GenericLIRBranchDestination> {
+    let destinations = match terminator {
+        GenericLIRTerminatorKind::Return(_) => [None, None],
+        GenericLIRTerminatorKind::Branch(destination) => [Some(destination), None],
+        GenericLIRTerminatorKind::ConditionalBranch {
+            true_destination,
+            false_destination,
+            ..
+        } => [Some(true_destination), Some(false_destination)],
+    };
+    destinations.into_iter().flatten()
 }
 
 /// The complete runtime signature of one already-selected callable occurrence.
@@ -580,13 +966,15 @@ impl<'program, 'substitutions> TermInstantiator<'program, 'substitutions> {
 }
 
 #[cfg(test)]
+mod cfg_contract;
+
+#[cfg(test)]
 mod tests {
     use lace_literate::TokenRange;
     use lace_source::{BytePosition, SourceManager};
     use lace_syntax::ModuleSyntax;
 
     use super::*;
-
     #[test]
     #[should_panic(expected = "a Unit constant has the canonical Unit type")]
     fn unit_constant_rejects_a_non_unit_result_type() {
@@ -612,7 +1000,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "runtime operands are defined before their use")]
+    #[should_panic(expected = "every generic LIR runtime operand resolves to one exact definition")]
     fn return_rejects_a_value_before_its_definition() {
         let program = lower("func identity(value: Int32) -> Int32 { return value }\n");
         let mut identity = function_named(&program, "identity").clone();

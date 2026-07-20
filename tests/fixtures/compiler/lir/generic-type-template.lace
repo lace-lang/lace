@@ -8,5 +8,5 @@ func identity<T>(value: T) -> T
 // CHECK-LABEL: module
 // CHECK-NEXT: generic identity<T: Type>
 // CHECK-NEXT: function identity(value: T) -> T
-// CHECK-NEXT: block entry
+// CHECK-NEXT: block block<0>() [entry] [display: entry]
 // CHECK-NEXT: return %0

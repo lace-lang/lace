@@ -36,15 +36,15 @@ func caller(value: Int32) -> Int32
 // CHECK: generic inner<T: Type>
 // CHECK-NEXT: requirement #0: T: Marker
 // CHECK-NEXT: function inner(value: T) -> T
-// CHECK-NEXT: block entry
+// CHECK-NEXT: block block<0>() [entry] [display: entry]
 // CHECK-NEXT: return %0
 // CHECK-NEXT: generic outer<T: Type>
 // CHECK-NEXT: requirement #0: T: Marker
 // CHECK-NEXT: function outer(value: T) -> T
-// CHECK-NEXT: block entry
+// CHECK-NEXT: block block<0>() [entry] [display: entry]
 // CHECK-NEXT: %1 = call inner(%0) [substitutions: frame inner<T> {evidence: abstract outer.requirement#0}] : T
 // CHECK-NEXT: return %1
 // CHECK-NEXT: function caller(value: Int32) -> Int32
-// CHECK-NEXT: block entry
+// CHECK-NEXT: block block<0>() [entry] [display: entry]
 // CHECK-NEXT: %1 = call outer(%0) [substitutions: frame outer<Int32> {evidence: concrete witness#0 {proposition: Marker for Int32; implementation: conformance#{{[0-9]+}}; requirements: [first@{frame Marker<Int32>} -> first, second@{frame Marker<Int32>} -> second]}}] : Int32
 // CHECK-NEXT: return %1

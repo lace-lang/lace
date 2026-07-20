@@ -365,7 +365,7 @@ fn lir_emission_succeeds_for_unit_values() {
         .assert()
         .success()
         .stdout(
-            "module\n  function main -> Unit\n    block entry\n      %0 = unit : Unit\n      return %0\n",
+            "module\n  function main -> Unit\n    block block<0>() [entry] [display: entry]\n      %0 = unit : Unit\n      return %0\n",
         )
         .stderr("");
 
@@ -614,7 +614,7 @@ fn compile_lir_loads_plain_lace_source() {
         .args(["compile", path.to_str().unwrap(), "--emit", "lir"])
         .assert()
         .success()
-        .stdout("module\n  function main -> Int32\n    block entry\n      %0 = integer 0 : Int32\n      return %0\n")
+        .stdout("module\n  function main -> Int32\n    block block<0>() [entry] [display: entry]\n      %0 = integer 0 : Int32\n      return %0\n")
         .stderr("");
 
     fs::remove_file(path).unwrap();
@@ -633,7 +633,7 @@ fn compile_lir_exposes_a_generic_template() {
             "module\n",
             "  generic identity<T: Type>\n",
             "    function identity(value: T) -> T\n",
-            "      block entry\n",
+            "      block block<0>() [entry] [display: entry]\n",
             "        return %0\n",
         ))
         .stderr("");
@@ -663,7 +663,7 @@ fn compile_lir_writes_output_path() {
 
     assert_eq!(
         fs::read_to_string(&output_path).unwrap(),
-        "module\n  function main -> Int32\n    block entry\n      %0 = integer 0 : Int32\n      return %0\n"
+        "module\n  function main -> Int32\n    block block<0>() [entry] [display: entry]\n      %0 = integer 0 : Int32\n      return %0\n"
     );
 
     fs::remove_file(input_path).unwrap();

@@ -5,6 +5,10 @@
 //! [`GenericLIRProgram`](crate::GenericLIRProgram) that owns it. Consequently
 //! the text contains source spellings and deterministic arena-local ordinals,
 //! never process-global owner identities or semantic handles.
+//!
+//! Control flow prints each stable block identity independently from its entry
+//! role and optional display name. Branch destinations use only that identity
+//! and print their ordered SSA arguments at the edge.
 
 use std::collections::HashSet;
 use std::fmt::{self, Write};
@@ -275,7 +279,31 @@ impl<'program> GenericLIRTreeDumper<'program> {
         }
         self.indented(|dumper| {
             for block in function.blocks() {
-                dumper.line(format_args!("block {}", block.name()));
+                let id = format_block_id(block.id());
+                let parameters = block
+                    .parameters()
+                    .iter()
+                    .map(|parameter| {
+                        format!(
+                            "{}: {}",
+                            value_name(parameter.value()),
+                            dumper.render_type(parameter.type_())
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let display_name = block
+                    .display_name()
+                    .map(|name| format!(" [display: {name}]"))
+                    .unwrap_or_default();
+                let entry = if block.id() == function.entry_block_id() {
+                    " [entry]"
+                } else {
+                    ""
+                };
+                dumper.line(format_args!(
+                    "block {id}({parameters}){entry}{display_name}"
+                ));
                 dumper.indented(|dumper| {
                     for instruction in block.instructions() {
                         dumper.dump_instruction(instruction);
@@ -329,6 +357,21 @@ impl<'program> GenericLIRTreeDumper<'program> {
         match terminator.kind() {
             GenericLIRTerminatorKind::Return(value) => {
                 self.line(format_args!("return {}", value_name(*value)));
+            }
+            GenericLIRTerminatorKind::Branch(destination) => {
+                self.line(format_args!("branch {}", format_destination(destination)));
+            }
+            GenericLIRTerminatorKind::ConditionalBranch {
+                condition,
+                true_destination,
+                false_destination,
+            } => {
+                self.line(format_args!(
+                    "branch_if {} then {} else {}",
+                    value_name(*condition),
+                    format_destination(true_destination),
+                    format_destination(false_destination)
+                ));
             }
         }
     }
@@ -776,4 +819,18 @@ fn kernel_intrinsic_name(intrinsic: GenericLIRKernelIntrinsic) -> &'static str {
 
 fn value_name(value: GenericLIRValueID) -> String {
     format!("%{}", value.index())
+}
+
+fn format_block_id(block: crate::GenericLIRBlockID) -> String {
+    format!("block<{}>", block.index())
+}
+
+fn format_destination(destination: &crate::GenericLIRBranchDestination) -> String {
+    let arguments = destination
+        .arguments()
+        .iter()
+        .map(|argument| value_name(*argument))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{}({arguments})", format_block_id(destination.target()))
 }

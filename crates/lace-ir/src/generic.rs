@@ -7,10 +7,16 @@
 //! compile-time terms, and conformance evidence instead of prematurely
 //! translating them into backend symbols.
 //!
-//! Construction is crate-private.  Consumers receive immutable handles and
+//! Function bodies are typed control-flow graphs. Blocks have stable identities
+//! owned by their exact function, while presentation order and optional display
+//! names remain non-semantic. Branches pass ordered SSA arguments to typed block
+//! parameters, so later phases never need to rediscover value merging.
+//!
+//! Construction is crate-private. Consumers receive immutable handles and
 //! resolve them through [`GenericLIRProgram`], which makes ownership checks a
-//! routine part of every lookup and leaves room for validated builders in the
-//! lowering implementation.
+//! routine part of every lookup. A separate unpublished CFG builder represents
+//! incomplete blocks; the program seal proves ownership, reachability, edge
+//! typing, and dominance before any complete graph escapes.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -129,6 +135,33 @@ impl GenericLIRValueID {
     }
 }
 
+/// Identifies one basic block within an exact generic function template.
+///
+/// The allocation index is stable for the lifetime of the function and does
+/// not depend on the block's position in a presentation vector. Branches use
+/// this identity; an optional display name is only diagnostic metadata.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct GenericLIRBlockID {
+    function: GenericLIRFunctionID,
+    index: usize,
+}
+
+impl GenericLIRBlockID {
+    pub(crate) const fn new(function: GenericLIRFunctionID, index: usize) -> Self {
+        Self { function, index }
+    }
+
+    /// Returns the function template that owns this block.
+    pub const fn function(self) -> GenericLIRFunctionID {
+        self.function
+    }
+
+    /// Returns the block's stable allocation index within its function.
+    pub const fn index(self) -> usize {
+        self.index
+    }
+}
+
 /// The self-contained generic representation of one checked Lace program.
 ///
 /// Every cross-reference is an owner-qualified ID.  A resolver returns `None`
@@ -226,6 +259,26 @@ impl GenericLIRProgram {
             .push(GenericLIRSubstitutionEnvironment { id, kind });
         self.assert_structural_invariants();
         id
+    }
+
+    /// Replaces one function body for generic-CFG white-box contracts.
+    ///
+    /// Surface Lace lowering remains straight-line until structured conditional
+    /// lowering is implemented. This test-only hook lets CFG contracts publish
+    /// a builder-produced body through the same whole-program invariant seal.
+    #[cfg(test)]
+    pub(crate) fn replace_test_function(&mut self, function: GenericLIRFunction) {
+        let index = function.id().index();
+        assert_eq!(
+            self.functions
+                .get(index)
+                .expect("a replacement function belongs to this program")
+                .id(),
+            function.id(),
+            "a replacement function preserves its exact program-owned identity"
+        );
+        self.functions[index] = function;
+        self.assert_structural_invariants();
     }
 
     /// Checks the cross-arena facts that make substitution and evidence
@@ -1912,6 +1965,11 @@ impl GenericLIRConformanceWitness {
 }
 
 /// A generic function template checked once under symbolic binders.
+///
+/// Its explicit entry ID and every block ID belong to this exact function. The
+/// program publication seal requires all blocks reachable, every edge typed,
+/// and every SSA use dominated by its definition; clients may therefore consume
+/// `blocks` in any presentation order without changing control-flow meaning.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GenericLIRFunction {
     pub(crate) id: GenericLIRFunctionID,
@@ -1920,6 +1978,7 @@ pub struct GenericLIRFunction {
     pub(crate) linkage_stem: String,
     pub(crate) parameters: Vec<GenericLIRParameter>,
     pub(crate) return_type: GenericLIRType,
+    pub(crate) entry_block_id: GenericLIRBlockID,
     pub(crate) blocks: Vec<GenericLIRBlock>,
 }
 
@@ -1943,8 +2002,16 @@ impl GenericLIRFunction {
     pub fn return_type(&self) -> GenericLIRType {
         self.return_type
     }
+    /// Returns the exact block at which execution of this function begins.
+    pub fn entry_block_id(&self) -> GenericLIRBlockID {
+        self.entry_block_id
+    }
     pub fn blocks(&self) -> &[GenericLIRBlock] {
         &self.blocks
+    }
+    /// Finds one exact block without interpreting its ID as presentation order.
+    pub fn find_block(&self, id: GenericLIRBlockID) -> Option<&GenericLIRBlock> {
+        self.blocks.iter().find(|block| block.id == id)
     }
 }
 
@@ -1968,27 +2035,68 @@ impl GenericLIRParameter {
     }
 }
 
-/// One basic block in a generic function template.
+/// One sealed basic block in a generic function template's control-flow graph.
+///
+/// Block parameters define ordered SSA values at block entry. Every predecessor
+/// supplies one correspondingly typed argument through its branch destination.
+/// The block ID, rather than presentation order or display name, is the target
+/// of control-flow edges.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GenericLIRBlock {
-    pub(crate) name: String,
+    pub(crate) id: GenericLIRBlockID,
+    pub(crate) display_name: Option<String>,
     pub(crate) source_span: Option<Span>,
+    pub(crate) parameters: Vec<GenericLIRBlockParameter>,
     pub(crate) instructions: Vec<GenericLIRInstruction>,
     pub(crate) terminator: GenericLIRTerminator,
 }
 
 impl GenericLIRBlock {
-    pub fn name(&self) -> &str {
-        &self.name
+    /// Returns this block's function-owned stable identity.
+    pub fn id(&self) -> GenericLIRBlockID {
+        self.id
+    }
+    /// Returns optional human-oriented metadata that never identifies a block.
+    pub fn display_name(&self) -> Option<&str> {
+        self.display_name.as_deref()
     }
     pub fn source_span(&self) -> Option<Span> {
         self.source_span
+    }
+    /// Returns the ordered SSA values supplied by every incoming edge.
+    pub fn parameters(&self) -> &[GenericLIRBlockParameter] {
+        &self.parameters
     }
     pub fn instructions(&self) -> &[GenericLIRInstruction] {
         &self.instructions
     }
     pub fn terminator(&self) -> &GenericLIRTerminator {
         &self.terminator
+    }
+}
+
+/// One typed SSA definition introduced at the entry of a basic block.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenericLIRBlockParameter {
+    pub(crate) value: GenericLIRValueID,
+    pub(crate) type_: GenericLIRType,
+    pub(crate) source_span: Option<Span>,
+}
+
+impl GenericLIRBlockParameter {
+    /// Returns the runtime value defined by this block parameter.
+    pub fn value(&self) -> GenericLIRValueID {
+        self.value
+    }
+
+    /// Returns the runtime type required of the corresponding edge argument.
+    pub fn type_(&self) -> GenericLIRType {
+        self.type_
+    }
+
+    /// Returns the source range that introduced this incoming value, when any.
+    pub fn source_span(&self) -> Option<Span> {
+        self.source_span
     }
 }
 
@@ -2033,7 +2141,7 @@ pub enum GenericLIRInstructionKind {
     MaterializeCompileTimeTerm { term: GenericLIRCompileTimeTermID },
 }
 
-/// A source-anchored control-flow operation ending a generic LIR block.
+/// The sole source-anchored control-flow operation ending a generic LIR block.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GenericLIRTerminator {
     pub(crate) source_span: Option<Span>,
@@ -2052,5 +2160,41 @@ impl GenericLIRTerminator {
 /// The control-flow operation carried by a generic LIR terminator.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GenericLIRTerminatorKind {
+    /// Transfers one value to the enclosing function's exit.
     Return(GenericLIRValueID),
+    /// Transfers control and ordered arguments to one exact block.
+    Branch(GenericLIRBranchDestination),
+    /// Selects one of two distinct destinations from a canonical Bool value.
+    ConditionalBranch {
+        condition: GenericLIRValueID,
+        true_destination: GenericLIRBranchDestination,
+        false_destination: GenericLIRBranchDestination,
+    },
+}
+
+/// One control-flow edge and the ordered SSA arguments it supplies.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenericLIRBranchDestination {
+    pub(crate) target: GenericLIRBlockID,
+    pub(crate) arguments: Vec<GenericLIRValueID>,
+}
+
+impl GenericLIRBranchDestination {
+    #[allow(
+        dead_code,
+        reason = "generic CFG construction precedes source conditional lowering"
+    )]
+    pub(crate) fn new(target: GenericLIRBlockID, arguments: Vec<GenericLIRValueID>) -> Self {
+        Self { target, arguments }
+    }
+
+    /// Returns the exact destination block of this edge.
+    pub fn target(&self) -> GenericLIRBlockID {
+        self.target
+    }
+
+    /// Returns the ordered SSA operands supplied to the target's parameters.
+    pub fn arguments(&self) -> &[GenericLIRValueID] {
+        &self.arguments
+    }
 }
