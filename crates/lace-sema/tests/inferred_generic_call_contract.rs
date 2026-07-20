@@ -279,11 +279,12 @@ fn inner_function(generic: &HIRGenericDeclaration) -> &HIRFunction {
 }
 
 fn discarded_call(function: &HIRFunction) -> &HIRCallExpression {
-    let [HIRStatement::Discard(discard), HIRStatement::Return(_)] = function.body().statements()
+    let [HIRStatement::Binding(binding), HIRStatement::Return(_)] = function.body().statements()
     else {
         panic!("the fixture should discard one call before returning");
     };
-    expression_as_call(discard.initializer())
+    assert!(binding.pattern().introduced_local().is_none());
+    expression_as_call(binding.initializer())
 }
 
 fn returned_call(function: &HIRFunction) -> &HIRCallExpression {

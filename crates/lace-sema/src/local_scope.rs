@@ -19,8 +19,10 @@
 //! before checking its initializer.  The claimed entry is passed separately to
 //! lookup, which lets `let value = value` identify its own later introduction
 //! without corrupting the remaining suffix.  After inference closes, the
-//! statement publishes either checked HIR meaning or an error-typed recovery
-//! entry.  Solver-owned drafts never cross that publication boundary.
+//! statement publishes either checked HIR meaning or a recovery entry whose
+//! type is already durable. A valid written ascription can therefore keep its
+//! canonical type after initializer failure, while an inferred failure remains
+//! error-typed. Solver-owned drafts never cross that publication boundary.
 
 use std::collections::VecDeque;
 
@@ -116,6 +118,17 @@ pub(super) enum ActiveLocalResolution {
     Poisoned(CheckedTypeTerm),
 }
 
+/// Local meaning needed when an identifier appears as a type expression.
+///
+/// A local never denotes a type in the current language model, but its durable
+/// stored type and introduction span let annotation checking report that
+/// category error without falling through to an outer declaration of the same
+/// name.
+pub(super) struct ActiveLocalTypeShadow {
+    pub(super) stored_type: CheckedTypeTerm,
+    pub(super) introduction_span: Span,
+}
+
 #[derive(Debug)]
 enum ActiveLocalBinding {
     Checked(HIRLocalBinding),
@@ -141,8 +154,8 @@ impl ActiveLocalBinding {
 /// Private durable meaning for a named statement that failed to produce HIR.
 ///
 /// Keeping identity, type, and capabilities makes this entry structurally
-/// ready for later ascribed recovery.  Current inferred failures use the error
-/// type, so lookup suppresses cascades without authorizing a place read.
+/// ready for ascribed recovery. Inferred or invalid-ascription failures use the
+/// error type, so lookup suppresses cascades without authorizing a place read.
 #[derive(Debug)]
 struct PoisonedLocalBinding {
     id: LocalBindingID,
@@ -235,7 +248,7 @@ impl LocalBindingEnvironment {
         self.active.push(ActiveLocalBinding::Checked(binding));
     }
 
-    /// Publishes durable error meaning after a unique failed introduction.
+    /// Publishes durable recovery meaning after a unique failed introduction.
     pub(super) fn publish_poisoned(
         &mut self,
         introduction: &LocalBindingIntroduction,
@@ -283,6 +296,24 @@ impl LocalBindingEnvironment {
                 );
                 ActiveLocalResolution::Poisoned(binding.stored_type)
             }
+        })
+    }
+
+    /// Finds an active local that shadows declaration-backed type lookup.
+    pub(super) fn find_active_type_shadow(&self, name: &str) -> Option<ActiveLocalTypeShadow> {
+        let binding = self
+            .active
+            .iter()
+            .rev()
+            .find(|binding| binding.name() == name)?;
+        let stored_type = match binding {
+            ActiveLocalBinding::Checked(binding) => binding.stored_type(),
+            ActiveLocalBinding::Poisoned(binding) => binding.stored_type,
+        };
+
+        Some(ActiveLocalTypeShadow {
+            stored_type,
+            introduction_span: binding.name_span(),
         })
     }
 

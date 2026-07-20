@@ -64,8 +64,8 @@ pub use identity::{
     ProtocolPropositionID, ScopeID, SemanticProgramID, SubstitutionEnvironmentID, SyntaxID, TypeID,
 };
 pub use locals::{
-    HIRBindingStatement, HIRLocalBinding, HIRLocalPlace, HIRPlace, HIRPlaceCapabilities,
-    HIRPlaceReadExpression, LocalBindingID,
+    HIRBindingPattern, HIRBindingStatement, HIRLocalBinding, HIRLocalPlace, HIRPlace,
+    HIRPlaceCapabilities, HIRPlaceReadExpression, LocalBindingID,
 };
 pub use prelude::{
     CheckedPrelude, CompilerPreludeRoles, ImplicitConvertibilityRole, PreludeSyntaxInput,
@@ -96,7 +96,8 @@ use declarations::DeclarationSyntaxDomain;
 use elaboration::{CheckedExpressionDraft, DeferredExpression, PrecheckedExpression};
 use implicit_conversions::{ImplicitConversionGraph, ImplicitConversionSearchSession};
 use local_scope::{
-    ActiveLocalResolution, FutureLocalBinding, LocalBindingEnvironment, LocalBindingIntroduction,
+    ActiveLocalResolution, ActiveLocalTypeShadow, FutureLocalBinding, LocalBindingEnvironment,
+    LocalBindingIntroduction,
 };
 use overload::{DeferredCall, DeferredExplicitGenericArguments, DeferredOverloadSet};
 use solver::{
@@ -752,10 +753,8 @@ impl HIRBlock {
 pub enum HIRStatement {
     /// An ordinary expression admitted in statement position without result context.
     Expression(HIRExpressionStatement),
-    /// An immutable local introduced after its initializer has been evaluated.
+    /// A named or wildcard immutable binding applied after checking its initializer.
     Binding(HIRBindingStatement),
-    /// An initializer evaluated before its value is explicitly discarded.
-    Discard(HIRDiscardStatement),
     /// A return statement checked against the surrounding function result type.
     Return(HIRReturnStatement),
     /// A statement-position scrap reference with checked definition bodies.
@@ -768,7 +767,6 @@ impl HIRStatement {
         match self {
             HIRStatement::Expression(statement) => statement.span(),
             HIRStatement::Binding(statement) => statement.span(),
-            HIRStatement::Discard(statement) => statement.span(),
             HIRStatement::Return(statement) => statement.span(),
             HIRStatement::ScrapReference(statement) => statement.span(),
         }
@@ -779,7 +777,6 @@ impl HIRStatement {
         match self {
             HIRStatement::Expression(statement) => statement.control_flow_summary(),
             HIRStatement::Binding(statement) => statement.control_flow_summary(),
-            HIRStatement::Discard(statement) => statement.control_flow_summary(),
             HIRStatement::Return(statement) => statement.control_flow_summary(),
             HIRStatement::ScrapReference(statement) => statement.control_flow_summary(),
         }
@@ -790,7 +787,6 @@ impl HIRStatement {
         match self {
             Self::Expression(statement) => statement.expression.contains_error(),
             Self::Binding(statement) => statement.initializer().contains_error(),
-            Self::Discard(statement) => statement.initializer.contains_error(),
             Self::Return(statement) => statement.expression.contains_error(),
             Self::ScrapReference(statement) => statement
                 .definition_bodies
@@ -808,8 +804,8 @@ impl HIRStatement {
 /// not continue normally. The latter rule is already part of the flow contract;
 /// a later type-system increment will make statically uninhabited source types
 /// expressible. This representation remains distinct from
-/// [`HIRDiscardStatement`], which records an explicit request to discard a
-/// synthesized value of any type.
+/// [`HIRBindingPattern::Wildcard`], which records an explicit request to
+/// discard a synthesized value of any type.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRExpressionStatement {
@@ -830,35 +826,6 @@ impl HIRExpressionStatement {
     }
 
     /// Returns the structural outcomes of evaluating the expression.
-    pub fn control_flow_summary(&self) -> &HIRControlFlowSummary {
-        &self.control_flow_summary
-    }
-}
-
-/// HIR for a checked `let _ = initializer` statement.
-///
-/// The dedicated statement records the programmer's intent to evaluate and
-/// discard a value. Its initializer is already complete checked HIR: later
-/// phases consume that meaning and must not infer it again from source syntax.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HIRDiscardStatement {
-    span: Span,
-    initializer: HIRExpression,
-    control_flow_summary: HIRControlFlowSummary,
-}
-
-impl HIRDiscardStatement {
-    /// Returns the source span covered by this discard binding.
-    pub fn span(&self) -> Span {
-        self.span
-    }
-
-    /// Returns the fully checked expression evaluated before its value is discarded.
-    pub fn initializer(&self) -> &HIRExpression {
-        &self.initializer
-    }
-
-    /// Returns the structural outcomes of evaluating the initializer.
     pub fn control_flow_summary(&self) -> &HIRControlFlowSummary {
         &self.control_flow_summary
     }
@@ -1562,6 +1529,11 @@ impl<'hir> FunctionBodyEnvironment<'hir> {
         self.local_bindings?.resolve_active(name, span)
     }
 
+    /// Finds local meaning that categorically shadows a type declaration.
+    fn find_active_local_type_shadow(&self, name: &str) -> Option<ActiveLocalTypeShadow> {
+        self.local_bindings?.find_active_type_shadow(name)
+    }
+
     /// Finds a later introduction only after ordinary lookup has failed.
     fn find_future_local(&self, name: &str) -> Option<&FutureLocalBinding> {
         self.local_bindings?
@@ -2139,11 +2111,6 @@ enum CheckedStatementDraft {
         span: Span,
         expression: CheckedExpressionDraft,
     },
-    Discard {
-        owner: solver::InferenceDraftOwner,
-        span: Span,
-        initializer: CheckedExpressionDraft,
-    },
     Binding(CheckedBindingStatementDraft),
     Return {
         owner: solver::InferenceDraftOwner,
@@ -2158,6 +2125,14 @@ enum CheckedStatementDraft {
 }
 
 impl CheckedStatementDraft {
+    /// Returns durable typed recovery for a named binding, when available.
+    fn named_binding_recovery_type(&self) -> Option<CheckedTypeTerm> {
+        match self {
+            Self::Binding(binding) => binding.named_recovery_type(),
+            Self::Expression { .. } | Self::Return { .. } | Self::ScrapReference { .. } => None,
+        }
+    }
+
     fn zonk(
         self,
         checker: &SemanticChecker<'_>,
@@ -2175,20 +2150,6 @@ impl CheckedStatementDraft {
                 HIRStatement::Expression(HIRExpressionStatement {
                     span,
                     expression,
-                    control_flow_summary,
-                })
-            }
-            Self::Discard {
-                owner,
-                span,
-                initializer,
-            } => {
-                checker.solver.validate_draft_owner(solved, owner)?;
-                let initializer = initializer.zonk(checker, solved)?;
-                let control_flow_summary = checker.summarize_expression_control_flow(&initializer);
-                HIRStatement::Discard(HIRDiscardStatement {
-                    span,
-                    initializer,
                     control_flow_summary,
                 })
             }
@@ -5560,6 +5521,13 @@ impl<'syntax> SemanticChecker<'syntax> {
             sequence,
             local_introduction.as_ref(),
         );
+        // A valid ascription is already canonical checked meaning, unlike the
+        // initializer draft that remains owned by this root. Preserve that
+        // narrow recovery fact before either root-closing path consumes the
+        // draft.
+        let named_binding_recovery_type = draft
+            .as_ref()
+            .and_then(CheckedStatementDraft::named_binding_recovery_type);
 
         let mut solved = match self
             .solver
@@ -5582,9 +5550,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .as_ref()
                     .filter(|entry| entry.is_unique())
                 {
-                    sequence
-                        .local_bindings
-                        .publish_poisoned(introduction, self.types.error());
+                    self.publish_failed_local_introduction(
+                        sequence,
+                        introduction,
+                        named_binding_recovery_type,
+                    );
                 }
                 return None;
             }
@@ -5611,17 +5581,23 @@ impl<'syntax> SemanticChecker<'syntax> {
         {
             match &statement {
                 Some(HIRStatement::Binding(binding)) if !binding.initializer().contains_error() => {
+                    let introduced_local = binding
+                        .pattern()
+                        .introduced_local()
+                        .expect("a reserved introduction must zonk to a named binding pattern");
                     sequence
                         .local_bindings
-                        .publish_checked(introduction, binding.binding().clone());
+                        .publish_checked(introduction, introduced_local.clone());
                 }
                 _ => {
                     // Failed or poisoned statement meaning remains lexical only.
                     // No successful HIR declaration is manufactured, but later
                     // uses see error meaning instead of an unknown-name cascade.
-                    sequence
-                        .local_bindings
-                        .publish_poisoned(introduction, self.types.error());
+                    self.publish_failed_local_introduction(
+                        sequence,
+                        introduction,
+                        named_binding_recovery_type,
+                    );
                 }
             }
         }
@@ -5639,6 +5615,24 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
         }
         statement
+    }
+
+    /// Publishes the one durable type fact retained from a failed binding.
+    ///
+    /// Both inference-root failure and solved error HIR use this boundary. A
+    /// valid written ascription has already resolved to a canonical data type
+    /// and survives either failure; every other failure publishes the error
+    /// type solely to suppress later name-resolution cascades.
+    fn publish_failed_local_introduction(
+        &mut self,
+        sequence: &mut EffectiveStatementSequence,
+        introduction: &LocalBindingIntroduction,
+        ascribed_type: Option<CheckedTypeTerm>,
+    ) {
+        sequence.local_bindings.publish_poisoned(
+            introduction,
+            ascribed_type.unwrap_or_else(|| self.types.error()),
+        );
     }
 
     fn check_statement_draft(
@@ -5810,13 +5804,13 @@ impl<'syntax> SemanticChecker<'syntax> {
         false
     }
 
-    /// Selects the implemented semantic path for a simple binding pattern.
+    /// Supplies the lexical view appropriate to one simple binding pattern.
     ///
-    /// An inferred named binding reserves its stable identity before checking
-    /// the initializer, but the current active-local prefix deliberately omits
-    /// that reservation.  Wildcards allocate no identity. Pattern type
-    /// ascriptions remain the explicit later implementation capability boundary and are
-    /// rejected before checking their initializer.
+    /// A named introduction is held outside the active prefix while both its
+    /// annotation and initializer are checked, so neither can observe the
+    /// half-formed local. A wildcard has no introduction and sees the ordinary
+    /// active prefix. [`Self::check_simple_binding_statement`] then applies the
+    /// common annotation and initializer policy to either pattern.
     fn check_binding_statement(
         &mut self,
         statement_root: &ActiveInferenceRoot,
@@ -5825,68 +5819,25 @@ impl<'syntax> SemanticChecker<'syntax> {
         local_bindings: &LocalBindingEnvironment,
         local_introduction: Option<&LocalBindingIntroduction>,
     ) -> Option<CheckedStatementDraft> {
-        match (
-            statement.pattern().atom(),
-            statement.pattern().type_ascription(),
-        ) {
-            (SimpleBindingPatternAtomSyntax::Wildcard(_), None) => {
+        match statement.pattern().atom() {
+            SimpleBindingPatternAtomSyntax::Wildcard(_) => {
                 let environment = environment.with_local_bindings(local_bindings);
-                Some(self.check_wildcard_discard_binding(statement_root, statement, &environment))
+                self.check_simple_binding_statement(statement_root, statement, None, &environment)
+                    .map(CheckedStatementDraft::Binding)
             }
-            (SimpleBindingPatternAtomSyntax::Identifier(identifier), None) => {
+            SimpleBindingPatternAtomSyntax::Identifier(identifier) => {
                 let introduction = local_introduction
                     .expect("every named binding claims its planned introduction");
                 debug_assert_eq!(introduction.future_binding().name(), identifier.text());
                 let environment = environment.with_local_introduction(local_bindings, introduction);
-                self.check_named_binding_statement(
+                self.check_simple_binding_statement(
                     statement_root,
                     statement,
-                    introduction.reserved_binding(),
+                    Some(introduction.reserved_binding()),
                     &environment,
                 )
                 .map(CheckedStatementDraft::Binding)
             }
-            (_, Some(ascription)) => {
-                self.emit_inference_diagnostic(
-                    statement_root,
-                    Diagnostic::new(
-                        Severity::Error,
-                        "binding-pattern type ascriptions are not implemented yet",
-                        Label::new(
-                            ascription.span(),
-                            "semantic checking cannot apply this pattern type yet",
-                        ),
-                    ),
-                );
-                None
-            }
-        }
-    }
-
-    /// Checks the initializer of an explicit wildcard discard without context.
-    ///
-    /// A discard communicates what to do with the resulting value, but it says
-    /// nothing about that value's type. The initializer must therefore cross
-    /// the ordinary precheck/synthesis boundary before HIR records the
-    /// statement. In particular, deferred syntax can never leak to lowering.
-    fn check_wildcard_discard_binding(
-        &mut self,
-        statement_root: &ActiveInferenceRoot,
-        statement: &BindingStatementSyntax,
-        environment: &FunctionBodyEnvironment<'_>,
-    ) -> CheckedStatementDraft {
-        let initializer =
-            self.precheck_expression(statement_root, statement.initializer(), environment);
-        let initializer = self.synthesize_expression(statement_root, initializer);
-        let owner = self
-            .solver
-            .draft_owner(statement_root)
-            .expect("a discard draft belongs to its statement root");
-
-        CheckedStatementDraft::Discard {
-            owner,
-            span: statement.span(),
-            initializer,
         }
     }
 
@@ -7385,7 +7336,6 @@ impl<'program> HIRTreeDumper<'program> {
         match statement {
             HIRStatement::Expression(statement) => self.dump_expression_statement(statement),
             HIRStatement::Binding(statement) => self.dump_binding_statement(statement),
-            HIRStatement::Discard(statement) => self.dump_discard_statement(statement),
             HIRStatement::Return(statement) => self.dump_return_statement(statement),
             HIRStatement::ScrapReference(statement) => self.dump_scrap_reference(statement),
         }
@@ -7397,18 +7347,15 @@ impl<'program> HIRTreeDumper<'program> {
     }
 
     fn dump_binding_statement(&mut self, statement: &HIRBindingStatement) {
-        let binding = statement.binding();
-        self.line(format_args!(
-            "binding {} local#{} : {}",
-            binding.name(),
-            binding.id().ordinal(),
-            format_diagnostic_display(&self.types.display(binding.stored_type())),
-        ));
-        self.indented(|dumper| dumper.dump_expression(statement.initializer()));
-    }
-
-    fn dump_discard_statement(&mut self, statement: &HIRDiscardStatement) {
-        self.line("discard");
+        match statement.pattern() {
+            HIRBindingPattern::Named(binding) => self.line(format_args!(
+                "binding {} local#{} : {}",
+                binding.name(),
+                binding.id().ordinal(),
+                format_diagnostic_display(&self.types.display(binding.stored_type())),
+            )),
+            HIRBindingPattern::Wildcard { .. } => self.line("binding _"),
+        }
         self.indented(|dumper| dumper.dump_expression(statement.initializer()));
     }
 
@@ -8555,12 +8502,13 @@ mod tests {
         let [definition] = reference.definition_bodies() else {
             panic!("the scrap should retain its one definition body");
         };
-        let [HIRStatement::Discard(discard), HIRStatement::Return(return_statement)] =
+        let [HIRStatement::Binding(wildcard), HIRStatement::Return(return_statement)] =
             definition.statements()
         else {
             panic!("the definition should retain both independently checked statements");
         };
-        let HIRExpression::Call(first_call) = discard.initializer() else {
+        assert!(wildcard.pattern().introduced_local().is_none());
+        let HIRExpression::Call(first_call) = wildcard.initializer() else {
             panic!("the first definition statement should retain its specialized call");
         };
         let HIRExpression::Call(second_call) =

@@ -139,9 +139,6 @@ fn type_values_embed_through_semantic_categories_without_changing_identity() {
         lace_sema::HIRStatement::ScrapReference(_) => {
             panic!("the source body should contain an ordinary return statement")
         }
-        lace_sema::HIRStatement::Discard(_) => {
-            panic!("the source body should not contain an explicit discard")
-        }
         lace_sema::HIRStatement::Binding(_) => {
             panic!("the source body should not contain a local binding")
         }

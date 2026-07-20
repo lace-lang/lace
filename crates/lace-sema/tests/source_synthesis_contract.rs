@@ -2,30 +2,37 @@
 //!
 //! A wildcard binding provides no expected type for its initializer. Semantic
 //! checking must therefore synthesize a complete checked expression before it
-//! records the explicit discard in HIR. Empty array literals are the
+//! records the wildcard pattern in HIR. Empty array literals are the
 //! complementary failure case: without elements or an expected element type,
 //! synthesis must produce one actionable source diagnostic rather than let a
 //! deferred expression escape.
 
 use lace_diagnostics::Severity;
 use lace_literate::TokenRange;
-use lace_sema::{check_module, dump_hir_program, HIRDeclaration, HIRExpression, HIRStatement};
+use lace_sema::{
+    check_module, dump_hir_program, HIRBindingPattern, HIRDeclaration, HIRExpression, HIRStatement,
+};
 use lace_source::{BytePosition, SourceManager, Span};
 use lace_syntax::ModuleSyntax;
 
 #[test]
-fn wildcard_discard_synthesizes_an_int_literal_before_recording_discard_intent() {
+fn unannotated_wildcard_synthesizes_an_int_literal_without_expected_type() {
     let text = "func main() -> Int32 {\n    let _ = 7\n    return 0\n}\n";
     let module = parse_module(text);
     let checked = check_module(&module).expect("a discarded integer literal should synthesize");
     let [HIRDeclaration::Function(main)] = checked.modules()[0].declarations() else {
         panic!("checked HIR should contain the main function");
     };
-    let [HIRStatement::Discard(discard), HIRStatement::Return(_)] = main.body().statements() else {
-        panic!("main should preserve the explicit discard before its return");
+    let [HIRStatement::Binding(binding), HIRStatement::Return(_)] = main.body().statements() else {
+        panic!("main should preserve the wildcard binding before its return");
     };
-    let HIRExpression::IntegerLiteral(literal) = discard.initializer() else {
-        panic!("the discarded initializer should be a fully checked integer literal");
+    assert!(matches!(
+        binding.pattern(),
+        HIRBindingPattern::Wildcard { .. }
+    ));
+    assert!(binding.pattern().introduced_local().is_none());
+    let HIRExpression::IntegerLiteral(literal) = binding.initializer() else {
+        panic!("the wildcard initializer should be a fully checked integer literal");
     };
 
     assert_eq!(literal.text(), "7");
@@ -36,7 +43,7 @@ fn wildcard_discard_synthesizes_an_int_literal_before_recording_discard_intent()
         .expect("fixture should contain discard");
     let literal_start = text.find("7").expect("fixture should contain literal");
     assert_span_offsets(
-        discard.span(),
+        binding.span(),
         discard_start,
         discard_start + "let _ = 7".len(),
     );
@@ -48,40 +55,12 @@ fn wildcard_discard_synthesizes_an_int_literal_before_recording_discard_intent()
             "module\n",
             "  function main -> Int32\n",
             "    block\n",
-            "      discard\n",
+            "      binding _\n",
             "        integer 7 : Int\n",
             "      return\n",
             "        integer 0 : Int32\n",
         )
     );
-}
-
-#[test]
-fn ascribed_bindings_report_their_deferred_semantic_capability() {
-    let ascribed_text = "func main() -> Int32 { let _: Int32 = missing\nreturn 0 }\n";
-    let ascribed_error = check_module(&parse_module(ascribed_text))
-        .expect_err("ascribed patterns remain outside the current semantic subset");
-    let [ascribed_diagnostic] = ascribed_error.diagnostics() else {
-        panic!("the ascribed wildcard should produce one non-cascading diagnostic");
-    };
-    assert_eq!(
-        ascribed_diagnostic.message(),
-        "binding-pattern type ascriptions are not implemented yet"
-    );
-    assert_eq!(
-        ascribed_diagnostic.primary().message(),
-        "semantic checking cannot apply this pattern type yet"
-    );
-    let ascription_start = ascribed_text.find(": Int32").unwrap();
-    assert_span_offsets(
-        ascribed_diagnostic.primary().span(),
-        ascription_start,
-        ascription_start + ": Int32".len(),
-    );
-    assert!(!ascribed_error
-        .diagnostics()
-        .iter()
-        .any(|diagnostic| diagnostic.message() == "unknown name `missing`"));
 }
 
 #[test]

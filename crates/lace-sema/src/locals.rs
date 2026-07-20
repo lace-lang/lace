@@ -1,4 +1,4 @@
-//! Durable identity and place meaning for function-local storage.
+//! Durable binding-pattern, identity, and place meaning for function bodies.
 //!
 //! Source names answer a lexical question only while semantic checking is in
 //! progress.  Once a binding has been selected, later compiler phases need a
@@ -23,8 +23,8 @@ use super::{
 
 /// Stable identity of one local binding within one checked function.
 ///
-/// The ordinal counts identity-bearing bindings in source order.  Wildcard
-/// discards do not introduce storage and therefore do not consume an ordinal.
+/// The ordinal counts identity-bearing bindings in source order. Wildcard
+/// patterns do not introduce storage and therefore do not consume an ordinal.
 /// A failed prospective binding may leave a gap, but an identity is never
 /// reused within its owning function.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -86,16 +86,22 @@ pub struct HIRLocalBinding {
     id: LocalBindingID,
     name: String,
     name_span: Span,
+    pattern_span: Span,
     stored_type: CheckedTypeTerm,
     capabilities: HIRPlaceCapabilities,
 }
 
 impl HIRLocalBinding {
-    pub(super) fn new(reserved: ReservedLocalBinding, stored_type: CheckedTypeTerm) -> Self {
+    pub(super) fn new(
+        reserved: ReservedLocalBinding,
+        pattern_span: Span,
+        stored_type: CheckedTypeTerm,
+    ) -> Self {
         Self {
             id: reserved.id,
             name: reserved.name,
             name_span: reserved.name_span,
+            pattern_span,
             stored_type,
             capabilities: HIRPlaceCapabilities::READ_ONLY,
         }
@@ -116,6 +122,10 @@ impl HIRLocalBinding {
         self.name_span
     }
 
+    fn pattern_span(&self) -> Span {
+        self.pattern_span
+    }
+
     /// Returns the data type stored in this local place.
     pub fn stored_type(&self) -> CheckedTypeTerm {
         self.stored_type
@@ -127,14 +137,49 @@ impl HIRLocalBinding {
     }
 }
 
-/// A checked immutable local declaration and its value-producing initializer.
+/// The checked pattern of one simple binding statement.
 ///
-/// The binding is published to sequential lookup only after the initializer's
+/// A named pattern contains the local storage introduced after its initializer
+/// finishes. A wildcard pattern records only its source extent: it evaluates
+/// the same kind of initializer but structurally cannot allocate local identity
+/// or storage.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HIRBindingPattern {
+    /// A source name that introduces one typed, identity-bearing local place.
+    Named(HIRLocalBinding),
+    /// An explicit request to evaluate an initializer without storing its value.
+    Wildcard { span: Span },
+}
+
+impl HIRBindingPattern {
+    /// Returns the source extent of the complete binding pattern.
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Named(binding) => binding.pattern_span(),
+            Self::Wildcard { span } => *span,
+        }
+    }
+
+    /// Returns the local introduced by this pattern, if it has a source name.
+    pub fn introduced_local(&self) -> Option<&HIRLocalBinding> {
+        match self {
+            Self::Named(binding) => Some(binding),
+            Self::Wildcard { .. } => None,
+        }
+    }
+}
+
+/// A checked simple binding pattern and initializer.
+///
+/// The pattern determines whether a data-valued initializer is stored or
+/// discarded. A wildcard may also retain a checked compile-time term because
+/// it creates no storage and therefore imposes no data-type requirement.
+/// Named meaning is published to sequential lookup only after the initializer's
 /// statement inference root has solved and this durable HIR has been formed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRBindingStatement {
     span: Span,
-    binding: HIRLocalBinding,
+    pattern: HIRBindingPattern,
     initializer: HIRExpression,
     control_flow_summary: HIRControlFlowSummary,
 }
@@ -142,13 +187,13 @@ pub struct HIRBindingStatement {
 impl HIRBindingStatement {
     pub(super) fn new(
         span: Span,
-        binding: HIRLocalBinding,
+        pattern: HIRBindingPattern,
         initializer: HIRExpression,
         control_flow_summary: HIRControlFlowSummary,
     ) -> Self {
         Self {
             span,
-            binding,
+            pattern,
             initializer,
             control_flow_summary,
         }
@@ -159,12 +204,12 @@ impl HIRBindingStatement {
         self.span
     }
 
-    /// Returns the local introduced after the initializer completes.
-    pub fn binding(&self) -> &HIRLocalBinding {
-        &self.binding
+    /// Returns the checked named or wildcard pattern applied to the initializer.
+    pub fn pattern(&self) -> &HIRBindingPattern {
+        &self.pattern
     }
 
-    /// Returns the checked expression evaluated to initialize this binding.
+    /// Returns the checked expression associated with this binding pattern.
     pub fn initializer(&self) -> &HIRExpression {
         &self.initializer
     }

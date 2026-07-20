@@ -3,14 +3,15 @@
 //! A local name is source-facing presentation, not the semantic link between
 //! its binding and uses. These tests require HIR to retain a function-owned
 //! identity, a typed read-only place, and an explicit place read whenever a
-//! value context consumes that place. They deliberately stop before annotated
-//! bindings, complete scope diagnostics, or lowering, which belong to later
-//! immutable-local increments.
+//! value context consumes that place. Whole-pattern annotations and wildcard
+//! bindings use the same checked statement representation; only a named
+//! pattern introduces identity-bearing storage.
 
 use lace_literate::{DocumentCodeBlock, TokenRange};
 use lace_sema::{
-    check_module, check_module_with_scraps, CheckedProgram, HIRDeclaration, HIRExpression,
-    HIRFunction, HIRPlace, HIRStatement, LocalBindingID, TypeConvertibilityWitness,
+    check_module, check_module_with_scraps, CheckedProgram, HIRBindingStatement, HIRDeclaration,
+    HIRExpression, HIRFunction, HIRLocalBinding, HIRPlace, HIRStatement, LocalBindingID,
+    TypeConvertibilityWitness,
 };
 use lace_source::{BytePosition, SourceManager, Span};
 use lace_syntax::{
@@ -30,11 +31,20 @@ fn same_spelling_in_distinct_functions_has_distinct_function_owned_identity() {
     let first_binding = binding_at(first, 0);
     let second_binding = binding_at(second, 0);
 
-    assert_eq!(first_binding.binding().id().owner(), first.declaration());
-    assert_eq!(second_binding.binding().id().owner(), second.declaration());
-    assert_eq!(first_binding.binding().id().ordinal(), 0);
-    assert_eq!(second_binding.binding().id().ordinal(), 0);
-    assert_ne!(first_binding.binding().id(), second_binding.binding().id());
+    assert_eq!(
+        introduced_local(first_binding).id().owner(),
+        first.declaration()
+    );
+    assert_eq!(
+        introduced_local(second_binding).id().owner(),
+        second.declaration()
+    );
+    assert_eq!(introduced_local(first_binding).id().ordinal(), 0);
+    assert_eq!(introduced_local(second_binding).id().ordinal(), 0);
+    assert_ne!(
+        introduced_local(first_binding).id(),
+        introduced_local(second_binding).id()
+    );
 
     assert_binding_contract(
         first_binding,
@@ -55,7 +65,7 @@ fn same_spelling_in_distinct_functions_has_distinct_function_owned_identity() {
 
     assert_local_place_read(
         returned_expression(first),
-        first_binding.binding().id(),
+        introduced_local(first_binding).id(),
         checked.types().int(),
         text,
         "return value\n",
@@ -63,7 +73,7 @@ fn same_spelling_in_distinct_functions_has_distinct_function_owned_identity() {
     );
     assert_local_place_read(
         returned_expression(second),
-        second_binding.binding().id(),
+        introduced_local(second_binding).id(),
         checked.types().int(),
         text,
         "return value }\n",
@@ -89,12 +99,15 @@ fn initializer_sees_the_parameter_before_the_local_shadows_it() {
 
     assert_eq!(initializer.declaration(), parameter.declaration());
     assert_eq!(initializer.checked_type(), checked.types().int32());
-    assert_eq!(binding.binding().name(), parameter.name());
-    assert_eq!(binding.binding().id().owner(), normalize.declaration());
+    assert_eq!(introduced_local(binding).name(), parameter.name());
+    assert_eq!(
+        introduced_local(binding).id().owner(),
+        normalize.declaration()
+    );
 
     assert_local_place_read(
         returned_expression(normalize),
-        binding.binding().id(),
+        introduced_local(binding).id(),
         checked.types().int32(),
         text,
         "return value",
@@ -114,21 +127,22 @@ fn sequential_local_reads_feed_discard_call_argument_and_return_contexts() {
                 }\n";
     let checked = check(text);
     let flow = function_named(&checked, "flow");
-    let [HIRStatement::Binding(first), HIRStatement::Discard(discard), HIRStatement::Binding(second), HIRStatement::Return(returned)] =
+    let [HIRStatement::Binding(first), HIRStatement::Binding(wildcard), HIRStatement::Binding(second), HIRStatement::Return(returned)] =
         flow.body().statements()
     else {
-        panic!("flow should retain two bindings around its explicit discard");
+        panic!("flow should retain named bindings around its wildcard binding");
     };
 
-    assert_eq!(first.binding().id().ordinal(), 0);
-    assert_eq!(second.binding().id().ordinal(), 1);
-    assert_eq!(first.binding().id().owner(), flow.declaration());
-    assert_eq!(second.binding().id().owner(), flow.declaration());
-    assert_ne!(first.binding().id(), second.binding().id());
+    assert!(wildcard.pattern().introduced_local().is_none());
+    assert_eq!(introduced_local(first).id().ordinal(), 0);
+    assert_eq!(introduced_local(second).id().ordinal(), 1);
+    assert_eq!(introduced_local(first).id().owner(), flow.declaration());
+    assert_eq!(introduced_local(second).id().owner(), flow.declaration());
+    assert_ne!(introduced_local(first).id(), introduced_local(second).id());
 
     assert_local_place_read(
-        discard.initializer(),
-        first.binding().id(),
+        wildcard.initializer(),
+        introduced_local(first).id(),
         checked.types().int(),
         text,
         "let _ = first",
@@ -143,7 +157,7 @@ fn sequential_local_reads_feed_discard_call_argument_and_return_contexts() {
     };
     assert_local_place_read(
         argument,
-        first.binding().id(),
+        introduced_local(first).id(),
         checked.types().int(),
         text,
         "keep(first)",
@@ -151,7 +165,7 @@ fn sequential_local_reads_feed_discard_call_argument_and_return_contexts() {
     );
     assert_local_place_read(
         returned.expression(),
-        second.binding().id(),
+        introduced_local(second).id(),
         checked.types().int(),
         text,
         "return second",
@@ -185,7 +199,7 @@ fn a_scrap_definition_publishes_its_binding_to_following_source() {
 
     assert_local_place_read(
         returned.expression(),
-        binding.binding().id(),
+        introduced_local(binding).id(),
         checked.types().int(),
         text,
         "return from_scrap",
@@ -214,11 +228,14 @@ fn a_generic_local_retains_its_rigid_data_type() {
         .expect("T should denote a rigid data type");
     let binding = binding_at(function, 0);
 
-    assert_eq!(binding.binding().stored_type(), rigid_type);
-    assert_eq!(binding.binding().id().owner(), function.declaration());
+    assert_eq!(introduced_local(binding).stored_type(), rigid_type);
+    assert_eq!(
+        introduced_local(binding).id().owner(),
+        function.declaration()
+    );
     assert_local_place_read(
         returned_expression(function),
-        binding.binding().id(),
+        introduced_local(binding).id(),
         rigid_type,
         text,
         "return stored",
@@ -281,14 +298,14 @@ fn an_active_local_callee_does_not_fall_through_to_a_same_named_declaration() {
 }
 
 fn assert_binding_contract(
-    statement: &lace_sema::HIRBindingStatement,
+    statement: &HIRBindingStatement,
     source: &str,
     statement_extent: &str,
     unique_name_context: &str,
     name: &str,
     stored_type: lace_sema::CheckedTypeTerm,
 ) {
-    let binding = statement.binding();
+    let binding = introduced_local(statement);
     assert_eq!(binding.name(), name);
     assert_eq!(binding.stored_type(), stored_type);
     assert!(binding.capabilities().is_readable());
@@ -350,12 +367,19 @@ fn strip_identity_coercions(mut expression: &HIRExpression) -> &HIRExpression {
     expression
 }
 
-fn binding_at(function: &HIRFunction, statement_index: usize) -> &lace_sema::HIRBindingStatement {
+fn binding_at(function: &HIRFunction, statement_index: usize) -> &HIRBindingStatement {
     let Some(HIRStatement::Binding(binding)) = function.body().statements().get(statement_index)
     else {
         panic!("statement {statement_index} should be a checked local binding");
     };
     binding
+}
+
+fn introduced_local(statement: &HIRBindingStatement) -> &HIRLocalBinding {
+    statement
+        .pattern()
+        .introduced_local()
+        .expect("this contract position should contain a named binding pattern")
 }
 
 fn returned_expression(function: &HIRFunction) -> &HIRExpression {

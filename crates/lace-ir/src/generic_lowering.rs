@@ -44,12 +44,13 @@ use lace_sema::{
     BuiltinType, CheckedProgram, CheckedTypeTerm, CompileTimeIntrinsic, CompileTimeNormalForm,
     ConcreteValue, ConformanceEvidence, ConformanceWitnessID, DeclBindingID, DeclContentID,
     DeclContentKind, DeclName, DeclOrigin, DeclRef, GenericConformanceRequirement,
-    GenericParameterSignature, HIRBlock, HIRCoercionExpression, HIRControlTransferTargetID,
-    HIRDeclaration, HIRExpression, HIRFunction, HIRFunctionCompletion, HIRIntegerLiteralExpression,
-    HIRParameterReferenceExpression, HIRStatement, HIRUnitExpression, ImplementationKind,
-    KernelIntrinsic, NeutralCompileTimeTerm, NormalizationEnvironment, ProtocolConstructorID,
-    ProtocolPropositionID, ProtocolSignature, SemanticFact, SemanticQuery, SubstitutionEnvironment,
-    SubstitutionEnvironmentID, SynthesizedDeclRole, TypeConvertibilityWitness, TypeData, TypeID,
+    GenericParameterSignature, HIRBindingPattern, HIRBlock, HIRCoercionExpression,
+    HIRControlTransferTargetID, HIRDeclaration, HIRExpression, HIRFunction, HIRFunctionCompletion,
+    HIRIntegerLiteralExpression, HIRParameterReferenceExpression, HIRStatement, HIRUnitExpression,
+    ImplementationKind, KernelIntrinsic, NeutralCompileTimeTerm, NormalizationEnvironment,
+    ProtocolConstructorID, ProtocolPropositionID, ProtocolSignature, SemanticFact, SemanticQuery,
+    SubstitutionEnvironment, SubstitutionEnvironmentID, SynthesizedDeclRole,
+    TypeConvertibilityWitness, TypeData, TypeID,
 };
 use lace_source::Span;
 
@@ -1601,7 +1602,6 @@ impl<'program> Lowerer<'program> {
                     self.discover_expression(statement.expression())
                 }
                 HIRStatement::Binding(binding) => self.discover_expression(binding.initializer()),
-                HIRStatement::Discard(discard) => self.discover_expression(discard.initializer()),
                 HIRStatement::Return(returned) => self.discover_expression(returned.expression()),
                 HIRStatement::ScrapReference(scrap) => {
                     for body in scrap.definition_bodies() {
@@ -1728,19 +1728,19 @@ impl BlockLowerer {
             HIRStatement::Expression(statement) => {
                 let _ = self.lower_expression(statement.expression(), lowerer);
             }
-            HIRStatement::Binding(binding) => {
-                lowerer.diagnostics.push(Diagnostic::new(
+            HIRStatement::Binding(binding) => match binding.pattern() {
+                HIRBindingPattern::Named(_) => lowerer.diagnostics.push(Diagnostic::new(
                     Severity::Error,
                     "immutable local value flow is not lowered yet",
                     Label::new(
                         binding.span(),
                         "generic LIR support for local bindings belongs to later implementation",
                     ),
-                ));
-            }
-            HIRStatement::Discard(discard) => {
-                let _ = self.lower_expression(discard.initializer(), lowerer);
-            }
+                )),
+                HIRBindingPattern::Wildcard { .. } => {
+                    let _ = self.lower_expression(binding.initializer(), lowerer);
+                }
+            },
             HIRStatement::Return(returned) => self.lower_return(
                 returned.target(),
                 returned.expression(),

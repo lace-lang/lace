@@ -70,11 +70,25 @@ fn identity_coercion_lowering_preserves_the_parameter_value() {
 }
 
 #[test]
-fn user_defined_coercion_lowering_preserves_the_selected_conversion_call() {
-    let text = "func caller(value: Int32) -> Int32 { let _ = value as Int; return 0 }\n";
+fn explicit_ascription_lowering_preserves_the_selected_conversion_call() {
+    assert_user_defined_conversion_lowering(
+        "func caller(value: Int32) -> Int32 { let _ = value as Int; return 0 }\n",
+        "value as Int",
+    );
+}
+
+#[test]
+fn annotated_wildcard_lowering_preserves_the_selected_conversion_call_once() {
+    assert_user_defined_conversion_lowering(
+        "func caller(value: Int32) -> Int32 { let _: Int = value; return 0 }\n",
+        "value",
+    );
+}
+
+fn assert_user_defined_conversion_lowering(text: &str, conversion_extent: &str) {
     let conversion_start = text
-        .find("value as Int")
-        .expect("the fixture should contain its explicit conversion context");
+        .rfind(conversion_extent)
+        .expect("the fixture should contain its conversion context");
     let checked = check_with_embedded_prelude(text);
 
     let lir = lace_ir::lower_checked_program(&checked)

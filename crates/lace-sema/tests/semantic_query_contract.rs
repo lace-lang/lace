@@ -242,12 +242,13 @@ fn a_cold_signature_query_inside_one_statement_restores_later_statement_inferenc
     let HIRDeclaration::Function(parametric_identity) = generic.inner_declaration() else {
         panic!("identity's generic wrapper should retain its one parametric body");
     };
-    let [HIRStatement::Discard(discard), HIRStatement::Return(return_statement)] =
+    let [HIRStatement::Binding(wildcard), HIRStatement::Return(return_statement)] =
         main_hir.body().statements()
     else {
         panic!("main should retain both source statements");
     };
-    let HIRExpression::Call(first_call) = discard.initializer() else {
+    assert!(wildcard.pattern().introduced_local().is_none());
+    let HIRExpression::Call(first_call) = wildcard.initializer() else {
         panic!("the first statement should contain the specialized call");
     };
     let HIRExpression::Call(second_call) = identity_coercion_operand(return_statement.expression())

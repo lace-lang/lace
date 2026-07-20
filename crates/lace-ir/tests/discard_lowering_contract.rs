@@ -1,19 +1,19 @@
-//! Public lowering contract for an explicitly discarded synthesized value.
+//! Public lowering contract for a wildcard binding's synthesized initializer.
 //!
 //! A wildcard binding asks semantic analysis to synthesize its initializer and
-//! records the decision to discard only the resulting value. LIR lowering must
-//! therefore consume the checked initializer rather than reject the statement
-//! or infer the expression's meaning again. Generic LIR can represent platform
-//! `Int` even though the current LLVM ordinary subset cannot emit it, so this
-//! boundary preserves the discarded computation instead of rejecting it.
+//! introduces no local place for the result. LIR lowering must therefore
+//! consume the checked initializer rather than reject the statement or infer
+//! the expression's meaning again. Generic LIR can represent platform `Int`
+//! even though the current LLVM ordinary subset cannot emit it, so this
+//! boundary preserves the wildcard computation instead of rejecting it.
 
 use lace_literate::TokenRange;
-use lace_sema::{HIRDeclaration, HIRExpression, HIRStatement};
+use lace_sema::{HIRBindingPattern, HIRDeclaration, HIRExpression, HIRStatement};
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
 
 #[test]
-fn discard_lowering_preserves_the_checked_int_computation() {
+fn wildcard_binding_lowering_preserves_the_checked_int_computation() {
     let text = "func main() -> Int32 { let _ = 7; return 0 }\n";
     let literal_start = text
         .find('7')
@@ -27,11 +27,16 @@ fn discard_lowering_preserves_the_checked_int_computation() {
     let [HIRDeclaration::Function(main)] = checked_module.declarations() else {
         panic!("the source should produce exactly one checked function");
     };
-    let [HIRStatement::Discard(discard), HIRStatement::Return(_)] = main.body().statements() else {
-        panic!("the checked body should preserve discard intent before its return");
+    let [HIRStatement::Binding(binding), HIRStatement::Return(_)] = main.body().statements() else {
+        panic!("the checked body should preserve the wildcard binding before its return");
     };
-    let HIRExpression::IntegerLiteral(initializer) = discard.initializer() else {
-        panic!("the discard initializer should be a synthesized integer literal");
+    assert!(matches!(
+        binding.pattern(),
+        HIRBindingPattern::Wildcard { .. }
+    ));
+    assert!(binding.pattern().introduced_local().is_none());
+    let HIRExpression::IntegerLiteral(initializer) = binding.initializer() else {
+        panic!("the wildcard initializer should be a synthesized integer literal");
     };
 
     assert_eq!(initializer.text(), "7");
