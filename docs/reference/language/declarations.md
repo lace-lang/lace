@@ -269,7 +269,10 @@ struct Point
 }
 ```
 
-Struct types have value semantics: assigning a struct value to a new variable, passing it to a function, or returning it from a function produces an independent copy.
+Struct types have value semantics: when a struct value is copied, the result is
+logically independent. Whether a particular binding, argument, or return
+copies, moves, or borrows the value is determined by the ownership and
+parameter-passing rules rather than by the fact that the value is a struct.
 
 ### Fields
 
@@ -889,6 +892,11 @@ func [](this: inout MyCollection, index: Int) -> inout Element
 
 With the mutable form, `my_collection[i] = new_value` and `modify(inout my_collection[i])` are both valid.
 
+These examples describe the intended behavior once borrowed subscript results
+can form places. The exact writable-place formation and assignment rules for
+subscripts are deferred; the initial assignment contract covers only mutable
+local identifiers.
+
 By-reference getters are limited to returning borrows of storage that outlives the call frame---they cannot return references to temporaries or locally computed values.
 The lifetime of the returned borrow is tied to the lifetime of the `this` argument at the call site: as long as the borrow of the element is live, the borrow of the collection is extended to cover it.
 
@@ -1028,6 +1036,11 @@ property func name(this: inout User) -> inout String
 ```
 
 With this declaration, `user.name = "Alice"` compiles and modifies `stored_name` in place.
+
+This is intended behavior once borrowed property results can form places. The
+exact writable-place formation and assignment rules for properties are
+deferred; the initial assignment contract covers only mutable local
+identifiers.
 
 **Read-only accessor coroutine.**
 A `property accessor func` may yield an immutable borrow, performing setup or conversion before yielding:

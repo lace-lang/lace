@@ -6,7 +6,7 @@ Lace distinguishes two categories of pattern based on the syntactic context in w
 
 * **Binding patterns** appear in *irrefutable* contexts---where the pattern must match any value of the expected type.
   In a binding pattern, a bare identifier introduces a new variable binding.
-  Examples: the left-hand side of `let` and `var` declarations, `for`-`in` loop variables, and `catch` clause bindings.
+  Examples: the left-hand side of `let` and `var` statements, `for`-`in` loop variables, and `catch` clause bindings.
 
 * **Matching patterns** appear in *refutable* contexts---where the pattern may fail to match.
   Matching patterns include forms for testing against literals, constants, and structural shapes.
@@ -103,6 +103,24 @@ Binding-Only Pattern Forms
 
 The following pattern forms are available only in binding patterns (or within a `let` sub-pattern inside a matching pattern; see [Binding Sub-Patterns](#binding-sub-patterns)).
 
+### Simple Binding Patterns
+
+The simple binding patterns used by `let` and `var` statements consist of an
+identifier or the wildcard `_`, optionally followed by a type ascription that
+applies to the whole pattern:
+
+```
+let count = items.length
+var total: Int = 0
+let _ = compute_and_log()
+let _: Int = narrow_integer
+```
+
+An identifier introduces one binding, while `_` introduces none. The
+ascription's type expression must denote a [data type](./types.md#data-types).
+Tuple, constructor, and other compound binding patterns remain part of the
+language; their decomposition rules build on these simple leaves.
+
 ### Identifier Patterns
 
 A bare identifier introduces a new variable binding:
@@ -117,7 +135,9 @@ In matching patterns, bare identifiers follow different rules; see [Identifier R
 ### Type Ascription
 
 A binding pattern followed by `: <type-expression>` constrains the expected type.
-The annotation influences bidirectional type checking---it can affect the type assigned to the matched expression---but it does not introduce a runtime type test:
+The annotation influences bidirectional type checking---it supplies an expected
+type for the value presented to the pattern---but it does not introduce a
+runtime type test:
 
 ```
 let count: Int64 = items.length
@@ -125,7 +145,11 @@ let (x, y): (Float, Float) = get_position()
 let name: String = compute_name()
 ```
 
-Type ascription in a binding pattern is purely a compile-time mechanism.
+The type expression is checked at compile time and must denote a data type. The
+value presented to the pattern is then checked against that expected type using
+the ordinary single-conversion rule. A selected user-defined conversion is an
+operation and may execute at runtime; the absence of a runtime *type test* does
+not make the entire ascription operationally inert.
 
 Whether type ascription should also be available in matching patterns (and what semantics it would have there) is an [open question](#type-ascription-in-matching-patterns).
 

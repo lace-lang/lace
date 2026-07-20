@@ -7,31 +7,73 @@ This chapter describes the forms of statement syntax in Lace.
 Variable Bindings
 -----------------
 
-A `let` or `var` statement evaluates an initializer and applies a binding pattern to its value:
+A `let` or `var` statement checks and evaluates an initializer and applies a binding pattern to its result:
 
 ```
 let <binding-pattern> = <expression>
 var <binding-pattern> = <expression>
 ```
 
-Each name introduced by the pattern denotes a storage location.
-A name introduced by `let` denotes storage that is read-only (immutable) after initialization.
-A name introduced by `var` denotes mutable storage---it may be read and written for the remainder of its scope.
-Pattern components that introduce no name, such as the wildcard `_`, allocate no storage.
+Each name introduced by the pattern denotes a typed local
+[place](./types.md#places-and-stored-types).
+A name introduced by `let` denotes a readable but non-writable place after
+initialization. A name introduced by `var` denotes a readable and writable
+place for the remainder of its scope. Pattern components that introduce no
+name, such as the wildcard `_`, create no place.
 Inside a function body, `let` and `var` are statement forms rather than declaration forms.
 Most declaration forms are intentionally not allowed in statement contexts, so Lace code keeps helper functions, helper types, and other named declarations at module scope or in another explicit declaration context.
 
 ### Simple Bindings
 
-The most common binding patterns are a single name, optionally accompanied by a type annotation:
+The most common binding patterns are a single name or the wildcard `_`,
+optionally accompanied by a whole-pattern type annotation:
 
 ```
 let count = items.length
 let count: Int = items.length
 var total: Int = 0
+let _ = compute_and_log()
+var _: Int = narrow_integer
 ```
 
-When the type annotation is omitted, the type is inferred from the initializer expression.
+The initializer is checked and evaluated exactly once. It is checked in the
+scope before the binding, as specified under
+[Sequential Statement Scopes](#sequential-statement-scopes), so the new name
+cannot affect its own initializer.
+
+For an unannotated named binding, the initializer supplies its own type without
+an expected type from the binding or from later uses of the local. The
+initializer must produce a data value. If it designates a readable place, the
+value-required initializer context reads that place, and the resulting value's
+data type becomes the new place's stored type. A borrow, reference, type value,
+or other non-data term synthesized by the initializer is not silently stripped
+or converted into storable data merely because it appears in a named binding.
+
+For an annotated binding `pattern: T`, the type expression must denote a data
+type. The initializer is checked against expected type `T`; its data value is
+subject to identity evidence or the ordinary single contextual conversion
+before being stored or discarded. Identity evidence executes no operation. If
+a user-defined conversion is selected, that operation executes exactly once
+and may have effects or fail to continue normally. The annotation is not a
+runtime type test.
+
+An unannotated whole-pattern wildcard supplies no expected type and may discard
+any term that can synthesize its own meaning, including a compile-time term.
+When its initializer synthesizes a readable place, the binding reads the place
+before discarding the resulting value:
+
+```
+let _ = Int                       // valid: discard a compile-time type term
+let _ = []                        // error: the empty literal needs context
+let _: Array<0, Int> = []         // valid: check with context, then discard
+let _: Int = narrow_integer       // convert once, then discard
+```
+
+An annotated wildcard still requires a data type and performs the same
+contextual conversion as an annotated named binding, but it creates no place.
+`var _` and `var _: T` have the same discard semantics as their `let` forms;
+the `var` keyword grants no capability when there is no place. An implementation
+may warn that `var` is unnecessary in such a statement.
 
 ### Destructuring Bindings
 
@@ -49,17 +91,6 @@ The wildcard pattern `_` may be used to ignore a component:
 let (_, second) = pair
 ```
 
-It may also be the complete pattern when the initializer should be evaluated and
-its result explicitly discarded:
-
-```
-let _ = compute_and_log()
-```
-
-This form introduces neither a binding nor a storage location. The initializer
-is still checked and evaluated. When the wildcard has no type ascription, it
-supplies no expected type, so the initializer must synthesize its own type.
-
 See the [Patterns](./patterns.md) chapter for the full grammar of binding patterns.
 
 ### Mutability
@@ -72,7 +103,10 @@ x = x + 1
 ```
 
 A `let` binding may not.
-Once a `let` binding has been initialized, neither the binding itself nor the storage it names may be modified.
+Once a `let` binding has been initialized, its local place cannot be written.
+This restriction is not deep immutability: it does not by itself prevent
+mutation through a separate place or explicit reference that reaches related
+state.
 
 ### Sequential Statement Scopes
 
@@ -203,17 +237,67 @@ therefore requires an annotation or another source of expected type.
 Assignment Statements
 ---------------------
 
-An assignment statement uses `=` to update a writable storage location:
+An assignment statement uses `=` to update an existing writable place:
 
 ```
 x = 42
-point.x = 10.0
-items[0] = "first"
 ```
 
-The left-hand side of `=` must resolve to a writable *storage location*.
-Mutable variables (introduced by `var`) and their fields are writable storage locations.
-Subscript and property invocations also resolve to writable storage locations when a suitable overload returns or yields a mutable borrow.
+The assignment behavior defined here applies when the left-hand side is a
+simple identifier that resolves to a local introduced by `var`. A local
+introduced by `let` is a place, but it is not writable. A literal, call result,
+or other value is not a place and cannot be an assignment destination:
+
+```
+let fixed = 0
+fixed = 1               // error: `fixed` is not writable
+make_value() = 1        // error: a call result is not a place
+
+var count: Int32 = 0
+count = "many"          // error: no conversion from `String` to `Int32`
+```
+
+An assignment proceeds in this exact order:
+
+1. Resolve the destination and verify that it is an existing writable local
+   place. This happens before the right-hand side is evaluated.
+2. Evaluate the right-hand side exactly once in a value-required context. The
+   destination retains its old value throughout this evaluation and the
+   following conversion.
+3. Check and convert the resulting data value to the destination's stored data
+   type using identity evidence or the ordinary single contextual conversion.
+   Identity evidence executes no conversion operation. When a user-defined
+   conversion is selected, execute that operation exactly once.
+4. Only after the right-hand side and conversion continue normally, write the
+   converted value to the destination.
+
+The conversion is the same bounded contextual conversion used by annotations
+and other expected-type contexts:
+
+```
+var wide: Int = 0
+let narrow: Int32 = 1
+wide = narrow // read `narrow`, convert once to `Int`, then write `wide`
+```
+
+Thus a right-hand-side use of the destination reads its old value:
+
+```
+var x: Int = 1
+x = next(x) // `next` receives the old value of `x`
+```
+
+If right-hand-side evaluation or conversion does not continue normally, no
+write occurs. Initialization is not assignment: a binding statement creates a
+new place only after its initializer has been handled, whereas assignment
+requires an existing writable place. The ownership operation used to dispose
+of, move, or otherwise replace the overwritten value is deferred to the
+language's ownership model rather than settled by assignment evaluation order.
+
+Field, tuple-element, property, and subscript destinations; parameter places;
+borrowing and general lvalue formation; uninitialized storage; and evaluation
+order for complex destinations require their own rules and are not established
+by the simple-local assignment contract above.
 
 > Note:
 >

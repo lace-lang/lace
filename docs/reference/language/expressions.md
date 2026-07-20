@@ -1,8 +1,49 @@
 Expressions
 ===========
 
-Expressions are syntactic forms that are evaluated to compute values.
+Expressions are syntactic forms that may compute values, designate places, or
+denote compile-time terms.
 This chapter describes the forms of expression syntax in Lace.
+
+Expression Contexts, Values, and Places
+---------------------------------------
+
+Semantic checking distinguishes three ways in which an expression result can
+be requested:
+
+* A **place-required context**, such as the destination of an assignment,
+  requires the expression to designate a place with the necessary access
+  capability. It does not read that place.
+* A **value-required context**, such as a named or annotated binding
+  initializer, assignment right-hand side, return expression, or ordinary
+  by-value argument, requires a value rather than a place designation. If the
+  expression designates a readable place, the place is read before the result
+  is checked against any expected type. The consumer separately decides which
+  meta-level and value category it accepts; for example, a named local requires
+  a data value, while other language contexts may accept a compile-time type
+  value.
+* **Context-free synthesis** supplies no expected result type and asks the
+  expression to determine its own semantic result. That result may designate a
+  place or synthesize a typed term; a synthesized term may, among other cases,
+  denote a data value or be usable at compile time. An unannotated whole-pattern
+  wildcard initializer uses synthesis so that it supplies no expected type. If
+  the synthesized result designates a place, the binding reads that place
+  before discarding the resulting value; otherwise it discards the synthesized
+  term directly.
+
+An identifier introduced by a local `let` or `var` statement initially
+designates its typed local place. This rule does not establish place semantics
+for parameters, `guard` bindings, or other feature-owned binders. A
+place-required consumer retains the local-place designation. A value-required
+consumer performs a *place read*, producing the stored data value, and only
+then applies any contextual conversion. The read is a semantic operation
+distinct from conversion. It preserves the relationship between the produced
+value and its source place for future ownership and borrowing rules; it does
+not by itself promise that the value was copied.
+
+Conversions never rehabilitate a value as a place. Literals, call results, and
+other temporary values therefore cannot satisfy a place-required context merely
+because their data type matches the type stored by some place.
 
 Literals
 --------
@@ -159,8 +200,13 @@ See [Types and Values](./types.md) for the relationship between `null`, `Null`, 
 Identifier Expressions
 ----------------------
 
-An identifier expression names a binding and evaluates to its value.
-This includes variables, constants, parameters, functions, types, interfaces, and any other named declaration:
+An identifier expression names a binding. An identifier introduced by a local
+`let` or `var` statement designates that local's place; a value-required use
+reads it as described in [Expression Contexts, Values, and
+Places](#expression-contexts-values-and-places). Place behavior for parameters,
+`guard` bindings, and other binders remains with their owning features.
+Other identifiers may denote constants, functions, types, interfaces, and other
+named declarations:
 
 ```
 count

@@ -15,7 +15,12 @@ This chapter describes what constitutes a value in Lace, the taxonomy of types, 
 Guiding Principles
 ------------------
 
-* **Value semantics by default.** All types in Lace have value semantics unless explicitly indicated otherwise. Assigning a value to a new variable, passing it to a function, or returning it from a function produces a logically independent copy. This eliminates a large class of aliasing bugs.
+* **Value semantics by default.** Data types in Lace have value semantics unless
+  explicitly indicated otherwise. When an operation copies a data value, the
+  result is logically independent. The ownership rules determine whether a
+  particular binding, argument, return, or place access copies, moves, borrows,
+  or otherwise preserves a relationship to its source. Borrow and reference
+  types separately describe access to existing storage.
 
 * **Bounded implicit conversions.** Lace permits implicit conversion only when
   the source-to-destination relationship is unambiguous and can be represented
@@ -961,11 +966,34 @@ proposition supplies conversion evidence. A diagnostic may mention a known
 multi-edge path to help locate a missing direct declaration, but that path has
 no role in deciding whether the conversion succeeds.
 
+Places and Stored Types
+-----------------------
+
+A *place* is a semantic designation of typed storage. It has a stored data type
+and access capabilities such as readable or writable. A place is not itself a
+data value, a type value, a borrow or reference value, or a promise that the
+compiler allocated a distinct physical memory location.
+
+An identifier introduced by a local `let` binding designates a readable place;
+an identifier introduced by a local `var` binding designates a readable and
+writable place. These capabilities belong to the place rather than to its
+stored data type. Consequently, `let` prevents writes through that local place
+but does not make the stored value's type deeply immutable or make state
+reachable through other places or explicit references immutable.
+
+Using a readable place in a value-required context performs a *place read* and
+produces a value of the place's stored data type. A place read is not an
+implicit conversion and does not, by itself, promise a copy. It retains the
+source-place relationship needed to apply the language's ownership and
+borrowing rules once those rules require a distinction among copying, moving,
+and borrowing.
+
 Reference Types
 ---------------
 
 Lace is designed around value semantics, and the types that most programmers work with day-to-day are *data types*---ordinary types like `Int`, `String`, `Array<3, Float>`, user-defined `struct`s, and so on.
-Data types describe the values that can be stored in a storage location such as a variable, passed by value, or used as generic type arguments.
+Data types describe values that can be stored and accessed through a place,
+passed by value, or used as generic type arguments.
 
 However, the Lace type system also understands a broader family of types that capture how a value is *accessed* rather than what the value *is*.
 These *reference types* arise in specific, limited contexts:
@@ -973,15 +1001,22 @@ These *reference types* arise in specific, limited contexts:
 * **Parameter and result types** of functions, where modifiers like `inout`, `borrow`, or `ref` describe how the callee accesses an argument's storage.
 * **Expression types during type-checking**, where the compiler tracks reference information to enforce borrowing rules, diagnose access errors, and resolve overloads.
 
-Reference types do *not* appear as the types of local variables, fields, or generic type arguments.
-When a reference-typed expression is used to initialize a variable (e.g., `var x = p` where `p` is an `inout Int` parameter), the inferred type of the variable is the underlying data type (`Int`), not the reference type.
+Reference types do *not* appear as the stored types of local variables, fields,
+or generic type arguments. When a binding initializer reads a readable place
+whose stored type is `T`, the initializer receives a data value of type `T` and
+the new local may infer `T`. This result follows from the place read, not from
+silently erasing reference information. An expression that independently
+synthesizes a borrow, reference, or other non-data term is not automatically
+reinterpreted as its underlying data type merely because it appears as a
+binding initializer.
 
 ### Data Types
 
 A *data type* is any ordinary type that describes storable data.
 All of the types described earlier in this chapter---scalar types, strings, tuples, collections, optionals, user-defined types, and so on---are data types.
 
-Data types are the types given to storage locations (including memory locations), because they describe the values that can be stored in such a location.
+Data types are the stored types of places, including places backed by memory,
+because they describe the values that can be stored there.
 The types of local variables (`let` and `var`), fields of `struct`s and `record`s, payload values of `enum` `case`s, and the generic type arguments of types like `Array`, `Tuple`, `Dictionary`, etc. must all be data types.
 
 ### Borrow Types
@@ -995,8 +1030,11 @@ Lace distinguishes two borrow types:
 | `borrow T` | An immutable borrow: the callee may read from the location but not write to it. Other immutable borrows of the same location may coexist. |
 | `inout T` | A mutable borrow: the callee may read from and write to the location. The borrow is *exclusive*---no other access to the location is permitted for the duration of the borrow. |
 
-Within a function body, a parameter declared as `borrow T` or `inout T` has the corresponding borrow type when used as an expression.
-The type checker uses this information to enforce that, for example, an `inout` parameter can appear on the left-hand side of an assignment, while a `borrow` parameter cannot.
+Within a function body, a parameter declared as `borrow T` or `inout T` carries
+the corresponding borrow information when used as an expression. The exact
+unification of parameter access with places---including how an `inout`
+parameter becomes an assignment destination---is part of the borrowing model
+and is not established by the simple-local assignment rules.
 
 ### Memory Reference Types
 
