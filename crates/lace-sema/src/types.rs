@@ -36,6 +36,8 @@ pub enum BuiltinType {
     Protocol,
     /// The type containing Lace's unique no-information value.
     Unit,
+    /// The type containing Lace's two truth values.
+    Bool,
     /// Lace's platform-default signed integer type.
     Int,
     /// The fixed-width signed 32-bit integer type.
@@ -48,6 +50,7 @@ impl BuiltinType {
             Self::Type => "Type",
             Self::Protocol => "Protocol",
             Self::Unit => "Unit",
+            Self::Bool => "Bool",
             Self::Int => "Int",
             Self::Int32 => "Int32",
         }
@@ -310,6 +313,11 @@ impl TypeStore {
         self.builtin(BuiltinType::Unit)
     }
 
+    /// Returns the built-in `Bool` type as a checked type term.
+    pub fn bool_type(&self) -> CheckedTypeTerm {
+        self.builtin(BuiltinType::Bool)
+    }
+
     /// Returns the built-in `Int` type as a checked type term.
     pub fn int(&self) -> CheckedTypeTerm {
         self.builtin(BuiltinType::Int)
@@ -413,8 +421,9 @@ impl TypeStore {
         matches!(
             self.data(type_term.type_id()),
             Some(
-                TypeData::Builtin(BuiltinType::Unit | BuiltinType::Int | BuiltinType::Int32)
-                    | TypeData::RigidParameterType(_)
+                TypeData::Builtin(
+                    BuiltinType::Unit | BuiltinType::Bool | BuiltinType::Int | BuiltinType::Int32
+                ) | TypeData::RigidParameterType(_)
             )
         )
     }
@@ -449,9 +458,9 @@ impl TypeStore {
             TypeData::Builtin(BuiltinType::Type | BuiltinType::Protocol) => {
                 Ok(self.universe(UniverseLevel::new(2)))
             }
-            TypeData::Builtin(BuiltinType::Unit | BuiltinType::Int | BuiltinType::Int32) => {
-                Ok(self.type_classifier())
-            }
+            TypeData::Builtin(
+                BuiltinType::Unit | BuiltinType::Bool | BuiltinType::Int | BuiltinType::Int32,
+            ) => Ok(self.type_classifier()),
             TypeData::Universe(level) => Ok(self.universe(level.successor()?)),
             TypeData::ProtocolProposition(_) => Ok(self.protocol_classifier()),
             TypeData::RigidParameterType(_) => Ok(self.type_classifier()),

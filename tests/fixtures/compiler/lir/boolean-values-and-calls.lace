@@ -1,0 +1,30 @@
+// RUN: %{lace} compile %s --emit lir | %{filecheck} %s
+
+func identity<T>(value: T) -> T
+{
+    return value
+}
+
+func keep(value: Bool) -> Bool
+{
+    return value
+}
+
+func exercise() -> Bool
+{
+    let inferred = true
+    let ascribed: Bool = false
+    let _ = keep(inferred)
+    return identity<Bool>(ascribed)
+}
+
+// CHECK-LABEL: module
+// CHECK: generic identity<T: Type>
+// CHECK: function keep(value: Bool) -> Bool
+// CHECK: function exercise -> Bool
+// CHECK-NEXT: block entry
+// CHECK-NEXT: %0 = boolean true : Bool
+// CHECK-NEXT: %1 = boolean false : Bool
+// CHECK-NEXT: %2 = call keep(%0) : Bool
+// CHECK-NEXT: %3 = call identity(%1) [substitutions: frame identity<Bool>] : Bool
+// CHECK-NEXT: return %3

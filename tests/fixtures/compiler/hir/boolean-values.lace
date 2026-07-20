@@ -1,0 +1,23 @@
+// RUN: %{lace} compile %s --emit hir | %{filecheck} %s
+
+func truth() -> Bool
+{
+    return true
+}
+
+func falsehood() -> Bool
+{
+    return false
+}
+
+// CHECK-LABEL: module
+// CHECK-NEXT: function truth -> Bool
+// CHECK-NEXT: block
+// CHECK-NEXT: return
+// CHECK-NEXT: coercion identity : Bool
+// CHECK-NEXT: boolean true : Bool
+// CHECK-NEXT: function falsehood -> Bool
+// CHECK-NEXT: block
+// CHECK-NEXT: return
+// CHECK-NEXT: coercion identity : Bool
+// CHECK-NEXT: boolean false : Bool

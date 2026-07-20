@@ -75,6 +75,10 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                         writeln!(output, "    %{result} = unit : {type_}")
                             .expect("writing to a string cannot fail");
                     }
+                    TypeSpecializedInstructionKind::BooleanConstant(value) => {
+                        writeln!(output, "    %{result} = boolean {value} : {type_}")
+                            .expect("writing to a string cannot fail");
+                    }
                     TypeSpecializedInstructionKind::IntegerConstant(value) => {
                         writeln!(output, "    %{result} = integer {value} : {type_}")
                             .expect("writing to a string cannot fail");

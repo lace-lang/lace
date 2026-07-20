@@ -421,18 +421,18 @@ fn json_monomorphization_failure_remains_an_unsupported_failure() {
     assert_eq!(
         failure["message"],
         format!(
-            "failed to monomorphize LIR for {}: monomorphization failed: monomorphic LIR currently supports only Int32 and Unit runtime values",
+            "failed to monomorphize LIR for {}: monomorphization failed: monomorphic LIR currently supports only Bool, Int32, and Unit runtime values",
             path.display()
         )
     );
     assert_eq!(failure["diagnostics"].as_array().unwrap().len(), 1);
     assert_eq!(
         failure["diagnostics"][0]["message"],
-        "monomorphic LIR currently supports only Int32 and Unit runtime values"
+        "monomorphic LIR currently supports only Bool, Int32, and Unit runtime values"
     );
     assert_eq!(
         failure["diagnostics"][0]["primary"]["message"],
-        "this runtime type is outside the sealed Int32-and-Unit subset"
+        "this runtime type is outside the sealed subset of Bool, Int32, and Unit"
     );
 
     fs::remove_file(path).unwrap();

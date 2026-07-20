@@ -1,30 +1,14 @@
-//! Semantic capability boundaries for parsed Boolean and conditional syntax.
+//! Semantic capability boundary for parsed conditional syntax.
 //!
-//! Syntax later implementation deliberately lands before Boolean elaboration (later implementation) and
-//! conditional checking (later implementation). Until those later increments replace this
-//! boundary, semantic checking must reject the preserved syntax explicitly;
-//! treating `true` or `if` as unresolved names would misrepresent the parser's
-//! contract and obscure which compiler capability is actually missing.
+//! Syntax later implementation deliberately lands before conditional checking (later implementation).
+//! Until that later increment replaces this boundary, semantic checking must
+//! reject the preserved statement explicitly rather than treating `if` as an
+//! unresolved name or allowing partially checked control flow into HIR.
 
 use lace_literate::TokenRange;
 use lace_sema::check_module;
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
-
-#[test]
-fn boolean_literals_report_the_boolean_elaboration_boundary() {
-    let error = check_module(&parse_module("func truth() -> Unit { return true }\n"))
-        .expect_err("Boolean elaboration remains a later capability");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("one Boolean literal should produce exactly one capability diagnostic");
-    };
-
-    assert_eq!(diagnostic.message(), "Boolean literals are not checked yet");
-    assert_eq!(
-        diagnostic.primary().message(),
-        "the parser preserves this literal, but Bool elaboration is not available yet"
-    );
-}
 
 #[test]
 fn statement_conditionals_report_the_conditional_checking_boundary() {

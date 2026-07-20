@@ -44,13 +44,13 @@ use lace_sema::{
     ConcreteValue, ConformanceEvidence, ConformanceWitnessID, DeclBindingID, DeclContentID,
     DeclContentKind, DeclName, DeclOrigin, DeclRef, GenericConformanceRequirement,
     GenericParameterSignature, HIRBindingPattern, HIRBindingStatement, HIRBlock,
-    HIRCoercionExpression, HIRControlTransferTargetID, HIRDeclaration, HIRExpression, HIRFunction,
-    HIRFunctionCompletion, HIRIntegerLiteralExpression, HIRLocalBinding,
-    HIRParameterReferenceExpression, HIRPlace, HIRPlaceReadExpression, HIRStatement,
-    HIRUnitExpression, ImplementationKind, KernelIntrinsic, LocalBindingID, NeutralCompileTimeTerm,
-    NormalizationEnvironment, ProtocolConstructorID, ProtocolPropositionID, ProtocolSignature,
-    SemanticFact, SemanticQuery, SubstitutionEnvironment, SubstitutionEnvironmentID,
-    SynthesizedDeclRole, TypeConvertibilityWitness, TypeData, TypeID,
+    HIRBooleanLiteralExpression, HIRCoercionExpression, HIRControlTransferTargetID, HIRDeclaration,
+    HIRExpression, HIRFunction, HIRFunctionCompletion, HIRIntegerLiteralExpression,
+    HIRLocalBinding, HIRParameterReferenceExpression, HIRPlace, HIRPlaceReadExpression,
+    HIRStatement, HIRUnitExpression, ImplementationKind, KernelIntrinsic, LocalBindingID,
+    NeutralCompileTimeTerm, NormalizationEnvironment, ProtocolConstructorID, ProtocolPropositionID,
+    ProtocolSignature, SemanticFact, SemanticQuery, SubstitutionEnvironment,
+    SubstitutionEnvironmentID, SynthesizedDeclRole, TypeConvertibilityWitness, TypeData, TypeID,
 };
 use lace_source::Span;
 
@@ -1158,6 +1158,7 @@ impl<'program> Lowerer<'program> {
             GenericLIRBuiltinType::Type => self.program.types().type_classifier(),
             GenericLIRBuiltinType::Protocol => self.program.types().protocol_classifier(),
             GenericLIRBuiltinType::Unit => self.program.types().unit(),
+            GenericLIRBuiltinType::Bool => self.program.types().bool_type(),
             GenericLIRBuiltinType::Int => self.program.types().int(),
             GenericLIRBuiltinType::Int32 => self.program.types().int32(),
         };
@@ -1612,6 +1613,7 @@ impl<'program> Lowerer<'program> {
         match expression {
             HIRExpression::Error(_)
             | HIRExpression::Unit(_)
+            | HIRExpression::BooleanLiteral(_)
             | HIRExpression::IntegerLiteral(_)
             | HIRExpression::PlaceRead(_) => {}
             HIRExpression::ParameterReference(reference) => {
@@ -1860,6 +1862,7 @@ impl BlockLowerer {
         match expression {
             HIRExpression::Error(_) => panic!("error HIR cannot enter generic LIR"),
             HIRExpression::Unit(unit) => self.lower_unit(unit, lowerer),
+            HIRExpression::BooleanLiteral(literal) => self.lower_boolean(literal, lowerer),
             HIRExpression::IntegerLiteral(literal) => self.lower_integer(literal, lowerer),
             HIRExpression::PlaceRead(read) => self.lower_place_read(read),
             HIRExpression::ParameterReference(reference) => {
@@ -1947,6 +1950,27 @@ impl BlockLowerer {
             result_type,
             source_span: Some(unit.span()),
             kind: GenericLIRInstructionKind::UnitConstant,
+        });
+        result
+    }
+
+    /// Emits one canonical Bool value as an ordinary typed SSA definition.
+    ///
+    /// Semantic checking has already fixed both the value and its canonical
+    /// source type. Lowering preserves those facts directly; no name lookup or
+    /// contextual literal rule remains at this phase boundary.
+    fn lower_boolean(
+        &mut self,
+        literal: &HIRBooleanLiteralExpression,
+        lowerer: &mut Lowerer<'_>,
+    ) -> GenericLIRValueID {
+        let result_type = lowerer.lower_checked_type(literal.checked_type(), &self.normalization);
+        let result = self.next();
+        self.instructions.push(GenericLIRInstruction {
+            result,
+            result_type,
+            source_span: Some(literal.span()),
+            kind: GenericLIRInstructionKind::BooleanConstant(literal.value()),
         });
         result
     }
@@ -2097,6 +2121,7 @@ fn lower_synthesized_role(role: SynthesizedDeclRole) -> GenericLIRSynthesizedBin
 
 fn lower_builtin(builtin: BuiltinType) -> GenericLIRBuiltinType {
     match builtin {
+        BuiltinType::Bool => GenericLIRBuiltinType::Bool,
         BuiltinType::Int => GenericLIRBuiltinType::Int,
         BuiltinType::Int32 => GenericLIRBuiltinType::Int32,
         BuiltinType::Protocol => GenericLIRBuiltinType::Protocol,

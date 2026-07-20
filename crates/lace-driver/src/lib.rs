@@ -2891,11 +2891,11 @@ mod tests {
         };
         assert_eq!(
             diagnostic.message(),
-            "monomorphic LIR currently supports only Int32 and Unit runtime values"
+            "monomorphic LIR currently supports only Bool, Int32, and Unit runtime values"
         );
         assert_eq!(
             diagnostic.primary().message(),
-            "this runtime type is outside the sealed Int32-and-Unit subset"
+            "this runtime type is outside the sealed subset of Bool, Int32, and Unit"
         );
     }
 

@@ -41,9 +41,10 @@ use super::{
         SolutionPreference, SolvedInferenceRoot, SolverError, TypeConvertibilityEvidence,
     },
     BuiltinType, CheckedTypeTerm, ConformanceVisibilityContext, DeclRef, FunctionBodyEnvironment,
-    HIRCoercionExpression, HIRErrorExpression, HIRExpression, HIRIntegerLiteralExpression,
-    HIRPlace, HIRPlaceReadExpression, HIRUnitExpression, SemanticChecker,
-    TypeConvertibilityClassification, TypeConvertibilityWitness, UserDefinedTypeConversionWitness,
+    HIRBooleanLiteralExpression, HIRCoercionExpression, HIRErrorExpression, HIRExpression,
+    HIRIntegerLiteralExpression, HIRPlace, HIRPlaceReadExpression, HIRUnitExpression,
+    SemanticChecker, TypeConvertibilityClassification, TypeConvertibilityWitness,
+    UserDefinedTypeConversionWitness,
 };
 
 /// Checked expression meaning retained until its inference island is solved.
@@ -333,26 +334,16 @@ impl<'syntax> SemanticChecker<'syntax> {
                 })
             }
             ExpressionSyntax::BooleanLiteral(expression) => {
-                // later implementation deliberately publishes source syntax before later implementation
-                // introduces canonical Bool meaning. Keep this phase boundary
-                // explicit so a newly valid parse becomes a structured
-                // capability diagnostic rather than an identifier lookup or
-                // an internal exhaustiveness failure.
-                self.emit_inference_diagnostic(
-                    inference_root,
-                    Diagnostic::new(
-                        Severity::Error,
-                        "Boolean literals are not checked yet",
-                        Label::new(
-                            expression.span(),
-                            "the parser preserves this literal, but Bool elaboration is not available yet",
-                        ),
-                    ),
-                );
-                PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
-                    expression.span(),
-                    self.types.error(),
-                )))
+                // Boolean literals have one source type, unlike contextual
+                // integer literals. Publishing that checked fact here lets
+                // ordinary coercion classify every expected-type relationship.
+                PrecheckedExpression::Checked(HIRExpression::BooleanLiteral(
+                    HIRBooleanLiteralExpression {
+                        span: expression.span(),
+                        value: expression.value(),
+                        checked_type: self.types.bool_type(),
+                    },
+                ))
             }
             ExpressionSyntax::StringLiteral(expression) => {
                 PrecheckedExpression::Deferred(DeferredExpression::String {

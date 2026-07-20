@@ -13,6 +13,10 @@
 //! omitted, and Unit constants and call results occupy the value ledger without
 //! producing LLVM SSA values. That value-level convention does not decide how
 //! future addressable Unit storage or pointers to Unit are represented.
+//!
+//! Bool carries one bit of runtime information and maps to LLVM `i1` throughout
+//! this generated module. That backend representation is not a promise about a
+//! stable Lace ABI, C `_Bool`, argument extension attributes, or storage layout.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -156,6 +160,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
     fn llvm_materialized_type(&self, type_: MonomorphicLIRType) -> Option<BasicTypeEnum<'ctx>> {
         match type_ {
             MonomorphicLIRType::Unit => None,
+            MonomorphicLIRType::Bool => Some(self.context.bool_type().into()),
             MonomorphicLIRType::Int32 => Some(self.context.i32_type().into()),
         }
     }
@@ -186,7 +191,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         for parameter in function.parameters() {
             let lowered = match parameter.type_() {
                 MonomorphicLIRType::Unit => LoweredRuntimeValue::ErasedUnit,
-                MonomorphicLIRType::Int32 => {
+                MonomorphicLIRType::Bool | MonomorphicLIRType::Int32 => {
                     let llvm_parameter = llvm_parameters
                         .next()
                         .expect("every materialized parameter was predeclared");
@@ -231,6 +236,14 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
     ) -> LoweredRuntimeValue<'ctx> {
         match instruction.kind() {
             MonomorphicLIRInstructionKind::UnitConstant => LoweredRuntimeValue::ErasedUnit,
+            MonomorphicLIRInstructionKind::BooleanConstant(value) => {
+                LoweredRuntimeValue::Materialized(
+                    self.context
+                        .bool_type()
+                        .const_int(u64::from(*value), false)
+                        .as_basic_value_enum(),
+                )
+            }
             MonomorphicLIRInstructionKind::IntegerConstant(value) => {
                 // Inkwell accepts raw bits plus a signed interpretation flag.
                 // Casting through `u64` preserves the two's-complement pattern.
@@ -279,7 +292,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 // the erased result still enters the LIR value ledger below.
                 let result_name = match instruction.result_type() {
                     MonomorphicLIRType::Unit => String::new(),
-                    MonomorphicLIRType::Int32 => {
+                    MonomorphicLIRType::Bool | MonomorphicLIRType::Int32 => {
                         format!("lace.value.{}", instruction.result().index())
                     }
                 };
@@ -296,10 +309,12 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                         );
                         LoweredRuntimeValue::ErasedUnit
                     }
-                    MonomorphicLIRType::Int32 => LoweredRuntimeValue::Materialized(
-                        call.try_as_basic_value()
-                            .expect_basic("a materialized LIR call returns an LLVM value"),
-                    ),
+                    MonomorphicLIRType::Bool | MonomorphicLIRType::Int32 => {
+                        LoweredRuntimeValue::Materialized(
+                            call.try_as_basic_value()
+                                .expect_basic("a materialized LIR call returns an LLVM value"),
+                        )
+                    }
                 }
             }
         }

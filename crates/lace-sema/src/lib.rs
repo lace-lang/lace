@@ -902,6 +902,8 @@ pub enum HIRExpression {
     Coercion(Box<HIRCoercionExpression>),
     /// Lace's unique no-information value.
     Unit(HIRUnitExpression),
+    /// One of Lace's two canonical Boolean values.
+    BooleanLiteral(HIRBooleanLiteralExpression),
     /// An integer literal after a concrete type has been selected.
     IntegerLiteral(HIRIntegerLiteralExpression),
     /// A runtime or compile-time parameter selected by declaration identity.
@@ -919,6 +921,7 @@ impl HIRExpression {
             HIRExpression::Error(expression) => expression.span(),
             HIRExpression::Coercion(expression) => expression.span(),
             HIRExpression::Unit(expression) => expression.span(),
+            HIRExpression::BooleanLiteral(expression) => expression.span(),
             HIRExpression::IntegerLiteral(expression) => expression.span(),
             HIRExpression::ParameterReference(expression) => expression.span(),
             HIRExpression::PlaceRead(expression) => expression.span(),
@@ -932,6 +935,7 @@ impl HIRExpression {
             HIRExpression::Error(expression) => expression.checked_type(),
             HIRExpression::Coercion(expression) => expression.checked_type(),
             HIRExpression::Unit(expression) => expression.checked_type(),
+            HIRExpression::BooleanLiteral(expression) => expression.checked_type(),
             HIRExpression::IntegerLiteral(expression) => expression.checked_type(),
             HIRExpression::ParameterReference(expression) => expression.checked_type(),
             HIRExpression::PlaceRead(expression) => expression.checked_type(),
@@ -950,6 +954,7 @@ impl HIRExpression {
             Self::Coercion(expression) => expression.operand.contains_error(),
             Self::Call(expression) => expression.arguments.iter().any(Self::contains_error),
             Self::Unit(_)
+            | Self::BooleanLiteral(_)
             | Self::IntegerLiteral(_)
             | Self::ParameterReference(_)
             | Self::PlaceRead(_) => false,
@@ -977,6 +982,37 @@ impl HIRUnitExpression {
     }
 
     /// Returns the canonical semantic `Unit` type.
+    pub fn checked_type(&self) -> CheckedTypeTerm {
+        self.checked_type
+    }
+}
+
+/// HIR for one of Lace's two Boolean literal values.
+///
+/// The source spelling determines only the retained truth value and span. The
+/// semantic checker assigns the producing program's canonical `Bool` type
+/// before contextual conversion, so aliases and expected types cannot create a
+/// second literal representation or change the literal's source type.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HIRBooleanLiteralExpression {
+    span: Span,
+    value: bool,
+    checked_type: CheckedTypeTerm,
+}
+
+impl HIRBooleanLiteralExpression {
+    /// Returns the exact source extent of the literal word.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the truth value selected by the source spelling.
+    pub fn value(&self) -> bool {
+        self.value
+    }
+
+    /// Returns the canonical semantic `Bool` type.
     pub fn checked_type(&self) -> CheckedTypeTerm {
         self.checked_type
     }
@@ -5804,6 +5840,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 })
                 .then(&self.summarize_expression_result_control_flow(expression.checked_type())),
             HIRExpression::Unit(_)
+            | HIRExpression::BooleanLiteral(_)
             | HIRExpression::IntegerLiteral(_)
             | HIRExpression::ParameterReference(_)
             | HIRExpression::PlaceRead(_) => {
@@ -7412,6 +7449,11 @@ impl<'program> HIRTreeDumper<'program> {
             HIRExpression::Coercion(expression) => self.dump_coercion_expression(expression),
             HIRExpression::Unit(expression) => self.line(format_args!(
                 "unit : {}",
+                format_diagnostic_display(&self.types.display(expression.checked_type()))
+            )),
+            HIRExpression::BooleanLiteral(expression) => self.line(format_args!(
+                "boolean {} : {}",
+                expression.value(),
                 format_diagnostic_display(&self.types.display(expression.checked_type()))
             )),
             HIRExpression::IntegerLiteral(expression) => self.line(format_args!(

@@ -293,6 +293,9 @@ impl<'program> GenericLIRTreeDumper<'program> {
             GenericLIRInstructionKind::UnitConstant => {
                 self.line(format_args!("{result} = unit : {result_type}"));
             }
+            GenericLIRInstructionKind::BooleanConstant(value) => {
+                self.line(format_args!("{result} = boolean {value} : {result_type}"));
+            }
             GenericLIRInstructionKind::IntegerConstant(value) => {
                 self.line(format_args!("{result} = integer {value} : {result_type}"))
             }
@@ -756,6 +759,7 @@ impl<'program> GenericLIRTreeDumper<'program> {
 
 fn builtin_type_name(type_: GenericLIRBuiltinType) -> &'static str {
     match type_ {
+        GenericLIRBuiltinType::Bool => "Bool",
         GenericLIRBuiltinType::Int => "Int",
         GenericLIRBuiltinType::Int32 => "Int32",
         GenericLIRBuiltinType::Protocol => "Protocol",

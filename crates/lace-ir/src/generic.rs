@@ -1460,6 +1460,7 @@ pub enum GenericLIRConcreteValue {
 /// Built-in types whose identity is intrinsic to the generic representation.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum GenericLIRBuiltinType {
+    Bool,
     Int,
     Int32,
     Protocol,
@@ -2020,6 +2021,8 @@ impl GenericLIRInstruction {
 pub enum GenericLIRInstructionKind {
     /// Defines Lace's unique runtime value of the canonical `Unit` type.
     UnitConstant,
+    /// Defines one of the two values of the canonical `Bool` type.
+    BooleanConstant(bool),
     /// Defines a signed value of the built-in integer type carried by the result.
     IntegerConstant(i128),
     Call {

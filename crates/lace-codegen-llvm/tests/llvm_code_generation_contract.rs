@@ -4,7 +4,7 @@
 // Each source fixture passes through checking, generic LIR, and explicit
 // monomorphization before LLVM can observe it. These tests therefore state the
 // backend's contract in Lace terms while acknowledging a narrower LLVM value
-// model: `Int32` stays first-class, but Unit-producing and Unit-consuming
+// model: Bool and Int32 stay first-class, but Unit-producing and Unit-consuming
 // positions are erased consistently from function signatures, calls, and
 // returns. Either artifact format must materialize the resulting program.
 
@@ -39,6 +39,53 @@ fn returned_parameters_are_seeded_for_textual_and_object_emission() {
     assert!(llvm_ir.contains("define i32 @forward(i32 %value)"));
     assert!(llvm_ir.contains("ret i32 %value"));
     assert!(!object.is_empty());
+}
+
+#[test]
+fn bool_parameters_constants_calls_and_results_use_llvm_i1() {
+    let program = monomorphic_program(
+        "func identity<T>(value: T) -> T { return value }\n\
+         func keep(value: Bool) -> Bool { return value }\n\
+         func literal_truth() -> Bool { return true }\n\
+         func truth() -> Bool { return keep(true) }\n\
+         func falsehood() -> Bool { return false }\n\
+         func generic_truth() -> Bool { return identity<Bool>(true) }\n",
+    );
+    let identity = only_function_named(&program, "identity");
+    let keep = only_function_named(&program, "keep");
+    let llvm_ir = generate_llvm_ir(&program).expect("materialized Bool values should generate");
+    let object = generate_object(&program).expect("materialized Bool values should form an object");
+
+    assert!(llvm_ir.contains(&format!(
+        "define i1 @{}(i1 %value)",
+        identity.linkage_name()
+    )));
+    assert!(llvm_ir.contains(&format!("define i1 @{}(i1 %value)", keep.linkage_name())));
+    assert!(llvm_ir.contains(&format!("call i1 @{}(i1 true)", keep.linkage_name())));
+    assert!(llvm_ir.contains(&format!("call i1 @{}(i1 true)", identity.linkage_name())));
+    assert!(llvm_ir.contains("ret i1 true"));
+    assert!(llvm_ir.contains("ret i1 false"));
+    assert!(!object.is_empty());
+}
+
+#[test]
+fn erasing_unit_preserves_surrounding_bool_and_int32_parameters() {
+    let program = monomorphic_program(
+        "func keep(flag: Bool, ignored: Unit, number: Int32) -> Bool { return flag }\n\
+         func relay(flag: Bool, number: Int32) -> Bool { return keep(flag, (), number) }\n",
+    );
+    let keep = only_function_named(&program, "keep");
+    let llvm_ir =
+        generate_llvm_ir(&program).expect("mixed Bool, Unit, and Int32 signatures should generate");
+
+    assert!(llvm_ir.contains(&format!(
+        "define i1 @{}(i1 %flag, i32 %number)",
+        keep.linkage_name()
+    )));
+    assert!(llvm_ir.contains(&format!(
+        "call i1 @{}(i1 %flag, i32 %number)",
+        keep.linkage_name()
+    )));
 }
 
 #[test]
@@ -371,7 +418,8 @@ fn only_called_function<'program>(
                 callable: MonomorphicLIRCallable::Function(target),
                 ..
             } => Some(*target),
-            MonomorphicLIRInstructionKind::IntegerConstant(_)
+            MonomorphicLIRInstructionKind::BooleanConstant(_)
+            | MonomorphicLIRInstructionKind::IntegerConstant(_)
             | MonomorphicLIRInstructionKind::UnitConstant
             | MonomorphicLIRInstructionKind::Call {
                 callable: MonomorphicLIRCallable::KernelIntrinsic(_),

@@ -37,6 +37,7 @@ fn sealed_program_exposes_only_runtime_operations_after_type_value_and_evidence_
             for instruction in block.instructions() {
                 assert_runtime_type(instruction.result_type());
                 match instruction.kind() {
+                    MonomorphicLIRInstructionKind::BooleanConstant(_) => {}
                     MonomorphicLIRInstructionKind::UnitConstant => {}
                     MonomorphicLIRInstructionKind::IntegerConstant(_) => {}
                     MonomorphicLIRInstructionKind::Call {
@@ -273,11 +274,11 @@ fn unsupported_concrete_runtime_types_fail_before_a_program_is_published() {
 
     assert_eq!(
         diagnostic.message(),
-        "monomorphic LIR currently supports only Int32 and Unit runtime values"
+        "monomorphic LIR currently supports only Bool, Int32, and Unit runtime values"
     );
     assert_eq!(
         diagnostic.primary().message(),
-        "this runtime type is outside the sealed Int32-and-Unit subset"
+        "this runtime type is outside the sealed subset of Bool, Int32, and Unit"
     );
     assert_eq!(diagnostic.primary().span().start().offset(), 0);
     assert_eq!(
@@ -394,6 +395,7 @@ fn assert_return(block: &lace_ir::MonomorphicLIRBlock, expected: lace_ir::Monomo
 
 fn assert_runtime_type(type_: MonomorphicLIRType) {
     match type_ {
+        MonomorphicLIRType::Bool => {}
         MonomorphicLIRType::Unit => {}
         MonomorphicLIRType::Int32 => {}
     }

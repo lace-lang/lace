@@ -215,6 +215,8 @@ impl MonomorphicLIRParameter {
 /// Runtime types currently admitted by native monomorphization.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MonomorphicLIRType {
+    /// One of the two values of the built-in Bool type.
+    Bool,
     /// The singleton value of the built-in Unit type.
     Unit,
     /// A signed, two's-complement 32-bit integer.
@@ -282,6 +284,8 @@ impl MonomorphicLIRInstruction {
 pub enum MonomorphicLIRInstructionKind {
     /// Materializes the singleton Unit value.
     UnitConstant,
+    /// Materializes one of the two Bool values.
+    BooleanConstant(bool),
     /// Materializes one signed Int32 constant.
     IntegerConstant(i32),
     /// Invokes an exact monomorphic function or representable kernel operation.
@@ -441,6 +445,9 @@ fn seal_monomorphic_lir(
                                 TypeSpecializedInstructionKind::UnitConstant => {
                                     MonomorphicLIRInstructionKind::UnitConstant
                                 }
+                                TypeSpecializedInstructionKind::BooleanConstant(value) => {
+                                    MonomorphicLIRInstructionKind::BooleanConstant(*value)
+                                }
                                 TypeSpecializedInstructionKind::IntegerConstant(value) => {
                                     let value = i32::try_from(*value).map_err(|_| {
                                         readiness_error(
@@ -586,14 +593,17 @@ fn seal_type(
         .expect("a specialized runtime type belongs to its plan");
     match term.kind() {
         CanonicalSpecializationTermKind::Concrete(CanonicalSpecializationValue::BuiltinType(
+            GenericLIRBuiltinType::Bool,
+        )) => Ok(MonomorphicLIRType::Bool),
+        CanonicalSpecializationTermKind::Concrete(CanonicalSpecializationValue::BuiltinType(
             GenericLIRBuiltinType::Int32,
         )) => Ok(MonomorphicLIRType::Int32),
         CanonicalSpecializationTermKind::Concrete(CanonicalSpecializationValue::BuiltinType(
             GenericLIRBuiltinType::Unit,
         )) => Ok(MonomorphicLIRType::Unit),
         _ => Err(readiness_error(
-            "monomorphic LIR currently supports only Int32 and Unit runtime values",
-            "this runtime type is outside the sealed Int32-and-Unit subset",
+            "monomorphic LIR currently supports only Bool, Int32, and Unit runtime values",
+            "this runtime type is outside the sealed subset of Bool, Int32, and Unit",
             span,
         )),
     }

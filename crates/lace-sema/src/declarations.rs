@@ -1229,6 +1229,7 @@ impl DeclarationIndex {
         index.module_scope = module_scope;
         index.allocate_kernel_type("Type", types.type_classifier());
         index.allocate_kernel_type("Unit", types.unit());
+        index.allocate_kernel_type("Bool", types.bool_type());
         index.allocate_kernel_type("Int", types.int());
         index.allocate_kernel_type("Int32", types.int32());
         index.allocate_kernel_intrinsic(

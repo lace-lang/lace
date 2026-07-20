@@ -88,6 +88,11 @@ impl MonomorphicLIRProgram {
                 MonomorphicLIRType::Unit,
                 "a sealed Unit constant has the Unit result type"
             ),
+            MonomorphicLIRInstructionKind::BooleanConstant(_) => assert_eq!(
+                instruction.result_type,
+                MonomorphicLIRType::Bool,
+                "a sealed Boolean constant has the Bool result type"
+            ),
             MonomorphicLIRInstructionKind::IntegerConstant(_) => assert_eq!(
                 instruction.result_type,
                 MonomorphicLIRType::Int32,
@@ -260,6 +265,15 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "a sealed Boolean constant has the Bool result type")]
+    fn boolean_constants_require_the_bool_type() {
+        let mut program = valid_boolean_program();
+        let instruction = &mut program.functions[0].blocks[0].instructions[0];
+        instruction.result_type = MonomorphicLIRType::Int32;
+        program.assert_structural_invariants();
+    }
+
+    #[test]
     #[should_panic(expected = "a sealed integer constant has the Int32 result type")]
     fn integer_constants_require_the_int32_type() {
         let mut program = valid_unit_call_program();
@@ -332,6 +346,42 @@ mod tests {
             id,
             roots: vec![callee_id, caller_id],
             functions: vec![callee, caller],
+        }
+    }
+
+    fn valid_boolean_program() -> MonomorphicLIRProgram {
+        let id = MonomorphicLIRProgramID(u64::MAX);
+        let function_id = MonomorphicLIRFunctionID::new(id, 0);
+        let result = MonomorphicLIRValueID::new(function_id, 0);
+        let function = MonomorphicLIRFunction {
+            id: function_id,
+            display_name: "truth".to_owned(),
+            linkage_name: "truth".to_owned(),
+            origin: MonomorphicLIRFunctionOrigin::Root { source_span: None },
+            source_span: None,
+            evidence: Vec::new(),
+            parameters: Vec::new(),
+            return_type: MonomorphicLIRType::Bool,
+            blocks: vec![MonomorphicLIRBlock {
+                name: "entry".to_owned(),
+                source_span: None,
+                instructions: vec![MonomorphicLIRInstruction {
+                    result,
+                    result_type: MonomorphicLIRType::Bool,
+                    source_span: None,
+                    kind: MonomorphicLIRInstructionKind::BooleanConstant(true),
+                }],
+                terminator: MonomorphicLIRTerminator {
+                    source_span: None,
+                    kind: MonomorphicLIRTerminatorKind::Return(result),
+                },
+            }],
+        };
+
+        MonomorphicLIRProgram {
+            id,
+            roots: vec![function_id],
+            functions: vec![function],
         }
     }
 

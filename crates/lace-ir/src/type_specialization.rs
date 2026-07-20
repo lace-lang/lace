@@ -128,6 +128,8 @@ pub(crate) struct TypeSpecializedInstruction {
 pub(crate) enum TypeSpecializedInstructionKind {
     /// Materializes the payload-free singleton Unit value.
     UnitConstant,
+    /// Materializes one of the two closed Bool values.
+    BooleanConstant(bool),
     /// Materializes a closed signed integer value.
     IntegerConstant(i128),
     /// Invokes the exact target selected by specialization planning.
@@ -219,6 +221,10 @@ pub(crate) fn materialize_type_specializations<'input>(
                                 GenericLIRInstructionKind::UnitConstant => {
                                     assert!(closed.materialization.is_none());
                                     TypeSpecializedInstructionKind::UnitConstant
+                                }
+                                GenericLIRInstructionKind::BooleanConstant(value) => {
+                                    assert!(closed.materialization.is_none());
+                                    TypeSpecializedInstructionKind::BooleanConstant(*value)
                                 }
                                 GenericLIRInstructionKind::IntegerConstant(value) => {
                                     assert!(closed.materialization.is_none());
@@ -451,6 +457,7 @@ impl TypeSpecializationDraft<'_> {
                                 .all(|argument| argument.function == function.id))
                         }
                         TypeSpecializedInstructionKind::UnitConstant
+                        | TypeSpecializedInstructionKind::BooleanConstant(_)
                         | TypeSpecializedInstructionKind::IntegerConstant(_) => {}
                     }
                 }
@@ -904,6 +911,7 @@ fn signed_digits(value: i128) -> String {
 
 fn builtin_type_code(type_: crate::GenericLIRBuiltinType) -> &'static str {
     match type_ {
+        crate::GenericLIRBuiltinType::Bool => "bool",
         crate::GenericLIRBuiltinType::Int => "int",
         crate::GenericLIRBuiltinType::Int32 => "int32",
         crate::GenericLIRBuiltinType::Protocol => "protocol",

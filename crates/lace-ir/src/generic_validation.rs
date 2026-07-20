@@ -121,6 +121,11 @@ impl<'program> FunctionValidator<'program> {
                 RuntimeType::builtin(GenericLIRBuiltinType::Unit),
                 "a Unit constant has the canonical Unit type"
             ),
+            GenericLIRInstructionKind::BooleanConstant(_) => assert_eq!(
+                result_type,
+                RuntimeType::builtin(GenericLIRBuiltinType::Bool),
+                "a Boolean constant has the canonical Bool type"
+            ),
             GenericLIRInstructionKind::IntegerConstant(_) => assert!(
                 result_type.is_builtin_integer(),
                 "an integer constant has a built-in integer type"
@@ -592,6 +597,18 @@ mod tests {
             function_named(&program, "integer").return_type();
 
         assert_function_is_well_formed(&program, &unit);
+    }
+
+    #[test]
+    #[should_panic(expected = "a Boolean constant has the canonical Bool type")]
+    fn boolean_constant_rejects_a_non_bool_result_type() {
+        let program =
+            lower("func truth() -> Bool { return true }\nfunc integer() -> Int32 { return 0 }\n");
+        let mut truth = function_named(&program, "truth").clone();
+        truth.blocks[0].instructions[0].result_type =
+            function_named(&program, "integer").return_type();
+
+        assert_function_is_well_formed(&program, &truth);
     }
 
     #[test]

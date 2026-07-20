@@ -700,6 +700,7 @@ impl<'program> Planner<'program> {
                 let mut materialization = None;
                 match instruction.kind() {
                     GenericLIRInstructionKind::UnitConstant
+                    | GenericLIRInstructionKind::BooleanConstant(_)
                     | GenericLIRInstructionKind::IntegerConstant(_) => {}
                     GenericLIRInstructionKind::Call { callable, .. } => {
                         let target = match callable {

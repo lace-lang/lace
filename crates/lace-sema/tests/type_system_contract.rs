@@ -49,6 +49,11 @@ fn builtin_types_are_reached_through_the_ordinary_declaration_graph() {
             TypeData::Builtin(BuiltinType::Unit),
         ),
         (
+            "Bool",
+            checked.types().bool_type(),
+            TypeData::Builtin(BuiltinType::Bool),
+        ),
+        (
             "Int",
             checked.types().int(),
             TypeData::Builtin(BuiltinType::Int),
@@ -81,6 +86,9 @@ fn builtin_types_are_reached_through_the_ordinary_declaration_graph() {
     }
 
     assert_ne!(checked.types().int(), checked.types().int32());
+    assert_ne!(checked.types().bool_type(), checked.types().unit());
+    assert_ne!(checked.types().bool_type(), checked.types().int());
+    assert_ne!(checked.types().bool_type(), checked.types().int32());
     assert_ne!(checked.types().unit(), checked.types().int());
     assert_ne!(checked.types().unit(), checked.types().int32());
     assert_ne!(checked.types().type_classifier(), checked.types().int());
