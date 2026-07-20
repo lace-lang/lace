@@ -332,6 +332,28 @@ impl<'syntax> SemanticChecker<'syntax> {
                     text: expression.token().text().to_owned(),
                 })
             }
+            ExpressionSyntax::BooleanLiteral(expression) => {
+                // later implementation deliberately publishes source syntax before later implementation
+                // introduces canonical Bool meaning. Keep this phase boundary
+                // explicit so a newly valid parse becomes a structured
+                // capability diagnostic rather than an identifier lookup or
+                // an internal exhaustiveness failure.
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "Boolean literals are not checked yet",
+                        Label::new(
+                            expression.span(),
+                            "the parser preserves this literal, but Bool elaboration is not available yet",
+                        ),
+                    ),
+                );
+                PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
+                    expression.span(),
+                    self.types.error(),
+                )))
+            }
             ExpressionSyntax::StringLiteral(expression) => {
                 PrecheckedExpression::Deferred(DeferredExpression::String {
                     span: expression.span(),

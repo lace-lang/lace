@@ -992,6 +992,8 @@ pub enum StatementSyntax {
     Expression(ExpressionStatementSyntax),
     /// A simple binding introduced by `let`.
     Binding(Box<BindingStatementSyntax>),
+    /// A statement-position `if` / `else if` / `else` chain.
+    If(Box<IfStatementSyntax>),
     /// A `return` statement.
     Return(ReturnStatementSyntax),
     /// A statement-position literate scrap reference.
@@ -1004,9 +1006,121 @@ impl StatementSyntax {
         match self {
             StatementSyntax::Expression(statement) => statement.span(),
             StatementSyntax::Binding(statement) => statement.span(),
+            StatementSyntax::If(statement) => statement.span(),
             StatementSyntax::Return(statement) => statement.span(),
             StatementSyntax::ScrapReference(statement) => statement.span(),
         }
+    }
+}
+
+/// Concrete syntax for one statement-position conditional chain.
+///
+/// The leading arm and every `else if` arm retain independent introducer
+/// tokens, conditions, and blocks. Keeping the repeated clauses in source
+/// order makes the written chain directly observable without representing it
+/// as recursively nested synthetic `if` statements. A final `else` remains a
+/// distinct optional clause because it has no condition.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IfStatementSyntax {
+    span: Span,
+    if_token: SyntaxToken,
+    condition: ExpressionSyntax,
+    then_block: BlockSyntax,
+    else_if_clauses: Vec<ElseIfClauseSyntax>,
+    else_clause: Option<ElseClauseSyntax>,
+}
+
+impl IfStatementSyntax {
+    /// Returns the complete source extent of this conditional chain.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the `if` token that introduces the leading arm.
+    pub fn if_token(&self) -> &SyntaxToken {
+        &self.if_token
+    }
+
+    /// Returns the ordinary expression that controls the leading arm.
+    pub fn condition(&self) -> &ExpressionSyntax {
+        &self.condition
+    }
+
+    /// Returns the block executed when the leading condition succeeds.
+    pub fn then_block(&self) -> &BlockSyntax {
+        &self.then_block
+    }
+
+    /// Returns written `else if` clauses in source order.
+    pub fn else_if_clauses(&self) -> &[ElseIfClauseSyntax] {
+        &self.else_if_clauses
+    }
+
+    /// Returns the final unconditional `else` clause, when written.
+    pub fn else_clause(&self) -> Option<&ElseClauseSyntax> {
+        self.else_clause.as_ref()
+    }
+}
+
+/// Concrete syntax for one repeated `else if` arm.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ElseIfClauseSyntax {
+    span: Span,
+    else_token: SyntaxToken,
+    if_token: SyntaxToken,
+    condition: ExpressionSyntax,
+    body: BlockSyntax,
+}
+
+impl ElseIfClauseSyntax {
+    /// Returns the source extent from `else` through the arm's closing brace.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the `else` token that begins this repeated arm.
+    pub fn else_token(&self) -> &SyntaxToken {
+        &self.else_token
+    }
+
+    /// Returns the `if` token paired with this clause's `else`.
+    pub fn if_token(&self) -> &SyntaxToken {
+        &self.if_token
+    }
+
+    /// Returns the ordinary expression that controls this arm.
+    pub fn condition(&self) -> &ExpressionSyntax {
+        &self.condition
+    }
+
+    /// Returns the block executed when this arm's condition succeeds.
+    pub fn body(&self) -> &BlockSyntax {
+        &self.body
+    }
+}
+
+/// Concrete syntax for the final unconditional `else` arm.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ElseClauseSyntax {
+    span: Span,
+    else_token: SyntaxToken,
+    body: BlockSyntax,
+}
+
+impl ElseClauseSyntax {
+    /// Returns the source extent from `else` through the closing brace.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the `else` token that introduces this final arm.
+    pub fn else_token(&self) -> &SyntaxToken {
+        &self.else_token
+    }
+
+    /// Returns the block executed after every condition fails.
+    pub fn body(&self) -> &BlockSyntax {
+        &self.body
     }
 }
 
@@ -1284,6 +1398,8 @@ pub enum ExpressionSyntax {
     EmptyArrayLiteral(Box<EmptyArrayLiteralExpressionSyntax>),
     /// An integer literal expression.
     IntegerLiteral(LiteralExpressionSyntax),
+    /// A reserved `true` or `false` literal classified in expression context.
+    BooleanLiteral(BooleanLiteralExpressionSyntax),
     /// A string literal expression.
     StringLiteral(LiteralExpressionSyntax),
     /// An identifier expression.
@@ -1312,6 +1428,7 @@ impl ExpressionSyntax {
             ExpressionSyntax::EmptyArrayLiteral(expression) => expression.span(),
             ExpressionSyntax::IntegerLiteral(expression)
             | ExpressionSyntax::StringLiteral(expression) => expression.span(),
+            ExpressionSyntax::BooleanLiteral(expression) => expression.span(),
             ExpressionSyntax::Identifier(expression) => expression.span(),
             ExpressionSyntax::Call(expression) => expression.span(),
             ExpressionSyntax::GenericApplication(expression) => expression.span(),
@@ -1321,6 +1438,35 @@ impl ExpressionSyntax {
             ExpressionSyntax::TypeAscription(expression) => expression.span(),
             ExpressionSyntax::InfixOperatorSequence(expression) => expression.span(),
         }
+    }
+}
+
+/// Concrete syntax for an identifier-shaped Boolean literal word.
+///
+/// Lexing deliberately leaves `true` and `false` in the common identifier-word
+/// category. The expression parser assigns their reserved literal meaning only
+/// after the surrounding grammar has selected expression position, preserving
+/// the ability of future label syntax to classify label position first.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BooleanLiteralExpressionSyntax {
+    token: SyntaxToken,
+    value: bool,
+}
+
+impl BooleanLiteralExpressionSyntax {
+    /// Returns the identifier-shaped source token spelling this literal.
+    pub fn token(&self) -> &SyntaxToken {
+        &self.token
+    }
+
+    /// Returns the Boolean value selected by the exact source spelling.
+    pub fn value(&self) -> bool {
+        self.value
+    }
+
+    /// Returns the exact source extent of the literal word.
+    pub fn span(&self) -> Span {
+        self.token.span()
     }
 }
 
@@ -1896,6 +2042,7 @@ enum SyntaxConstruct {
     AliasDeclaration,
     BindingStatement,
     FunctionDeclaration,
+    IfStatement,
     InterfaceDeclaration,
     ImplementationDeclaration,
     ReturnStatement,
@@ -1922,9 +2069,9 @@ impl SyntaxConstruct {
             | SyntaxConstruct::FunctionDeclaration
             | SyntaxConstruct::InterfaceDeclaration
             | SyntaxConstruct::ImplementationDeclaration => SyntaxCategory::Declaration,
-            SyntaxConstruct::BindingStatement | SyntaxConstruct::ReturnStatement => {
-                SyntaxCategory::Statement
-            }
+            SyntaxConstruct::BindingStatement
+            | SyntaxConstruct::IfStatement
+            | SyntaxConstruct::ReturnStatement => SyntaxCategory::Statement,
         }
     }
 }
@@ -1944,6 +2091,7 @@ impl SyntaxRegistry {
         registry.register("func", SyntaxConstruct::FunctionDeclaration);
         registry.register("interface", SyntaxConstruct::InterfaceDeclaration);
         registry.register("implement", SyntaxConstruct::ImplementationDeclaration);
+        registry.register("if", SyntaxConstruct::IfStatement);
         registry.register("let", SyntaxConstruct::BindingStatement);
         registry.register("return", SyntaxConstruct::ReturnStatement);
 
@@ -2060,7 +2208,9 @@ impl<'code> Parser<'code> {
                 .parse_implementation_declaration()
                 .map(Box::new)
                 .map(DeclarationSyntax::Implementation),
-            SyntaxConstruct::BindingStatement | SyntaxConstruct::ReturnStatement => {
+            SyntaxConstruct::BindingStatement
+            | SyntaxConstruct::IfStatement
+            | SyntaxConstruct::ReturnStatement => {
                 unreachable!("statements are not declarations")
             }
         }
@@ -2072,7 +2222,7 @@ impl<'code> Parser<'code> {
 
         let result = (|| {
             let alias_token = self.expect_token_kind(TokenKind::Identifier, "`alias`")?;
-            let name = self.expect_token_kind(TokenKind::Identifier, "alias name")?;
+            let name = self.expect_user_defined_name("alias name")?;
             let annotation = if self.current_token_kind() == Some(&TokenKind::Colon) {
                 let colon = self.consume_current_token()?;
                 let type_expression = self.parse_expression()?;
@@ -2134,7 +2284,7 @@ impl<'code> Parser<'code> {
 
     fn parse_function_signature(&mut self) -> Result<FunctionSignatureSyntax, ParseError> {
         let func_token = self.expect_token_kind(TokenKind::Identifier, "`func`")?;
-        let name = self.expect_token_kind(TokenKind::Identifier, "function name")?;
+        let name = self.expect_user_defined_name("function name")?;
         let generic_parameters = if self.current_token_starts_with_opening_angle() {
             Some(self.parse_generic_parameter_clause()?)
         } else {
@@ -2174,7 +2324,7 @@ impl<'code> Parser<'code> {
 
         let result = (|| {
             let interface_token = self.expect_contextual_identifier("interface", "`interface`")?;
-            let name = self.expect_token_kind(TokenKind::Identifier, "interface name")?;
+            let name = self.expect_user_defined_name("interface name")?;
             let generic_parameters = if self.current_token_starts_with_opening_angle() {
                 Some(self.parse_generic_parameter_clause()?)
             } else {
@@ -2406,7 +2556,7 @@ impl<'code> Parser<'code> {
     }
 
     fn parse_generic_parameter(&mut self) -> Result<GenericParameterSyntax, ParseError> {
-        let name = self.expect_token_kind(TokenKind::Identifier, "generic parameter name")?;
+        let name = self.expect_user_defined_name("generic parameter name")?;
         let annotation = if self.current_token_kind() == Some(&TokenKind::Colon) {
             let colon = self.consume_current_token()?;
             let type_expression = self.parse_expression_before_closing_angle()?;
@@ -2464,7 +2614,7 @@ impl<'code> Parser<'code> {
     }
 
     fn parse_parameter(&mut self) -> Result<ParameterSyntax, ParseError> {
-        let name = self.expect_token_kind(TokenKind::Identifier, "parameter name")?;
+        let name = self.expect_user_defined_name("parameter name")?;
         let annotation = if self.current_token_kind() == Some(&TokenKind::Colon) {
             let colon = self.consume_current_token()?;
             let type_expression = self.parse_expression()?;
@@ -2546,6 +2696,10 @@ impl<'code> Parser<'code> {
                     .parse_binding_statement()
                     .map(Box::new)
                     .map(StatementSyntax::Binding),
+                SyntaxConstruct::IfStatement => self
+                    .parse_if_statement()
+                    .map(Box::new)
+                    .map(StatementSyntax::If),
                 SyntaxConstruct::ReturnStatement => {
                     self.parse_return_statement().map(StatementSyntax::Return)
                 }
@@ -2556,6 +2710,16 @@ impl<'code> Parser<'code> {
                     unreachable!("declarations are not statements")
                 }
             };
+        }
+
+        // `else` is contextual too: an ordinary call such as `else()` remains
+        // an identifier expression, while `else {` and `else if` can only be
+        // detached continuations of a conditional statement.
+        if self.current_tokens_begin_else_clause() {
+            return Err(self.error_at_current(
+                "unexpected `else` without a matching `if`",
+                "this `else` does not continue a preceding conditional",
+            ));
         }
 
         // Contextual spellings registered for another grammar category remain
@@ -2586,6 +2750,122 @@ impl<'code> Parser<'code> {
             expression,
             terminator,
         })
+    }
+
+    /// Parses one source-exact statement conditional as a flat arm sequence.
+    ///
+    /// `if` has already been claimed by statement lookahead. Each condition
+    /// uses the ordinary expression grammar, while the following `{` provides
+    /// its unambiguous boundary. Repeated clauses are accumulated rather than
+    /// recursively fabricating nested statements, so the CST retains every
+    /// written `else if` token pair directly.
+    fn parse_if_statement(&mut self) -> Result<IfStatementSyntax, ParseError> {
+        self.context_stack.push("while parsing an `if` statement");
+
+        let result = (|| {
+            let if_token = self.expect_contextual_identifier("if", "`if`")?;
+            let condition = self.parse_conditional_condition(false)?;
+            let then_block = self.parse_conditional_block(
+                "expected a block after conditional condition",
+                "expected `{` to begin the conditional body",
+            )?;
+            let mut else_if_clauses = Vec::new();
+            let mut else_clause = None;
+
+            while self.current_else_belongs_to_conditional_chain() {
+                let else_token = self.consume_current_token()?;
+                if self.current_token_is_contextual_identifier("if") {
+                    let repeated_if_token = self.consume_current_token()?;
+                    let condition = self.parse_conditional_condition(true)?;
+                    let body = self.parse_conditional_block(
+                        "expected a block after conditional condition",
+                        "expected `{` to begin the conditional body",
+                    )?;
+                    let span = span_between(else_token.span(), body.span());
+                    else_if_clauses.push(ElseIfClauseSyntax {
+                        span,
+                        else_token,
+                        if_token: repeated_if_token,
+                        condition,
+                        body,
+                    });
+                    continue;
+                }
+
+                let body = self.parse_conditional_block(
+                    "expected a block after `else`",
+                    "expected `{` to begin the else body",
+                )?;
+                let span = span_between(else_token.span(), body.span());
+                else_clause = Some(ElseClauseSyntax {
+                    span,
+                    else_token,
+                    body,
+                });
+                break;
+            }
+
+            let end_span = else_clause.as_ref().map_or_else(
+                || {
+                    else_if_clauses
+                        .last()
+                        .map_or_else(|| then_block.span(), ElseIfClauseSyntax::span)
+                },
+                ElseClauseSyntax::span,
+            );
+            Ok(IfStatementSyntax {
+                span: span_between(if_token.span(), end_span),
+                if_token,
+                condition,
+                then_block,
+                else_if_clauses,
+                else_clause,
+            })
+        })();
+
+        self.context_stack.pop();
+        result
+    }
+
+    /// Parses the ordinary expression controlling one conditional arm.
+    fn parse_conditional_condition(
+        &mut self,
+        is_else_if: bool,
+    ) -> Result<ExpressionSyntax, ParseError> {
+        if self.current_token_is_contextual_identifier("let") {
+            return Err(self.error_at_current(
+                "binding conditions are not implemented yet",
+                "this initial conditional subset accepts an ordinary expression condition",
+            ));
+        }
+        if !self.current_token_can_start_primary_expression() {
+            let (message, label) = if is_else_if {
+                (
+                    "expected a condition after `else if`",
+                    "this `else if` has no condition expression",
+                )
+            } else {
+                (
+                    "expected a condition after `if`",
+                    "this `if` has no condition expression",
+                )
+            };
+            return Err(self.error_at_current(message, label));
+        }
+
+        self.parse_expression()
+    }
+
+    /// Requires a braced block with construct-specific diagnostic wording.
+    fn parse_conditional_block(
+        &mut self,
+        message: &'static str,
+        label: &'static str,
+    ) -> Result<BlockSyntax, ParseError> {
+        if self.current_token_kind() != Some(&TokenKind::LeftBrace) {
+            return Err(self.error_at_current(message, label));
+        }
+        self.parse_block()
     }
 
     /// Parses one source-exact simple binding statement.
@@ -2633,7 +2913,10 @@ impl<'code> Parser<'code> {
     fn parse_simple_binding_pattern(&mut self) -> Result<SimpleBindingPatternSyntax, ParseError> {
         let atom = match self.current_token_kind() {
             Some(TokenKind::Identifier) => {
-                SimpleBindingPatternAtomSyntax::Identifier(self.consume_current_token()?)
+                let name = self.consume_current_token()?;
+                SimpleBindingPatternAtomSyntax::Identifier(
+                    self.validate_user_defined_name(name, "binding name")?,
+                )
             }
             Some(TokenKind::Wildcard) => {
                 SimpleBindingPatternAtomSyntax::Wildcard(self.consume_current_token()?)
@@ -2873,7 +3156,22 @@ impl<'code> Parser<'code> {
                 .map(ExpressionSyntax::EmptyArrayLiteral),
             Some(TokenKind::Identifier) => {
                 let name = self.consume_current_token()?;
-                if matches!(name.text(), "some" | "any")
+                if matches!(name.text(), "true" | "false") {
+                    let value = name.text() == "true";
+                    Ok(ExpressionSyntax::BooleanLiteral(
+                        BooleanLiteralExpressionSyntax { token: name, value },
+                    ))
+                } else if name.text() == "if"
+                    && !self.current_token_starts_line()
+                    && self.current_token_kind() != Some(&TokenKind::LeftParenthesis)
+                    && self.current_token_can_start_primary_expression()
+                {
+                    Err(self.error_at_span(
+                        name.span(),
+                        "expression-position conditionals are not implemented yet",
+                        "this initial conditional subset accepts `if` only as a statement",
+                    ))
+                } else if matches!(name.text(), "some" | "any")
                     && !self.current_token_starts_line()
                     && self.current_token_can_start_primary_expression()
                 {
@@ -3169,6 +3467,32 @@ impl<'code> Parser<'code> {
             && self.current_token_text() == Some(spelling)
     }
 
+    /// Reports whether the current tokens have the shape of an `else` clause.
+    ///
+    /// An identifier spelled `else` remains ordinary identifier syntax when
+    /// followed by another expression suffix, as in `else()`. Centralizing the
+    /// exact `else {` / `else if` lookahead keeps detached-clause diagnostics
+    /// and conditional-chain parsing from disagreeing about when the contextual
+    /// word belongs to statement grammar.
+    fn current_tokens_begin_else_clause(&self) -> bool {
+        self.current_token_is_contextual_identifier("else")
+            && (self.next_token_kind() == Some(&TokenKind::LeftBrace)
+                || self.next_token_is_contextual_identifier("if"))
+    }
+
+    /// Reports whether `else` belongs to the conditional that just ended.
+    ///
+    /// Immediately after an `if` arm, a bare `else` claims clause grammar even
+    /// when its required block is missing, so the parser can diagnose that
+    /// omission at the following token. A spelling that can continue an
+    /// identifier expression instead begins the next statement; this preserves
+    /// calls, member access, generic application, infix use, and type ascription
+    /// of an ordinary identifier named `else`.
+    fn current_else_belongs_to_conditional_chain(&self) -> bool {
+        self.current_token_is_contextual_identifier("else")
+            && !self.next_token_can_continue_identifier_expression()
+    }
+
     fn expect_contextual_identifier(
         &mut self,
         spelling: &str,
@@ -3182,6 +3506,35 @@ impl<'code> Parser<'code> {
             format!("expected {expected_description}"),
             format!("expected {expected_description} here"),
         ))
+    }
+
+    /// Consumes an ordinary user-defined name, excluding built-in literals.
+    ///
+    /// The lexer intentionally keeps literal words identifier-shaped. Name
+    /// grammar therefore performs the reservation after its position has been
+    /// selected. Future external-label parsing can classify its label position
+    /// first and deliberately bypass this user-binding restriction.
+    fn expect_user_defined_name(&mut self, role: &'static str) -> Result<SyntaxToken, ParseError> {
+        let name = self.expect_token_kind(TokenKind::Identifier, role)?;
+        self.validate_user_defined_name(name, role)
+    }
+
+    fn validate_user_defined_name(
+        &self,
+        name: SyntaxToken,
+        role: &'static str,
+    ) -> Result<SyntaxToken, ParseError> {
+        if matches!(name.text(), "true" | "false") {
+            return Err(self.error_at_span(
+                name.span(),
+                format!(
+                    "built-in literal `{}` cannot be used as the {role}",
+                    name.text()
+                ),
+                "choose a name other than the reserved Boolean literal",
+            ));
+        }
+        Ok(name)
     }
 
     fn expect_token_kind(
@@ -3304,6 +3657,45 @@ impl<'code> Parser<'code> {
             LexemeKind::Token(kind) => kind,
             LexemeKind::Trivia(_) => unreachable!("attached parser tokens are not trivia"),
         })
+    }
+
+    /// Returns the kind after the current unsplit lexical token.
+    ///
+    /// Statement lookahead uses this only before angle-token fragmentation can
+    /// begin. Keeping it narrow avoids introducing a second general cursor.
+    fn next_token_kind(&self) -> Option<&TokenKind> {
+        match self.next_token_info()?.kind() {
+            LexemeKind::Token(kind) => Some(kind),
+            LexemeKind::Trivia(_) => unreachable!("attached parser tokens are not trivia"),
+        }
+    }
+
+    /// Tests the identifier spelling after the current unsplit lexical token.
+    fn next_token_is_contextual_identifier(&self, expected: &str) -> bool {
+        self.next_token_info().is_some_and(|info| {
+            info.kind() == &LexemeKind::Token(TokenKind::Identifier) && info.text() == expected
+        })
+    }
+
+    /// Reports whether the next token can extend the current identifier.
+    fn next_token_can_continue_identifier_expression(&self) -> bool {
+        matches!(
+            self.next_token_kind(),
+            Some(TokenKind::LeftParenthesis | TokenKind::Dot | TokenKind::Operator)
+        ) || self.next_token_is_contextual_identifier("as")
+    }
+
+    /// Returns the next token's lexical information without escaping this parser's range.
+    fn next_token_info(&self) -> Option<&lace_lex::LexemeInfo> {
+        if self.pending_token_fragment.is_some() {
+            return None;
+        }
+        let next_cursor = self.cursor.checked_add(1)?;
+        if next_cursor >= self.range.end() {
+            return None;
+        }
+        let token = &self.lexed_code_block.tokens()[next_cursor];
+        Some(self.lexed_code_block.lexeme_info(token.raw_token()))
     }
 
     fn current_token_text(&self) -> Option<&str> {

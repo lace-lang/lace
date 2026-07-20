@@ -5176,6 +5176,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                 "expected a type, found an integer literal",
                 "this concrete value does not denote a type",
             ),
+            ExpressionSyntax::BooleanLiteral(_) => (
+                "expected a type, found a Boolean literal",
+                "this concrete value does not denote a type",
+            ),
             ExpressionSyntax::StringLiteral(_) => (
                 "expected a type, found a string literal",
                 "this concrete value does not denote a type",
@@ -5380,7 +5384,12 @@ impl<'syntax> SemanticChecker<'syntax> {
                         );
                     }
                 }
-                StatementSyntax::Expression(_) | StatementSyntax::Return(_) => {}
+                // Conditional arms introduce nested statement scopes. Until
+                // later implementation checks those scopes, their binders must not enter
+                // this outer sequence's future-local plan.
+                StatementSyntax::If(_)
+                | StatementSyntax::Expression(_)
+                | StatementSyntax::Return(_) => {}
             }
         }
     }
@@ -5490,6 +5499,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 SimpleBindingPatternAtomSyntax::Wildcard(_) => None,
             },
             StatementSyntax::Expression(_)
+            | StatementSyntax::If(_)
             | StatementSyntax::Return(_)
             | StatementSyntax::ScrapReference(_) => None,
         };
@@ -5656,6 +5666,24 @@ impl<'syntax> SemanticChecker<'syntax> {
                 &sequence.local_bindings,
                 local_introduction,
             ),
+            StatementSyntax::If(statement) => {
+                // Syntax support intentionally precedes semantic control-flow
+                // support. Returning no draft prevents conditional syntax from
+                // masquerading as checked HIR while still reporting a normal
+                // source capability gap at the semantic boundary.
+                self.emit_inference_diagnostic(
+                    statement_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "conditional statements are not checked yet",
+                        Label::new(
+                            statement.span(),
+                            "the parser preserves this conditional, but semantic checking is not available yet",
+                        ),
+                    ),
+                );
+                None
+            }
             StatementSyntax::Return(statement) => {
                 let environment = environment.with_local_bindings(&sequence.local_bindings);
                 Some(self.check_return_statement(
@@ -6715,7 +6743,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             ExpressionSyntax::InfixOperatorSequence(sequence) => {
                 self.pre_check_compile_time_infix_sequence(inference_root, sequence, environment)
             }
-            ExpressionSyntax::StringLiteral(_)
+            ExpressionSyntax::BooleanLiteral(_)
+            | ExpressionSyntax::StringLiteral(_)
             | ExpressionSyntax::Tuple(_)
             | ExpressionSyntax::EmptyArrayLiteral(_)
             | ExpressionSyntax::Call(_)
