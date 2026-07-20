@@ -111,6 +111,9 @@ pub enum DeclarationSyntax {
     Operator(Box<InfixOperatorDeclarationSyntax>),
     /// A named precedence-group declaration.
     PrecedenceGroup(Box<PrecedenceGroupDeclarationSyntax>),
+    /// A nominal value-type declaration with stored fields.
+    ///
+    Struct(Box<StructDeclarationSyntax>),
     /// A declaration-position literate scrap reference.
     ScrapReference(ScrapReferenceSyntax),
 }
@@ -125,8 +128,219 @@ impl DeclarationSyntax {
             DeclarationSyntax::Implementation(implementation) => implementation.span(),
             DeclarationSyntax::Operator(operator) => operator.span(),
             DeclarationSyntax::PrecedenceGroup(precedence) => precedence.span(),
+            DeclarationSyntax::Struct(structure) => structure.span(),
             DeclarationSyntax::ScrapReference(reference) => reference.span(),
         }
+    }
+}
+
+/// Concrete syntax for one nominal struct declaration.
+///
+/// The initial selected subset has no generic header, conformance list, or
+/// other clauses between the nominal name and its dedicated stored-field body.
+/// Keeping that body distinct from a declaration block prevents fields from
+/// accidentally acquiring module or implementation-member semantics.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StructDeclarationSyntax {
+    span: Span,
+    struct_token: SyntaxToken,
+    name: SyntaxToken,
+    body: StructBodySyntax,
+}
+
+impl StructDeclarationSyntax {
+    /// Returns the complete source extent of the struct declaration.
+    ///
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the contextual `struct` introducer.
+    ///
+    pub fn struct_token(&self) -> &SyntaxToken {
+        &self.struct_token
+    }
+
+    /// Returns the declared nominal type name.
+    ///
+    pub fn name(&self) -> &SyntaxToken {
+        &self.name
+    }
+
+    /// Returns the brace-delimited stored-field body.
+    ///
+    pub fn body(&self) -> &StructBodySyntax {
+        &self.body
+    }
+}
+
+/// A brace-delimited sequence of stored fields and field-position scraps.
+///
+/// This node is intentionally not a [`DeclarationBlockSyntax`]. Struct fields
+/// occupy one ordered owner-qualified namespace, and a scrap reference in this
+/// body contributes more elements to that same sequence rather than creating
+/// declarations in a nested lexical scope.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StructBodySyntax {
+    span: Span,
+    left_brace: SyntaxToken,
+    elements: Vec<StructBodyElementSyntax>,
+    right_brace: SyntaxToken,
+}
+
+impl StructBodySyntax {
+    /// Returns the source extent from the opening through the closing brace.
+    ///
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the opening brace token.
+    ///
+    pub fn left_brace(&self) -> &SyntaxToken {
+        &self.left_brace
+    }
+
+    /// Returns direct body elements in source order.
+    ///
+    pub fn elements(&self) -> &[StructBodyElementSyntax] {
+        &self.elements
+    }
+
+    /// Returns the closing brace token.
+    ///
+    pub fn right_brace(&self) -> &SyntaxToken {
+        &self.right_brace
+    }
+}
+
+/// A sequence parsed under struct-body grammar without enclosing braces.
+///
+/// Literate scrap definitions use this shape because the reference site owns
+/// the surrounding struct body. The sequence may itself contain nested scrap
+/// references, which remain ordered alongside direct stored fields.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StructBodyElementSequenceSyntax {
+    span: Span,
+    elements: Vec<StructBodyElementSyntax>,
+}
+
+impl StructBodyElementSequenceSyntax {
+    /// Returns the complete source extent of this element sequence.
+    ///
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns stored fields and nested references in source order.
+    ///
+    pub fn elements(&self) -> &[StructBodyElementSyntax] {
+        &self.elements
+    }
+}
+
+/// One direct element of a struct body or struct-body scrap definition.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum StructBodyElementSyntax {
+    /// An explicitly typed immutable or mutable stored field.
+    ///
+    StoredField(Box<StoredFieldDeclarationSyntax>),
+    /// A literate scrap reference whose definitions contribute more elements.
+    ///
+    ScrapReference(ScrapReferenceSyntax),
+}
+
+impl StructBodyElementSyntax {
+    /// Returns the source span covered by this direct body element.
+    ///
+    pub fn span(&self) -> Span {
+        match self {
+            Self::StoredField(field) => field.span(),
+            Self::ScrapReference(reference) => reference.span(),
+        }
+    }
+}
+
+/// Source-exact mutability introducer for one stored field.
+///
+/// Stored fields use their own introducer type instead of the local-binding
+/// node because fields require an annotation, forbid an initializer, and do
+/// not introduce a sequential lexical binding.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum StoredFieldIntroducerSyntax {
+    /// The `let` introducer for an immutable stored field.
+    ///
+    Let(SyntaxToken),
+    /// The `var` introducer for a mutable stored field.
+    ///
+    Var(SyntaxToken),
+}
+
+impl StoredFieldIntroducerSyntax {
+    /// Returns the contextual token claimed by stored-field grammar.
+    ///
+    pub fn token(&self) -> &SyntaxToken {
+        match self {
+            Self::Let(token) | Self::Var(token) => token,
+        }
+    }
+
+    /// Returns the source extent of the introducer token.
+    ///
+    pub fn span(&self) -> Span {
+        self.token().span()
+    }
+}
+
+/// Concrete syntax for one explicitly typed stored field.
+///
+/// Semantic checking later decides whether the ordinary annotation expression
+/// denotes a data type. The CST records only the required spelling and its
+/// immutable-versus-mutable field distinction.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoredFieldDeclarationSyntax {
+    span: Span,
+    introducer: StoredFieldIntroducerSyntax,
+    name: SyntaxToken,
+    annotation: ColonAnnotationSyntax,
+    terminator: BodylessFormTerminatorSyntax,
+}
+
+impl StoredFieldDeclarationSyntax {
+    /// Returns the complete source extent of this stored-field declaration.
+    ///
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the source-exact field mutability and introducer token.
+    ///
+    pub fn introducer(&self) -> &StoredFieldIntroducerSyntax {
+        &self.introducer
+    }
+
+    /// Returns the stored field's owner-local source name.
+    ///
+    pub fn name(&self) -> &SyntaxToken {
+        &self.name
+    }
+
+    /// Returns the required ordinary-expression type annotation.
+    ///
+    pub fn annotation(&self) -> &ColonAnnotationSyntax {
+        &self.annotation
+    }
+
+    /// Returns the explicit or implicit field terminator.
+    ///
+    pub fn terminator(&self) -> &BodylessFormTerminatorSyntax {
+        &self.terminator
     }
 }
 
@@ -1240,6 +1454,75 @@ impl ParsedScrapDefinitionModule {
 
     /// Returns the definition body parsed as a module chunk.
     pub fn body(&self) -> &ModuleSyntax {
+        &self.body
+    }
+}
+
+/// Struct-body scrap definitions parsed through their resolved reference.
+///
+/// The reference remains a direct element of its owning struct body. Matching
+/// definitions are retained separately so later indexing can combine their
+/// fields in resolver order without erasing definition provenance.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParsedStructBodyScrapReference {
+    reference_code_block_index: usize,
+    reference: ScrapReferenceSyntax,
+    definition_bodies: Vec<ParsedStructBodyScrapDefinition>,
+}
+
+impl ParsedStructBodyScrapReference {
+    /// Returns the document-local code-block index containing the reference.
+    ///
+    pub fn reference_code_block_index(&self) -> usize {
+        self.reference_code_block_index
+    }
+
+    /// Returns the preserved struct-body reference syntax.
+    ///
+    pub fn reference(&self) -> &ScrapReferenceSyntax {
+        &self.reference
+    }
+
+    /// Returns matching definitions parsed under struct-body grammar.
+    ///
+    pub fn definition_bodies(&self) -> &[ParsedStructBodyScrapDefinition] {
+        &self.definition_bodies
+    }
+}
+
+/// One scrap definition body parsed as a struct-body element sequence.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParsedStructBodyScrapDefinition {
+    code_block_index: usize,
+    introduction_token_index: usize,
+    raw_name: String,
+    body: StructBodyElementSequenceSyntax,
+}
+
+impl ParsedStructBodyScrapDefinition {
+    /// Returns the document-local code-block index containing this definition.
+    ///
+    pub fn code_block_index(&self) -> usize {
+        self.code_block_index
+    }
+
+    /// Returns the token index of the scrap definition introduction.
+    ///
+    pub fn introduction_token_index(&self) -> usize {
+        self.introduction_token_index
+    }
+
+    /// Returns the exact scrap name text between `<<` and `>>`.
+    ///
+    pub fn raw_name(&self) -> &str {
+        &self.raw_name
+    }
+
+    /// Returns the definition parsed as ordered struct-body elements.
+    ///
+    pub fn body(&self) -> &StructBodyElementSequenceSyntax {
         &self.body
     }
 }
@@ -2576,6 +2859,23 @@ pub fn parse_statement_sequence(
     Parser::new(lexed_code_block, range).parse_statement_sequence()
 }
 
+/// Parses a struct-body element sequence without its owning declaration braces.
+///
+/// This entry point is intended for literate scrap definition bodies referenced
+/// from field position. Direct struct declarations use the same element parser
+/// internally, so the two source locations cannot drift into separate grammars.
+///
+pub fn parse_struct_body_element_sequence(
+    lexed_code_block: &LexedCodeBlock,
+    range: TokenRange,
+) -> Result<StructBodyElementSequenceSyntax, ParseError> {
+    if range.end() > lexed_code_block.tokens().len() {
+        return Err(range_out_of_bounds_error(lexed_code_block, range));
+    }
+
+    Parser::new(lexed_code_block, range).parse_struct_body_element_sequence()
+}
+
 /// Parses definition bodies resolved for one declaration-position scrap reference.
 ///
 /// The code-block indexes are local to the document represented by `graph` and
@@ -2639,6 +2939,74 @@ pub fn parse_resolved_declaration_scrap_reference(
         reference_code_block_index,
         reference: reference.clone(),
         definition_modules,
+    })
+}
+
+/// Parses definitions resolved for one struct-body scrap reference.
+///
+/// Every definition is parsed as an ordered field-position sequence rather
+/// than a module or statement body. Parse failures retain a secondary label on
+/// the reference that selected this grammar.
+///
+pub fn parse_resolved_struct_body_scrap_reference(
+    lexed_code_blocks: &[LexedCodeBlock],
+    graph: &ResolvedScrapGraph,
+    reference_code_block_index: usize,
+    reference: &ScrapReferenceSyntax,
+) -> Result<ParsedStructBodyScrapReference, ParseError> {
+    let resolved_reference = graph
+        .references()
+        .iter()
+        .find(|resolved_reference| {
+            resolved_reference.reference().code_block_index() == reference_code_block_index
+                && resolved_reference.reference().token_index() == reference.token().token_index()
+        })
+        .ok_or_else(|| {
+            resolved_struct_body_scrap_reference_not_found_error(
+                reference_code_block_index,
+                reference,
+            )
+        })?;
+    let mut definition_bodies = Vec::with_capacity(resolved_reference.definitions().len());
+
+    for definition in resolved_reference.definitions() {
+        let lexed_code_block = lexed_code_blocks
+            .get(definition.code_block_index())
+            .ok_or_else(|| {
+                resolved_scrap_definition_code_block_out_of_bounds_error(
+                    definition.code_block_index(),
+                    lexed_code_blocks.len(),
+                    definition.span(),
+                )
+            })?;
+        let body = parse_struct_body_element_sequence(lexed_code_block, definition.body())
+            .map_err(|source| {
+                source
+                    .with_secondary_label(Label::new(
+                        reference.span(),
+                        format!(
+                            "scrap reference `{}` is parsed as struct fields here",
+                            reference.raw_name()
+                        ),
+                    ))
+                    .with_note(format!(
+                        "while parsing definition of struct-body scrap `{}`",
+                        definition.raw_name()
+                    ))
+            })?;
+
+        definition_bodies.push(ParsedStructBodyScrapDefinition {
+            code_block_index: definition.code_block_index(),
+            introduction_token_index: definition.introduction_token_index(),
+            raw_name: definition.raw_name().to_owned(),
+            body,
+        });
+    }
+
+    Ok(ParsedStructBodyScrapReference {
+        reference_code_block_index,
+        reference: reference.clone(),
+        definition_bodies,
     })
 }
 
@@ -2726,6 +3094,7 @@ enum SyntaxConstruct {
     ImplementationDeclaration,
     PrecedenceGroupDeclaration,
     ReturnStatement,
+    StructDeclaration,
     WhileStatement,
 }
 
@@ -2837,7 +3206,8 @@ impl SyntaxConstruct {
             | SyntaxConstruct::FunctionDeclaration
             | SyntaxConstruct::InterfaceDeclaration
             | SyntaxConstruct::ImplementationDeclaration
-            | SyntaxConstruct::PrecedenceGroupDeclaration => SyntaxCategory::Declaration,
+            | SyntaxConstruct::PrecedenceGroupDeclaration
+            | SyntaxConstruct::StructDeclaration => SyntaxCategory::Declaration,
             SyntaxConstruct::BindingStatement
             | SyntaxConstruct::IfStatement
             | SyntaxConstruct::ReturnStatement
@@ -2862,6 +3232,7 @@ impl SyntaxRegistry {
         registry.register("interface", SyntaxConstruct::InterfaceDeclaration);
         registry.register("implement", SyntaxConstruct::ImplementationDeclaration);
         registry.register("precedence", SyntaxConstruct::PrecedenceGroupDeclaration);
+        registry.register("struct", SyntaxConstruct::StructDeclaration);
         registry.register("if", SyntaxConstruct::IfStatement);
         registry.register("let", SyntaxConstruct::BindingStatement);
         registry.register("var", SyntaxConstruct::BindingStatement);
@@ -2954,6 +3325,25 @@ impl<'code> Parser<'code> {
         })
     }
 
+    fn parse_struct_body_element_sequence(
+        mut self,
+    ) -> Result<StructBodyElementSequenceSyntax, ParseError> {
+        self.context_stack
+            .push("while parsing a struct-body scrap definition");
+
+        let mut elements = Vec::new();
+        while !self.is_at_end() {
+            elements.push(self.parse_struct_body_element()?);
+        }
+
+        self.context_stack.pop();
+
+        Ok(StructBodyElementSequenceSyntax {
+            span: range_span(self.lexed_code_block, self.range),
+            elements,
+        })
+    }
+
     fn parse_declaration(&mut self) -> Result<DeclarationSyntax, ParseError> {
         if self.current_token_kind() == Some(&TokenKind::ScrapReference) {
             return self
@@ -2996,6 +3386,10 @@ impl<'code> Parser<'code> {
                 .parse_precedence_group_declaration()
                 .map(Box::new)
                 .map(DeclarationSyntax::PrecedenceGroup),
+            SyntaxConstruct::StructDeclaration => self
+                .parse_struct_declaration()
+                .map(Box::new)
+                .map(DeclarationSyntax::Struct),
             SyntaxConstruct::BindingStatement
             | SyntaxConstruct::IfStatement
             | SyntaxConstruct::ReturnStatement
@@ -3260,6 +3654,149 @@ impl<'code> Parser<'code> {
         self.context_stack.pop();
 
         result
+    }
+
+    /// Parses the selected non-generic nominal struct declaration subset.
+    ///
+    /// Header diagnostics are issued before body parsing so reserved future
+    /// clauses cannot be mistaken for a missing brace. The dedicated body
+    /// parser then admits only stored fields and literate references that will
+    /// contribute more stored fields in resolver order.
+    ///
+    fn parse_struct_declaration(&mut self) -> Result<StructDeclarationSyntax, ParseError> {
+        self.context_stack
+            .push("while parsing a struct declaration");
+
+        let result = (|| {
+            let struct_token = self.expect_contextual_identifier("struct", "`struct`")?;
+            let name = self.expect_user_defined_name("struct name")?;
+
+            if self.current_token_starts_with_opening_angle() {
+                return Err(self.error_at_current(
+                    "generic struct declarations are not implemented yet",
+                    "this generic parameter clause is outside the initial struct subset",
+                ));
+            }
+            if self.current_token_kind() == Some(&TokenKind::Colon) {
+                return Err(self.error_at_current(
+                    "struct conformance lists are not implemented yet",
+                    "express conformance with a separate `implement` declaration",
+                ));
+            }
+
+            let body = self.parse_struct_body()?;
+            let span = span_between(struct_token.span(), body.span());
+
+            Ok(StructDeclarationSyntax {
+                span,
+                struct_token,
+                name,
+                body,
+            })
+        })();
+
+        self.context_stack.pop();
+        result
+    }
+
+    /// Parses one brace-delimited ordered stored-field sequence.
+    ///
+    fn parse_struct_body(&mut self) -> Result<StructBodySyntax, ParseError> {
+        let left_brace = self.expect_token_kind(TokenKind::LeftBrace, "`{` after struct name")?;
+        let mut elements = Vec::new();
+
+        while !self.is_at_end() && self.current_token_kind() != Some(&TokenKind::RightBrace) {
+            elements.push(self.parse_struct_body_element()?);
+        }
+
+        let right_brace =
+            self.expect_token_kind(TokenKind::RightBrace, "`}` after struct fields")?;
+        let span = span_between(left_brace.span(), right_brace.span());
+
+        Ok(StructBodySyntax {
+            span,
+            left_brace,
+            elements,
+            right_brace,
+        })
+    }
+
+    /// Parses one stored field or nested field-position scrap reference.
+    ///
+    fn parse_struct_body_element(&mut self) -> Result<StructBodyElementSyntax, ParseError> {
+        if self.current_token_kind() == Some(&TokenKind::ScrapReference) {
+            return self
+                .parse_scrap_reference()
+                .map(StructBodyElementSyntax::ScrapReference);
+        }
+        if matches!(self.current_token_text(), Some("let" | "var")) {
+            return self
+                .parse_stored_field_declaration()
+                .map(Box::new)
+                .map(StructBodyElementSyntax::StoredField);
+        }
+        if matches!(self.current_token_text(), Some("public" | "private"))
+            && (self.next_token_is_contextual_identifier("let")
+                || self.next_token_is_contextual_identifier("var"))
+        {
+            return Err(self.error_at_current(
+                "stored-field access modifiers are not implemented yet",
+                "field visibility follows the literate definition that contributes the field",
+            ));
+        }
+
+        Err(self.error_at_current(
+            "expected a stored field or struct-body scrap reference",
+            "associated declarations belong in an `implement` block",
+        ))
+    }
+
+    /// Parses one explicitly typed field with no default expression.
+    ///
+    fn parse_stored_field_declaration(
+        &mut self,
+    ) -> Result<StoredFieldDeclarationSyntax, ParseError> {
+        let introducer_token = self.expect_token_kind(TokenKind::Identifier, "field introducer")?;
+        let introducer = match introducer_token.text() {
+            "let" => StoredFieldIntroducerSyntax::Let(introducer_token),
+            "var" => StoredFieldIntroducerSyntax::Var(introducer_token),
+            _ => unreachable!("only selected field introducers reach field parsing"),
+        };
+        let name = self.expect_user_defined_name("stored-field name")?;
+        if self.current_token_kind() != Some(&TokenKind::Colon) {
+            return Err(self.error_at_current(
+                "expected `:` after stored-field name",
+                "every stored field requires an explicit type annotation",
+            ));
+        }
+        let colon = self.consume_current_token()?;
+        let expression = self.parse_expression()?;
+        let annotation = ColonAnnotationSyntax {
+            span: span_between(colon.span(), expression.span()),
+            colon,
+            expression,
+        };
+
+        if self.current_token_kind() == Some(&TokenKind::Equals) {
+            return Err(self.error_at_current(
+                "stored-field default values are not implemented yet",
+                "the initial struct subset initializes every field through its memberwise constructor",
+            ));
+        }
+
+        let terminator = self.parse_struct_field_terminator()?;
+        let end_span = terminator
+            .semicolon()
+            .map_or_else(|| annotation.span(), SyntaxToken::span);
+        let span = span_between(introducer.span(), end_span);
+
+        Ok(StoredFieldDeclarationSyntax {
+            span,
+            introducer,
+            name,
+            annotation,
+            terminator,
+        })
     }
 
     fn parse_function_declaration(&mut self) -> Result<FunctionDeclarationSyntax, ParseError> {
@@ -3812,7 +4349,8 @@ impl<'code> Parser<'code> {
                 | SyntaxConstruct::FunctionDeclaration
                 | SyntaxConstruct::InterfaceDeclaration
                 | SyntaxConstruct::ImplementationDeclaration
-                | SyntaxConstruct::PrecedenceGroupDeclaration => {
+                | SyntaxConstruct::PrecedenceGroupDeclaration
+                | SyntaxConstruct::StructDeclaration => {
                     unreachable!("declarations are not statements")
                 }
             };
@@ -5306,6 +5844,15 @@ impl<'code> Parser<'code> {
         )
     }
 
+    fn parse_struct_field_terminator(
+        &mut self,
+    ) -> Result<BodylessFormTerminatorSyntax, ParseError> {
+        self.parse_bodyless_form_terminator(
+            "expected stored-field terminator",
+            "expected `;`, a line break, or the struct body's closing brace",
+        )
+    }
+
     /// Parses the shared concrete terminator of one bodyless grammar form.
     ///
     /// Declarations, precedence clauses, and interface requirements expose the
@@ -5980,6 +6527,28 @@ fn resolved_declaration_scrap_reference_not_found_error(
     let diagnostic = Diagnostic::new(
         Severity::Error,
         "resolved scrap graph does not contain this declaration reference",
+        Label::new(
+            reference.span(),
+            format!(
+                "reference token {} in code block {} was not resolved",
+                reference.token().token_index(),
+                reference_code_block_index
+            ),
+        ),
+    );
+
+    ParseError {
+        diagnostic: Box::new(diagnostic),
+    }
+}
+
+fn resolved_struct_body_scrap_reference_not_found_error(
+    reference_code_block_index: usize,
+    reference: &ScrapReferenceSyntax,
+) -> ParseError {
+    let diagnostic = Diagnostic::new(
+        Severity::Error,
+        "resolved scrap graph does not contain this struct-body reference",
         Label::new(
             reference.span(),
             format!(

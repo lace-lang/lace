@@ -136,10 +136,11 @@ fn contextual_return_wins_before_identifier_expression_statements() {
 
 #[test]
 fn declaration_context_introducers_remain_identifier_calls_in_statements() {
-    let module =
-        parse_module("func contextual_calls() { func();\nalias();\ninterface();\nimplement()\n}\n");
+    let module = parse_module(
+        "func contextual_calls() { func();\nalias();\ninterface();\nimplement();\nstruct()\n}\n",
+    );
     let statements = only_function(&module).body().statements();
-    let expected_callees = ["func", "alias", "interface", "implement"];
+    let expected_callees = ["func", "alias", "interface", "implement", "struct"];
 
     assert_eq!(statements.len(), expected_callees.len());
     for (statement, expected_callee) in statements.iter().zip(expected_callees) {

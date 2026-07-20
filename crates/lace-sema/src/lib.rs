@@ -3306,6 +3306,24 @@ impl<'syntax> SemanticChecker<'syntax> {
                         .expect("metadata shells are indexed before sealing")
                         .index_precedence_group(context.metadata_provider, precedence);
                 }
+                DeclarationSyntax::Struct(structure) => {
+                    // Struct syntax and field-position literate parsing land
+                    // before the nominal semantic identities they require.
+                    // Rejecting the declaration here prevents successful HIR
+                    // from silently dropping a source declaration during that
+                    // deliberately short staging interval.
+                    //
+                    if self.claimed_declaration_spans.insert(structure.span()) {
+                        self.emit_diagnostic(Diagnostic::new(
+                            Severity::Error,
+                            "struct declarations are not checked yet",
+                            Label::new(
+                                structure.struct_token().span(),
+                                "syntax and literate fields are available, but nominal struct semantics are the next compiler increment",
+                            ),
+                        ));
+                    }
+                }
                 DeclarationSyntax::ScrapReference(reference) => {
                     self.index_declaration_scrap_reference(context, reference);
                 }
@@ -10380,7 +10398,8 @@ mod tests {
                 DeclarationSyntax::Interface(_)
                 | DeclarationSyntax::Implementation(_)
                 | DeclarationSyntax::Operator(_)
-                | DeclarationSyntax::PrecedenceGroup(_) => {}
+                | DeclarationSyntax::PrecedenceGroup(_)
+                | DeclarationSyntax::Struct(_) => {}
                 DeclarationSyntax::ScrapReference(reference) => {
                     let parsed_reference = lace_syntax::parse_resolved_declaration_scrap_reference(
                         &lexed_code_blocks,

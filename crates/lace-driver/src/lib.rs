@@ -29,7 +29,8 @@ use lace_sema::{
 use lace_source::{BytePosition, SourceID, SourceManager, Span};
 use lace_syntax::{
     DeclarationSyntax, ModuleSyntax, ParseError, ParsedDeclarationScrapReference,
-    ParsedStatementScrapReference, StatementSyntax,
+    ParsedStatementScrapReference, ParsedStructBodyScrapReference, StatementSyntax,
+    StructBodyElementSyntax,
 };
 
 /// Compiler output stage requested by `lace compile`.
@@ -62,6 +63,7 @@ pub struct CompileResult {
     resolved_scrap_graphs: Vec<ResolvedScrapGraph>,
     parsed_module_chunks: Vec<ParsedModuleChunk>,
     parsed_declaration_scrap_references: Vec<ParsedInputDeclarationScrapReferences>,
+    parsed_struct_body_scrap_references: Vec<ParsedInputStructBodyScrapReferences>,
     parsed_statement_scrap_references: Vec<ParsedInputStatementScrapReferences>,
     checked_programs: Vec<CheckedProgram>,
     lowered_programs: Option<Vec<GenericLIRProgram>>,
@@ -117,6 +119,12 @@ impl CompileResult {
     /// Returns declaration-position scrap definitions parsed for each compile input.
     pub fn parsed_declaration_scrap_references(&self) -> &[ParsedInputDeclarationScrapReferences] {
         &self.parsed_declaration_scrap_references
+    }
+
+    /// Returns struct-body scrap definitions parsed for each compile input.
+    ///
+    pub fn parsed_struct_body_scrap_references(&self) -> &[ParsedInputStructBodyScrapReferences] {
+        &self.parsed_struct_body_scrap_references
     }
 
     /// Returns statement-position scrap definitions parsed for each compile input.
@@ -356,7 +364,33 @@ impl ParsedInputDeclarationScrapReferences {
     }
 }
 
+/// Struct-body scrap references parsed for one explicit compile input.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParsedInputStructBodyScrapReferences {
+    input_index: usize,
+    references: Vec<ParsedStructBodyScrapReference>,
+}
+
+impl ParsedInputStructBodyScrapReferences {
+    /// Returns the zero-based compile input index.
+    ///
+    pub fn input_index(&self) -> usize {
+        self.input_index
+    }
+
+    /// Returns parsed struct-body scrap references in depth-first traversal order.
+    ///
+    /// Code-block indexes inside these references are local to this compile
+    /// input, matching the corresponding resolved scrap graph.
+    ///
+    pub fn references(&self) -> &[ParsedStructBodyScrapReference] {
+        &self.references
+    }
+}
+
 /// Statement-position scrap references parsed for one explicit compile input.
+///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ParsedInputStatementScrapReferences {
     input_index: usize,
@@ -1244,6 +1278,7 @@ fn compile_validated_source_files(
         resolved_scrap_graphs,
         parsed_module_chunks,
         parsed_declaration_scrap_references: parsed_scrap_references.declarations,
+        parsed_struct_body_scrap_references: parsed_scrap_references.struct_bodies,
         parsed_statement_scrap_references: parsed_scrap_references.statements,
         checked_programs,
         lowered_programs,
@@ -1545,12 +1580,14 @@ fn parse_module_chunks(
 
 struct ParsedScrapReferenceGroups {
     declarations: Vec<ParsedInputDeclarationScrapReferences>,
+    struct_bodies: Vec<ParsedInputStructBodyScrapReferences>,
     statements: Vec<ParsedInputStatementScrapReferences>,
 }
 
 #[derive(Default)]
 struct ParsedInputScrapReferences {
     declarations: Vec<ParsedDeclarationScrapReference>,
+    struct_bodies: Vec<ParsedStructBodyScrapReference>,
     statements: Vec<ParsedStatementScrapReference>,
 }
 
@@ -1564,6 +1601,7 @@ fn parse_scrap_references(
     debug_assert_eq!(inputs.len(), resolved_scrap_graphs.len());
 
     let mut declarations = Vec::with_capacity(inputs.len());
+    let mut struct_bodies = Vec::with_capacity(inputs.len());
     let mut statements = Vec::with_capacity(inputs.len());
     let mut code_block_start = 0usize;
 
@@ -1592,6 +1630,10 @@ fn parse_scrap_references(
             input_index,
             references: parsed_input.declarations,
         });
+        struct_bodies.push(ParsedInputStructBodyScrapReferences {
+            input_index,
+            references: parsed_input.struct_bodies,
+        });
         statements.push(ParsedInputStatementScrapReferences {
             input_index,
             references: parsed_input.statements,
@@ -1603,6 +1645,7 @@ fn parse_scrap_references(
 
     Ok(ParsedScrapReferenceGroups {
         declarations,
+        struct_bodies,
         statements,
     })
 }
@@ -1650,6 +1693,14 @@ fn collect_scrap_references_in_declarations(
             DeclarationSyntax::Interface(_)
             | DeclarationSyntax::Operator(_)
             | DeclarationSyntax::PrecedenceGroup(_) => {}
+            DeclarationSyntax::Struct(structure) => collect_scrap_references_in_struct_body(
+                source_manager,
+                lexed_code_blocks,
+                resolved_scrap_graph,
+                local_code_block_index,
+                structure.body().elements(),
+                parsed_input,
+            )?,
             DeclarationSyntax::Implementation(implementation) => {
                 collect_scrap_references_in_declarations(
                     source_manager,
@@ -1679,6 +1730,52 @@ fn collect_scrap_references_in_declarations(
                         resolved_scrap_graph,
                         definition.code_block_index(),
                         definition.body(),
+                        parsed_input,
+                    )?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Collects field-position literate references in effective source order.
+///
+/// A matching definition remains part of the owning struct's ordered field
+/// sequence, so nested references are walked with the definition's code-block
+/// identity and the same struct-body parser instead of module grammar.
+///
+fn collect_scrap_references_in_struct_body(
+    source_manager: &SourceManager,
+    lexed_code_blocks: &[LexedCodeBlock],
+    resolved_scrap_graph: &ResolvedScrapGraph,
+    local_code_block_index: usize,
+    elements: &[StructBodyElementSyntax],
+    parsed_input: &mut ParsedInputScrapReferences,
+) -> Result<(), CompileError> {
+    for element in elements {
+        match element {
+            StructBodyElementSyntax::StoredField(_) => {}
+            StructBodyElementSyntax::ScrapReference(reference) => {
+                let parsed_reference = parse_struct_body_scrap_reference(
+                    source_manager,
+                    lexed_code_blocks,
+                    resolved_scrap_graph,
+                    local_code_block_index,
+                    reference,
+                )?;
+                let nested_bodies = parsed_reference.definition_bodies().to_vec();
+
+                parsed_input.struct_bodies.push(parsed_reference);
+
+                for definition in nested_bodies {
+                    collect_scrap_references_in_struct_body(
+                        source_manager,
+                        lexed_code_blocks,
+                        resolved_scrap_graph,
+                        definition.code_block_index(),
+                        definition.body().elements(),
                         parsed_input,
                     )?;
                 }
@@ -1832,6 +1929,32 @@ fn parse_statement_scrap_reference(
     })
 }
 
+fn parse_struct_body_scrap_reference(
+    source_manager: &SourceManager,
+    lexed_code_blocks: &[LexedCodeBlock],
+    resolved_scrap_graph: &ResolvedScrapGraph,
+    local_code_block_index: usize,
+    reference: &lace_syntax::ScrapReferenceSyntax,
+) -> Result<ParsedStructBodyScrapReference, CompileError> {
+    lace_syntax::parse_resolved_struct_body_scrap_reference(
+        lexed_code_blocks,
+        resolved_scrap_graph,
+        local_code_block_index,
+        reference,
+    )
+    .map_err(|source| {
+        let source_name = source_name(
+            source_manager,
+            source.diagnostic().primary().span().source_id(),
+        );
+
+        CompileError::ParseSource {
+            source_name,
+            source,
+        }
+    })
+}
+
 fn check_parsed_modules(
     source_manager: &SourceManager,
     embedded_prelude: &EmbeddedPrelude,
@@ -1844,6 +1967,16 @@ fn check_parsed_modules(
         parsed_scrap_references.declarations.len(),
         "parsed declaration scrap groups should match inputs"
     );
+    debug_assert_eq!(
+        inputs.len(),
+        parsed_scrap_references.struct_bodies.len(),
+        "parsed struct-body scrap groups should match inputs"
+    );
+    // Struct-body definitions are parse-owned until nominal struct identities
+    // exist. The semantic indexer rejects the owning declaration explicitly;
+    // keeping this inventory at the driver boundary still guarantees every
+    // nested definition was resolved and parsed before that capability gate.
+    //
     debug_assert_eq!(
         inputs.len(),
         parsed_scrap_references.statements.len(),
@@ -2401,6 +2534,7 @@ mod tests {
         assert_eq!(compiled.resolved_scrap_graphs().len(), 2);
         assert_eq!(compiled.parsed_module_chunks().len(), 2);
         assert_eq!(compiled.parsed_declaration_scrap_references().len(), 2);
+        assert_eq!(compiled.parsed_struct_body_scrap_references().len(), 2);
         assert_eq!(compiled.parsed_statement_scrap_references().len(), 2);
         assert_eq!(compiled.checked_programs().len(), 2);
         assert_eq!(compiled.checked_programs()[0].modules().len(), 1);
@@ -2455,6 +2589,13 @@ mod tests {
             .references()
             .is_empty());
         assert_eq!(
+            compiled.parsed_struct_body_scrap_references()[0].input_index(),
+            0
+        );
+        assert!(compiled.parsed_struct_body_scrap_references()[0]
+            .references()
+            .is_empty());
+        assert_eq!(
             compiled.parsed_statement_scrap_references()[1].input_index(),
             1
         );
@@ -2466,6 +2607,13 @@ mod tests {
             .references()
             .is_empty());
         assert!(compiled.parsed_statement_scrap_references()[1]
+            .references()
+            .is_empty());
+        assert_eq!(
+            compiled.parsed_struct_body_scrap_references()[1].input_index(),
+            1
+        );
+        assert!(compiled.parsed_struct_body_scrap_references()[1]
             .references()
             .is_empty());
         assert_eq!(
@@ -3743,6 +3891,77 @@ mod tests {
             source.diagnostic().primary().message(),
             "expected `;`, a line break, a closing delimiter, or end of input"
         );
+    }
+
+    #[test]
+    fn compile_hir_parses_nested_struct_body_scraps_before_the_semantic_capability_gate() {
+        let path = temporary_path("lace");
+        fs::write(
+            &path,
+            "struct Point {\n\
+                 <<coordinates>>\n\
+             }\n\
+             <<coordinates>>=\n\
+                 let x: Int32\n\
+                 <<vertical coordinate>>\n\
+             <<vertical coordinate>>=\n\
+                 var y: Int32\n",
+        )
+        .unwrap();
+
+        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
+
+        fs::remove_file(&path).unwrap();
+
+        let CompileError::CheckSource { source, .. } = error.error() else {
+            panic!("valid nested field scraps should reach semantic analysis");
+        };
+        assert_eq!(source.diagnostics().len(), 1);
+        assert_eq!(
+            source.diagnostics()[0].message(),
+            "struct declarations are not checked yet"
+        );
+        assert_eq!(
+            source.diagnostics()[0].primary().message(),
+            "syntax and literate fields are available, but nominal struct semantics are the next compiler increment"
+        );
+    }
+
+    #[test]
+    fn compile_hir_reports_malformed_nested_struct_body_scraps_before_semantic_analysis() {
+        let path = temporary_path("lace");
+        fs::write(
+            &path,
+            "struct Point {\n\
+                 <<coordinates>>\n\
+             }\n\
+             <<coordinates>>=\n\
+                 <<invalid field>>\n\
+             <<invalid field>>=\n\
+                 func nested() {}\n",
+        )
+        .unwrap();
+
+        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
+
+        fs::remove_file(&path).unwrap();
+
+        let CompileError::ParseSource { source, .. } = error.error() else {
+            panic!("a malformed nested field scrap should fail during parsing");
+        };
+        assert_eq!(
+            source.diagnostic().message(),
+            "expected a stored field or struct-body scrap reference"
+        );
+        assert_eq!(
+            source.diagnostic().primary().message(),
+            "associated declarations belong in an `implement` block"
+        );
+        assert!(source
+            .diagnostic()
+            .notes()
+            .iter()
+            .any(|note| note.message().contains("struct-body scrap `invalid field`")));
     }
 
     #[test]
