@@ -643,6 +643,9 @@ pub(crate) enum CheckedTypeNormalizationError {
         normal: CompileTimeNormalForm,
         source: TypeProjectionError,
     },
+    /// Rebuilding normalized structural type data violated its owner boundary.
+    ///
+    TypeConstruction { source: TypeStoreError },
     /// The normal form may denote a type, but the current type store cannot
     /// project this structural compile-time form into a checked type term.
     UnsupportedNormalForm { normal: CompileTimeNormalForm },
@@ -653,6 +656,7 @@ impl fmt::Display for CheckedTypeNormalizationError {
         match self {
             Self::Normalization(source) => source.fmt(formatter),
             Self::TypeProjection { source, .. } => source.fmt(formatter),
+            Self::TypeConstruction { source } => source.fmt(formatter),
             Self::UnsupportedNormalForm { .. } => formatter.write_str(
                 "normalized compile-time structure cannot yet be represented as a checked type",
             ),
@@ -665,6 +669,7 @@ impl Error for CheckedTypeNormalizationError {
         match self {
             Self::Normalization(source) => Some(source),
             Self::TypeProjection { source, .. } => Some(source),
+            Self::TypeConstruction { source } => Some(source),
             Self::UnsupportedNormalForm { .. } => None,
         }
     }
@@ -764,17 +769,42 @@ impl<'a> CompileTimeNormalizer<'a> {
 
     /// Instantiates a checked type under one normalization environment.
     ///
-    /// Concrete type values and rigid type parameters already have canonical
-    /// representatives in [`TypeStore`] and can therefore cross back from
-    /// normal-form knowledge to [`CheckedTypeTerm`]. Poison preserves the
-    /// program's ordinary error type. Compound neutral structure remains a
-    /// deliberate capability boundary until type identity can represent such
-    /// applications without discarding their semantic arguments.
+    /// Function types are canonical concrete values at their outer edge, but
+    /// their descriptor can contain rigid children. They are recursively
+    /// instantiated and re-interned before the atomic normalization path so a
+    /// substitution cannot leave stale binders hidden behind a concrete
+    /// `TypeID`. Poison preserves the program's ordinary error type. Other
+    /// compound neutral structure remains a deliberate capability boundary
+    /// until type identity can represent it without discarding arguments.
+    ///
     pub(crate) fn normalize_checked_type(
         &self,
         checked_type: CheckedTypeTerm,
         environment: &NormalizationEnvironment,
     ) -> Result<CheckedTypeTerm, CheckedTypeNormalizationError> {
+        if let Some(function_type) = self.types.function_type_data(checked_type) {
+            let parameters = function_type
+                .parameters()
+                .iter()
+                .map(|parameter| {
+                    self.normalize_checked_type(parameter.checked_type(), environment)
+                        .map(|checked_type| {
+                            crate::CallableParameterSignature::new(
+                                parameter.external_label().map(str::to_owned),
+                                checked_type,
+                            )
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let result_type =
+                self.normalize_checked_type(function_type.result_type(), environment)?;
+
+            return self
+                .types
+                .intern_function_type(parameters, result_type)
+                .map_err(|source| CheckedTypeNormalizationError::TypeConstruction { source });
+        }
+
         let normal = self
             .normalize(checked_type.as_compile_time_term(), environment)
             .map_err(CheckedTypeNormalizationError::Normalization)?;

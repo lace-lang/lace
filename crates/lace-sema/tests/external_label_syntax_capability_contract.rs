@@ -1,8 +1,9 @@
-//! Semantic guardrails for syntax accepted ahead of external-label matching.
+//! Semantic guardrails for source forms that remain beyond runtime checking.
 //!
-//! Callable signatures now retain declaration labels, while call matching and
-//! function-type identity remain absent. Checking rejects those unsupported
-//! forms at explicit boundaries rather than publishing erased meaning.
+//! Callable signatures retain declaration labels and function-type expressions
+//! form semantic types in type positions. Call matching and runtime evaluation
+//! of a function-type expression remain separate capabilities. Checking rejects
+//! those operations explicitly rather than publishing erased meaning.
 //!
 
 use lace_literate::TokenRange;
@@ -50,20 +51,17 @@ fn overloaded_and_generic_calls_share_the_labeled_contract_boundary() {
 }
 
 #[test]
-fn function_types_stop_at_the_semantic_type_boundary() {
-    assert_single_capability_diagnostic(
-        "func apply(callback: Func (in: Int32) -> Unit) {}\n",
-        "function types are not checked yet",
-        "the parser preserves this function type, but semantic type identity is not available yet",
-    );
-}
+fn function_type_expressions_stop_at_the_runtime_value_boundary() {
+    let module = parse_module("func main() { Func (in: Int32) -> Unit; }\n");
+    let error = check_module(&module)
+        .expect_err("a function-type expression cannot produce a runtime value");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("the runtime-position boundary should emit one focused diagnostic");
+    };
 
-#[test]
-fn function_types_stop_at_the_semantic_value_boundary() {
-    assert_single_capability_diagnostic(
-        "func main() { Func (in: Int32) -> Unit; }\n",
-        "function-type values are not checked yet",
-        "the parser preserves this function type, but semantic type identity is not available yet",
+    assert_eq!(
+        diagnostic.message(),
+        "function-type expressions are only accepted in type positions"
     );
 }
 

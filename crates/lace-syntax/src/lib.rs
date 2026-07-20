@@ -4856,7 +4856,7 @@ impl<'code> Parser<'code> {
     ) -> Result<ExpressionSyntax, ParseError> {
         if self.current_tokens_begin_function_type() {
             return self
-                .parse_function_type_expression()
+                .parse_function_type_expression(boundary)
                 .map(Box::new)
                 .map(ExpressionSyntax::FunctionType);
         }
@@ -5087,6 +5087,7 @@ impl<'code> Parser<'code> {
     ///
     fn parse_function_type_expression(
         &mut self,
+        boundary: ExpressionBoundary,
     ) -> Result<FunctionTypeExpressionSyntax, ParseError> {
         debug_assert!(self.current_tokens_begin_function_type());
         let func_token = self.expect_contextual_identifier("Func", "`Func`")?;
@@ -5098,7 +5099,11 @@ impl<'code> Parser<'code> {
                 "this function type has no result type",
             ));
         }
-        let result_type = self.parse_expression()?;
+        // The result extends to the boundary selected for the enclosing
+        // expression. In particular, a function type used as a generic
+        // argument must leave that argument list's closing `>` unconsumed.
+        //
+        let result_type = self.parse_type_ascription(boundary)?;
         let span = span_between(func_token.span(), result_type.span());
 
         Ok(FunctionTypeExpressionSyntax {

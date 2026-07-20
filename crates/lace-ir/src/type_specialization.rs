@@ -958,6 +958,19 @@ impl LinkageEncoder<'_> {
                     arguments.iter().map(|argument| self.term(*argument)),
                 )],
             ),
+            CanonicalSpecializationTermKind::FunctionType {
+                parameters,
+                result_type,
+            } => {
+                let parameters = sequence(parameters.iter().map(|parameter| {
+                    let label = parameter.external_label().map_or_else(
+                        || "unlabeled".to_owned(),
+                        |label| fields("labeled", [identifier_bytes(label)]),
+                    );
+                    fields("parameter", [label, self.term(parameter.type_())])
+                }));
+                fields("function_type", [parameters, self.term(*result_type)])
+            }
             CanonicalSpecializationTermKind::Specialization {
                 declaration,
                 environment,

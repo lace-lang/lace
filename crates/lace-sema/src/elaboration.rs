@@ -373,10 +373,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                     inference_root,
                     Diagnostic::new(
                         Severity::Error,
-                        "function-type values are not checked yet",
+                        "function-type expressions are only accepted in type positions",
                         Label::new(
                             expression.span(),
-                            "the parser preserves this function type, but semantic type identity is not available yet",
+                            "this expression denotes a type, not a runtime function value",
                         ),
                     ),
                 );
@@ -1240,9 +1240,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                     "contextual empty-array elaboration is not implemented yet",
                 )
             }
-            PrecheckedExpression::Deferred(DeferredExpression::OverloadSet(overloads)) => (
-                format!("reference to `{}` is ambiguous", overloads.name()),
-                "this name denotes more than one declaration",
+            PrecheckedExpression::Deferred(DeferredExpression::OverloadSet(_)) => (
+                "function values are not implemented yet".to_owned(),
+                "this name denotes overloaded function declarations, but only direct calls can use it yet",
             ),
             PrecheckedExpression::Deferred(DeferredExpression::Call(_)) => {
                 unreachable!("deferred calls are resolved before coercion failure policy")
@@ -1321,10 +1321,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                     inference_root,
                     Diagnostic::new(
                         Severity::Error,
-                        format!("reference to `{}` is ambiguous", overloads.name()),
+                        "function values are not implemented yet",
                         Label::new(
                             overloads.span(),
-                            "this name denotes more than one declaration",
+                            "this name denotes overloaded function declarations, but only direct calls can use it yet",
                         ),
                     ),
                 );

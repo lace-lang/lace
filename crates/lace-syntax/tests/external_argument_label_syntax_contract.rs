@@ -234,6 +234,66 @@ fn empty_and_nested_function_types_keep_each_parameter_boundary() {
 }
 
 #[test]
+fn function_type_generic_arguments_leave_the_outer_closing_angle_unconsumed() {
+    let module = parse_module(
+        "func select<T: Type>() -> Unit {}\n\
+         func main() { select<Func (in: Int32) -> Unit>() }\n",
+    );
+    let [_, DeclarationSyntax::Function(main)] = module.declarations() else {
+        panic!("the module should retain the generic declaration and main");
+    };
+    let [StatementSyntax::Expression(statement)] = main.body().statements() else {
+        panic!("main should retain one generic call");
+    };
+    let ExpressionSyntax::Call(call) = statement.expression() else {
+        panic!("the statement should retain its outer call");
+    };
+    let ExpressionSyntax::GenericApplication(application) = call.callee() else {
+        panic!("the call callee should retain explicit generic arguments");
+    };
+    let [ExpressionSyntax::FunctionType(function_type)] = application.arguments() else {
+        panic!("the specialization should retain one function-type argument");
+    };
+
+    assert_identifier(function_type.result_type(), "Unit");
+    assert_eq!(application.right_angle().text(), ">");
+    assert!(call.arguments().is_empty());
+}
+
+#[test]
+fn nested_result_application_and_outer_argument_split_adjacent_closers() {
+    let module = parse_module(
+        "func select<T: Type>() -> Unit {}\n\
+         func main() { select<Func () -> Inner<Int32>>() }\n",
+    );
+    let [_, DeclarationSyntax::Function(main)] = module.declarations() else {
+        panic!("the module should retain the generic declaration and main");
+    };
+    let [StatementSyntax::Expression(statement)] = main.body().statements() else {
+        panic!("main should retain one generic call");
+    };
+    let ExpressionSyntax::Call(call) = statement.expression() else {
+        panic!("the statement should retain its outer call");
+    };
+    let ExpressionSyntax::GenericApplication(outer) = call.callee() else {
+        panic!("the call should retain its explicit generic argument");
+    };
+    let [ExpressionSyntax::FunctionType(function_type)] = outer.arguments() else {
+        panic!("the outer application should retain one function-type argument");
+    };
+    let ExpressionSyntax::GenericApplication(result) = function_type.result_type() else {
+        panic!("the function result should retain Inner<Int32>");
+    };
+
+    assert_eq!(result.right_angle().text(), ">");
+    assert_eq!(outer.right_angle().text(), ">");
+    assert_eq!(
+        result.right_angle().span().end(),
+        outer.right_angle().span().start()
+    );
+}
+
+#[test]
 fn trivia_distinguishes_function_types_from_calls_through_a_value_named_func() {
     let module = parse_module(
         "alias FunctionType = Func (Int32) -> Unit\n\

@@ -1177,7 +1177,12 @@ fn poisoned_unknown_and_mismatched_store_inputs_are_rejected_atomically() {
 
     let semantic_database = SemanticDatabase::new();
     let terms = CompileTimeTermStore::new();
-    let mismatched_normalizer = std::panic::catch_unwind(|| {
+    // TypeStore contains a cache-only RefCell for canonical structural types.
+    // The constructor panics before mutating that cache, so asserting unwind
+    // safety here preserves the ownership-boundary test without claiming that
+    // arbitrary semantic mutation may be resumed after a panic.
+    //
+    let mismatched_normalizer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         CompileTimeNormalizer::new(
             &local.types,
             &local.declarations,
@@ -1185,7 +1190,7 @@ fn poisoned_unknown_and_mismatched_store_inputs_are_rejected_atomically() {
             &semantic_database,
             &terms,
         )
-    });
+    }));
     assert!(mismatched_normalizer.is_err());
     assert_eq!(local.protocol_counts(), unchanged_counts);
 

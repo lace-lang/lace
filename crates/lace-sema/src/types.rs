@@ -4,8 +4,8 @@
 //! created it. [`TypeStore`] supplies that owner boundary and gives canonical
 //! meaning to each [`TypeID`](crate::TypeID). Builtin types and universes use
 //! structural addresses because their identity is already determined by a
-//! small value. Interned indexes give symbolic generic-parameter types a
-//! canonical identity and leave room for later composite types.
+//! small value. Interned indexes give symbolic generic-parameter types and
+//! recursively structural function types canonical identities.
 //!
 //! This module deliberately separates three questions that superficially look
 //! similar. A checked type term *denotes* a type. Projecting the most specific
@@ -13,7 +13,9 @@
 //! asks whether the values classified by one type are included in another.
 //! In particular, `Type` denotes a type, has `Universe(2)` as its own type, and
 //! is a proper true subtype of `Universe(1)`.
+//!
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
@@ -22,7 +24,9 @@ use lace_diagnostics::{DiagnosticDisplay, DiagnosticFormatter};
 
 use crate::compile_time::{CheckedTypeTerm, CompileTimeTerm, ConcreteValue};
 use crate::declarations::DeclRef;
-use crate::identity::{ProtocolPropositionID, SemanticProgramID, TypeAddress, TypeID};
+use crate::identity::{
+    FunctionTypeID, ProtocolPropositionID, SemanticProgramID, TypeAddress, TypeID,
+};
 
 /// One compiler-known type in the bootstrap declaration graph.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -91,6 +95,13 @@ pub enum TypeData {
     Universe(UniverseLevel),
     /// The type inhabited by witnesses of one specialized protocol.
     ProtocolProposition(ProtocolPropositionID),
+    /// One structurally interned function type.
+    ///
+    /// The compact handle keeps [`TypeData`] copyable. Its referenced
+    /// [`FunctionTypeData`] belongs to the same program and carries the
+    /// recursive parameter and result structure.
+    ///
+    Function(FunctionTypeID),
     /// The type denoted by a rigid generic parameter.
     ///
     /// This case exists only after checking has proven that the parameter's
@@ -98,6 +109,86 @@ pub enum TypeData {
     /// representable as [`CompileTimeTerm::RigidParameter`] without receiving
     /// a semantic type identity.
     RigidParameterType(DeclRef),
+}
+
+/// One canonical parameter slot shared by callable and function-type identity.
+///
+/// External labels participate in identity; internal names and source spans do
+/// not. Declaration specialization and function-type normalization therefore
+/// copy `external_label` exactly and substitute only `checked_type`.
+///
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct CallableParameterSignature {
+    external_label: Option<String>,
+    checked_type: CheckedTypeTerm,
+}
+
+impl CallableParameterSignature {
+    /// Builds one canonical parameter from its identity-bearing components.
+    ///
+    pub(crate) fn new(external_label: Option<String>, checked_type: CheckedTypeTerm) -> Self {
+        Self {
+            external_label,
+            checked_type,
+        }
+    }
+
+    /// Builds an unlabeled parameter for a compiler-provided callable.
+    ///
+    pub(crate) fn unlabeled(checked_type: CheckedTypeTerm) -> Self {
+        Self::new(None, checked_type)
+    }
+
+    /// Returns the external label spelling that a call must match.
+    ///
+    pub fn external_label(&self) -> Option<&str> {
+        self.external_label.as_deref()
+    }
+
+    /// Returns the canonical checked parameter type.
+    ///
+    pub fn checked_type(&self) -> CheckedTypeTerm {
+        self.checked_type
+    }
+}
+
+/// Identity-bearing structure of one canonical function type.
+///
+/// Parameter order, optional external labels, parameter types, and the result
+/// type all participate in structural identity. Internal binding names and
+/// source locations belong to declarations rather than function types and are
+/// therefore absent. The contained checked types may themselves denote
+/// function types, which makes this descriptor the recursive semantic form for
+/// `Func (...) -> Result`.
+///
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct FunctionTypeData {
+    parameters: Box<[CallableParameterSignature]>,
+    result_type: CheckedTypeTerm,
+}
+
+impl FunctionTypeData {
+    fn new(
+        parameters: impl Into<Box<[CallableParameterSignature]>>,
+        result_type: CheckedTypeTerm,
+    ) -> Self {
+        Self {
+            parameters: parameters.into(),
+            result_type,
+        }
+    }
+
+    /// Returns the ordered, label-bearing parameter types.
+    ///
+    pub fn parameters(&self) -> &[CallableParameterSignature] {
+        &self.parameters
+    }
+
+    /// Returns the function's result type.
+    ///
+    pub fn result_type(&self) -> CheckedTypeTerm {
+        self.result_type
+    }
 }
 
 /// Reports a type handle presented to a store with a different owner.
@@ -259,20 +350,41 @@ pub enum TrueSubtypeRelation {
 }
 
 /// Canonical type knowledge owned by one checked semantic program.
+///
+/// Most construction happens while the semantic checker exclusively owns the
+/// store. Function-type normalization is the exception: it may discover a
+/// specialized structural type through a shared [`TypeStore`] reference.
+/// `TypeInterner` therefore uses interior mutability for canonicalization
+/// caches only. This does not mutate source declarations or publish semantic
+/// facts, and every inserted entry is fully immutable once constructed.
+///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TypeStore {
     program: SemanticProgramID,
-    interned: Vec<TypeData>,
-    interned_addresses: HashMap<TypeData, usize>,
+    interner: RefCell<TypeInterner>,
     rigid_parameter_names: HashMap<DeclRef, String>,
+}
+
+/// Mutually indexed storage for canonical type identities and descriptors.
+///
+/// Function descriptors have a dedicated arena so [`TypeData`] stays small
+/// and copyable. The outer type interner still supplies the unique `TypeID` for
+/// each descriptor handle; the two maps make repeated construction idempotent
+/// at both layers.
+///
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct TypeInterner {
+    data: Vec<TypeData>,
+    addresses: HashMap<TypeData, usize>,
+    function_types: Vec<FunctionTypeData>,
+    function_type_addresses: HashMap<FunctionTypeData, FunctionTypeID>,
 }
 
 impl TypeStore {
     pub(crate) fn new(program: SemanticProgramID) -> Self {
         Self {
             program,
-            interned: Vec::new(),
-            interned_addresses: HashMap::new(),
+            interner: RefCell::new(TypeInterner::default()),
             rigid_parameter_names: HashMap::new(),
         }
     }
@@ -391,8 +503,95 @@ impl TypeStore {
             TypeAddress::Error => Some(TypeData::Error),
             TypeAddress::Builtin(builtin) => Some(TypeData::Builtin(builtin)),
             TypeAddress::Universe(level) => Some(TypeData::Universe(level)),
-            TypeAddress::Interned(index) => self.interned.get(index).copied(),
+            TypeAddress::Interned(index) => self.interner.borrow().data.get(index).copied(),
         }
+    }
+
+    /// Canonicalizes one function type from its complete identity.
+    ///
+    /// Every contained type must belong to this store. Poisoned children
+    /// collapse to the store's ordinary error type instead of creating a
+    /// composite identity that would preserve already-invalid structure.
+    /// Repeating the same ordered labels and checked types returns the same
+    /// `TypeID`, including when the request arises during normalization.
+    ///
+    pub(crate) fn intern_function_type(
+        &self,
+        parameters: impl Into<Box<[CallableParameterSignature]>>,
+        result_type: CheckedTypeTerm,
+    ) -> Result<CheckedTypeTerm, TypeStoreError> {
+        let data = FunctionTypeData::new(parameters, result_type);
+        for parameter in data.parameters() {
+            self.validate_checked_type(parameter.checked_type())?;
+        }
+        self.validate_checked_type(data.result_type())?;
+
+        if data
+            .parameters()
+            .iter()
+            .any(|parameter| self.is_error(parameter.checked_type()))
+            || self.is_error(data.result_type())
+        {
+            return Ok(self.error());
+        }
+
+        let function_type = {
+            let mut interner = self.interner.borrow_mut();
+            if let Some(function_type) = interner.function_type_addresses.get(&data) {
+                *function_type
+            } else {
+                let function_type =
+                    FunctionTypeID::new(self.program, interner.function_types.len());
+                interner.function_types.push(data.clone());
+                interner.function_type_addresses.insert(data, function_type);
+                function_type
+            }
+        };
+        let type_id = self.intern(TypeData::Function(function_type));
+
+        Ok(self.checked_type(type_id))
+    }
+
+    /// Returns an owned snapshot of one canonical function-type descriptor.
+    ///
+    /// `None` means the checked term is foreign, poisoned, or denotes another
+    /// kind of type. Returning a snapshot prevents the interner's cache-only
+    /// interior mutability from exposing unstable borrows to semantic clients.
+    ///
+    pub fn function_type_data(&self, type_term: CheckedTypeTerm) -> Option<FunctionTypeData> {
+        if type_term.contains_error() {
+            return None;
+        }
+        let TypeData::Function(function_type) = self.data(type_term.type_id())? else {
+            return None;
+        };
+
+        self.function_type(function_type)
+    }
+
+    /// Resolves an owner-qualified descriptor handle to canonical structure.
+    ///
+    /// This lower-level accessor supports representations that have already
+    /// inspected [`TypeData`] and therefore hold the descriptor handle rather
+    /// than a complete checked type term. Foreign or unknown handles return
+    /// `None`; callers never receive an arena index they could reinterpret.
+    ///
+    pub fn function_type(&self, function_type: FunctionTypeID) -> Option<FunctionTypeData> {
+        if !function_type.belongs_to(self.program) {
+            return None;
+        }
+
+        self.interner
+            .borrow()
+            .function_types
+            .get(function_type.index())
+            .cloned()
+    }
+
+    /// Returns whether a checked term denotes a canonical function type.
+    ///
+    pub fn is_function_type(&self, type_term: CheckedTypeTerm) -> bool {
+        self.function_type_data(type_term).is_some()
     }
 
     /// Returns whether a checked term denotes this compiler-known type.
@@ -410,9 +609,12 @@ impl TypeStore {
     ///
     /// Data-ness is a property of the denoted type, not of place access. The
     /// bootstrap scalar types and a rigid parameter proven to denote a type
-    /// are data types. Classifiers, universes, and protocol propositions
-    /// instead describe compile-time or evidence terms and cannot become a
-    /// local's stored type merely by appearing in a binding initializer.
+    /// are data types. Function values do not enter this storage-capable set
+    /// until the prototype has a first-class representation. Classifiers,
+    /// universes, and protocol propositions instead describe compile-time or
+    /// evidence terms and cannot become a local's stored type merely by
+    /// appearing in a binding initializer.
+    ///
     pub fn is_data_type(&self, type_term: CheckedTypeTerm) -> bool {
         if type_term.contains_error() {
             return false;
@@ -463,6 +665,7 @@ impl TypeStore {
             ) => Ok(self.type_classifier()),
             TypeData::Universe(level) => Ok(self.universe(level.successor()?)),
             TypeData::ProtocolProposition(_) => Ok(self.protocol_classifier()),
+            TypeData::Function(_) => Ok(self.type_classifier()),
             TypeData::RigidParameterType(_) => Ok(self.type_classifier()),
         }
     }
@@ -496,7 +699,9 @@ impl TypeStore {
                     })?;
 
                 let Some(index) = self
-                    .interned_addresses
+                    .interner
+                    .borrow()
+                    .addresses
                     .get(&TypeData::RigidParameterType(declaration))
                     .copied()
                 else {
@@ -597,13 +802,14 @@ impl TypeStore {
         TypeID::new(self.program, address)
     }
 
-    fn intern(&mut self, data: TypeData) -> TypeID {
-        let index = if let Some(index) = self.interned_addresses.get(&data) {
+    fn intern(&self, data: TypeData) -> TypeID {
+        let mut interner = self.interner.borrow_mut();
+        let index = if let Some(index) = interner.addresses.get(&data) {
             *index
         } else {
-            let index = self.interned.len();
-            self.interned.push(data);
-            self.interned_addresses.insert(data, index);
+            let index = interner.data.len();
+            interner.data.push(data);
+            interner.addresses.insert(data, index);
             index
         };
 
@@ -671,6 +877,61 @@ pub struct TypeDisplay<'store> {
     type_term: CheckedTypeTerm,
 }
 
+impl TypeDisplay<'_> {
+    /// Renders recursive function structure through the diagnostic formatter.
+    ///
+    /// The descriptor is cloned before recursion so no interner borrow remains
+    /// active while nested function types inspect the same cache.
+    ///
+    fn fmt_function_type_diagnostic(&self, formatter: &mut DiagnosticFormatter<'_>) -> fmt::Result {
+        let Some(data) = self.store.function_type_data(self.type_term) else {
+            return formatter.write_str("<foreign-type>");
+        };
+
+        formatter.write_str("Func (")?;
+        for (ordinal, parameter) in data.parameters().iter().enumerate() {
+            if ordinal != 0 {
+                formatter.write_str(", ")?;
+            }
+            if let Some(label) = parameter.external_label() {
+                formatter.write_fmt(format_args!("{label}: "))?;
+            }
+            self.store
+                .display(parameter.checked_type())
+                .fmt_diagnostic(formatter)?;
+        }
+        formatter.write_str(") -> ")?;
+        self.store
+            .display(data.result_type())
+            .fmt_diagnostic(formatter)
+    }
+
+    /// Renders recursive function structure through ordinary formatting.
+    ///
+    fn fmt_function_type(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(data) = self.store.function_type_data(self.type_term) else {
+            return formatter.write_str("<foreign-type>");
+        };
+
+        formatter.write_str("Func (")?;
+        for (ordinal, parameter) in data.parameters().iter().enumerate() {
+            if ordinal != 0 {
+                formatter.write_str(", ")?;
+            }
+            if let Some(label) = parameter.external_label() {
+                write!(formatter, "{label}: ")?;
+            }
+            write!(
+                formatter,
+                "{}",
+                self.store.display(parameter.checked_type())
+            )?;
+        }
+        formatter.write_str(") -> ")?;
+        write!(formatter, "{}", self.store.display(data.result_type()))
+    }
+}
+
 impl DiagnosticDisplay for TypeDisplay<'_> {
     fn fmt_diagnostic(&self, formatter: &mut DiagnosticFormatter<'_>) -> fmt::Result {
         if self.type_term.contains_error() {
@@ -684,6 +945,7 @@ impl DiagnosticDisplay for TypeDisplay<'_> {
                 formatter.write_fmt(format_args!("Universe({})", level.value()))
             }
             Some(TypeData::ProtocolProposition(_)) => formatter.write_str("<protocol-proposition>"),
+            Some(TypeData::Function(_)) => self.fmt_function_type_diagnostic(formatter),
             Some(TypeData::RigidParameterType(declaration)) => formatter.write_str(
                 self.store
                     .rigid_parameter_names
@@ -704,6 +966,7 @@ impl fmt::Display for TypeDisplay<'_> {
             Some(TypeData::Builtin(builtin)) => formatter.write_str(builtin.source_name()),
             Some(TypeData::Universe(level)) => write!(formatter, "Universe({})", level.value()),
             Some(TypeData::ProtocolProposition(_)) => formatter.write_str("<protocol-proposition>"),
+            Some(TypeData::Function(_)) => self.fmt_function_type(formatter),
             Some(TypeData::RigidParameterType(declaration)) => formatter.write_str(
                 self.store
                     .rigid_parameter_names
@@ -721,7 +984,10 @@ mod tests {
     use crate::declarations::DeclRef;
     use crate::identity::{DeclContentID, SemanticProgramID, SubstitutionEnvironmentID};
 
-    use super::{BuiltinType, CompileTimeTerm, TypeData, TypeProjectionError, TypeStore};
+    use super::{
+        BuiltinType, CallableParameterSignature, CompileTimeTerm, TypeData, TypeProjectionError,
+        TypeStore, TypeStoreError,
+    };
 
     #[test]
     fn unit_is_a_named_bootstrap_type_classified_by_type() {
@@ -801,6 +1067,44 @@ mod tests {
         assert_eq!(
             store.rigid_parameter_type(declaration, "Foreign"),
             Err(TypeProjectionError::ForeignRigidDeclaration { declaration })
+        );
+    }
+
+    #[test]
+    fn function_type_formation_rejects_a_foreign_child_type() {
+        let local = TypeStore::new(SemanticProgramID::fresh());
+        let foreign = TypeStore::new(SemanticProgramID::fresh());
+        let result = local.intern_function_type(
+            [CallableParameterSignature::unlabeled(foreign.int32())],
+            local.unit(),
+        );
+
+        assert!(matches!(result, Err(TypeStoreError::ForeignTypeID(_))));
+    }
+
+    #[test]
+    fn function_type_identity_does_not_imply_runtime_storage_capability() {
+        let store = TypeStore::new(SemanticProgramID::fresh());
+        let function_type = store
+            .intern_function_type(
+                [CallableParameterSignature::new(
+                    Some("in".to_owned()),
+                    store.int32(),
+                )],
+                store.unit(),
+            )
+            .expect("all component types belong to this store");
+
+        assert_eq!(
+            store
+                .most_specific_type_of(function_type)
+                .expect("a function type is classified by Type"),
+            store.type_classifier()
+        );
+        assert!(!store.is_data_type(function_type));
+        assert_eq!(
+            format!("{}", store.display(function_type)),
+            "Func (in: Int32) -> Unit"
         );
     }
 

@@ -66,7 +66,7 @@ pub use generic_constraints::{
     ConformanceEvidence, GenericConformanceRequirement, GenericConformanceRequirementRef,
 };
 pub use identity::{
-    ConformanceWitnessID, DeclBindingID, DeclContentID, OperatorDeclarationID,
+    ConformanceWitnessID, DeclBindingID, DeclContentID, FunctionTypeID, OperatorDeclarationID,
     OperatorMetadataClosureID, OperatorMetadataProviderID, PrecedenceGroupID,
     ProtocolConstructorID, ProtocolPropositionID, ScopeID, SemanticProgramID,
     SubstitutionEnvironmentID, SyntaxID, TypeID,
@@ -102,9 +102,9 @@ pub use semantic_database::{
 };
 pub use specialization::{GenericSpecializationError, SpecializationArgument};
 pub use types::{
-    BuiltinType, ForeignTypeID, TrueSubtypeRelation, TrueSubtypeWitness, TypeData,
-    TypeIdentityWitness, TypeProjectionError, TypeStore, TypeStoreError, UniverseLevel,
-    UniverseLevelOverflow,
+    BuiltinType, CallableParameterSignature, ForeignTypeID, FunctionTypeData, TrueSubtypeRelation,
+    TrueSubtypeWitness, TypeData, TypeIdentityWitness, TypeProjectionError, TypeStore,
+    TypeStoreError, UniverseLevel, UniverseLevelOverflow,
 };
 
 use assignment_checking::CheckedAssignmentStatementDraft;
@@ -134,13 +134,13 @@ use lace_syntax::{
     AliasDeclarationSyntax, BindingStatementSyntax, BlockSyntax, CallArgumentSyntax,
     CallExpressionSyntax, DeclarationSyntax, ExpressionStatementSyntax, ExpressionSyntax,
     FunctionDeclarationSyntax, FunctionRequirementSyntax, FunctionSignatureSyntax,
-    GenericApplicationExpressionSyntax, GenericParameterSyntax, IdentifierExpressionSyntax,
-    IfStatementSyntax, ImplementationDeclarationSyntax, InfixOperatorSequenceExpressionSyntax,
-    InterfaceDeclarationSyntax, InterfaceRequirementSyntax, ModuleSyntax, ParameterSyntax,
-    ParsedDeclarationScrapReference, ParsedStatementScrapReference, ReturnStatementSyntax,
-    ScrapReferenceStatementSyntax, ScrapReferenceSyntax, SimpleBindingPatternAtomSyntax,
-    SomeExpressionSyntax, StatementSequenceSyntax, StatementSyntax, WhereClauseSyntax,
-    WhereConstraintSyntax,
+    FunctionTypeExpressionSyntax, GenericApplicationExpressionSyntax, GenericParameterSyntax,
+    IdentifierExpressionSyntax, IfStatementSyntax, ImplementationDeclarationSyntax,
+    InfixOperatorSequenceExpressionSyntax, InterfaceDeclarationSyntax, InterfaceRequirementSyntax,
+    ModuleSyntax, ParameterSyntax, ParsedDeclarationScrapReference, ParsedStatementScrapReference,
+    ReturnStatementSyntax, ScrapReferenceStatementSyntax, ScrapReferenceSyntax,
+    SimpleBindingPatternAtomSyntax, SomeExpressionSyntax, StatementSequenceSyntax, StatementSyntax,
+    WhereClauseSyntax, WhereConstraintSyntax,
 };
 
 /// Checks one parsed module against the compiler kernel only.
@@ -149,11 +149,12 @@ use lace_syntax::{
 /// the production driver uses [`check_modules_with_prelude_and_scraps`]. It is
 /// retained for semantic tests and tools that need to isolate kernel behavior.
 /// The current semantic surface supports direct functions, argument-directed
-/// selection among ordinary and generic overloads, dependent generic function
-/// signatures and bodies, explicit generic function calls, inference of
+/// selection among ordinary and generic overloads, labeled structural function
+/// types in compile-time positions, dependent generic function signatures and
+/// bodies, explicit generic function calls, inference of
 /// structurally evidenced generic type arguments, and unannotated transparent
-/// aliases whose initializer is an identifier naming a builtin type or another
-/// alias. Generic bodies are checked once under rigid parameters and remain
+/// aliases whose initializer is a supported type expression. Generic bodies
+/// are checked once under rigid parameters and remain
 /// wrapped explicitly in HIR. Alias syntax already admits ordinary expressions;
 /// broader compile-time evaluation and contextual alias annotations also remain
 /// later capabilities. Interfaces and implementation blocks are checked into
@@ -170,6 +171,7 @@ use lace_syntax::{
 /// Provider-scoped infix operator declarations and precedence groups are
 /// indexed eagerly across the complete input, while their ordinary function
 /// overloads and interface requirements retain exact metadata identities.
+///
 pub fn check_module(module: &ModuleSyntax) -> Result<CheckedProgram, SemanticError> {
     let input = ModuleSyntaxInput::new(0, module);
 
@@ -1721,47 +1723,6 @@ enum GenericParameterAnnotationClassification {
     Poisoned,
 }
 
-/// One canonical parameter entry in a checked callable signature.
-///
-/// External labels participate in callable identity; internal names and source
-/// spans do not. Specialization therefore copies `external_label` exactly and
-/// substitutes only `checked_type`.
-///
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CallableParameterSignature {
-    external_label: Option<String>,
-    checked_type: CheckedTypeTerm,
-}
-
-impl CallableParameterSignature {
-    /// Builds one canonical parameter from its identity-bearing components.
-    ///
-    pub(crate) fn new(external_label: Option<String>, checked_type: CheckedTypeTerm) -> Self {
-        Self {
-            external_label,
-            checked_type,
-        }
-    }
-
-    /// Builds an unlabeled parameter for a compiler-provided callable.
-    ///
-    pub(crate) fn unlabeled(checked_type: CheckedTypeTerm) -> Self {
-        Self::new(None, checked_type)
-    }
-
-    /// Returns the external label spelling that direct calls must match.
-    ///
-    pub fn external_label(&self) -> Option<&str> {
-        self.external_label.as_deref()
-    }
-
-    /// Returns the canonical checked parameter type.
-    ///
-    pub fn checked_type(&self) -> CheckedTypeTerm {
-        self.checked_type
-    }
-}
-
 /// The canonical callable information available before any function body is checked.
 ///
 /// Each parameter retains exactly the source contract that contributes to
@@ -2063,6 +2024,23 @@ struct GenericTelescopeTypeEnvironment<'signature> {
     duplicate_names: &'signature HashSet<String>,
 }
 
+/// One of the two lexical environments that can interpret a type expression.
+///
+/// Ordinary declaration annotations see a completed generic environment. A
+/// generic parameter's own annotation instead sees only the earlier telescope
+/// prefix and needs additional source knowledge to diagnose self and forward
+/// references. Recursive type forms preserve whichever environment selected
+/// the outer expression for every nested component.
+///
+#[derive(Clone, Copy)]
+enum TypeExpressionResolutionEnvironment<'signature> {
+    Scoped {
+        starting_scope: ScopeID,
+        generic_parameters: &'signature [GenericParameterSignature],
+    },
+    Telescope(GenericTelescopeTypeEnvironment<'signature>),
+}
+
 /// Source and ambient knowledge consumed by one generic-telescope judgment.
 struct WrittenGenericTelescopeInput<'input> {
     generic_declaration: DeclRef,
@@ -2308,7 +2286,7 @@ fn generic_callable_signatures_are_alpha_equivalent(
             .parameters
             .iter()
             .zip(&right_callable.parameters)
-            .all(|(left, right)| left.external_label == right.external_label)
+            .all(|(left, right)| left.external_label() == right.external_label())
     {
         return false;
     }
@@ -2358,8 +2336,8 @@ fn generic_callable_signatures_are_alpha_equivalent(
             .zip(&right_callable.parameters)
             .all(|(left_parameter, right_parameter)| {
                 generic_type_terms_are_alpha_equivalent(
-                    left_parameter.checked_type,
-                    right_parameter.checked_type,
+                    left_parameter.checked_type(),
+                    right_parameter.checked_type(),
                     left_generic,
                     right_generic,
                     types,
@@ -2436,12 +2414,14 @@ fn generic_normal_forms_are_alpha_equivalent(
     }
 }
 
-/// Compares the atomic type forms supported by the current source checker.
+/// Compares type structure under two corresponding generic telescopes.
 ///
-/// Direct rigid parameters are remapped by telescope ordinal. Once callable
-/// types admit compound compile-time DAGs, this operation must recurse through
-/// that structure under the same binder correspondence rather than falling
-/// back to raw `TypeID` equality.
+/// Direct rigid parameters are remapped by telescope ordinal. Function types
+/// recurse through exact ordered labels, parameter types, and result types so
+/// their canonical `TypeID`s do not conceal alpha-equivalent binders. Future
+/// structural type forms must extend this same correspondence rather than fall
+/// back to raw identity.
+///
 fn generic_type_terms_are_alpha_equivalent(
     left_type: CheckedTypeTerm,
     right_type: CheckedTypeTerm,
@@ -2451,6 +2431,34 @@ fn generic_type_terms_are_alpha_equivalent(
 ) -> bool {
     if left_type == right_type {
         return true;
+    }
+
+    if let (Some(left_function), Some(right_function)) = (
+        types.function_type_data(left_type),
+        types.function_type_data(right_type),
+    ) {
+        return left_function.parameters().len() == right_function.parameters().len()
+            && left_function
+                .parameters()
+                .iter()
+                .zip(right_function.parameters())
+                .all(|(left, right)| {
+                    left.external_label() == right.external_label()
+                        && generic_type_terms_are_alpha_equivalent(
+                            left.checked_type(),
+                            right.checked_type(),
+                            left_signature,
+                            right_signature,
+                            types,
+                        )
+                })
+            && generic_type_terms_are_alpha_equivalent(
+                left_function.result_type(),
+                right_function.result_type(),
+                left_signature,
+                right_signature,
+                types,
+            );
     }
 
     let (
@@ -2494,7 +2502,7 @@ impl CallableSignature {
             || self
                 .parameters
                 .iter()
-                .any(|parameter| parameter.checked_type.contains_error())
+                .any(|parameter| parameter.checked_type().contains_error())
     }
 }
 
@@ -3585,33 +3593,47 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// Evaluates the deliberately narrow first alias-initializer subset.
     ///
     /// Parsing accepts every ordinary expression form supported by the CST.
-    /// Evaluation initially accepts only an identifier that resolves to a
-    /// builtin type or another alias.  Keeping the rejection here makes the
-    /// prototype boundary explicit without redefining Lace's expression
-    /// grammar around current compiler capability.
+    /// Evaluation accepts an identifier that resolves to a type value or a
+    /// recursively checked function type. Keeping all other rejection here
+    /// makes the prototype boundary explicit without redefining Lace's
+    /// expression grammar around current compiler capability.
+    ///
     fn evaluate_alias_initializer(
         &mut self,
         inference_root: &ActiveInferenceRoot,
         alias: &AliasDeclarationSyntax,
         starting_scope: ScopeID,
     ) -> CompileTimeTerm {
-        let ExpressionSyntax::Identifier(identifier) = alias.value().unparenthesized() else {
-            self.emit_inference_diagnostic(
-                inference_root,
-                Diagnostic::new(
-                    Severity::Error,
-                    format!(
-                        "alias `{}` uses a compile-time expression the prototype cannot evaluate yet",
-                        alias.name().text()
+        let identifier = match alias.value().unparenthesized() {
+            ExpressionSyntax::FunctionType(_) => {
+                return self
+                    .resolve_rigid_type_expression(
+                        inference_root,
+                        alias.value(),
+                        starting_scope,
+                        &[],
+                    )
+                    .as_compile_time_term();
+            }
+            ExpressionSyntax::Identifier(identifier) => identifier,
+            _ => {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!(
+                            "alias `{}` uses a compile-time expression the prototype cannot evaluate yet",
+                            alias.name().text()
+                        ),
+                        Label::new(
+                            alias.value().span(),
+                            "the alias evaluator accepts identifiers and function-type expressions",
+                        ),
                     ),
-                    Label::new(
-                        alias.value().span(),
-                        "the initial alias evaluator accepts only identifier expressions",
-                    ),
-                ),
-            );
+                );
 
-            return CompileTimeTerm::error(self.types.type_classifier());
+                return CompileTimeTerm::error(self.types.type_classifier());
+            }
         };
         let name = identifier.name().text();
         let lookup = self.declarations.lookup(starting_scope, name);
@@ -5036,20 +5058,133 @@ impl<'syntax> SemanticChecker<'syntax> {
         starting_scope: ScopeID,
         generic_parameters: &[GenericParameterSignature],
     ) -> CheckedTypeTerm {
+        self.resolve_type_expression(
+            inference_root,
+            expression,
+            TypeExpressionResolutionEnvironment::Scoped {
+                starting_scope,
+                generic_parameters,
+            },
+        )
+    }
+
+    /// Resolves the recursively closed type-expression subset.
+    ///
+    /// Parentheses and `()` have their ordinary grouping and `Unit` meanings.
+    /// Identifiers use the selected lexical environment, while a function type
+    /// recursively preserves that same environment for every parameter and its
+    /// result. Other expression categories remain explicit capability
+    /// diagnostics rather than being reinterpreted as types.
+    ///
+    fn resolve_type_expression(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        expression: &ExpressionSyntax,
+        environment: TypeExpressionResolutionEnvironment<'_>,
+    ) -> CheckedTypeTerm {
         let expression = expression.unparenthesized();
         if matches!(expression, ExpressionSyntax::Tuple(tuple) if tuple.elements().is_empty()) {
             return self.types.unit();
         }
-        let ExpressionSyntax::Identifier(identifier) = expression else {
-            return self.diagnose_unsupported_type_expression(inference_root, expression);
-        };
 
-        self.resolve_type_identifier_from_scope(
-            inference_root,
-            identifier,
-            starting_scope,
-            generic_parameters,
-        )
+        match expression {
+            ExpressionSyntax::Identifier(identifier) => {
+                self.resolve_type_identifier_in_environment(inference_root, identifier, environment)
+            }
+            ExpressionSyntax::FunctionType(function_type) => {
+                self.resolve_function_type_expression(inference_root, function_type, environment)
+            }
+            _ => self.diagnose_unsupported_type_expression(inference_root, expression),
+        }
+    }
+
+    /// Builds one canonical function type after checking its complete shape.
+    ///
+    /// Present external labels form a namespace local to this one parameter
+    /// list. The checker diagnoses repeats from their exact source spans but
+    /// still resolves every child, allowing independent unknown-type errors to
+    /// remain visible. Unlabeled slots do not enter the namespace and may occur
+    /// any number of times.
+    ///
+    fn resolve_function_type_expression(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        function_type: &FunctionTypeExpressionSyntax,
+        environment: TypeExpressionResolutionEnvironment<'_>,
+    ) -> CheckedTypeTerm {
+        let mut first_labels = HashMap::<String, Span>::new();
+        let mut has_duplicate_label = false;
+        let parameters = function_type
+            .parameters()
+            .parameters()
+            .iter()
+            .map(|parameter| {
+                if let Some(label) = parameter.external_label() {
+                    if let Some(first_span) = first_labels.get(label.text()) {
+                        has_duplicate_label = true;
+                        self.emit_inference_diagnostic(
+                            inference_root,
+                            Diagnostic::new(
+                                Severity::Error,
+                                format!(
+                                    "duplicate function-type parameter label `{}`",
+                                    label.text()
+                                ),
+                                Label::new(label.span(), "this external label is repeated"),
+                            )
+                            .with_secondary_label(Label::new(*first_span, "first declared here")),
+                        );
+                    } else {
+                        first_labels.insert(label.text().to_owned(), label.span());
+                    }
+                }
+
+                CallableParameterSignature::new(
+                    parameter
+                        .external_label()
+                        .map(|label| label.text().to_owned()),
+                    self.resolve_type_expression(
+                        inference_root,
+                        parameter.type_expression(),
+                        environment,
+                    ),
+                )
+            })
+            .collect::<Vec<_>>();
+        let result_type =
+            self.resolve_type_expression(inference_root, function_type.result_type(), environment);
+
+        if has_duplicate_label {
+            return self.types.error();
+        }
+
+        self.types
+            .intern_function_type(parameters, result_type)
+            .expect("resolved function-type children belong to the active semantic program")
+    }
+
+    /// Resolves one type identifier under the selected lexical policy.
+    ///
+    fn resolve_type_identifier_in_environment(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        identifier: &IdentifierExpressionSyntax,
+        environment: TypeExpressionResolutionEnvironment<'_>,
+    ) -> CheckedTypeTerm {
+        match environment {
+            TypeExpressionResolutionEnvironment::Scoped {
+                starting_scope,
+                generic_parameters,
+            } => self.resolve_type_identifier_from_scope(
+                inference_root,
+                identifier,
+                starting_scope,
+                generic_parameters,
+            ),
+            TypeExpressionResolutionEnvironment::Telescope(environment) => {
+                self.resolve_telescope_type_identifier(inference_root, identifier, environment)
+            }
+        }
     }
 
     /// Validates one declaration namespace and its exact function overloads.
@@ -5935,10 +6070,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                 "compile-time calls in type annotations are not implemented yet",
                 "the syntax is valid, but the prototype cannot evaluate this type expression",
             ),
-            ExpressionSyntax::FunctionType(_) => (
-                "function types are not checked yet",
-                "the parser preserves this function type, but semantic type identity is not available yet",
-            ),
+            ExpressionSyntax::FunctionType(_) => {
+                unreachable!("function types are handled by recursive type resolution")
+            }
             ExpressionSyntax::GenericApplication(_) => (
                 "generic applications in type annotations are not implemented yet",
                 "generic applications in type annotations remain a later capability",
@@ -5983,19 +6117,31 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// the environment is semantically visible. Inspecting the complete syntax
     /// list before outer lookup prevents a self or later reference from
     /// accidentally resolving to a same-named module entity.
+    ///
     fn resolve_telescope_type_expression(
         &mut self,
         inference_root: &ActiveInferenceRoot,
         expression: &ExpressionSyntax,
         environment: GenericTelescopeTypeEnvironment<'_>,
     ) -> CheckedTypeTerm {
-        let expression = expression.unparenthesized();
-        if matches!(expression, ExpressionSyntax::Tuple(tuple) if tuple.elements().is_empty()) {
-            return self.types.unit();
-        }
-        let ExpressionSyntax::Identifier(identifier) = expression else {
-            return self.diagnose_unsupported_type_expression(inference_root, expression);
-        };
+        self.resolve_type_expression(
+            inference_root,
+            expression,
+            TypeExpressionResolutionEnvironment::Telescope(environment),
+        )
+    }
+
+    /// Resolves an identifier at one cut through an ordered telescope.
+    ///
+    /// The complete source list remains visible only for rejecting self and
+    /// forward references; successful lookup sees the already-checked prefix.
+    ///
+    fn resolve_telescope_type_identifier(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        identifier: &IdentifierExpressionSyntax,
+        environment: GenericTelescopeTypeEnvironment<'_>,
+    ) -> CheckedTypeTerm {
         let name = identifier.name().text();
         let matching_indices = environment
             .parameter_syntax
@@ -7002,7 +7148,94 @@ impl<'syntax> SemanticChecker<'syntax> {
             .declarations
             .content(declaration.content())
             .expect("body lookup candidates should resolve in the declaration index");
-        let selected = match content.kind() {
+        let denotes_function_declaration = match content.kind() {
+            DeclContentKind::Function(_) | DeclContentKind::KernelIntrinsic(_) => true,
+            DeclContentKind::Generic(generic) => self
+                .declarations
+                .content(generic.inner_content())
+                .is_some_and(|inner| matches!(inner.kind(), DeclContentKind::Function(_))),
+            DeclContentKind::Alias(_)
+            | DeclContentKind::BuiltinType(_)
+            | DeclContentKind::GenericParameter(_)
+            | DeclContentKind::FunctionParameter(_)
+            | DeclContentKind::Protocol(_)
+            | DeclContentKind::FunctionRequirement(_)
+            | DeclContentKind::FunctionRequirementParameter(_)
+            | DeclContentKind::Implementation(_) => false,
+        };
+        if denotes_function_declaration {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "function values are not implemented yet",
+                    Label::new(
+                        expression.span(),
+                        "this name denotes a function declaration, but only direct calls can use it yet",
+                    ),
+                ),
+            );
+            return PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
+                expression.span(),
+                self.types.error(),
+            )));
+        }
+        let selected = self.body_value_declaration(declaration, environment);
+        let Some((declaration, checked_type)) = selected else {
+            self.diagnose_unknown_name(inference_root, expression);
+            return PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
+                expression.span(),
+                self.types.error(),
+            )));
+        };
+
+        if self.types.is_function_type(checked_type) {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "function values are not implemented yet",
+                    Label::new(
+                        expression.span(),
+                        "this parameter has a known function type, but its runtime value cannot be materialized yet",
+                    ),
+                ),
+            );
+            return PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
+                expression.span(),
+                self.types.error(),
+            )));
+        }
+
+        PrecheckedExpression::Checked(HIRExpression::ParameterReference(
+            HIRParameterReferenceExpression {
+                span: expression.span(),
+                declaration,
+                name: name.to_owned(),
+                checked_type,
+            },
+        ))
+    }
+
+    /// Recovers the checked value contract for one body-visible parameter.
+    ///
+    /// Runtime function parameters and compile-time generic parameters occupy
+    /// different source telescopes, but both can be referenced as values while
+    /// checking a generic body. Keeping their lookup in one operation ensures
+    /// ordinary identifier use and indirect-call capability checks classify
+    /// the same declaration in the same way.
+    ///
+    fn body_value_declaration(
+        &self,
+        declaration: DeclRef,
+        environment: &FunctionBodyEnvironment<'_>,
+    ) -> Option<(DeclRef, CheckedTypeTerm)> {
+        let content = self
+            .declarations
+            .content(declaration.content())
+            .expect("a body-visible declaration should resolve in the declaration index");
+
+        match content.kind() {
             DeclContentKind::FunctionParameter(_) => environment
                 .function_parameters
                 .iter()
@@ -7022,23 +7255,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::FunctionRequirement(_)
             | DeclContentKind::FunctionRequirementParameter(_)
             | DeclContentKind::Implementation(_) => None,
-        };
-        let Some((declaration, checked_type)) = selected else {
-            self.diagnose_unknown_name(inference_root, expression);
-            return PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
-                expression.span(),
-                self.types.error(),
-            )));
-        };
-
-        PrecheckedExpression::Checked(HIRExpression::ParameterReference(
-            HIRParameterReferenceExpression {
-                span: expression.span(),
-                declaration,
-                name: name.to_owned(),
-                checked_type,
-            },
-        ))
+        }
     }
 
     /// Returns candidates only when their declaration set has independent meaning.
@@ -7140,6 +7357,42 @@ impl<'syntax> SemanticChecker<'syntax> {
         expression: &CallExpressionSyntax,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
+        // Indirect invocation is a more fundamental missing capability than
+        // matching labels within that invocation. Classify a known
+        // function-typed value before the direct-call label gate so labeled and
+        // unlabeled spellings diagnose the same absent operation.
+        //
+        if let ExpressionSyntax::Identifier(callee) = expression.callee().unparenthesized() {
+            let active_local =
+                environment.resolve_active_local(callee.name().text(), callee.span());
+            if active_local.is_none() {
+                if let NameLookup::Unique(candidate) = self
+                    .declarations
+                    .lookup(environment.body_scope, callee.name().text())
+                {
+                    let is_function_typed_value = self
+                        .body_value_declaration(candidate.declaration(), environment)
+                        .is_some_and(|(_, checked_type)| self.types.is_function_type(checked_type));
+                    if is_function_typed_value {
+                        self.emit_inference_diagnostic(
+                            inference_root,
+                            Diagnostic::new(
+                                Severity::Error,
+                                "indirect calls through function values are not implemented yet",
+                                Label::new(
+                                    callee.span(),
+                                    "this value has a known function type, but only direct declaration calls are lowered",
+                                ),
+                            ),
+                        );
+                        return PrecheckedExpression::Checked(HIRExpression::Error(
+                            HIRErrorExpression::new(expression.span(), self.types.error()),
+                        ));
+                    }
+                }
+            }
+        }
+
         // Checked call matching has neither candidate-independent label
         // evidence nor a shared ordinal matcher. Stop before any unique or
         // overloaded path can reinterpret a label as positional.
@@ -7462,7 +7715,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 self.fully_check_expression(
                     inference_root,
                     argument.expression(),
-                    parameter.checked_type,
+                    parameter.checked_type(),
                     environment,
                 )
                 .into_subexpression(self, inference_root)
@@ -7850,6 +8103,17 @@ impl<'syntax> SemanticChecker<'syntax> {
             ExpressionSyntax::Identifier(identifier) => {
                 self.pre_check_compile_time_identifier(inference_root, identifier, environment)
             }
+            ExpressionSyntax::FunctionType(_) => {
+                let checked_type = self.resolve_rigid_type_expression(
+                    inference_root,
+                    expression,
+                    environment.body_scope,
+                    environment.generic_parameters,
+                );
+                Some(SpecializationArgument::CompileTime(
+                    checked_type.as_compile_time_term(),
+                ))
+            }
             ExpressionSyntax::InfixOperatorSequence(sequence) => {
                 self.pre_check_compile_time_infix_sequence(inference_root, sequence, environment)
             }
@@ -7861,7 +8125,6 @@ impl<'syntax> SemanticChecker<'syntax> {
             | ExpressionSyntax::Tuple(_)
             | ExpressionSyntax::EmptyArrayLiteral(_)
             | ExpressionSyntax::Call(_)
-            | ExpressionSyntax::FunctionType(_)
             | ExpressionSyntax::GenericApplication(_)
             | ExpressionSyntax::MemberAccess(_)
             | ExpressionSyntax::Some(_)

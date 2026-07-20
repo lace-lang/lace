@@ -299,6 +299,32 @@ impl CanonicalProtocolProposition {
     }
 }
 
+/// One ordered parameter in a closed, canonical function type.
+///
+/// The optional external label and closed parameter type both participate in
+/// specialization identity. Source-only internal names are absent by the time
+/// a function type reaches this plan.
+///
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct CanonicalFunctionTypeParameter {
+    external_label: Option<String>,
+    type_: CanonicalSpecializationTermID,
+}
+
+impl CanonicalFunctionTypeParameter {
+    /// Returns the exact external label, or `None` for an unlabeled slot.
+    ///
+    pub fn external_label(&self) -> Option<&str> {
+        self.external_label.as_deref()
+    }
+
+    /// Returns the closed term denoting this parameter's type.
+    ///
+    pub const fn type_(&self) -> CanonicalSpecializationTermID {
+        self.type_
+    }
+}
+
 /// The structural form of a closed compile-time term.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum CanonicalSpecializationTermKind {
@@ -306,6 +332,17 @@ pub enum CanonicalSpecializationTermKind {
     IntrinsicApplication {
         intrinsic: GenericLIRCompileTimeIntrinsic,
         arguments: Vec<CanonicalSpecializationTermID>,
+    },
+    /// A closed function type retained for specialization identity without a
+    /// corresponding first-class runtime representation.
+    ///
+    FunctionType {
+        /// Ordered parameter types with their exact optional external labels.
+        ///
+        parameters: Vec<CanonicalFunctionTypeParameter>,
+        /// The closed term denoting the function result type.
+        ///
+        result_type: CanonicalSpecializationTermID,
     },
     Specialization {
         declaration: GenericLIRDeclarationID,
@@ -1199,6 +1236,21 @@ impl<'program> Planner<'program> {
                         }
                     }
                 }
+                GenericLIRCompileTimeTermKind::FunctionType {
+                    parameters,
+                    result_type,
+                } => CanonicalSpecializationTermKind::FunctionType {
+                    parameters: parameters
+                        .iter()
+                        .map(|parameter| {
+                            Ok(CanonicalFunctionTypeParameter {
+                                external_label: parameter.external_label().map(str::to_owned),
+                                type_: self.close_term(parameter.type_().term(), context, span)?,
+                            })
+                        })
+                        .collect::<Result<Vec<_>, MonomorphizationPlanningError>>()?,
+                    result_type: self.close_term(result_type.term(), context, span)?,
+                },
                 GenericLIRCompileTimeTermKind::Specialization {
                     declaration,
                     arguments,

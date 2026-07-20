@@ -429,6 +429,23 @@ impl<'program> GenericLIRTreeDumper<'program> {
                 };
                 format!("{} + {}", self.render_term(*left), self.render_term(*right))
             }
+            GenericLIRCompileTimeTermKind::FunctionType {
+                parameters,
+                result_type,
+            } => {
+                let parameters = parameters
+                    .iter()
+                    .map(|parameter| {
+                        let type_ = self.render_type(parameter.type_());
+                        match parameter.external_label() {
+                            Some(label) => format!("{label}: {type_}"),
+                            None => type_,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("Func ({parameters}) -> {}", self.render_type(*result_type))
+            }
             GenericLIRCompileTimeTermKind::Specialization {
                 declaration,
                 arguments,

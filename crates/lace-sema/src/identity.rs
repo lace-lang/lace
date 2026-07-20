@@ -27,11 +27,12 @@ impl SemanticProgramID {
 // Builtin types and universes already have compact canonical descriptions, so
 // assigning them append-only indexes would add a mutable lookup to operations
 // such as taking `Universe(N)` to `Universe(N + 1)`. Composite types instead
-// need an interned address once generic and dependent forms arrive. `TypeID`
-// combines both representations behind one owner-aware handle: structural
-// addresses cover the closed bootstrap vocabulary, while an arena index is
-// reserved for canonical composite data owned by the same
+// need an interned address. `TypeID` combines both representations behind one
+// owner-aware handle: structural addresses cover the closed bootstrap
+// vocabulary, while arena indexes address canonical symbolic and composite
+// data owned by the same
 // [`crate::types::TypeStore`].
+//
 
 /// The canonical address of one semantic type within a program owner.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -42,11 +43,8 @@ pub(crate) enum TypeAddress {
     Builtin(BuiltinType),
     /// One member of the finitely represented universe tower.
     Universe(UniverseLevel),
-    /// One structurally interned composite type.
-    #[allow(
-        dead_code,
-        reason = "later implementation establishes the composite-type address before generic type data uses it"
-    )]
+    /// One interned symbolic or composite type.
+    ///
     Interned(usize),
 }
 
@@ -77,6 +75,34 @@ impl TypeID {
 
     pub(crate) fn address(self) -> TypeAddress {
         self.address
+    }
+}
+
+/// Identifies one canonical function-type descriptor in a semantic revision.
+///
+/// This handle is intentionally separate from [`TypeID`]. A `TypeID` answers
+/// which semantic type a term denotes, while `FunctionTypeID` addresses the
+/// recursive structure used to inspect that type. Both carry the same program
+/// owner so an arena position can never be reinterpreted by another checked
+/// program.
+///
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct FunctionTypeID {
+    program: SemanticProgramID,
+    index: usize,
+}
+
+impl FunctionTypeID {
+    pub(crate) fn new(program: SemanticProgramID, index: usize) -> Self {
+        Self { program, index }
+    }
+
+    pub(crate) fn belongs_to(self, program: SemanticProgramID) -> bool {
+        self.program == program
+    }
+
+    pub(crate) fn index(self) -> usize {
+        self.index
     }
 }
 

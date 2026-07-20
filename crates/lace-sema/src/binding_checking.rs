@@ -270,6 +270,20 @@ impl<'syntax> SemanticChecker<'syntax> {
         if self.types.is_data_type(checked_type) {
             return checked_type;
         }
+        if self.types.is_function_type(checked_type) {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "binding storage for function values is not implemented yet",
+                    Label::new(
+                        type_expression.span(),
+                        "this is a valid function type, but locals cannot store first-class function values yet",
+                    ),
+                ),
+            );
+            return self.types.error();
+        }
 
         let checked_type_display = format_diagnostic_display(&self.types.display(checked_type));
         self.emit_inference_diagnostic(

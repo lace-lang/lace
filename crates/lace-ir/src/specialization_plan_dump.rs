@@ -209,6 +209,26 @@ pub(crate) fn format_term(
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        CanonicalSpecializationTermKind::FunctionType {
+            parameters,
+            result_type,
+        } => {
+            let parameters = parameters
+                .iter()
+                .map(|parameter| {
+                    let type_ = format_term(program, plan, parameter.type_());
+                    match parameter.external_label() {
+                        Some(label) => format!("{label}: {type_}"),
+                        None => type_,
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "Func ({parameters}) -> {}",
+                format_term(program, plan, *result_type)
+            )
+        }
         CanonicalSpecializationTermKind::Specialization {
             declaration,
             arguments,

@@ -965,6 +965,11 @@ fn seal_type(
         CanonicalSpecializationTermKind::Concrete(CanonicalSpecializationValue::BuiltinType(
             GenericLIRBuiltinType::Unit,
         )) => Ok(MonomorphicLIRType::Unit),
+        CanonicalSpecializationTermKind::FunctionType { .. } => Err(readiness_error(
+            "monomorphic LIR does not support first-class function values yet",
+            "this runtime use of a function type requires function-value representation and ABI lowering",
+            span,
+        )),
         _ => Err(readiness_error(
             "monomorphic LIR currently supports only Bool, Int32, and Unit runtime values",
             "this runtime type is outside the sealed subset of Bool, Int32, and Unit",

@@ -1110,6 +1110,41 @@ impl<'program> Lowerer<'program> {
                     ),
                 )
             }
+            TypeData::Function(function_type) => {
+                // Function types are compile-time structure even when their
+                // component types retain generic binders. Lowering those
+                // children recursively keeps substitution visible to the LIR
+                // planner; it does not introduce a runtime callable value.
+                //
+                let function_type = self
+                    .program
+                    .types()
+                    .function_type(function_type)
+                    .expect("function-type data belongs to the checked program");
+                let parameters = function_type
+                    .parameters()
+                    .iter()
+                    .map(|parameter| GenericLIRFunctionTypeParameter {
+                        external_label: parameter.external_label().map(str::to_owned),
+                        type_: GenericLIRType::new(
+                            self.lower_type_value(parameter.checked_type().type_id()),
+                        ),
+                    })
+                    .collect();
+                let result_type = GenericLIRType::new(
+                    self.lower_type_value(function_type.result_type().type_id()),
+                );
+                let descriptor = GenericLIRCompileTimeTermType::Known(GenericLIRType::new(
+                    self.builtin_term(GenericLIRBuiltinType::Type),
+                ));
+                self.intern_term(
+                    descriptor,
+                    GenericLIRCompileTimeTermKind::FunctionType {
+                        parameters,
+                        result_type,
+                    },
+                )
+            }
             TypeData::RigidParameterType(reference) => {
                 let reference = self.lower_binder_reference(reference);
                 let descriptor = GenericLIRCompileTimeTermType::Known(GenericLIRType::new(

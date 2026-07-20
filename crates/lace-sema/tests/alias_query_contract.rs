@@ -182,7 +182,7 @@ fn unsupported_alias_expressions_are_rejected_after_parsing() {
     let module = parse_module("alias Number = make_type()\n");
 
     let error = check_module(&module)
-        .expect_err("the first evaluator should reject an unsupported call expression");
+        .expect_err("the current evaluator should reject an unsupported call expression");
     let [diagnostic] = error.diagnostics() else {
         panic!("one unsupported expression should produce exactly one diagnostic");
     };
@@ -193,7 +193,7 @@ fn unsupported_alias_expressions_are_rejected_after_parsing() {
     );
     assert_eq!(
         diagnostic.primary().message(),
-        "the initial alias evaluator accepts only identifier expressions"
+        "the alias evaluator accepts identifiers and function-type expressions"
     );
 }
 

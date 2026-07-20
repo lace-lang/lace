@@ -12,11 +12,17 @@
 //! names remain non-semantic. Branches pass ordered SSA arguments to typed block
 //! parameters, so later phases never need to rediscover value merging.
 //!
+//! Function types remain structural compile-time terms at this boundary. That
+//! preserves their ordered, label-sensitive identity through specialization
+//! without claiming that executable function values, indirect calls, or a
+//! native function-value ABI are available.
+//!
 //! Construction is crate-private. Consumers receive immutable handles and
 //! resolve them through [`GenericLIRProgram`], which makes ownership checks a
 //! routine part of every lookup. A separate unpublished CFG builder represents
 //! incomplete blocks; the program seal proves ownership, reachability, edge
 //! typing, and dominance before any complete graph escapes.
+//!
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -831,6 +837,17 @@ impl GenericLIRProgram {
                     );
                 }
             }
+            GenericLIRCompileTimeTermKind::FunctionType {
+                parameters,
+                result_type,
+            } => {
+                for parameter in parameters {
+                    self.term(parameter.type_().term())
+                        .expect("function-type parameters belong to their generic LIR program");
+                }
+                self.term(result_type.term())
+                    .expect("function-type results belong to their generic LIR program");
+            }
             GenericLIRCompileTimeTermKind::Specialization {
                 declaration,
                 arguments,
@@ -880,6 +897,15 @@ impl GenericLIRProgram {
                 for argument in arguments {
                     self.assert_term_is_acyclic(*argument, states);
                 }
+            }
+            GenericLIRCompileTimeTermKind::FunctionType {
+                parameters,
+                result_type,
+            } => {
+                for parameter in parameters {
+                    self.assert_term_is_acyclic(parameter.type_().term(), states);
+                }
+                self.assert_term_is_acyclic(result_type.term(), states);
             }
             GenericLIRCompileTimeTermKind::Concrete(_)
             | GenericLIRCompileTimeTermKind::Binder(_) => {}
@@ -1498,6 +1524,32 @@ impl GenericLIRCompileTimeTerm {
     }
 }
 
+/// One ordered parameter slot in a structural generic-LIR function type.
+///
+/// External labels and parameter types both contribute to function-type
+/// identity. Internal declaration names are absent because they are not part
+/// of the type and have no meaning at this IR boundary.
+///
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct GenericLIRFunctionTypeParameter {
+    pub(crate) external_label: Option<String>,
+    pub(crate) type_: GenericLIRType,
+}
+
+impl GenericLIRFunctionTypeParameter {
+    /// Returns the exact external label, or `None` for an unlabeled slot.
+    ///
+    pub fn external_label(&self) -> Option<&str> {
+        self.external_label.as_deref()
+    }
+
+    /// Returns the structural compile-time term denoting the parameter type.
+    ///
+    pub const fn type_(&self) -> GenericLIRType {
+        self.type_
+    }
+}
+
 /// Structural forms that can participate in canonical specialization keys.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum GenericLIRCompileTimeTermKind {
@@ -1506,6 +1558,16 @@ pub enum GenericLIRCompileTimeTermKind {
     IntrinsicApplication {
         intrinsic: GenericLIRCompileTimeIntrinsic,
         arguments: Vec<GenericLIRCompileTimeTermID>,
+    },
+    /// A function type whose children remain available to generic substitution.
+    ///
+    FunctionType {
+        /// Ordered parameter types with their exact optional external labels.
+        ///
+        parameters: Vec<GenericLIRFunctionTypeParameter>,
+        /// The structural compile-time term denoting the function result type.
+        ///
+        result_type: GenericLIRType,
     },
     Specialization {
         declaration: GenericLIRDeclarationReference,

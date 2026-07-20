@@ -740,11 +740,27 @@ enum TermShape {
         intrinsic: GenericLIRCompileTimeIntrinsic,
         arguments: Vec<TermShape>,
     },
+    FunctionType {
+        parameters: Vec<FunctionTypeParameterShape>,
+        result_type: Box<TermShape>,
+    },
     Specialization {
         declaration: GenericLIRDeclarationID,
         environment: EnvironmentShape,
         arguments: Vec<TermShape>,
     },
+}
+
+/// Identity-bearing structure of one instantiated function-type parameter.
+///
+/// Keeping the optional label beside the recursively instantiated type ensures
+/// call validation never equates labeled and unlabeled function types merely
+/// because their component types happen to match.
+///
+#[derive(Debug, Eq, PartialEq)]
+struct FunctionTypeParameterShape {
+    external_label: Option<String>,
+    type_: TermShape,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -872,6 +888,19 @@ impl<'program, 'substitutions> TermInstantiator<'program, 'substitutions> {
                     .iter()
                     .map(|argument| self.instantiate(*argument))
                     .collect(),
+            },
+            GenericLIRCompileTimeTermKind::FunctionType {
+                parameters,
+                result_type,
+            } => TermShape::FunctionType {
+                parameters: parameters
+                    .iter()
+                    .map(|parameter| FunctionTypeParameterShape {
+                        external_label: parameter.external_label().map(str::to_owned),
+                        type_: self.instantiate(parameter.type_().term()),
+                    })
+                    .collect(),
+                result_type: Box::new(self.instantiate(result_type.term())),
             },
             GenericLIRCompileTimeTermKind::Specialization {
                 declaration,

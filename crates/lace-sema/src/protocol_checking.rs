@@ -869,7 +869,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .normalize_checked_type(parameter.declared_type(), environment)
                     .expect("a checked requirement type should instantiate");
                 let declared_type =
-                    Self::rebind_local_rigid_type(normalized_declared, &local_rigid_replacements);
+                    self.rebind_local_rigid_type(normalized_declared, &local_rigid_replacements);
                 parameters.push(GenericParameterSignature {
                     binding: parameter.binding(),
                     declaration,
@@ -901,7 +901,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             let normalized = normalizer
                 .normalize_checked_type(checked_type, environment)
                 .expect("a checked requirement callable type should instantiate");
-            Self::rebind_local_rigid_type(normalized, &local_rigid_replacements)
+            self.rebind_local_rigid_type(normalized, &local_rigid_replacements)
         };
         let signature = CallableSignature {
             parameters: source
@@ -935,14 +935,43 @@ impl<'syntax> SemanticChecker<'syntax> {
         )
     }
 
+    /// Replaces requirement-local rigid identities throughout one checked type.
+    ///
+    /// Protocol specialization first substitutes the enclosing interface
+    /// telescope, then creates fresh identities for a requirement's own local
+    /// binders. Function descriptors can contain those identities recursively,
+    /// so rebinding rebuilds their complete structure instead of considering
+    /// only the outer checked term.
+    ///
     fn rebind_local_rigid_type(
+        &self,
         checked_type: CheckedTypeTerm,
         replacements: &[(CheckedTypeTerm, CheckedTypeTerm)],
     ) -> CheckedTypeTerm {
-        replacements
+        if let Some(replacement) = replacements
             .iter()
             .find_map(|(source, destination)| (*source == checked_type).then_some(*destination))
-            .unwrap_or(checked_type)
+        {
+            return replacement;
+        }
+        let Some(function_type) = self.types.function_type_data(checked_type) else {
+            return checked_type;
+        };
+        let parameters = function_type
+            .parameters()
+            .iter()
+            .map(|parameter| {
+                CallableParameterSignature::new(
+                    parameter.external_label().map(str::to_owned),
+                    self.rebind_local_rigid_type(parameter.checked_type(), replacements),
+                )
+            })
+            .collect::<Vec<_>>();
+        let result_type = self.rebind_local_rigid_type(function_type.result_type(), replacements);
+
+        self.types
+            .intern_function_type(parameters, result_type)
+            .expect("rebound requirement types retain the active semantic owner")
     }
 
     // ## Implementation Headers
