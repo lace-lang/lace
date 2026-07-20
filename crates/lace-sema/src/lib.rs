@@ -33,6 +33,7 @@ mod semantic_database;
 mod solver;
 mod specialization;
 mod types;
+mod while_checking;
 
 pub use compile_time::{
     CheckedTypeTerm, CompileTimeIntrinsic, CompileTimeNormalForm, CompileTimeNormalizationError,
@@ -108,6 +109,7 @@ pub use types::{
 
 use assignment_checking::CheckedAssignmentStatementDraft;
 use binding_checking::{local_binding_mutability, CheckedBindingStatementDraft};
+use control_flow::HIRControlTransferTargetAllocator;
 use declarations::DeclarationSyntaxDomain;
 use elaboration::{CheckedExpressionDraft, DeferredExpression, PrecheckedExpression};
 use implicit_conversions::{ImplicitConversionGraph, ImplicitConversionSearchSession};
@@ -787,6 +789,8 @@ pub enum HIRStatement {
     Assignment(HIRAssignmentStatement),
     /// An ordered statement-position conditional chain with structurally joined flow.
     Conditional(HIRConditionalStatement),
+    /// A condition-controlled loop with one stable semantic transfer target.
+    While(HIRWhileStatement),
     /// A return statement checked against the surrounding function result type.
     Return(HIRReturnStatement),
     /// A statement-position scrap reference with checked definition bodies.
@@ -801,6 +805,7 @@ impl HIRStatement {
             HIRStatement::Binding(statement) => statement.span(),
             HIRStatement::Assignment(statement) => statement.span(),
             HIRStatement::Conditional(statement) => statement.span(),
+            HIRStatement::While(statement) => statement.span(),
             HIRStatement::Return(statement) => statement.span(),
             HIRStatement::ScrapReference(statement) => statement.span(),
         }
@@ -813,6 +818,7 @@ impl HIRStatement {
             HIRStatement::Binding(statement) => statement.control_flow_summary(),
             HIRStatement::Assignment(statement) => statement.control_flow_summary(),
             HIRStatement::Conditional(statement) => statement.control_flow_summary(),
+            HIRStatement::While(statement) => statement.control_flow_summary(),
             HIRStatement::Return(statement) => statement.control_flow_summary(),
             HIRStatement::ScrapReference(statement) => statement.control_flow_summary(),
         }
@@ -833,6 +839,14 @@ impl HIRStatement {
                     .as_ref()
                     .is_some_and(|block| block.statements.iter().any(HIRStatement::contains_error))
             }
+            Self::While(statement) => {
+                statement.condition.contains_error()
+                    || statement
+                        .body
+                        .statements
+                        .iter()
+                        .any(HIRStatement::contains_error)
+            }
             Self::Return(statement) => statement.expression.contains_error(),
             Self::ScrapReference(statement) => statement
                 .definition_bodies
@@ -840,6 +854,49 @@ impl HIRStatement {
                 .flat_map(|body| &body.statements)
                 .any(HIRStatement::contains_error),
         }
+    }
+}
+
+/// HIR for one condition-controlled `while` statement.
+///
+/// The condition retains its explicit conversion to canonical `Bool`, while
+/// the body remains a structured nested block. `target` names the loop itself,
+/// rather than either of its eventual CFG blocks, so future `break` and
+/// `continue` transfers can resolve source meaning before lowering chooses an
+/// exit or header destination.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HIRWhileStatement {
+    span: Span,
+    target: HIRControlTransferTargetID,
+    condition: HIRExpression,
+    body: HIRBlock,
+    control_flow_summary: HIRControlFlowSummary,
+}
+
+impl HIRWhileStatement {
+    /// Returns the complete source extent from `while` through the body.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the stable function-owned identity of this loop construct.
+    pub fn target(&self) -> HIRControlTransferTargetID {
+        self.target
+    }
+
+    /// Returns the condition after explicit conversion to canonical `Bool`.
+    pub fn condition(&self) -> &HIRExpression {
+        &self.condition
+    }
+
+    /// Returns the nested block repeated while the condition succeeds.
+    pub fn body(&self) -> &HIRBlock {
+        &self.body
+    }
+
+    /// Returns the conservative structural outcomes of evaluating the loop.
+    pub fn control_flow_summary(&self) -> &HIRControlFlowSummary {
+        &self.control_flow_summary
     }
 }
 
@@ -1826,13 +1883,16 @@ struct SequenceReachability {
 /// Mutable state shared by one effective function-body statement sequence.
 ///
 /// A literate scrap reference splices each definition body into the caller's
-/// semantic order.  Both lexical visibility and reachability must therefore
-/// advance through those definitions before checking the following source
-/// statement.  Bundling the two cursors prevents recursive scrap checking from
-/// accidentally sharing one while resetting the other.
+/// semantic order. Lexical visibility, reachability, and declaration-owned
+/// control-target allocation must therefore all advance through those
+/// definitions before checking the following source statement. Bundling the
+/// three cursors prevents recursive scrap checking from resetting any one of
+/// them and makes loop-target ordinals follow the same effective order as name
+/// lookup and diagnostics.
 struct EffectiveStatementSequence {
     local_bindings: LocalBindingEnvironment,
     reachability: SequenceReachability,
+    control_transfer_targets: HIRControlTransferTargetAllocator,
 }
 
 impl EffectiveStatementSequence {
@@ -1840,6 +1900,7 @@ impl EffectiveStatementSequence {
         Self {
             local_bindings: LocalBindingEnvironment::new(owner, future_local_bindings),
             reachability: SequenceReachability::reachable_entry(),
+            control_transfer_targets: HIRControlTransferTargetAllocator::new(owner),
         }
     }
 }
@@ -2437,6 +2498,7 @@ enum CheckedStatementDraft {
         arms: Vec<CheckedConditionalArmDraft>,
         else_block: Option<HIRBlock>,
     },
+    While(while_checking::CheckedWhileStatementDraft),
     Return {
         owner: solver::InferenceDraftOwner,
         span: Span,
@@ -2468,6 +2530,7 @@ impl CheckedStatementDraft {
             Self::Expression { .. }
             | Self::Assignment(_)
             | Self::Conditional { .. }
+            | Self::While(_)
             | Self::Return { .. }
             | Self::ScrapReference { .. } => None,
         }
@@ -2539,6 +2602,9 @@ impl CheckedStatementDraft {
                     else_block,
                     control_flow_summary,
                 })
+            }
+            Self::While(loop_statement) => {
+                HIRStatement::While(loop_statement.zonk(checker, solved)?)
             }
             Self::Return {
                 owner,
@@ -6221,25 +6287,16 @@ impl<'syntax> SemanticChecker<'syntax> {
                 environment,
                 sequence,
             ),
-            StatementSyntax::While(loop_statement) => {
-                // Parsing may publish a complete loop CST before checked loop
-                // HIR and CFG lowering are available. Reject the whole node at
-                // this boundary: partially checking its condition or body
-                // could manufacture meaning that infallible lowering cannot
-                // preserve.
-                self.emit_inference_diagnostic(
+            StatementSyntax::While(loop_statement) => self
+                .check_while_statement(
                     statement_root,
-                    Diagnostic::new(
-                        Severity::Error,
-                        "`while` is not implemented by semantic checking yet",
-                        Label::new(
-                            loop_statement.while_token().span(),
-                            "this loop cannot be checked or compiled yet",
-                        ),
-                    ),
-                );
-                None
-            }
+                    statement.code_block_index,
+                    loop_statement,
+                    return_type,
+                    environment,
+                    sequence,
+                )
+                .map(CheckedStatementDraft::While),
             StatementSyntax::Return(statement) => {
                 let environment = environment.with_local_bindings(&sequence.local_bindings);
                 Some(self.check_return_statement(
@@ -6335,7 +6392,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
 
         let else_block = if let Some(clause) = statement.else_clause() {
-            let checked = self.check_nested_conditional_block(
+            let checked = self.check_nested_statement_block(
                 statement_root,
                 code_block_index,
                 clause.body(),
@@ -6380,7 +6437,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             self.types.bool_type(),
             &condition_environment,
         );
-        let body = self.check_nested_conditional_block(
+        let body = self.check_nested_statement_block(
             statement_root,
             arm.code_block_index,
             arm.body,
@@ -6396,13 +6453,13 @@ impl<'syntax> SemanticChecker<'syntax> {
         })
     }
 
-    /// Checks one conditional body inside an isolated nested statement scope.
+    /// Checks one structured-statement body in an isolated nested scope.
     ///
     /// Scope teardown is unconditional: even a diagnosed body must consume its
     /// precomputed future plan, discard every branch-local active binding, and
     /// restore the enclosing sequence's reachability cursor before a sibling is
     /// visited.
-    fn check_nested_conditional_block(
+    fn check_nested_statement_block(
         &mut self,
         statement_root: &ActiveInferenceRoot,
         code_block_index: usize,
@@ -8194,6 +8251,7 @@ impl<'program> HIRTreeDumper<'program> {
             HIRStatement::Binding(statement) => self.dump_binding_statement(statement),
             HIRStatement::Assignment(statement) => self.dump_assignment_statement(statement),
             HIRStatement::Conditional(statement) => self.dump_conditional_statement(statement),
+            HIRStatement::While(statement) => self.dump_while_statement(statement),
             HIRStatement::Return(statement) => self.dump_return_statement(statement),
             HIRStatement::ScrapReference(statement) => self.dump_scrap_reference(statement),
         }
@@ -8215,6 +8273,19 @@ impl<'program> HIRTreeDumper<'program> {
                 dumper.line("else body");
                 dumper.indented(|dumper| dumper.dump_block(else_block));
             }
+        });
+    }
+
+    fn dump_while_statement(&mut self, statement: &HIRWhileStatement) {
+        self.line(format_args!(
+            "while statement target#{}",
+            statement.target().ordinal()
+        ));
+        self.indented(|dumper| {
+            dumper.line("condition");
+            dumper.indented(|dumper| dumper.dump_expression(statement.condition()));
+            dumper.line("body");
+            dumper.indented(|dumper| dumper.dump_block(statement.body()));
         });
     }
 

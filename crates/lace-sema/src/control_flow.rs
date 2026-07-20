@@ -32,6 +32,38 @@ pub struct HIRControlTransferTargetID {
     ordinal: usize,
 }
 
+/// Allocates declaration-owned transfer targets in effective statement order.
+///
+/// Function exit always owns ordinal zero. Structured statements and, later,
+/// source control-transfer destinations consume the remaining ordinals while
+/// semantic checking walks the effective statement sequence. Keeping that
+/// counter in one value prevents nested blocks and literate scrap expansions
+/// from inventing competing notions of source order.
+pub(crate) struct HIRControlTransferTargetAllocator {
+    owner: DeclRef,
+    next_statement_ordinal: usize,
+}
+
+impl HIRControlTransferTargetAllocator {
+    /// Starts a function-local target space immediately after its exit target.
+    pub(crate) fn new(owner: DeclRef) -> Self {
+        Self {
+            owner,
+            next_statement_ordinal: 1,
+        }
+    }
+
+    /// Reserves the next structured-statement target in effective source order.
+    pub(crate) fn allocate_statement_target(&mut self) -> HIRControlTransferTargetID {
+        let target = HIRControlTransferTargetID {
+            owner: self.owner,
+            ordinal: self.next_statement_ordinal,
+        };
+        self.next_statement_ordinal += 1;
+        target
+    }
+}
+
 impl HIRControlTransferTargetID {
     pub(crate) fn function_exit(owner: DeclRef) -> Self {
         Self { owner, ordinal: 0 }
@@ -187,6 +219,22 @@ impl HIRControlFlowSummary {
             self = self.union_with_alternative(alternative);
         }
         self
+    }
+
+    /// Summarizes a condition-controlled loop without constant evaluation.
+    ///
+    /// A normally completing condition can either be false, which reaches the
+    /// following statement, or true, which evaluates the body. A normally
+    /// completing body returns to the same structural choice, so repeating it
+    /// cannot add an outcome kind beyond those already present in the body.
+    /// This finite summary deliberately retains the false continuation even for
+    /// a source literal `true`; constant control-flow reasoning is a separate
+    /// optimization concern rather than a semantic reachability rule.
+    pub(crate) fn while_loop(condition: &Self, body: &Self) -> Self {
+        let condition_false = Self::normal();
+        condition
+            .clone()
+            .then_alternatives([body, &condition_false])
     }
 
     pub(crate) fn then_transfer(

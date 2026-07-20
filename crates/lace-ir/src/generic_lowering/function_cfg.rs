@@ -31,6 +31,14 @@
 //! siblings nor the continuation. Straight-line assignment replaces one entry
 //! only after its right-hand side has read the old environment.
 //!
+//! A loop allocates a distinct header, body, and exit before lowering nested
+//! content. Assignments in its complete checked body identify which outer
+//! locals need header parameters. The preheader supplies their old versions,
+//! the condition reads the parameterized header environment, and a continuing
+//! body supplies its final versions on the backedge. The false exit republishes
+//! the header environment, preserving the zero-iteration path without lowering
+//! source locals through memory.
+//!
 //! # Expression translation
 //!
 //! This module translates expressions only because it owns the exact block in
@@ -64,6 +72,10 @@ use crate::{
 
 use super::Lowerer;
 
+mod loops;
+
+use loops::ActiveLoopLoweringFrames;
+
 /// One local's current function-local SSA realization.
 ///
 /// Checked HIR preserves a local as a place, while generic lowering represents
@@ -82,9 +94,10 @@ struct LoweredLocalValue {
 ///
 /// Forking clones the complete lexical view for an alternative. Joining later
 /// projects only identities that existed before the fork, so bindings created
-/// inside an arm cannot escape. The same abstraction is intentionally suitable
-/// for loop lowering: a loop header will publish versions before its condition,
-/// while its backedges will supply later snapshots of the same outer identities.
+/// inside an arm cannot escape. Loop lowering uses the same abstraction: a
+/// header publishes parameter versions before its condition, each backedge
+/// supplies the body's final versions, and the false exit restores the header
+/// view so body-local identities cannot escape.
 #[derive(Clone, Debug, Default)]
 struct CurrentLocalValues {
     by_binding: HashMap<LocalBindingID, LoweredLocalValue>,
@@ -178,6 +191,8 @@ pub(super) struct CheckedFunctionCFGLowerer {
     local_values: CurrentLocalValues,
     published_local_ids: HashSet<LocalBindingID>,
     next_conditional_ordinal: usize,
+    next_while_ordinal: usize,
+    active_loop_frames: ActiveLoopLoweringFrames,
 }
 
 impl CheckedFunctionCFGLowerer {
@@ -206,6 +221,8 @@ impl CheckedFunctionCFGLowerer {
             local_values: CurrentLocalValues::default(),
             published_local_ids: HashSet::new(),
             next_conditional_ordinal: 0,
+            next_while_ordinal: 0,
+            active_loop_frames: ActiveLoopLoweringFrames::default(),
         }
     }
 
@@ -277,6 +294,7 @@ impl CheckedFunctionCFGLowerer {
             HIRStatement::Binding(binding) => self.lower_binding(binding, lowerer),
             HIRStatement::Assignment(assignment) => self.lower_assignment(assignment, lowerer),
             HIRStatement::Conditional(conditional) => self.lower_conditional(conditional, lowerer),
+            HIRStatement::While(loop_statement) => self.lower_while(loop_statement, lowerer),
             HIRStatement::Return(returned) => self.lower_return(
                 returned.target(),
                 returned.expression(),

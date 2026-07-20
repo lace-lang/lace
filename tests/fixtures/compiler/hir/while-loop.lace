@@ -1,0 +1,28 @@
+// RUN: %{lace} compile %s --emit hir | %{filecheck} %s
+
+func replace_once(condition: Bool, old: Int32, replacement: Int32) -> Int32
+{
+    var current = old
+    var running = condition
+    while running
+    {
+        running = false
+        current = replacement
+    }
+    return current
+}
+
+// CHECK-LABEL: function replace_once(condition: Bool, old: Int32, replacement: Int32) -> Int32
+// CHECK: var current local#0 : Int32
+// CHECK: var running local#1 : Bool
+// CHECK: while statement target#1
+// CHECK-NEXT: condition
+// CHECK: coercion identity : Bool
+// CHECK: read local#1 : Bool
+// CHECK: body
+// CHECK: assign local#1 : Bool
+// CHECK: boolean false : Bool
+// CHECK: assign local#0 : Int32
+// CHECK: parameter replacement : Int32
+// CHECK: return
+// CHECK: read local#0 : Int32

@@ -156,6 +156,9 @@ fn type_values_embed_through_semantic_categories_without_changing_identity() {
         lace_sema::HIRStatement::Conditional(_) => {
             panic!("the source body should not contain a conditional statement")
         }
+        lace_sema::HIRStatement::While(_) => {
+            panic!("the source body should not contain a while statement")
+        }
         lace_sema::HIRStatement::Expression(_) => {
             panic!("the source body should not contain an expression statement")
         }

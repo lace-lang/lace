@@ -1,0 +1,9 @@
+// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+
+func invalid(value: Int32) -> Unit
+{
+    while value {}
+}
+
+// CHECK: error: expected `Bool`, found `Int32`
+// CHECK: while-condition-type.lace:5:11: expression has the wrong type

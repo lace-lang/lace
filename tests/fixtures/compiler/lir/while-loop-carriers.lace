@@ -1,0 +1,24 @@
+// RUN: %{lace} compile %s --emit lir | %{filecheck} %s
+
+func replace_once(condition: Bool, old: Int32, replacement: Int32) -> Int32
+{
+    var current = old
+    var running = condition
+    while running
+    {
+        running = false
+        current = replacement
+    }
+    return current
+}
+
+// CHECK-LABEL: function replace_once(condition: Bool, old: Int32, replacement: Int32) -> Int32
+// CHECK-NEXT: block block<0>() [entry] [display: entry]
+// CHECK-NEXT: branch block<1>(%1, %0)
+// CHECK-NEXT: block block<1>(%3: Int32, %4: Bool) [display: while.0.header]
+// CHECK-NEXT: branch_if %4 then block<2>() else block<3>()
+// CHECK-NEXT: block block<2>() [display: while.0.body]
+// CHECK-NEXT: %5 = boolean false : Bool
+// CHECK-NEXT: branch block<1>(%2, %5)
+// CHECK-NEXT: block block<3>() [display: while.0.exit]
+// CHECK-NEXT: return %3

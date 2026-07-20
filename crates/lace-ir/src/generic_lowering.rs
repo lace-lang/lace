@@ -1593,6 +1593,10 @@ impl<'program> Lowerer<'program> {
                         self.discover_block(else_block);
                     }
                 }
+                HIRStatement::While(loop_statement) => {
+                    self.discover_expression(loop_statement.condition());
+                    self.discover_block(loop_statement.body());
+                }
                 HIRStatement::Return(returned) => self.discover_expression(returned.expression()),
                 HIRStatement::ScrapReference(scrap) => {
                     for body in scrap.definition_bodies() {

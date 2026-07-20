@@ -1,0 +1,20 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --emit executable -o %{artifact}
+// RUN: exit 120 -- %{artifact}
+
+func factorial(n: Int32) -> Int32
+{
+    var result: Int32 = 1
+    var factor = n
+    while 1 < factor
+    {
+        result = result * factor
+        factor = factor - 1
+    }
+    return result
+}
+
+func main() -> Int32
+{
+    return factorial(5)
+}
