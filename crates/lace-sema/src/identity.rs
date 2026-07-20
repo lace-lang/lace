@@ -102,6 +102,100 @@ impl SyntaxID {
     }
 }
 
+// ## Operator Metadata Identity
+//
+// Operator metadata belongs to provider closures rather than lexical scopes.
+// Separate owner-qualified handles keep that graph out of declaration lookup
+// while retaining the same cross-program safety as every other semantic store.
+
+/// Identifies one provider of operator metadata in a semantic program.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct OperatorMetadataProviderID {
+    program: SemanticProgramID,
+    index: usize,
+}
+
+impl OperatorMetadataProviderID {
+    pub(crate) fn new(program: SemanticProgramID, index: usize) -> Self {
+        Self { program, index }
+    }
+
+    pub(crate) fn belongs_to(self, program: SemanticProgramID) -> bool {
+        self.program == program
+    }
+
+    /// Returns the table index used for diagnostics and directed debugging.
+    pub fn index(self) -> usize {
+        self.index
+    }
+}
+
+/// Identifies one transitive operator-metadata provider closure.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct OperatorMetadataClosureID {
+    program: SemanticProgramID,
+    index: usize,
+}
+
+impl OperatorMetadataClosureID {
+    pub(crate) fn new(program: SemanticProgramID, index: usize) -> Self {
+        Self { program, index }
+    }
+
+    pub(crate) fn belongs_to(self, program: SemanticProgramID) -> bool {
+        self.program == program
+    }
+
+    /// Returns the table index used for diagnostics and directed debugging.
+    pub fn index(self) -> usize {
+        self.index
+    }
+}
+
+/// Identifies one named precedence-group declaration.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct PrecedenceGroupID {
+    program: SemanticProgramID,
+    index: usize,
+}
+
+impl PrecedenceGroupID {
+    pub(crate) fn new(program: SemanticProgramID, index: usize) -> Self {
+        Self { program, index }
+    }
+
+    pub(crate) fn belongs_to(self, program: SemanticProgramID) -> bool {
+        self.program == program
+    }
+
+    /// Returns the table index used for diagnostics and directed debugging.
+    pub fn index(self) -> usize {
+        self.index
+    }
+}
+
+/// Identifies one exact fixity-and-spelling operator declaration.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct OperatorDeclarationID {
+    program: SemanticProgramID,
+    index: usize,
+}
+
+impl OperatorDeclarationID {
+    pub(crate) fn new(program: SemanticProgramID, index: usize) -> Self {
+        Self { program, index }
+    }
+
+    pub(crate) fn belongs_to(self, program: SemanticProgramID) -> bool {
+        self.program == program
+    }
+
+    /// Returns the table index used for diagnostics and directed debugging.
+    pub fn index(self) -> usize {
+        self.index
+    }
+}
+
 /// Identifies one lexical declaration scope.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ScopeID {

@@ -3,7 +3,9 @@ use std::error::Error;
 use std::fmt;
 
 use lace_diagnostics::{Diagnostic, Label, Severity};
-use lace_lex::{LexedCodeBlock, LexemeKind, OperatorFixity, TokenKind, TriviaKind};
+pub use lace_lex::OperatorFixity;
+
+use lace_lex::{LexedCodeBlock, LexemeKind, TokenKind, TriviaKind};
 use lace_literate::{ResolvedScrapGraph, TokenRange};
 use lace_source::{BytePosition, Span};
 

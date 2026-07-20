@@ -411,6 +411,12 @@ same generic inference, conversions, conformance evidence, default comparison,
 and ambiguity rules as a two-argument function call. There is no separate
 operator-overload ranking system.
 
+An operator function used to satisfy an interface requirement must carry the
+same exact operator-declaration identity as that requirement, in addition to
+the ordinary exact callable-contract checks. Matching only the symbol spelling,
+parameter types, and result type is insufficient; a non-operator callable
+cannot satisfy an operator requirement by coincidence.
+
 Failure to find visible metadata for the exact `(infix, spelling)` key is an
 *unknown operator* error. If the metadata exists but none of its ordinary
 function overloads applies to the two operands, the error is instead the usual
@@ -1419,6 +1425,19 @@ closure, and source or import order cannot choose among duplicates. In
 particular, code may add ordinary function overloads that implement a visible
 standard operator, but it may not redeclare that operator's metadata or create
 a second declaration that impersonates it.
+
+`precedence` and `operator` declarations consequently occur only at provider
+level. They are not permitted inside an `implement` body: an implementation may
+add ordinary operator functions for metadata already visible through its
+provider closure, but it cannot create implementation-local metadata. This
+restriction keeps metadata visibility independent of the lexical scope in
+which a particular overload is found.
+
+> Until imports and re-exports are represented explicitly, the prototype
+> models one provider closure as the embedded prelude plus every module chunk
+> supplied in the same semantic input. The dedicated provider identities are
+> retained so this temporary whole-input approximation does not become a
+> lexical-lookup or source-order rule.
 
 For example, the second declaration here is an error rather than a harmless
 redeclaration or a new overload:

@@ -15,6 +15,7 @@ mod identity;
 mod implicit_conversions;
 mod local_scope;
 mod locals;
+mod operator_metadata;
 mod overload;
 mod prelude;
 mod protocol_checking;
@@ -60,12 +61,20 @@ pub use generic_constraints::{
     ConformanceEvidence, GenericConformanceRequirement, GenericConformanceRequirementRef,
 };
 pub use identity::{
-    ConformanceWitnessID, DeclBindingID, DeclContentID, ProtocolConstructorID,
-    ProtocolPropositionID, ScopeID, SemanticProgramID, SubstitutionEnvironmentID, SyntaxID, TypeID,
+    ConformanceWitnessID, DeclBindingID, DeclContentID, OperatorDeclarationID,
+    OperatorMetadataClosureID, OperatorMetadataProviderID, PrecedenceGroupID,
+    ProtocolConstructorID, ProtocolPropositionID, ScopeID, SemanticProgramID,
+    SubstitutionEnvironmentID, SyntaxID, TypeID,
 };
 pub use locals::{
     HIRBindingPattern, HIRBindingStatement, HIRLocalBinding, HIRLocalPlace, HIRPlace,
     HIRPlaceCapabilities, HIRPlaceReadExpression, LocalBindingID,
+};
+pub use operator_metadata::{
+    OperatorCallable, OperatorCallableRole, OperatorDeclaration, OperatorKey,
+    OperatorMetadataClosure, OperatorMetadataLookupError, OperatorMetadataProvider,
+    OperatorMetadataProviderSource, OperatorMetadataStore, PrecedenceAssociativity,
+    PrecedenceComparison, PrecedenceGroup,
 };
 pub use prelude::{
     CheckedPrelude, CompilerPreludeRoles, ImplicitConvertibilityRole, PreludeSyntaxInput,
@@ -99,6 +108,7 @@ use local_scope::{
     ActiveLocalResolution, ActiveLocalTypeShadow, FutureLocalBinding, LocalBindingEnvironment,
     LocalBindingIntroduction,
 };
+use operator_metadata::{OperatorCallableSource, OperatorMetadataIndexer};
 use overload::{DeferredCall, DeferredExplicitGenericArguments, DeferredOverloadSet};
 use solver::{
     ActiveInferenceRoot, InferenceRootBoundary, InferenceRootClosureReason, SolvedInferenceRoot,
@@ -147,6 +157,9 @@ use lace_syntax::{
 /// explicit later capabilities. Literate scrap references should be resolved
 /// and parsed by a higher layer before this API
 /// is asked to check their contents.
+/// Provider-scoped infix operator declarations and precedence groups are
+/// indexed eagerly across the complete input, while their ordinary function
+/// overloads and interface requirements retain exact metadata identities.
 pub fn check_module(module: &ModuleSyntax) -> Result<CheckedProgram, SemanticError> {
     let input = ModuleSyntaxInput::new(0, module);
 
@@ -219,6 +232,7 @@ pub fn check_modules_with_prelude_and_scraps(
 pub struct CheckedProgram {
     types: TypeStore,
     declarations: DeclarationIndex,
+    operator_metadata: OperatorMetadataStore,
     protocols: ProtocolStore,
     semantic_database: SemanticDatabase,
     compile_time_terms: CompileTimeTermStore,
@@ -235,6 +249,11 @@ impl CheckedProgram {
     /// Returns the program-owned declaration inventory.
     pub fn declarations(&self) -> &DeclarationIndex {
         &self.declarations
+    }
+
+    /// Returns validated operator declarations and precedence meaning.
+    pub fn operator_metadata(&self) -> &OperatorMetadataStore {
+        &self.operator_metadata
     }
 
     /// Returns program-owned protocol constructors, propositions, and witnesses.
@@ -1387,27 +1406,48 @@ enum IndexedTopLevelPlacement {
     Module(usize),
 }
 
-/// Source role of a parsed operator-function signature at the staging boundary.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum OperatorFunctionSyntaxRole {
-    Declaration,
-    Requirement,
-}
-
-impl OperatorFunctionSyntaxRole {
-    fn description(self) -> &'static str {
-        match self {
-            Self::Declaration => "declaration",
-            Self::Requirement => "requirement",
-        }
-    }
-}
-
 impl IndexedTopLevelPlacement {
     fn function_placement(self) -> IndexedFunctionPlacement {
         match self {
             Self::Prelude => IndexedFunctionPlacement::Prelude,
             Self::Module(index) => IndexedFunctionPlacement::Module(index),
+        }
+    }
+}
+
+/// Complete traversal context for one declaration-owned lexical scope.
+///
+/// Declaration syntax can be reached through module, prelude, implementation,
+/// and literate-scrap paths. Keeping those correlated coordinates together
+/// prevents recursive indexing from accidentally changing provenance while
+/// retaining a stale scope, placement, or operator-metadata provider.
+#[derive(Clone, Copy)]
+struct DeclarationIndexingContext {
+    domain: DeclarationSyntaxDomain,
+    top_level_placement: IndexedTopLevelPlacement,
+    metadata_provider: OperatorMetadataProviderID,
+    code_block_index: usize,
+    declaration_scope: ScopeID,
+    implementation_content: Option<DeclContentID>,
+}
+
+impl DeclarationIndexingContext {
+    fn implementation_body(
+        self,
+        declaration_scope: ScopeID,
+        implementation_content: DeclContentID,
+    ) -> Self {
+        Self {
+            declaration_scope,
+            implementation_content: Some(implementation_content),
+            ..self
+        }
+    }
+
+    fn scrap_definition(self, code_block_index: usize) -> Self {
+        Self {
+            code_block_index,
+            ..self
         }
     }
 }
@@ -1853,6 +1893,7 @@ pub struct CallableContract {
     exposed_declaration: DeclRef,
     local_generic: Option<GenericSignature>,
     callable_declaration: DeclRef,
+    operator_declaration: Option<OperatorDeclarationID>,
     signature: CallableSignature,
 }
 
@@ -1861,12 +1902,14 @@ impl CallableContract {
         exposed_declaration: DeclRef,
         local_generic: Option<GenericSignature>,
         callable_declaration: DeclRef,
+        operator_declaration: Option<OperatorDeclarationID>,
         signature: CallableSignature,
     ) -> Self {
         Self {
             exposed_declaration,
             local_generic,
             callable_declaration,
+            operator_declaration,
             signature,
         }
     }
@@ -1900,6 +1943,15 @@ impl CallableContract {
         self.callable_declaration
     }
 
+    /// Returns the exact operator metadata implemented or required, if any.
+    ///
+    /// Operator identity is part of a callable's semantic role. In particular,
+    /// a same-spelling ordinary function cannot satisfy an operator protocol
+    /// requirement solely because its parameter and result types agree.
+    pub fn operator_declaration(&self) -> Option<OperatorDeclarationID> {
+        self.operator_declaration
+    }
+
     /// Returns the canonical positional and result types.
     pub fn signature(&self) -> &CallableSignature {
         &self.signature
@@ -1921,6 +1973,24 @@ impl CallableContract {
             },
             None => DeclarationSignature::Ordinary(self.signature.clone()),
         }
+    }
+
+    /// Tests the complete exact contract used for interface satisfaction.
+    ///
+    /// Callable-signature equivalence handles alpha-renamed local generics;
+    /// operator identity is an additional nominal role and must agree exactly.
+    fn exactly_matches(
+        &self,
+        expected: &Self,
+        types: &TypeStore,
+        protocols: &ProtocolStore,
+    ) -> bool {
+        self.operator_declaration == expected.operator_declaration
+            && self.declaration_signature().equivalent_to(
+                &expected.declaration_signature(),
+                types,
+                protocols,
+            )
     }
 }
 
@@ -2195,6 +2265,10 @@ struct SemanticChecker<'syntax> {
     types: TypeStore,
     solver: solver::Solver,
     declarations: DeclarationIndex,
+    /// Syntax-backed metadata shells consumed by the eager sealing phase.
+    operator_metadata_indexer: Option<OperatorMetadataIndexer<'syntax>>,
+    /// Validated metadata available to later signature and protocol checks.
+    operator_metadata: Option<OperatorMetadataStore>,
     protocols: ProtocolStore,
     semantic_database: SemanticDatabase,
     compile_time_terms: CompileTimeTermStore,
@@ -2409,6 +2483,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             types,
             solver,
             declarations,
+            operator_metadata_indexer: Some(OperatorMetadataIndexer::new(program)),
+            operator_metadata: None,
             protocols,
             semantic_database: SemanticDatabase::new(),
             compile_time_terms: CompileTimeTermStore::new(),
@@ -2457,22 +2533,52 @@ impl<'syntax> SemanticChecker<'syntax> {
             .collect::<Vec<_>>();
 
         if let Some(prelude) = prelude {
+            let metadata_provider = self.register_operator_metadata_provider(
+                OperatorMetadataProviderSource::EmbeddedPrelude {
+                    code_block_index: prelude.code_block_index(),
+                    span: prelude.module().span(),
+                },
+            );
             self.index_declarations_in_scope(
-                DeclarationSyntaxDomain::Prelude,
-                IndexedTopLevelPlacement::Prelude,
-                prelude.code_block_index(),
-                self.declarations.prelude_scope(),
-                None,
+                DeclarationIndexingContext {
+                    domain: DeclarationSyntaxDomain::Prelude,
+                    top_level_placement: IndexedTopLevelPlacement::Prelude,
+                    metadata_provider,
+                    code_block_index: prelude.code_block_index(),
+                    declaration_scope: self.declarations.prelude_scope(),
+                    implementation_content: None,
+                },
                 prelude.module().declarations(),
             );
         }
 
         for (output_module_index, module) in modules.iter().enumerate() {
-            self.index_declarations(
+            let metadata_provider = self.register_operator_metadata_provider(
+                OperatorMetadataProviderSource::ModuleChunk {
+                    output_module_index,
+                    code_block_index: module.code_block_index(),
+                    span: module.module().span(),
+                },
+            );
+            self.index_declarations_with_provider(
                 output_module_index,
+                metadata_provider,
                 module.code_block_index(),
                 module.module().declarations(),
             );
+        }
+
+        // Operator metadata is an eager whole-provider invariant. Sealing here
+        // permits every forward reference while ensuring unused duplicates,
+        // unknown groups, and graph cycles diagnose before semantic roots can
+        // make declaration demand appear source-order dependent.
+        let metadata_indexer = self
+            .operator_metadata_indexer
+            .take()
+            .expect("operator metadata seals exactly once after indexing");
+        match metadata_indexer.seal() {
+            Ok(store) => self.operator_metadata = Some(store),
+            Err(diagnostics) => self.diagnostics.extend(diagnostics),
         }
 
         // Namespace validity precedes every declaration-specific root. The
@@ -2722,18 +2828,57 @@ impl<'syntax> SemanticChecker<'syntax> {
         })
     }
 
+    fn register_operator_metadata_provider(
+        &mut self,
+        source: OperatorMetadataProviderSource,
+    ) -> OperatorMetadataProviderID {
+        self.operator_metadata_indexer
+            .as_mut()
+            .expect("metadata providers are registered before sealing")
+            .register_provider(source)
+    }
+
+    #[cfg(test)]
     fn index_declarations(
         &mut self,
         output_module_index: usize,
         code_block_index: usize,
         declarations: &'syntax [DeclarationSyntax],
     ) {
-        self.index_declarations_in_scope(
-            DeclarationSyntaxDomain::Source,
-            IndexedTopLevelPlacement::Module(output_module_index),
+        let provider_span = declarations
+            .first()
+            .map(DeclarationSyntax::span)
+            .expect("focused declaration-index tests provide a nonempty module");
+        let metadata_provider =
+            self.register_operator_metadata_provider(OperatorMetadataProviderSource::ModuleChunk {
+                output_module_index,
+                code_block_index,
+                span: provider_span,
+            });
+        self.index_declarations_with_provider(
+            output_module_index,
+            metadata_provider,
             code_block_index,
-            self.declarations.module_scope(),
-            None,
+            declarations,
+        );
+    }
+
+    fn index_declarations_with_provider(
+        &mut self,
+        output_module_index: usize,
+        metadata_provider: OperatorMetadataProviderID,
+        code_block_index: usize,
+        declarations: &'syntax [DeclarationSyntax],
+    ) {
+        self.index_declarations_in_scope(
+            DeclarationIndexingContext {
+                domain: DeclarationSyntaxDomain::Source,
+                top_level_placement: IndexedTopLevelPlacement::Module(output_module_index),
+                metadata_provider,
+                code_block_index,
+                declaration_scope: self.declarations.module_scope(),
+                implementation_content: None,
+            },
             declarations,
         );
     }
@@ -2746,167 +2891,72 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// checking and HIR emission.
     fn index_declarations_in_scope(
         &mut self,
-        domain: DeclarationSyntaxDomain,
-        top_level_placement: IndexedTopLevelPlacement,
-        code_block_index: usize,
-        declaration_scope: ScopeID,
-        implementation_content: Option<DeclContentID>,
+        context: DeclarationIndexingContext,
         declarations: &'syntax [DeclarationSyntax],
     ) {
         for declaration in declarations {
             match declaration {
                 DeclarationSyntax::Alias(alias) => {
-                    self.index_alias(
-                        domain,
-                        code_block_index,
-                        declaration_scope,
-                        implementation_content,
-                        alias,
-                    );
+                    self.index_alias(context, alias);
                 }
                 DeclarationSyntax::Function(function) => {
-                    if function.signature().fixity_modifier().is_some() {
-                        // Repeated literate references may present this exact
-                        // syntax occurrence more than once. Claim its span
-                        // before diagnosing so rejected declarations preserve
-                        // the same one-occurrence rule as indexed declarations.
-                        if self.claimed_declaration_spans.insert(function.span()) {
-                            self.diagnose_unimplemented_operator_function_signature(
-                                function.signature(),
-                                OperatorFunctionSyntaxRole::Declaration,
+                    self.index_function(context, function);
+                }
+                DeclarationSyntax::Interface(interface) => {
+                    self.index_interface(context, interface);
+                }
+                DeclarationSyntax::Implementation(implementation) => {
+                    self.index_implementation(context, implementation);
+                }
+                DeclarationSyntax::Operator(operator) => {
+                    if context.implementation_content.is_some() {
+                        if self.claimed_declaration_spans.insert(operator.span()) {
+                            self.diagnose_implementation_local_operator_metadata(
+                                operator.infix_token().span(),
                             );
                         }
                         continue;
                     }
-                    self.index_function(
-                        domain,
-                        top_level_placement,
-                        code_block_index,
-                        declaration_scope,
-                        implementation_content,
-                        function,
-                    );
-                }
-                DeclarationSyntax::Interface(interface) => {
-                    let contains_operator_requirement =
-                        interface.body().requirements().iter().any(|requirement| {
-                            let InterfaceRequirementSyntax::Function(requirement) = requirement;
-                            requirement.signature().fixity_modifier().is_some()
-                        });
-                    if contains_operator_requirement {
-                        if self.claimed_declaration_spans.insert(interface.span()) {
-                            for requirement in interface.body().requirements() {
-                                let InterfaceRequirementSyntax::Function(requirement) = requirement;
-                                if requirement.signature().fixity_modifier().is_some() {
-                                    self.diagnose_unimplemented_operator_function_signature(
-                                        requirement.signature(),
-                                        OperatorFunctionSyntaxRole::Requirement,
-                                    );
-                                }
-                            }
-                        }
-                        // A partially indexed interface would publish a
-                        // different contract from its source. Reject the whole
-                        // declaration until every requirement has meaning.
-                        continue;
-                    }
-                    self.index_interface(
-                        domain,
-                        code_block_index,
-                        declaration_scope,
-                        implementation_content,
-                        interface,
-                    );
-                }
-                DeclarationSyntax::Implementation(implementation) => {
-                    self.index_implementation(
-                        domain,
-                        top_level_placement,
-                        code_block_index,
-                        declaration_scope,
-                        implementation_content,
-                        implementation,
-                    );
-                }
-                DeclarationSyntax::Operator(operator) => {
-                    if !self.claimed_declaration_spans.insert(operator.span()) {
-                        continue;
-                    }
-                    // Operator metadata must never be allocated in ordinary
-                    // lexical declaration lookup. Until a dedicated metadata
-                    // identity exists, rejection is the only honest boundary:
-                    // successful checking must not discard source meaning.
-                    self.emit_diagnostic(Diagnostic::new(
-                        Severity::Error,
-                        "operator declarations are not semantically implemented yet",
-                        Label::new(
-                            operator.infix_token().span(),
-                            "semantic checking cannot index this `infix operator` declaration",
-                        ),
-                    ));
+                    self.operator_metadata_indexer
+                        .as_mut()
+                        .expect("metadata shells are indexed before sealing")
+                        .index_operator(context.metadata_provider, operator);
                 }
                 DeclarationSyntax::PrecedenceGroup(precedence) => {
-                    if !self.claimed_declaration_spans.insert(precedence.span()) {
+                    if context.implementation_content.is_some() {
+                        if self.claimed_declaration_spans.insert(precedence.span()) {
+                            self.diagnose_implementation_local_operator_metadata(
+                                precedence.precedence_token().span(),
+                            );
+                        }
                         continue;
                     }
-                    self.emit_diagnostic(Diagnostic::new(
-                        Severity::Error,
-                        "precedence-group declarations are not semantically implemented yet",
-                        Label::new(
-                            precedence.precedence_token().span(),
-                            "semantic checking cannot index this `precedence` declaration",
-                        ),
-                    ));
+                    self.operator_metadata_indexer
+                        .as_mut()
+                        .expect("metadata shells are indexed before sealing")
+                        .index_precedence_group(context.metadata_provider, precedence);
                 }
                 DeclarationSyntax::ScrapReference(reference) => {
-                    self.index_declaration_scrap_reference(
-                        domain,
-                        top_level_placement,
-                        code_block_index,
-                        declaration_scope,
-                        implementation_content,
-                        reference,
-                    );
+                    self.index_declaration_scrap_reference(context, reference);
                 }
             }
         }
     }
 
-    /// Diagnoses a parsed infix function that lacks operator metadata meaning.
-    ///
-    /// A symbolic function requires an exact operator-metadata identity in
-    /// addition to its ordinary callable identity. Treating the spelling as a
-    /// normal function name would publish an incomplete overload contract, so
-    /// this staging boundary emits a source diagnostic. The caller must first
-    /// claim the containing declaration span and invoke this helper only for a
-    /// signature known to carry a fixity modifier.
-    fn diagnose_unimplemented_operator_function_signature(
-        &mut self,
-        signature: &FunctionSignatureSyntax,
-        role: OperatorFunctionSyntaxRole,
-    ) {
-        let fixity_modifier = signature
-            .fixity_modifier()
-            .expect("the staging diagnostic requires an operator-function signature");
+    fn diagnose_implementation_local_operator_metadata(&mut self, introducer_span: Span) {
         self.emit_diagnostic(Diagnostic::new(
             Severity::Error,
-            "operator functions are not semantically implemented yet",
+            "operator metadata must be declared at provider level",
             Label::new(
-                fixity_modifier.span(),
-                format!(
-                    "semantic checking cannot associate this `infix func` {} with operator metadata",
-                    role.description()
-                ),
+                introducer_span,
+                "move this metadata declaration outside the `implement` body",
             ),
         ));
     }
 
     fn index_alias(
         &mut self,
-        domain: DeclarationSyntaxDomain,
-        code_block_index: usize,
-        declaration_scope: ScopeID,
-        implementation_content: Option<DeclContentID>,
+        context: DeclarationIndexingContext,
         alias: &'syntax AliasDeclarationSyntax,
     ) {
         if !self.claimed_declaration_spans.insert(alias.span()) {
@@ -2914,26 +2964,22 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
 
         let (_, binding, content) = self.declarations.index_alias_in_domain(
-            domain,
-            code_block_index,
-            declaration_scope,
+            context.domain,
+            context.code_block_index,
+            context.declaration_scope,
             alias,
         );
         self.indexed_aliases.push(IndexedAlias {
             content,
-            implementation: implementation_content,
+            implementation: context.implementation_content,
             syntax: alias,
         });
-        self.record_direct_implementation_member(implementation_content, binding);
+        self.record_direct_implementation_member(context.implementation_content, binding);
     }
 
     fn index_function(
         &mut self,
-        domain: DeclarationSyntaxDomain,
-        top_level_placement: IndexedTopLevelPlacement,
-        code_block_index: usize,
-        declaration_scope: ScopeID,
-        implementation_content: Option<DeclContentID>,
+        context: DeclarationIndexingContext,
         function: &'syntax FunctionDeclarationSyntax,
     ) {
         // A declaration scrap definition may be reached through more than one
@@ -2941,48 +2987,98 @@ impl<'syntax> SemanticChecker<'syntax> {
         // occurrence within this compiler request, so it receives one semantic
         // binding no matter how many references expose it.
         if !self.claimed_declaration_spans.insert(function.span()) {
+            if function.signature().fixity_modifier().is_some() {
+                self.operator_metadata_indexer
+                    .as_mut()
+                    .expect("operator callables are re-exposed before metadata sealing")
+                    .reexpose_callable(context.metadata_provider, function.span());
+            }
             return;
         }
 
         let indexed = self.declarations.index_function_in_domain(
-            domain,
-            code_block_index,
-            declaration_scope,
+            context.domain,
+            context.code_block_index,
+            context.declaration_scope,
             function,
         );
-        let placement = implementation_content.map_or(
-            top_level_placement.function_placement(),
+        let placement = context.implementation_content.map_or(
+            context.top_level_placement.function_placement(),
             IndexedFunctionPlacement::Implementation,
         );
+        if function.signature().fixity_modifier().is_some() {
+            let role = match placement {
+                IndexedFunctionPlacement::Prelude | IndexedFunctionPlacement::Module(_) => {
+                    OperatorCallableRole::Function
+                }
+                IndexedFunctionPlacement::Implementation(_) => {
+                    OperatorCallableRole::ImplementationMember
+                }
+            };
+            let exposed_declaration = self
+                .declarations
+                .reference_to_content(indexed.exposed_content());
+            let callable_declaration = self
+                .declarations
+                .reference_to_content(indexed.function_content());
+            self.operator_metadata_indexer
+                .as_mut()
+                .expect("operator callables are indexed before metadata sealing")
+                .index_callable(
+                    context.metadata_provider,
+                    OperatorCallableSource::new(
+                        function.signature(),
+                        exposed_declaration,
+                        callable_declaration,
+                        role,
+                        function.span(),
+                    ),
+                );
+        }
         self.indexed_functions.push(IndexedFunction {
             binding: indexed.binding(),
             exposed_content: indexed.exposed_content(),
             function_content: indexed.function_content(),
             generic_content: indexed.generic_content(),
             signature_scope: indexed.signature_scope(),
-            code_block_index,
+            code_block_index: context.code_block_index,
             placement,
             syntax: function,
         });
-        self.record_direct_implementation_member(implementation_content, indexed.binding());
+        self.record_direct_implementation_member(context.implementation_content, indexed.binding());
     }
 
     fn index_interface(
         &mut self,
-        domain: DeclarationSyntaxDomain,
-        code_block_index: usize,
-        declaration_scope: ScopeID,
-        implementation_content: Option<DeclContentID>,
+        context: DeclarationIndexingContext,
         interface: &'syntax InterfaceDeclarationSyntax,
     ) {
         if !self.claimed_declaration_spans.insert(interface.span()) {
+            // A claimed occurrence may have been rejected before it allocated
+            // requirement identities. Only successfully indexed interfaces
+            // have callable shells that another provider path can re-expose.
+            let was_indexed = self
+                .indexed_interfaces
+                .iter()
+                .any(|indexed| indexed.syntax.span() == interface.span());
+            if was_indexed {
+                for requirement in interface.body().requirements() {
+                    let InterfaceRequirementSyntax::Function(requirement) = requirement;
+                    if requirement.signature().fixity_modifier().is_some() {
+                        self.operator_metadata_indexer
+                            .as_mut()
+                            .expect("operator requirements are re-exposed before metadata sealing")
+                            .reexpose_callable(context.metadata_provider, requirement.span());
+                    }
+                }
+            }
             return;
         }
 
         let indexed = match self.declarations.index_interface_in_domain(
-            domain,
-            code_block_index,
-            declaration_scope,
+            context.domain,
+            context.code_block_index,
+            context.declaration_scope,
             interface,
         ) {
             Ok(indexed) => indexed,
@@ -3016,7 +3112,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             constructor,
             this_parameter: indexed.this_parameter(),
             written_parameters: indexed.written_parameters().to_vec(),
-            owning_implementation: implementation_content,
+            owning_implementation: context.implementation_content,
             syntax: interface,
         });
         for ((exposed_content, syntax), ordinal) in indexed
@@ -3060,27 +3156,51 @@ impl<'syntax> SemanticChecker<'syntax> {
                 protocol_content: indexed.protocol_content(),
                 syntax,
             });
+            if syntax.signature().fixity_modifier().is_some() {
+                let exposed_declaration = self.declarations.reference_to_content(exposed_content);
+                let callable_declaration =
+                    self.declarations.reference_to_content(requirement_content);
+                self.operator_metadata_indexer
+                    .as_mut()
+                    .expect("operator requirements are indexed before metadata sealing")
+                    .index_callable(
+                        context.metadata_provider,
+                        OperatorCallableSource::new(
+                            syntax.signature(),
+                            exposed_declaration,
+                            callable_declaration,
+                            OperatorCallableRole::InterfaceRequirement,
+                            syntax.span(),
+                        ),
+                    );
+            }
         }
-        self.record_direct_implementation_member(implementation_content, indexed.binding());
+        self.record_direct_implementation_member(context.implementation_content, indexed.binding());
     }
 
     fn index_implementation(
         &mut self,
-        domain: DeclarationSyntaxDomain,
-        top_level_placement: IndexedTopLevelPlacement,
-        code_block_index: usize,
-        declaration_scope: ScopeID,
-        owning_implementation: Option<DeclContentID>,
+        context: DeclarationIndexingContext,
         implementation: &'syntax ImplementationDeclarationSyntax,
     ) {
         if !self.claimed_declaration_spans.insert(implementation.span()) {
+            let indexed = self
+                .indexed_implementations
+                .iter()
+                .copied()
+                .find(|indexed| indexed.syntax.span() == implementation.span())
+                .expect("a repeated implementation was indexed on its first presentation");
+            self.index_declarations_in_scope(
+                context.implementation_body(indexed.member_scope, indexed.implementation_content),
+                implementation.body().declarations(),
+            );
             return;
         }
 
         let indexed = self.declarations.index_implementation_in_domain(
-            domain,
-            code_block_index,
-            declaration_scope,
+            context.domain,
+            context.code_block_index,
+            context.declaration_scope,
             implementation,
         );
         self.indexed_implementations.push(IndexedImplementation {
@@ -3089,16 +3209,12 @@ impl<'syntax> SemanticChecker<'syntax> {
             generic_content: indexed.generic_content(),
             telescope_scope: indexed.telescope_scope(),
             member_scope: indexed.member_scope(),
-            owning_implementation,
+            owning_implementation: context.implementation_content,
             syntax: implementation,
         });
 
         self.index_declarations_in_scope(
-            domain,
-            top_level_placement,
-            code_block_index,
-            indexed.member_scope(),
-            Some(indexed.implementation_content()),
+            context.implementation_body(indexed.member_scope(), indexed.implementation_content()),
             implementation.body().declarations(),
         );
     }
@@ -3390,15 +3506,11 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     fn index_declaration_scrap_reference(
         &mut self,
-        domain: DeclarationSyntaxDomain,
-        top_level_placement: IndexedTopLevelPlacement,
-        code_block_index: usize,
-        declaration_scope: ScopeID,
-        implementation_content: Option<DeclContentID>,
+        context: DeclarationIndexingContext,
         reference: &ScrapReferenceSyntax,
     ) {
         let Some(parsed_reference) =
-            self.parsed_declaration_scrap_reference(code_block_index, reference)
+            self.parsed_declaration_scrap_reference(context.code_block_index, reference)
         else {
             self.emit_diagnostic(Diagnostic::new(
                 Severity::Error,
@@ -3426,11 +3538,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         for (definition_code_block_index, definition_module) in definition_modules {
             self.index_declarations_in_scope(
-                domain,
-                top_level_placement,
-                definition_code_block_index,
-                declaration_scope,
-                implementation_content,
+                context.scrap_definition(definition_code_block_index),
                 definition_module.declarations(),
             );
         }
@@ -4998,6 +5106,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             Ok(CheckedProgram {
                 types: self.types,
                 declarations: self.declarations,
+                operator_metadata: self
+                    .operator_metadata
+                    .expect("a successful check must retain sealed operator metadata"),
                 protocols: self.protocols,
                 semantic_database: self.semantic_database,
                 compile_time_terms: self.compile_time_terms,
@@ -8114,6 +8225,14 @@ mod tests {
             .compile_time_terms
             .intrinsic_application(CompileTimeIntrinsic::IntegerAdd, [three, one])
             .expect("the checker should allocate a well-formed compound term");
+        checker.operator_metadata = Some(
+            checker
+                .operator_metadata_indexer
+                .take()
+                .expect("the focused checker should retain its unsealed metadata index")
+                .seal()
+                .expect("an empty provider closure should seal"),
+        );
         let checked = checker
             .finish(None, Vec::new())
             .expect("a quiescent checker without source diagnostics should finish");
@@ -8125,6 +8244,51 @@ mod tests {
                 checked.types().int32_value(4)
             )),
             "the successful program must retain the exact DAG owner used during checking",
+        );
+    }
+
+    #[test]
+    fn exact_callable_contract_matching_rejects_a_missing_operator_role() {
+        let module = parse_module(
+            "precedence Addition {}\n\
+             infix operator + : Addition\n\
+             interface Addable {\n\
+                 infix func +(this, right: This) -> This\n\
+             }\n",
+        );
+        let checked = check_module(&module).expect("the operator requirement should check");
+        let NameLookup::Unique(interface) = checked
+            .declarations()
+            .lookup(checked.module_scope(), "Addable")
+        else {
+            panic!("Addable should resolve to one interface declaration");
+        };
+        let constructor = checked
+            .protocols()
+            .constructor_for_declaration(interface.declaration())
+            .expect("the interface should own a protocol constructor");
+        let record = checked
+            .semantic_database()
+            .record(SemanticQuery::ProtocolSignature(constructor))
+            .expect("the interface contract should be checked");
+        let SemanticFact::ProtocolSignature(protocol) = record.fact() else {
+            panic!("the query should retain its protocol signature");
+        };
+        let [requirement] = protocol.requirements() else {
+            panic!("Addable should contain one callable requirement");
+        };
+        let expected = requirement.contract().clone();
+        let mut same_signature_without_operator_role = expected.clone();
+        same_signature_without_operator_role.operator_declaration = None;
+
+        assert!(expected.exactly_matches(&expected, checked.types(), checked.protocols()));
+        assert!(
+            !same_signature_without_operator_role.exactly_matches(
+                &expected,
+                checked.types(),
+                checked.protocols(),
+            ),
+            "matching spelling and types cannot replace the exact operator identity"
         );
     }
 
@@ -9068,56 +9232,6 @@ mod tests {
         assert_eq!(
             dump_hir_program(&checked),
             "module\n  function main -> Int32\n    block\n      statement scrap `program body`\n        definition body\n          block\n            return\n              integer 0 : Int32\n"
-        );
-    }
-
-    #[test]
-    fn repeated_declaration_scrap_presentation_deduplicates_operator_staging_diagnostics() {
-        let parsed = parse_source_with_scraps(
-            "<<operator surface>>\n\
-             <<operator surface>>=\n\
-                 precedence Arithmetic { associativity: left }\n\
-                 infix operator + : Arithmetic\n\
-                 infix func +(left: Int32, right: Int32) -> Int32 { return left }\n\
-                 interface Addable { infix func +(left: This, right: This) -> This }\n",
-        );
-        let [DeclarationSyntax::ScrapReference(reference)] = parsed.module.declarations() else {
-            panic!("the module should contain one declaration scrap reference");
-        };
-        let mut checker = SemanticChecker::new(&parsed.declaration_scraps, &[]);
-        let module_scope = checker.declarations.module_scope();
-
-        // A higher-level traversal can rediscover a resolved definition through
-        // more than one presentation path. Exercise that seam directly: the
-        // source occurrences, not the number of visits, own diagnostics.
-        for _ in 0..2 {
-            checker.index_declaration_scrap_reference(
-                DeclarationSyntaxDomain::Source,
-                IndexedTopLevelPlacement::Module(0),
-                0,
-                module_scope,
-                None,
-                reference,
-            );
-        }
-
-        assert_eq!(
-            checker.diagnostics.len(),
-            4,
-            "the second presentation must not duplicate the four source diagnostics"
-        );
-        assert_eq!(
-            checker
-                .diagnostics
-                .iter()
-                .map(|diagnostic| diagnostic.message())
-                .collect::<Vec<_>>(),
-            [
-                "precedence-group declarations are not semantically implemented yet",
-                "operator declarations are not semantically implemented yet",
-                "operator functions are not semantically implemented yet",
-                "operator functions are not semantically implemented yet",
-            ]
         );
     }
 

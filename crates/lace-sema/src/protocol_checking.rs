@@ -654,6 +654,11 @@ impl<'syntax> SemanticChecker<'syntax> {
         let DeclContentKind::FunctionRequirement(requirement) = content.kind() else {
             unreachable!("protocol inventory contains callable requirements");
         };
+        let operator_declaration = self.operator_metadata.as_ref().and_then(|metadata| {
+            metadata
+                .operator_for_callable(exposed_declaration)
+                .expect("indexed protocol requirements share the metadata program owner")
+        });
 
         ProtocolRequirementSignature::new(
             requirement.ordinal(),
@@ -661,6 +666,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 exposed_declaration,
                 local_generic,
                 callable_declaration,
+                operator_declaration,
                 signature,
             ),
         )
@@ -917,6 +923,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 exposed_declaration,
                 local_generic,
                 callable_declaration,
+                source.operator_declaration(),
                 signature,
             ),
         )
@@ -1587,10 +1594,11 @@ impl<'syntax> SemanticChecker<'syntax> {
     // not shadow a matching fallback: it is evidence only about that declaration,
     // not evidence that the protocol requirement was intentionally implemented.
     //
-    // Within either tier, canonical signature equivalence is the sole selection
-    // rule. The checker performs no conversion, overload ranking, or source-order
-    // tie breaking, because those mechanisms could make conformance behavior
-    // depend on context that is not visible in the requirement contract.
+    // Within either tier, exact operator role and canonical signature
+    // equivalence are the sole selection rules. The checker performs no
+    // conversion, overload ranking, or source-order tie breaking, because those
+    // mechanisms could make conformance behavior depend on context that is not
+    // visible in the requirement contract.
 
     fn select_requirement_implementation(
         &mut self,
@@ -1604,7 +1612,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .and_then(|binding| binding.name().text())
             .expect("a protocol requirement retains its source name")
             .to_owned();
-        let expected = requirement.contract().declaration_signature();
+        let expected = requirement.contract();
 
         // Direct lookup deliberately stops at the implementation member scope.
         // One matching declaration wins immediately, while zero lets the
@@ -1616,7 +1624,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             self.declarations
                 .lookup_direct(implementation.member_scope, &name),
         );
-        if let Some(selected) = self.exact_requirement_match(&direct, &expected) {
+        if let Some(selected) = self.exact_requirement_match(&direct, expected) {
             return Some(SelectedRequirementImplementation {
                 declaration: selected,
                 provenance: RequirementImplementationProvenance::DirectMember,
@@ -1632,7 +1640,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             self.declarations
                 .lookup(implementation.telescope_scope, &name),
         );
-        match self.exact_requirement_match(&visible, &expected) {
+        match self.exact_requirement_match(&visible, expected) {
             Some(selected) => Some(SelectedRequirementImplementation {
                 declaration: selected,
                 provenance: RequirementImplementationProvenance::LexicalFallback,
@@ -1668,17 +1676,13 @@ impl<'syntax> SemanticChecker<'syntax> {
     fn exact_requirement_match(
         &self,
         candidates: &RequirementCandidates,
-        expected: &crate::DeclarationSignature,
+        expected: &CallableContract,
     ) -> Option<DeclRef> {
         let mut matches = candidates
             .contracts
             .iter()
             .filter(|(_, contract)| {
-                contract.declaration_signature().equivalent_to(
-                    expected,
-                    &self.types,
-                    &self.protocols,
-                )
+                contract.exactly_matches(expected, &self.types, &self.protocols)
             })
             .map(|(declaration, _)| *declaration);
         let selected = matches.next();
@@ -1746,10 +1750,16 @@ impl<'syntax> SemanticChecker<'syntax> {
         match content {
             DeclContentKind::Function(_) | DeclContentKind::KernelIntrinsic(_) => {
                 let signature = self.query_callable_signature(Some(inference_root), declaration);
+                let operator_declaration = self.operator_metadata.as_ref().and_then(|metadata| {
+                    metadata
+                        .operator_for_callable(declaration)
+                        .expect("requirement candidates share the metadata program owner")
+                });
                 Some(CallableContract::new(
                     declaration,
                     None,
                     declaration,
+                    operator_declaration,
                     signature,
                 ))
             }
@@ -1765,10 +1775,16 @@ impl<'syntax> SemanticChecker<'syntax> {
                     Some(inference_root),
                     generic_signature.inner_declaration(),
                 );
+                let operator_declaration = self.operator_metadata.as_ref().and_then(|metadata| {
+                    metadata
+                        .operator_for_callable(declaration)
+                        .expect("generic requirement candidates share the metadata program owner")
+                });
                 Some(CallableContract::new(
                     declaration,
                     Some(generic_signature.clone()),
                     generic_signature.inner_declaration(),
+                    operator_declaration,
                     callable,
                 ))
             }
