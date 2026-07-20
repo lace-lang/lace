@@ -43,27 +43,27 @@ use lace_sema::{
     BuiltinType, CheckedProgram, CheckedTypeTerm, CompileTimeIntrinsic, CompileTimeNormalForm,
     ConcreteValue, ConformanceEvidence, ConformanceWitnessID, DeclBindingID, DeclContentID,
     DeclContentKind, DeclName, DeclOrigin, DeclRef, GenericConformanceRequirement,
-    GenericParameterSignature, HIRBindingPattern, HIRBindingStatement, HIRBlock,
-    HIRBooleanLiteralExpression, HIRCoercionExpression, HIRControlTransferTargetID, HIRDeclaration,
-    HIRExpression, HIRFunction, HIRFunctionCompletion, HIRIntegerLiteralExpression,
-    HIRLocalBinding, HIRParameterReferenceExpression, HIRPlace, HIRPlaceReadExpression,
-    HIRStatement, HIRUnitExpression, ImplementationKind, KernelIntrinsic, LocalBindingID,
+    GenericParameterSignature, HIRBlock, HIRDeclaration, HIRExpression, HIRFunction,
+    HIRFunctionCompletion, HIRStatement, ImplementationKind, KernelIntrinsic,
     NeutralCompileTimeTerm, NormalizationEnvironment, ProtocolConstructorID, ProtocolPropositionID,
     ProtocolSignature, SemanticFact, SemanticQuery, SubstitutionEnvironment,
     SubstitutionEnvironmentID, SynthesizedDeclRole, TypeConvertibilityWitness, TypeData, TypeID,
 };
 use lace_source::Span;
 
-use crate::generic_cfg_builder::{GenericLIRCFGConstructionError, GenericLIRFunctionBuilder};
+use crate::generic_cfg_builder::GenericLIRFunctionBuilder;
 use crate::*;
+
+mod function_cfg;
+
+use function_cfg::CheckedFunctionCFGLowerer;
 
 /// Preserves a complete checked program without choosing concrete instances.
 ///
-/// Translation is atomic for the current generic-LIR vocabulary. A valid
-/// checked construct that still lacks a generic-LIR representation returns a
-/// structured [`LoweringError`] before any partial program becomes observable;
-/// malformed HIR remains an internal invariant violation.
-pub fn lower_checked_program(program: &CheckedProgram) -> Result<GenericLIRProgram, LoweringError> {
+/// Translation is total for successful checked HIR in the current language
+/// vocabulary. Malformed HIR or an internally inconsistent generic-LIR graph
+/// remains a compiler invariant violation rather than a source diagnostic.
+pub fn lower_checked_program(program: &CheckedProgram) -> GenericLIRProgram {
     Lowerer::new(program).lower()
 }
 
@@ -221,17 +221,17 @@ impl<'program> Lowerer<'program> {
         }
     }
 
-    fn lower(mut self) -> Result<GenericLIRProgram, LoweringError> {
+    fn lower(mut self) -> GenericLIRProgram {
         // These phases intentionally alternate graph discovery and population.
         // Structure exposed by a signature can reserve more structure, while a
         // body can reach new executable templates. Publication happens only
         // after both forms of discovery have reached a fixed point.
         self.preindex();
-        self.discover_function_references()?;
+        self.discover_function_references();
         self.populate_structure();
-        self.populate_functions()?;
+        self.populate_functions();
         self.populate_structure();
-        Ok(GenericLIRProgram::from_parts(
+        GenericLIRProgram::from_parts(
             self.owner,
             GenericLIRProgramParts {
                 empty_environment: self.empty,
@@ -250,7 +250,7 @@ impl<'program> Lowerer<'program> {
                 conformance_witnesses: self.witnesses,
                 implementations: complete(self.implementations, "implementation"),
             },
-        ))
+        )
     }
 
     /// Source modules define presentation membership. Hidden and dependency
@@ -914,7 +914,7 @@ impl<'program> Lowerer<'program> {
         }
     }
 
-    fn populate_functions(&mut self) -> Result<(), LoweringError> {
+    fn populate_functions(&mut self) {
         let linkage_stems = self.linkage_stems();
         let mut index = 0;
         while index < self.function_keys.len() {
@@ -931,12 +931,11 @@ impl<'program> Lowerer<'program> {
                         linkage_stems
                             .get(&self.function_keys[index])
                             .expect("every preindexed function receives a linkage stem"),
-                    )?,
+                    ),
                 );
             }
             index += 1;
         }
-        Ok(())
     }
 
     fn lower_function(
@@ -944,7 +943,7 @@ impl<'program> Lowerer<'program> {
         id: GenericLIRFunctionID,
         function: &HIRFunction,
         linkage_stem: &str,
-    ) -> Result<GenericLIRFunction, LoweringError> {
+    ) -> GenericLIRFunction {
         self.ensure_reference(function.declaration());
         let normalization = self.normalization(function.declaration().substitutions());
         let return_type = self.lower_checked_type(function.return_type(), &normalization);
@@ -972,31 +971,16 @@ impl<'program> Lowerer<'program> {
         function_builder
             .select_entry_block(entry_block)
             .expect("the freshly allocated entry block is selected exactly once");
-        let mut body = StraightLineFunctionBodyLowerer {
-            function: id,
+        CheckedFunctionCFGLowerer::new(
+            id,
             function_builder,
-            active_block: entry_block,
-            semantic_function: function.declaration(),
-            semantic_exit_target: function.exit_target(),
+            entry_block,
+            function.declaration(),
+            function.exit_target(),
             normalization,
             parameter_values,
-            local_values: HashMap::new(),
-        };
-        // Source statements remain intact in the body, while semantic checking
-        // records reachable closing-brace completion separately. Lowering them
-        // in that order preserves source execution and gives both explicit and
-        // implicit returns the same checked-target validation.
-        body.lower_block(function.body(), self)?;
-        match function.completion() {
-            HIRFunctionCompletion::ClosingBraceUnreachable => {}
-            HIRFunctionCompletion::ImplicitUnitReturn(completion) => body.lower_return(
-                completion.target(),
-                completion.expression(),
-                completion.span(),
-                self,
-            ),
-        }
-        Ok(body.seal_function())
+        )
+        .lower_and_seal(function.body(), function.completion(), self)
     }
 
     fn linkage_stems(&self) -> HashMap<DeclContentID, String> {
@@ -1572,7 +1556,7 @@ impl<'program> Lowerer<'program> {
     /// The work list grows when a body references a prelude or implementation
     /// member, which preserves forward calls and gives linkage naming the whole
     /// reachable template set.
-    fn discover_function_references(&mut self) -> Result<(), LoweringError> {
+    fn discover_function_references(&mut self) {
         let mut index = 0;
         while index < self.function_keys.len() {
             let function = self
@@ -1580,22 +1564,23 @@ impl<'program> Lowerer<'program> {
                 .function_definition(self.function_keys[index])
                 .expect("preindexed function has checked HIR")
                 .clone();
-            self.discover_block(function.body())?;
+            self.discover_block(function.body());
             if let HIRFunctionCompletion::ImplicitUnitReturn(completion) = function.completion() {
                 self.discover_expression(completion.expression());
             }
             index += 1;
         }
-        Ok(())
     }
 
-    /// Discovers the executable closure or rejects the first unsupported body shape.
+    /// Discovers every executable dependency in source evaluation order.
     ///
-    /// Discovery is a preflight over private builder state. Returning at a
-    /// conditional prevents branch-local dependency traversal from being
-    /// mistaken for support and ensures no partly populated generic-LIR
-    /// program can escape this lowering request.
-    fn discover_block(&mut self, block: &HIRBlock) -> Result<(), LoweringError> {
+    /// A conditional contributes every structurally reachable alternative to
+    /// the program closure even though a runtime execution selects only one.
+    /// Conditions precede their true bodies, later conditions remain on the
+    /// preceding false path, and a final else follows all condition-bearing
+    /// arms. This traversal fixes deterministic declaration discovery without
+    /// rechecking Bool conversion, lexical scope, or structural flow.
+    fn discover_block(&mut self, block: &HIRBlock) {
         for statement in block.statements() {
             match statement {
                 HIRStatement::Expression(statement) => {
@@ -1603,17 +1588,22 @@ impl<'program> Lowerer<'program> {
                 }
                 HIRStatement::Binding(binding) => self.discover_expression(binding.initializer()),
                 HIRStatement::Conditional(conditional) => {
-                    return Err(LoweringError::conditional_statement(conditional.span()));
+                    for arm in conditional.arms() {
+                        self.discover_expression(arm.condition());
+                        self.discover_block(arm.body());
+                    }
+                    if let Some(else_block) = conditional.else_block() {
+                        self.discover_block(else_block);
+                    }
                 }
                 HIRStatement::Return(returned) => self.discover_expression(returned.expression()),
                 HIRStatement::ScrapReference(scrap) => {
                     for body in scrap.definition_bodies() {
-                        self.discover_block(body)?;
+                        self.discover_block(body);
                     }
                 }
             }
         }
-        Ok(())
     }
 
     fn discover_expression(&mut self, expression: &HIRExpression) {
@@ -1701,426 +1691,6 @@ impl<'program> Lowerer<'program> {
         self.program
             .declarations()
             .diagnostic_span_for_binding(self.content(content).binding())
-    }
-}
-
-/// One immutable local's exact function-local SSA realization.
-///
-/// Checked HIR preserves a local as a place, while the current straight-line
-/// generic LIR needs only the value that initialized that place. Retaining the
-/// canonical stored type beside the value lets each read validate that it still
-/// denotes the same checked place instead of trusting source spelling or LIR
-/// type coincidence.
-#[derive(Clone, Copy)]
-struct LoweredLocalValue {
-    value: GenericLIRValueID,
-    stored_type: CheckedTypeTerm,
-}
-
-/// Lowers one checked function body into the current single generic-LIR block.
-///
-/// Runtime parameters and immutable local places both reuse exact SSA values by
-/// stable semantic identity. A named binding evaluates its initializer before
-/// publishing that value under its [`LocalBindingID`]; a later place read
-/// returns the same value without a load, copy, allocation, or local-specific
-/// instruction. Statement-scrap bodies recurse through this same lowerer, so
-/// their effective sequential order shares one function-owned value map.
-///
-/// This map is deliberately a straight-line construction technique, not the
-/// representation of Lace places in general. Structured lowering must fork
-/// path-local environments and merge incoming values through generic-LIR block
-/// parameters; it must not extend this one mutable map across divergent paths.
-/// Mutable or addressable locals likewise require a representation chosen for
-/// their place semantics rather than an accidental extension of SSA aliasing.
-struct StraightLineFunctionBodyLowerer {
-    function: GenericLIRFunctionID,
-    function_builder: GenericLIRFunctionBuilder,
-    active_block: GenericLIRBlockID,
-    semantic_function: DeclRef,
-    semantic_exit_target: HIRControlTransferTargetID,
-    normalization: NormalizationEnvironment,
-    parameter_values: HashMap<DeclRef, GenericLIRValueID>,
-    local_values: HashMap<LocalBindingID, LoweredLocalValue>,
-}
-
-impl StraightLineFunctionBodyLowerer {
-    fn lower_block(
-        &mut self,
-        block: &HIRBlock,
-        lowerer: &mut Lowerer<'_>,
-    ) -> Result<(), LoweringError> {
-        for statement in block.statements() {
-            self.lower_statement(statement, lowerer)?;
-        }
-        Ok(())
-    }
-
-    /// Lowers one straight-line statement or reports a structured CFG capability gap.
-    ///
-    /// Dependency discovery normally reports a conditional before this phase.
-    /// Retaining the same fallible boundary here makes that ordering defensive,
-    /// not correctness-critical: no caller can turn a future discovery change
-    /// into a panic, a silently skipped branch, or one mutable local map shared
-    /// across alternatives.
-    fn lower_statement(
-        &mut self,
-        statement: &HIRStatement,
-        lowerer: &mut Lowerer<'_>,
-    ) -> Result<(), LoweringError> {
-        assert!(
-            !self
-                .function_builder
-                .block_is_terminated(self.active_block)
-                .expect("the active block belongs to its function builder"),
-            "checked HIR cannot contain a statement after a block terminator"
-        );
-        match statement {
-            HIRStatement::Expression(statement) => {
-                self.lower_expression(statement.expression(), lowerer);
-            }
-            HIRStatement::Binding(binding) => self.lower_binding(binding, lowerer),
-            HIRStatement::Conditional(conditional) => {
-                return Err(LoweringError::conditional_statement(conditional.span()));
-            }
-            HIRStatement::Return(returned) => self.lower_return(
-                returned.target(),
-                returned.expression(),
-                returned.span(),
-                lowerer,
-            ),
-            HIRStatement::ScrapReference(scrap) => {
-                for body in scrap.definition_bodies() {
-                    self.lower_block(body, lowerer)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Evaluates one initializer and publishes its named SSA alias, if any.
-    ///
-    /// Wildcards intentionally stop after evaluation: their representation
-    /// cannot consume a local ordinal or leave an entry that a later place read
-    /// could select. Named patterns validate the immutable-place facts supplied
-    /// by semantic checking immediately before making the alias visible.
-    fn lower_binding(&mut self, statement: &HIRBindingStatement, lowerer: &mut Lowerer<'_>) {
-        let initializer = statement.initializer();
-        let value = self.lower_expression(initializer, lowerer);
-        match statement.pattern() {
-            HIRBindingPattern::Named(binding) => {
-                self.publish_local_value(binding, initializer, value)
-            }
-            HIRBindingPattern::Wildcard { .. } => {}
-        }
-    }
-
-    /// Publishes the already-lowered initializer under its exact local identity.
-    fn publish_local_value(
-        &mut self,
-        binding: &HIRLocalBinding,
-        initializer: &HIRExpression,
-        value: GenericLIRValueID,
-    ) {
-        assert_eq!(
-            value.function(),
-            self.function,
-            "a local initializer produces a value owned by its lowered function"
-        );
-        assert_eq!(
-            binding.id().owner(),
-            self.semantic_function,
-            "a checked local binding belongs to the function body that contains it"
-        );
-        assert!(
-            binding.capabilities().is_readable() && !binding.capabilities().is_writable(),
-            "the immutable local subset publishes a readable, non-writable place"
-        );
-        assert_eq!(
-            binding.stored_type(),
-            initializer.checked_type(),
-            "a checked immutable binding stores its initializer's canonical type"
-        );
-
-        let previous = self.local_values.insert(
-            binding.id(),
-            LoweredLocalValue {
-                value,
-                stored_type: binding.stored_type(),
-            },
-        );
-        assert!(
-            previous.is_none(),
-            "a local identity is published exactly once in its function body"
-        );
-    }
-
-    /// Lowers one semantically resolved transfer to this function's exit.
-    ///
-    /// Semantic checking owns target resolution and whether the transfer is
-    /// reachable. Lowering validates those checked facts before translating the
-    /// already-contextualized operand into a value-bearing LIR terminator.
-    fn lower_return(
-        &mut self,
-        target: HIRControlTransferTargetID,
-        expression: &HIRExpression,
-        span: Span,
-        lowerer: &mut Lowerer<'_>,
-    ) {
-        assert_eq!(
-            target, self.semantic_exit_target,
-            "a checked return targets its enclosing function exit"
-        );
-        assert!(
-            !self
-                .function_builder
-                .block_is_terminated(self.active_block)
-                .expect("the active block belongs to its function builder"),
-            "checked HIR cannot produce two terminators in one block"
-        );
-
-        let value = self.lower_expression(expression, lowerer);
-        self.function_builder
-            .terminate_block(
-                self.active_block,
-                Some(span),
-                GenericLIRTerminatorKind::Return(value),
-            )
-            .expect("checked HIR produces one terminator per generic LIR block");
-    }
-
-    fn lower_expression(
-        &mut self,
-        expression: &HIRExpression,
-        lowerer: &mut Lowerer<'_>,
-    ) -> GenericLIRValueID {
-        match expression {
-            HIRExpression::Error(_) => panic!("error HIR cannot enter generic LIR"),
-            HIRExpression::Unit(unit) => self.lower_unit(unit, lowerer),
-            HIRExpression::BooleanLiteral(literal) => self.lower_boolean(literal, lowerer),
-            HIRExpression::IntegerLiteral(literal) => self.lower_integer(literal, lowerer),
-            HIRExpression::PlaceRead(read) => self.lower_place_read(read),
-            HIRExpression::ParameterReference(reference) => {
-                self.lower_parameter(reference, lowerer)
-            }
-            HIRExpression::Coercion(coercion) => self.lower_coercion(coercion, lowerer),
-            HIRExpression::Call(call) => {
-                let environment = lowerer
-                    .program
-                    .declarations()
-                    .substitution_environment(call.callee().substitutions())
-                    .expect("checked call environment resolves");
-                assert_eq!(
-                    environment.evidence(),
-                    call.evidence_arguments(),
-                    "HIR call evidence equals its selected substitution-frame evidence"
-                );
-                let arguments = call
-                    .arguments()
-                    .iter()
-                    .map(|argument| self.lower_expression(argument, lowerer))
-                    .collect();
-                self.emit_call(
-                    lowerer.lower_callable(call.callee()),
-                    arguments,
-                    call.checked_type(),
-                    call.span(),
-                    lowerer,
-                )
-            }
-        }
-    }
-
-    /// Reuses the SSA value previously published for one readable local place.
-    fn lower_place_read(&self, read: &HIRPlaceReadExpression) -> GenericLIRValueID {
-        assert!(
-            read.place().capabilities().is_readable(),
-            "a checked place-read expression denotes readable storage"
-        );
-        assert_eq!(
-            read.checked_type(),
-            read.place().stored_type(),
-            "a checked place read has its place's exact stored type"
-        );
-
-        let HIRPlace::Local(place) = read.place();
-        assert_eq!(
-            place.binding().owner(),
-            self.semantic_function,
-            "a checked local read belongs to the function body that contains it"
-        );
-        let lowered = self
-            .local_values
-            .get(&place.binding())
-            .expect("a checked local read follows its binding in effective statement order");
-        assert_eq!(
-            lowered.stored_type,
-            place.stored_type(),
-            "a checked local use preserves its binding's canonical stored type"
-        );
-        assert_eq!(
-            lowered.value.function(),
-            self.function,
-            "a local read reuses a value owned by its lowered function"
-        );
-        lowered.value
-    }
-
-    /// Emits the singleton `Unit` value as an ordinary typed SSA definition.
-    ///
-    /// Semantic checking supplies the canonical checked type for explicit,
-    /// bare-return, and implicit-completion Unit expressions. Preserving that
-    /// type through this one path keeps lowering independent of how the source
-    /// value was spelled and lets generic-LIR validation enforce the operation's
-    /// Unit-type invariant at the publication boundary.
-    fn lower_unit(
-        &mut self,
-        unit: &HIRUnitExpression,
-        lowerer: &mut Lowerer<'_>,
-    ) -> GenericLIRValueID {
-        let result_type = lowerer.lower_checked_type(unit.checked_type(), &self.normalization);
-        self.emit_instruction(
-            result_type,
-            Some(unit.span()),
-            GenericLIRInstructionKind::UnitConstant,
-        )
-    }
-
-    /// Emits one canonical Bool value as an ordinary typed SSA definition.
-    ///
-    /// Semantic checking has already fixed both the value and its canonical
-    /// source type. Lowering preserves those facts directly; no name lookup or
-    /// contextual literal rule remains at this phase boundary.
-    fn lower_boolean(
-        &mut self,
-        literal: &HIRBooleanLiteralExpression,
-        lowerer: &mut Lowerer<'_>,
-    ) -> GenericLIRValueID {
-        let result_type = lowerer.lower_checked_type(literal.checked_type(), &self.normalization);
-        self.emit_instruction(
-            result_type,
-            Some(literal.span()),
-            GenericLIRInstructionKind::BooleanConstant(literal.value()),
-        )
-    }
-
-    fn lower_integer(
-        &mut self,
-        literal: &HIRIntegerLiteralExpression,
-        lowerer: &mut Lowerer<'_>,
-    ) -> GenericLIRValueID {
-        let result_type = lowerer.lower_checked_type(literal.checked_type(), &self.normalization);
-        self.emit_instruction(
-            result_type,
-            Some(literal.span()),
-            GenericLIRInstructionKind::IntegerConstant(
-                literal
-                    .text()
-                    .parse()
-                    .expect("checked integer literal fits its semantic type"),
-            ),
-        )
-    }
-
-    fn lower_parameter(
-        &mut self,
-        reference: &HIRParameterReferenceExpression,
-        lowerer: &mut Lowerer<'_>,
-    ) -> GenericLIRValueID {
-        if let Some(value) = self.parameter_values.get(&reference.declaration()).copied() {
-            return value;
-        }
-        assert!(
-            matches!(
-                lowerer.content(reference.declaration().content()).kind(),
-                DeclContentKind::GenericParameter(_)
-            ),
-            "checked parameter reference denotes a runtime or compile-time parameter"
-        );
-        let normal = lowerer
-            .program
-            .compile_time_normalizer()
-            .normalize(
-                lace_sema::CompileTimeTerm::RigidParameter(reference.declaration()),
-                &self.normalization,
-            )
-            .expect("checked generic parameter reference normalizes");
-        let result_type = lowerer.lower_checked_type(reference.checked_type(), &self.normalization);
-        let term = lowerer.lower_normal(&normal, result_type);
-        self.emit_instruction(
-            result_type,
-            Some(reference.span()),
-            GenericLIRInstructionKind::MaterializeCompileTimeTerm { term },
-        )
-    }
-
-    fn lower_coercion(
-        &mut self,
-        coercion: &HIRCoercionExpression,
-        lowerer: &mut Lowerer<'_>,
-    ) -> GenericLIRValueID {
-        match coercion.witness() {
-            TypeConvertibilityWitness::Identity(_) | TypeConvertibilityWitness::TrueSubtype(_) => {
-                self.lower_expression(coercion.operand(), lowerer)
-            }
-            TypeConvertibilityWitness::UserDefined(witness) => {
-                let operand = self.lower_expression(coercion.operand(), lowerer);
-                self.emit_call(
-                    lowerer.lower_callable(witness.requirement_implementation().implementation()),
-                    vec![operand],
-                    witness.destination_type(),
-                    coercion.span(),
-                    lowerer,
-                )
-            }
-        }
-    }
-
-    fn emit_call(
-        &mut self,
-        callable: GenericLIRCallableReference,
-        arguments: Vec<GenericLIRValueID>,
-        checked_type: CheckedTypeTerm,
-        span: Span,
-        lowerer: &mut Lowerer<'_>,
-    ) -> GenericLIRValueID {
-        let result_type = lowerer.lower_checked_type(checked_type, &self.normalization);
-        self.emit_instruction(
-            result_type,
-            Some(span),
-            GenericLIRInstructionKind::Call {
-                callable,
-                arguments,
-            },
-        )
-    }
-
-    /// Appends one instruction through the function-level value allocator.
-    fn emit_instruction(
-        &mut self,
-        result_type: GenericLIRType,
-        source_span: Option<Span>,
-        kind: GenericLIRInstructionKind,
-    ) -> GenericLIRValueID {
-        self.function_builder
-            .append_instruction(self.active_block, result_type, source_span, kind)
-            .expect("checked HIR emits instructions before its block terminator")
-    }
-
-    /// Seals one function whose completion was proven by checked HIR.
-    ///
-    /// Genuine lowering-capability failures leave the function before this
-    /// boundary. A missing terminator here is therefore an invalid checked-HIR
-    /// contract, not a source diagnostic owned by lowering.
-    fn seal_function(self) -> GenericLIRFunction {
-        match self.function_builder.seal_function() {
-            Ok(function) => function,
-            Err(GenericLIRCFGConstructionError::UnterminatedBlock(block)) => {
-                panic!("checked function completion must terminate generic LIR block {block:?}")
-            }
-            Err(error) => {
-                panic!("checked function must produce a complete generic LIR CFG: {error:?}")
-            }
-        }
     }
 }
 

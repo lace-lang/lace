@@ -406,7 +406,7 @@ fn lower(text: &str) -> GenericLIRProgram {
     let module = parse_module(text);
     let checked = lace_sema::check_module(&module).expect("the direct-call fixture should check");
 
-    lace_ir::lower_checked_program(&checked).expect("the checked direct calls should lower")
+    lace_ir::lower_checked_program(&checked)
 }
 
 fn lower_modules(texts: &[&str]) -> GenericLIRProgram {
@@ -422,7 +422,7 @@ fn lower_modules(texts: &[&str]) -> GenericLIRProgram {
     let checked = lace_sema::check_modules_with_scraps(&inputs, &[], &[])
         .expect("the multi-module direct-call fixture should check");
 
-    lace_ir::lower_checked_program(&checked).expect("the checked direct calls should lower")
+    lace_ir::lower_checked_program(&checked)
 }
 
 fn parse_module(text: &str) -> ModuleSyntax {

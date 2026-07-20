@@ -52,8 +52,7 @@ fn identity_coercion_lowering_preserves_the_parameter_value() {
     );
     assert_eq!(parameter_reference.span().len(), "value".len());
 
-    let lir = lace_ir::lower_checked_program(&checked)
-        .expect("identity coercion and its parameter operand should lower");
+    let lir = lace_ir::lower_checked_program(&checked);
     let [function] = lir.functions() else {
         panic!("keep should lower to one function");
     };
@@ -93,8 +92,7 @@ fn assert_user_defined_conversion_lowering(text: &str, conversion_extent: &str) 
         .expect("the fixture should contain its conversion context");
     let checked = check_with_embedded_prelude(text);
 
-    let lir = lace_ir::lower_checked_program(&checked)
-        .expect("generic LIR should preserve the selected conversion implementation");
+    let lir = lace_ir::lower_checked_program(&checked);
     let caller = lir
         .functions()
         .iter()

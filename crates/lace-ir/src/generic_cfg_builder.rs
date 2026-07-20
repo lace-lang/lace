@@ -32,7 +32,7 @@ pub(crate) enum GenericLIRCFGConstructionError {
     FunctionParameterAfterBlockAllocation,
     #[allow(
         dead_code,
-        reason = "block parameters become production inputs with conditional lowering"
+        reason = "block parameters are reserved for later loop-carried or merged SSA values"
     )]
     BlockParameterAfterInstruction(GenericLIRBlockID),
 }
@@ -163,7 +163,7 @@ impl GenericLIRFunctionBuilder {
     /// an instruction has already closed the block-parameter prefix.
     #[allow(
         dead_code,
-        reason = "block parameters become production inputs with conditional lowering"
+        reason = "the current immutable conditional subset needs only zero-parameter joins"
     )]
     pub(crate) fn append_block_parameter(
         &mut self,
@@ -236,16 +236,6 @@ impl GenericLIRFunctionBuilder {
         }
         draft.terminator = Some(GenericLIRTerminator { source_span, kind });
         Ok(())
-    }
-
-    /// Returns whether one block already has its sole terminator.
-    ///
-    /// Returns `UnknownBlock` when the ID did not come from this builder.
-    pub(crate) fn block_is_terminated(
-        &self,
-        block: GenericLIRBlockID,
-    ) -> Result<bool, GenericLIRCFGConstructionError> {
-        Ok(self.get_block_draft(block)?.terminator.is_some())
     }
 
     /// Seals complete drafts into an immutable generic-LIR function.

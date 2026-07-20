@@ -374,7 +374,7 @@ fn monomorphic_program(text: &str) -> MonomorphicLIRProgram {
     let syntax =
         lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("test source should parse");
     let checked = check_module(&syntax).expect("test source should pass semantic analysis");
-    let generic = lower_checked_program(&checked).expect("checked source should lower");
+    let generic = lower_checked_program(&checked);
     monomorphize_lir(&generic).unwrap_or_else(|error| {
         panic!(
             "test source should seal as monomorphic LIR: {:?}",

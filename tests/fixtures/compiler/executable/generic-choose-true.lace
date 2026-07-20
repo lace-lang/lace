@@ -1,0 +1,23 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --emit executable -o %{artifact}
+// RUN: exit 17 -- %{artifact}
+
+// This executable calls one concrete specialization with a true condition.
+// Its distinct nonzero alternatives make an inverted or ignored edge visible
+// without relying on C, platform APIs, command-line arguments, or standard I/O.
+func choose<T>(condition: Bool, left: T, right: T) -> T
+{
+    if condition
+    {
+        return left
+    }
+    else
+    {
+        return right
+    }
+}
+
+func main() -> Int32
+{
+    return choose<Int32>(true, 17, 29)
+}

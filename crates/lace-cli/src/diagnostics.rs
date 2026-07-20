@@ -360,7 +360,6 @@ fn failure_domain_name(domain: CompileFailureDomain) -> &'static str {
         CompileFailureDomain::Lexing => "lex",
         CompileFailureDomain::Parsing => "parse",
         CompileFailureDomain::SemanticAnalysis => "semantic",
-        CompileFailureDomain::LIRLowering => "lowering",
         CompileFailureDomain::Monomorphization => "monomorphization",
         CompileFailureDomain::LLVMCodeGeneration => "codegen",
         CompileFailureDomain::ArtifactIO => "artifact",

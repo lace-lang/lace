@@ -1563,7 +1563,6 @@ mod tests {
         let checked = lace_sema::check_module(&module)
             .expect("the type-specialization unit fixture should check");
         crate::lower_checked_program(&checked)
-            .expect("the checked type-specialization fixture should lower")
     }
 
     fn parse_module(text: &str) -> ModuleSyntax {

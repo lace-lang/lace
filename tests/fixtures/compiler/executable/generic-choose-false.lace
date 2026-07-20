@@ -1,0 +1,23 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --emit executable -o %{artifact}
+// RUN: exit 29 -- %{artifact}
+
+// This companion run selects the other edge of the same generic source shape.
+// Keeping the program self-contained avoids treating the hosted linker profile
+// as permission to introduce C or platform calls into Lace source.
+func choose<T>(condition: Bool, left: T, right: T) -> T
+{
+    if condition
+    {
+        return left
+    }
+    else
+    {
+        return right
+    }
+}
+
+func main() -> Int32
+{
+    return choose<Int32>(false, 17, 29)
+}

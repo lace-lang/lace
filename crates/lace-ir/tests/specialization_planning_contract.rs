@@ -389,7 +389,6 @@ fn lower(text: &str) -> GenericLIRProgram {
     let checked = lace_sema::check_module(&module)
         .expect("the specialization-planning contract source should pass semantic analysis");
     lace_ir::lower_checked_program(&checked)
-        .expect("checked source should lower to generic LIR before specialization planning")
 }
 
 fn parse_module(text: &str) -> ModuleSyntax {

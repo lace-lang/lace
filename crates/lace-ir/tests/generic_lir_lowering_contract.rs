@@ -901,7 +901,6 @@ fn lower(text: &str) -> GenericLIRProgram {
     let checked = lace_sema::check_module(&module)
         .expect("the generic contract source should pass semantic analysis");
     lace_ir::lower_checked_program(&checked)
-        .expect("checked generics should lower without monomorphization")
 }
 
 fn parse_module(text: &str) -> ModuleSyntax {

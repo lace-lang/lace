@@ -157,7 +157,6 @@ fn lower(text: &str) -> GenericLIRProgram {
     let checked = lace_sema::check_module(&parse_module(text))
         .expect("the immutable-local lowering contract should pass semantic analysis");
     lace_ir::lower_checked_program(&checked)
-        .expect("checked immutable locals should lower as generic-LIR value flow")
 }
 
 fn parse_module(text: &str) -> ModuleSyntax {

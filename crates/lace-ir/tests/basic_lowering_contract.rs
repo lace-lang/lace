@@ -81,8 +81,7 @@ fn statement_scrap_definitions_expand_into_the_entry_block() {
          <<program body>>=\n\
              return 0\n",
     );
-    let program = lace_ir::lower_checked_program(&checked)
-        .expect("checked statement scraps should lower to generic LIR");
+    let program = lace_ir::lower_checked_program(&checked);
     let function = only_function(&program);
     let [block] = function.blocks() else {
         panic!("expanded statement scraps should produce one entry block")
@@ -162,7 +161,7 @@ fn returned_value(block: &lace_ir::GenericLIRBlock) -> lace_ir::GenericLIRValueI
 
 fn lower(text: &str) -> GenericLIRProgram {
     let checked = checked_program(text);
-    lace_ir::lower_checked_program(&checked).expect("checked source should lower to generic LIR")
+    lace_ir::lower_checked_program(&checked)
 }
 
 fn checked_program(text: &str) -> CheckedProgram {

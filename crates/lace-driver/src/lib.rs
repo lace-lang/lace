@@ -17,7 +17,7 @@ use lace_codegen_llvm::{
     Target, TargetArtifact, TargetArtifactFormat,
 };
 use lace_diagnostics::Diagnostic;
-use lace_ir::{GenericLIRProgram, LoweringError, MonomorphicLIRProgram, MonomorphizationError};
+use lace_ir::{GenericLIRProgram, MonomorphicLIRProgram, MonomorphizationError};
 use lace_lex::{LexError, LexedCodeBlock};
 use lace_link::LinkError;
 use lace_literate::{CodeBlockChunks, DocumentCodeBlock, ResolvedScrapGraph, ScrapResolutionError};
@@ -678,9 +678,6 @@ pub enum CompileFailureDomain {
     /// Checking parsed syntax and executable entry-point requirements.
     ///
     SemanticAnalysis,
-    /// Lowering checked HIR into generic LIR.
-    ///
-    LIRLowering,
     /// Sealing generic LIR into a finite monomorphic runtime program.
     ///
     Monomorphization,
@@ -772,9 +769,7 @@ impl CompileFailure {
             ResolveScraps { .. } | ParseSource { .. } | CheckSource { .. } => {
                 self.source_failure_class(CompileFailureClass::Source)
             }
-            LowerSource { .. } | MonomorphizeLIR { .. } => {
-                self.source_failure_class(CompileFailureClass::Unsupported)
-            }
+            MonomorphizeLIR { .. } => self.source_failure_class(CompileFailureClass::Unsupported),
             GenerateLLVMTargetArtifact { source, .. } => match source.kind() {
                 LLVMCodeGenerationErrorKind::TargetUnavailable => CompileFailureClass::Environment,
                 LLVMCodeGenerationErrorKind::LLVMFailure => CompileFailureClass::Internal,
@@ -808,7 +803,6 @@ impl CompileFailure {
             CompileError::CheckSource { .. } | CompileError::MissingExecutableEntryPoint => {
                 CompileFailureDomain::SemanticAnalysis
             }
-            CompileError::LowerSource { .. } => CompileFailureDomain::LIRLowering,
             CompileError::MonomorphizeLIR { .. } => CompileFailureDomain::Monomorphization,
             CompileError::GenerateLLVMTargetArtifact { .. } => {
                 CompileFailureDomain::LLVMCodeGeneration
@@ -830,7 +824,6 @@ impl CompileFailure {
             CompileError::ResolveScraps { source, .. } => source.diagnostics(),
             CompileError::ParseSource { source, .. } => source.diagnostics(),
             CompileError::CheckSource { source, .. } => source.diagnostics(),
-            CompileError::LowerSource { source, .. } => source.diagnostics(),
             CompileError::MonomorphizeLIR { source, .. } => source.diagnostics(),
             CompileError::LexSource { .. } => &self.materialized_diagnostics,
             CompileError::NoInputs
@@ -917,11 +910,6 @@ pub enum CompileError {
         source_name: String,
         source: SemanticError,
     },
-    /// Checked HIR could not be lowered to LIR.
-    LowerSource {
-        source_name: String,
-        source: LoweringError,
-    },
     /// Generic LIR could not be sealed for native code generation.
     MonomorphizeLIR {
         source_name: String,
@@ -992,12 +980,6 @@ impl fmt::Display for CompileError {
             } => {
                 write!(formatter, "failed to check {source_name}: {source}")
             }
-            CompileError::LowerSource {
-                source_name,
-                source,
-            } => {
-                write!(formatter, "failed to lower {source_name}: {source}")
-            }
             CompileError::MonomorphizeLIR {
                 source_name,
                 source,
@@ -1044,7 +1026,6 @@ impl Error for CompileError {
             CompileError::ResolveScraps { source, .. } => Some(source),
             CompileError::ParseSource { source, .. } => Some(source),
             CompileError::CheckSource { source, .. } => Some(source),
-            CompileError::LowerSource { source, .. } => Some(source),
             CompileError::MonomorphizeLIR { source, .. } => Some(source),
             CompileError::GenerateLLVMTargetArtifact { source, .. } => Some(source),
             CompileError::CreateTemporaryObjectDirectory { source } => Some(source),
@@ -1082,7 +1063,6 @@ impl CompileError {
             | CompileError::ResolveScraps { .. }
             | CompileError::ParseSource { .. }
             | CompileError::CheckSource { .. }
-            | CompileError::LowerSource { .. }
             | CompileError::MonomorphizeLIR { .. }
             | CompileError::GenerateLLVMTargetArtifact { .. }
             | CompileError::CreateTemporaryObjectDirectory { .. }
@@ -1234,8 +1214,7 @@ fn compile_validated_source_files(
         &parsed_scrap_references,
     )?;
     validate_executable_entry_point(emit, &checked_programs)?;
-    let lowered_programs =
-        lower_checked_programs(source_manager, &inputs, emit, &checked_programs)?;
+    let lowered_programs = lower_checked_programs(emit, &checked_programs);
     let monomorphic_programs =
         monomorphize_lowered_programs(source_manager, &inputs, emit, lowered_programs.as_deref())?;
     let llvm_ir = emit_llvm_ir(
@@ -1888,28 +1867,28 @@ fn check_parsed_modules(
     Ok(checked_programs)
 }
 
+/// Preserves checked programs as generic LIR for stages that consume it.
+///
+/// Successful semantic analysis supplies the complete current HIR vocabulary,
+/// so this translation is an infallible compiler-owned phase. Later sealing
+/// and target generation retain their distinct, genuinely fallible boundaries.
 fn lower_checked_programs(
-    source_manager: &SourceManager,
-    inputs: &[CompileInput],
     emit: EmitKind,
     checked_programs: &[CheckedProgram],
-) -> Result<Option<Vec<GenericLIRProgram>>, CompileError> {
+) -> Option<Vec<GenericLIRProgram>> {
     if !matches!(
         emit,
         EmitKind::LIR | EmitKind::LLVMIR | EmitKind::Object | EmitKind::Executable
     ) {
-        return Ok(None);
+        return None;
     }
 
-    let mut lowered_programs = Vec::with_capacity(checked_programs.len());
-
-    for program in checked_programs {
-        let lowered_program = lace_ir::lower_checked_program(program)
-            .map_err(|source| lowering_compile_error(source_manager, inputs, source))?;
-        lowered_programs.push(lowered_program);
-    }
-
-    Ok(Some(lowered_programs))
+    Some(
+        checked_programs
+            .iter()
+            .map(lace_ir::lower_checked_program)
+            .collect(),
+    )
 }
 
 fn emit_llvm_ir(
@@ -2085,23 +2064,6 @@ fn semantic_compile_error(
         .unwrap_or_else(|| source_name(source_manager, input.source_id()));
 
     CompileError::CheckSource {
-        source_name,
-        source,
-    }
-}
-
-fn lowering_compile_error(
-    source_manager: &SourceManager,
-    inputs: &[CompileInput],
-    source: LoweringError,
-) -> CompileError {
-    let source_name = source
-        .diagnostics()
-        .first()
-        .map(|diagnostic| source_name(source_manager, diagnostic.primary().span().source_id()))
-        .unwrap_or_else(|| source_name(source_manager, inputs[0].source_id()));
-
-    CompileError::LowerSource {
         source_name,
         source,
     }

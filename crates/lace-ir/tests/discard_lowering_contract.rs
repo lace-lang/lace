@@ -44,8 +44,7 @@ fn wildcard_binding_lowering_preserves_the_checked_int_computation() {
     assert_eq!(initializer.span().start().offset(), literal_start);
     assert_eq!(initializer.span().len(), 1);
 
-    let lir = lace_ir::lower_checked_program(&checked)
-        .expect("generic LIR should preserve a checked platform-Int computation");
+    let lir = lace_ir::lower_checked_program(&checked);
     let [function] = lir.functions() else {
         panic!("main should lower to one function template")
     };
@@ -84,8 +83,7 @@ fn wildcard_binding_evaluates_a_call_once_without_publishing_an_alias() {
          }\n",
     ))
     .expect("discarding a call result should pass semantic analysis");
-    let lir = lace_ir::lower_checked_program(&checked)
-        .expect("a wildcard should preserve its initializer without creating a local alias");
+    let lir = lace_ir::lower_checked_program(&checked);
     let observe = lir
         .functions()
         .iter()

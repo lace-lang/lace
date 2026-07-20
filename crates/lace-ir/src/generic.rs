@@ -2180,10 +2180,6 @@ pub struct GenericLIRBranchDestination {
 }
 
 impl GenericLIRBranchDestination {
-    #[allow(
-        dead_code,
-        reason = "generic CFG construction precedes source conditional lowering"
-    )]
     pub(crate) fn new(target: GenericLIRBlockID, arguments: Vec<GenericLIRValueID>) -> Self {
         Self { target, arguments }
     }
