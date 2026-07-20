@@ -1,11 +1,16 @@
 //! Deterministic observation surface for the private type-specialized draft.
+//!
+//! Stable block identity is printed independently from presentation order,
+//! entry role, and optional display metadata. Branches name only that identity
+//! and carry their ordered block arguments explicitly, matching the semantics
+//! consumed by monomorphic sealing.
 
 use std::fmt::Write;
 
 use crate::specialization_plan_dump::{format_environment, format_term, format_witness};
 use crate::type_specialization::{
-    materialize_type_specializations, TypeSpecializationDraft, TypeSpecializedCallable,
-    TypeSpecializedInstructionKind, TypeSpecializedTerminatorKind,
+    materialize_type_specializations, TypeSpecializationDraft, TypeSpecializedBranchDestination,
+    TypeSpecializedCallable, TypeSpecializedInstructionKind, TypeSpecializedTerminatorKind,
 };
 use crate::{GenericLIRProgram, MonomorphizationPlan};
 
@@ -65,8 +70,41 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
             )
             .expect("writing to a string cannot fail");
         }
+
+        // Block presentation remains useful for reading a dump, but it cannot
+        // stand in for control-flow identity. Each heading therefore prints the
+        // stable ID first and labels entry/display roles separately; terminators
+        // use the same ID syntax for their exact destinations.
+        //
         for block in &function.blocks {
-            writeln!(output, "  block {}", block.name).expect("writing to a string cannot fail");
+            let parameters = block
+                .parameters
+                .iter()
+                .map(|parameter| {
+                    format!(
+                        "%{}: {}",
+                        parameter.value.index(),
+                        format_term(draft.source, draft.plan, parameter.type_.term())
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let entry = if block.id == function.entry_block_id {
+                " [entry]"
+            } else {
+                ""
+            };
+            let display_name = block
+                .display_name
+                .as_deref()
+                .map(|name| format!(" [display: {name}]"))
+                .unwrap_or_default();
+            writeln!(
+                output,
+                "  block {}({parameters}){entry}{display_name}",
+                format_block_id(block.id.index())
+            )
+            .expect("writing to a string cannot fail");
             for instruction in &block.instructions {
                 let result = instruction.result.index();
                 let type_ = format_term(draft.source, draft.plan, instruction.result_type.term());
@@ -111,15 +149,50 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                     }
                 }
             }
-            match block.terminator.kind {
+            match &block.terminator.kind {
                 TypeSpecializedTerminatorKind::Return(value) => {
                     writeln!(output, "    return %{}", value.index())
                         .expect("writing to a string cannot fail");
+                }
+                TypeSpecializedTerminatorKind::Branch(destination) => {
+                    writeln!(output, "    branch {}", format_destination(destination))
+                        .expect("writing to a string cannot fail");
+                }
+                TypeSpecializedTerminatorKind::ConditionalBranch {
+                    condition,
+                    true_destination,
+                    false_destination,
+                } => {
+                    writeln!(
+                        output,
+                        "    branch_if %{} then {} else {}",
+                        condition.index(),
+                        format_destination(true_destination),
+                        format_destination(false_destination)
+                    )
+                    .expect("writing to a string cannot fail");
                 }
             }
         }
     }
     output
+}
+
+fn format_block_id(index: usize) -> String {
+    format!("block<{index}>")
+}
+
+fn format_destination(destination: &TypeSpecializedBranchDestination) -> String {
+    let arguments = destination
+        .arguments
+        .iter()
+        .map(|argument| format!("%{}", argument.index()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{}({arguments})",
+        format_block_id(destination.target.index())
+    )
 }
 
 fn function_name<'source>(

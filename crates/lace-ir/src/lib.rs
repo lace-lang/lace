@@ -23,8 +23,11 @@
 //! native boundary: its distinct runtime-only vocabulary makes residual
 //! generic operations unrepresentable to backend clients.
 
+mod cfg_validation;
 mod generic;
 mod generic_cfg_builder;
+#[cfg(test)]
+mod generic_cfg_test_support;
 mod generic_dump;
 mod generic_lowering;
 mod generic_validation;

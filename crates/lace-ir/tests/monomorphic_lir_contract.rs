@@ -34,6 +34,15 @@ fn sealed_program_exposes_only_runtime_operations_after_type_value_and_evidence_
             assert_eq!(parameter.value().function(), function.id());
         }
         for block in function.blocks() {
+            assert_eq!(block.id().function(), function.id());
+            assert_eq!(
+                function.find_block(block.id()).map(|found| found.id()),
+                Some(block.id())
+            );
+            for parameter in block.parameters() {
+                assert_runtime_type(parameter.type_());
+                assert_eq!(parameter.value().function(), function.id());
+            }
             for instruction in block.instructions() {
                 assert_runtime_type(instruction.result_type());
                 match instruction.kind() {
@@ -55,8 +64,30 @@ fn sealed_program_exposes_only_runtime_operations_after_type_value_and_evidence_
                 MonomorphicLIRTerminatorKind::Return(value) => {
                     assert_eq!(value.function(), function.id());
                 }
+                MonomorphicLIRTerminatorKind::Branch(destination) => {
+                    assert_eq!(destination.target().function(), function.id());
+                    assert!(destination
+                        .arguments()
+                        .iter()
+                        .all(|argument| argument.function() == function.id()));
+                }
+                MonomorphicLIRTerminatorKind::ConditionalBranch {
+                    condition,
+                    true_destination,
+                    false_destination,
+                } => {
+                    assert_eq!(condition.function(), function.id());
+                    for destination in [true_destination, false_destination] {
+                        assert_eq!(destination.target().function(), function.id());
+                        assert!(destination
+                            .arguments()
+                            .iter()
+                            .all(|argument| argument.function() == function.id()));
+                    }
+                }
             }
         }
+        assert!(function.find_block(function.entry_block_id()).is_some());
     }
 
     let dump = dump_monomorphic_lir(&program);
@@ -368,6 +399,7 @@ fn only_block(function: &MonomorphicLIRFunction) -> &lace_ir::MonomorphicLIRBloc
     let [block] = function.blocks() else {
         panic!("the source function should seal with one entry block")
     };
+    assert_eq!(function.entry_block_id(), block.id());
     block
 }
 
@@ -389,7 +421,9 @@ fn assert_direct_call(
 }
 
 fn assert_return(block: &lace_ir::MonomorphicLIRBlock, expected: lace_ir::MonomorphicLIRValueID) {
-    let MonomorphicLIRTerminatorKind::Return(actual) = block.terminator().kind();
+    let MonomorphicLIRTerminatorKind::Return(actual) = block.terminator().kind() else {
+        panic!("the straight-line source function should end with return")
+    };
     assert_eq!(*actual, expected);
 }
 

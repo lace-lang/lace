@@ -2,21 +2,22 @@
 //!
 //! Planning answers which template instances exist and closes every type under
 //! each instance's substitutions. Materialization performs the deliberately
-//! mechanical next step: it gives every planned function and runtime value a
-//! fresh output-owned identity, retains the concrete evidence supplied by its
-//! closed frames, copies the source body once, and replaces each source
-//! callable reference with the exact edge chosen by the plan.
+//! mechanical next step: it gives every planned function, basic block, and
+//! runtime value a fresh output-owned identity, retains the concrete evidence
+//! supplied by its closed frames, copies the source body once, and replaces
+//! each source callable reference with the exact edge chosen by the plan.
 //!
 //! This representation remains private until the monomorphic boundary is
 //! sealed. Reachability planning has already proven runtime materializations
 //! representable, so this phase emits ordinary constants and never carries a
 //! symbolic compile-time operation into the executable instruction vocabulary.
 //!
-//! Generic LIR can already express multi-block control flow, but this private
-//! representation does not yet own block identities, parameters, or branch
-//! arguments. Materialization therefore admits only one return-terminated entry
-//! block. Rejecting richer CFGs at this boundary prevents an apparently
-//! successful specialization from silently discarding control-flow identity.
+//! Control-flow translation cannot define identities as it encounters blocks:
+//! a forward edge names a block that appears later, while a backedge may carry
+//! a value defined in a later-presented block. Materialization therefore
+//! predeclares the complete block and value identity map for each function
+//! before translating any body. Every subsequent operand and destination is an
+//! exact lookup, so presentation order never contributes semantic meaning.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,11 +28,13 @@ use crate::{
     CanonicalRequirementImplementationReference, CanonicalSpecializationEnvironmentID,
     CanonicalSpecializationEnvironmentKind, CanonicalSpecializationTermID,
     CanonicalSpecializationTermKind, CanonicalSpecializationTermType, CanonicalSpecializationValue,
-    CanonicalSpecializationWitnessID, GenericLIRCallableReference, GenericLIRCompileTimeIntrinsic,
-    GenericLIRDeclarationID, GenericLIRFunction, GenericLIRFunctionID, GenericLIRInstructionKind,
-    GenericLIRKernelIntrinsic, GenericLIRProgram, GenericLIRTerminatorKind, GenericLIRValueID,
-    MonomorphizationPlan, PlannedCallable, PlannedFunctionInstanceID, PlannedFunctionOrigin,
-    PlannedRuntimeMaterialization,
+    CanonicalSpecializationWitnessID, GenericLIRBlock, GenericLIRBlockID,
+    GenericLIRBranchDestination, GenericLIRCallableReference, GenericLIRCompileTimeIntrinsic,
+    GenericLIRDeclarationID, GenericLIRFunction, GenericLIRFunctionID, GenericLIRInstruction,
+    GenericLIRInstructionKind, GenericLIRKernelIntrinsic, GenericLIRProgram,
+    GenericLIRTerminatorKind, GenericLIRValueID, MonomorphizationPlan, PlannedBlockClosure,
+    PlannedCallable, PlannedFunctionInstance, PlannedFunctionInstanceID, PlannedFunctionOrigin,
+    PlannedInstructionClosure, PlannedRuntimeMaterialization,
 };
 
 static NEXT_TYPE_SPECIALIZATION_DRAFT_ID: AtomicU64 = AtomicU64::new(1);
@@ -39,6 +42,7 @@ static NEXT_TYPE_SPECIALIZATION_DRAFT_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct TypeSpecializationDraftID(u64);
 
+/// Identifies one reachable function instance in a specialization draft.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct TypeSpecializedFunctionID {
     owner: TypeSpecializationDraftID,
@@ -51,7 +55,33 @@ impl TypeSpecializedFunctionID {
     }
 }
 
-/// A runtime value whose owner distinguishes separate instances of one template.
+/// A basic-block identity scoped to one exact specialized function instance.
+///
+/// Its index is copied from the corresponding generic block's stable index; it
+/// never denotes a position in a block presentation vector.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct TypeSpecializedBlockID {
+    function: TypeSpecializedFunctionID,
+    index: usize,
+}
+
+impl TypeSpecializedBlockID {
+    const fn new(function: TypeSpecializedFunctionID, index: usize) -> Self {
+        Self { function, index }
+    }
+
+    /// Returns the exact specialized function that owns this block.
+    pub(crate) const fn function(self) -> TypeSpecializedFunctionID {
+        self.function
+    }
+
+    /// Returns the source block's stable index within the owning function.
+    pub(crate) const fn index(self) -> usize {
+        self.index
+    }
+}
+
+/// A runtime SSA value scoped to one exact specialized function instance.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct TypeSpecializedValueID {
     function: TypeSpecializedFunctionID,
@@ -63,20 +93,29 @@ impl TypeSpecializedValueID {
         Self { function, index }
     }
 
+    /// Returns the source value's stable index within the owning function.
     pub(crate) const fn index(self) -> usize {
         self.index
     }
+
+    /// Returns the exact specialized function that owns this SSA value.
+    pub(crate) const fn function(self) -> TypeSpecializedFunctionID {
+        self.function
+    }
 }
 
+/// A runtime type already closed under one function instance's substitutions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TypeSpecializedType(CanonicalSpecializationTermID);
 
 impl TypeSpecializedType {
+    /// Returns the plan-owned canonical term that denotes this runtime type.
     pub(crate) const fn term(self) -> CanonicalSpecializationTermID {
         self.0
     }
 }
 
+/// The private, still-plan-backed graph from which monomorphic LIR is sealed.
 pub(crate) struct TypeSpecializationDraft<'input> {
     id: TypeSpecializationDraftID,
     pub(crate) source: &'input GenericLIRProgram,
@@ -86,6 +125,7 @@ pub(crate) struct TypeSpecializationDraft<'input> {
 }
 
 impl TypeSpecializationDraft<'_> {
+    /// Resolves a function ID only when it belongs to this exact draft.
     pub(crate) fn function(
         &self,
         id: TypeSpecializedFunctionID,
@@ -96,6 +136,10 @@ impl TypeSpecializationDraft<'_> {
     }
 }
 
+/// One reachable function whose types, calls, values, and CFG are concrete.
+///
+/// Blocks remain in generic presentation order, but entry and edges use stable
+/// function-owned block IDs. Every type refers to this draft's immutable plan.
 pub(crate) struct TypeSpecializedFunction {
     pub(crate) id: TypeSpecializedFunctionID,
     pub(crate) planned_instance: PlannedFunctionInstanceID,
@@ -107,22 +151,45 @@ pub(crate) struct TypeSpecializedFunction {
     pub(crate) evidence: Vec<CanonicalSpecializationWitnessID>,
     pub(crate) parameters: Vec<TypeSpecializedParameter>,
     pub(crate) return_type: TypeSpecializedType,
+    pub(crate) entry_block_id: TypeSpecializedBlockID,
     pub(crate) blocks: Vec<TypeSpecializedBlock>,
 }
 
+impl TypeSpecializedFunction {
+    /// Finds one exact block without interpreting its ID as presentation order.
+    pub(crate) fn find_block(&self, id: TypeSpecializedBlockID) -> Option<&TypeSpecializedBlock> {
+        self.blocks.iter().find(|block| block.id == id)
+    }
+}
+
+/// One function-entry SSA definition with its closed runtime type.
 pub(crate) struct TypeSpecializedParameter {
     pub(crate) value: TypeSpecializedValueID,
     pub(crate) source_declaration: GenericLIRDeclarationID,
     pub(crate) type_: TypeSpecializedType,
 }
 
+/// One basic block copied from an exact generic block identity.
+#[derive(Debug, Eq, PartialEq)]
 pub(crate) struct TypeSpecializedBlock {
-    pub(crate) name: String,
+    pub(crate) id: TypeSpecializedBlockID,
+    pub(crate) display_name: Option<String>,
     pub(crate) source_span: Option<Span>,
+    pub(crate) parameters: Vec<TypeSpecializedBlockParameter>,
     pub(crate) instructions: Vec<TypeSpecializedInstruction>,
     pub(crate) terminator: TypeSpecializedTerminator,
 }
 
+/// One block-entry SSA definition with its closed runtime type.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct TypeSpecializedBlockParameter {
+    pub(crate) value: TypeSpecializedValueID,
+    pub(crate) type_: TypeSpecializedType,
+    pub(crate) source_span: Option<Span>,
+}
+
+/// One typed runtime operation and the SSA value it defines.
+#[derive(Debug, Eq, PartialEq)]
 pub(crate) struct TypeSpecializedInstruction {
     pub(crate) result: TypeSpecializedValueID,
     pub(crate) result_type: TypeSpecializedType,
@@ -131,6 +198,7 @@ pub(crate) struct TypeSpecializedInstruction {
 }
 
 /// One runtime operation with all compile-time types and values resolved.
+#[derive(Debug, Eq, PartialEq)]
 pub(crate) enum TypeSpecializedInstructionKind {
     /// Materializes the payload-free singleton Unit value.
     UnitConstant,
@@ -145,19 +213,40 @@ pub(crate) enum TypeSpecializedInstructionKind {
     },
 }
 
+/// An exact concrete function or hidden kernel operation selected for a call.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TypeSpecializedCallable {
     Function(TypeSpecializedFunctionID),
     KernelIntrinsic(GenericLIRKernelIntrinsic),
 }
 
+/// The sole source-anchored control-flow operation ending a specialized block.
+#[derive(Debug, Eq, PartialEq)]
 pub(crate) struct TypeSpecializedTerminator {
     pub(crate) source_span: Option<Span>,
     pub(crate) kind: TypeSpecializedTerminatorKind,
 }
 
+/// A concrete control-flow transfer between specialized basic blocks.
+#[derive(Debug, Eq, PartialEq)]
 pub(crate) enum TypeSpecializedTerminatorKind {
+    /// Transfers one value to the enclosing function's exit.
     Return(TypeSpecializedValueID),
+    /// Transfers control and ordered arguments to one exact block.
+    Branch(TypeSpecializedBranchDestination),
+    /// Selects one of two destinations from a canonical Bool value.
+    ConditionalBranch {
+        condition: TypeSpecializedValueID,
+        true_destination: TypeSpecializedBranchDestination,
+        false_destination: TypeSpecializedBranchDestination,
+    },
+}
+
+/// One specialized control-flow edge and its ordered SSA arguments.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct TypeSpecializedBranchDestination {
+    pub(crate) target: TypeSpecializedBlockID,
+    pub(crate) arguments: Vec<TypeSpecializedValueID>,
 }
 
 /// Copies all planned templates under their already-closed type facts.
@@ -187,154 +276,7 @@ pub(crate) fn materialize_type_specializations<'input>(
         .instances()
         .iter()
         .map(|instance| {
-            let function_id = function_ids[instance.id().index()];
-            let function = source
-                .function(instance.key().template())
-                .expect("planned templates belong to the materialized generic LIR program");
-            assert_function_fits_straight_line_specialization_boundary(function);
-            let linkage_name = specialization_linkage_name(source, plan, instance.id());
-            assert!(
-                linkage_names.insert(linkage_name.clone()),
-                "type-specialized function linkage names are globally unique"
-            );
-            let closure = instance.closure();
-            assert_eq!(closure.parameter_types.len(), function.parameters().len());
-
-            let mut values = InstanceValueMap::new(function_id, function.id());
-            let parameters = function
-                .parameters()
-                .iter()
-                .zip(&closure.parameter_types)
-                .map(|(parameter, type_)| TypeSpecializedParameter {
-                    value: values.define(parameter.value()),
-                    source_declaration: parameter.declaration(),
-                    type_: TypeSpecializedType(*type_),
-                })
-                .collect();
-            let mut planned_call_index = 0;
-            let blocks = function
-                .blocks()
-                .iter()
-                .zip(&closure.blocks)
-                .map(|(block, closed_block)| {
-                    assert_eq!(block.instructions().len(), closed_block.instructions.len());
-                    let instructions = block
-                        .instructions()
-                        .iter()
-                        .zip(&closed_block.instructions)
-                        .map(|(instruction, closed)| {
-                            assert_eq!(closed.source_result, instruction.result());
-                            let kind = match instruction.kind() {
-                                GenericLIRInstructionKind::UnitConstant => {
-                                    assert!(closed.materialization.is_none());
-                                    TypeSpecializedInstructionKind::UnitConstant
-                                }
-                                GenericLIRInstructionKind::BooleanConstant(value) => {
-                                    assert!(closed.materialization.is_none());
-                                    TypeSpecializedInstructionKind::BooleanConstant(*value)
-                                }
-                                GenericLIRInstructionKind::IntegerConstant(value) => {
-                                    assert!(closed.materialization.is_none());
-                                    TypeSpecializedInstructionKind::IntegerConstant(*value)
-                                }
-                                GenericLIRInstructionKind::MaterializeCompileTimeTerm {
-                                    ..
-                                } => {
-                                    let Some(PlannedRuntimeMaterialization::Int32 {
-                                        value, ..
-                                    }) = closed.materialization
-                                    else {
-                                        panic!(
-                                            "readiness proves every materialization representable"
-                                        )
-                                    };
-                                    TypeSpecializedInstructionKind::IntegerConstant(i128::from(
-                                        value,
-                                    ))
-                                }
-                                GenericLIRInstructionKind::Call {
-                                    callable,
-                                    arguments,
-                                } => {
-                                    assert!(closed.materialization.is_none());
-                                    let planned_call = instance
-                                        .calls()
-                                        .get(planned_call_index)
-                                        .expect("every source call has one planned edge");
-                                    planned_call_index += 1;
-                                    assert_eq!(planned_call.instruction(), instruction.result());
-                                    let callable = match (callable, planned_call.target()) {
-                                        (
-                                            GenericLIRCallableReference::Function(_),
-                                            PlannedCallable::Function(target),
-                                        ) => TypeSpecializedCallable::Function(
-                                            function_ids[target.index()],
-                                        ),
-                                        (
-                                            GenericLIRCallableReference::KernelIntrinsic(source),
-                                            PlannedCallable::KernelIntrinsic(planned),
-                                        ) => {
-                                            assert_eq!(*source, planned);
-                                            TypeSpecializedCallable::KernelIntrinsic(planned)
-                                        }
-                                        _ => panic!(
-                                            "planned callable kind matches its source instruction"
-                                        ),
-                                    };
-                                    TypeSpecializedInstructionKind::Call {
-                                        callable,
-                                        arguments: arguments
-                                            .iter()
-                                            .map(|argument| values.use_value(*argument))
-                                            .collect(),
-                                    }
-                                }
-                            };
-                            TypeSpecializedInstruction {
-                                result: values.define(instruction.result()),
-                                result_type: TypeSpecializedType(closed.result_type),
-                                source_span: instruction.source_span(),
-                                kind,
-                            }
-                        })
-                        .collect();
-                    let kind = match block.terminator().kind() {
-                        GenericLIRTerminatorKind::Return(value) => {
-                            TypeSpecializedTerminatorKind::Return(values.use_value(*value))
-                        }
-                        GenericLIRTerminatorKind::Branch(_)
-                        | GenericLIRTerminatorKind::ConditionalBranch { .. } => unreachable!(
-                            "the straight-line specialization boundary rejects generic CFG edges"
-                        ),
-                    };
-                    TypeSpecializedBlock {
-                        name: block.display_name().unwrap_or("block").to_owned(),
-                        source_span: block.source_span(),
-                        instructions,
-                        terminator: TypeSpecializedTerminator {
-                            source_span: block.terminator().source_span(),
-                            kind,
-                        },
-                    }
-                })
-                .collect();
-            assert_eq!(
-                planned_call_index,
-                instance.calls().len(),
-                "every planned call edge is consumed once"
-            );
-            TypeSpecializedFunction {
-                id: function_id,
-                planned_instance: instance.id(),
-                template: function.id(),
-                origin: instance.origin(),
-                source_span: function.source_span(),
-                linkage_name,
-                evidence: environment_evidence(plan, instance.key().environment()),
-                parameters,
-                return_type: TypeSpecializedType(closure.return_type),
-                blocks,
-            }
+            materialize_function_instance(source, plan, instance, &function_ids, &mut linkage_names)
         })
         .collect();
     let draft = TypeSpecializationDraft {
@@ -348,55 +290,322 @@ pub(crate) fn materialize_type_specializations<'input>(
     draft
 }
 
-/// Asserts that one function fits the current straight-line specialization boundary.
+/// Materializes one planned function without deriving meaning from body order.
 ///
-/// Generic LIR already models complete control-flow graphs, while the current
-/// type-specialized and monomorphic representations still model straight-line
-/// bodies by presentation. Silently copying only block names and returns would
-/// discard stable identities, block parameters, and branch arguments. Rejecting
-/// nontrivial CFGs here makes that missing phase explicit until specialization
-/// gains a one-to-one identity and edge translation.
-fn assert_function_fits_straight_line_specialization_boundary(function: &GenericLIRFunction) {
-    let [block] = function.blocks() else {
-        panic!("type specialization currently requires one generic LIR block")
-    };
-    assert_eq!(
-        function.entry_block_id(),
-        block.id(),
-        "type specialization currently requires its sole generic LIR block to be the entry"
-    );
+/// The plan and generic-LIR publication seals have already established type and
+/// CFG validity. This operation first declares the complete identity relation,
+/// then copies the signature and body through exact lookups in that relation.
+fn materialize_function_instance(
+    source: &GenericLIRProgram,
+    plan: &MonomorphizationPlan,
+    instance: &PlannedFunctionInstance,
+    function_ids: &[TypeSpecializedFunctionID],
+    linkage_names: &mut HashSet<String>,
+) -> TypeSpecializedFunction {
+    let function_id = function_ids[instance.id().index()];
+    let function = source
+        .function(instance.key().template())
+        .expect("planned templates belong to the materialized generic LIR program");
+    let closure = instance.closure();
+    assert_eq!(closure.parameter_types.len(), function.parameters().len());
+    assert_eq!(closure.blocks.len(), function.blocks().len());
+
+    let identities = InstanceIdentityMap::predeclare(function_id, function);
+    let planned_calls = get_planned_calls_by_instruction(instance, function);
+    let parameters = function
+        .parameters()
+        .iter()
+        .zip(&closure.parameter_types)
+        .map(|(parameter, type_)| TypeSpecializedParameter {
+            value: identities.get_value(parameter.value()),
+            source_declaration: parameter.declaration(),
+            type_: TypeSpecializedType(*type_),
+        })
+        .collect();
+    let blocks = function
+        .blocks()
+        .iter()
+        .zip(&closure.blocks)
+        .map(|(block, closed_block)| {
+            materialize_block(
+                block,
+                closed_block,
+                &identities,
+                function_ids,
+                &planned_calls,
+            )
+        })
+        .collect();
+
+    let linkage_name = specialization_linkage_name(source, plan, instance.id());
     assert!(
-        block.parameters().is_empty(),
-        "type specialization currently requires no generic LIR block parameters"
+        linkage_names.insert(linkage_name.clone()),
+        "type-specialized function linkage names are globally unique"
     );
-    assert!(
-        matches!(
-            block.terminator().kind(),
-            GenericLIRTerminatorKind::Return(_)
-        ),
-        "type specialization currently requires a return-only generic LIR terminator"
-    );
+    TypeSpecializedFunction {
+        id: function_id,
+        planned_instance: instance.id(),
+        template: function.id(),
+        origin: instance.origin(),
+        source_span: function.source_span(),
+        linkage_name,
+        evidence: environment_evidence(plan, instance.key().environment()),
+        parameters,
+        return_type: TypeSpecializedType(closure.return_type),
+        entry_block_id: identities.get_block(function.entry_block_id()),
+        blocks,
+    }
 }
 
-struct InstanceValueMap {
+/// Copies one basic block under the function's complete identity relation.
+fn materialize_block(
+    block: &GenericLIRBlock,
+    closed_block: &PlannedBlockClosure,
+    identities: &InstanceIdentityMap,
+    function_ids: &[TypeSpecializedFunctionID],
+    planned_calls: &HashMap<GenericLIRValueID, PlannedCallable>,
+) -> TypeSpecializedBlock {
+    assert_eq!(closed_block.source_block, block.id());
+    assert_eq!(closed_block.parameters.len(), block.parameters().len());
+    assert_eq!(closed_block.instructions.len(), block.instructions().len());
+
+    let parameters = block
+        .parameters()
+        .iter()
+        .zip(&closed_block.parameters)
+        .map(|(parameter, closed)| {
+            assert_eq!(closed.source_value, parameter.value());
+            TypeSpecializedBlockParameter {
+                value: identities.get_value(parameter.value()),
+                type_: TypeSpecializedType(closed.type_),
+                source_span: parameter.source_span(),
+            }
+        })
+        .collect();
+    let instructions = block
+        .instructions()
+        .iter()
+        .zip(&closed_block.instructions)
+        .map(|(instruction, closed)| {
+            materialize_instruction(instruction, closed, identities, function_ids, planned_calls)
+        })
+        .collect();
+    let terminator = TypeSpecializedTerminator {
+        source_span: block.terminator().source_span(),
+        kind: materialize_terminator(block.terminator().kind(), identities),
+    };
+
+    TypeSpecializedBlock {
+        id: identities.get_block(block.id()),
+        display_name: block.display_name().map(str::to_owned),
+        source_span: block.source_span(),
+        parameters,
+        instructions,
+        terminator,
+    }
+}
+
+// Instruction translation resolves two facts that are intentionally planned or
+// predeclared elsewhere: calls obtain their exact selected target from the call
+// map, and every operand/result obtains its output identity from the function
+// identity map. The instruction's presentation position decides neither fact.
+//
+fn materialize_instruction(
+    instruction: &GenericLIRInstruction,
+    closed: &PlannedInstructionClosure,
+    identities: &InstanceIdentityMap,
+    function_ids: &[TypeSpecializedFunctionID],
+    planned_calls: &HashMap<GenericLIRValueID, PlannedCallable>,
+) -> TypeSpecializedInstruction {
+    assert_eq!(closed.source_result, instruction.result());
+    let kind = match instruction.kind() {
+        GenericLIRInstructionKind::UnitConstant => {
+            assert!(closed.materialization.is_none());
+            TypeSpecializedInstructionKind::UnitConstant
+        }
+        GenericLIRInstructionKind::BooleanConstant(value) => {
+            assert!(closed.materialization.is_none());
+            TypeSpecializedInstructionKind::BooleanConstant(*value)
+        }
+        GenericLIRInstructionKind::IntegerConstant(value) => {
+            assert!(closed.materialization.is_none());
+            TypeSpecializedInstructionKind::IntegerConstant(*value)
+        }
+        GenericLIRInstructionKind::MaterializeCompileTimeTerm { .. } => {
+            let Some(PlannedRuntimeMaterialization::Int32 { value, .. }) = closed.materialization
+            else {
+                panic!("readiness proves every materialization representable")
+            };
+            TypeSpecializedInstructionKind::IntegerConstant(i128::from(value))
+        }
+        GenericLIRInstructionKind::Call {
+            callable,
+            arguments,
+        } => {
+            assert!(closed.materialization.is_none());
+            let planned = *planned_calls
+                .get(&instruction.result())
+                .expect("every source call has one exact planned edge");
+            let callable = match (callable, planned) {
+                (GenericLIRCallableReference::Function(_), PlannedCallable::Function(target)) => {
+                    TypeSpecializedCallable::Function(function_ids[target.index()])
+                }
+                (
+                    GenericLIRCallableReference::KernelIntrinsic(source),
+                    PlannedCallable::KernelIntrinsic(planned),
+                ) => {
+                    assert_eq!(*source, planned);
+                    TypeSpecializedCallable::KernelIntrinsic(planned)
+                }
+                _ => panic!("planned callable kind matches its source instruction"),
+            };
+            TypeSpecializedInstructionKind::Call {
+                callable,
+                arguments: arguments
+                    .iter()
+                    .map(|argument| identities.get_value(*argument))
+                    .collect(),
+            }
+        }
+    };
+    TypeSpecializedInstruction {
+        result: identities.get_value(instruction.result()),
+        result_type: TypeSpecializedType(closed.result_type),
+        source_span: instruction.source_span(),
+        kind,
+    }
+}
+
+// Terminators contain no type-level work after planning. Translation preserves
+// their exact value operands and delegates each edge to destination translation.
+//
+fn materialize_terminator(
+    source: &GenericLIRTerminatorKind,
+    identities: &InstanceIdentityMap,
+) -> TypeSpecializedTerminatorKind {
+    match source {
+        GenericLIRTerminatorKind::Return(value) => {
+            TypeSpecializedTerminatorKind::Return(identities.get_value(*value))
+        }
+        GenericLIRTerminatorKind::Branch(destination) => TypeSpecializedTerminatorKind::Branch(
+            materialize_branch_destination(destination, identities),
+        ),
+        GenericLIRTerminatorKind::ConditionalBranch {
+            condition,
+            true_destination,
+            false_destination,
+        } => TypeSpecializedTerminatorKind::ConditionalBranch {
+            condition: identities.get_value(*condition),
+            true_destination: materialize_branch_destination(true_destination, identities),
+            false_destination: materialize_branch_destination(false_destination, identities),
+        },
+    }
+}
+
+// A destination maps its target and every argument through the same complete
+// identity relation. This uniform rule covers forward edges and backedges.
+//
+fn materialize_branch_destination(
+    source: &GenericLIRBranchDestination,
+    identities: &InstanceIdentityMap,
+) -> TypeSpecializedBranchDestination {
+    TypeSpecializedBranchDestination {
+        target: identities.get_block(source.target()),
+        arguments: source
+            .arguments()
+            .iter()
+            .map(|argument| identities.get_value(*argument))
+            .collect(),
+    }
+}
+
+/// Indexes planned calls by the source instruction identity they resolve.
+///
+/// A traversal cursor would make block presentation part of the plan/draft
+/// contract. Exact instruction lookup instead permits blocks to be reordered
+/// without changing which call target each instruction receives.
+fn get_planned_calls_by_instruction(
+    instance: &PlannedFunctionInstance,
+    function: &GenericLIRFunction,
+) -> HashMap<GenericLIRValueID, PlannedCallable> {
+    let mut calls = HashMap::with_capacity(instance.calls().len());
+    for call in instance.calls() {
+        assert!(
+            calls.insert(call.instruction(), call.target()).is_none(),
+            "one source call instruction has exactly one planned target"
+        );
+    }
+    let source_call_count = function
+        .blocks()
+        .iter()
+        .flat_map(|block| block.instructions())
+        .filter(|instruction| matches!(instruction.kind(), GenericLIRInstructionKind::Call { .. }))
+        .count();
+    assert_eq!(
+        calls.len(),
+        source_call_count,
+        "the planned call map covers every source call exactly once"
+    );
+    calls
+}
+
+/// The complete source-to-specialized identity relation for one function.
+///
+/// Values share one source index space across function parameters, block
+/// parameters, and instruction results. Blocks retain their separate stable
+/// index space. Predeclaring both spaces before body translation makes every
+/// operand and edge a total exact lookup, including forward edges and
+/// backedges.
+struct InstanceIdentityMap {
     output_function: TypeSpecializedFunctionID,
     source_function: GenericLIRFunctionID,
+    blocks: HashMap<GenericLIRBlockID, TypeSpecializedBlockID>,
     values: HashMap<GenericLIRValueID, TypeSpecializedValueID>,
 }
 
-impl InstanceValueMap {
-    fn new(
+impl InstanceIdentityMap {
+    /// Inventories every source block and SSA definition before translation.
+    fn predeclare(
         output_function: TypeSpecializedFunctionID,
-        source_function: GenericLIRFunctionID,
+        source_function: &GenericLIRFunction,
     ) -> Self {
-        Self {
+        let mut identities = Self {
             output_function,
-            source_function,
+            source_function: source_function.id(),
+            blocks: HashMap::new(),
             values: HashMap::new(),
+        };
+        for parameter in source_function.parameters() {
+            identities.predeclare_value(parameter.value());
         }
+        for block in source_function.blocks() {
+            identities.predeclare_block(block.id());
+            for parameter in block.parameters() {
+                identities.predeclare_value(parameter.value());
+            }
+            for instruction in block.instructions() {
+                identities.predeclare_value(instruction.result());
+            }
+        }
+        identities
     }
 
-    fn define(&mut self, source: GenericLIRValueID) -> TypeSpecializedValueID {
+    /// Declares the specialized block with the source block's stable index.
+    fn predeclare_block(&mut self, source: GenericLIRBlockID) {
+        assert_eq!(
+            source.function(),
+            self.source_function,
+            "materialized blocks originate in the copied template"
+        );
+        let output = TypeSpecializedBlockID::new(self.output_function, source.index());
+        assert!(
+            self.blocks.insert(source, output).is_none(),
+            "a materialized basic block is declared once"
+        );
+    }
+
+    /// Declares the specialized value with the source value's stable index.
+    fn predeclare_value(&mut self, source: GenericLIRValueID) {
         assert_eq!(
             source.function(),
             self.source_function,
@@ -405,22 +614,36 @@ impl InstanceValueMap {
         let output = TypeSpecializedValueID::new(self.output_function, source.index());
         assert!(
             self.values.insert(source, output).is_none(),
-            "a materialized SSA value is defined once"
+            "a materialized SSA value is declared once"
         );
-        output
     }
 
-    fn use_value(&self, source: GenericLIRValueID) -> TypeSpecializedValueID {
+    /// Resolves one exact source block through the complete inventory.
+    fn get_block(&self, source: GenericLIRBlockID) -> TypeSpecializedBlockID {
+        *self
+            .blocks
+            .get(&source)
+            .expect("a source block was predeclared before control-flow translation")
+    }
+
+    /// Resolves one exact source value through the complete inventory.
+    fn get_value(&self, source: GenericLIRValueID) -> TypeSpecializedValueID {
         *self
             .values
             .get(&source)
-            .expect("a source operand is defined before its materialized use")
+            .expect("a source value was predeclared before body translation")
     }
 }
 
 impl TypeSpecializationDraft<'_> {
     fn assert_structural_invariants(&self) {
         assert_eq!(self.plan.instances().len(), self.functions.len());
+
+        // Each function must remain aligned with both sources of truth that
+        // materialization consumes: its planned closed facts and its exact
+        // generic template. Reconstructing the expected identity relation lets
+        // this seal audit IDs without relying on the implementation's maps.
+        //
         for (index, function) in self.functions.iter().enumerate() {
             assert_eq!(function.id, TypeSpecializedFunctionID::new(self.id, index));
             assert_eq!(function.planned_instance.index(), index);
@@ -432,6 +655,8 @@ impl TypeSpecializationDraft<'_> {
                 .plan
                 .instance(function.planned_instance)
                 .expect("a draft function retains its planned instance");
+            let closure = planned.closure();
+            let identities = InstanceIdentityMap::predeclare(function.id, source_function);
             assert_eq!(function.origin, planned.origin());
             assert_eq!(function.source_span, source_function.source_span());
             assert_eq!(
@@ -460,23 +685,86 @@ impl TypeSpecializationDraft<'_> {
                 function.parameters.len(),
                 source_function.parameters().len()
             );
-            for (parameter, source_parameter) in
-                function.parameters.iter().zip(source_function.parameters())
+            for ((parameter, source_parameter), closed_type) in function
+                .parameters
+                .iter()
+                .zip(source_function.parameters())
+                .zip(&closure.parameter_types)
             {
-                assert_eq!(parameter.value.function, function.id);
+                assert_eq!(
+                    parameter.value,
+                    identities.get_value(source_parameter.value())
+                );
+                assert_eq!(parameter.value.function(), function.id);
                 assert_eq!(parameter.source_declaration, source_parameter.declaration());
+                assert_eq!(parameter.type_.term(), *closed_type);
                 self.plan
                     .term(parameter.type_.term())
                     .expect("a draft parameter type belongs to its specialization plan");
             }
+            assert_eq!(
+                function.entry_block_id,
+                identities.get_block(source_function.entry_block_id())
+            );
+            assert_eq!(function.entry_block_id.function(), function.id);
+            function
+                .find_block(function.entry_block_id)
+                .expect("a draft function resolves its exact entry block");
+
+            // Blocks preserve presentation only for deterministic observation.
+            // Every semantic reference is checked against stable source IDs,
+            // including parameters, instruction results, and terminator edges.
+            //
             assert_eq!(function.blocks.len(), source_function.blocks().len());
-            for (block, source_block) in function.blocks.iter().zip(source_function.blocks()) {
+            for ((block, source_block), closed_block) in function
+                .blocks
+                .iter()
+                .zip(source_function.blocks())
+                .zip(&closure.blocks)
+            {
+                assert_eq!(closed_block.source_block, source_block.id());
+                assert_eq!(block.id, identities.get_block(source_block.id()));
+                assert_eq!(block.id.function(), function.id);
+                assert_eq!(block.display_name.as_deref(), source_block.display_name());
                 assert_eq!(block.source_span, source_block.source_span());
-                assert_eq!(block.instructions.len(), source_block.instructions().len());
-                for (instruction, source_instruction) in
-                    block.instructions.iter().zip(source_block.instructions())
+                assert_eq!(block.parameters.len(), source_block.parameters().len());
+                assert_eq!(block.parameters.len(), closed_block.parameters.len());
+                for ((parameter, source_parameter), closed_parameter) in block
+                    .parameters
+                    .iter()
+                    .zip(source_block.parameters())
+                    .zip(&closed_block.parameters)
                 {
-                    assert_eq!(instruction.result.function, function.id);
+                    assert_eq!(closed_parameter.source_value, source_parameter.value());
+                    assert_eq!(
+                        parameter.value,
+                        identities.get_value(source_parameter.value())
+                    );
+                    assert_eq!(parameter.type_.term(), closed_parameter.type_);
+                    assert_eq!(parameter.source_span, source_parameter.source_span());
+                    self.plan
+                        .term(parameter.type_.term())
+                        .expect("a draft block-parameter type belongs to its plan");
+                }
+                assert_eq!(block.instructions.len(), source_block.instructions().len());
+                for ((instruction, source_instruction), closed_instruction) in block
+                    .instructions
+                    .iter()
+                    .zip(source_block.instructions())
+                    .zip(&closed_block.instructions)
+                {
+                    assert_eq!(
+                        closed_instruction.source_result,
+                        source_instruction.result()
+                    );
+                    assert_eq!(
+                        instruction.result,
+                        identities.get_value(source_instruction.result())
+                    );
+                    assert_eq!(
+                        instruction.result_type.term(),
+                        closed_instruction.result_type
+                    );
                     assert_eq!(instruction.source_span, source_instruction.source_span());
                     self.plan
                         .term(instruction.result_type.term())
@@ -505,6 +793,10 @@ impl TypeSpecializationDraft<'_> {
                 assert_eq!(
                     block.terminator.source_span,
                     source_block.terminator().source_span()
+                );
+                assert_eq!(
+                    block.terminator.kind,
+                    materialize_terminator(source_block.terminator().kind(), &identities)
                 );
             }
         }
@@ -974,7 +1266,178 @@ mod tests {
     use lace_syntax::ModuleSyntax;
 
     use super::*;
+    use crate::generic_cfg_test_support::{
+        block_named, body_defined_backedge_program, function_named as generic_function_named,
+        generic_diamond_program, BlockPresentation,
+    };
     use crate::plan_monomorphic_specializations;
+
+    #[test]
+    fn generic_diamond_identity_and_closed_join_survive_reversed_presentation() {
+        let program = generic_diamond_program(BlockPresentation::Reversed);
+        let source = generic_function_named(&program, "select");
+        let source_entry = block_named(source, "entry");
+        let source_true = block_named(source, "when_true");
+        let source_false = block_named(source, "when_false");
+        let source_join = block_named(source, "join");
+        let [source_condition, source_left, source_right] = source.parameters() else {
+            panic!("the select template should have three parameters")
+        };
+        let [source_join_parameter] = source_join.parameters() else {
+            panic!("the select join should have one parameter")
+        };
+
+        let plan = plan_monomorphic_specializations(&program).expect("the fixture should plan");
+        let draft = materialize_type_specializations(&program, &plan);
+        let specialized_instances = draft
+            .functions
+            .iter()
+            .filter(|function| function.template == source.id())
+            .collect::<Vec<_>>();
+        assert_eq!(specialized_instances.len(), 3);
+
+        for specialized in specialized_instances {
+            assert_eq!(
+                specialized.entry_block_id.index(),
+                source_entry.id().index()
+            );
+            assert_eq!(
+                specialized
+                    .blocks
+                    .iter()
+                    .map(|block| block.id.index())
+                    .collect::<Vec<_>>(),
+                source
+                    .blocks()
+                    .iter()
+                    .map(|block| block.id().index())
+                    .collect::<Vec<_>>(),
+                "presentation is preserved without being reinterpreted as identity"
+            );
+
+            let entry = specialized
+                .find_block(TypeSpecializedBlockID::new(
+                    specialized.id,
+                    source_entry.id().index(),
+                ))
+                .expect("the specialized entry ID should resolve");
+            let when_true = specialized
+                .find_block(TypeSpecializedBlockID::new(
+                    specialized.id,
+                    source_true.id().index(),
+                ))
+                .expect("the specialized true block ID should resolve");
+            let when_false = specialized
+                .find_block(TypeSpecializedBlockID::new(
+                    specialized.id,
+                    source_false.id().index(),
+                ))
+                .expect("the specialized false block ID should resolve");
+            let join = specialized
+                .find_block(TypeSpecializedBlockID::new(
+                    specialized.id,
+                    source_join.id().index(),
+                ))
+                .expect("the specialized join ID should resolve");
+            let [join_parameter] = join.parameters.as_slice() else {
+                panic!("the specialized join should retain one parameter")
+            };
+            assert_eq!(
+                join_parameter.value.index(),
+                source_join_parameter.value().index()
+            );
+            assert_eq!(join_parameter.type_, specialized.return_type);
+
+            let TypeSpecializedTerminatorKind::ConditionalBranch {
+                condition,
+                true_destination,
+                false_destination,
+            } = &entry.terminator.kind
+            else {
+                panic!("the specialized entry should retain its conditional branch")
+            };
+            assert_eq!(condition.index(), source_condition.value().index());
+            assert_eq!(true_destination.target, when_true.id);
+            assert_eq!(false_destination.target, when_false.id);
+
+            let TypeSpecializedTerminatorKind::Branch(true_destination) =
+                &when_true.terminator.kind
+            else {
+                panic!("the specialized true block should branch to the join")
+            };
+            assert_eq!(true_destination.target, join.id);
+            assert_eq!(
+                true_destination.arguments[0].index(),
+                source_left.value().index()
+            );
+
+            let TypeSpecializedTerminatorKind::Branch(false_destination) =
+                &when_false.terminator.kind
+            else {
+                panic!("the specialized false block should branch to the join")
+            };
+            assert_eq!(false_destination.target, join.id);
+            assert_eq!(
+                false_destination.arguments[0].index(),
+                source_right.value().index()
+            );
+
+            let TypeSpecializedTerminatorKind::Return(returned) = &join.terminator.kind else {
+                panic!("the specialized join should return its incoming value")
+            };
+            assert_eq!(*returned, join_parameter.value);
+        }
+    }
+
+    #[test]
+    fn body_defined_backedge_argument_uses_the_predeclared_exact_value() {
+        let program = body_defined_backedge_program(BlockPresentation::Reversed);
+        let source = generic_function_named(&program, "loop_shape");
+        let source_body = block_named(source, "body");
+        let source_header = block_named(source, "header");
+        let [source_next] = source_body.instructions() else {
+            panic!("the loop body should define its carried value")
+        };
+        let plan = plan_monomorphic_specializations(&program).expect("the fixture should plan");
+        let draft = materialize_type_specializations(&program, &plan);
+        let specialized = function_named(&draft, "loop_shape");
+        let body = specialized
+            .find_block(TypeSpecializedBlockID::new(
+                specialized.id,
+                source_body.id().index(),
+            ))
+            .expect("the specialized body ID should resolve");
+        let TypeSpecializedTerminatorKind::Branch(destination) = &body.terminator.kind else {
+            panic!("the specialized body should retain its backedge")
+        };
+
+        assert_eq!(destination.target.index(), source_header.id().index());
+        assert_eq!(
+            destination.arguments[0].index(),
+            source_next.result().index()
+        );
+        assert_eq!(destination.arguments[0], body.instructions[0].result);
+    }
+
+    #[test]
+    fn cfg_dump_separates_stable_block_identity_from_display_metadata() {
+        let program = generic_diamond_program(BlockPresentation::Reversed);
+        let plan = plan_monomorphic_specializations(&program).expect("the fixture should plan");
+        let dump = crate::dump_type_specialized_lir(&program, &plan);
+
+        for closed_type in ["Bool", "Int32", "Unit"] {
+            assert!(dump.contains(&format!(
+                "  block block<3>(%3: {closed_type}) [display: join]"
+            )));
+        }
+        assert_eq!(
+            dump.matches("    branch_if %0 then block<1>() else block<2>()")
+                .count(),
+            3
+        );
+        assert_eq!(dump.matches("    branch block<3>(%1)").count(), 3);
+        assert_eq!(dump.matches("    branch block<3>(%2)").count(), 3);
+    }
 
     #[test]
     fn values_and_calls_are_rehomed_under_their_exact_output_instances() {
@@ -1009,8 +1472,11 @@ mod tests {
             identity_parameter.value.function,
             caller_parameter.value.function
         );
-        let TypeSpecializedTerminatorKind::Return(returned) = caller.blocks[0].terminator.kind;
-        assert_eq!(returned, instruction.result);
+        let TypeSpecializedTerminatorKind::Return(returned) = &caller.blocks[0].terminator.kind
+        else {
+            panic!("the straight-line caller should retain its return terminator")
+        };
+        assert_eq!(*returned, instruction.result);
     }
 
     #[test]

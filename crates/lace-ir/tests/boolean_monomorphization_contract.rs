@@ -30,12 +30,12 @@ fn both_boolean_constants_survive_sealing_and_dump_deterministically() {
         concat!(
             "function truth [linkage: truth]() -> Bool\n",
             "  origin root\n",
-            "  block entry\n",
+            "  block block<0>() [entry] [display: entry]\n",
             "    %0 = boolean true : Bool\n",
             "    return %0\n",
             "function falsehood [linkage: falsehood]() -> Bool\n",
             "  origin root\n",
-            "  block entry\n",
+            "  block block<0>() [entry] [display: entry]\n",
             "    %0 = boolean false : Bool\n",
             "    return %0\n",
         )
@@ -83,7 +83,9 @@ fn identity_bool_and_int32_have_distinct_closed_instances_and_linkage() {
         panic!("identity<Bool> should retain one block");
     };
     assert!(block.instructions().is_empty());
-    let MonomorphicLIRTerminatorKind::Return(returned) = block.terminator().kind();
+    let MonomorphicLIRTerminatorKind::Return(returned) = block.terminator().kind() else {
+        panic!("the specialized identity function should end with return")
+    };
     assert_eq!(*returned, parameter.value());
 }
 
@@ -100,7 +102,9 @@ fn assert_boolean_function(function: &MonomorphicLIRFunction, expected: bool) {
         instruction.kind(),
         MonomorphicLIRInstructionKind::BooleanConstant(value) if *value == expected
     ));
-    let MonomorphicLIRTerminatorKind::Return(returned) = block.terminator().kind();
+    let MonomorphicLIRTerminatorKind::Return(returned) = block.terminator().kind() else {
+        panic!("a Boolean constant function should end with return")
+    };
     assert_eq!(*returned, instruction.result());
 }
 

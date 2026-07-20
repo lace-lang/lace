@@ -5,11 +5,16 @@
 //! contrast, needs a finite graph in which every such mention has been closed
 //! by a concrete caller.  This module is the boundary between those two views.
 //!
-//! Planning does not clone executable bodies.  It discovers reachable
+//! Planning does not clone executable bodies. It discovers reachable
 //! template/environment pairs, normalizes the compile-time facts that make up
-//! their keys, and records exact call edges.  The resulting graph is therefore
-//! useful to later materialization passes without making this phase depend on
-//! any backend representation.
+//! their keys, and records exact call edges. It also closes the type of every
+//! runtime definition, including block parameters, while retaining the source
+//! block and value identities that align those facts with generic LIR. The
+//! resulting graph lets materialization copy control flow mechanically without
+//! depending on presentation order or repeating substitution closure.
+//! Branch arguments need no redundant type record: each argument names a
+//! definition whose closed type is already recorded in the same function
+//! closure, while the destination parameter records the required closed type.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,7 +23,7 @@ use lace_diagnostics::{Diagnostic, Label, Severity};
 use lace_source::Span;
 
 use crate::{
-    GenericLIRBinderID, GenericLIRBuiltinType, GenericLIRCallableReference,
+    GenericLIRBinderID, GenericLIRBlockID, GenericLIRBuiltinType, GenericLIRCallableReference,
     GenericLIRCompileTimeIntrinsic, GenericLIRCompileTimeTermID, GenericLIRCompileTimeTermKind,
     GenericLIRCompileTimeTermType, GenericLIRConcreteValue, GenericLIRConformanceRequirementID,
     GenericLIRConformanceWitnessID, GenericLIRDeclarationID, GenericLIRDeclarationKind,
@@ -212,11 +217,29 @@ pub(crate) struct PlannedFunctionClosure {
     pub(crate) blocks: Vec<PlannedBlockClosure>,
 }
 
+/// Planner-closed facts aligned with one exact source basic block.
+///
+/// The source ID anchors the facts independently of block presentation. Its
+/// parameter and instruction vectors retain the source block's internal order.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PlannedBlockClosure {
+    pub(crate) source_block: GenericLIRBlockID,
+    pub(crate) parameters: Vec<PlannedBlockParameterClosure>,
     pub(crate) instructions: Vec<PlannedInstructionClosure>,
 }
 
+/// The closed type of one source block parameter.
+///
+/// The source value identity makes this fact independent of both block and
+/// parameter presentation. Materialization can therefore verify that it is
+/// applying the planner's answer to the exact SSA definition that was closed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PlannedBlockParameterClosure {
+    pub(crate) source_value: GenericLIRValueID,
+    pub(crate) type_: CanonicalSpecializationTermID,
+}
+
+/// The closed result type and optional runtime materialization for one instruction.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PlannedInstructionClosure {
     pub(crate) source_result: GenericLIRValueID,
@@ -687,9 +710,29 @@ impl<'program> Planner<'program> {
         let return_type =
             self.close_term(function.return_type().term(), &context, declaration_span)?;
 
+        // Body closure records every runtime definition's type alongside its
+        // exact source identity. Blocks retain presentation for deterministic
+        // materialization, while the IDs make that alignment explicit rather
+        // than positional by convention.
+        //
         let mut calls = Vec::new();
         let mut closed_blocks = Vec::with_capacity(function.blocks().len());
         for block in function.blocks() {
+            let closed_parameters = block
+                .parameters()
+                .iter()
+                .map(|parameter| {
+                    let type_ = self.close_term(
+                        parameter.type_().term(),
+                        &context,
+                        parameter.source_span().or(declaration_span),
+                    )?;
+                    Ok(PlannedBlockParameterClosure {
+                        source_value: parameter.value(),
+                        type_,
+                    })
+                })
+                .collect::<Result<Vec<_>, MonomorphizationPlanningError>>()?;
             let mut closed_instructions = Vec::with_capacity(block.instructions().len());
             for instruction in block.instructions() {
                 let result_type = self.close_term(
@@ -762,6 +805,8 @@ impl<'program> Planner<'program> {
                 });
             }
             closed_blocks.push(PlannedBlockClosure {
+                source_block: block.id(),
+                parameters: closed_parameters,
                 instructions: closed_instructions,
             });
         }
@@ -1515,6 +1560,13 @@ impl MonomorphizationPlan {
             assert_eq!(closure.parameter_types.len(), function.parameters().len());
             assert_eq!(closure.blocks.len(), function.blocks().len());
             for (closed, source) in closure.blocks.iter().zip(function.blocks()) {
+                assert_eq!(closed.source_block, source.id());
+                assert_eq!(closed.parameters.len(), source.parameters().len());
+                for (closed, source) in closed.parameters.iter().zip(source.parameters()) {
+                    assert_eq!(closed.source_value, source.value());
+                    self.term(closed.type_)
+                        .expect("a closed block-parameter type belongs to its plan");
+                }
                 assert_eq!(closed.instructions.len(), source.instructions().len());
                 for (closed, source) in closed.instructions.iter().zip(source.instructions()) {
                     assert_eq!(closed.source_result, source.result());
@@ -1550,11 +1602,68 @@ fn signed_value_fits(value: i128, bit_width: u16) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use lace_literate::TokenRange;
     use lace_source::{BytePosition, SourceManager};
     use lace_syntax::ModuleSyntax;
 
     use super::*;
+    use crate::generic_cfg_test_support::{
+        block_named, function_named, generic_diamond_program, BlockPresentation,
+    };
+
+    #[test]
+    fn block_parameter_closure_retains_exact_source_identity_and_concrete_type() {
+        let program = generic_diamond_program(BlockPresentation::Reversed);
+        let select = function_named(&program, "select");
+        let join = block_named(select, "join");
+        let [source_parameter] = join.parameters() else {
+            panic!("the generic select join should have one parameter")
+        };
+        let plan = plan_monomorphic_specializations(&program).expect("the fixture should plan");
+        let select_instances = plan
+            .instances()
+            .iter()
+            .filter(|instance| instance.key().template() == select.id())
+            .collect::<Vec<_>>();
+        assert_eq!(select_instances.len(), 3);
+
+        let mut closed_types = HashSet::new();
+        for instance in select_instances {
+            let closure = instance.closure();
+            let closed_join = closure
+                .blocks
+                .iter()
+                .find(|block| block.source_block == join.id())
+                .expect("the closure should identify the join by its stable ID");
+            let [closed_parameter] = closed_join.parameters.as_slice() else {
+                panic!("the closed join should retain one parameter")
+            };
+
+            assert_eq!(closed_parameter.source_value, source_parameter.value());
+            assert_eq!(closed_parameter.type_, closure.return_type);
+            let CanonicalSpecializationTermKind::Concrete(
+                CanonicalSpecializationValue::BuiltinType(type_),
+            ) = plan
+                .term(closed_parameter.type_)
+                .expect("the closed parameter type should belong to its plan")
+                .kind()
+            else {
+                panic!("each select instance should close T to a built-in runtime type")
+            };
+            closed_types.insert(*type_);
+        }
+
+        assert_eq!(
+            closed_types,
+            HashSet::from([
+                GenericLIRBuiltinType::Bool,
+                GenericLIRBuiltinType::Int32,
+                GenericLIRBuiltinType::Unit,
+            ])
+        );
+    }
 
     #[test]
     fn a_residual_binder_reports_the_reachable_declaration_span() {

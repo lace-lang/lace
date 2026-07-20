@@ -1,26 +1,31 @@
-//! Structural validation for sealed monomorphic LIR.
+//! Backend-facing validation for sealed monomorphic control-flow graphs.
 //!
-//! Sealing is the publication boundary between compiler-owned specialization
-//! state and backend-facing runtime code. Backends must be able to trust more
-//! than owner-qualified handles: every operand must denote an earlier SSA
-//! definition of the expected type, every direct call must agree with its exact
-//! target signature, and every returned value must agree with its function.
+//! Type specialization is a private construction phase, not evidence a backend
+//! can trust. Sealing therefore repeats every runtime structural proof over the
+//! records it actually publishes: exact ownership, unique definitions, entry
+//! and edge resolution, reachability, edge typing, dominance, and operation
+//! contracts. Block presentation never participates in those proofs.
 //!
-//! A per-function **value-type ledger** establishes those facts while walking
-//! instructions in presentation order. That ordering is the intentional
-//! pre-CFG dominance contract: once the IR gains arbitrary control flow, the
-//! ledger must be driven by the explicit CFG and dominance relation instead.
+//! Validation proceeds in dependency order. It inventories blocks and values
+//! before resolving any relationship, builds the predecessor graph before
+//! checking entry facts, proves typed edges and reachability before calculating
+//! dominance, and only then checks SSA uses. This ordering makes malformed
+//! identity inventories fail before they can overwrite evidence used by a later
+//! graph phase.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+use crate::cfg_validation::Dominance;
 
 use super::{
+    MonomorphicLIRBlock, MonomorphicLIRBlockID, MonomorphicLIRBranchDestination,
     MonomorphicLIRCallable, MonomorphicLIRFunction, MonomorphicLIRFunctionID,
     MonomorphicLIRInstruction, MonomorphicLIRInstructionKind, MonomorphicLIRKernelIntrinsic,
     MonomorphicLIRProgram, MonomorphicLIRTerminatorKind, MonomorphicLIRType, MonomorphicLIRValueID,
 };
 
 impl MonomorphicLIRProgram {
-    /// Proves the backend-facing ownership, SSA, type, and call contracts.
+    /// Proves every invariant promised to native backend clients.
     pub(super) fn assert_structural_invariants(&self) {
         for (index, function) in self.functions.iter().enumerate() {
             assert_eq!(
@@ -28,7 +33,7 @@ impl MonomorphicLIRProgram {
                 MonomorphicLIRFunctionID::new(self.id, index),
                 "a sealed function occupies its program-owned arena position"
             );
-            self.assert_function_invariants(function);
+            FunctionValidator::new(self, function).validate();
         }
 
         for root in &self.roots {
@@ -36,52 +41,266 @@ impl MonomorphicLIRProgram {
                 .expect("a monomorphic root belongs to its sealed program");
         }
     }
+}
 
-    /// Validates one function under its own SSA identity and type namespace.
-    fn assert_function_invariants(&self, function: &MonomorphicLIRFunction) {
-        let mut values = ValueTypeLedger::new(function.id);
-        for parameter in &function.parameters {
-            values.define(parameter.value, parameter.type_);
+/// Accumulates the graph and definition facts for one sealed function.
+///
+/// Fields become authoritative only after their corresponding validation
+/// phase. Later phases consume these inventories rather than rediscovering
+/// control flow from presentation order.
+struct FunctionValidator<'program> {
+    program: &'program MonomorphicLIRProgram,
+    function: &'program MonomorphicLIRFunction,
+    blocks: HashMap<MonomorphicLIRBlockID, &'program MonomorphicLIRBlock>,
+    definitions: HashMap<MonomorphicLIRValueID, ValueDefinition>,
+    predecessors: HashMap<MonomorphicLIRBlockID, Vec<MonomorphicLIRBlockID>>,
+    dominance: Option<Dominance<MonomorphicLIRBlockID>>,
+}
+
+impl<'program> FunctionValidator<'program> {
+    fn new(
+        program: &'program MonomorphicLIRProgram,
+        function: &'program MonomorphicLIRFunction,
+    ) -> Self {
+        Self {
+            program,
+            function,
+            blocks: HashMap::new(),
+            definitions: HashMap::new(),
+            predecessors: HashMap::new(),
+            dominance: None,
         }
+    }
 
-        // Evidence is retained as metadata rather than executable code. Its
-        // function targets must resolve now, while a kernel target may remain
-        // descriptive until static requirement calls consume the table.
-        for evidence in &function.evidence {
+    fn validate(mut self) {
+        self.validate_evidence_targets();
+        self.inventory_blocks_and_definitions();
+        self.resolve_control_flow();
+        self.validate_entry_and_conditional_destinations();
+        self.validate_edge_types_and_conditions();
+        self.validate_reachability();
+        self.calculate_dominance();
+        self.validate_operations_and_uses();
+    }
+
+    /// Resolves descriptive dispatch targets before executable body proof.
+    fn validate_evidence_targets(&self) {
+        for evidence in &self.function.evidence {
             for target in &evidence.requirement_targets {
                 if let MonomorphicLIRCallable::Function(target) = target {
-                    self.function(*target)
+                    self.program
+                        .function(*target)
                         .expect("monomorphic evidence targets its sealed program");
                 }
             }
         }
+    }
 
-        for block in &function.blocks {
-            for instruction in &block.instructions {
-                self.assert_instruction_invariants(function, &values, instruction);
-                values.define(instruction.result, instruction.result_type);
-            }
+    /// Inventories every identity and type before graph relationships use them.
+    fn inventory_blocks_and_definitions(&mut self) {
+        for parameter in &self.function.parameters {
+            self.record_definition(
+                parameter.value,
+                parameter.type_,
+                ValueDefinitionLocation::FunctionParameter,
+            );
+        }
 
-            let MonomorphicLIRTerminatorKind::Return(returned) = block.terminator.kind;
-            let returned_type = values.type_of(returned);
+        for block in &self.function.blocks {
             assert_eq!(
-                returned_type, function.return_type,
-                "a sealed return operand has its function's declared result type"
+                block.id.function(),
+                self.function.id,
+                "a sealed block belongs to its enclosing function"
+            );
+            assert!(
+                self.blocks.insert(block.id, block).is_none(),
+                "a sealed function presents each block exactly once"
+            );
+            assert!(
+                self.predecessors.insert(block.id, Vec::new()).is_none(),
+                "a sealed block receives one predecessor ledger"
+            );
+
+            for parameter in &block.parameters {
+                self.record_definition(
+                    parameter.value,
+                    parameter.type_,
+                    ValueDefinitionLocation::BlockParameter(block.id),
+                );
+            }
+            for (ordinal, instruction) in block.instructions.iter().enumerate() {
+                self.record_definition(
+                    instruction.result,
+                    instruction.result_type,
+                    ValueDefinitionLocation::Instruction {
+                        block: block.id,
+                        ordinal,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Resolves entry and destination identities and records all predecessors.
+    fn resolve_control_flow(&mut self) {
+        let entry = self.function.entry_block_id;
+        assert_eq!(
+            entry.function(),
+            self.function.id,
+            "a sealed entry block belongs to its enclosing function"
+        );
+        assert!(
+            self.blocks.contains_key(&entry),
+            "a sealed entry block resolves in its enclosing function"
+        );
+
+        for block in &self.function.blocks {
+            for destination in branch_destinations(&block.terminator.kind) {
+                let target = destination.target;
+                assert_eq!(
+                    target.function(),
+                    self.function.id,
+                    "a sealed branch target belongs to its enclosing function"
+                );
+                self.predecessors
+                    .get_mut(&target)
+                    .expect("a sealed branch target resolves in its enclosing function")
+                    .push(block.id);
+            }
+        }
+    }
+
+    /// Checks entry-only facts and the initial unambiguous conditional subset.
+    fn validate_entry_and_conditional_destinations(&self) {
+        let entry = self
+            .blocks
+            .get(&self.function.entry_block_id)
+            .expect("the resolved entry remains in the block inventory");
+        assert!(
+            entry.parameters.is_empty(),
+            "a sealed entry block has no block parameters"
+        );
+        assert!(
+            self.predecessors
+                .get(&entry.id)
+                .expect("the entry block has a predecessor ledger")
+                .is_empty(),
+            "a sealed entry block has no predecessors"
+        );
+
+        for block in &self.function.blocks {
+            if let MonomorphicLIRTerminatorKind::ConditionalBranch {
+                true_destination,
+                false_destination,
+                ..
+            } = &block.terminator.kind
+            {
+                assert_ne!(
+                    true_destination.target, false_destination.target,
+                    "a sealed conditional branch has distinct true and false destinations"
+                );
+            }
+        }
+    }
+
+    /// Checks every edge's typed interface and each conditional's Bool input.
+    fn validate_edge_types_and_conditions(&self) {
+        for block in &self.function.blocks {
+            match &block.terminator.kind {
+                MonomorphicLIRTerminatorKind::Return(_) => {}
+                MonomorphicLIRTerminatorKind::Branch(destination) => {
+                    self.validate_branch_destination(destination)
+                }
+                MonomorphicLIRTerminatorKind::ConditionalBranch {
+                    condition,
+                    true_destination,
+                    false_destination,
+                } => {
+                    assert_eq!(
+                        self.get_definition(*condition).type_,
+                        MonomorphicLIRType::Bool,
+                        "a sealed conditional branch condition has the Bool type"
+                    );
+                    self.validate_branch_destination(true_destination);
+                    self.validate_branch_destination(false_destination);
+                }
+            }
+        }
+    }
+
+    fn validate_branch_destination(&self, destination: &MonomorphicLIRBranchDestination) {
+        let target = self
+            .blocks
+            .get(&destination.target)
+            .expect("resolved branch destinations remain in the block inventory");
+        assert_eq!(
+            destination.arguments.len(),
+            target.parameters.len(),
+            "a sealed branch supplies exactly one argument per target parameter"
+        );
+        for (argument, parameter) in destination.arguments.iter().zip(&target.parameters) {
+            assert_eq!(
+                self.get_definition(*argument).type_,
+                parameter.type_,
+                "a sealed branch argument has its target parameter's type"
             );
         }
     }
 
-    /// Checks an operation before its result enters the value-type ledger.
-    fn assert_instruction_invariants(
-        &self,
-        function: &MonomorphicLIRFunction,
-        values: &ValueTypeLedger,
-        instruction: &MonomorphicLIRInstruction,
-    ) {
+    /// Proves every presented block participates in executable control flow.
+    fn validate_reachability(&self) {
+        let mut reachable = HashSet::new();
+        let mut pending = vec![self.function.entry_block_id];
+        while let Some(block_id) = pending.pop() {
+            if !reachable.insert(block_id) {
+                continue;
+            }
+            let block = self
+                .blocks
+                .get(&block_id)
+                .expect("reachable block IDs were resolved before traversal");
+            pending.extend(
+                branch_destinations(&block.terminator.kind)
+                    .map(MonomorphicLIRBranchDestination::target),
+            );
+        }
         assert_eq!(
-            instruction.result.function, function.id,
-            "a sealed instruction defines a value owned by its function"
+            reachable.len(),
+            self.blocks.len(),
+            "every sealed block is reachable from the function entry"
         );
+    }
+
+    fn calculate_dominance(&mut self) {
+        self.dominance = Some(Dominance::calculate(
+            self.function.entry_block_id,
+            self.blocks.keys().copied(),
+            &self.predecessors,
+            MonomorphicLIRBlockID::index,
+        ));
+    }
+
+    /// Validates executable operations and proves availability at every use.
+    fn validate_operations_and_uses(&self) {
+        for block in &self.function.blocks {
+            for (ordinal, instruction) in block.instructions.iter().enumerate() {
+                self.validate_instruction(
+                    instruction,
+                    ValueUseLocation::Instruction {
+                        block: block.id,
+                        ordinal,
+                    },
+                );
+            }
+            self.validate_terminator(block);
+        }
+    }
+
+    fn validate_instruction(
+        &self,
+        instruction: &MonomorphicLIRInstruction,
+        use_location: ValueUseLocation,
+    ) {
         match &instruction.kind {
             MonomorphicLIRInstructionKind::UnitConstant => assert_eq!(
                 instruction.result_type,
@@ -103,6 +322,7 @@ impl MonomorphicLIRProgram {
                 arguments,
             } => {
                 let target = self
+                    .program
                     .function(*target)
                     .expect("a monomorphic call targets its sealed program");
                 assert_eq!(
@@ -112,7 +332,7 @@ impl MonomorphicLIRProgram {
                 );
                 for (argument, parameter) in arguments.iter().zip(&target.parameters) {
                     assert_eq!(
-                        values.type_of(*argument),
+                        self.require_available_value(*argument, use_location),
                         parameter.type_,
                         "a sealed direct-call operand has its target parameter's type"
                     );
@@ -131,297 +351,171 @@ impl MonomorphicLIRProgram {
             } => panic!("sealed runtime calls exclude WidenInt32ToInt until Int is representable"),
         }
     }
-}
 
-/// The types of SSA values already defined in one exact function.
-struct ValueTypeLedger {
-    function: MonomorphicLIRFunctionID,
-    types: HashMap<MonomorphicLIRValueID, MonomorphicLIRType>,
-}
-
-impl ValueTypeLedger {
-    /// Starts an empty ledger for one function-owned SSA namespace.
-    fn new(function: MonomorphicLIRFunctionID) -> Self {
-        Self {
-            function,
-            types: HashMap::new(),
+    fn validate_terminator(&self, block: &MonomorphicLIRBlock) {
+        let use_location = ValueUseLocation::Terminator(block.id);
+        match &block.terminator.kind {
+            MonomorphicLIRTerminatorKind::Return(value) => assert_eq!(
+                self.require_available_value(*value, use_location),
+                self.function.return_type,
+                "a sealed return operand has its function's declared result type"
+            ),
+            MonomorphicLIRTerminatorKind::Branch(destination) => {
+                self.validate_branch_argument_uses(destination, use_location)
+            }
+            MonomorphicLIRTerminatorKind::ConditionalBranch {
+                condition,
+                true_destination,
+                false_destination,
+            } => {
+                self.require_available_value(*condition, use_location);
+                self.validate_branch_argument_uses(true_destination, use_location);
+                self.validate_branch_argument_uses(false_destination, use_location);
+            }
         }
     }
 
-    /// Records one fresh value definition of its exact runtime type.
-    fn define(&mut self, value: MonomorphicLIRValueID, type_: MonomorphicLIRType) {
+    fn validate_branch_argument_uses(
+        &self,
+        destination: &MonomorphicLIRBranchDestination,
+        use_location: ValueUseLocation,
+    ) {
+        for argument in &destination.arguments {
+            self.require_available_value(*argument, use_location);
+        }
+    }
+
+    fn record_definition(
+        &mut self,
+        value: MonomorphicLIRValueID,
+        type_: MonomorphicLIRType,
+        location: ValueDefinitionLocation,
+    ) {
         assert_eq!(
-            value.function, self.function,
+            value.function(),
+            self.function.id,
             "a sealed SSA definition belongs to its containing function"
         );
         assert!(
-            self.types.insert(value, type_).is_none(),
-            "a sealed SSA value is defined exactly once"
+            self.definitions
+                .insert(value, ValueDefinition { type_, location })
+                .is_none(),
+            "a sealed function defines each SSA value exactly once"
         );
     }
 
-    /// Returns the type of an earlier definition owned by this function.
-    fn type_of(&self, value: MonomorphicLIRValueID) -> MonomorphicLIRType {
+    fn get_definition(&self, value: MonomorphicLIRValueID) -> ValueDefinition {
         assert_eq!(
-            value.function, self.function,
+            value.function(),
+            self.function.id,
             "a sealed SSA operand belongs to its containing function"
         );
         *self
-            .types
+            .definitions
             .get(&value)
-            .expect("a sealed SSA operand is defined before its presentation-order use")
+            .expect("every sealed SSA operand resolves to one exact definition")
     }
+
+    fn require_available_value(
+        &self,
+        value: MonomorphicLIRValueID,
+        use_location: ValueUseLocation,
+    ) -> MonomorphicLIRType {
+        let definition = self.get_definition(value);
+        let use_block = use_location.block();
+        match definition.location {
+            ValueDefinitionLocation::FunctionParameter => {}
+            ValueDefinitionLocation::BlockParameter(definition_block) => assert!(
+                self.block_dominates(definition_block, use_block),
+                "a sealed block parameter is used only where its block dominates"
+            ),
+            ValueDefinitionLocation::Instruction {
+                block: definition_block,
+                ordinal: definition_ordinal,
+            } if definition_block == use_block => assert!(
+                definition_ordinal < use_location.instruction_ordinal(),
+                "a sealed instruction result precedes every use in its block"
+            ),
+            ValueDefinitionLocation::Instruction {
+                block: definition_block,
+                ..
+            } => assert!(
+                self.block_dominates(definition_block, use_block),
+                "a sealed cross-block value is defined in a block that dominates its use"
+            ),
+        }
+        definition.type_
+    }
+
+    fn block_dominates(
+        &self,
+        definition_block: MonomorphicLIRBlockID,
+        use_block: MonomorphicLIRBlockID,
+    ) -> bool {
+        self.dominance
+            .as_ref()
+            .expect("dominance is available before validating uses")
+            .block_dominates(definition_block, use_block)
+    }
+}
+
+/// The type and program point at which one SSA identity becomes available.
+#[derive(Clone, Copy)]
+struct ValueDefinition {
+    type_: MonomorphicLIRType,
+    location: ValueDefinitionLocation,
+}
+
+#[derive(Clone, Copy)]
+enum ValueDefinitionLocation {
+    FunctionParameter,
+    BlockParameter(MonomorphicLIRBlockID),
+    Instruction {
+        block: MonomorphicLIRBlockID,
+        ordinal: usize,
+    },
+}
+
+/// The program point at which one operand is consumed.
+#[derive(Clone, Copy)]
+enum ValueUseLocation {
+    Instruction {
+        block: MonomorphicLIRBlockID,
+        ordinal: usize,
+    },
+    Terminator(MonomorphicLIRBlockID),
+}
+
+impl ValueUseLocation {
+    fn block(self) -> MonomorphicLIRBlockID {
+        match self {
+            Self::Instruction { block, .. } | Self::Terminator(block) => block,
+        }
+    }
+
+    fn instruction_ordinal(self) -> usize {
+        match self {
+            Self::Instruction { ordinal, .. } => ordinal,
+            Self::Terminator(_) => usize::MAX,
+        }
+    }
+}
+
+/// Iterates over outgoing edges without allocating a temporary vector.
+fn branch_destinations(
+    terminator: &MonomorphicLIRTerminatorKind,
+) -> impl Iterator<Item = &MonomorphicLIRBranchDestination> {
+    let destinations = match terminator {
+        MonomorphicLIRTerminatorKind::Return(_) => [None, None],
+        MonomorphicLIRTerminatorKind::Branch(destination) => [Some(destination), None],
+        MonomorphicLIRTerminatorKind::ConditionalBranch {
+            true_destination,
+            false_destination,
+            ..
+        } => [Some(true_destination), Some(false_destination)],
+    };
+    destinations.into_iter().flatten()
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::monomorphic::MonomorphicLIRProgramID;
-    use crate::{
-        MonomorphicLIRBlock, MonomorphicLIRFunctionOrigin, MonomorphicLIRInstruction,
-        MonomorphicLIRParameter, MonomorphicLIRTerminator,
-    };
-
-    #[test]
-    fn a_well_typed_unit_call_satisfies_every_sealed_invariant() {
-        valid_unit_call_program().assert_structural_invariants();
-    }
-
-    #[test]
-    #[should_panic(
-        expected = "a sealed direct call supplies exactly one operand per target parameter"
-    )]
-    fn direct_calls_require_exact_arity() {
-        let mut program = valid_unit_call_program();
-        call_arguments_mut(&mut program).clear();
-        program.assert_structural_invariants();
-    }
-
-    #[test]
-    #[should_panic(expected = "a sealed direct-call operand has its target parameter's type")]
-    fn direct_call_operands_must_match_parameter_types() {
-        let mut program = valid_unit_call_program();
-        caller_mut(&mut program).parameters[0].type_ = MonomorphicLIRType::Int32;
-        program.assert_structural_invariants();
-    }
-
-    #[test]
-    #[should_panic(expected = "a sealed direct-call result has its target function's result type")]
-    fn direct_call_results_must_match_target_results() {
-        let mut program = valid_unit_call_program();
-        call_mut(&mut program).result_type = MonomorphicLIRType::Int32;
-        program.assert_structural_invariants();
-    }
-
-    #[test]
-    #[should_panic(expected = "a sealed return operand has its function's declared result type")]
-    fn returns_must_match_function_results() {
-        let mut program = valid_unit_call_program();
-        caller_mut(&mut program).return_type = MonomorphicLIRType::Int32;
-        program.assert_structural_invariants();
-    }
-
-    #[test]
-    #[should_panic(expected = "a sealed SSA operand is defined before its presentation-order use")]
-    fn operands_must_have_an_earlier_definition() {
-        let mut program = valid_unit_call_program();
-        let caller = caller_mut(&mut program);
-        let undefined = MonomorphicLIRValueID::new(caller.id, 2);
-        let MonomorphicLIRInstructionKind::Call { arguments, .. } =
-            &mut caller.blocks[0].instructions[0].kind
-        else {
-            panic!("the fixture should contain a direct call")
-        };
-        arguments[0] = undefined;
-        program.assert_structural_invariants();
-    }
-
-    #[test]
-    #[should_panic(expected = "a sealed SSA operand belongs to its containing function")]
-    fn operands_cannot_cross_function_owners() {
-        let mut program = valid_unit_call_program();
-        let foreign_value = program.functions[0].parameters[0].value;
-        call_arguments_mut(&mut program)[0] = foreign_value;
-        program.assert_structural_invariants();
-    }
-
-    #[test]
-    #[should_panic(expected = "a sealed SSA value is defined exactly once")]
-    fn definitions_must_have_distinct_ssa_identities() {
-        let mut program = valid_unit_call_program();
-        let caller = caller_mut(&mut program);
-        caller.blocks[0].instructions[0].result = caller.parameters[0].value;
-        program.assert_structural_invariants();
-    }
-
-    #[test]
-    #[should_panic(expected = "a sealed Unit constant has the Unit result type")]
-    fn unit_constants_require_the_unit_type() {
-        let mut program = valid_unit_call_program();
-        let instruction = call_mut(&mut program);
-        instruction.kind = MonomorphicLIRInstructionKind::UnitConstant;
-        instruction.result_type = MonomorphicLIRType::Int32;
-        program.assert_structural_invariants();
-    }
-
-    #[test]
-    #[should_panic(expected = "a sealed Boolean constant has the Bool result type")]
-    fn boolean_constants_require_the_bool_type() {
-        let mut program = valid_boolean_program();
-        let instruction = &mut program.functions[0].blocks[0].instructions[0];
-        instruction.result_type = MonomorphicLIRType::Int32;
-        program.assert_structural_invariants();
-    }
-
-    #[test]
-    #[should_panic(expected = "a sealed integer constant has the Int32 result type")]
-    fn integer_constants_require_the_int32_type() {
-        let mut program = valid_unit_call_program();
-        call_mut(&mut program).kind = MonomorphicLIRInstructionKind::IntegerConstant(0);
-        program.assert_structural_invariants();
-    }
-
-    #[test]
-    #[should_panic(expected = "sealed runtime calls exclude WidenInt32ToInt")]
-    fn unrepresentable_kernel_calls_cannot_enter_sealed_runtime_code() {
-        let mut program = valid_unit_call_program();
-        let argument = caller_parameter(&program);
-        let instruction = call_mut(&mut program);
-        instruction.kind = MonomorphicLIRInstructionKind::Call {
-            callable: MonomorphicLIRCallable::KernelIntrinsic(
-                MonomorphicLIRKernelIntrinsic::WidenInt32ToInt,
-            ),
-            arguments: vec![argument],
-        };
-        program.assert_structural_invariants();
-    }
-
-    fn valid_unit_call_program() -> MonomorphicLIRProgram {
-        let id = MonomorphicLIRProgramID(u64::MAX);
-        let callee_id = MonomorphicLIRFunctionID::new(id, 0);
-        let caller_id = MonomorphicLIRFunctionID::new(id, 1);
-        let callee_parameter = MonomorphicLIRValueID::new(callee_id, 0);
-        let caller_parameter = MonomorphicLIRValueID::new(caller_id, 0);
-        let call_result = MonomorphicLIRValueID::new(caller_id, 1);
-        let callee = MonomorphicLIRFunction {
-            id: callee_id,
-            display_name: "keep".to_owned(),
-            linkage_name: "keep".to_owned(),
-            origin: MonomorphicLIRFunctionOrigin::Root { source_span: None },
-            source_span: None,
-            evidence: Vec::new(),
-            parameters: vec![unit_parameter("value", callee_parameter)],
-            return_type: MonomorphicLIRType::Unit,
-            blocks: vec![returning_block(callee_parameter)],
-        };
-        let caller = MonomorphicLIRFunction {
-            id: caller_id,
-            display_name: "caller".to_owned(),
-            linkage_name: "caller".to_owned(),
-            origin: MonomorphicLIRFunctionOrigin::Root { source_span: None },
-            source_span: None,
-            evidence: Vec::new(),
-            parameters: vec![unit_parameter("value", caller_parameter)],
-            return_type: MonomorphicLIRType::Unit,
-            blocks: vec![MonomorphicLIRBlock {
-                name: "entry".to_owned(),
-                source_span: None,
-                instructions: vec![MonomorphicLIRInstruction {
-                    result: call_result,
-                    result_type: MonomorphicLIRType::Unit,
-                    source_span: None,
-                    kind: MonomorphicLIRInstructionKind::Call {
-                        callable: MonomorphicLIRCallable::Function(callee_id),
-                        arguments: vec![caller_parameter],
-                    },
-                }],
-                terminator: MonomorphicLIRTerminator {
-                    source_span: None,
-                    kind: MonomorphicLIRTerminatorKind::Return(call_result),
-                },
-            }],
-        };
-
-        MonomorphicLIRProgram {
-            id,
-            roots: vec![callee_id, caller_id],
-            functions: vec![callee, caller],
-        }
-    }
-
-    fn valid_boolean_program() -> MonomorphicLIRProgram {
-        let id = MonomorphicLIRProgramID(u64::MAX);
-        let function_id = MonomorphicLIRFunctionID::new(id, 0);
-        let result = MonomorphicLIRValueID::new(function_id, 0);
-        let function = MonomorphicLIRFunction {
-            id: function_id,
-            display_name: "truth".to_owned(),
-            linkage_name: "truth".to_owned(),
-            origin: MonomorphicLIRFunctionOrigin::Root { source_span: None },
-            source_span: None,
-            evidence: Vec::new(),
-            parameters: Vec::new(),
-            return_type: MonomorphicLIRType::Bool,
-            blocks: vec![MonomorphicLIRBlock {
-                name: "entry".to_owned(),
-                source_span: None,
-                instructions: vec![MonomorphicLIRInstruction {
-                    result,
-                    result_type: MonomorphicLIRType::Bool,
-                    source_span: None,
-                    kind: MonomorphicLIRInstructionKind::BooleanConstant(true),
-                }],
-                terminator: MonomorphicLIRTerminator {
-                    source_span: None,
-                    kind: MonomorphicLIRTerminatorKind::Return(result),
-                },
-            }],
-        };
-
-        MonomorphicLIRProgram {
-            id,
-            roots: vec![function_id],
-            functions: vec![function],
-        }
-    }
-
-    fn unit_parameter(name: &str, value: MonomorphicLIRValueID) -> MonomorphicLIRParameter {
-        MonomorphicLIRParameter {
-            name: name.to_owned(),
-            value,
-            type_: MonomorphicLIRType::Unit,
-        }
-    }
-
-    fn returning_block(value: MonomorphicLIRValueID) -> MonomorphicLIRBlock {
-        MonomorphicLIRBlock {
-            name: "entry".to_owned(),
-            source_span: None,
-            instructions: Vec::new(),
-            terminator: MonomorphicLIRTerminator {
-                source_span: None,
-                kind: MonomorphicLIRTerminatorKind::Return(value),
-            },
-        }
-    }
-
-    fn caller_mut(program: &mut MonomorphicLIRProgram) -> &mut MonomorphicLIRFunction {
-        &mut program.functions[1]
-    }
-
-    fn call_mut(program: &mut MonomorphicLIRProgram) -> &mut MonomorphicLIRInstruction {
-        &mut caller_mut(program).blocks[0].instructions[0]
-    }
-
-    fn call_arguments_mut(program: &mut MonomorphicLIRProgram) -> &mut Vec<MonomorphicLIRValueID> {
-        let MonomorphicLIRInstructionKind::Call { arguments, .. } = &mut call_mut(program).kind
-        else {
-            panic!("the fixture should contain a direct call")
-        };
-        arguments
-    }
-
-    fn caller_parameter(program: &MonomorphicLIRProgram) -> MonomorphicLIRValueID {
-        program.functions[1].parameters[0].value
-    }
-}
+mod cfg_contract;

@@ -16,6 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::cfg_validation::Dominance;
 use crate::{
     GenericLIRBinderID, GenericLIRBlock, GenericLIRBlockID, GenericLIRBranchDestination,
     GenericLIRBuiltinType, GenericLIRCallableReference, GenericLIRCompileTimeIntrinsic,
@@ -50,7 +51,7 @@ struct FunctionValidator<'program> {
     blocks: HashMap<GenericLIRBlockID, &'program GenericLIRBlock>,
     definitions: HashMap<GenericLIRValueID, ValueDefinition>,
     predecessors: HashMap<GenericLIRBlockID, Vec<GenericLIRBlockID>>,
-    dominators: HashMap<GenericLIRBlockID, HashSet<GenericLIRBlockID>>,
+    dominance: Option<Dominance<GenericLIRBlockID>>,
 }
 
 impl<'program> FunctionValidator<'program> {
@@ -61,7 +62,7 @@ impl<'program> FunctionValidator<'program> {
             blocks: HashMap::new(),
             definitions: HashMap::new(),
             predecessors: HashMap::new(),
-            dominators: HashMap::new(),
+            dominance: None,
         }
     }
 
@@ -289,54 +290,14 @@ impl<'program> FunctionValidator<'program> {
         );
     }
 
-    /// Computes the standard predecessor-intersection dominance fixed point.
-    ///
-    /// Blocks are processed by stable identity rather than presentation order.
-    /// Presentation can therefore affect convergence speed but never the final
-    /// dominance relation.
+    /// Computes dominance from resolved predecessors and stable block identity.
     fn calculate_dominators(&mut self) {
-        let mut block_ids = self.blocks.keys().copied().collect::<Vec<_>>();
-        block_ids.sort_by_key(|block| block.index());
-        let all_blocks = block_ids.iter().copied().collect::<HashSet<_>>();
-        let entry = self.function.entry_block_id();
-        for block in &block_ids {
-            let initial = if *block == entry {
-                HashSet::from([entry])
-            } else {
-                all_blocks.clone()
-            };
-            self.dominators.insert(*block, initial);
-        }
-
-        loop {
-            let mut changed = false;
-            for block in block_ids.iter().copied().filter(|block| *block != entry) {
-                let predecessors = self
-                    .predecessors
-                    .get(&block)
-                    .expect("every block has a predecessor ledger");
-                let mut predecessor_sets = predecessors.iter().map(|predecessor| {
-                    self.dominators
-                        .get(predecessor)
-                        .expect("a resolved predecessor has a dominator set")
-                });
-                let mut next = predecessor_sets
-                    .next()
-                    .expect("every reachable non-entry block has a predecessor")
-                    .clone();
-                for predecessor_set in predecessor_sets {
-                    next.retain(|candidate| predecessor_set.contains(candidate));
-                }
-                next.insert(block);
-                if self.dominators.get(&block) != Some(&next) {
-                    self.dominators.insert(block, next);
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
+        self.dominance = Some(Dominance::calculate(
+            self.function.entry_block_id(),
+            self.blocks.keys().copied(),
+            &self.predecessors,
+            GenericLIRBlockID::index,
+        ));
     }
 
     /// Validates operations and proves every operand available at its use site.
@@ -613,10 +574,10 @@ impl<'program> FunctionValidator<'program> {
         definition_block: GenericLIRBlockID,
         use_block: GenericLIRBlockID,
     ) -> bool {
-        self.dominators
-            .get(&use_block)
-            .expect("dominators are available before validating uses")
-            .contains(&definition_block)
+        self.dominance
+            .as_ref()
+            .expect("dominance is available before validating uses")
+            .block_dominates(definition_block, use_block)
     }
 
     fn assert_same_type(&self, actual: GenericLIRType, expected: GenericLIRType, message: &str) {

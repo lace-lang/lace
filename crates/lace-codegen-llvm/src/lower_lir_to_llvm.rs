@@ -38,6 +38,7 @@ pub(super) fn lower_lir_to_llvm<'ctx>(
     context: &'ctx Context,
     program: &MonomorphicLIRProgram,
 ) -> Module<'ctx> {
+    assert_program_fits_straight_line_backend_boundary(program);
     let llvm_module = context.create_module("lace");
     let builder = context.create_builder();
     let mut lowerer = LLVMModuleLowerer::new(context, &llvm_module, &builder);
@@ -46,6 +47,38 @@ pub(super) fn lower_lir_to_llvm<'ctx>(
     lowerer.lower_function_bodies(program);
 
     llvm_module
+}
+
+/// Rejects CFGs before creating any partial LLVM representation.
+///
+/// Monomorphic LIR already publishes arbitrary validated graphs. LLVM lowering
+/// still needs its next increment to precreate blocks, materialize block
+/// parameters as phi nodes, and patch edge arguments without relying on
+/// presentation order. Until that complete translation exists, admitting only
+/// the historical one-block subset is safer than emitting part of a graph and
+/// failing at an individual branch.
+fn assert_program_fits_straight_line_backend_boundary(program: &MonomorphicLIRProgram) {
+    for function in program.functions() {
+        let [block] = function.blocks() else {
+            panic!("LLVM lowering currently requires one monomorphic LIR block per function")
+        };
+        assert_eq!(
+            function.entry_block_id(),
+            block.id(),
+            "LLVM lowering currently requires the sole monomorphic block to be the entry"
+        );
+        assert!(
+            block.parameters().is_empty(),
+            "LLVM lowering currently requires no monomorphic block parameters"
+        );
+        assert!(
+            matches!(
+                block.terminator().kind(),
+                MonomorphicLIRTerminatorKind::Return(_)
+            ),
+            "LLVM lowering currently requires a return-only monomorphic terminator"
+        );
+    }
 }
 
 /// State shared by all function bodies in one LLVM module.
@@ -216,7 +249,9 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         block: &MonomorphicLIRBlock,
         values: &mut HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
     ) {
-        let llvm_block = self.context.append_basic_block(llvm_function, block.name());
+        let llvm_block = self
+            .context
+            .append_basic_block(llvm_function, block.display_name().unwrap_or("block"));
         self.builder.position_at_end(llvm_block);
 
         for instruction in block.instructions() {
@@ -338,6 +373,10 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 };
                 expect_llvm_builder_result("return terminator", llvm_return);
             }
+            MonomorphicLIRTerminatorKind::Branch(_)
+            | MonomorphicLIRTerminatorKind::ConditionalBranch { .. } => unreachable!(
+                "the whole-program LLVM boundary rejects CFG edges before module construction"
+            ),
         }
     }
 }

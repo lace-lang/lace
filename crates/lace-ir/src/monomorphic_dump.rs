@@ -1,11 +1,17 @@
-//! Deterministic rendering of sealed monomorphic LIR.
+//! Deterministic rendering of sealed monomorphic control-flow graphs.
+//!
+//! A dump must expose the identities that control-flow consumers actually use
+//! without making incidental program-owner numbers or vector positions part of
+//! its text. Blocks therefore render by their stable function-local indices.
+//! Entry status and optional display names appear separately, making it visible
+//! that neither piece of metadata identifies a branch target.
 
 use std::fmt::Write;
 
 use crate::{
-    MonomorphicLIRCallable, MonomorphicLIRFunctionOrigin, MonomorphicLIRInstructionKind,
-    MonomorphicLIRKernelIntrinsic, MonomorphicLIRProgram, MonomorphicLIRTerminatorKind,
-    MonomorphicLIRType,
+    MonomorphicLIRBlockID, MonomorphicLIRBranchDestination, MonomorphicLIRCallable,
+    MonomorphicLIRFunctionOrigin, MonomorphicLIRInstructionKind, MonomorphicLIRKernelIntrinsic,
+    MonomorphicLIRProgram, MonomorphicLIRTerminatorKind, MonomorphicLIRType,
 };
 
 /// Renders only facts owned by a sealed monomorphic program.
@@ -67,7 +73,33 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
             .expect("writing to a string cannot fail");
         }
         for block in function.blocks() {
-            writeln!(output, "  block {}", block.name()).expect("writing to a string cannot fail");
+            let parameters = block
+                .parameters()
+                .iter()
+                .map(|parameter| {
+                    format!(
+                        "%{}: {}",
+                        parameter.value().index(),
+                        format_type(parameter.type_())
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let entry = if block.id() == function.entry_block_id() {
+                " [entry]"
+            } else {
+                ""
+            };
+            let display_name = block
+                .display_name()
+                .map(|name| format!(" [display: {name}]"))
+                .unwrap_or_default();
+            writeln!(
+                output,
+                "  block {}({parameters}){entry}{display_name}",
+                format_block_id(block.id())
+            )
+            .expect("writing to a string cannot fail");
             for instruction in block.instructions() {
                 let result = instruction.result().index();
                 let type_ = format_type(instruction.result_type());
@@ -107,10 +139,42 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
                     writeln!(output, "    return %{}", value.index())
                         .expect("writing to a string cannot fail");
                 }
+                MonomorphicLIRTerminatorKind::Branch(destination) => {
+                    writeln!(output, "    branch {}", format_destination(destination))
+                        .expect("writing to a string cannot fail");
+                }
+                MonomorphicLIRTerminatorKind::ConditionalBranch {
+                    condition,
+                    true_destination,
+                    false_destination,
+                } => {
+                    writeln!(
+                        output,
+                        "    branch_if %{} then {} else {}",
+                        condition.index(),
+                        format_destination(true_destination),
+                        format_destination(false_destination)
+                    )
+                    .expect("writing to a string cannot fail");
+                }
             }
         }
     }
     output
+}
+
+fn format_block_id(id: MonomorphicLIRBlockID) -> String {
+    format!("block<{}>", id.index())
+}
+
+fn format_destination(destination: &MonomorphicLIRBranchDestination) -> String {
+    let arguments = destination
+        .arguments()
+        .iter()
+        .map(|argument| format!("%{}", argument.index()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{}({arguments})", format_block_id(destination.target()))
 }
 
 fn format_type(type_: MonomorphicLIRType) -> &'static str {
