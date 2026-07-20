@@ -290,6 +290,9 @@ impl<'program> GenericLIRTreeDumper<'program> {
         let result = value_name(instruction.result());
         let result_type = self.render_type(instruction.result_type());
         match instruction.kind() {
+            GenericLIRInstructionKind::UnitConstant => {
+                self.line(format_args!("{result} = unit : {result_type}"));
+            }
             GenericLIRInstructionKind::IntegerConstant(value) => {
                 self.line(format_args!("{result} = integer {value} : {result_type}"))
             }

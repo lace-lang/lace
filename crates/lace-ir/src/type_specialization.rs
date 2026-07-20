@@ -211,6 +211,14 @@ pub(crate) fn materialize_type_specializations<'input>(
                         .map(|(instruction, closed)| {
                             assert_eq!(closed.source_result, instruction.result());
                             let kind = match instruction.kind() {
+                                GenericLIRInstructionKind::UnitConstant => {
+                                    // Planning traverses every materialized instance and rejects
+                                    // this operation before publishing the plan. Reaching it here
+                                    // would mean materialization received an invalid phase contract.
+                                    unreachable!(
+                                        "published specialization plans exclude reachable Unit values"
+                                    )
+                                }
                                 GenericLIRInstructionKind::IntegerConstant(value) => {
                                     assert!(closed.materialization.is_none());
                                     TypeSpecializedInstructionKind::IntegerConstant(*value)

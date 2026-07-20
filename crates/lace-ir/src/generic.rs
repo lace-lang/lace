@@ -337,7 +337,7 @@ impl GenericLIRProgram {
         }
 
         for function in &self.functions {
-            self.assert_function_invariants(function);
+            crate::generic_validation::assert_function_is_well_formed(self, function);
         }
     }
 
@@ -1018,114 +1018,6 @@ impl GenericLIRProgram {
                 return false;
             };
             cursor = outer;
-        }
-    }
-
-    fn assert_function_invariants(&self, function: &GenericLIRFunction) {
-        let declaration = self
-            .declaration(function.declaration())
-            .expect("function declarations belong to their generic LIR program");
-        assert_eq!(
-            declaration.kind(),
-            GenericLIRDeclarationKind::Function(function.id())
-        );
-        self.term(function.return_type().term())
-            .expect("function return types belong to their generic LIR program");
-
-        let mut defined_values = HashSet::new();
-        for (ordinal, parameter) in function.parameters().iter().enumerate() {
-            assert_eq!(
-                parameter.value().function(),
-                function.id(),
-                "a function parameter's value belongs to that function"
-            );
-            assert!(
-                defined_values.insert(parameter.value()),
-                "a function defines each runtime value exactly once"
-            );
-            let parameter_declaration = self
-                .declaration(parameter.declaration())
-                .expect("function parameter declarations belong to their generic LIR program");
-            let GenericLIRDeclarationKind::FunctionParameter {
-                function: owner,
-                ordinal: declared_ordinal,
-                ..
-            } = parameter_declaration.kind()
-            else {
-                panic!("function parameter entries name parameter declaration content")
-            };
-            assert_eq!(
-                (owner, declared_ordinal),
-                (function.declaration(), ordinal),
-                "function parameters preserve owner and declaration order"
-            );
-            self.term(parameter.type_().term())
-                .expect("function parameter types belong to their generic LIR program");
-        }
-
-        for block in function.blocks() {
-            for instruction in block.instructions() {
-                assert_eq!(
-                    instruction.result().function(),
-                    function.id(),
-                    "an instruction result belongs to its enclosing function"
-                );
-                self.term(instruction.result_type().term())
-                    .expect("instruction result types belong to their generic LIR program");
-                match instruction.kind() {
-                    GenericLIRInstructionKind::IntegerConstant(_) => {}
-                    GenericLIRInstructionKind::Call {
-                        callable,
-                        arguments,
-                    } => {
-                        match callable {
-                            GenericLIRCallableReference::Function(reference) => {
-                                self.function(reference.template()).expect(
-                                    "called function templates belong to their generic LIR program",
-                                );
-                                self.environment(reference.environment()).expect(
-                                    "called function environments belong to their generic LIR program",
-                                );
-                            }
-                            GenericLIRCallableReference::KernelIntrinsic(_) => {}
-                        }
-                        for argument in arguments {
-                            assert_eq!(
-                                argument.function(),
-                                function.id(),
-                                "call arguments belong to the calling function"
-                            );
-                            assert!(
-                                defined_values.contains(argument),
-                                "call arguments are defined before their use"
-                            );
-                        }
-                    }
-                    GenericLIRInstructionKind::MaterializeCompileTimeTerm { term } => {
-                        self.term(*term).expect(
-                            "materialized compile-time terms belong to their generic LIR program",
-                        );
-                    }
-                }
-                assert!(
-                    defined_values.insert(instruction.result()),
-                    "a function defines each runtime value exactly once"
-                );
-            }
-
-            match block.terminator().kind() {
-                GenericLIRTerminatorKind::Return(value) => {
-                    assert_eq!(
-                        value.function(),
-                        function.id(),
-                        "returned values belong to their enclosing function"
-                    );
-                    assert!(
-                        defined_values.contains(value),
-                        "returned values are defined before their use"
-                    );
-                }
-            }
         }
     }
 
@@ -2126,15 +2018,16 @@ impl GenericLIRInstruction {
 /// Executable operations preserved before specialization.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GenericLIRInstructionKind {
+    /// Defines Lace's unique runtime value of the canonical `Unit` type.
+    UnitConstant,
+    /// Defines a signed value of the built-in integer type carried by the result.
     IntegerConstant(i128),
     Call {
         callable: GenericLIRCallableReference,
         arguments: Vec<GenericLIRValueID>,
     },
     /// Crosses explicitly from compile-time representation into runtime data.
-    MaterializeCompileTimeTerm {
-        term: GenericLIRCompileTimeTermID,
-    },
+    MaterializeCompileTimeTerm { term: GenericLIRCompileTimeTermID },
 }
 
 /// A source-anchored control-flow operation ending a generic LIR block.

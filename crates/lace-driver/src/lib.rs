@@ -3459,34 +3459,46 @@ mod tests {
     }
 
     #[test]
-    fn compile_lir_reports_lowering_errors() {
+    fn compile_lir_emits_unit_values() {
         let path = temporary_path("lace");
         fs::write(&path, "func main() -> Unit\n{\n}\n").unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::LIR).unwrap_err();
+        let compiled = compile_source_files(vec![path.clone()], EmitKind::LIR).unwrap();
+
+        fs::remove_file(&path).unwrap();
+
+        assert_eq!(
+            compiled
+                .lir_dump()
+                .expect("LIR emit should retain the lowered Unit program"),
+            "module\n  function main -> Unit\n    block entry\n      %0 = unit : Unit\n      return %0\n"
+        );
+    }
+
+    #[test]
+    fn compile_llvm_ir_rejects_unit_values_during_monomorphization() {
+        let path = temporary_path("lace");
+        fs::write(&path, "func main() -> Unit\n{\n}\n").unwrap();
+
+        let error = compile_source_files(vec![path.clone()], EmitKind::LLVMIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
         assert_eq!(error.class(), CompileFailureClass::Unsupported);
-        assert_eq!(error.domain(), CompileFailureDomain::LIRLowering);
-
-        let CompileError::LowerSource {
-            source_name,
-            source,
-        } = error.error()
-        else {
-            panic!("LIR emit should report lowering errors")
+        assert_eq!(error.domain(), CompileFailureDomain::Monomorphization);
+        let CompileError::MonomorphizeLIR { source, .. } = error.error() else {
+            panic!("reachable Unit values should stop during monomorphization")
         };
-
-        assert_eq!(source_name, &path.display().to_string());
-        assert_eq!(source.diagnostics().len(), 1);
+        let [diagnostic] = source.diagnostics() else {
+            panic!("the Unit runtime boundary should produce one focused diagnostic")
+        };
         assert_eq!(
-            source.diagnostics()[0].message(),
-            "generic LIR does not represent Unit values yet"
+            diagnostic.message(),
+            "native specialization does not support Unit values"
         );
         assert_eq!(
-            source.diagnostics()[0].primary().message(),
-            "Unit SSA values are not available in this lowering phase"
+            diagnostic.primary().message(),
+            "this reachable Unit value has no supported native runtime representation"
         );
     }
 

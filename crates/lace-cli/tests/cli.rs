@@ -356,49 +356,26 @@ fn default_human_diagnostic_format_renders_structured_source_evidence() {
 }
 
 #[test]
-fn json_lowering_failure_is_an_unsupported_failure() {
+fn lir_emission_succeeds_for_unit_values() {
     let path = temporary_path("lace");
     fs::write(&path, "func main() -> Unit\n{\n}\n").unwrap();
 
-    let output = lace()
-        .args([
-            "compile",
-            path.to_str().unwrap(),
-            "--emit",
-            "lir",
-            "--diagnostic-format",
-            "json",
-        ])
-        .output()
-        .unwrap();
-
-    assert_diagnostics_only_failure(&output);
-    let failure = parse_json_failure(&output);
-    assert_json_failure_identity(&failure, "unsupported", "lowering");
-    assert_eq!(
-        failure["message"],
-        format!(
-            "failed to lower {}: lowering failed: generic LIR does not represent Unit values yet",
-            path.display()
+    lace()
+        .args(["compile", path.to_str().unwrap(), "--emit", "lir"])
+        .assert()
+        .success()
+        .stdout(
+            "module\n  function main -> Unit\n    block entry\n      %0 = unit : Unit\n      return %0\n",
         )
-    );
-    assert_eq!(failure["diagnostics"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        failure["diagnostics"][0]["message"],
-        "generic LIR does not represent Unit values yet"
-    );
-    assert_eq!(
-        failure["diagnostics"][0]["primary"]["message"],
-        "Unit SSA values are not available in this lowering phase"
-    );
+        .stderr("");
 
     fs::remove_file(path).unwrap();
 }
 
 #[test]
-fn json_monomorphization_failure_is_an_unsupported_failure() {
+fn json_unit_monomorphization_failure_is_an_unsupported_failure() {
     let path = temporary_path("lace");
-    fs::write(&path, "func keep(value: Int) -> Int { return value }\n").unwrap();
+    fs::write(&path, "func main() -> Unit\n{\n}\n").unwrap();
 
     let output = lace()
         .args([
@@ -418,18 +395,18 @@ fn json_monomorphization_failure_is_an_unsupported_failure() {
     assert_eq!(
         failure["message"],
         format!(
-            "failed to monomorphize LIR for {}: monomorphization failed: monomorphic LIR currently supports only Int32 runtime values",
+            "failed to monomorphize LIR for {}: monomorphization failed: native specialization does not support Unit values",
             path.display()
         )
     );
     assert_eq!(failure["diagnostics"].as_array().unwrap().len(), 1);
     assert_eq!(
         failure["diagnostics"][0]["message"],
-        "monomorphic LIR currently supports only Int32 runtime values"
+        "native specialization does not support Unit values"
     );
     assert_eq!(
         failure["diagnostics"][0]["primary"]["message"],
-        "this runtime type is outside the sealed Int32 subset"
+        "this reachable Unit value has no supported native runtime representation"
     );
 
     fs::remove_file(path).unwrap();

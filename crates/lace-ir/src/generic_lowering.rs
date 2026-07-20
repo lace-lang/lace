@@ -39,16 +39,16 @@
 
 use std::collections::{HashMap, HashSet};
 
-use lace_diagnostics::{Diagnostic, Label, Severity};
+use lace_diagnostics::Diagnostic;
 use lace_sema::{
     BuiltinType, CheckedProgram, CheckedTypeTerm, CompileTimeIntrinsic, CompileTimeNormalForm,
     ConcreteValue, ConformanceEvidence, ConformanceWitnessID, DeclBindingID, DeclContentID,
     DeclContentKind, DeclName, DeclOrigin, DeclRef, GenericConformanceRequirement,
     GenericParameterSignature, HIRBlock, HIRCoercionExpression, HIRControlTransferTargetID,
     HIRDeclaration, HIRExpression, HIRFunction, HIRFunctionCompletion, HIRIntegerLiteralExpression,
-    HIRParameterReferenceExpression, HIRStatement, ImplementationKind, KernelIntrinsic,
-    NeutralCompileTimeTerm, NormalizationEnvironment, ProtocolConstructorID, ProtocolPropositionID,
-    ProtocolSignature, SemanticFact, SemanticQuery, SubstitutionEnvironment,
+    HIRParameterReferenceExpression, HIRStatement, HIRUnitExpression, ImplementationKind,
+    KernelIntrinsic, NeutralCompileTimeTerm, NormalizationEnvironment, ProtocolConstructorID,
+    ProtocolPropositionID, ProtocolSignature, SemanticFact, SemanticQuery, SubstitutionEnvironment,
     SubstitutionEnvironmentID, SynthesizedDeclRole, TypeConvertibilityWitness, TypeData, TypeID,
 };
 use lace_source::Span;
@@ -1781,17 +1781,7 @@ impl BlockLowerer {
     ) -> Option<GenericLIRValueID> {
         match expression {
             HIRExpression::Error(_) => panic!("error HIR cannot enter generic LIR"),
-            HIRExpression::Unit(unit) => {
-                lowerer.diagnostics.push(Diagnostic::new(
-                    Severity::Error,
-                    "generic LIR does not represent Unit values yet",
-                    Label::new(
-                        unit.span(),
-                        "Unit SSA values are not available in this lowering phase",
-                    ),
-                ));
-                None
-            }
+            HIRExpression::Unit(unit) => Some(self.lower_unit(unit, lowerer)),
             HIRExpression::IntegerLiteral(literal) => Some(self.lower_integer(literal, lowerer)),
             HIRExpression::ParameterReference(reference) => {
                 Some(self.lower_parameter(reference, lowerer))
@@ -1822,6 +1812,29 @@ impl BlockLowerer {
                 ))
             }
         }
+    }
+
+    /// Emits the singleton `Unit` value as an ordinary typed SSA definition.
+    ///
+    /// Semantic checking supplies the canonical checked type for explicit,
+    /// bare-return, and implicit-completion Unit expressions. Preserving that
+    /// type through this one path keeps lowering independent of how the source
+    /// value was spelled and lets generic-LIR validation enforce the operation's
+    /// Unit-type invariant at the publication boundary.
+    fn lower_unit(
+        &mut self,
+        unit: &HIRUnitExpression,
+        lowerer: &mut Lowerer<'_>,
+    ) -> GenericLIRValueID {
+        let result_type = lowerer.lower_checked_type(unit.checked_type(), &self.normalization);
+        let result = self.next();
+        self.instructions.push(GenericLIRInstruction {
+            result,
+            result_type,
+            source_span: Some(unit.span()),
+            kind: GenericLIRInstructionKind::UnitConstant,
+        });
+        result
     }
 
     fn lower_integer(

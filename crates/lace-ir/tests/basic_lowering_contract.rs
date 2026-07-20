@@ -90,40 +90,6 @@ fn statement_scrap_definitions_expand_into_the_entry_block() {
     assert_eq!(returned_value(block), block.instructions()[0].result());
 }
 
-#[test]
-fn implicit_unit_completion_stops_at_the_explicit_generic_lir_capability_boundary() {
-    assert_unit_lowering_boundary(
-        "func make_unit() -> Unit\n{\n}\n",
-        "generic LIR should reject implicit Unit until it can represent the value",
-    );
-}
-
-#[test]
-fn explicit_unit_values_retain_the_same_generic_lir_capability_boundary() {
-    assert_unit_lowering_boundary(
-        "func make_unit() -> Unit\n{\n    return ()\n}\n",
-        "generic LIR should reject explicit Unit until it can represent the value",
-    );
-}
-
-fn assert_unit_lowering_boundary(source: &str, expectation: &str) {
-    let checked = checked_program(source);
-
-    let error = lace_ir::lower_checked_program(&checked).expect_err(expectation);
-
-    let [diagnostic] = error.diagnostics() else {
-        panic!("an unsupported Unit value should produce one focused diagnostic")
-    };
-    assert_eq!(
-        diagnostic.message(),
-        "generic LIR does not represent Unit values yet"
-    );
-    assert_eq!(
-        diagnostic.primary().message(),
-        "Unit SSA values are not available in this lowering phase"
-    );
-}
-
 // Generic LIR represents `Int` explicitly; rejecting that concrete type is now
 // an LLVM ordinary-subset capability rather than a HIR-to-LIR contract. The
 // corresponding backend test belongs to `lace-codegen-llvm`, so no obsolete

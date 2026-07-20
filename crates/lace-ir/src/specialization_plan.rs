@@ -496,8 +496,9 @@ impl MonomorphizationPlan {
 
 /// Discovers the finite, closed set of native function specializations.
 ///
-/// The request is atomic: a residual binder, abstract witness, or recursively
-/// expanding key returns diagnostics and no partially usable plan.
+/// The request is atomic: a residual binder, abstract witness, recursively
+/// expanding key, or unsupported reachable runtime operation returns
+/// diagnostics and no partially usable plan.
 pub fn plan_monomorphic_specializations(
     program: &GenericLIRProgram,
 ) -> Result<MonomorphizationPlan, MonomorphizationPlanningError> {
@@ -698,6 +699,13 @@ impl<'program> Planner<'program> {
                 )?;
                 let mut materialization = None;
                 match instruction.kind() {
+                    GenericLIRInstructionKind::UnitConstant => {
+                        return Err(self.diagnostic(
+                            "native specialization does not support Unit values",
+                            instruction.source_span().or(declaration_span),
+                            "this reachable Unit value has no supported native runtime representation",
+                        ));
+                    }
                     GenericLIRInstructionKind::Call { callable, .. } => {
                         let target = match callable {
                             GenericLIRCallableReference::KernelIntrinsic(intrinsic) => {
@@ -1552,6 +1560,36 @@ mod tests {
     use lace_syntax::ModuleSyntax;
 
     use super::*;
+
+    #[test]
+    fn a_reachable_unit_value_reports_its_source_operation() {
+        let program = lower("func make_unit() -> Unit { return () }\n");
+        let (_, function) = direct_function_named(&program, "make_unit");
+        let [instruction] = function.blocks()[0].instructions() else {
+            panic!("the explicit Unit expression should define one instruction")
+        };
+
+        let error = plan_monomorphic_specializations(&program)
+            .expect_err("native specialization should reject reachable Unit values");
+        let [diagnostic] = error.diagnostics() else {
+            panic!("a reachable Unit value should produce one readiness diagnostic")
+        };
+
+        assert_eq!(
+            diagnostic.message(),
+            "native specialization does not support Unit values"
+        );
+        assert_eq!(
+            diagnostic.primary().message(),
+            "this reachable Unit value has no supported native runtime representation"
+        );
+        assert_eq!(
+            diagnostic.primary().span(),
+            instruction
+                .source_span()
+                .expect("the explicit Unit expression should retain its source span")
+        );
+    }
 
     #[test]
     fn a_residual_binder_reports_the_reachable_declaration_span() {

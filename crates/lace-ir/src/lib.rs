@@ -23,6 +23,7 @@
 mod generic;
 mod generic_dump;
 mod generic_lowering;
+mod generic_validation;
 mod lowering_error;
 mod monomorphic;
 mod monomorphic_dump;
