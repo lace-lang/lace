@@ -977,7 +977,7 @@ impl<'program> Lowerer<'program> {
             span: function.body().span(),
         };
         body.lower_block(function.body(), self);
-        let block = body.finish(self);
+        let block = body.finish(self, diagnostics_before);
         if diagnostics_before != self.diagnostics.len() {
             return None;
         }
@@ -1580,6 +1580,9 @@ impl<'program> Lowerer<'program> {
     fn discover_block(&mut self, block: &HIRBlock) {
         for statement in block.statements() {
             match statement {
+                HIRStatement::Expression(statement) => {
+                    self.discover_expression(statement.expression())
+                }
                 HIRStatement::Discard(discard) => self.discover_expression(discard.initializer()),
                 HIRStatement::Return(returned) => self.discover_expression(returned.expression()),
                 HIRStatement::ScrapReference(scrap) => {
@@ -1593,7 +1596,8 @@ impl<'program> Lowerer<'program> {
 
     fn discover_expression(&mut self, expression: &HIRExpression) {
         match expression {
-            HIRExpression::Error(_) | HIRExpression::IntegerLiteral(_) => {}
+            HIRExpression::Error(_) | HIRExpression::Unit(_) | HIRExpression::IntegerLiteral(_) => {
+            }
             HIRExpression::ParameterReference(reference) => {
                 self.ensure_reference(reference.declaration());
             }
@@ -1704,6 +1708,9 @@ impl BlockLowerer {
             return;
         }
         match statement {
+            HIRStatement::Expression(statement) => {
+                let _ = self.lower_expression(statement.expression(), lowerer);
+            }
             HIRStatement::Discard(discard) => {
                 let _ = self.lower_expression(discard.initializer(), lowerer);
             }
@@ -1733,6 +1740,17 @@ impl BlockLowerer {
     ) -> Option<GenericLIRValueID> {
         match expression {
             HIRExpression::Error(_) => panic!("error HIR cannot enter generic LIR"),
+            HIRExpression::Unit(unit) => {
+                lowerer.diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    "generic LIR does not represent Unit values yet",
+                    Label::new(
+                        unit.span(),
+                        "Unit SSA values are not available in this lowering phase",
+                    ),
+                ));
+                None
+            }
             HIRExpression::IntegerLiteral(literal) => Some(self.lower_integer(literal, lowerer)),
             HIRExpression::ParameterReference(reference) => {
                 Some(self.lower_parameter(reference, lowerer))
@@ -1871,13 +1889,25 @@ impl BlockLowerer {
         value
     }
 
-    fn finish(self, lowerer: &mut Lowerer<'_>) -> Option<GenericLIRBlock> {
+    /// Finalizes a lowered block without obscuring an earlier body error.
+    ///
+    /// A failed expression cannot supply a return value, so diagnosing the
+    /// resulting absent terminator as well would report one lowering limitation
+    /// twice. A genuinely diagnostic-free unterminated body still owns the
+    /// ordinary missing-terminator error.
+    fn finish(
+        self,
+        lowerer: &mut Lowerer<'_>,
+        diagnostics_before_body: usize,
+    ) -> Option<GenericLIRBlock> {
         let Some(terminator) = self.terminator else {
-            lowerer.diagnostics.push(Diagnostic::new(
-                Severity::Error,
-                "function body did not produce an LIR terminator",
-                Label::new(self.span, "expected a return terminator"),
-            ));
+            if lowerer.diagnostics.len() == diagnostics_before_body {
+                lowerer.diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    "function body did not produce an LIR terminator",
+                    Label::new(self.span, "expected a return terminator"),
+                ));
+            }
             return None;
         };
         Some(GenericLIRBlock {

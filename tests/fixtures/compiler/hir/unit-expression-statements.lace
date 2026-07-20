@@ -1,0 +1,31 @@
+// RUN: %{lace} compile %s --emit hir | %{filecheck} %s
+
+alias Done = Unit
+
+func make_done() -> Done
+{
+    return ()
+}
+
+func use_done() -> Unit
+{
+    ()
+    make_done()
+    return
+}
+
+// CHECK-LABEL: module
+// CHECK-NEXT: function make_done -> Unit
+// CHECK-NEXT: block
+// CHECK-NEXT: return
+// CHECK-NEXT: coercion identity : Unit
+// CHECK-NEXT: unit : Unit
+// CHECK-NEXT: function use_done -> Unit
+// CHECK-NEXT: block
+// CHECK-NEXT: expression statement
+// CHECK-NEXT: unit : Unit
+// CHECK-NEXT: expression statement
+// CHECK-NEXT: call make_done : Unit
+// CHECK-NEXT: return
+// CHECK-NEXT: coercion identity : Unit
+// CHECK-NEXT: unit : Unit

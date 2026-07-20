@@ -96,14 +96,14 @@ use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_source::Span;
 use lace_syntax::{
     AliasDeclarationSyntax, BlockSyntax, CallExpressionSyntax, DeclarationSyntax,
-    DiscardBindingStatementSyntax, ExpressionSyntax, FunctionDeclarationSyntax,
-    FunctionRequirementSyntax, FunctionSignatureSyntax, GenericApplicationExpressionSyntax,
-    GenericParameterSyntax, IdentifierExpressionSyntax, ImplementationDeclarationSyntax,
-    InfixOperatorSequenceExpressionSyntax, InterfaceDeclarationSyntax, InterfaceRequirementSyntax,
-    ModuleSyntax, ParsedDeclarationScrapReference, ParsedStatementScrapReference,
-    ReturnStatementSyntax, ScrapReferenceStatementSyntax, ScrapReferenceSyntax,
-    SomeExpressionSyntax, StatementSequenceSyntax, StatementSyntax, WhereClauseSyntax,
-    WhereConstraintSyntax,
+    DiscardBindingStatementSyntax, ExpressionStatementSyntax, ExpressionSyntax,
+    FunctionDeclarationSyntax, FunctionRequirementSyntax, FunctionSignatureSyntax,
+    GenericApplicationExpressionSyntax, GenericParameterSyntax, IdentifierExpressionSyntax,
+    ImplementationDeclarationSyntax, InfixOperatorSequenceExpressionSyntax,
+    InterfaceDeclarationSyntax, InterfaceRequirementSyntax, ModuleSyntax,
+    ParsedDeclarationScrapReference, ParsedStatementScrapReference, ReturnStatementSyntax,
+    ScrapReferenceStatementSyntax, ScrapReferenceSyntax, SomeExpressionSyntax,
+    StatementSequenceSyntax, StatementSyntax, WhereClauseSyntax, WhereConstraintSyntax,
 };
 
 /// Checks one parsed module against the compiler kernel only.
@@ -669,6 +669,8 @@ impl HIRBlock {
 /// HIR for a checked statement.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HIRStatement {
+    /// An ordinary expression admitted in statement position without result context.
+    Expression(HIRExpressionStatement),
     /// An initializer evaluated before its value is explicitly discarded.
     Discard(HIRDiscardStatement),
     /// A return statement checked against the surrounding function result type.
@@ -681,6 +683,7 @@ impl HIRStatement {
     /// Returns the source span covered by this statement.
     pub fn span(&self) -> Span {
         match self {
+            HIRStatement::Expression(statement) => statement.span(),
             HIRStatement::Discard(statement) => statement.span(),
             HIRStatement::Return(statement) => statement.span(),
             HIRStatement::ScrapReference(statement) => statement.span(),
@@ -690,6 +693,7 @@ impl HIRStatement {
     /// Reports recovery HIR that must not enter a successful semantic fact.
     fn contains_error(&self) -> bool {
         match self {
+            Self::Expression(statement) => statement.expression.contains_error(),
             Self::Discard(statement) => statement.initializer.contains_error(),
             Self::Return(statement) => statement.expression.contains_error(),
             Self::ScrapReference(statement) => statement
@@ -698,6 +702,33 @@ impl HIRStatement {
                 .flat_map(|body| &body.statements)
                 .any(HIRStatement::contains_error),
         }
+    }
+}
+
+/// HIR for an ordinary expression used as a statement.
+///
+/// Semantic checking completes the expression without a destination type and
+/// admits it only when its source type makes an ordinary statement legal. The
+/// current checked-HIR subset admits `Unit`; a later control-flow increment
+/// will also admit statically uninhabited expressions. This representation
+/// remains distinct from [`HIRDiscardStatement`], which records an explicit
+/// request to discard a synthesized value of any type.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HIRExpressionStatement {
+    span: Span,
+    expression: HIRExpression,
+}
+
+impl HIRExpressionStatement {
+    /// Returns the source span covered by this expression statement.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the fully checked expression evaluated by this statement.
+    pub fn expression(&self) -> &HIRExpression {
+        &self.expression
     }
 }
 
@@ -775,6 +806,8 @@ pub enum HIRExpression {
     Error(HIRErrorExpression),
     /// An already-checked operand adapted using explicit convertibility evidence.
     Coercion(Box<HIRCoercionExpression>),
+    /// Lace's unique no-information value.
+    Unit(HIRUnitExpression),
     /// An integer literal after a concrete type has been selected.
     IntegerLiteral(HIRIntegerLiteralExpression),
     /// A runtime or compile-time parameter selected by declaration identity.
@@ -789,6 +822,7 @@ impl HIRExpression {
         match self {
             HIRExpression::Error(expression) => expression.span(),
             HIRExpression::Coercion(expression) => expression.span(),
+            HIRExpression::Unit(expression) => expression.span(),
             HIRExpression::IntegerLiteral(expression) => expression.span(),
             HIRExpression::ParameterReference(expression) => expression.span(),
             HIRExpression::Call(expression) => expression.span(),
@@ -800,6 +834,7 @@ impl HIRExpression {
         match self {
             HIRExpression::Error(expression) => expression.checked_type(),
             HIRExpression::Coercion(expression) => expression.checked_type(),
+            HIRExpression::Unit(expression) => expression.checked_type(),
             HIRExpression::IntegerLiteral(expression) => expression.checked_type(),
             HIRExpression::ParameterReference(expression) => expression.checked_type(),
             HIRExpression::Call(expression) => expression.checked_type(),
@@ -816,8 +851,33 @@ impl HIRExpression {
             Self::Error(_) => true,
             Self::Coercion(expression) => expression.operand.contains_error(),
             Self::Call(expression) => expression.arguments.iter().any(Self::contains_error),
-            Self::IntegerLiteral(_) | Self::ParameterReference(_) => false,
+            Self::Unit(_) | Self::IntegerLiteral(_) | Self::ParameterReference(_) => false,
         }
+    }
+}
+
+/// HIR for the unique value of Lace's `Unit` type.
+///
+/// The span covers either a written zero-element tuple or the source construct
+/// that supplied the value implicitly, such as a bare `return` token. The
+/// checked type is always the producing program's canonical semantic `Unit`
+/// identity; aliases do not survive as distinct runtime types.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HIRUnitExpression {
+    span: Span,
+    checked_type: CheckedTypeTerm,
+}
+
+impl HIRUnitExpression {
+    /// Returns the source extent that supplied this Unit value.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the canonical semantic `Unit` type.
+    pub fn checked_type(&self) -> CheckedTypeTerm {
+        self.checked_type
     }
 }
 
@@ -1801,6 +1861,11 @@ struct SemanticChecker<'syntax> {
 
 /// One source statement withheld from HIR until its root has solved.
 enum CheckedStatementDraft {
+    Expression {
+        owner: solver::InferenceDraftOwner,
+        span: Span,
+        expression: CheckedExpressionDraft,
+    },
     Discard {
         owner: solver::InferenceDraftOwner,
         span: Span,
@@ -1824,6 +1889,17 @@ impl CheckedStatementDraft {
         solved: &SolvedInferenceRoot,
     ) -> Result<HIRStatement, solver::SolverError> {
         Ok(match self {
+            Self::Expression {
+                owner,
+                span,
+                expression,
+            } => {
+                checker.solver.validate_draft_owner(solved, owner)?;
+                HIRStatement::Expression(HIRExpressionStatement {
+                    span,
+                    expression: expression.zonk(checker, solved)?,
+                })
+            }
             Self::Discard {
                 owner,
                 span,
@@ -3945,6 +4021,9 @@ impl<'syntax> SemanticChecker<'syntax> {
         starting_scope: ScopeID,
         generic_parameters: &[GenericParameterSignature],
     ) -> CheckedTypeTerm {
+        if matches!(expression, ExpressionSyntax::Tuple(tuple) if tuple.elements().is_empty()) {
+            return self.types.unit();
+        }
         let ExpressionSyntax::Identifier(identifier) = expression else {
             return self.diagnose_unsupported_type_expression(inference_root, expression);
         };
@@ -4772,8 +4851,8 @@ impl<'syntax> SemanticChecker<'syntax> {
     ) -> CheckedTypeTerm {
         let (message, label) = match expression {
             ExpressionSyntax::Tuple(_) => (
-                "tuple expressions in type annotations are not implemented yet",
-                "the syntax is valid, but Unit and tuple type elaboration are not available yet",
+                "non-empty tuple expressions in type annotations are not implemented yet",
+                "only the zero-element Unit type is part of the current semantic subset",
             ),
             ExpressionSyntax::EmptyArrayLiteral(_) => (
                 "empty array literals in type annotations are not implemented yet",
@@ -4841,6 +4920,9 @@ impl<'syntax> SemanticChecker<'syntax> {
         expression: &ExpressionSyntax,
         environment: GenericTelescopeTypeEnvironment<'_>,
     ) -> CheckedTypeTerm {
+        if matches!(expression, ExpressionSyntax::Tuple(tuple) if tuple.elements().is_empty()) {
+            return self.types.unit();
+        }
         let ExpressionSyntax::Identifier(identifier) = expression else {
             return self.diagnose_unsupported_type_expression(inference_root, expression);
         };
@@ -5052,18 +5134,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     ) -> Option<CheckedStatementDraft> {
         match statement {
             StatementSyntax::Expression(statement) => {
-                self.emit_inference_diagnostic(
-                    statement_root,
-                    Diagnostic::new(
-                        Severity::Error,
-                        "expression statements are not checked yet",
-                        Label::new(
-                            statement.span(),
-                            "the parser preserves this statement, but semantic checking is not available yet",
-                        ),
-                    ),
-                );
-                None
+                self.check_expression_statement(statement_root, statement, environment)
             }
             StatementSyntax::DiscardBinding(statement) => {
                 Some(self.check_discard_statement(statement_root, statement, environment))
@@ -5090,6 +5161,67 @@ impl<'syntax> SemanticChecker<'syntax> {
                     CheckedStatementDraft::ScrapReference { owner, reference }
                 }),
         }
+    }
+
+    /// Checks an ordinary expression statement without supplying result context.
+    ///
+    /// Synthesis must complete before semantic policy inspects the source type:
+    /// using `Unit` as an expected destination would incorrectly select
+    /// overloads and authorize user-defined conversions. A source type that is
+    /// still deferred remains the inference root's responsibility, while an
+    /// earlier error type suppresses a redundant value-handling diagnostic.
+    /// The source-type decision is the extension point through which a later
+    /// control-flow increment will admit statically uninhabited expressions
+    /// without converting their type or restoring normal continuation.
+    fn check_expression_statement(
+        &mut self,
+        statement_root: &ActiveInferenceRoot,
+        statement: &ExpressionStatementSyntax,
+        environment: &FunctionBodyEnvironment<'_>,
+    ) -> Option<CheckedStatementDraft> {
+        let expression =
+            self.precheck_expression(statement_root, statement.expression(), environment);
+        let expression = self.synthesize_expression(statement_root, expression);
+
+        if let Some(source_type) = expression.known_checked_type() {
+            if !self.expression_statement_source_type_is_admissible(source_type) {
+                let source_type = format_diagnostic_display(&self.types.display(source_type));
+                self.emit_inference_diagnostic(
+                    statement_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "expression statement must have type `Unit`",
+                        Label::new(
+                            statement.expression().span(),
+                            format!("this expression has type `{source_type}`"),
+                        ),
+                    )
+                    .with_note("write `let _ = ...` when discarding the result is intentional"),
+                );
+
+                return None;
+            }
+        }
+
+        let owner = self
+            .solver
+            .draft_owner(statement_root)
+            .expect("an expression-statement draft belongs to its statement root");
+        Some(CheckedStatementDraft::Expression {
+            owner,
+            span: statement.span(),
+            expression,
+        })
+    }
+
+    /// Classifies source types that may complete an ordinary expression statement.
+    ///
+    /// Error recovery is already diagnosed and Unit resumes normally without a
+    /// value to discard. Statically uninhabited types will extend this policy at
+    /// the same boundary: they may end the current continuation, but must not be
+    /// converted to Unit or otherwise acquire a normal successor.
+    fn expression_statement_source_type_is_admissible(&self, source_type: CheckedTypeTerm) -> bool {
+        self.types.is_error(source_type) || self.types.is_builtin(source_type, BuiltinType::Unit)
     }
 
     /// Checks the initializer of an explicit wildcard discard without context.
@@ -5219,7 +5351,13 @@ impl<'syntax> SemanticChecker<'syntax> {
         let expression = if let Some(expression) = statement.expression() {
             self.fully_check_expression(statement_root, expression, return_type, environment)
         } else {
-            self.check_missing_return_expression(statement_root, statement, return_type)
+            let unit = self.prechecked_unit_expression(statement.return_token().span());
+            self.coerce_expression(
+                statement_root,
+                unit,
+                return_type,
+                ConformanceVisibilityContext::new(environment.body_scope),
+            )
         };
         let owner = self
             .solver
@@ -5231,39 +5369,6 @@ impl<'syntax> SemanticChecker<'syntax> {
             span: statement.span(),
             expression,
         }
-    }
-
-    fn check_missing_return_expression(
-        &mut self,
-        statement_root: &ActiveInferenceRoot,
-        statement: &ReturnStatementSyntax,
-        return_type: CheckedTypeTerm,
-    ) -> CheckedExpressionDraft {
-        if !return_type.contains_error() {
-            self.emit_inference_diagnostic(
-                statement_root,
-                Diagnostic::new(
-                    Severity::Error,
-                    format!(
-                        "return statement must return `{}`",
-                        format_diagnostic_display(&self.types.display(return_type))
-                    ),
-                    Label::new(statement.return_token().span(), "missing returned value"),
-                ),
-            );
-        }
-
-        let owner = self
-            .solver
-            .draft_owner(statement_root)
-            .expect("a missing-return recovery draft belongs to its statement root");
-        CheckedExpressionDraft::durable(
-            owner,
-            HIRExpression::Error(HIRErrorExpression::new(
-                statement.return_token().span(),
-                return_type,
-            )),
-        )
     }
 
     /// Resolves a bare body identifier through the indexed function scope.
@@ -6477,10 +6582,16 @@ impl<'program> HIRTreeDumper<'program> {
 
     fn dump_statement(&mut self, statement: &HIRStatement) {
         match statement {
+            HIRStatement::Expression(statement) => self.dump_expression_statement(statement),
             HIRStatement::Discard(statement) => self.dump_discard_statement(statement),
             HIRStatement::Return(statement) => self.dump_return_statement(statement),
             HIRStatement::ScrapReference(statement) => self.dump_scrap_reference(statement),
         }
+    }
+
+    fn dump_expression_statement(&mut self, statement: &HIRExpressionStatement) {
+        self.line("expression statement");
+        self.indented(|dumper| dumper.dump_expression(statement.expression()));
     }
 
     fn dump_discard_statement(&mut self, statement: &HIRDiscardStatement) {
@@ -6510,6 +6621,10 @@ impl<'program> HIRTreeDumper<'program> {
                 format_diagnostic_display(&self.types.display(expression.checked_type()))
             )),
             HIRExpression::Coercion(expression) => self.dump_coercion_expression(expression),
+            HIRExpression::Unit(expression) => self.line(format_args!(
+                "unit : {}",
+                format_diagnostic_display(&self.types.display(expression.checked_type()))
+            )),
             HIRExpression::IntegerLiteral(expression) => self.line(format_args!(
                 "integer {} : {}",
                 expression.text(),
@@ -7278,24 +7393,24 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_return_value() {
+    fn bare_return_rejects_unit_when_result_requires_int32() {
         let module = parse_module("func main() -> Int32\n{\n    return\n}\n");
 
-        let error = check_module(&module).expect_err("missing return value should fail");
+        let error = check_module(&module).expect_err("Unit cannot convert to Int32");
 
         assert_eq!(error.diagnostics().len(), 1);
         assert_eq!(
             error.diagnostics()[0].message(),
-            "return statement must return `Int32`"
+            "expected `Int32`, found `Unit`"
         );
         assert_eq!(
             error.diagnostics()[0].primary().message(),
-            "missing returned value"
+            "expression has the wrong type"
         );
     }
 
     #[test]
-    fn missing_return_value_does_not_suppress_later_body_diagnostics() {
+    fn failed_bare_return_coercion_does_not_suppress_later_body_diagnostics() {
         let module = parse_module(
             "func main() -> Int32\n\
              {\n\
@@ -7304,18 +7419,19 @@ mod tests {
              }\n",
         );
 
-        let error = check_module(&module).expect_err("missing return and unknown name should fail");
+        let error =
+            check_module(&module).expect_err("Unit conversion and unknown name should fail");
 
         assert_eq!(error.diagnostics().len(), 2);
         assert_eq!(
             error.diagnostics()[0].message(),
-            "return statement must return `Int32`"
+            "expected `Int32`, found `Unit`"
         );
         assert_eq!(error.diagnostics()[1].message(), "unknown name `answer`");
     }
 
     #[test]
-    fn missing_return_value_recovers_as_error_expression() {
+    fn failed_bare_return_coercion_recovers_as_error_expression() {
         let module = parse_module("func main() -> Int32\n{\n    return\n}\n");
         let statement = first_return_statement(&module);
         let mut checker = SemanticChecker::new(&[], &[]);
@@ -7329,14 +7445,14 @@ mod tests {
         assert_eq!(checker.diagnostics.len(), 1);
         assert_eq!(
             checker.diagnostics[0].message(),
-            "return statement must return `Int32`"
+            "expected `Int32`, found `Unit`"
         );
 
         let HIRStatement::Return(checked_statement) = checked_statement else {
             panic!("the focused draft should produce a return statement");
         };
         let HIRExpression::Error(error_expression) = checked_statement.expression() else {
-            panic!("missing return value should recover as a HIR error expression");
+            panic!("failed Unit coercion should recover as a HIR error expression");
         };
 
         assert_eq!(error_expression.span(), statement.return_token().span());

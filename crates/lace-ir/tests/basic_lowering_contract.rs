@@ -127,6 +127,26 @@ fn a_statement_after_return_reports_an_unreachable_diagnostic() {
     assert_eq!(diagnostic.primary().message(), "unreachable statement");
 }
 
+#[test]
+fn unit_values_stop_at_the_explicit_generic_lir_capability_boundary() {
+    let checked = checked_program("func make_unit() -> Unit\n{\n    return ()\n}\n");
+
+    let error = lace_ir::lower_checked_program(&checked)
+        .expect_err("generic LIR should reject Unit values until it can represent them");
+
+    let [diagnostic] = error.diagnostics() else {
+        panic!("an unsupported Unit value should produce one focused diagnostic")
+    };
+    assert_eq!(
+        diagnostic.message(),
+        "generic LIR does not represent Unit values yet"
+    );
+    assert_eq!(
+        diagnostic.primary().message(),
+        "Unit SSA values are not available in this lowering phase"
+    );
+}
+
 // Generic LIR represents `Int` explicitly; rejecting that concrete type is now
 // an LLVM ordinary-subset capability rather than a HIR-to-LIR contract. The
 // corresponding backend test belongs to `lace-codegen-llvm`, so no obsolete

@@ -1,0 +1,12 @@
+// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+
+func invalid()
+{
+    7
+    return
+}
+
+// CHECK: error: expression statement must have type `Unit`
+// CHECK: this expression has type `Int`
+// CHECK: write `let _ = ...` when discarding the result is intentional
+// CHECK-NOT: function body did not produce an LIR terminator

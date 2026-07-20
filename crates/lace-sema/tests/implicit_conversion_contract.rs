@@ -224,6 +224,32 @@ fn implicit_conversion_search_never_composes_two_user_defined_edges() {
     assert_eq!(diagnostic.secondary_labels().len(), 2);
 }
 
+#[test]
+fn a_bare_return_uses_the_ordinary_user_defined_conversion_path() {
+    let checked = Fixture::new(
+        "implement ImplicitlyConvertibleTo<Int> for Unit {\n\
+             func convert_implicitly(this) -> Int { return 0 }\n\
+         }\n\
+         func converted() -> Int { return }\n",
+    )
+    .check()
+    .expect("a visible Unit-to-Int conversion should admit a bare return");
+    let returned = returned_expression(user_function_named(&checked, "converted"));
+    let HIRExpression::Coercion(conversion) = returned else {
+        panic!("bare return should retain the selected Unit conversion");
+    };
+    let TypeConvertibilityWitness::UserDefined(witness) = conversion.witness() else {
+        panic!("the Unit-to-Int edge should remain explicit user-defined evidence");
+    };
+    let HIRExpression::Unit(unit) = conversion.operand() else {
+        panic!("bare return should synthesize an ordinary Unit operand");
+    };
+
+    assert_eq!(unit.checked_type(), checked.types().unit());
+    assert_eq!(witness.source_type(), checked.types().unit());
+    assert_eq!(witness.destination_type(), checked.types().int());
+}
+
 struct Fixture {
     _sources: SourceManager,
     prelude: ModuleSyntax,

@@ -42,8 +42,8 @@ use super::{
     },
     BuiltinType, CheckedTypeTerm, ConformanceVisibilityContext, DeclRef, FunctionBodyEnvironment,
     HIRCoercionExpression, HIRErrorExpression, HIRExpression, HIRIntegerLiteralExpression,
-    SemanticChecker, TypeConvertibilityClassification, TypeConvertibilityWitness,
-    UserDefinedTypeConversionWitness,
+    HIRUnitExpression, SemanticChecker, TypeConvertibilityClassification,
+    TypeConvertibilityWitness, UserDefinedTypeConversionWitness,
 };
 
 /// Checked expression meaning retained until its inference island is solved.
@@ -67,6 +67,19 @@ pub(super) enum CheckedExpressionDraft {
 impl CheckedExpressionDraft {
     pub(super) fn durable(owner: InferenceDraftOwner, expression: HIRExpression) -> Self {
         Self::Durable { owner, expression }
+    }
+
+    /// Returns a ground source type that semantic policy may inspect before solving.
+    ///
+    /// This operation borrows type knowledge without releasing the enclosed HIR
+    /// from its inference island. A contextual expression whose type remains an
+    /// inference question returns `None`; root closure continues to own the
+    /// resulting missing-context diagnostic.
+    pub(super) fn known_checked_type(&self) -> Option<CheckedTypeTerm> {
+        match self {
+            Self::Durable { expression, .. } => Some(expression.checked_type()),
+            Self::UnresolvedEmptyArray { .. } => None,
+        }
     }
 
     /// Embeds one checked child in a larger draft without crossing an island.
@@ -200,6 +213,18 @@ pub(super) enum CoercionPreparation {
 }
 
 impl<'syntax> SemanticChecker<'syntax> {
+    /// Creates the checked source meaning shared by written and synthesized Unit values.
+    ///
+    /// Callers decide whether to synthesize the result without context or send
+    /// it through ordinary coercion. Keeping construction before that fork
+    /// prevents bare return from acquiring a separate conversion rule.
+    pub(super) fn prechecked_unit_expression(&self, span: Span) -> PrecheckedExpression {
+        PrecheckedExpression::Checked(HIRExpression::Unit(HIRUnitExpression {
+            span,
+            checked_type: self.types.unit(),
+        }))
+    }
+
     /// Completes one expression against an expected type.
     ///
     /// This definition is deliberately the literal composition promised by
@@ -230,15 +255,18 @@ impl<'syntax> SemanticChecker<'syntax> {
         environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
         match expression {
-            ExpressionSyntax::Tuple(_) => {
+            ExpressionSyntax::Tuple(expression) if expression.elements().is_empty() => {
+                self.prechecked_unit_expression(expression.span())
+            }
+            ExpressionSyntax::Tuple(expression) => {
                 self.emit_inference_diagnostic(
                     inference_root,
                     Diagnostic::new(
                         Severity::Error,
-                        "tuple expressions are not checked yet",
+                        "non-empty tuple expressions are not checked yet",
                         Label::new(
                             expression.span(),
-                            "the parser preserves this tuple, but Unit and tuple elaboration are not available yet",
+                            "only the zero-element Unit value is part of the current semantic subset",
                         ),
                     ),
                 );

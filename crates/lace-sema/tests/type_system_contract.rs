@@ -142,6 +142,9 @@ fn type_values_embed_through_semantic_categories_without_changing_identity() {
         lace_sema::HIRStatement::Discard(_) => {
             panic!("the source body should not contain an explicit discard")
         }
+        lace_sema::HIRStatement::Expression(_) => {
+            panic!("the source body should not contain an expression statement")
+        }
     };
     assert_eq!(return_expression.checked_type(), checked_alias_type);
 }
