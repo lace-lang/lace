@@ -1,12 +1,13 @@
 //! Shared representation fixtures for post-generic CFG phases.
 //!
-//! Surface lowering does not yet produce structured control flow, while
-//! specialization, sealing, and backend phases must already preserve arbitrary
-//! generic-LIR graphs. These helpers start from semantically checked source so
-//! declarations, types, substitutions, and call edges remain production facts;
-//! they replace only one function body through the crate-private CFG builder.
-//! Each consumer therefore observes the same sealed generic representation
-//! rather than maintaining a phase-specific imitation of it.
+//! Surface lowering does not yet produce every structured graph, and ordinary
+//! source cannot name prelude-only kernel declarations. Specialization,
+//! sealing, and backend phases must nevertheless consume both representations.
+//! These helpers start from semantically checked source so declarations, types,
+//! substitutions, and ordinary call edges remain production facts; they
+//! replace only one function body through the crate-private CFG builder. Each
+//! consumer therefore observes the same sealed generic representation rather
+//! than maintaining a phase-specific imitation of it.
 
 use lace_literate::TokenRange;
 use lace_source::{BytePosition, SourceManager};
@@ -16,7 +17,8 @@ use crate::generic_cfg_builder::GenericLIRFunctionBuilder;
 #[cfg(test)]
 use crate::GenericLIRBlock;
 use crate::{
-    GenericLIRBranchDestination, GenericLIRFunction, GenericLIRInstructionKind, GenericLIRProgram,
+    GenericLIRBranchDestination, GenericLIRCallableReference, GenericLIRFunction,
+    GenericLIRInstructionKind, GenericLIRKernelIntrinsic, GenericLIRProgram,
     GenericLIRTerminatorKind,
 };
 
@@ -210,6 +212,58 @@ pub(crate) fn forward_dominated_use_program() -> GenericLIRProgram {
     let mut replacement = builder.seal_function().unwrap();
     apply_presentation(&mut replacement, BlockPresentation::Reversed);
     program.replace_test_function(replacement);
+    program
+}
+
+/// Builds one checked binary `Int32` call whose result crosses a block parameter.
+///
+/// The third function parameter supplies an honest Unit value for validation
+/// mutation tests. The production call uses only `left` and `right`. Carrying
+/// the result through `successor` also exercises the backend rule that a
+/// checked operation's generated continuation, rather than the LIR block's
+/// physical entry, is the predecessor of the resulting LLVM phi edge.
+pub(crate) fn checked_int32_kernel_program(
+    intrinsic: GenericLIRKernelIntrinsic,
+) -> GenericLIRProgram {
+    let mut program = lower_program(
+        "func checked(left: Int32, right: Int32, wrong: Unit) -> Int32 { return 0 }\n",
+    );
+    let source = function_named(&program, "checked");
+    let [left, right, _wrong] = source.parameters() else {
+        panic!("the checked-arithmetic fixture has two Int32 values and one Unit value")
+    };
+    let mut builder = GenericLIRFunctionBuilder::replacing_body(source);
+    let entry = builder.create_block(Some("entry".to_owned()), source.source_span());
+    let successor = builder.create_block(Some("successor".to_owned()), None);
+    builder.select_entry_block(entry).unwrap();
+    let result = builder
+        .append_instruction(
+            entry,
+            source.return_type(),
+            None,
+            GenericLIRInstructionKind::Call {
+                callable: GenericLIRCallableReference::KernelIntrinsic(intrinsic),
+                arguments: vec![left.value(), right.value()],
+            },
+        )
+        .unwrap();
+    let carried = builder
+        .append_block_parameter(successor, source.return_type(), None)
+        .unwrap();
+    builder
+        .terminate_block(
+            entry,
+            None,
+            GenericLIRTerminatorKind::Branch(GenericLIRBranchDestination::new(
+                successor,
+                vec![result],
+            )),
+        )
+        .unwrap();
+    builder
+        .terminate_block(successor, None, GenericLIRTerminatorKind::Return(carried))
+        .unwrap();
+    program.replace_test_function(builder.seal_function().unwrap());
     program
 }
 

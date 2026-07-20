@@ -334,6 +334,105 @@ fn programs_with_erased_unit_values_materialize_as_host_object_code() {
     assert!(!object.is_empty());
 }
 
+#[test]
+fn checked_int32_arithmetic_uses_llvm_overflow_intrinsics_and_traps() {
+    use lace_ir::cfg_test_support::{
+        checked_add_int32_with_successor_parameter,
+        checked_multiply_int32_with_successor_parameter,
+        checked_subtract_int32_with_successor_parameter,
+    };
+
+    for (program, llvm_intrinsic) in [
+        (
+            checked_add_int32_with_successor_parameter(),
+            "llvm.sadd.with.overflow.i32",
+        ),
+        (
+            checked_subtract_int32_with_successor_parameter(),
+            "llvm.ssub.with.overflow.i32",
+        ),
+        (
+            checked_multiply_int32_with_successor_parameter(),
+            "llvm.smul.with.overflow.i32",
+        ),
+    ] {
+        let llvm_ir = generate_llvm_ir(&program).expect("checked arithmetic should generate");
+        let object = generate_object(&program).expect("checked arithmetic should form an object");
+
+        assert!(llvm_ir.contains(&format!(
+            "call {{ i32, i1 }} @{llvm_intrinsic}(i32 %left, i32 %right)"
+        )));
+        assert!(llvm_ir.contains(&format!(
+            "declare {{ i32, i1 }} @{llvm_intrinsic}(i32, i32)"
+        )));
+        let extractions = llvm_ir
+            .lines()
+            .filter(|line| line.contains("extractvalue { i32, i1 }"))
+            .collect::<Vec<_>>();
+        assert_eq!(extractions.len(), 2, "{llvm_ir}");
+        assert!(extractions.iter().any(|line| line.ends_with(", 0")));
+        assert!(extractions.iter().any(|line| line.ends_with(", 1")));
+        let overflow_branch = llvm_ir
+            .lines()
+            .find(|line| line.trim_start().starts_with("br i1 %lace.checked."))
+            .expect("the extracted overflow bit should control one branch");
+        let destinations = overflow_branch
+            .trim()
+            .split(", label %")
+            .collect::<Vec<_>>();
+        let [condition, when_true, when_false] = destinations.as_slice() else {
+            panic!("the overflow branch should have true and false destinations: {overflow_branch}")
+        };
+        assert!(condition.ends_with(".overflow"), "{overflow_branch}");
+        assert!(
+            when_true.ends_with(".trap"),
+            "overflow true must enter the trap path: {overflow_branch}"
+        );
+        assert!(
+            when_false.ends_with(".continue"),
+            "overflow false must enter the continuation: {overflow_branch}"
+        );
+        assert!(llvm_ir.contains("call void @llvm.trap()"));
+        assert!(llvm_ir.contains("unreachable"));
+        for forbidden in [
+            " add i32 ",
+            " sub i32 ",
+            " mul i32 ",
+            " add nsw ",
+            " sub nsw ",
+            " mul nsw ",
+            "poison",
+            "@abort(",
+        ] {
+            assert!(
+                !llvm_ir.contains(forbidden),
+                "checked arithmetic must not use `{forbidden}` as overflow authority:\n{llvm_ir}"
+            );
+        }
+        assert!(!object.is_empty());
+    }
+}
+
+#[test]
+fn checked_arithmetic_continuation_is_the_phi_predecessor() {
+    use lace_ir::cfg_test_support::checked_add_int32_with_successor_parameter;
+
+    let program = checked_add_int32_with_successor_parameter();
+    let llvm_ir = generate_llvm_ir(&program).expect("the checked-add phi graph should verify");
+    let object =
+        generate_object(&program).expect("the checked-add phi graph should form an object");
+    let phi_line = llvm_ir
+        .lines()
+        .find(|line| line.contains(" = phi i32 "))
+        .expect("the successor block parameter should lower to one i32 phi");
+
+    assert!(
+        phi_line.contains("lace.checked.") && phi_line.contains(".continue"),
+        "the phi must name the generated physical continuation as its predecessor:\n{phi_line}\n\n{llvm_ir}"
+    );
+    assert!(!object.is_empty());
+}
+
 fn generate_llvm_ir(program: &MonomorphicLIRProgram) -> Result<String, LLVMCodeGenerationError> {
     let artifact = generate_target_artifact_with_llvm(
         program,

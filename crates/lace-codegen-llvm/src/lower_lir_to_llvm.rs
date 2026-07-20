@@ -9,6 +9,10 @@
 //! entry first. Body emission instead follows reverse postorder so a dominating
 //! definition exists before any ordinary cross-block use. Phi operands are
 //! patched from an ordered edge ledger only after all body values exist.
+//! Backend-only instruction expansion may split one LIR block into multiple
+//! physical LLVM blocks; each ledger edge therefore retains the physical tail
+//! that actually emits its branch, while LIR targets still resolve to their
+//! precreated physical entries.
 //!
 //! Lace Unit remains a real singleton value through monomorphic LIR, but it
 //! carries no runtime information. This boundary therefore erases Unit values:
@@ -40,6 +44,8 @@ use lace_ir::{
     MonomorphicLIRType, MonomorphicLIRValueID,
 };
 
+mod checked_int32_arithmetic;
+
 /// Emits an LLVM module from one structurally valid sealed program.
 pub(super) fn lower_lir_to_llvm<'ctx>(
     context: &'ctx Context,
@@ -67,10 +73,12 @@ struct LLVMModuleLowerer<'ctx, 'request> {
     functions: HashMap<MonomorphicLIRFunctionID, FunctionValue<'ctx>>,
 }
 
-/// The exact LIR and LLVM forms of one precreated basic block.
+/// The exact LIR block and its precreated physical LLVM entry block.
 ///
 /// Keeping both forms behind the stable block identity prevents later phases
 /// from rediscovering a target through presentation position or display text.
+/// Instruction expansion may append backend-only blocks, but an LIR branch
+/// target must always enter here so its phis execute before its body.
 #[derive(Clone, Copy)]
 struct LoweredBasicBlock<'lir, 'ctx> {
     lir: &'lir MonomorphicLIRBlock,
@@ -82,9 +90,12 @@ struct LoweredBasicBlock<'lir, 'ctx> {
 /// This is deliberately an occurrence ledger rather than a map keyed by its
 /// endpoints. The current LIR excludes parallel conditional edges, but keeping
 /// every occurrence distinct avoids baking that temporary restriction into the
-/// lowering architecture.
-struct PendingControlFlowEdge {
-    predecessor: MonomorphicLIRBlockID,
+/// lowering architecture. `predecessor` is the physical LLVM tail that emits
+/// the branch. It can differ from the LIR block's physical entry after a
+/// checked instruction inserts trap and continuation blocks.
+struct PendingControlFlowEdge<'ctx> {
+    /// The physical LLVM tail that actually owns the outgoing branch.
+    predecessor: BasicBlock<'ctx>,
     target: MonomorphicLIRBlockID,
     arguments: Vec<MonomorphicLIRValueID>,
 }
@@ -103,7 +114,7 @@ struct LLVMFunctionLoweringState<'lir, 'ctx> {
     blocks_by_id: HashMap<MonomorphicLIRBlockID, LoweredBasicBlock<'lir, 'ctx>>,
     values_by_id: HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
     phis_by_parameter: HashMap<MonomorphicLIRValueID, PhiValue<'ctx>>,
-    pending_edges: Vec<PendingControlFlowEdge>,
+    pending_edges: Vec<PendingControlFlowEdge<'ctx>>,
 }
 
 impl<'lir, 'ctx> LLVMFunctionLoweringState<'lir, 'ctx> {
@@ -136,10 +147,10 @@ impl<'lir, 'ctx> LLVMFunctionLoweringState<'lir, 'ctx> {
             .expect("the sealed monomorphic value is available at its use")
     }
 
-    /// Records one edge without erasing or otherwise transforming its arguments.
+    /// Records one physical outgoing edge without transforming its LIR arguments.
     fn record_edge(
         &mut self,
-        predecessor: MonomorphicLIRBlockID,
+        predecessor: BasicBlock<'ctx>,
         destination: &MonomorphicLIRBranchDestination,
     ) {
         self.pending_edges.push(PendingControlFlowEdge {
@@ -439,7 +450,11 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         );
     }
 
-    /// Emits one block whose ordinary operands are available in body order.
+    /// Emits one LIR block whose ordinary operands are available in body order.
+    ///
+    /// Instruction lowering owns the builder insertion point and may split the
+    /// physical LLVM CFG. The insertion block after the final instruction is
+    /// therefore the only correct predecessor for the LIR terminator's edges.
     fn lower_block(
         &self,
         block_id: MonomorphicLIRBlockID,
@@ -449,7 +464,8 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         self.builder.position_at_end(block.llvm);
 
         for instruction in block.lir.instructions() {
-            let value = self.lower_instruction(instruction, &state.values_by_id);
+            let value =
+                self.lower_instruction(instruction, state.llvm_function, &state.values_by_id);
             assert!(
                 state
                     .values_by_id
@@ -458,13 +474,21 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 "sealed monomorphic instructions define distinct LIR SSA values"
             );
         }
-        self.lower_terminator(block_id, block.lir.terminator(), state);
+        let physical_tail = self
+            .builder
+            .get_insert_block()
+            .expect("instruction lowering leaves the builder at the LIR block's physical tail");
+        self.lower_terminator(physical_tail, block.lir.terminator(), state);
     }
 
     /// Translates one sealed instruction without performing semantic lookup.
+    ///
+    /// The builder remains positioned at the physical tail where the following
+    /// instruction or the enclosing LIR terminator must be emitted.
     fn lower_instruction(
         &self,
         instruction: &MonomorphicLIRInstruction,
+        llvm_function: FunctionValue<'ctx>,
         values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
     ) -> LoweredRuntimeValue<'ctx> {
         match instruction.kind() {
@@ -490,73 +514,124 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             MonomorphicLIRInstructionKind::Call {
                 callable,
                 arguments,
-            } => {
-                // Validation already proved argument/parameter agreement. The
-                // value ledger now applies the same Unit erasure used when the
-                // target signature was declared.
-                let llvm_arguments = arguments
-                    .iter()
-                    .filter_map(|argument| {
-                        values_by_id
-                            .get(argument)
-                            .copied()
-                            .expect("a monomorphic call operand is already defined")
-                            .as_call_argument()
-                    })
-                    .collect::<Vec<_>>();
-                let target = match callable {
-                    MonomorphicLIRCallable::Function(target) => *self
-                        .functions
-                        .get(target)
-                        .expect("a monomorphic call target was predeclared"),
-                    MonomorphicLIRCallable::KernelIntrinsic(
-                        MonomorphicLIRKernelIntrinsic::WidenInt32ToInt,
-                    ) => {
-                        unreachable!("sealed monomorphic LIR cannot contain an Int-producing call")
-                    }
-                };
-                assert_eq!(
-                    target.count_params() as usize,
-                    llvm_arguments.len(),
-                    "a monomorphic call preserves the target's materialized arity"
-                );
-                // LLVM void calls cannot define named SSA results. Passing an
-                // empty name prevents the builder from suggesting otherwise;
-                // the erased result still enters the LIR value ledger below.
-                let result_name = match instruction.result_type() {
-                    MonomorphicLIRType::Unit => String::new(),
-                    MonomorphicLIRType::Bool | MonomorphicLIRType::Int32 => {
-                        format!("lace.value.{}", instruction.result().index())
-                    }
-                };
-                let call = expect_llvm_builder_result(
-                    "direct call",
-                    self.builder
-                        .build_call(target, &llvm_arguments, &result_name),
-                );
-                match instruction.result_type() {
-                    MonomorphicLIRType::Unit => {
-                        assert!(
-                            call.try_as_basic_value().is_instruction(),
-                            "an erased Unit call must lower to an LLVM void call"
-                        );
-                        LoweredRuntimeValue::ErasedUnit
-                    }
-                    MonomorphicLIRType::Bool | MonomorphicLIRType::Int32 => {
-                        LoweredRuntimeValue::Materialized(
-                            call.try_as_basic_value()
-                                .expect_basic("a materialized LIR call returns an LLVM value"),
-                        )
-                    }
+            } => match callable {
+                MonomorphicLIRCallable::Function(target) => {
+                    self.lower_function_call(instruction, *target, arguments, values_by_id)
                 }
+                MonomorphicLIRCallable::KernelIntrinsic(intrinsic) => self.lower_kernel_call(
+                    instruction,
+                    llvm_function,
+                    *intrinsic,
+                    arguments,
+                    values_by_id,
+                ),
+            },
+        }
+    }
+
+    /// Emits one ordinary monomorphic function call with positional Unit erasure.
+    fn lower_function_call(
+        &self,
+        instruction: &MonomorphicLIRInstruction,
+        target: MonomorphicLIRFunctionID,
+        arguments: &[MonomorphicLIRValueID],
+        values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
+    ) -> LoweredRuntimeValue<'ctx> {
+        let llvm_arguments = arguments
+            .iter()
+            .filter_map(|argument| {
+                values_by_id
+                    .get(argument)
+                    .copied()
+                    .expect("a monomorphic call operand is already defined")
+                    .as_call_argument()
+            })
+            .collect::<Vec<_>>();
+        let target = *self
+            .functions
+            .get(&target)
+            .expect("a monomorphic call target was predeclared");
+        assert_eq!(
+            target.count_params() as usize,
+            llvm_arguments.len(),
+            "a monomorphic call preserves the target's materialized arity"
+        );
+
+        // LLVM void calls cannot define named SSA results. Passing an empty
+        // name prevents the builder from suggesting otherwise; the erased
+        // result still enters the LIR value ledger below.
+        let result_name = match instruction.result_type() {
+            MonomorphicLIRType::Unit => String::new(),
+            MonomorphicLIRType::Bool | MonomorphicLIRType::Int32 => {
+                format!("lace.value.{}", instruction.result().index())
+            }
+        };
+        let call = expect_llvm_builder_result(
+            "direct call",
+            self.builder
+                .build_call(target, &llvm_arguments, &result_name),
+        );
+        match instruction.result_type() {
+            MonomorphicLIRType::Unit => {
+                assert!(
+                    call.try_as_basic_value().is_instruction(),
+                    "an erased Unit call must lower to an LLVM void call"
+                );
+                LoweredRuntimeValue::ErasedUnit
+            }
+            MonomorphicLIRType::Bool | MonomorphicLIRType::Int32 => {
+                LoweredRuntimeValue::Materialized(
+                    call.try_as_basic_value()
+                        .expect_basic("a materialized LIR call returns an LLVM value"),
+                )
             }
         }
+    }
+
+    /// Expands one executable kernel identity without source-spelling dispatch.
+    fn lower_kernel_call(
+        &self,
+        instruction: &MonomorphicLIRInstruction,
+        llvm_function: FunctionValue<'ctx>,
+        intrinsic: MonomorphicLIRKernelIntrinsic,
+        arguments: &[MonomorphicLIRValueID],
+        values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
+    ) -> LoweredRuntimeValue<'ctx> {
+        let [left, right] = arguments else {
+            panic!("sealed checked Int32 arithmetic has exactly two operands")
+        };
+        let operand = |value| {
+            let LoweredRuntimeValue::Materialized(value) = values_by_id
+                .get(value)
+                .copied()
+                .expect("a monomorphic kernel-call operand is already defined")
+            else {
+                panic!("sealed checked Int32 arithmetic operands are materialized")
+            };
+            let value = value.into_int_value();
+            assert_eq!(value.get_type().get_bit_width(), 32);
+            value
+        };
+        let lowered = checked_int32_arithmetic::CheckedInt32ArithmeticLowerer::new(
+            self.context,
+            self.module,
+            self.builder,
+            llvm_function,
+        )
+        .lower(
+            intrinsic,
+            operand(left),
+            operand(right),
+            instruction.result(),
+        );
+        self.builder.position_at_end(lowered.continuation());
+        LoweredRuntimeValue::Materialized(lowered.value().as_basic_value_enum())
     }
 
     /// Emits one LLVM terminator and records its ordered LIR edge occurrences.
     fn lower_terminator(
         &self,
-        predecessor: MonomorphicLIRBlockID,
+        predecessor: BasicBlock<'ctx>,
         terminator: &MonomorphicLIRTerminator,
         state: &mut LLVMFunctionLoweringState<'_, 'ctx>,
     ) {
@@ -613,7 +688,6 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
     /// mixed interface from shifting later materialized incoming values.
     fn patch_phi_incoming_values(&self, state: &LLVMFunctionLoweringState<'_, 'ctx>) {
         for edge in &state.pending_edges {
-            let predecessor = state.block(edge.predecessor);
             let target = state.block(edge.target);
             assert_eq!(
                 target.lir.parameters().len(),
@@ -649,7 +723,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                             .phis_by_parameter
                             .get(&parameter.value())
                             .expect("every materialized block parameter owns an LLVM phi");
-                        phi.add_incoming(&[(&incoming, predecessor.llvm)]);
+                        phi.add_incoming(&[(&incoming, edge.predecessor)]);
                     }
                     _ => panic!(
                         "sealed edge typing and LLVM Unit erasure must classify both sides alike"

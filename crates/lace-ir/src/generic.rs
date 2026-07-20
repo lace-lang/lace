@@ -1332,6 +1332,12 @@ pub enum GenericLIRKernelIntrinsic {
     /// Converts an `Int32` value to the currently unsealed runtime `Int` type.
     ///
     WidenInt32ToInt,
+    /// Adds two `Int32` values and traps if their mathematical sum is out of range.
+    CheckedAddInt32,
+    /// Subtracts two `Int32` values and traps if their mathematical difference is out of range.
+    CheckedSubtractInt32,
+    /// Multiplies two `Int32` values and traps if their mathematical product is out of range.
+    CheckedMultiplyInt32,
 }
 
 /// One exact declaration-content layer.

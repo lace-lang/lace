@@ -8,15 +8,18 @@
 //! client receives only an immutable [`MonomorphicLIRProgram`] that has passed
 //! the same structural seal as production input.
 //!
-//! The fixtures deliberately vary block presentation independently of stable
-//! identity. They are intended for compiler-crate contract tests, not for
-//! production program construction.
+//! Fixtures that target block identity vary presentation independently of
+//! stable identity. Others expose sealed graphs containing representations,
+//! such as prelude-only kernel calls, that ordinary test source cannot name.
+//! All are intended for compiler-crate contracts, not production construction.
 
 use crate::generic_cfg_test_support::{
-    body_defined_backedge_program, forward_dominated_use_program, generic_diamond_program,
-    BlockPresentation,
+    body_defined_backedge_program, checked_int32_kernel_program, forward_dominated_use_program,
+    generic_diamond_program, BlockPresentation,
 };
-use crate::{monomorphize_lir, GenericLIRProgram, MonomorphicLIRProgram};
+use crate::{
+    monomorphize_lir, GenericLIRKernelIntrinsic, GenericLIRProgram, MonomorphicLIRProgram,
+};
 
 /// Returns the Bool, Int32, and Unit generic-diamond instances in allocation order.
 pub fn generic_diamond_in_allocation_order() -> MonomorphicLIRProgram {
@@ -36,6 +39,25 @@ pub fn body_defined_backedge_in_reversed_presentation() -> MonomorphicLIRProgram
 /// Returns a reversed forward graph whose successor uses an entry-defined value.
 pub fn forward_dominated_use_in_reversed_presentation() -> MonomorphicLIRProgram {
     seal_fixture(forward_dominated_use_program())
+}
+
+/// Returns a checked-add call whose result enters a successor block parameter.
+pub fn checked_add_int32_with_successor_parameter() -> MonomorphicLIRProgram {
+    checked_int32_kernel_fixture(GenericLIRKernelIntrinsic::CheckedAddInt32)
+}
+
+/// Returns a checked-subtract call whose result enters a successor block parameter.
+pub fn checked_subtract_int32_with_successor_parameter() -> MonomorphicLIRProgram {
+    checked_int32_kernel_fixture(GenericLIRKernelIntrinsic::CheckedSubtractInt32)
+}
+
+/// Returns a checked-multiply call whose result enters a successor block parameter.
+pub fn checked_multiply_int32_with_successor_parameter() -> MonomorphicLIRProgram {
+    checked_int32_kernel_fixture(GenericLIRKernelIntrinsic::CheckedMultiplyInt32)
+}
+
+fn checked_int32_kernel_fixture(intrinsic: GenericLIRKernelIntrinsic) -> MonomorphicLIRProgram {
+    seal_fixture(checked_int32_kernel_program(intrinsic))
 }
 
 /// Runs the production atomic monomorphization boundary for one trusted fixture.
@@ -59,6 +81,9 @@ mod tests {
             generic_diamond_in_reversed_presentation(),
             body_defined_backedge_in_reversed_presentation(),
             forward_dominated_use_in_reversed_presentation(),
+            checked_add_int32_with_successor_parameter(),
+            checked_subtract_int32_with_successor_parameter(),
+            checked_multiply_int32_with_successor_parameter(),
         ] {
             assert!(!program.functions().is_empty());
             assert!(!program.roots().is_empty());

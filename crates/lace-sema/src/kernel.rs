@@ -11,6 +11,7 @@
 use crate::{BuiltinType, CheckedTypeTerm, TypeStore};
 
 const WIDEN_INT32_TO_INT_PARAMETERS: &[BuiltinType] = &[BuiltinType::Int32];
+const INT32_BINARY_PARAMETERS: &[BuiltinType] = &[BuiltinType::Int32, BuiltinType::Int32];
 
 /// Identifies one irreducible runtime operation exposed to embedded prelude source.
 ///
@@ -23,18 +24,32 @@ pub enum KernelIntrinsic {
     /// Widens a fixed-width `Int32` value to the platform-default `Int` type.
     ///
     WidenInt32ToInt,
+    /// Adds two `Int32` values and traps when their mathematical sum is out of range.
+    CheckedAddInt32,
+    /// Subtracts two `Int32` values and traps when their mathematical difference is out of range.
+    CheckedSubtractInt32,
+    /// Multiplies two `Int32` values and traps when their mathematical product is out of range.
+    CheckedMultiplyInt32,
 }
 
 impl KernelIntrinsic {
     /// Exhaustively lists the provisional runtime-kernel callable inventory.
     ///
-    pub const ALL: &'static [Self] = &[Self::WidenInt32ToInt];
+    pub const ALL: &'static [Self] = &[
+        Self::WidenInt32ToInt,
+        Self::CheckedAddInt32,
+        Self::CheckedSubtractInt32,
+        Self::CheckedMultiplyInt32,
+    ];
 
     /// Returns the hidden declaration name visible only to embedded prelude source.
     ///
     pub const fn declaration_name(self) -> &'static str {
         match self {
             Self::WidenInt32ToInt => "__lace_widen_int32_to_int",
+            Self::CheckedAddInt32 => "__lace_checked_add_int32",
+            Self::CheckedSubtractInt32 => "__lace_checked_subtract_int32",
+            Self::CheckedMultiplyInt32 => "__lace_checked_multiply_int32",
         }
     }
 
@@ -44,6 +59,9 @@ impl KernelIntrinsic {
         match self {
             Self::WidenInt32ToInt => {
                 KernelIntrinsicSignature::new(WIDEN_INT32_TO_INT_PARAMETERS, BuiltinType::Int)
+            }
+            Self::CheckedAddInt32 | Self::CheckedSubtractInt32 | Self::CheckedMultiplyInt32 => {
+                KernelIntrinsicSignature::new(INT32_BINARY_PARAMETERS, BuiltinType::Int32)
             }
         }
     }

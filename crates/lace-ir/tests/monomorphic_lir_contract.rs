@@ -475,7 +475,10 @@ fn assert_callable_is_closed(program: &MonomorphicLIRProgram, callable: Monomorp
                 .expect("sealed calls use program-owned function identities");
         }
         MonomorphicLIRCallable::KernelIntrinsic(intrinsic) => match intrinsic {
-            MonomorphicLIRKernelIntrinsic::WidenInt32ToInt => {}
+            MonomorphicLIRKernelIntrinsic::WidenInt32ToInt
+            | MonomorphicLIRKernelIntrinsic::CheckedAddInt32
+            | MonomorphicLIRKernelIntrinsic::CheckedSubtractInt32
+            | MonomorphicLIRKernelIntrinsic::CheckedMultiplyInt32 => {}
         },
     }
 }

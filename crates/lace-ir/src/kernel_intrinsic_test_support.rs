@@ -1,16 +1,18 @@
-//! Shared white-box fixture for the only provisional runtime-kernel call.
+//! Shared white-box fixtures for runtime-kernel calls.
 //!
-//! Surface source cannot name a kernel intrinsic, and the embedded widening
-//! function adds unrelated prelude structure to mutation tests. This fixture
-//! instead publishes one valid generic `Int32 -> Int` kernel call, plans it,
-//! and materializes its closed type-specialization draft. Both the draft
-//! validator and monomorphic publication tests mutate that same honest baseline.
+//! Surface source cannot name a kernel intrinsic, while ordinary embedded
+//! prelude functions add unrelated structure to representation mutations.
+//! These helpers instead publish valid generic kernel calls, plan them, and
+//! materialize their closed type-specialization drafts. Draft validation and
+//! monomorphic publication tests therefore mutate honest phase input without
+//! granting test code a separate construction path into sealed LIR.
 //!
 
 use lace_literate::TokenRange;
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
 
+use crate::generic_cfg_test_support::checked_int32_kernel_program;
 use crate::type_specialization::{
     materialize_type_specializations, TypeSpecializationDraft, TypeSpecializedFunction,
     TypeSpecializedInstruction,
@@ -19,6 +21,18 @@ use crate::{
     plan_monomorphic_specializations, GenericLIRCallableReference, GenericLIRFunction,
     GenericLIRInstructionKind, GenericLIRKernelIntrinsic, GenericLIRProgram,
 };
+
+/// Builds one valid closed binary-`Int32` kernel call, then lends its draft to a test.
+pub(crate) fn with_test_checked_int32_draft(
+    intrinsic: GenericLIRKernelIntrinsic,
+    test: impl FnOnce(&mut TypeSpecializationDraft<'_>),
+) {
+    let program = checked_int32_kernel_program(intrinsic);
+    let plan = plan_monomorphic_specializations(&program)
+        .expect("the checked-arithmetic fixture should have a finite closed plan");
+    let mut draft = materialize_type_specializations(&program, &plan);
+    test(&mut draft);
+}
 
 /// Builds one valid closed widening call, then lends its draft to a test.
 pub(crate) fn with_test_widening_draft(test: impl FnOnce(&mut TypeSpecializationDraft<'_>)) {

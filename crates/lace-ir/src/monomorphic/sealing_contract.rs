@@ -9,13 +9,16 @@
 //! presentation never becomes identity.
 
 use super::*;
+use std::any::Any;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
 use crate::generic_cfg_test_support::{function_named, generic_diamond_program, BlockPresentation};
 use crate::kernel_intrinsic_test_support::{
     first_type_specialized_instruction_mut, type_specialized_function_named,
-    type_specialized_function_named_mut, with_test_widening_draft,
+    type_specialized_function_named_mut, with_test_checked_int32_draft, with_test_widening_draft,
 };
 use crate::type_specialization::{materialize_type_specializations, TypeSpecializedTerminatorKind};
-use crate::{GenericLIRFunction, GenericLIRTerminatorKind};
+use crate::{GenericLIRFunction, GenericLIRKernelIntrinsic, GenericLIRTerminatorKind};
 
 #[test]
 fn reversed_generic_diamonds_preserve_exact_identities_edges_types_and_dump_spelling() {
@@ -104,6 +107,133 @@ fn monomorphic_publication_repeats_closed_kernel_result_validation() {
 
         let _ = seal_monomorphic_lir(draft);
     });
+}
+
+#[test]
+fn every_checked_arithmetic_identity_enters_monomorphic_lir_exactly() {
+    for generic in checked_arithmetic_intrinsics() {
+        with_test_checked_int32_draft(generic, |draft| {
+            let monomorphic = seal_monomorphic_lir(draft)
+                .expect("checked Int32 arithmetic belongs to the sealed runtime subset");
+            let function = monomorphic
+                .functions()
+                .iter()
+                .find(|function| function.display_name() == "checked")
+                .expect("the checked fixture should publish its function");
+            let MonomorphicLIRInstructionKind::Call {
+                callable: MonomorphicLIRCallable::KernelIntrinsic(actual),
+                ..
+            } = function.blocks()[0].instructions()[0].kind()
+            else {
+                panic!("the fixture should publish one exact monomorphic kernel call")
+            };
+            assert_eq!(
+                *actual,
+                MonomorphicLIRKernelIntrinsic::from_generic_lir(generic)
+            );
+        });
+    }
+}
+
+#[test]
+fn every_checked_arithmetic_identity_rejects_wrong_arity_at_publication() {
+    assert_each_checked_arithmetic_publication_failure(
+        |draft| {
+            checked_arguments_mut(draft).pop();
+        },
+        "a type-specialized kernel call supplies exactly one operand per intrinsic parameter",
+    );
+}
+
+#[test]
+fn every_checked_arithmetic_identity_rejects_wrong_left_operand_at_publication() {
+    assert_each_checked_arithmetic_publication_failure(
+        |draft| {
+            let wrong = type_specialized_function_named(draft, "checked").parameters[2].value;
+            checked_arguments_mut(draft)[0] = wrong;
+        },
+        "a type-specialized kernel-call operand has its intrinsic parameter type",
+    );
+}
+
+#[test]
+fn every_checked_arithmetic_identity_rejects_wrong_right_operand_at_publication() {
+    assert_each_checked_arithmetic_publication_failure(
+        |draft| {
+            let wrong = type_specialized_function_named(draft, "checked").parameters[2].value;
+            checked_arguments_mut(draft)[1] = wrong;
+        },
+        "a type-specialized kernel-call operand has its intrinsic parameter type",
+    );
+}
+
+#[test]
+fn every_checked_arithmetic_identity_rejects_wrong_result_at_publication() {
+    assert_each_checked_arithmetic_publication_failure(
+        |draft| {
+            let wrong = type_specialized_function_named(draft, "checked").parameters[2].type_;
+            let function = type_specialized_function_named_mut(draft, "checked");
+            first_type_specialized_instruction_mut(function).result_type = wrong;
+            // Preserve the branch interface so the publication gate observes
+            // the intentionally malformed kernel result contract first.
+            function.blocks[1].parameters[0].type_ = wrong;
+        },
+        "a type-specialized kernel-call result has its intrinsic result type",
+    );
+}
+
+fn checked_arithmetic_intrinsics() -> [GenericLIRKernelIntrinsic; 3] {
+    [
+        GenericLIRKernelIntrinsic::CheckedAddInt32,
+        GenericLIRKernelIntrinsic::CheckedSubtractInt32,
+        GenericLIRKernelIntrinsic::CheckedMultiplyInt32,
+    ]
+}
+
+fn assert_each_checked_arithmetic_publication_failure(
+    mutate: impl Fn(&mut TypeSpecializationDraft<'_>) + std::panic::RefUnwindSafe,
+    expected: &str,
+) {
+    for intrinsic in checked_arithmetic_intrinsics() {
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            with_test_checked_int32_draft(intrinsic, |draft| {
+                mutate(draft);
+                let _ = seal_monomorphic_lir(draft);
+            });
+        }))
+        .unwrap_err();
+        let message = panic_message(panic);
+        assert!(
+            message.contains(expected),
+            "{intrinsic:?} should fail with `{expected}`, got `{message}`"
+        );
+    }
+}
+
+fn checked_arguments_mut<'draft, 'input>(
+    draft: &'draft mut TypeSpecializationDraft<'input>,
+) -> &'draft mut Vec<TypeSpecializedValueID> {
+    let instruction = first_type_specialized_instruction_mut(type_specialized_function_named_mut(
+        draft, "checked",
+    ));
+    let TypeSpecializedInstructionKind::Call {
+        callable: TypeSpecializedCallable::KernelIntrinsic(_),
+        arguments,
+    } = &mut instruction.kind
+    else {
+        panic!("the checked-arithmetic fixture should contain one kernel call")
+    };
+    arguments
+}
+
+fn panic_message(payload: Box<dyn Any + Send>) -> String {
+    match payload.downcast::<String>() {
+        Ok(message) => *message,
+        Err(payload) => payload
+            .downcast::<&'static str>()
+            .map(|message| (*message).to_owned())
+            .unwrap_or_else(|_| "non-string panic payload".to_owned()),
+    }
 }
 
 /// Compares one specialized instance with its generic template and sealed form.

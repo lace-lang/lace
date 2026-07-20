@@ -395,10 +395,10 @@ pub enum MonomorphicLIRInstructionKind {
     IntegerConstant(i32),
     /// Invokes an exact monomorphic function or representable kernel operation.
     ///
-    /// The current inventory has no executable kernel identity, so publication
-    /// rejects its only candidate on runtime readiness. The representation and
-    /// structural validator nevertheless share the generic identity's contract
-    /// for the executable identities introduced by later increments.
+    /// Checked `Int32` arithmetic identities are executable, while publication
+    /// rejects widening to the still-unrepresented `Int` type on runtime
+    /// readiness. Both cases share their generic identities' contracts rather
+    /// than restating signatures at this sealed boundary.
     Call {
         /// The exact operation selected by semantic checking and specialization.
         callable: MonomorphicLIRCallable,
@@ -425,6 +425,12 @@ pub enum MonomorphicLIRCallable {
 pub enum MonomorphicLIRKernelIntrinsic {
     /// Converts Int32 to Int; executable use awaits a sealed Int representation.
     WidenInt32ToInt,
+    /// Adds two Int32 values and traps if their mathematical sum is out of range.
+    CheckedAddInt32,
+    /// Subtracts two Int32 values and traps if their mathematical difference is out of range.
+    CheckedSubtractInt32,
+    /// Multiplies two Int32 values and traps if their mathematical product is out of range.
+    CheckedMultiplyInt32,
 }
 
 /// A block's mandatory final control-flow operation and source metadata.

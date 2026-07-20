@@ -14,6 +14,8 @@ use crate::{
 };
 
 const WIDEN_INT32_TO_INT_PARAMETERS: &[LIRKernelValueType] = &[LIRKernelValueType::Int32];
+const INT32_BINARY_PARAMETERS: &[LIRKernelValueType] =
+    &[LIRKernelValueType::Int32, LIRKernelValueType::Int32];
 
 /// A built-in runtime type appearing in a kernel callable's LIR contract.
 ///
@@ -155,6 +157,9 @@ impl GenericLIRKernelIntrinsic {
             Self::WidenInt32ToInt => {
                 LIRKernelCallContract::new(WIDEN_INT32_TO_INT_PARAMETERS, LIRKernelValueType::Int)
             }
+            Self::CheckedAddInt32 | Self::CheckedSubtractInt32 | Self::CheckedMultiplyInt32 => {
+                LIRKernelCallContract::new(INT32_BINARY_PARAMETERS, LIRKernelValueType::Int32)
+            }
         }
     }
 
@@ -169,6 +174,9 @@ impl GenericLIRKernelIntrinsic {
     pub const fn stable_code(self) -> &'static str {
         match self {
             Self::WidenInt32ToInt => "widen_int32_to_int",
+            Self::CheckedAddInt32 => "checked_add_int32",
+            Self::CheckedSubtractInt32 => "checked_subtract_int32",
+            Self::CheckedMultiplyInt32 => "checked_multiply_int32",
         }
     }
 }
@@ -179,6 +187,9 @@ impl MonomorphicLIRKernelIntrinsic {
     pub const fn from_generic_lir(intrinsic: GenericLIRKernelIntrinsic) -> Self {
         match intrinsic {
             GenericLIRKernelIntrinsic::WidenInt32ToInt => Self::WidenInt32ToInt,
+            GenericLIRKernelIntrinsic::CheckedAddInt32 => Self::CheckedAddInt32,
+            GenericLIRKernelIntrinsic::CheckedSubtractInt32 => Self::CheckedSubtractInt32,
+            GenericLIRKernelIntrinsic::CheckedMultiplyInt32 => Self::CheckedMultiplyInt32,
         }
     }
 
@@ -187,6 +198,9 @@ impl MonomorphicLIRKernelIntrinsic {
     pub const fn generic_lir_identity(self) -> GenericLIRKernelIntrinsic {
         match self {
             Self::WidenInt32ToInt => GenericLIRKernelIntrinsic::WidenInt32ToInt,
+            Self::CheckedAddInt32 => GenericLIRKernelIntrinsic::CheckedAddInt32,
+            Self::CheckedSubtractInt32 => GenericLIRKernelIntrinsic::CheckedSubtractInt32,
+            Self::CheckedMultiplyInt32 => GenericLIRKernelIntrinsic::CheckedMultiplyInt32,
         }
     }
 

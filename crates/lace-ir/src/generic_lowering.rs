@@ -1740,6 +1740,9 @@ fn lower_builtin(builtin: BuiltinType) -> GenericLIRBuiltinType {
 fn lower_kernel(intrinsic: KernelIntrinsic) -> GenericLIRKernelIntrinsic {
     match intrinsic {
         KernelIntrinsic::WidenInt32ToInt => GenericLIRKernelIntrinsic::WidenInt32ToInt,
+        KernelIntrinsic::CheckedAddInt32 => GenericLIRKernelIntrinsic::CheckedAddInt32,
+        KernelIntrinsic::CheckedSubtractInt32 => GenericLIRKernelIntrinsic::CheckedSubtractInt32,
+        KernelIntrinsic::CheckedMultiplyInt32 => GenericLIRKernelIntrinsic::CheckedMultiplyInt32,
     }
 }
 

@@ -962,11 +962,17 @@ mod cfg_contract;
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
     use lace_literate::TokenRange;
     use lace_source::{BytePosition, SourceManager};
     use lace_syntax::ModuleSyntax;
 
     use super::*;
+    use crate::generic_cfg_test_support::checked_int32_kernel_program;
+    use crate::GenericLIRKernelIntrinsic;
+
     #[test]
     #[should_panic(expected = "a Unit constant has the canonical Unit type")]
     fn unit_constant_rejects_a_non_unit_result_type() {
@@ -1106,6 +1112,81 @@ mod tests {
     }
 
     #[test]
+    fn every_checked_arithmetic_identity_accepts_its_exact_generic_contract() {
+        for intrinsic in checked_arithmetic_intrinsics() {
+            let program = checked_int32_kernel_program(intrinsic);
+            let function = function_named(&program, "checked");
+            let GenericLIRInstructionKind::Call {
+                callable,
+                arguments,
+            } = &function.blocks[0].instructions[0].kind
+            else {
+                panic!("the fixture should contain a checked kernel call")
+            };
+            assert_eq!(
+                *callable,
+                GenericLIRCallableReference::KernelIntrinsic(intrinsic)
+            );
+            assert_eq!(
+                arguments,
+                &[function.parameters[0].value, function.parameters[1].value]
+            );
+            let dump = crate::dump_lir_program(&program);
+            assert!(
+                dump.contains(intrinsic.stable_code()),
+                "the generic LIR dump should retain `{}`:\n{dump}",
+                intrinsic.stable_code()
+            );
+        }
+    }
+
+    #[test]
+    fn every_checked_arithmetic_identity_rejects_wrong_generic_arity() {
+        assert_each_checked_arithmetic_mutation_fails(
+            |function| {
+                checked_kernel_arguments_mut(function).pop();
+            },
+            "a generic LIR kernel call supplies exactly one operand per intrinsic parameter",
+        );
+    }
+
+    #[test]
+    fn every_checked_arithmetic_identity_rejects_wrong_generic_left_operand() {
+        assert_each_checked_arithmetic_mutation_fails(
+            |function| {
+                let wrong = function.parameters[2].value;
+                checked_kernel_arguments_mut(function)[0] = wrong;
+            },
+            "a generic LIR kernel-call operand has its intrinsic parameter type",
+        );
+    }
+
+    #[test]
+    fn every_checked_arithmetic_identity_rejects_wrong_generic_right_operand() {
+        assert_each_checked_arithmetic_mutation_fails(
+            |function| {
+                let wrong = function.parameters[2].value;
+                checked_kernel_arguments_mut(function)[1] = wrong;
+            },
+            "a generic LIR kernel-call operand has its intrinsic parameter type",
+        );
+    }
+
+    #[test]
+    fn every_checked_arithmetic_identity_rejects_wrong_generic_result() {
+        assert_each_checked_arithmetic_mutation_fails(
+            |function| {
+                let wrong = function.parameters[2].type_;
+                function.blocks[0].instructions[0].result_type = wrong;
+                // Keep the outgoing edge well typed so validation reaches the
+                // kernel result contract before reporting an unrelated CFG fact.
+                function.blocks[1].parameters[0].type_ = wrong;
+            },
+            "a generic LIR kernel-call result has its intrinsic result type",
+        );
+    }
+
+    #[test]
     #[should_panic(expected = "a returned value has its enclosing function's result type")]
     fn return_rejects_a_value_with_the_wrong_type() {
         let program = lower(
@@ -1228,6 +1309,57 @@ mod tests {
                     == Some(name)
             })
             .unwrap_or_else(|| panic!("{name} should lower to a function"))
+    }
+
+    fn checked_arithmetic_intrinsics() -> [GenericLIRKernelIntrinsic; 3] {
+        [
+            GenericLIRKernelIntrinsic::CheckedAddInt32,
+            GenericLIRKernelIntrinsic::CheckedSubtractInt32,
+            GenericLIRKernelIntrinsic::CheckedMultiplyInt32,
+        ]
+    }
+
+    fn assert_each_checked_arithmetic_mutation_fails(
+        mutate: impl Fn(&mut GenericLIRFunction),
+        expected: &str,
+    ) {
+        for intrinsic in checked_arithmetic_intrinsics() {
+            let mut program = checked_int32_kernel_program(intrinsic);
+            let mut function = function_named(&program, "checked").clone();
+            mutate(&mut function);
+            let panic = catch_unwind(AssertUnwindSafe(|| {
+                program.replace_test_function(function);
+            }))
+            .unwrap_err();
+            let message = panic_message(panic);
+            assert!(
+                message.contains(expected),
+                "{intrinsic:?} should fail with `{expected}`, got `{message}`"
+            );
+        }
+    }
+
+    fn checked_kernel_arguments_mut(
+        function: &mut GenericLIRFunction,
+    ) -> &mut Vec<GenericLIRValueID> {
+        let GenericLIRInstructionKind::Call {
+            callable: GenericLIRCallableReference::KernelIntrinsic(_),
+            arguments,
+        } = &mut function.blocks[0].instructions[0].kind
+        else {
+            panic!("the checked-arithmetic fixture should contain one kernel call")
+        };
+        arguments
+    }
+
+    fn panic_message(payload: Box<dyn Any + Send>) -> String {
+        match payload.downcast::<String>() {
+            Ok(message) => *message,
+            Err(payload) => payload
+                .downcast::<&'static str>()
+                .map(|message| (*message).to_owned())
+                .unwrap_or_else(|_| "non-string panic payload".to_owned()),
+        }
     }
 
     fn enclosing_generic_named(program: &GenericLIRProgram, name: &str) -> GenericLIRGenericID {
