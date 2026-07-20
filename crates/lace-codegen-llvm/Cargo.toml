@@ -14,6 +14,7 @@ inkwell = { version = "0.9.0", default-features = false, features = [
 lace-ir = { path = "../lace-ir" }
 
 [dev-dependencies]
+lace-ir = { path = "../lace-ir", features = ["cfg-test-support"] }
 lace-lex = { path = "../lace-lex" }
 lace-literate = { path = "../lace-literate" }
 lace-sema = { path = "../lace-sema" }

@@ -266,7 +266,7 @@ impl GenericLIRProgram {
     /// Surface Lace lowering remains straight-line until structured conditional
     /// lowering is implemented. This test-only hook lets CFG contracts publish
     /// a builder-produced body through the same whole-program invariant seal.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "cfg-test-support"))]
     pub(crate) fn replace_test_function(&mut self, function: GenericLIRFunction) {
         let index = function.id().index();
         assert_eq!(

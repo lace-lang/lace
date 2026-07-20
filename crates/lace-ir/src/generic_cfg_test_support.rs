@@ -13,9 +13,11 @@ use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
 
 use crate::generic_cfg_builder::GenericLIRFunctionBuilder;
+#[cfg(test)]
+use crate::GenericLIRBlock;
 use crate::{
-    GenericLIRBlock, GenericLIRBranchDestination, GenericLIRFunction, GenericLIRInstructionKind,
-    GenericLIRProgram, GenericLIRTerminatorKind,
+    GenericLIRBranchDestination, GenericLIRFunction, GenericLIRInstructionKind, GenericLIRProgram,
+    GenericLIRTerminatorKind,
 };
 
 /// Controls presentation without changing any allocated block identity.
@@ -167,6 +169,50 @@ pub(crate) fn body_defined_backedge_program(presentation: BlockPresentation) -> 
     program
 }
 
+/// Builds a reversed two-block graph with an ordinary dominated value use.
+///
+/// The entry block defines an Int32 constant, then its successor returns that
+/// value directly. Presenting the successor first exposes a downstream phase
+/// that emits bodies in presentation order instead of a dominance-compatible
+/// traversal.
+pub(crate) fn forward_dominated_use_program() -> GenericLIRProgram {
+    let mut program = lower_program("func forward_dominated_use() -> Int32 { return 0 }\n");
+    let source = function_named(&program, "forward_dominated_use");
+    let mut builder = GenericLIRFunctionBuilder::replacing_body(source);
+    let entry = builder.create_block(Some("entry".to_owned()), source.source_span());
+    let successor = builder.create_block(Some("successor".to_owned()), None);
+    builder.select_entry_block(entry).unwrap();
+    let entry_value = builder
+        .append_instruction(
+            entry,
+            source.return_type(),
+            None,
+            GenericLIRInstructionKind::IntegerConstant(37),
+        )
+        .unwrap();
+    builder
+        .terminate_block(
+            entry,
+            None,
+            GenericLIRTerminatorKind::Branch(GenericLIRBranchDestination::new(
+                successor,
+                Vec::new(),
+            )),
+        )
+        .unwrap();
+    builder
+        .terminate_block(
+            successor,
+            None,
+            GenericLIRTerminatorKind::Return(entry_value),
+        )
+        .unwrap();
+    let mut replacement = builder.seal_function().unwrap();
+    apply_presentation(&mut replacement, BlockPresentation::Reversed);
+    program.replace_test_function(replacement);
+    program
+}
+
 /// Finds a function by its source-facing declaration name.
 pub(crate) fn function_named<'program>(
     program: &'program GenericLIRProgram,
@@ -186,6 +232,7 @@ pub(crate) fn function_named<'program>(
 }
 
 /// Finds diagnostic metadata without treating it as block identity.
+#[cfg(test)]
 pub(crate) fn block_named<'function>(
     function: &'function GenericLIRFunction,
     name: &str,
@@ -267,5 +314,24 @@ mod tests {
 
         assert_eq!(destination.target(), header.id());
         assert_eq!(destination.arguments(), &[next.result()]);
+    }
+
+    #[test]
+    fn forward_fixture_presents_a_dominated_use_before_its_definition() {
+        let program = forward_dominated_use_program();
+        let function = function_named(&program, "forward_dominated_use");
+        let entry = block_named(function, "entry");
+        let successor = block_named(function, "successor");
+        let [entry_value] = entry.instructions() else {
+            panic!("the entry block should define one ordinary value")
+        };
+
+        assert_eq!(function.blocks()[0].id(), successor.id());
+        assert_eq!(function.blocks()[1].id(), entry.id());
+        assert_eq!(function.entry_block_id(), entry.id());
+        assert_eq!(
+            successor.terminator().kind(),
+            &GenericLIRTerminatorKind::Return(entry_value.result())
+        );
     }
 }

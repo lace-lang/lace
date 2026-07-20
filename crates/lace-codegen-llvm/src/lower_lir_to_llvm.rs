@@ -2,10 +2,13 @@
 //!
 //! Every callable and SSA value arrives structurally sealed: its owner and
 //! concrete runtime type have already been established. The lowerer preserves
-//! those owner-qualified identities in two deliberately separate tables: a
-//! program-wide function table supports calls regardless of declaration order,
-//! while a fresh value table for each function prevents operands from leaking
-//! across function boundaries.
+//! those owner-qualified identities in exact lookup tables: a program-wide
+//! function table supports calls regardless of declaration order, while fresh
+//! block, value, and phi tables keep every function body self-contained.
+//! Physical LLVM blocks are created in stable identity order with the exact
+//! entry first. Body emission instead follows reverse postorder so a dominating
+//! definition exists before any ordinary cross-block use. Phi operands are
+//! patched from an ordered edge ledger only after all body values exist.
 //!
 //! Lace Unit remains a real singleton value through monomorphic LIR, but it
 //! carries no runtime information. This boundary therefore erases Unit values:
@@ -18,16 +21,20 @@
 //! this generated module. That backend representation is not a promise about a
 //! stable Lace ABI, C `_Bool`, argument extension attributes, or storage layout.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+use inkwell::basic_block::BasicBlock;
 use inkwell::builder::Builder;
 use inkwell::context::Context;
 use inkwell::module::Module;
 use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType};
-use inkwell::values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue};
+use inkwell::values::{
+    BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, PhiValue,
+};
 use lace_ir::{
-    MonomorphicLIRBlock, MonomorphicLIRCallable, MonomorphicLIRFunction, MonomorphicLIRFunctionID,
+    MonomorphicLIRBlock, MonomorphicLIRBlockID, MonomorphicLIRBranchDestination,
+    MonomorphicLIRCallable, MonomorphicLIRFunction, MonomorphicLIRFunctionID,
     MonomorphicLIRInstruction, MonomorphicLIRInstructionKind, MonomorphicLIRKernelIntrinsic,
     MonomorphicLIRProgram, MonomorphicLIRTerminator, MonomorphicLIRTerminatorKind,
     MonomorphicLIRType, MonomorphicLIRValueID,
@@ -38,7 +45,6 @@ pub(super) fn lower_lir_to_llvm<'ctx>(
     context: &'ctx Context,
     program: &MonomorphicLIRProgram,
 ) -> Module<'ctx> {
-    assert_program_fits_straight_line_backend_boundary(program);
     let llvm_module = context.create_module("lace");
     let builder = context.create_builder();
     let mut lowerer = LLVMModuleLowerer::new(context, &llvm_module, &builder);
@@ -47,38 +53,6 @@ pub(super) fn lower_lir_to_llvm<'ctx>(
     lowerer.lower_function_bodies(program);
 
     llvm_module
-}
-
-/// Rejects CFGs before creating any partial LLVM representation.
-///
-/// Monomorphic LIR already publishes arbitrary validated graphs. LLVM lowering
-/// still needs its next increment to precreate blocks, materialize block
-/// parameters as phi nodes, and patch edge arguments without relying on
-/// presentation order. Until that complete translation exists, admitting only
-/// the historical one-block subset is safer than emitting part of a graph and
-/// failing at an individual branch.
-fn assert_program_fits_straight_line_backend_boundary(program: &MonomorphicLIRProgram) {
-    for function in program.functions() {
-        let [block] = function.blocks() else {
-            panic!("LLVM lowering currently requires one monomorphic LIR block per function")
-        };
-        assert_eq!(
-            function.entry_block_id(),
-            block.id(),
-            "LLVM lowering currently requires the sole monomorphic block to be the entry"
-        );
-        assert!(
-            block.parameters().is_empty(),
-            "LLVM lowering currently requires no monomorphic block parameters"
-        );
-        assert!(
-            matches!(
-                block.terminator().kind(),
-                MonomorphicLIRTerminatorKind::Return(_)
-            ),
-            "LLVM lowering currently requires a return-only monomorphic terminator"
-        );
-    }
 }
 
 /// State shared by all function bodies in one LLVM module.
@@ -91,6 +65,89 @@ struct LLVMModuleLowerer<'ctx, 'request> {
     module: &'request Module<'ctx>,
     builder: &'request Builder<'ctx>,
     functions: HashMap<MonomorphicLIRFunctionID, FunctionValue<'ctx>>,
+}
+
+/// The exact LIR and LLVM forms of one precreated basic block.
+///
+/// Keeping both forms behind the stable block identity prevents later phases
+/// from rediscovering a target through presentation position or display text.
+#[derive(Clone, Copy)]
+struct LoweredBasicBlock<'lir, 'ctx> {
+    lir: &'lir MonomorphicLIRBlock,
+    llvm: BasicBlock<'ctx>,
+}
+
+/// One control-flow edge whose LIR arguments still need to populate phis.
+///
+/// This is deliberately an occurrence ledger rather than a map keyed by its
+/// endpoints. The current LIR excludes parallel conditional edges, but keeping
+/// every occurrence distinct avoids baking that temporary restriction into the
+/// lowering architecture.
+struct PendingControlFlowEdge {
+    predecessor: MonomorphicLIRBlockID,
+    target: MonomorphicLIRBlockID,
+    arguments: Vec<MonomorphicLIRValueID>,
+}
+
+/// Exact identities and delayed work for lowering one function body.
+///
+/// `block_layout` records the deterministic LLVM presentation order: exact
+/// entry first, then source-stable block identity. The body emission order is
+/// calculated separately from control flow because presentation order cannot
+/// guarantee that a dominating definition has been materialized before a
+/// dominated use.
+struct LLVMFunctionLoweringState<'lir, 'ctx> {
+    function: &'lir MonomorphicLIRFunction,
+    llvm_function: FunctionValue<'ctx>,
+    block_layout: Vec<MonomorphicLIRBlockID>,
+    blocks_by_id: HashMap<MonomorphicLIRBlockID, LoweredBasicBlock<'lir, 'ctx>>,
+    values_by_id: HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
+    phis_by_parameter: HashMap<MonomorphicLIRValueID, PhiValue<'ctx>>,
+    pending_edges: Vec<PendingControlFlowEdge>,
+}
+
+impl<'lir, 'ctx> LLVMFunctionLoweringState<'lir, 'ctx> {
+    /// Starts the empty exact-ID ledgers for one predeclared LLVM function.
+    fn new(function: &'lir MonomorphicLIRFunction, llvm_function: FunctionValue<'ctx>) -> Self {
+        Self {
+            function,
+            llvm_function,
+            block_layout: Vec::new(),
+            blocks_by_id: HashMap::new(),
+            values_by_id: HashMap::new(),
+            phis_by_parameter: HashMap::new(),
+            pending_edges: Vec::new(),
+        }
+    }
+
+    /// Resolves one precreated block by its owner-qualified LIR identity.
+    fn block(&self, id: MonomorphicLIRBlockID) -> LoweredBasicBlock<'lir, 'ctx> {
+        *self
+            .blocks_by_id
+            .get(&id)
+            .expect("every sealed monomorphic block was precreated in LLVM")
+    }
+
+    /// Resolves one already-lowered value by its owner-qualified LIR identity.
+    fn value(&self, id: MonomorphicLIRValueID) -> LoweredRuntimeValue<'ctx> {
+        *self
+            .values_by_id
+            .get(&id)
+            .expect("the sealed monomorphic value is available at its use")
+    }
+
+    /// Records one edge without erasing or otherwise transforming its arguments.
+    fn record_edge(
+        &mut self,
+        predecessor: MonomorphicLIRBlockID,
+        destination: &MonomorphicLIRBranchDestination,
+    ) {
+        self.pending_edges.push(PendingControlFlowEdge {
+            predecessor,
+            target: destination.target(),
+            arguments: destination.arguments().to_vec(),
+        });
+    }
 }
 
 /// The LLVM-boundary representation of one semantically real LIR value.
@@ -118,6 +175,7 @@ impl<'ctx> LoweredRuntimeValue<'ctx> {
 }
 
 impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
+    /// Starts module lowering with no LLVM functions declared yet.
     fn new(
         context: &'ctx Context,
         module: &'request Module<'ctx>,
@@ -131,6 +189,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         }
     }
 
+    /// Declares every LLVM function signature before lowering any calls.
     fn predeclare_functions(&mut self, program: &MonomorphicLIRProgram) {
         // Presentation order is deterministic; the hash table is only an exact
         // lookup index and must never choose LLVM output order.
@@ -154,19 +213,156 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         assert_eq!(self.functions.len(), program.functions().len());
     }
 
+    /// Runs the complete block, value, body, and phi phases for each function.
     fn lower_function_bodies(&self, program: &MonomorphicLIRProgram) {
         for function in program.functions() {
             let llvm_function = *self
                 .functions
                 .get(&function.id())
                 .expect("every monomorphic function was predeclared");
-            let mut values = HashMap::new();
-            self.seed_parameters(function, llvm_function, &mut values);
+            let mut state = LLVMFunctionLoweringState::new(function, llvm_function);
 
-            for block in function.blocks() {
-                self.lower_block(llvm_function, block, &mut values);
+            self.precreate_basic_blocks(&mut state);
+            self.seed_parameters(function, llvm_function, &mut state.values_by_id);
+            self.precreate_block_parameters(&mut state);
+
+            for block in self.reverse_postorder(&state) {
+                self.lower_block(block, &mut state);
+            }
+            self.patch_phi_incoming_values(&state);
+        }
+    }
+
+    /// Creates every LLVM block before any instruction can refer to a target.
+    ///
+    /// LLVM interprets its first physical block as the function entry, so the
+    /// exact LIR entry must lead the layout even when it appears elsewhere in
+    /// the published block vector. Remaining blocks use their source-stable ID
+    /// indices for deterministic presentation. Those indices choose only
+    /// output order; all relationships still resolve through the exact-ID map.
+    fn precreate_basic_blocks(&self, state: &mut LLVMFunctionLoweringState<'_, 'ctx>) {
+        let entry = state.function.entry_block_id();
+        let mut layout = state.function.blocks().iter().collect::<Vec<_>>();
+        layout.sort_by_key(|block| (block.id() != entry, block.id().index()));
+
+        for block in layout {
+            let fallback_name = format!("lace.block.{}", block.id().index());
+            let llvm_block = self.context.append_basic_block(
+                state.llvm_function,
+                block.display_name().unwrap_or(&fallback_name),
+            );
+            assert!(
+                state
+                    .blocks_by_id
+                    .insert(
+                        block.id(),
+                        LoweredBasicBlock {
+                            lir: block,
+                            llvm: llvm_block,
+                        },
+                    )
+                    .is_none(),
+                "sealed monomorphic LIR presents each block identity once"
+            );
+            state.block_layout.push(block.id());
+        }
+
+        assert_eq!(
+            state.blocks_by_id.len(),
+            state.function.blocks().len(),
+            "every sealed monomorphic block has one LLVM counterpart"
+        );
+        assert_eq!(
+            state.block_layout.first(),
+            Some(&entry),
+            "the exact monomorphic entry is the first LLVM block"
+        );
+    }
+
+    /// Defines every block parameter before lowering ordinary instructions.
+    ///
+    /// Materialized parameters become LLVM phis at the start of their blocks.
+    /// Unit parameters instead enter the ordinary value ledger as erased
+    /// values, so their later uses resolve exactly without producing LLVM SSA.
+    fn precreate_block_parameters(&self, state: &mut LLVMFunctionLoweringState<'_, 'ctx>) {
+        let block_layout = state.block_layout.clone();
+        for block_id in block_layout {
+            let block = state.block(block_id);
+            self.builder.position_at_end(block.llvm);
+
+            for parameter in block.lir.parameters() {
+                let lowered = match self.llvm_materialized_type(parameter.type_()) {
+                    None => LoweredRuntimeValue::ErasedUnit,
+                    Some(type_) => {
+                        let name = format!("lace.value.{}", parameter.value().index());
+                        let phi = expect_llvm_builder_result(
+                            "block-parameter phi",
+                            self.builder.build_phi(type_, &name),
+                        );
+                        assert!(
+                            state
+                                .phis_by_parameter
+                                .insert(parameter.value(), phi)
+                                .is_none(),
+                            "each materialized block parameter owns one LLVM phi"
+                        );
+                        LoweredRuntimeValue::Materialized(phi.as_basic_value())
+                    }
+                };
+                assert!(
+                    state
+                        .values_by_id
+                        .insert(parameter.value(), lowered)
+                        .is_none(),
+                    "sealed block parameters define distinct LIR SSA values"
+                );
             }
         }
+    }
+
+    /// Orders body emission so dominating ordinary definitions precede uses.
+    ///
+    /// Sealing already proved reachability and SSA dominance. In any entry-rooted
+    /// depth-first tree, a block that dominates another is its ancestor, so
+    /// reverse postorder places it first. Precreated phi values handle the one
+    /// intentional cyclic case: a loop header can consume a backedge value that
+    /// is only materialized later in the loop body.
+    fn reverse_postorder(
+        &self,
+        state: &LLVMFunctionLoweringState<'_, 'ctx>,
+    ) -> Vec<MonomorphicLIRBlockID> {
+        let entry = state.function.entry_block_id();
+        let mut visited = HashSet::from([entry]);
+        let mut traversal = vec![(entry, 0_usize)];
+        let mut postorder = Vec::with_capacity(state.blocks_by_id.len());
+
+        while let Some((block_id, next_successor)) = traversal.last_mut() {
+            let current = *block_id;
+            let successor = terminator_successor_at(
+                state.block(current).lir.terminator().kind(),
+                *next_successor,
+            );
+            if let Some(successor) = successor {
+                *next_successor += 1;
+                if visited.insert(successor) {
+                    // Exact lookup consumes the seal's target-resolution fact
+                    // before placing this target on the traversal stack.
+                    state.block(successor);
+                    traversal.push((successor, 0));
+                }
+            } else {
+                postorder.push(current);
+                traversal.pop();
+            }
+        }
+
+        assert_eq!(
+            visited.len(),
+            state.blocks_by_id.len(),
+            "sealed monomorphic reachability makes RPO cover every block"
+        );
+        postorder.reverse();
+        postorder
     }
 
     /// Builds a function signature after erasing zero-information Unit traffic.
@@ -208,7 +404,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         &self,
         function: &MonomorphicLIRFunction,
         llvm_function: FunctionValue<'ctx>,
-        values: &mut HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
+        values_by_id: &mut HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
     ) {
         let materialized_parameter_count = function
             .parameters()
@@ -233,7 +429,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 }
             };
             assert!(
-                values.insert(parameter.value(), lowered).is_none(),
+                values_by_id.insert(parameter.value(), lowered).is_none(),
                 "sealed monomorphic parameters define distinct LIR SSA values"
             );
         }
@@ -243,31 +439,33 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         );
     }
 
+    /// Emits one block whose ordinary operands are available in body order.
     fn lower_block(
         &self,
-        llvm_function: FunctionValue<'ctx>,
-        block: &MonomorphicLIRBlock,
-        values: &mut HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
+        block_id: MonomorphicLIRBlockID,
+        state: &mut LLVMFunctionLoweringState<'_, 'ctx>,
     ) {
-        let llvm_block = self
-            .context
-            .append_basic_block(llvm_function, block.display_name().unwrap_or("block"));
-        self.builder.position_at_end(llvm_block);
+        let block = state.block(block_id);
+        self.builder.position_at_end(block.llvm);
 
-        for instruction in block.instructions() {
-            let value = self.lower_instruction(instruction, values);
+        for instruction in block.lir.instructions() {
+            let value = self.lower_instruction(instruction, &state.values_by_id);
             assert!(
-                values.insert(instruction.result(), value).is_none(),
+                state
+                    .values_by_id
+                    .insert(instruction.result(), value)
+                    .is_none(),
                 "sealed monomorphic instructions define distinct LIR SSA values"
             );
         }
-        self.lower_terminator(block.terminator(), values);
+        self.lower_terminator(block_id, block.lir.terminator(), state);
     }
 
+    /// Translates one sealed instruction without performing semantic lookup.
     fn lower_instruction(
         &self,
         instruction: &MonomorphicLIRInstruction,
-        values: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
+        values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
     ) -> LoweredRuntimeValue<'ctx> {
         match instruction.kind() {
             MonomorphicLIRInstructionKind::UnitConstant => LoweredRuntimeValue::ErasedUnit,
@@ -299,7 +497,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 let llvm_arguments = arguments
                     .iter()
                     .filter_map(|argument| {
-                        values
+                        values_by_id
                             .get(argument)
                             .copied()
                             .expect("a monomorphic call operand is already defined")
@@ -355,16 +553,16 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         }
     }
 
+    /// Emits one LLVM terminator and records its ordered LIR edge occurrences.
     fn lower_terminator(
         &self,
+        predecessor: MonomorphicLIRBlockID,
         terminator: &MonomorphicLIRTerminator,
-        values: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
+        state: &mut LLVMFunctionLoweringState<'_, 'ctx>,
     ) {
         match terminator.kind() {
             MonomorphicLIRTerminatorKind::Return(value) => {
-                let value = *values
-                    .get(value)
-                    .expect("a monomorphic return operand is already defined");
+                let value = state.value(*value);
                 let llvm_return = match value {
                     LoweredRuntimeValue::Materialized(value) => {
                         self.builder.build_return(Some(&value))
@@ -373,11 +571,121 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 };
                 expect_llvm_builder_result("return terminator", llvm_return);
             }
-            MonomorphicLIRTerminatorKind::Branch(_)
-            | MonomorphicLIRTerminatorKind::ConditionalBranch { .. } => unreachable!(
-                "the whole-program LLVM boundary rejects CFG edges before module construction"
-            ),
+            MonomorphicLIRTerminatorKind::Branch(destination) => {
+                let target = state.block(destination.target()).llvm;
+                expect_llvm_builder_result(
+                    "unconditional branch terminator",
+                    self.builder.build_unconditional_branch(target),
+                );
+                state.record_edge(predecessor, destination);
+            }
+            MonomorphicLIRTerminatorKind::ConditionalBranch {
+                condition,
+                true_destination,
+                false_destination,
+            } => {
+                let LoweredRuntimeValue::Materialized(condition) = state.value(*condition) else {
+                    panic!("a sealed Bool branch condition must be materialized in LLVM")
+                };
+                let condition = condition.into_int_value();
+                assert_eq!(
+                    condition.get_type().get_bit_width(),
+                    1,
+                    "the LLVM representation of a sealed Bool condition is i1"
+                );
+                let when_true = state.block(true_destination.target()).llvm;
+                let when_false = state.block(false_destination.target()).llvm;
+                expect_llvm_builder_result(
+                    "conditional branch terminator",
+                    self.builder
+                        .build_conditional_branch(condition, when_true, when_false),
+                );
+                state.record_edge(predecessor, true_destination);
+                state.record_edge(predecessor, false_destination);
+            }
         }
+    }
+
+    /// Supplies each materialized phi after every possible argument exists.
+    ///
+    /// Pairing happens in the original LIR parameter/argument order. Only then
+    /// does this boundary erase matched Unit traffic, which prevents Unit in a
+    /// mixed interface from shifting later materialized incoming values.
+    fn patch_phi_incoming_values(&self, state: &LLVMFunctionLoweringState<'_, 'ctx>) {
+        for edge in &state.pending_edges {
+            let predecessor = state.block(edge.predecessor);
+            let target = state.block(edge.target);
+            assert_eq!(
+                target.lir.parameters().len(),
+                edge.arguments.len(),
+                "sealed monomorphic edges preserve target block arity"
+            );
+
+            for (parameter, argument) in target.lir.parameters().iter().zip(&edge.arguments) {
+                let parameter_value = state.value(parameter.value());
+                let argument_value = state.value(*argument);
+                match (parameter.type_(), parameter_value, argument_value) {
+                    (
+                        MonomorphicLIRType::Unit,
+                        LoweredRuntimeValue::ErasedUnit,
+                        LoweredRuntimeValue::ErasedUnit,
+                    ) => {
+                        assert!(
+                            !state.phis_by_parameter.contains_key(&parameter.value()),
+                            "an erased Unit block parameter must not own an LLVM phi"
+                        );
+                    }
+                    (
+                        MonomorphicLIRType::Bool,
+                        LoweredRuntimeValue::Materialized(_),
+                        LoweredRuntimeValue::Materialized(incoming),
+                    )
+                    | (
+                        MonomorphicLIRType::Int32,
+                        LoweredRuntimeValue::Materialized(_),
+                        LoweredRuntimeValue::Materialized(incoming),
+                    ) => {
+                        let phi = *state
+                            .phis_by_parameter
+                            .get(&parameter.value())
+                            .expect("every materialized block parameter owns an LLVM phi");
+                        phi.add_incoming(&[(&incoming, predecessor.llvm)]);
+                    }
+                    _ => panic!(
+                        "sealed edge typing and LLVM Unit erasure must classify both sides alike"
+                    ),
+                }
+            }
+        }
+    }
+}
+
+/// Returns the successor at one ordered position in a terminator.
+///
+/// The helper exposes true before false for a conditional and never consults
+/// block presentation. Returning `None` marks the end of that terminator's
+/// successor sequence for the iterative depth-first traversal.
+fn terminator_successor_at(
+    terminator: &MonomorphicLIRTerminatorKind,
+    position: usize,
+) -> Option<MonomorphicLIRBlockID> {
+    match (terminator, position) {
+        (MonomorphicLIRTerminatorKind::Return(_), _) => None,
+        (MonomorphicLIRTerminatorKind::Branch(destination), 0) => Some(destination.target()),
+        (MonomorphicLIRTerminatorKind::Branch(_), _) => None,
+        (
+            MonomorphicLIRTerminatorKind::ConditionalBranch {
+                true_destination, ..
+            },
+            0,
+        ) => Some(true_destination.target()),
+        (
+            MonomorphicLIRTerminatorKind::ConditionalBranch {
+                false_destination, ..
+            },
+            1,
+        ) => Some(false_destination.target()),
+        (MonomorphicLIRTerminatorKind::ConditionalBranch { .. }, _) => None,
     }
 }
 

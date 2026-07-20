@@ -78,7 +78,7 @@ impl GenericLIRFunctionBuilder {
     }
 
     /// Starts a test draft that preserves an existing function's signature.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "cfg-test-support"))]
     pub(crate) fn replacing_body(function: &GenericLIRFunction) -> Self {
         let mut builder = Self::new(
             function.id,

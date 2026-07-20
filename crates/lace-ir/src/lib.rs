@@ -26,7 +26,7 @@
 mod cfg_validation;
 mod generic;
 mod generic_cfg_builder;
-#[cfg(test)]
+#[cfg(any(test, feature = "cfg-test-support"))]
 mod generic_cfg_test_support;
 mod generic_dump;
 mod generic_lowering;
@@ -50,3 +50,7 @@ pub use monomorphization_error::{MonomorphizationError, MonomorphizationPlanning
 pub use specialization_plan::*;
 pub use specialization_plan_dump::dump_monomorphization_plan;
 pub use type_specialization_dump::dump_type_specialized_lir;
+
+/// Sealed control-flow fixtures for black-box tests of downstream compiler phases.
+#[cfg(feature = "cfg-test-support")]
+pub mod cfg_test_support;
