@@ -79,6 +79,146 @@ fn explicit_return_uses_the_function_exit_and_makes_the_brace_unreachable() {
 }
 
 #[test]
+fn a_conditional_without_else_preserves_its_all_false_continuation() {
+    let source = "func choose(condition: Bool) -> Int32 {\n\
+                      if condition { return 1 }\n\
+                      return 2\n\
+                  }\n";
+    let checked = check(source).expect("the final return should complete the all-false path");
+    let choose = function_named(&checked, "choose");
+    let [conditional @ HIRStatement::Conditional(_), returned @ HIRStatement::Return(_)] =
+        choose.body().statements()
+    else {
+        panic!("choose should retain its conditional followed by the final return");
+    };
+
+    assert!(conditional.control_flow_summary().has_normal_continuation());
+    assert_eq!(conditional.control_flow_summary().transfers().len(), 1);
+    assert_single_return_transfer(returned.control_flow_summary(), choose.exit_target());
+    assert_single_return_transfer(choose.body().control_flow_summary(), choose.exit_target());
+}
+
+#[test]
+fn boolean_literal_values_do_not_prune_written_conditional_outcomes() {
+    let checked = check(
+        "func truth() -> Unit { if true { return } }\n\
+         func falsehood() -> Unit { if false { return } }\n",
+    )
+    .expect("both literal conditions should retain structural true and false outcomes");
+
+    for name in ["truth", "falsehood"] {
+        let function = function_named(&checked, name);
+        let [conditional @ HIRStatement::Conditional(_)] = function.body().statements() else {
+            panic!("{name} should retain its source-written conditional");
+        };
+
+        assert!(
+            conditional.control_flow_summary().has_normal_continuation(),
+            "the omitted else contributes a structural all-false path even for `{name}`"
+        );
+        let [transfer] = conditional.control_flow_summary().transfers() else {
+            panic!("{name} should retain the written true-path return outcome");
+        };
+        assert_eq!(transfer.kind(), HIRControlTransferKind::Return);
+        assert_eq!(transfer.target(), function.exit_target());
+        assert!(!conditional
+            .control_flow_summary()
+            .has_untargeted_noncontinuation());
+        assert!(matches!(
+            function.completion(),
+            HIRFunctionCompletion::ImplicitUnitReturn(_)
+        ));
+    }
+}
+
+#[test]
+fn a_final_else_with_only_returning_arms_makes_the_closing_brace_unreachable() {
+    let checked = check(
+        "func choose(condition: Bool) -> Int32 {\n\
+             if condition { return 1 } else { return 2 }\n\
+         }\n",
+    )
+    .expect("both written outcomes should return");
+    let choose = function_named(&checked, "choose");
+    let [conditional @ HIRStatement::Conditional(_)] = choose.body().statements() else {
+        panic!("choose should retain one structured conditional");
+    };
+
+    assert_single_return_transfer(conditional.control_flow_summary(), choose.exit_target());
+    assert!(matches!(
+        choose.completion(),
+        HIRFunctionCompletion::ClosingBraceUnreachable
+    ));
+}
+
+#[test]
+fn an_all_returning_conditional_starts_one_unreachable_suffix() {
+    let source = "func invalid(condition: Bool) -> Int32 {\n\
+                      if condition { return 1 } else { return 2 }\n\
+                      return 3\n\
+                  }\n";
+    let error = check(source).expect_err("the statement after an exhaustive return cannot run");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("the unreachable suffix should own one focused diagnostic");
+    };
+
+    assert_eq!(diagnostic.message(), "statement is unreachable");
+    assert_eq!(
+        diagnostic.primary().message(),
+        "control cannot reach this statement"
+    );
+    let unreachable_return = source.rfind("return 3").unwrap();
+    assert_eq!(
+        diagnostic.primary().span().start().offset(),
+        unreachable_return
+    );
+}
+
+#[test]
+fn else_if_chains_join_returning_and_continuing_written_outcomes() {
+    let checked = check(
+        "func mixed(first: Bool, second: Bool) -> Unit {\n\
+             if first { return }\n\
+             else if second { () }\n\
+             else { return }\n\
+         }\n",
+    )
+    .expect("the continuing else-if arm should reach implicit Unit completion");
+    let mixed = function_named(&checked, "mixed");
+    let [conditional @ HIRStatement::Conditional(_)] = mixed.body().statements() else {
+        panic!("mixed should retain one flattened conditional chain");
+    };
+
+    assert!(conditional.control_flow_summary().has_normal_continuation());
+    assert_eq!(conditional.control_flow_summary().transfers().len(), 1);
+    assert!(matches!(
+        mixed.completion(),
+        HIRFunctionCompletion::ImplicitUnitReturn(_)
+    ));
+}
+
+#[test]
+fn one_sided_return_reports_the_reachable_non_unit_closing_brace() {
+    let source = "func incomplete(condition: Bool) -> Int32 {\n\
+                      if condition { return 1 }\n\
+                  }\n";
+    let error = check(source).expect_err("the all-false path reaches a non-Unit closing brace");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("one reachable closing brace should produce one completion diagnostic");
+    };
+
+    assert_eq!(
+        diagnostic.message(),
+        "function body may reach its closing brace without producing `Int32`"
+    );
+    assert_eq!(
+        diagnostic.primary().message(),
+        "this closing brace is reachable"
+    );
+    assert_source_extent(diagnostic.primary().span(), source.rfind('}').unwrap(), 1);
+}
+
+#[test]
 fn reachable_appended_scrap_definitions_compose_as_one_sequence() {
     let source = "func answer() -> Int32\n\
                   {\n\

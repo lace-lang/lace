@@ -1,19 +1,30 @@
 //! Sequential lexical scope for function-local bindings.
 //!
-//! A Lace function body has one **effective statement sequence**: direct
+//! Every Lace statement block has one **effective statement sequence**: direct
 //! statements and recursively expanded statement-scrap definitions contribute
-//! bindings in the exact order in which the checker visits them.  A single
-//! ordinary symbol table is not enough to model that sequence.  An earlier use
-//! may need to distinguish an actually unknown name from a binding introduced
-//! later, while a failed introduction must remain visible to recovery without
-//! masquerading as valid checked HIR.
+//! bindings in the exact order in which the checker visits them. Nested blocks
+//! add nested sequences owned by the same function. A single ordinary symbol
+//! table is not enough to model those cursors. An earlier use may need to
+//! distinguish an actually unknown name from a binding introduced later, while
+//! a failed introduction must remain visible to recovery without masquerading
+//! as valid checked HIR.
 //!
-//! The local environment therefore keeps two deliberately separate views:
+//! The local environment therefore gives every sequential statement scope two
+//! deliberately separate views:
 //!
 //! - the *future plan* is an owned ordered description whose remaining suffix
 //!   is consumed from the front as checking advances; and
 //! - the *active prefix* contains only durable checked bindings or private
 //!   poisoned recovery entries.
+//!
+//! Scope frames form one function-owned stack. Active lookup walks that stack
+//! from the innermost frame outward, while duplicate detection considers only
+//! the current frame so a nested block can shadow an enclosing local. Future
+//! lookup follows the same lexical order without making any planned binding
+//! active. Entering a sibling arm pushes a fresh frame and leaving it discards
+//! that arm's active bindings; no map is cloned or merged across alternatives.
+//! Stable local identity remains function-wide because one ordinal allocator
+//! sits outside the frames.
 //!
 //! A named statement claims its future-plan entry and reserves stable identity
 //! before checking its initializer.  The claimed entry is passed separately to
@@ -165,28 +176,82 @@ struct PoisonedLocalBinding {
     capabilities: HIRPlaceCapabilities,
 }
 
-/// Mutable lexical cursor for one function's effective statement sequence.
-///
-/// Both collections are function-owned.  Statement-scrap expansion borrows
-/// this same environment, whereas a different function constructs a fresh
-/// instance and can observe neither collection.
+/// The future suffix and active prefix of one sequential statement scope.
 #[derive(Debug)]
-pub(super) struct LocalBindingEnvironment {
-    owner: DeclRef,
-    next_ordinal: usize,
+struct SequentialLocalScope {
     future: VecDeque<FutureLocalBinding>,
     active: Vec<ActiveLocalBinding>,
 }
 
+impl SequentialLocalScope {
+    fn new(future: Vec<FutureLocalBinding>) -> Self {
+        Self {
+            future: future.into(),
+            active: Vec::new(),
+        }
+    }
+}
+
+/// Mutable lexical cursor for all sequential scopes in one function.
+///
+/// Statement-scrap expansion borrows the current frame because it contributes
+/// to the surrounding effective sequence. A nested source block instead pushes
+/// one frame while retaining enclosing active prefixes and the function-wide
+/// ordinal allocator. A different function constructs a fresh environment and
+/// can observe neither the frames nor identities owned here.
+#[derive(Debug)]
+pub(super) struct LocalBindingEnvironment {
+    owner: DeclRef,
+    next_ordinal: usize,
+    scopes: Vec<SequentialLocalScope>,
+}
+
 impl LocalBindingEnvironment {
-    /// Begins checking one function with its precomputed introduction order.
+    /// Begins checking one function with its root scope's introduction order.
     pub(super) fn new(owner: DeclRef, future: Vec<FutureLocalBinding>) -> Self {
         Self {
             owner,
             next_ordinal: 0,
-            future: future.into(),
-            active: Vec::new(),
+            scopes: vec![SequentialLocalScope::new(future)],
         }
+    }
+
+    /// Enters one nested sequential scope with its independent future plan.
+    ///
+    /// Enclosing active prefixes remain visible through lexical lookup, but the
+    /// new frame owns duplicate detection, future consumption, and every local
+    /// published while it is current. Callers must pair this operation with
+    /// [`Self::leave_scope`] even when nested checking reports diagnostics.
+    pub(super) fn enter_scope(&mut self, future: Vec<FutureLocalBinding>) {
+        self.scopes.push(SequentialLocalScope::new(future));
+    }
+
+    /// Leaves the current nested scope after its complete sequence was visited.
+    ///
+    /// The root frame belongs to the function and cannot be removed here. An
+    /// unconsumed future entry means syntax planning and semantic traversal
+    /// disagreed, so leaving such a frame is an internal compiler error.
+    pub(super) fn leave_scope(&mut self) {
+        assert!(
+            self.scopes.len() > 1,
+            "function-local scope traversal cannot leave its root frame"
+        );
+        self.assert_current_future_plan_consumed();
+        self.scopes.pop();
+    }
+
+    /// Returns the lexical frame receiving the current statement's effects.
+    fn current_scope(&self) -> &SequentialLocalScope {
+        self.scopes
+            .last()
+            .expect("a function-local environment always retains its root scope")
+    }
+
+    /// Mutably returns the frame receiving the current statement's effects.
+    fn current_scope_mut(&mut self) -> &mut SequentialLocalScope {
+        self.scopes
+            .last_mut()
+            .expect("a function-local environment always retains its root scope")
     }
 
     /// Reaches and reserves the next named introduction in semantic order.
@@ -200,17 +265,18 @@ impl LocalBindingEnvironment {
         name_span: Span,
     ) -> LocalBindingIntroduction {
         let name = name.into();
-        let future = self
+        let scope = self.current_scope_mut();
+        let future = scope
             .future
             .pop_front()
-            .expect("every reached named local must have a future-plan entry");
+            .expect("every reached named local must have a current-scope future-plan entry");
         assert_eq!(
             (future.name(), future.name_span()),
             (name.as_str(), name_span),
             "future-plan order must match the checked effective statement sequence"
         );
 
-        let duplicate_name_span = self
+        let duplicate_name_span = scope
             .active
             .iter()
             .rev()
@@ -245,7 +311,9 @@ impl LocalBindingEnvironment {
             introduction.reserved.id,
             "checked HIR must retain the identity reserved for its introduction"
         );
-        self.active.push(ActiveLocalBinding::Checked(binding));
+        self.current_scope_mut()
+            .active
+            .push(ActiveLocalBinding::Checked(binding));
     }
 
     /// Publishes durable recovery meaning after a unique failed introduction.
@@ -259,7 +327,8 @@ impl LocalBindingEnvironment {
             "a duplicate introduction cannot publish recovery meaning"
         );
         let reserved = &introduction.reserved;
-        self.active
+        self.current_scope_mut()
+            .active
             .push(ActiveLocalBinding::Poisoned(PoisonedLocalBinding {
                 id: reserved.id,
                 name: reserved.name.clone(),
@@ -275,11 +344,13 @@ impl LocalBindingEnvironment {
         name: &str,
         use_span: Span,
     ) -> Option<ActiveLocalResolution> {
-        let binding = self
-            .active
-            .iter()
-            .rev()
-            .find(|binding| binding.name() == name)?;
+        let binding = self.scopes.iter().rev().find_map(|scope| {
+            scope
+                .active
+                .iter()
+                .rev()
+                .find(|binding| binding.name() == name)
+        })?;
         Some(match binding {
             ActiveLocalBinding::Checked(binding) => ActiveLocalResolution::Place(HIRPlace::Local(
                 HIRLocalPlace::at_use(binding, use_span),
@@ -301,11 +372,13 @@ impl LocalBindingEnvironment {
 
     /// Finds an active local that shadows declaration-backed type lookup.
     pub(super) fn find_active_type_shadow(&self, name: &str) -> Option<ActiveLocalTypeShadow> {
-        let binding = self
-            .active
-            .iter()
-            .rev()
-            .find(|binding| binding.name() == name)?;
+        let binding = self.scopes.iter().rev().find_map(|scope| {
+            scope
+                .active
+                .iter()
+                .rev()
+                .find(|binding| binding.name() == name)
+        })?;
         let stored_type = match binding {
             ActiveLocalBinding::Checked(binding) => binding.stored_type(),
             ActiveLocalBinding::Poisoned(binding) => binding.stored_type,
@@ -319,9 +392,10 @@ impl LocalBindingEnvironment {
 
     /// Finds the nearest not-yet-visible introduction with this spelling.
     ///
-    /// A claimed current introduction precedes the still-owned suffix.  It is
-    /// supplied separately because removing it from the queue is what keeps
-    /// subsequent statement alignment exact.
+    /// A claimed current introduction precedes every still-owned suffix and is
+    /// supplied separately because claiming it removed it from the current
+    /// frame. Remaining plans are searched from inner to outer scope, matching
+    /// the order in which moving a later binding earlier could cover the use.
     pub(super) fn find_future<'scope>(
         &'scope self,
         name: &str,
@@ -329,14 +403,29 @@ impl LocalBindingEnvironment {
     ) -> Option<&'scope FutureLocalBinding> {
         current
             .filter(|binding| binding.name() == name)
-            .or_else(|| self.future.iter().find(|binding| binding.name() == name))
+            .or_else(|| {
+                self.scopes
+                    .iter()
+                    .rev()
+                    .find_map(|scope| scope.future.iter().find(|binding| binding.name() == name))
+            })
     }
 
-    /// Verifies that checking visited every precomputed named introduction.
-    pub(super) fn assert_future_plan_consumed(&self) {
+    /// Verifies that checking consumed the current scope's complete future plan.
+    fn assert_current_future_plan_consumed(&self) {
         assert!(
-            self.future.is_empty(),
-            "semantic traversal must consume the complete future-local plan"
+            self.current_scope().future.is_empty(),
+            "semantic traversal must consume the current scope's complete future-local plan"
         );
+    }
+
+    /// Verifies that function checking closed every nested scope and consumed its root plan.
+    pub(super) fn assert_function_scope_complete(&self) {
+        assert_eq!(
+            self.scopes.len(),
+            1,
+            "function checking must leave exactly its root local scope"
+        );
+        self.assert_current_future_plan_consumed();
     }
 }

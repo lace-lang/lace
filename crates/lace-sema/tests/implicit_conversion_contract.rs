@@ -73,6 +73,36 @@ fn the_standard_widening_edge_applies_to_a_direct_call_argument() {
 }
 
 #[test]
+fn a_conditional_retains_the_user_defined_conversion_selected_for_its_condition() {
+    let checked = Fixture::new(
+        "implement ImplicitlyConvertibleTo<Bool> for Int32 {\n\
+             func convert_implicitly(this) -> Bool { return true }\n\
+         }\n\
+         func test(value: Int32) -> Unit { if value {} }\n",
+    )
+    .check()
+    .expect("an ordinary visible Int32-to-Bool conversion should adapt a condition");
+    let test = user_function_named(&checked, "test");
+    let [HIRStatement::Conditional(conditional)] = test.body().statements() else {
+        panic!("test should retain its one checked conditional statement");
+    };
+    let [arm] = conditional.arms() else {
+        panic!("a direct if should retain one condition-bearing arm");
+    };
+    let HIRExpression::Coercion(coercion) = arm.condition() else {
+        panic!("the checked condition should retain explicit conversion HIR");
+    };
+    let TypeConvertibilityWitness::UserDefined(witness) = coercion.witness() else {
+        panic!("the visible Int32-to-Bool edge should remain explicit evidence");
+    };
+
+    assert_eq!(witness.source_type(), checked.types().int32());
+    assert_eq!(witness.destination_type(), checked.types().bool_type());
+    assert_eq!(coercion.operand().checked_type(), checked.types().int32());
+    assert_eq!(coercion.checked_type(), checked.types().bool_type());
+}
+
+#[test]
 fn an_ascription_uses_the_same_standard_widening_evidence() {
     let source = "func ascribe(value: Int32) -> Int { return value as Int }\n";
     let checked = Fixture::new(source)

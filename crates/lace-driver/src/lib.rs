@@ -1717,29 +1717,67 @@ fn collect_scrap_references_in_statements(
     parsed_input: &mut ParsedInputScrapReferences,
 ) -> Result<(), CompileError> {
     for statement in statements {
-        let StatementSyntax::ScrapReference(reference) = statement else {
-            continue;
-        };
-        let parsed_reference = parse_statement_scrap_reference(
-            source_manager,
-            lexed_code_blocks,
-            resolved_scrap_graph,
-            local_code_block_index,
-            reference,
-        )?;
-        let nested_statement_bodies = parsed_reference.definition_bodies().to_vec();
+        match statement {
+            StatementSyntax::Expression(_)
+            | StatementSyntax::Binding(_)
+            | StatementSyntax::Return(_) => {}
+            StatementSyntax::If(conditional) => {
+                // Conditional arms are nested statement containers, but their
+                // scrap references still belong to the code block containing
+                // the conditional. Walk every written outcome in source order
+                // so the flattened reference inventory remains depth-first.
+                collect_scrap_references_in_statements(
+                    source_manager,
+                    lexed_code_blocks,
+                    resolved_scrap_graph,
+                    local_code_block_index,
+                    conditional.then_block().statements(),
+                    parsed_input,
+                )?;
+                for else_if in conditional.else_if_clauses() {
+                    collect_scrap_references_in_statements(
+                        source_manager,
+                        lexed_code_blocks,
+                        resolved_scrap_graph,
+                        local_code_block_index,
+                        else_if.body().statements(),
+                        parsed_input,
+                    )?;
+                }
+                if let Some(final_else) = conditional.else_clause() {
+                    collect_scrap_references_in_statements(
+                        source_manager,
+                        lexed_code_blocks,
+                        resolved_scrap_graph,
+                        local_code_block_index,
+                        final_else.body().statements(),
+                        parsed_input,
+                    )?;
+                }
+            }
+            StatementSyntax::ScrapReference(reference) => {
+                let parsed_reference = parse_statement_scrap_reference(
+                    source_manager,
+                    lexed_code_blocks,
+                    resolved_scrap_graph,
+                    local_code_block_index,
+                    reference,
+                )?;
+                let nested_statement_bodies = parsed_reference.definition_bodies().to_vec();
 
-        parsed_input.statements.push(parsed_reference);
+                parsed_input.statements.push(parsed_reference);
 
-        for definition in nested_statement_bodies {
-            collect_scrap_references_in_statements(
-                source_manager,
-                lexed_code_blocks,
-                resolved_scrap_graph,
-                definition.code_block_index(),
-                definition.body().statements(),
-                parsed_input,
-            )?;
+                for definition in nested_statement_bodies {
+                    collect_scrap_references_in_statements(
+                        source_manager,
+                        lexed_code_blocks,
+                        resolved_scrap_graph,
+                        definition.code_block_index(),
+                        definition.body().statements(),
+                        parsed_input,
+                    )?;
+                }
+            }
         }
     }
 
@@ -3813,6 +3851,175 @@ mod tests {
             inner_definition.body().statements()[0],
             StatementSyntax::Return(_)
         ));
+    }
+
+    #[test]
+    fn compile_hir_finds_nested_scraps_in_conditional_arms_without_losing_document_identity() {
+        let path = temporary_path(".lace.md");
+        fs::write(
+            &path,
+            concat!(
+                "# Conditional scraps\n\n",
+                "~~~lace\n",
+                "func choose(outer: Bool, inner: Bool) -> Int32 {\n",
+                "    if outer {\n",
+                "        <<outer branch>>\n",
+                "    } else {\n",
+                "        return 0\n",
+                "    }\n",
+                "}\n",
+                "~~~\n\n",
+                "~~~lace\n",
+                "<<outer branch>>=\n",
+                "if inner {\n",
+                "    <<nested branch>>\n",
+                "} else {\n",
+                "    return 1\n",
+                "}\n",
+                "~~~\n\n",
+                "~~~lace\n",
+                "<<nested branch>>=\n",
+                "return 2\n",
+                "~~~\n",
+            ),
+        )
+        .unwrap();
+
+        let compiled = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap();
+
+        fs::remove_file(&path).unwrap();
+
+        let source = compiled
+            .source_manager()
+            .source(compiled.inputs()[0].source_id())
+            .expect("the compiled Markdown input should retain its source");
+        let code_blocks = compiled.lexed_code_blocks();
+        let [module_block, outer_definition_block, nested_definition_block] = code_blocks else {
+            panic!("the fixture should retain its three Lace code blocks");
+        };
+        let references = compiled.parsed_statement_scrap_references()[0].references();
+        let [outer_reference, nested_reference] = references else {
+            panic!("conditional-arm traversal should find both scraps in depth-first order");
+        };
+
+        assert_eq!(outer_reference.reference_code_block_index(), 0);
+        assert_eq!(
+            outer_reference.reference().reference().raw_name(),
+            "outer branch"
+        );
+        assert_eq!(
+            outer_reference.reference().reference().span(),
+            span_for_text(source, "<<outer branch>>")
+        );
+        assert_eq!(
+            outer_reference.reference().span().source_id(),
+            module_block.source_id()
+        );
+
+        let [outer_definition] = outer_reference.definition_bodies() else {
+            panic!("outer branch should resolve to one definition");
+        };
+        assert_eq!(outer_definition.code_block_index(), 1);
+        let [StatementSyntax::If(nested_conditional)] = outer_definition.body().statements() else {
+            panic!("outer branch should retain its nested conditional");
+        };
+        assert_eq!(
+            nested_conditional.span(),
+            span_for_text(
+                source,
+                "if inner {\n    <<nested branch>>\n} else {\n    return 1\n}",
+            )
+        );
+        assert_eq!(
+            nested_conditional.span().source_id(),
+            outer_definition_block.source_id()
+        );
+        let [StatementSyntax::ScrapReference(nested_syntax)] =
+            nested_conditional.then_block().statements()
+        else {
+            panic!("the nested conditional's true arm should retain its scrap reference");
+        };
+
+        assert_eq!(nested_reference.reference_code_block_index(), 1);
+        assert_eq!(
+            nested_reference.reference().reference().raw_name(),
+            "nested branch"
+        );
+        assert_eq!(
+            nested_reference.reference().reference().span(),
+            nested_syntax.reference().span()
+        );
+        assert_eq!(
+            nested_reference.reference().span().source_id(),
+            outer_definition_block.source_id()
+        );
+
+        let [nested_definition] = nested_reference.definition_bodies() else {
+            panic!("nested branch should resolve to one definition");
+        };
+        assert_eq!(nested_definition.code_block_index(), 2);
+        let [StatementSyntax::Return(returned)] = nested_definition.body().statements() else {
+            panic!("nested branch should retain its return statement");
+        };
+        assert_eq!(returned.span(), span_for_text(source, "return 2"));
+        assert_eq!(
+            returned.span().source_id(),
+            nested_definition_block.source_id()
+        );
+
+        let [checked_program] = compiled.checked_programs() else {
+            panic!("the Markdown input should produce one checked semantic program");
+        };
+        let mut functions = direct_hir_functions(&checked_program.modules()[0]);
+        let choose = functions
+            .next()
+            .expect("the checked module should retain choose");
+        assert!(
+            functions.next().is_none(),
+            "the checked module should retain only choose"
+        );
+        let [HIRStatement::Conditional(checked_outer)] = choose.body().statements() else {
+            panic!("choose should retain its outer conditional as checked HIR");
+        };
+        let [checked_outer_arm] = checked_outer.arms() else {
+            panic!("the outer conditional should retain one condition-bearing arm");
+        };
+        let [HIRStatement::ScrapReference(checked_outer_reference)] =
+            checked_outer_arm.body().statements()
+        else {
+            panic!("the outer true arm should retain its checked scrap wrapper");
+        };
+        let [checked_outer_definition] = checked_outer_reference.definition_bodies() else {
+            panic!("the checked outer wrapper should retain one definition body");
+        };
+        let [HIRStatement::Conditional(checked_nested)] = checked_outer_definition.statements()
+        else {
+            panic!("the checked outer definition should retain its nested conditional");
+        };
+        assert_eq!(checked_nested.span(), nested_conditional.span());
+        assert_eq!(
+            checked_nested.span().source_id(),
+            outer_definition_block.source_id()
+        );
+        let [checked_nested_arm] = checked_nested.arms() else {
+            panic!("the nested conditional should retain one condition-bearing arm");
+        };
+        let [HIRStatement::ScrapReference(checked_nested_reference)] =
+            checked_nested_arm.body().statements()
+        else {
+            panic!("the nested true arm should retain its checked scrap wrapper");
+        };
+        let [checked_nested_definition] = checked_nested_reference.definition_bodies() else {
+            panic!("the checked nested wrapper should retain one definition body");
+        };
+        let [HIRStatement::Return(checked_return)] = checked_nested_definition.statements() else {
+            panic!("the checked nested definition should retain its return");
+        };
+        assert_eq!(checked_return.span(), returned.span());
+        assert_eq!(
+            checked_return.span().source_id(),
+            nested_definition_block.source_id()
+        );
     }
 
     #[test]

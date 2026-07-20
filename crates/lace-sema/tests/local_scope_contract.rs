@@ -33,6 +33,107 @@ fn a_body_local_may_shadow_its_parameter_without_changing_its_initializer() {
 }
 
 #[test]
+fn nested_conditional_arms_see_outer_prefixes_and_may_shadow_them() {
+    let source = "func choose(outer: Bool, inner: Bool, value: Int32) -> Int32 {\n\
+                      let selected = value\n\
+                      if outer {\n\
+                          let selected = selected\n\
+                          if inner {\n\
+                              let selected = selected\n\
+                              return selected\n\
+                          } else {\n\
+                              return selected\n\
+                          }\n\
+                      } else {\n\
+                          return selected\n\
+                      }\n\
+                  }\n";
+
+    check_module(&parse_module(source)).expect(
+        "each nested arm should inherit the active outer prefix and add its own shadowing scope",
+    );
+}
+
+#[test]
+fn duplicates_remain_confined_to_one_nested_arm_scope() {
+    let source = "func invalid(outer: Bool, inner: Bool) -> Unit {\n\
+                      if outer {\n\
+                          if inner {\n\
+                              let repeated = 1\n\
+                              let repeated = 2\n\
+                          }\n\
+                      }\n\
+                  }\n";
+    let error = check_module(&parse_module(source))
+        .expect_err("one arm scope cannot introduce the same local twice");
+
+    assert_one_duplicate_diagnostic(
+        &error,
+        source.find("repeated = 1").unwrap(),
+        source.find("repeated = 2").unwrap(),
+        "repeated",
+    );
+}
+
+#[test]
+fn use_before_binding_lookahead_stays_inside_the_current_arm() {
+    let source = "func invalid(outer: Bool, inner: Bool) -> Unit {\n\
+                      if outer {\n\
+                          if inner {\n\
+                              let _ = later\n\
+                              let later = 1\n\
+                          }\n\
+                      }\n\
+                  }\n";
+    let error = check_module(&parse_module(source))
+        .expect_err("a later binding in the same nested arm is not yet active");
+
+    assert_one_use_before_binding_diagnostic(
+        &error,
+        source.find("later\n").unwrap(),
+        source.find("later = 1").unwrap(),
+        "later",
+    );
+}
+
+#[test]
+fn arm_bindings_escape_to_neither_siblings_nor_the_continuation() {
+    let source = "func invalid(condition: Bool) -> Unit {\n\
+                      if condition {\n\
+                          let true_only = 1\n\
+                      } else {\n\
+                          let _ = true_only\n\
+                          let false_only = 2\n\
+                      }\n\
+                      let _ = true_only\n\
+                      let _ = false_only\n\
+                  }\n";
+    let error = check_module(&parse_module(source))
+        .expect_err("branch-local names must not leak across the alternative join");
+    let messages = error
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| diagnostic.message())
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        messages,
+        [
+            "unknown name `true_only`",
+            "unknown name `true_only`",
+            "unknown name `false_only`",
+        ]
+    );
+    for diagnostic in error.diagnostics() {
+        assert_eq!(
+            diagnostic.primary().message(),
+            "name is not bound in this scope"
+        );
+        assert!(diagnostic.secondary_labels().is_empty());
+    }
+}
+
+#[test]
 fn a_direct_duplicate_points_from_the_later_name_to_the_first_binding() {
     let source = "func invalid(input: Int32) -> Int32 {\n\
                       let value = input\n\

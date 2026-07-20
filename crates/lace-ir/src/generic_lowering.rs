@@ -59,15 +59,11 @@ use crate::*;
 
 /// Preserves a complete checked program without choosing concrete instances.
 ///
-/// Translation is total for the current checked-HIR vocabulary. The result
-/// type remains the stable boundary for future checked constructs that generic
-/// LIR might be temporarily unable to represent; malformed HIR is an internal
-/// invariant violation rather than a [`LoweringError`].
+/// Translation is atomic for the current generic-LIR vocabulary. A valid
+/// checked construct that still lacks a generic-LIR representation returns a
+/// structured [`LoweringError`] before any partial program becomes observable;
+/// malformed HIR remains an internal invariant violation.
 pub fn lower_checked_program(program: &CheckedProgram) -> Result<GenericLIRProgram, LoweringError> {
-    Ok(lower_checked_program_to_generic_lir(program))
-}
-
-pub(crate) fn lower_checked_program_to_generic_lir(program: &CheckedProgram) -> GenericLIRProgram {
     Lowerer::new(program).lower()
 }
 
@@ -225,17 +221,17 @@ impl<'program> Lowerer<'program> {
         }
     }
 
-    fn lower(mut self) -> GenericLIRProgram {
+    fn lower(mut self) -> Result<GenericLIRProgram, LoweringError> {
         // These phases intentionally alternate graph discovery and population.
         // Structure exposed by a signature can reserve more structure, while a
         // body can reach new executable templates. Publication happens only
         // after both forms of discovery have reached a fixed point.
         self.preindex();
-        self.discover_function_references();
+        self.discover_function_references()?;
         self.populate_structure();
-        self.populate_functions();
+        self.populate_functions()?;
         self.populate_structure();
-        GenericLIRProgram::from_parts(
+        Ok(GenericLIRProgram::from_parts(
             self.owner,
             GenericLIRProgramParts {
                 empty_environment: self.empty,
@@ -254,7 +250,7 @@ impl<'program> Lowerer<'program> {
                 conformance_witnesses: self.witnesses,
                 implementations: complete(self.implementations, "implementation"),
             },
-        )
+        ))
     }
 
     /// Source modules define presentation membership. Hidden and dependency
@@ -918,7 +914,7 @@ impl<'program> Lowerer<'program> {
         }
     }
 
-    fn populate_functions(&mut self) {
+    fn populate_functions(&mut self) -> Result<(), LoweringError> {
         let linkage_stems = self.linkage_stems();
         let mut index = 0;
         while index < self.function_keys.len() {
@@ -935,11 +931,12 @@ impl<'program> Lowerer<'program> {
                         linkage_stems
                             .get(&self.function_keys[index])
                             .expect("every preindexed function receives a linkage stem"),
-                    ),
+                    )?,
                 );
             }
             index += 1;
         }
+        Ok(())
     }
 
     fn lower_function(
@@ -947,7 +944,7 @@ impl<'program> Lowerer<'program> {
         id: GenericLIRFunctionID,
         function: &HIRFunction,
         linkage_stem: &str,
-    ) -> GenericLIRFunction {
+    ) -> Result<GenericLIRFunction, LoweringError> {
         self.ensure_reference(function.declaration());
         let normalization = self.normalization(function.declaration().substitutions());
         let return_type = self.lower_checked_type(function.return_type(), &normalization);
@@ -989,7 +986,7 @@ impl<'program> Lowerer<'program> {
         // records reachable closing-brace completion separately. Lowering them
         // in that order preserves source execution and gives both explicit and
         // implicit returns the same checked-target validation.
-        body.lower_block(function.body(), self);
+        body.lower_block(function.body(), self)?;
         match function.completion() {
             HIRFunctionCompletion::ClosingBraceUnreachable => {}
             HIRFunctionCompletion::ImplicitUnitReturn(completion) => body.lower_return(
@@ -999,7 +996,7 @@ impl<'program> Lowerer<'program> {
                 self,
             ),
         }
-        body.seal_function()
+        Ok(body.seal_function())
     }
 
     fn linkage_stems(&self) -> HashMap<DeclContentID, String> {
@@ -1575,7 +1572,7 @@ impl<'program> Lowerer<'program> {
     /// The work list grows when a body references a prelude or implementation
     /// member, which preserves forward calls and gives linkage naming the whole
     /// reachable template set.
-    fn discover_function_references(&mut self) {
+    fn discover_function_references(&mut self) -> Result<(), LoweringError> {
         let mut index = 0;
         while index < self.function_keys.len() {
             let function = self
@@ -1583,29 +1580,40 @@ impl<'program> Lowerer<'program> {
                 .function_definition(self.function_keys[index])
                 .expect("preindexed function has checked HIR")
                 .clone();
-            self.discover_block(function.body());
+            self.discover_block(function.body())?;
             if let HIRFunctionCompletion::ImplicitUnitReturn(completion) = function.completion() {
                 self.discover_expression(completion.expression());
             }
             index += 1;
         }
+        Ok(())
     }
 
-    fn discover_block(&mut self, block: &HIRBlock) {
+    /// Discovers the executable closure or rejects the first unsupported body shape.
+    ///
+    /// Discovery is a preflight over private builder state. Returning at a
+    /// conditional prevents branch-local dependency traversal from being
+    /// mistaken for support and ensures no partly populated generic-LIR
+    /// program can escape this lowering request.
+    fn discover_block(&mut self, block: &HIRBlock) -> Result<(), LoweringError> {
         for statement in block.statements() {
             match statement {
                 HIRStatement::Expression(statement) => {
                     self.discover_expression(statement.expression())
                 }
                 HIRStatement::Binding(binding) => self.discover_expression(binding.initializer()),
+                HIRStatement::Conditional(conditional) => {
+                    return Err(LoweringError::conditional_statement(conditional.span()));
+                }
                 HIRStatement::Return(returned) => self.discover_expression(returned.expression()),
                 HIRStatement::ScrapReference(scrap) => {
                     for body in scrap.definition_bodies() {
-                        self.discover_block(body);
+                        self.discover_block(body)?;
                     }
                 }
             }
         }
+        Ok(())
     }
 
     fn discover_expression(&mut self, expression: &HIRExpression) {
@@ -1736,13 +1744,29 @@ struct StraightLineFunctionBodyLowerer {
 }
 
 impl StraightLineFunctionBodyLowerer {
-    fn lower_block(&mut self, block: &HIRBlock, lowerer: &mut Lowerer<'_>) {
+    fn lower_block(
+        &mut self,
+        block: &HIRBlock,
+        lowerer: &mut Lowerer<'_>,
+    ) -> Result<(), LoweringError> {
         for statement in block.statements() {
-            self.lower_statement(statement, lowerer);
+            self.lower_statement(statement, lowerer)?;
         }
+        Ok(())
     }
 
-    fn lower_statement(&mut self, statement: &HIRStatement, lowerer: &mut Lowerer<'_>) {
+    /// Lowers one straight-line statement or reports a structured CFG capability gap.
+    ///
+    /// Dependency discovery normally reports a conditional before this phase.
+    /// Retaining the same fallible boundary here makes that ordering defensive,
+    /// not correctness-critical: no caller can turn a future discovery change
+    /// into a panic, a silently skipped branch, or one mutable local map shared
+    /// across alternatives.
+    fn lower_statement(
+        &mut self,
+        statement: &HIRStatement,
+        lowerer: &mut Lowerer<'_>,
+    ) -> Result<(), LoweringError> {
         assert!(
             !self
                 .function_builder
@@ -1755,6 +1779,9 @@ impl StraightLineFunctionBodyLowerer {
                 self.lower_expression(statement.expression(), lowerer);
             }
             HIRStatement::Binding(binding) => self.lower_binding(binding, lowerer),
+            HIRStatement::Conditional(conditional) => {
+                return Err(LoweringError::conditional_statement(conditional.span()));
+            }
             HIRStatement::Return(returned) => self.lower_return(
                 returned.target(),
                 returned.expression(),
@@ -1763,10 +1790,11 @@ impl StraightLineFunctionBodyLowerer {
             ),
             HIRStatement::ScrapReference(scrap) => {
                 for body in scrap.definition_bodies() {
-                    self.lower_block(body, lowerer);
+                    self.lower_block(body, lowerer)?;
                 }
             }
         }
+        Ok(())
     }
 
     /// Evaluates one initializer and publishes its named SSA alias, if any.

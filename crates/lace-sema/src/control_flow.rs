@@ -13,7 +13,10 @@
 //! Sequential composition replaces only the left operand's normal path. Its
 //! already-completed transfers and untargeted exits remain facts, while a left
 //! operand with no normal continuation prevents the right operand from being
-//! evaluated at all.
+//! evaluated at all. Alternative union instead collects every outcome that
+//! any mutually exclusive branch can produce. Conditional composition combines
+//! those operations: evaluate a condition, then replace its normal path with
+//! the union of the reachable alternatives.
 
 use crate::DeclRef;
 
@@ -142,6 +145,50 @@ impl HIRControlFlowSummary {
         self
     }
 
+    /// Adds every outcome obtainable from one mutually exclusive alternative.
+    ///
+    /// Unlike [`Self::then`], this operation does not make either operand
+    /// contingent on the other's normal continuation. Normal and untargeted
+    /// outcomes are unioned, while resolved transfers retain first-discovery
+    /// order and appear at most once.
+    pub(crate) fn union_with_alternative(mut self, alternative: &Self) -> Self {
+        self.has_normal_continuation |= alternative.has_normal_continuation;
+        self.has_untargeted_noncontinuation |= alternative.has_untargeted_noncontinuation;
+        for transfer in &alternative.transfers {
+            if !self.transfers.contains(transfer) {
+                self.transfers.push(*transfer);
+            }
+        }
+        self
+    }
+
+    /// Summarizes `self`, followed by one of the supplied alternatives.
+    ///
+    /// The alternatives must describe an exhaustive structural choice, so an
+    /// empty iterator is an internal error. If `self` cannot continue normally,
+    /// none of them is reachable and its existing outcomes are returned
+    /// unchanged. Otherwise its normal path is replaced by the union of the
+    /// alternatives, while its earlier transfers and untargeted exits remain.
+    pub(crate) fn then_alternatives<'summary>(
+        mut self,
+        alternatives: impl IntoIterator<Item = &'summary Self>,
+    ) -> Self {
+        let mut alternatives = alternatives.into_iter().peekable();
+        assert!(
+            alternatives.peek().is_some(),
+            "conditional flow composition requires at least one alternative"
+        );
+        if !self.has_normal_continuation {
+            return self;
+        }
+
+        self.has_normal_continuation = false;
+        for alternative in alternatives {
+            self = self.union_with_alternative(alternative);
+        }
+        self
+    }
+
     pub(crate) fn then_transfer(
         self,
         kind: HIRControlTransferKind,
@@ -243,5 +290,101 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn alternative_union_accumulates_each_distinct_outcome() {
+        let (first, second) = targets();
+        let first_alternative = HIRControlFlowSummary {
+            has_normal_continuation: false,
+            transfers: vec![HIRControlTransfer {
+                kind: HIRControlTransferKind::Return,
+                target: first,
+            }],
+            has_untargeted_noncontinuation: true,
+        };
+        let second_alternative = HIRControlFlowSummary {
+            has_normal_continuation: true,
+            transfers: vec![
+                HIRControlTransfer {
+                    kind: HIRControlTransferKind::Return,
+                    target: first,
+                },
+                HIRControlTransfer {
+                    kind: HIRControlTransferKind::Return,
+                    target: second,
+                },
+            ],
+            has_untargeted_noncontinuation: false,
+        };
+
+        let union = first_alternative.union_with_alternative(&second_alternative);
+
+        assert!(union.has_normal_continuation());
+        assert!(union.has_untargeted_noncontinuation());
+        assert_eq!(
+            union.transfers(),
+            [
+                HIRControlTransfer {
+                    kind: HIRControlTransferKind::Return,
+                    target: first,
+                },
+                HIRControlTransfer {
+                    kind: HIRControlTransferKind::Return,
+                    target: second,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn continuing_condition_is_followed_by_the_union_of_its_alternatives() {
+        let (condition_target, arm_target) = targets();
+        let condition = HIRControlFlowSummary {
+            has_normal_continuation: true,
+            transfers: vec![HIRControlTransfer {
+                kind: HIRControlTransferKind::Return,
+                target: condition_target,
+            }],
+            has_untargeted_noncontinuation: false,
+        };
+        let returning_arm =
+            HIRControlFlowSummary::transfer(HIRControlTransferKind::Return, arm_target);
+        let continuing_arm = HIRControlFlowSummary::normal();
+
+        let summary = condition.then_alternatives([&returning_arm, &continuing_arm]);
+
+        assert!(summary.has_normal_continuation());
+        assert!(!summary.has_untargeted_noncontinuation());
+        assert_eq!(
+            summary.transfers(),
+            [
+                HIRControlTransfer {
+                    kind: HIRControlTransferKind::Return,
+                    target: condition_target,
+                },
+                HIRControlTransfer {
+                    kind: HIRControlTransferKind::Return,
+                    target: arm_target,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn noncontinuing_condition_ignores_all_alternative_outcomes() {
+        let (condition_target, arm_target) = targets();
+        let condition =
+            HIRControlFlowSummary::transfer(HIRControlTransferKind::Return, condition_target);
+        let arm = HIRControlFlowSummary {
+            has_normal_continuation: true,
+            transfers: vec![HIRControlTransfer {
+                kind: HIRControlTransferKind::Return,
+                target: arm_target,
+            }],
+            has_untargeted_noncontinuation: true,
+        };
+
+        assert_eq!(condition.clone().then_alternatives([&arm]), condition);
     }
 }

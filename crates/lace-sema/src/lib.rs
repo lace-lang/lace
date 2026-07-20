@@ -114,12 +114,13 @@ use lace_syntax::{
     AliasDeclarationSyntax, BindingStatementSyntax, BlockSyntax, CallExpressionSyntax,
     DeclarationSyntax, ExpressionStatementSyntax, ExpressionSyntax, FunctionDeclarationSyntax,
     FunctionRequirementSyntax, FunctionSignatureSyntax, GenericApplicationExpressionSyntax,
-    GenericParameterSyntax, IdentifierExpressionSyntax, ImplementationDeclarationSyntax,
-    InfixOperatorSequenceExpressionSyntax, InterfaceDeclarationSyntax, InterfaceRequirementSyntax,
-    ModuleSyntax, ParsedDeclarationScrapReference, ParsedStatementScrapReference,
-    ReturnStatementSyntax, ScrapReferenceStatementSyntax, ScrapReferenceSyntax,
-    SimpleBindingPatternAtomSyntax, SomeExpressionSyntax, StatementSequenceSyntax, StatementSyntax,
-    WhereClauseSyntax, WhereConstraintSyntax,
+    GenericParameterSyntax, IdentifierExpressionSyntax, IfStatementSyntax,
+    ImplementationDeclarationSyntax, InfixOperatorSequenceExpressionSyntax,
+    InterfaceDeclarationSyntax, InterfaceRequirementSyntax, ModuleSyntax,
+    ParsedDeclarationScrapReference, ParsedStatementScrapReference, ReturnStatementSyntax,
+    ScrapReferenceStatementSyntax, ScrapReferenceSyntax, SimpleBindingPatternAtomSyntax,
+    SomeExpressionSyntax, StatementSequenceSyntax, StatementSyntax, WhereClauseSyntax,
+    WhereConstraintSyntax,
 };
 
 /// Checks one parsed module against the compiler kernel only.
@@ -755,6 +756,8 @@ pub enum HIRStatement {
     Expression(HIRExpressionStatement),
     /// A named or wildcard immutable binding applied after checking its initializer.
     Binding(HIRBindingStatement),
+    /// An ordered statement-position conditional chain with structurally joined flow.
+    Conditional(HIRConditionalStatement),
     /// A return statement checked against the surrounding function result type.
     Return(HIRReturnStatement),
     /// A statement-position scrap reference with checked definition bodies.
@@ -767,6 +770,7 @@ impl HIRStatement {
         match self {
             HIRStatement::Expression(statement) => statement.span(),
             HIRStatement::Binding(statement) => statement.span(),
+            HIRStatement::Conditional(statement) => statement.span(),
             HIRStatement::Return(statement) => statement.span(),
             HIRStatement::ScrapReference(statement) => statement.span(),
         }
@@ -777,6 +781,7 @@ impl HIRStatement {
         match self {
             HIRStatement::Expression(statement) => statement.control_flow_summary(),
             HIRStatement::Binding(statement) => statement.control_flow_summary(),
+            HIRStatement::Conditional(statement) => statement.control_flow_summary(),
             HIRStatement::Return(statement) => statement.control_flow_summary(),
             HIRStatement::ScrapReference(statement) => statement.control_flow_summary(),
         }
@@ -787,6 +792,15 @@ impl HIRStatement {
         match self {
             Self::Expression(statement) => statement.expression.contains_error(),
             Self::Binding(statement) => statement.initializer().contains_error(),
+            Self::Conditional(statement) => {
+                statement.arms.iter().any(|arm| {
+                    arm.condition.contains_error()
+                        || arm.body.statements.iter().any(HIRStatement::contains_error)
+                }) || statement
+                    .else_block
+                    .as_ref()
+                    .is_some_and(|block| block.statements.iter().any(HIRStatement::contains_error))
+            }
             Self::Return(statement) => statement.expression.contains_error(),
             Self::ScrapReference(statement) => statement
                 .definition_bodies
@@ -794,6 +808,69 @@ impl HIRStatement {
                 .flat_map(|body| &body.statements)
                 .any(HIRStatement::contains_error),
         }
+    }
+}
+
+/// HIR for one statement-position `if` / `else if` / `else` chain.
+///
+/// Condition-bearing clauses remain a flat, source-ordered list rather than
+/// becoming synthetic nested conditionals. This shape preserves the source
+/// evaluation order directly: each condition is considered only along the
+/// false path left by every preceding arm. A final unconditional `else` is a
+/// distinct optional block because it has neither a condition nor conversion
+/// evidence of its own.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HIRConditionalStatement {
+    span: Span,
+    arms: Vec<HIRConditionalArm>,
+    else_block: Option<HIRBlock>,
+    control_flow_summary: HIRControlFlowSummary,
+}
+
+impl HIRConditionalStatement {
+    /// Returns the complete source extent of the conditional chain.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the leading `if` arm followed by written `else if` arms.
+    pub fn arms(&self) -> &[HIRConditionalArm] {
+        &self.arms
+    }
+
+    /// Returns the final unconditional `else` block, when one was written.
+    pub fn else_block(&self) -> Option<&HIRBlock> {
+        self.else_block.as_ref()
+    }
+
+    /// Returns all structural outcomes of evaluating this conditional chain.
+    pub fn control_flow_summary(&self) -> &HIRControlFlowSummary {
+        &self.control_flow_summary
+    }
+}
+
+/// One condition-bearing arm of a checked statement conditional.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HIRConditionalArm {
+    span: Span,
+    condition: HIRExpression,
+    body: HIRBlock,
+}
+
+impl HIRConditionalArm {
+    /// Returns the source extent from this arm's introducer through its block.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the condition after explicit coercion to canonical `Bool`.
+    pub fn condition(&self) -> &HIRExpression {
+        &self.condition
+    }
+
+    /// Returns the checked block executed along this condition's true path.
+    pub fn body(&self) -> &HIRBlock {
+        &self.body
     }
 }
 
@@ -1626,6 +1703,14 @@ struct StatementInput<'syntax> {
     syntax: &'syntax StatementSyntax,
 }
 
+/// Source identity and syntax consumed while checking one conditional arm.
+struct ConditionalArmInput<'syntax> {
+    code_block_index: usize,
+    span: Span,
+    condition: &'syntax ExpressionSyntax,
+    body: &'syntax BlockSyntax,
+}
+
 impl SequenceReachability {
     fn reachable_entry() -> Self {
         Self {
@@ -2148,6 +2233,12 @@ enum CheckedStatementDraft {
         expression: CheckedExpressionDraft,
     },
     Binding(CheckedBindingStatementDraft),
+    Conditional {
+        owner: solver::InferenceDraftOwner,
+        span: Span,
+        arms: Vec<CheckedConditionalArmDraft>,
+        else_block: Option<HIRBlock>,
+    },
     Return {
         owner: solver::InferenceDraftOwner,
         span: Span,
@@ -2160,12 +2251,26 @@ enum CheckedStatementDraft {
     },
 }
 
+/// One condition-bearing arm retained until its statement inference root solves.
+///
+/// The nested body contains only durable HIR produced by child statement roots.
+/// Its condition remains a draft because contextual conversion to `Bool`
+/// belongs to the surrounding conditional statement root.
+struct CheckedConditionalArmDraft {
+    span: Span,
+    condition: CheckedExpressionDraft,
+    body: HIRBlock,
+}
+
 impl CheckedStatementDraft {
     /// Returns durable typed recovery for a named binding, when available.
     fn named_binding_recovery_type(&self) -> Option<CheckedTypeTerm> {
         match self {
             Self::Binding(binding) => binding.named_recovery_type(),
-            Self::Expression { .. } | Self::Return { .. } | Self::ScrapReference { .. } => None,
+            Self::Expression { .. }
+            | Self::Conditional { .. }
+            | Self::Return { .. }
+            | Self::ScrapReference { .. } => None,
         }
     }
 
@@ -2190,6 +2295,49 @@ impl CheckedStatementDraft {
                 })
             }
             Self::Binding(binding) => HIRStatement::Binding(binding.zonk(checker, solved)?),
+            Self::Conditional {
+                owner,
+                span,
+                arms,
+                else_block,
+            } => {
+                checker.solver.validate_draft_owner(solved, owner)?;
+                let arms = arms
+                    .into_iter()
+                    .map(|arm| {
+                        Ok(HIRConditionalArm {
+                            span: arm.span,
+                            condition: arm.condition.zonk(checker, solved)?,
+                            body: arm.body,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, solver::SolverError>>()?;
+
+                // Fold the false path from right to left. An omitted `else`
+                // contributes the source-visible all-false continuation; a
+                // written final block contributes its own complete outcomes.
+                let control_flow_summary = arms.iter().rev().fold(
+                    else_block
+                        .as_ref()
+                        .map_or_else(HIRControlFlowSummary::normal, |block| {
+                            block.control_flow_summary().clone()
+                        }),
+                    |remaining_false_path, arm| {
+                        checker
+                            .summarize_expression_control_flow(&arm.condition)
+                            .then_alternatives([
+                                arm.body.control_flow_summary(),
+                                &remaining_false_path,
+                            ])
+                    },
+                );
+                HIRStatement::Conditional(HIRConditionalStatement {
+                    span,
+                    arms,
+                    else_block,
+                    control_flow_summary,
+                })
+            }
             Self::Return {
                 owner,
                 span,
@@ -4960,7 +5108,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         );
         statement_sequence
             .local_bindings
-            .assert_future_plan_consumed();
+            .assert_function_scope_complete();
         assert_eq!(
             &self.active_implicit_conversion_providers[active_conversion_depth..],
             active_conversion_providers,
@@ -5420,9 +5568,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                         );
                     }
                 }
-                // Conditional arms introduce nested statement scopes. Until
-                // later implementation checks those scopes, their binders must not enter
-                // this outer sequence's future-local plan.
+                // Each conditional arm owns a nested sequential-local frame.
+                // Its binders are planned when that frame is entered and must
+                // never enter the enclosing sequence's future suffix.
                 StatementSyntax::If(_)
                 | StatementSyntax::Expression(_)
                 | StatementSyntax::Return(_) => {}
@@ -5702,24 +5850,14 @@ impl<'syntax> SemanticChecker<'syntax> {
                 &sequence.local_bindings,
                 local_introduction,
             ),
-            StatementSyntax::If(statement) => {
-                // Syntax support intentionally precedes semantic control-flow
-                // support. Returning no draft prevents conditional syntax from
-                // masquerading as checked HIR while still reporting a normal
-                // source capability gap at the semantic boundary.
-                self.emit_inference_diagnostic(
-                    statement_root,
-                    Diagnostic::new(
-                        Severity::Error,
-                        "conditional statements are not checked yet",
-                        Label::new(
-                            statement.span(),
-                            "the parser preserves this conditional, but semantic checking is not available yet",
-                        ),
-                    ),
-                );
-                None
-            }
+            StatementSyntax::If(conditional) => self.check_conditional_statement(
+                statement_root,
+                statement.code_block_index,
+                conditional,
+                return_type,
+                environment,
+                sequence,
+            ),
             StatementSyntax::Return(statement) => {
                 let environment = environment.with_local_bindings(&sequence.local_bindings);
                 Some(self.check_return_statement(
@@ -5746,6 +5884,168 @@ impl<'syntax> SemanticChecker<'syntax> {
                     CheckedStatementDraft::ScrapReference { owner, reference }
                 }),
         }
+    }
+
+    /// Checks one source-ordered statement conditional without choosing a CFG.
+    ///
+    /// Every condition belongs to the surrounding statement inference root and
+    /// passes through ordinary contextual conversion to canonical `Bool`.
+    /// Every body instead receives a fresh nested sequential-local frame and a
+    /// fresh reachability cursor while retaining the function-wide local-ID
+    /// allocator. Visiting every arm even after an independent failure keeps
+    /// diagnostics useful without allowing failed partial HIR to escape.
+    fn check_conditional_statement(
+        &mut self,
+        statement_root: &ActiveInferenceRoot,
+        code_block_index: usize,
+        statement: &IfStatementSyntax,
+        return_type: CheckedTypeTerm,
+        environment: &FunctionBodyEnvironment<'_>,
+        sequence: &mut EffectiveStatementSequence,
+    ) -> Option<CheckedStatementDraft> {
+        let owner = self
+            .solver
+            .draft_owner(statement_root)
+            .expect("a conditional draft belongs to its statement root");
+        let mut arms = Vec::with_capacity(1 + statement.else_if_clauses().len());
+        let mut every_nested_block_is_valid = true;
+
+        let leading_span = Span::new(
+            statement.if_token().span().source_id(),
+            statement.if_token().span().start(),
+            statement.then_block().span().end(),
+        )
+        .expect("one conditional arm lies within one source buffer");
+        if let Some(arm) = self.check_conditional_arm(
+            statement_root,
+            ConditionalArmInput {
+                code_block_index,
+                span: leading_span,
+                condition: statement.condition(),
+                body: statement.then_block(),
+            },
+            return_type,
+            environment,
+            sequence,
+        ) {
+            arms.push(arm);
+        } else {
+            every_nested_block_is_valid = false;
+        }
+
+        for clause in statement.else_if_clauses() {
+            if let Some(arm) = self.check_conditional_arm(
+                statement_root,
+                ConditionalArmInput {
+                    code_block_index,
+                    span: clause.span(),
+                    condition: clause.condition(),
+                    body: clause.body(),
+                },
+                return_type,
+                environment,
+                sequence,
+            ) {
+                arms.push(arm);
+            } else {
+                every_nested_block_is_valid = false;
+            }
+        }
+
+        let else_block = if let Some(clause) = statement.else_clause() {
+            let checked = self.check_nested_conditional_block(
+                statement_root,
+                code_block_index,
+                clause.body(),
+                return_type,
+                environment,
+                sequence,
+            );
+            if checked.is_none() {
+                every_nested_block_is_valid = false;
+            }
+            checked
+        } else {
+            None
+        };
+
+        every_nested_block_is_valid.then_some(CheckedStatementDraft::Conditional {
+            owner,
+            span: statement.span(),
+            arms,
+            else_block,
+        })
+    }
+
+    /// Checks one condition-bearing arm under its two distinct ownership scopes.
+    ///
+    /// The condition uses the outer local prefix and remains owned by the
+    /// conditional statement root. The body then checks in a fresh nested
+    /// statement scope. Returning `None` withholds only this arm draft; the
+    /// caller continues through every written sibling for diagnostic recovery.
+    fn check_conditional_arm(
+        &mut self,
+        statement_root: &ActiveInferenceRoot,
+        arm: ConditionalArmInput<'_>,
+        return_type: CheckedTypeTerm,
+        environment: &FunctionBodyEnvironment<'_>,
+        sequence: &mut EffectiveStatementSequence,
+    ) -> Option<CheckedConditionalArmDraft> {
+        let condition_environment = environment.with_local_bindings(&sequence.local_bindings);
+        let condition = self.fully_check_expression(
+            statement_root,
+            arm.condition,
+            self.types.bool_type(),
+            &condition_environment,
+        );
+        let body = self.check_nested_conditional_block(
+            statement_root,
+            arm.code_block_index,
+            arm.body,
+            return_type,
+            environment,
+            sequence,
+        )?;
+
+        Some(CheckedConditionalArmDraft {
+            span: arm.span,
+            condition,
+            body,
+        })
+    }
+
+    /// Checks one conditional body inside an isolated nested statement scope.
+    ///
+    /// Scope teardown is unconditional: even a diagnosed body must consume its
+    /// precomputed future plan, discard every branch-local active binding, and
+    /// restore the enclosing sequence's reachability cursor before a sibling is
+    /// visited.
+    fn check_nested_conditional_block(
+        &mut self,
+        statement_root: &ActiveInferenceRoot,
+        code_block_index: usize,
+        block: &BlockSyntax,
+        return_type: CheckedTypeTerm,
+        environment: &FunctionBodyEnvironment<'_>,
+        sequence: &mut EffectiveStatementSequence,
+    ) -> Option<HIRBlock> {
+        let future_local_bindings = self.future_local_bindings_for_block(code_block_index, block);
+        sequence.local_bindings.enter_scope(future_local_bindings);
+        let outer_reachability = std::mem::replace(
+            &mut sequence.reachability,
+            SequenceReachability::reachable_entry(),
+        );
+        let checked = self.check_block(
+            statement_root,
+            code_block_index,
+            block,
+            return_type,
+            environment,
+            sequence,
+        );
+        sequence.local_bindings.leave_scope();
+        sequence.reachability = outer_reachability;
+        checked
     }
 
     /// Checks an ordinary expression statement without supplying result context.
@@ -7402,9 +7702,29 @@ impl<'program> HIRTreeDumper<'program> {
         match statement {
             HIRStatement::Expression(statement) => self.dump_expression_statement(statement),
             HIRStatement::Binding(statement) => self.dump_binding_statement(statement),
+            HIRStatement::Conditional(statement) => self.dump_conditional_statement(statement),
             HIRStatement::Return(statement) => self.dump_return_statement(statement),
             HIRStatement::ScrapReference(statement) => self.dump_scrap_reference(statement),
         }
+    }
+
+    fn dump_conditional_statement(&mut self, statement: &HIRConditionalStatement) {
+        self.line("conditional statement");
+        self.indented(|dumper| {
+            for arm in statement.arms() {
+                dumper.line("conditional arm");
+                dumper.indented(|dumper| {
+                    dumper.line("condition");
+                    dumper.indented(|dumper| dumper.dump_expression(arm.condition()));
+                    dumper.line("body");
+                    dumper.indented(|dumper| dumper.dump_block(arm.body()));
+                });
+            }
+            if let Some(else_block) = statement.else_block() {
+                dumper.line("else body");
+                dumper.indented(|dumper| dumper.dump_block(else_block));
+            }
+        });
     }
 
     fn dump_expression_statement(&mut self, statement: &HIRExpressionStatement) {
