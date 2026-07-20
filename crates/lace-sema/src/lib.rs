@@ -13,6 +13,7 @@ mod elaboration;
 mod generic_constraints;
 mod identity;
 mod implicit_conversions;
+mod integer_literals;
 mod local_scope;
 mod locals;
 mod operator_association;
@@ -106,6 +107,7 @@ use binding_checking::CheckedBindingStatementDraft;
 use declarations::DeclarationSyntaxDomain;
 use elaboration::{CheckedExpressionDraft, DeferredExpression, PrecheckedExpression};
 use implicit_conversions::{ImplicitConversionGraph, ImplicitConversionSearchSession};
+use integer_literals::{decode_int32_literal_value, Int32LiteralDecodeError};
 use local_scope::{
     ActiveLocalResolution, ActiveLocalTypeShadow, FutureLocalBinding, LocalBindingEnvironment,
     LocalBindingIntroduction,
@@ -1232,10 +1234,19 @@ impl HIRErrorExpression {
 }
 
 /// HIR for a checked integer literal.
+///
+/// Semantic checking retains the source spelling for diagnostics and dumps,
+/// while `value` is the decoded magnitude consumed by lowering. An `Int32`
+/// value is proven representable in that semantic type; an unsealed `Int` value
+/// is proven only to fit the prototype's `i128` HIR/LIR carrier. Keeping both
+/// prevents later compiler layers from reparsing source text or rediscovering
+/// either boundary.
+///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRIntegerLiteralExpression {
     span: Span,
     text: String,
+    value: i128,
     checked_type: CheckedTypeTerm,
 }
 
@@ -1394,6 +1405,16 @@ impl HIRIntegerLiteralExpression {
     /// Returns the literal spelling from source.
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Returns the decoded value accepted for this literal's checked type.
+    ///
+    /// `Int32` values have passed the language-level signed 32-bit bound. The
+    /// representation of `Int` is not yet sealed, so its values have passed
+    /// only the prototype's `i128` HIR/LIR carrier bound.
+    ///
+    pub fn value(&self) -> i128 {
+        self.value
     }
 
     /// Returns the semantic type selected for this literal.
@@ -7380,9 +7401,24 @@ impl<'syntax> SemanticChecker<'syntax> {
     ) -> Option<SpecializationArgument> {
         match expression.unparenthesized() {
             ExpressionSyntax::IntegerLiteral(literal) => {
-                let value = match literal.token().text().parse::<i32>() {
+                let value = match decode_int32_literal_value(literal.token().text()) {
                     Ok(value) => value,
-                    Err(_) => {
+                    Err(Int32LiteralDecodeError::InvalidSpelling) => {
+                        self.emit_inference_diagnostic(
+                            inference_root,
+                            Diagnostic::new(
+                                Severity::Error,
+                                "invalid integer literal spelling",
+                                Label::new(
+                                    literal.span(),
+                                    "this literal does not follow Lace's radix and separator rules",
+                                ),
+                            ),
+                        );
+
+                        return None;
+                    }
+                    Err(Int32LiteralDecodeError::OutsideInt32Range) => {
                         self.emit_inference_diagnostic(
                             inference_root,
                             Diagnostic::new(

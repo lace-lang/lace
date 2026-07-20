@@ -36,6 +36,7 @@ fn unannotated_wildcard_synthesizes_an_int_literal_without_expected_type() {
     };
 
     assert_eq!(literal.text(), "7");
+    assert_eq!(literal.value(), 7);
     assert_eq!(literal.checked_type(), checked.types().int());
 
     let discard_start = text
@@ -61,6 +62,62 @@ fn unannotated_wildcard_synthesizes_an_int_literal_without_expected_type() {
             "        integer 0 : Int32\n",
         )
     );
+}
+
+#[test]
+fn an_unrepresentable_default_int_literal_is_diagnosed_before_lowering() {
+    let literal = "999999999999999999999999999999999999999999";
+    let text = format!(
+        "func main() -> Int32 {{\n\
+                    let _ = {literal}\n\
+                    return 0\n\
+                }}\n"
+    );
+    let error = check_module(&parse_module(&text))
+        .expect_err("the compiler must reject a literal larger than its HIR value representation");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("one oversized default literal should produce one diagnostic");
+    };
+    let literal_start = text
+        .find(literal)
+        .expect("the fixture should contain the oversized literal");
+
+    assert_eq!(
+        diagnostic.message(),
+        "integer literal exceeds the prototype representation range"
+    );
+    assert_eq!(
+        diagnostic.primary().message(),
+        "this default `Int` literal is too large for the compiler"
+    );
+    assert_eq!(diagnostic.primary().span().start().offset(), literal_start);
+    assert_eq!(diagnostic.primary().span().len(), literal.len());
+}
+
+#[test]
+fn a_malformed_digit_separator_is_not_misdiagnosed_as_numeric_overflow() {
+    for literal in ["1__0", "999999999999999999999999999999999999999999__0"] {
+        let text = format!("func main() -> Int32 {{\n    let _ = {literal}\n    return 0\n}}\n");
+        let error = check_module(&parse_module(&text))
+            .expect_err("a malformed literal spelling must not enter checked HIR");
+        let [diagnostic] = error.diagnostics() else {
+            panic!("one malformed literal should produce one diagnostic");
+        };
+        let literal_start = text
+            .find(literal)
+            .expect("the fixture should contain its malformed literal");
+
+        assert_eq!(diagnostic.message(), "invalid integer literal spelling");
+        assert_eq!(
+            diagnostic.primary().message(),
+            "this literal does not follow Lace's radix and separator rules"
+        );
+        assert_span_offsets(
+            diagnostic.primary().span(),
+            literal_start,
+            literal_start + literal.len(),
+        );
+    }
 }
 
 #[test]

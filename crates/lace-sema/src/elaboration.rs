@@ -35,6 +35,10 @@ use super::{
         DirectImplicitConversionResolution, KnownImplicitConversionPath,
         PreparedDirectImplicitConversion,
     },
+    integer_literals::{
+        decode_int32_literal_value, decode_integer_literal_magnitude, Int32LiteralDecodeError,
+        IntegerLiteralMagnitudeError,
+    },
     operator_association::{associate_infix_operator_sequence, AssociatedInfixExpression},
     overload::{
         DeferredCall, DeferredOverloadSet, InfixOperatorCallSource, OperatorCallEnvironment,
@@ -994,11 +998,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             (
                 PrecheckedExpression::Deferred(DeferredExpression::Integer { span, text }),
                 PreparedCoercion::IntegerLiteral(checked_type),
-            ) => HIRExpression::IntegerLiteral(HIRIntegerLiteralExpression {
-                span,
-                text,
-                checked_type,
-            }),
+            ) => self.materialize_integer_literal(inference_root, span, text, checked_type),
             _ => unreachable!("a prepared coercion is applied to the expression that produced it"),
         };
         CheckedExpressionDraft::durable(owner, expression)
@@ -1279,11 +1279,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             PrecheckedExpression::Deferred(DeferredExpression::Integer { span, text }) => {
                 CheckedExpressionDraft::durable(
                     owner,
-                    HIRExpression::IntegerLiteral(HIRIntegerLiteralExpression {
-                        span,
-                        text,
-                        checked_type: self.types.int(),
-                    }),
+                    self.materialize_integer_literal(inference_root, span, text, self.types.int()),
                 )
             }
             PrecheckedExpression::Deferred(DeferredExpression::String { span, .. }) => {
@@ -1328,6 +1324,73 @@ impl<'syntax> SemanticChecker<'syntax> {
                 CheckedExpressionDraft::durable(owner, call)
             }
         }
+    }
+
+    /// Decodes and validates one source magnitude before publishing checked HIR.
+    ///
+    /// The caller must select the built-in `Int` or `Int32` type. Generic LIR
+    /// stores integer constants as `i128`, so even the currently unsealed
+    /// default `Int` must fit that prototype carrier. `Int32` has the additional
+    /// language-level signed 32-bit bound. A failure emits exactly one diagnostic
+    /// into the active inference root and returns a typed error expression so
+    /// neither this statement nor downstream lowering produces a cascade.
+    ///
+    fn materialize_integer_literal(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        span: Span,
+        text: String,
+        checked_type: CheckedTypeTerm,
+    ) -> HIRExpression {
+        let is_int32 = self.types.is_builtin(checked_type, BuiltinType::Int32);
+        assert!(
+            is_int32 || self.types.is_builtin(checked_type, BuiltinType::Int),
+            "contextual integer materialization receives a built-in integer type",
+        );
+
+        let value = if is_int32 {
+            match decode_int32_literal_value(&text) {
+                Ok(value) => Ok(i128::from(value)),
+                Err(Int32LiteralDecodeError::InvalidSpelling) => Err((
+                    "invalid integer literal spelling",
+                    "this literal does not follow Lace's radix and separator rules",
+                )),
+                Err(Int32LiteralDecodeError::OutsideInt32Range) => Err((
+                    "integer literal is outside the `Int32` range",
+                    "this literal cannot be represented as `Int32`",
+                )),
+            }
+        } else {
+            match decode_integer_literal_magnitude(&text) {
+                Ok(value) => Ok(value),
+                Err(IntegerLiteralMagnitudeError::InvalidSpelling) => Err((
+                    "invalid integer literal spelling",
+                    "this literal does not follow Lace's radix and separator rules",
+                )),
+                Err(IntegerLiteralMagnitudeError::ExceedsPrototypeCarrier) => Err((
+                    "integer literal exceeds the prototype representation range",
+                    "this default `Int` literal is too large for the compiler",
+                )),
+            }
+        };
+        let value = match value {
+            Ok(value) => value,
+            Err((message, label)) => {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(Severity::Error, message, Label::new(span, label)),
+                );
+
+                return HIRExpression::Error(HIRErrorExpression::new(span, checked_type));
+            }
+        };
+
+        HIRExpression::IntegerLiteral(HIRIntegerLiteralExpression {
+            span,
+            text,
+            value,
+            checked_type,
+        })
     }
 }
 
@@ -1439,6 +1502,7 @@ mod tests {
         let checked = HIRExpression::IntegerLiteral(HIRIntegerLiteralExpression {
             span: test_span("7"),
             text: "7".to_owned(),
+            value: 7,
             checked_type: checker.types.int(),
         });
 
@@ -1541,6 +1605,7 @@ mod tests {
         let mismatched_operand = HIRExpression::IntegerLiteral(HIRIntegerLiteralExpression {
             span: test_span("7"),
             text: "7".to_owned(),
+            value: 7,
             checked_type: checker.types.int(),
         });
 

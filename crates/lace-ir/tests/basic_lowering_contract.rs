@@ -49,6 +49,31 @@ fn lowers_a_constant_return_and_dumps_the_public_tree() {
 }
 
 #[test]
+fn lowers_normative_integer_spellings_from_their_decoded_hir_values() {
+    for (spelling, expected) in [
+        ("1_000_000", 1_000_000),
+        ("0x7FFF_FFFF", i128::from(i32::MAX)),
+        ("0b1010_0101", 165),
+    ] {
+        let program = lower(&format!(
+            "func decoded() -> Int32 {{ return {spelling} }}\n"
+        ));
+        let function = only_function(&program);
+        let [block] = function.blocks() else {
+            panic!("{spelling} should lower to one entry block");
+        };
+        let [instruction] = block.instructions() else {
+            panic!("{spelling} should lower to one integer constant");
+        };
+        let GenericLIRInstructionKind::IntegerConstant(value) = instruction.kind() else {
+            panic!("{spelling} should retain its decoded integer value");
+        };
+
+        assert_eq!(*value, expected);
+    }
+}
+
+#[test]
 fn parameter_references_reuse_their_signature_value() {
     let program = lower(
         "func identity(value: Int32) -> Int32\n\

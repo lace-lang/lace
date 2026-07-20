@@ -48,6 +48,31 @@ fn ordinary_source_addition_and_its_literal_result_share_one_specialization() {
 }
 
 #[test]
+fn compile_time_integer_arguments_share_the_normative_spelling_decoder() {
+    for (spelling, expected) in [("1_000", 1_000), ("0x7F_FF", 32_767), ("0b1010_0101", 165)] {
+        let checked = check(&format!(
+            "func value<N: Int32>() -> Int32 {{ return N }}\n\
+             func selected() -> Int32 {{ return value<{spelling}>() }}\n"
+        ));
+        let value = generic_named(&checked, "value");
+        let selected = returned_call(function_named(&checked, "selected"));
+        let frame = checked
+            .declarations()
+            .substitution_environment(selected.callee().substitutions())
+            .expect("the selected call should retain its explicit argument frame");
+
+        assert_eq!(frame.generic(), Some(value.declaration()));
+        assert_eq!(
+            frame.arguments(),
+            &[CompileTimeNormalForm::Concrete(
+                checked.types().int32_value(expected)
+            )],
+            "{spelling} should decode before compile-time normalization",
+        );
+    }
+}
+
+#[test]
 fn symbolic_source_addition_records_the_designated_compile_time_intrinsic() {
     let checked = check(
         "func value<N: Int32>() -> Int32 { return N }\n\

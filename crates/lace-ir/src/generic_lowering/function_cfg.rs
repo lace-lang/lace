@@ -551,11 +551,13 @@ impl CheckedFunctionCFGLowerer {
         )
     }
 
-    /// Emits one checked integer literal using its validated source magnitude.
+    /// Emits one checked integer literal using its decoded HIR value.
     ///
-    /// Semantic checking has already established that the spelling is valid for
-    /// its canonical integer type, so parse failure here would violate the HIR
-    /// contract.
+    /// Semantic checking retains source spelling only for presentation. It has
+    /// established the language-level bound for `Int32`, or the prototype
+    /// `i128` carrier bound for the currently unsealed `Int`. Lowering therefore
+    /// performs no source parsing or representability check.
+    ///
     fn lower_integer(
         &mut self,
         literal: &HIRIntegerLiteralExpression,
@@ -565,12 +567,7 @@ impl CheckedFunctionCFGLowerer {
         self.emit_instruction(
             result_type,
             Some(literal.span()),
-            GenericLIRInstructionKind::IntegerConstant(
-                literal
-                    .text()
-                    .parse()
-                    .expect("checked integer literal fits its semantic type"),
-            ),
+            GenericLIRInstructionKind::IntegerConstant(literal.value()),
         )
     }
 

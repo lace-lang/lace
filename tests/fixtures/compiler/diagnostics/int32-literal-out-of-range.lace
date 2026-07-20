@@ -1,0 +1,11 @@
+// RUN: not %{lace} compile %s --emit lir 2>&1 | %{filecheck} %s
+
+// Runtime Int32 literal representability is a semantic source contract. The
+// generic-LIR lowering phase must never discover this error by parsing text.
+func main() -> Int32
+{
+    return 2147483648
+}
+
+// CHECK: error: integer literal is outside the `Int32` range
+// CHECK-NEXT: {{.*}}int32-literal-out-of-range.lace:7:12: this literal cannot be represented as `Int32`

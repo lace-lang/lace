@@ -67,6 +67,7 @@ fn integer_literals_materialize_as_the_expected_int32_in_returns_and_arguments()
         panic!("from_return should retain its materialized integer literal");
     };
     assert_eq!(returned_literal.text(), "7");
+    assert_eq!(returned_literal.value(), 7);
     assert_eq!(returned_literal.checked_type(), checked.types().int32());
 
     let HIRExpression::Call(call) = identity_coercion_operand(returned_expression(from_argument))
@@ -79,7 +80,73 @@ fn integer_literals_materialize_as_the_expected_int32_in_returns_and_arguments()
         panic!("accept should receive one materialized integer literal");
     };
     assert_eq!(argument_literal.text(), "8");
+    assert_eq!(argument_literal.value(), 8);
     assert_eq!(argument_literal.checked_type(), checked.types().int32());
+}
+
+#[test]
+fn integer_literal_materialization_decodes_every_normative_radix_and_separator_form() {
+    for (spelling, expected) in [
+        ("1_000_000", 1_000_000),
+        ("0x7FFF_FFFF", i128::from(i32::MAX)),
+        ("0b1010_0101", 165),
+    ] {
+        let checked = check(&format!(
+            "func decoded() -> Int32 {{ return {spelling} }}\n"
+        ));
+        let HIRExpression::IntegerLiteral(literal) =
+            returned_expression(function_named(&checked, "decoded"))
+        else {
+            panic!("{spelling} should materialize as a checked integer literal");
+        };
+
+        assert_eq!(literal.text(), spelling);
+        assert_eq!(literal.value(), expected);
+        assert_eq!(literal.checked_type(), checked.types().int32());
+    }
+}
+
+#[test]
+fn int32_literal_materialization_checks_representability_before_hir_publication() {
+    let checked = check("func maximum() -> Int32 { return 2147483647 }\n");
+    let HIRExpression::IntegerLiteral(maximum) =
+        returned_expression(function_named(&checked, "maximum"))
+    else {
+        panic!("the maximum Int32 literal should materialize directly");
+    };
+    assert_eq!(maximum.value(), i128::from(i32::MAX));
+
+    for (text, literal) in [
+        (
+            "func invalid() -> Int32 { return 2147483648 }\n",
+            "2147483648",
+        ),
+        (
+            "func invalid() -> Int32 { return accept(999999999999999999999999999999999999999999) }\n\
+             func accept(value: Int32) -> Int32 { return value }\n",
+            "999999999999999999999999999999999999999999",
+        ),
+    ] {
+        let error = check_module(&parse_module(text))
+            .expect_err("an out-of-range Int32 literal must not enter checked HIR");
+        let [diagnostic] = error.diagnostics() else {
+            panic!("one invalid literal should produce one diagnostic");
+        };
+        let literal_start = text
+            .find(literal)
+            .expect("the fixture should contain an integer literal");
+
+        assert_eq!(
+            diagnostic.message(),
+            "integer literal is outside the `Int32` range"
+        );
+        assert_eq!(
+            diagnostic.primary().message(),
+            "this literal cannot be represented as `Int32`"
+        );
+        assert_eq!(diagnostic.primary().span().start().offset(), literal_start);
+        assert_eq!(diagnostic.primary().span().len(), literal.len());
+    }
 }
 
 #[test]
