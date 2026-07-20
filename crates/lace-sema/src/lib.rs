@@ -14,6 +14,7 @@ mod generic_constraints;
 mod identity;
 mod implicit_conversions;
 mod integer_literals;
+mod kernel;
 mod local_scope;
 mod locals;
 mod operator_association;
@@ -55,10 +56,10 @@ pub use declarations::{
     FunctionParameterDeclContent, FunctionRequirementDeclContent,
     FunctionRequirementParameterDeclContent, GenericDeclContent, GenericParameterDeclContent,
     ImplementationDeclContent, ImplementationKind, ImplementationMemberError, IndexedSyntax,
-    IndexedSyntaxKind, KernelIntrinsic, KernelIntrinsicDeclContent, LookupCandidate, NameLookup,
-    NamedDeclName, OverloadSet, ProtocolDeclContent, ReservedInterfaceThisBinding, Scope,
-    SourceSyntaxOrigin, SubstitutionEnvironment, SubstitutionEnvironmentError,
-    SynthesizedDeclOrigin, SynthesizedDeclRole,
+    IndexedSyntaxKind, KernelIntrinsicDeclContent, LookupCandidate, NameLookup, NamedDeclName,
+    OverloadSet, ProtocolDeclContent, ReservedInterfaceThisBinding, Scope, SourceSyntaxOrigin,
+    SubstitutionEnvironment, SubstitutionEnvironmentError, SynthesizedDeclOrigin,
+    SynthesizedDeclRole,
 };
 pub use generic_constraints::{
     ConformanceEvidence, GenericConformanceRequirement, GenericConformanceRequirementRef,
@@ -69,6 +70,7 @@ pub use identity::{
     ProtocolConstructorID, ProtocolPropositionID, ScopeID, SemanticProgramID,
     SubstitutionEnvironmentID, SyntaxID, TypeID,
 };
+pub use kernel::{CheckedKernelIntrinsicSignature, KernelIntrinsic, KernelIntrinsicSignature};
 pub use locals::{
     HIRBindingPattern, HIRBindingStatement, HIRLocalBinding, HIRLocalPlace, HIRPlace,
     HIRPlaceCapabilities, HIRPlaceReadExpression, LocalBindingID,
@@ -4456,9 +4458,10 @@ impl<'syntax> SemanticChecker<'syntax> {
             .content(declaration.content())
             .map(DeclContent::kind)
         {
+            let signature = intrinsic.checked_signature(&self.types);
             return CallableSignature {
-                parameter_types: intrinsic.parameter_types().to_vec(),
-                return_type: intrinsic.return_type(),
+                parameter_types: signature.parameter_types().to_vec(),
+                return_type: signature.return_type(),
                 poisoned: false,
             };
         }

@@ -72,8 +72,9 @@ pub fn dump_monomorphization_plan(
                 PlannedCallable::KernelIntrinsic(intrinsic) => {
                     writeln!(
                         output,
-                        "  call %{} -> kernel::{intrinsic:?}",
-                        call.instruction().index()
+                        "  call %{} -> kernel::{}",
+                        call.instruction().index(),
+                        intrinsic.stable_code()
                     )
                     .expect("writing to a string cannot fail");
                 }
@@ -287,7 +288,7 @@ pub(crate) fn format_witness(
                     format_environment(program, plan, environment)
                 ),
                 CanonicalRequirementImplementationReference::KernelIntrinsic(intrinsic) => {
-                    format!("kernel::{intrinsic:?}")
+                    format!("kernel::{}", intrinsic.stable_code())
                 }
             };
             format!("{requirement_name}{requirement_environment} -> {target}")

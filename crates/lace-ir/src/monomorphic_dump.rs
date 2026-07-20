@@ -10,8 +10,8 @@ use std::fmt::Write;
 
 use crate::{
     MonomorphicLIRBlockID, MonomorphicLIRBranchDestination, MonomorphicLIRCallable,
-    MonomorphicLIRFunctionOrigin, MonomorphicLIRInstructionKind, MonomorphicLIRKernelIntrinsic,
-    MonomorphicLIRProgram, MonomorphicLIRTerminatorKind, MonomorphicLIRType,
+    MonomorphicLIRFunctionOrigin, MonomorphicLIRInstructionKind, MonomorphicLIRProgram,
+    MonomorphicLIRTerminatorKind, MonomorphicLIRType,
 };
 
 /// Renders only facts owned by a sealed monomorphic program.
@@ -192,8 +192,8 @@ fn format_callable(program: &MonomorphicLIRProgram, callable: MonomorphicLIRCall
             .expect("a rendered callable belongs to its monomorphic program")
             .linkage_name()
             .to_owned(),
-        MonomorphicLIRCallable::KernelIntrinsic(MonomorphicLIRKernelIntrinsic::WidenInt32ToInt) => {
-            "kernel::WidenInt32ToInt".to_owned()
+        MonomorphicLIRCallable::KernelIntrinsic(intrinsic) => {
+            format!("kernel::{}", intrinsic.stable_code())
         }
     }
 }

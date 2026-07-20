@@ -133,7 +133,7 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                                 target.linkage_name.clone()
                             }
                             TypeSpecializedCallable::KernelIntrinsic(intrinsic) => {
-                                format!("kernel::{intrinsic:?}")
+                                format!("kernel::{}", intrinsic.stable_code())
                             }
                         };
                         let arguments = arguments

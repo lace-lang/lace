@@ -32,13 +32,16 @@ use crate::type_specialization::{
 };
 use crate::{
     plan_monomorphic_specializations, CanonicalSpecializationTermKind,
-    CanonicalSpecializationValue, GenericLIRBuiltinType, GenericLIRKernelIntrinsic,
-    GenericLIRProgram, MonomorphizationError, PlannedCallable, PlannedFunctionOrigin,
+    CanonicalSpecializationValue, GenericLIRBuiltinType, GenericLIRProgram, MonomorphizationError,
+    PlannedCallable, PlannedFunctionOrigin,
 };
 
+mod kernel_runtime_readiness;
 #[cfg(test)]
 mod sealing_contract;
 mod validation;
+
+use kernel_runtime_readiness::validate_kernel_runtime_readiness;
 
 static NEXT_MONOMORPHIC_PROGRAM_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -392,9 +395,10 @@ pub enum MonomorphicLIRInstructionKind {
     IntegerConstant(i32),
     /// Invokes an exact monomorphic function or representable kernel operation.
     ///
-    /// The current sealed runtime subset has no representable kernel operation,
-    /// so validation accepts only [`MonomorphicLIRCallable::Function`] here.
-    /// Kernel identities remain available to specialization evidence.
+    /// The current inventory has no executable kernel identity, so publication
+    /// rejects its only candidate on runtime readiness. The representation and
+    /// structural validator nevertheless share the generic identity's contract
+    /// for the executable identities introduced by later increments.
     Call {
         /// The exact operation selected by semantic checking and specialization.
         callable: MonomorphicLIRCallable,
@@ -490,6 +494,14 @@ pub fn monomorphize_lir(
 fn seal_monomorphic_lir(
     draft: &TypeSpecializationDraft<'_>,
 ) -> Result<MonomorphicLIRProgram, MonomorphizationError> {
+    // Revalidate the private draft before allocating any published identity.
+    // Kernel signatures can be truthful at generic and specialization layers
+    // while still requiring a runtime type the sealed native subset lacks.
+    // Reject those calls explicitly and atomically at this boundary.
+    //
+    draft.assert_kernel_call_contracts();
+    validate_kernel_runtime_readiness(draft)?;
+
     // Publication changes the owner of every surviving identity. Function IDs
     // are the outermost identity layer, so the complete set must exist before
     // roots, calls, evidence targets, or function bodies can be translated.
@@ -727,7 +739,9 @@ fn seal_specialized_callable(
             MonomorphicLIRCallable::Function(function_ids[target.planned_instance.index()])
         }
         TypeSpecializedCallable::KernelIntrinsic(intrinsic) => {
-            MonomorphicLIRCallable::KernelIntrinsic(seal_kernel(intrinsic))
+            MonomorphicLIRCallable::KernelIntrinsic(
+                MonomorphicLIRKernelIntrinsic::from_generic_lir(intrinsic),
+            )
         }
     }
 }
@@ -915,17 +929,9 @@ fn seal_planned_callable(
         PlannedCallable::Function(function) => {
             MonomorphicLIRCallable::Function(functions[function.index()])
         }
-        PlannedCallable::KernelIntrinsic(intrinsic) => {
-            MonomorphicLIRCallable::KernelIntrinsic(seal_kernel(intrinsic))
-        }
-    }
-}
-
-fn seal_kernel(intrinsic: GenericLIRKernelIntrinsic) -> MonomorphicLIRKernelIntrinsic {
-    match intrinsic {
-        GenericLIRKernelIntrinsic::WidenInt32ToInt => {
-            MonomorphicLIRKernelIntrinsic::WidenInt32ToInt
-        }
+        PlannedCallable::KernelIntrinsic(intrinsic) => MonomorphicLIRCallable::KernelIntrinsic(
+            MonomorphicLIRKernelIntrinsic::from_generic_lir(intrinsic),
+        ),
     }
 }
 

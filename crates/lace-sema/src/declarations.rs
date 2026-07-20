@@ -27,8 +27,9 @@ use lace_syntax::{
 };
 
 use crate::{
-    CheckedTypeTerm, CompileTimeNormalForm, ConformanceEvidence, DeclBindingID, DeclContentID,
-    ScopeID, SemanticProgramID, SubstitutionEnvironmentID, SyntaxID, TypeStore,
+    CheckedKernelIntrinsicSignature, CheckedTypeTerm, CompileTimeNormalForm, ConformanceEvidence,
+    DeclBindingID, DeclContentID, KernelIntrinsic, ScopeID, SemanticProgramID,
+    SubstitutionEnvironmentID, SyntaxID, TypeStore,
 };
 
 /// Source information for an indexed syntax occurrence.
@@ -858,23 +859,15 @@ impl BuiltinTypeDeclContent {
     }
 }
 
-/// Identifies one irreducible runtime operation exposed to embedded prelude source.
-///
-/// Kernel intrinsics are deliberately narrow. The prelude builds ordinary
-/// language abstractions over them rather than asking later compiler phases to
-/// recognize those abstractions by source spelling.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum KernelIntrinsic {
-    /// Widens a fixed-width `Int32` value to the platform-default `Int` type.
-    WidenInt32ToInt,
-}
-
 /// Compiler-known callable content introduced through the declaration graph.
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// The exact intrinsic identity owns the hidden declaration spelling and
+/// signature. Declaration content therefore cannot retain a second, forgeable
+/// copy of either contract.
+///
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct KernelIntrinsicDeclContent {
     intrinsic: KernelIntrinsic,
-    parameter_types: Vec<CheckedTypeTerm>,
-    return_type: CheckedTypeTerm,
 }
 
 impl KernelIntrinsicDeclContent {
@@ -883,14 +876,10 @@ impl KernelIntrinsicDeclContent {
         self.intrinsic
     }
 
-    /// Returns the exact positional parameter types accepted by the operation.
-    pub fn parameter_types(&self) -> &[CheckedTypeTerm] {
-        &self.parameter_types
-    }
-
-    /// Returns the exact result type produced by the operation.
-    pub fn return_type(&self) -> CheckedTypeTerm {
-        self.return_type
+    /// Instantiates the identity-owned signature under one semantic-program owner.
+    ///
+    pub fn checked_signature(&self, types: &TypeStore) -> CheckedKernelIntrinsicSignature {
+        types.instantiate_kernel_intrinsic_signature(self.intrinsic.signature())
     }
 }
 
@@ -1232,12 +1221,9 @@ impl DeclarationIndex {
         index.allocate_kernel_type("Bool", types.bool_type());
         index.allocate_kernel_type("Int", types.int());
         index.allocate_kernel_type("Int32", types.int32());
-        index.allocate_kernel_intrinsic(
-            "__lace_widen_int32_to_int",
-            KernelIntrinsic::WidenInt32ToInt,
-            vec![types.int32()],
-            types.int(),
-        );
+        for intrinsic in KernelIntrinsic::ALL.iter().copied() {
+            index.allocate_kernel_intrinsic(intrinsic);
+        }
 
         index
     }
@@ -2871,30 +2857,20 @@ impl DeclarationIndex {
         self.insert_binding_into_scope(binding_id);
     }
 
-    fn allocate_kernel_intrinsic(
-        &mut self,
-        name: &str,
-        intrinsic: KernelIntrinsic,
-        parameter_types: Vec<CheckedTypeTerm>,
-        return_type: CheckedTypeTerm,
-    ) {
+    fn allocate_kernel_intrinsic(&mut self, intrinsic: KernelIntrinsic) {
         let binding_id = DeclBindingID::new(self.program, self.bindings.len());
         let content_id = DeclContentID::new(self.program, self.contents.len());
 
         self.bindings.push(DeclBinding {
             origin: DeclOrigin::Kernel,
-            name: DeclName::named(name, None),
+            name: DeclName::named(intrinsic.declaration_name(), None),
             containing_scope: self.kernel_scope,
             outermost_content: content_id,
         });
         self.contents.push(DeclContent {
             binding: binding_id,
             outer_content: None,
-            kind: DeclContentKind::KernelIntrinsic(KernelIntrinsicDeclContent {
-                intrinsic,
-                parameter_types,
-                return_type,
-            }),
+            kind: DeclContentKind::KernelIntrinsic(KernelIntrinsicDeclContent { intrinsic }),
         });
         self.insert_binding_into_scope(binding_id);
     }
@@ -3491,8 +3467,9 @@ mod tests {
             panic!("the kernel binding should expose intrinsic callable content");
         };
         assert_eq!(kind.intrinsic(), KernelIntrinsic::WidenInt32ToInt);
-        assert_eq!(kind.parameter_types(), &[types.int32()]);
-        assert_eq!(kind.return_type(), types.int());
+        let signature = kind.checked_signature(&types);
+        assert_eq!(signature.parameter_types(), &[types.int32()]);
+        assert_eq!(signature.return_type(), types.int());
 
         assert_eq!(
             declarations.lookup(declarations.module_scope(), "__lace_widen_int32_to_int"),

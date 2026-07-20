@@ -12,7 +12,11 @@ use lace_ir::{
     MonomorphicLIRType,
 };
 use lace_literate::TokenRange;
-use lace_source::{BytePosition, SourceManager};
+use lace_sema::{
+    check_modules_with_prelude_and_scraps, ModuleSyntaxInput, PreludeSyntaxInput,
+    EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
+};
+use lace_source::{BytePosition, SourceID, SourceManager};
 use lace_syntax::ModuleSyntax;
 
 #[test]
@@ -322,6 +326,31 @@ fn unsupported_concrete_runtime_types_fail_before_a_program_is_published() {
 }
 
 #[test]
+fn widening_reports_its_explicit_kernel_readiness_boundary_at_the_user_call_site() {
+    const SOURCE: &str = "func widen(value: Int32) -> Int { return value }\n";
+    let (generic, user_source) = lower_with_prelude(SOURCE);
+    let error = monomorphize_lir(&generic)
+        .expect_err("widening requires the unsealed native Int representation");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("kernel runtime readiness should produce one focused diagnostic")
+    };
+
+    assert_eq!(
+        diagnostic.message(),
+        "kernel intrinsic `widen_int32_to_int` cannot execute in monomorphic LIR"
+    );
+    assert_eq!(
+        diagnostic.primary().message(),
+        "this reachable call requires runtime `Int`, which is outside the sealed monomorphic subset"
+    );
+    assert_eq!(
+        diagnostic.primary().span().source_id(),
+        user_source,
+        "the diagnostic should identify the user conversion site, not embedded prelude source"
+    );
+}
+
+#[test]
 fn generic_requirement_implementations_report_their_call_site_specialization_boundary() {
     const SOURCE: &str = "interface Projector {\n\
              func project<N: This>(this) -> This\n\
@@ -468,9 +497,29 @@ fn lower(text: &str) -> GenericLIRProgram {
     lace_ir::lower_checked_program(&checked)
 }
 
+fn lower_with_prelude(text: &str) -> (GenericLIRProgram, SourceID) {
+    let mut sources = SourceManager::new();
+    let prelude_id = sources.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE);
+    let user_id = sources.add_source("monomorphic-lir-conversion.lace", text);
+    let prelude = parse_source(&sources, prelude_id);
+    let user = parse_source(&sources, user_id);
+    let checked = check_modules_with_prelude_and_scraps(
+        PreludeSyntaxInput::new(&prelude),
+        &[ModuleSyntaxInput::new(0, &user)],
+        &[],
+        &[],
+    )
+    .expect("the embedded prelude and conversion fixture should pass semantic analysis");
+    (lace_ir::lower_checked_program(&checked), user_id)
+}
+
 fn parse_module(text: &str) -> ModuleSyntax {
     let mut sources = SourceManager::new();
     let source_id = sources.add_source("monomorphic-lir-contract.lace", text);
+    parse_source(&sources, source_id)
+}
+
+fn parse_source(sources: &SourceManager, source_id: SourceID) -> ModuleSyntax {
     let source = sources.source(source_id).expect("test source should exist");
     let whole_file_span = source
         .span(BytePosition::new(0), source.text().end_position())

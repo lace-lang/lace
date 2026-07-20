@@ -23,9 +23,9 @@ use crate::{
     GenericLIRCompileTimeTermID, GenericLIRCompileTimeTermKind, GenericLIRCompileTimeTermType,
     GenericLIRConcreteValue, GenericLIRDeclarationID, GenericLIRDeclarationKind,
     GenericLIRFunction, GenericLIRFunctionReference, GenericLIRGenericID, GenericLIRInstruction,
-    GenericLIRInstructionKind, GenericLIRKernelIntrinsic, GenericLIRProgram,
-    GenericLIRSubstitutionEnvironmentID, GenericLIRSubstitutionEnvironmentKind,
-    GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID,
+    GenericLIRInstructionKind, GenericLIRProgram, GenericLIRSubstitutionEnvironmentID,
+    GenericLIRSubstitutionEnvironmentKind, GenericLIRTerminatorKind, GenericLIRType,
+    GenericLIRValueID, LIRKernelCallContract,
 };
 
 /// Proves that one function can be published as well-formed generic LIR.
@@ -365,7 +365,28 @@ impl<'program> FunctionValidator<'program> {
         arguments: &[GenericLIRValueID],
         use_location: ValueUseLocation,
     ) {
-        let signature = self.callable_signature(callable);
+        match callable {
+            GenericLIRCallableReference::Function(reference) => {
+                self.validate_function_call(result_type, reference, arguments, use_location)
+            }
+            GenericLIRCallableReference::KernelIntrinsic(intrinsic) => self.validate_kernel_call(
+                result_type,
+                intrinsic.call_contract(),
+                arguments,
+                use_location,
+            ),
+        }
+    }
+
+    /// Validates a call after instantiating its exact function occurrence.
+    fn validate_function_call(
+        &self,
+        result_type: GenericLIRType,
+        reference: GenericLIRFunctionReference,
+        arguments: &[GenericLIRValueID],
+        use_location: ValueUseLocation,
+    ) {
+        let signature = self.function_signature(reference);
         assert_eq!(
             arguments.len(),
             signature.parameter_types.len(),
@@ -387,13 +408,33 @@ impl<'program> FunctionValidator<'program> {
         );
     }
 
-    fn callable_signature(&self, callable: GenericLIRCallableReference) -> CallableSignature {
-        match callable {
-            GenericLIRCallableReference::Function(reference) => self.function_signature(reference),
-            GenericLIRCallableReference::KernelIntrinsic(intrinsic) => {
-                kernel_intrinsic_signature(intrinsic)
-            }
+    /// Validates a kernel call directly against its identity-owned contract.
+    fn validate_kernel_call(
+        &self,
+        result_type: GenericLIRType,
+        contract: LIRKernelCallContract,
+        arguments: &[GenericLIRValueID],
+        use_location: ValueUseLocation,
+    ) {
+        assert_eq!(
+            arguments.len(),
+            contract.parameter_types().len(),
+            "a generic LIR kernel call supplies exactly one operand per intrinsic parameter"
+        );
+
+        for (argument, expected_type) in arguments.iter().zip(contract.parameter_types()) {
+            let actual_type = self.require_available_value(*argument, use_location);
+            assert_eq!(
+                self.type_shape(actual_type),
+                RuntimeType::builtin(expected_type.generic_lir_builtin_type()),
+                "a generic LIR kernel-call operand has its intrinsic parameter type"
+            );
         }
+        assert_eq!(
+            self.type_shape(result_type),
+            RuntimeType::builtin(contract.result_type().generic_lir_builtin_type()),
+            "a generic LIR kernel-call result has its intrinsic result type"
+        );
     }
 
     fn function_signature(&self, reference: GenericLIRFunctionReference) -> CallableSignature {
@@ -666,16 +707,6 @@ fn get_branch_destinations(
 struct CallableSignature {
     parameter_types: Vec<RuntimeType>,
     result_type: RuntimeType,
-}
-
-/// Centralizes executable kernel signatures alongside ordinary call validation.
-fn kernel_intrinsic_signature(intrinsic: GenericLIRKernelIntrinsic) -> CallableSignature {
-    match intrinsic {
-        GenericLIRKernelIntrinsic::WidenInt32ToInt => CallableSignature {
-            parameter_types: vec![RuntimeType::builtin(GenericLIRBuiltinType::Int32)],
-            result_type: RuntimeType::builtin(GenericLIRBuiltinType::Int),
-        },
-    }
 }
 
 /// A structural runtime type after applying an exact substitution environment.
@@ -1024,6 +1055,57 @@ mod tests {
     }
 
     #[test]
+    fn kernel_call_contract_accepts_the_exact_widening_signature_at_publication() {
+        let mut program = lower(kernel_call_fixture());
+        let mut caller = function_named(&program, "caller").clone();
+        replace_result_with_widening_call(&mut caller);
+
+        program.replace_test_function(caller);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a generic LIR kernel call supplies exactly one operand per intrinsic parameter"
+    )]
+    fn kernel_call_publication_rejects_the_wrong_arity() {
+        let mut program = lower(kernel_call_fixture());
+        let mut caller = function_named(&program, "caller").clone();
+        replace_result_with_widening_call(&mut caller);
+        let GenericLIRInstructionKind::Call { arguments, .. } =
+            &mut caller.blocks[0].instructions[0].kind
+        else {
+            unreachable!("the helper installs a kernel call")
+        };
+        arguments.clear();
+
+        program.replace_test_function(caller);
+    }
+
+    #[test]
+    #[should_panic(expected = "a generic LIR kernel-call operand has its intrinsic parameter type")]
+    fn kernel_call_publication_rejects_the_wrong_operand_type() {
+        let mut program = lower(kernel_call_fixture());
+        let unit_type = function_named(&program, "unit").return_type();
+        let mut caller = function_named(&program, "caller").clone();
+        replace_result_with_widening_call(&mut caller);
+        caller.parameters[0].type_ = unit_type;
+
+        program.replace_test_function(caller);
+    }
+
+    #[test]
+    #[should_panic(expected = "a generic LIR kernel-call result has its intrinsic result type")]
+    fn kernel_call_publication_rejects_the_wrong_result_type() {
+        let mut program = lower(kernel_call_fixture());
+        let unit_type = function_named(&program, "unit").return_type();
+        let mut caller = function_named(&program, "caller").clone();
+        replace_result_with_widening_call(&mut caller);
+        caller.blocks[0].instructions[0].result_type = unit_type;
+
+        program.replace_test_function(caller);
+    }
+
+    #[test]
     #[should_panic(expected = "a returned value has its enclosing function's result type")]
     fn return_rejects_a_value_with_the_wrong_type() {
         let program = lower(
@@ -1161,6 +1243,23 @@ mod tests {
             panic!("the named fixture should be immediately enclosed by a generic wrapper")
         };
         generic
+    }
+
+    /// Replaces the fixture's integer constant with the exact widening kernel call.
+    fn replace_result_with_widening_call(function: &mut GenericLIRFunction) {
+        let argument = function.parameters[0].value;
+        function.blocks[0].instructions[0].kind = GenericLIRInstructionKind::Call {
+            callable: GenericLIRCallableReference::KernelIntrinsic(
+                crate::GenericLIRKernelIntrinsic::WidenInt32ToInt,
+            ),
+            arguments: vec![argument],
+        };
+    }
+
+    /// Returns source whose types let white-box tests construct a valid kernel call.
+    fn kernel_call_fixture() -> &'static str {
+        "func caller(value: Int32) -> Int { return 0 }\n\
+         func unit(value: Unit) -> Unit { return value }\n"
     }
 
     fn lower(text: &str) -> GenericLIRProgram {

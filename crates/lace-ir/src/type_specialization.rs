@@ -37,6 +37,8 @@ use crate::{
     PlannedInstructionClosure, PlannedRuntimeMaterialization,
 };
 
+mod kernel_call_validation;
+
 static NEXT_TYPE_SPECIALIZATION_DRAFT_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -287,6 +289,7 @@ pub(crate) fn materialize_type_specializations<'input>(
         functions,
     };
     draft.assert_structural_invariants();
+    draft.assert_kernel_call_contracts();
     draft
 }
 
@@ -1026,7 +1029,7 @@ impl LinkageEncoder<'_> {
                     ],
                 ),
                 CanonicalRequirementImplementationReference::KernelIntrinsic(intrinsic) => {
-                    fields("x", [kernel_intrinsic_code(intrinsic).to_owned()])
+                    fields("x", [intrinsic.stable_code().to_owned()])
                 }
             };
             fields("m", [requirement, implementation])
@@ -1178,7 +1181,7 @@ impl LinkageEncoder<'_> {
                 fields("bt", [builtin_type_code(type_).to_owned()])
             }
             crate::GenericLIRDeclarationKind::KernelIntrinsic(intrinsic) => {
-                fields("ki", [kernel_intrinsic_code(intrinsic).to_owned()])
+                fields("ki", [intrinsic.stable_code().to_owned()])
             }
         };
         fields("de", [identity])
@@ -1250,12 +1253,6 @@ fn builtin_type_code(type_: crate::GenericLIRBuiltinType) -> &'static str {
         crate::GenericLIRBuiltinType::Protocol => "protocol",
         crate::GenericLIRBuiltinType::Type => "type",
         crate::GenericLIRBuiltinType::Unit => "unit",
-    }
-}
-
-fn kernel_intrinsic_code(intrinsic: GenericLIRKernelIntrinsic) -> &'static str {
-    match intrinsic {
-        GenericLIRKernelIntrinsic::WidenInt32ToInt => "widen_int32_to_int",
     }
 }
 

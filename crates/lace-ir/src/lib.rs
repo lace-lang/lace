@@ -31,6 +31,9 @@ mod generic_cfg_test_support;
 mod generic_dump;
 mod generic_lowering;
 mod generic_validation;
+mod kernel_intrinsic;
+#[cfg(test)]
+mod kernel_intrinsic_test_support;
 mod monomorphic;
 mod monomorphic_dump;
 mod monomorphization_error;
@@ -42,6 +45,7 @@ mod type_specialization_dump;
 pub use generic::*;
 pub use generic_dump::dump_lir_program;
 pub use generic_lowering::lower_checked_program;
+pub use kernel_intrinsic::*;
 pub use monomorphic::*;
 pub use monomorphic_dump::dump_monomorphic_lir;
 pub use monomorphization_error::{MonomorphizationError, MonomorphizationPlanningError};

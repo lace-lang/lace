@@ -812,9 +812,7 @@ fn builtin_type_name(type_: GenericLIRBuiltinType) -> &'static str {
 }
 
 fn kernel_intrinsic_name(intrinsic: GenericLIRKernelIntrinsic) -> &'static str {
-    match intrinsic {
-        GenericLIRKernelIntrinsic::WidenInt32ToInt => "widen_int32_to_int",
-    }
+    intrinsic.stable_code()
 }
 
 fn value_name(value: GenericLIRValueID) -> String {

@@ -340,7 +340,7 @@ fn a_selected_conversion_becomes_exact_function_and_kernel_calls() {
         caller,
         &format!("%1 = call {}(%0) : Int", conversion.linkage),
     );
-    assert_body_line(conversion, "%1 = call kernel::WidenInt32ToInt(%0) : Int");
+    assert_body_line(conversion, "%1 = call kernel::widen_int32_to_int(%0) : Int");
     assert_body_line(caller, "%2 = integer 0 : Int32");
     assert_body_line(caller, "return %2");
 }

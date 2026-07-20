@@ -1320,9 +1320,17 @@ pub enum GenericLIRDeclarationKind {
     KernelIntrinsic(GenericLIRKernelIntrinsic),
 }
 
-/// Prelude operations whose executable meaning is supplied by the compiler.
+/// Exact runtime-kernel identities preserved by backend-independent LIR.
+///
+/// Each identity owns its callable contract and stable presentation through
+/// methods defined in the kernel-intrinsic boundary module. An identity may be
+/// truthful here even when one of its types is not yet admitted by monomorphic
+/// LIR.
+///
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum GenericLIRKernelIntrinsic {
+    /// Converts an `Int32` value to the currently unsealed runtime `Int` type.
+    ///
     WidenInt32ToInt,
 }
 

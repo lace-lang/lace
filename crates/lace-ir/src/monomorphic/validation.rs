@@ -20,8 +20,8 @@ use crate::cfg_validation::Dominance;
 use super::{
     MonomorphicLIRBlock, MonomorphicLIRBlockID, MonomorphicLIRBranchDestination,
     MonomorphicLIRCallable, MonomorphicLIRFunction, MonomorphicLIRFunctionID,
-    MonomorphicLIRInstruction, MonomorphicLIRInstructionKind, MonomorphicLIRKernelIntrinsic,
-    MonomorphicLIRProgram, MonomorphicLIRTerminatorKind, MonomorphicLIRType, MonomorphicLIRValueID,
+    MonomorphicLIRInstruction, MonomorphicLIRInstructionKind, MonomorphicLIRProgram,
+    MonomorphicLIRTerminatorKind, MonomorphicLIRType, MonomorphicLIRValueID,
 };
 
 impl MonomorphicLIRProgram {
@@ -343,12 +343,38 @@ impl<'program> FunctionValidator<'program> {
                 );
             }
             MonomorphicLIRInstructionKind::Call {
-                callable:
-                    MonomorphicLIRCallable::KernelIntrinsic(
-                        MonomorphicLIRKernelIntrinsic::WidenInt32ToInt,
-                    ),
-                ..
-            } => panic!("sealed runtime calls exclude WidenInt32ToInt until Int is representable"),
+                callable: MonomorphicLIRCallable::KernelIntrinsic(intrinsic),
+                arguments,
+            } => {
+                let contract = intrinsic.call_contract();
+                assert_eq!(
+                    intrinsic.runtime_readiness(),
+                    crate::LIRKernelRuntimeReadiness::Executable,
+                    "a sealed kernel call has an executable native-runtime contract"
+                );
+                assert_eq!(
+                    arguments.len(),
+                    contract.parameter_types().len(),
+                    "a sealed kernel call supplies exactly one operand per intrinsic parameter"
+                );
+                for (argument, parameter_type) in arguments.iter().zip(contract.parameter_types()) {
+                    assert_eq!(
+                        self.require_available_value(*argument, use_location),
+                        parameter_type
+                            .monomorphic_lir_type()
+                            .expect("runtime readiness admits every kernel parameter type"),
+                        "a sealed kernel-call operand has its intrinsic parameter type"
+                    );
+                }
+                assert_eq!(
+                    instruction.result_type,
+                    contract
+                        .result_type()
+                        .monomorphic_lir_type()
+                        .expect("runtime readiness admits the kernel result type"),
+                    "a sealed kernel-call result has its intrinsic result type"
+                );
+            }
         }
     }
 

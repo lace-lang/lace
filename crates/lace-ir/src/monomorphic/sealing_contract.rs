@@ -10,6 +10,10 @@
 
 use super::*;
 use crate::generic_cfg_test_support::{function_named, generic_diamond_program, BlockPresentation};
+use crate::kernel_intrinsic_test_support::{
+    first_type_specialized_instruction_mut, type_specialized_function_named,
+    type_specialized_function_named_mut, with_test_widening_draft,
+};
 use crate::type_specialization::{materialize_type_specializations, TypeSpecializedTerminatorKind};
 use crate::{GenericLIRFunction, GenericLIRTerminatorKind};
 
@@ -55,6 +59,51 @@ fn reversed_generic_diamonds_preserve_exact_identities_edges_types_and_dump_spel
             "the {type_name} diamond should render stable IDs separately from display names:\n{dump}"
         );
     }
+}
+
+#[test]
+#[should_panic(
+    expected = "a type-specialized kernel call supplies exactly one operand per intrinsic parameter"
+)]
+fn monomorphic_publication_repeats_closed_kernel_arity_validation() {
+    with_test_widening_draft(|draft| {
+        let instruction = first_type_specialized_instruction_mut(
+            type_specialized_function_named_mut(draft, "caller"),
+        );
+        let TypeSpecializedInstructionKind::Call { arguments, .. } = &mut instruction.kind else {
+            unreachable!("the fixture contains a kernel call")
+        };
+        arguments.clear();
+
+        let _ = seal_monomorphic_lir(draft);
+    });
+}
+
+#[test]
+#[should_panic(
+    expected = "a type-specialized kernel-call operand has its intrinsic parameter type"
+)]
+fn monomorphic_publication_repeats_closed_kernel_operand_validation() {
+    with_test_widening_draft(|draft| {
+        let unit_type = type_specialized_function_named(draft, "unit").return_type;
+        type_specialized_function_named_mut(draft, "caller").parameters[0].type_ = unit_type;
+
+        let _ = seal_monomorphic_lir(draft);
+    });
+}
+
+#[test]
+#[should_panic(expected = "a type-specialized kernel-call result has its intrinsic result type")]
+fn monomorphic_publication_repeats_closed_kernel_result_validation() {
+    with_test_widening_draft(|draft| {
+        let unit_type = type_specialized_function_named(draft, "unit").return_type;
+        first_type_specialized_instruction_mut(type_specialized_function_named_mut(
+            draft, "caller",
+        ))
+        .result_type = unit_type;
+
+        let _ = seal_monomorphic_lir(draft);
+    });
 }
 
 /// Compares one specialized instance with its generic template and sealed form.

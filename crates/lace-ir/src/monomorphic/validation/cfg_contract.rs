@@ -10,6 +10,7 @@ use super::*;
 use crate::generic_cfg_test_support::{
     body_defined_backedge_program, generic_diamond_program, lower_program, BlockPresentation,
 };
+use crate::MonomorphicLIRKernelIntrinsic;
 use crate::{
     monomorphize_lir, MonomorphicLIRBlockParameter, MonomorphicLIRBranchDestination,
     MonomorphicLIRInstruction,
@@ -363,7 +364,7 @@ fn integer_constants_require_the_int32_type() {
 }
 
 #[test]
-#[should_panic(expected = "sealed runtime calls exclude WidenInt32ToInt")]
+#[should_panic(expected = "a sealed kernel call has an executable native-runtime contract")]
 fn unrepresentable_kernel_calls_cannot_enter_sealed_runtime_code() {
     let mut program = unit_call_program();
     let instruction = call_mut(function_mut(

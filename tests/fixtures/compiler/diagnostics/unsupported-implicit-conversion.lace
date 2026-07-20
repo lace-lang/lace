@@ -6,5 +6,5 @@ func caller(value: Int32) -> Int32
     return 0
 }
 
-// CHECK: error: monomorphic LIR currently supports only Bool, Int32, and Unit runtime values
-// CHECK-NEXT: unsupported-implicit-conversion.lace:5:13: this runtime type is outside the sealed subset of Bool, Int32, and Unit
+// CHECK: error: kernel intrinsic `widen_int32_to_int` cannot execute in monomorphic LIR
+// CHECK-NEXT: unsupported-implicit-conversion.lace:5:13: this reachable call requires runtime `Int`, which is outside the sealed monomorphic subset
