@@ -776,6 +776,7 @@ impl CompileFailure {
                 self.source_failure_class(CompileFailureClass::Unsupported)
             }
             GenerateLLVMTargetArtifact { source, .. } => match source.kind() {
+                LLVMCodeGenerationErrorKind::UnsupportedLIR => CompileFailureClass::Unsupported,
                 LLVMCodeGenerationErrorKind::TargetUnavailable => CompileFailureClass::Environment,
                 LLVMCodeGenerationErrorKind::LLVMFailure => CompileFailureClass::Internal,
             },
@@ -2891,11 +2892,11 @@ mod tests {
         };
         assert_eq!(
             diagnostic.message(),
-            "monomorphic LIR currently supports only Int32 runtime values"
+            "monomorphic LIR currently supports only Int32 and Unit runtime values"
         );
         assert_eq!(
             diagnostic.primary().message(),
-            "this runtime type is outside the sealed Int32 subset"
+            "this runtime type is outside the sealed Int32-and-Unit subset"
         );
     }
 
@@ -3476,7 +3477,7 @@ mod tests {
     }
 
     #[test]
-    fn compile_llvm_ir_rejects_unit_values_during_monomorphization() {
+    fn compile_llvm_ir_rejects_unit_values_as_an_unsupported_backend_capability() {
         let path = temporary_path("lace");
         fs::write(&path, "func main() -> Unit\n{\n}\n").unwrap();
 
@@ -3485,20 +3486,18 @@ mod tests {
         fs::remove_file(&path).unwrap();
 
         assert_eq!(error.class(), CompileFailureClass::Unsupported);
-        assert_eq!(error.domain(), CompileFailureDomain::Monomorphization);
-        let CompileError::MonomorphizeLIR { source, .. } = error.error() else {
-            panic!("reachable Unit values should stop during monomorphization")
+        assert_eq!(error.domain(), CompileFailureDomain::LLVMCodeGeneration);
+        let CompileError::GenerateLLVMTargetArtifact { source, .. } = error.error() else {
+            panic!("sealed Unit should stop at the LLVM backend capability boundary")
         };
-        let [diagnostic] = source.diagnostics() else {
-            panic!("the Unit runtime boundary should produce one focused diagnostic")
-        };
+        assert_eq!(source.kind(), LLVMCodeGenerationErrorKind::UnsupportedLIR);
         assert_eq!(
-            diagnostic.message(),
-            "native specialization does not support Unit values"
+            source.to_string(),
+            "LLVM code generation does not support Unit values yet"
         );
-        assert_eq!(
-            diagnostic.primary().message(),
-            "this reachable Unit value has no supported native runtime representation"
+        assert!(
+            error.diagnostics().is_empty(),
+            "backend capability errors are not source-program diagnostics"
         );
     }
 

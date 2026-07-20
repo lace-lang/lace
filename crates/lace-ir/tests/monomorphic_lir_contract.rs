@@ -37,6 +37,7 @@ fn sealed_program_exposes_only_runtime_operations_after_type_value_and_evidence_
             for instruction in block.instructions() {
                 assert_runtime_type(instruction.result_type());
                 match instruction.kind() {
+                    MonomorphicLIRInstructionKind::UnitConstant => {}
                     MonomorphicLIRInstructionKind::IntegerConstant(_) => {}
                     MonomorphicLIRInstructionKind::Call {
                         callable,
@@ -137,6 +138,106 @@ fn direct_calls_and_specialization_origins_use_only_monomorphic_function_ids() {
 }
 
 #[test]
+fn unit_values_survive_sealing_as_ordinary_typed_ssa_values() {
+    const SOURCE: &str = "alias Done = Unit\n\
+         func identity<T>(value: T) -> T { return value }\n\
+         func explicit() -> Done { return () }\n\
+         func bare() -> Unit { return }\n\
+         func implicit() -> Done {}\n\
+         func keep(value: Done) -> Unit { return value }\n\
+         func calls(value: Unit) -> Unit {\n\
+             explicit()\n\
+             bare()\n\
+             implicit()\n\
+             keep(value)\n\
+             return identity<Unit>(value)\n\
+         }\n";
+    let first = monomorphize(SOURCE);
+    let second = monomorphize(SOURCE);
+    let explicit = function_named(&first, "explicit");
+    let bare = function_named(&first, "bare");
+    let implicit = function_named(&first, "implicit");
+    let keep = function_named(&first, "keep");
+    let identity = function_named(&first, "identity");
+    let calls = function_named(&first, "calls");
+
+    for completion in [explicit, bare, implicit] {
+        let block = only_block(completion);
+        let [instruction] = block.instructions() else {
+            panic!("a Unit completion should define exactly one singleton value")
+        };
+
+        assert!(matches!(
+            instruction.kind(),
+            MonomorphicLIRInstructionKind::UnitConstant
+        ));
+        assert_eq!(instruction.result_type(), completion.return_type());
+        assert_return(block, instruction.result());
+    }
+    assert_eq!(explicit.return_type(), bare.return_type());
+    assert_eq!(explicit.return_type(), implicit.return_type());
+
+    let [parameter] = keep.parameters() else {
+        panic!("keep should retain its Unit parameter")
+    };
+    let block = only_block(keep);
+    assert_eq!(parameter.type_(), keep.return_type());
+    assert_eq!(keep.return_type(), explicit.return_type());
+    assert!(block.instructions().is_empty());
+    assert_return(block, parameter.value());
+
+    let [identity_parameter] = identity.parameters() else {
+        panic!("identity<Unit> should retain its specialized Unit parameter")
+    };
+    assert_eq!(identity_parameter.type_(), identity.return_type());
+    assert_eq!(identity.return_type(), keep.return_type());
+    assert_return(only_block(identity), identity_parameter.value());
+
+    let [calls_parameter] = calls.parameters() else {
+        panic!("calls should retain its Unit parameter")
+    };
+    let block = only_block(calls);
+    let [explicit_call, bare_call, implicit_call, keep_call, identity_call] = block.instructions()
+    else {
+        panic!("every Unit-returning call should define an ordinary SSA value")
+    };
+    assert_direct_call(explicit_call.kind(), explicit, &[]);
+    assert_direct_call(bare_call.kind(), bare, &[]);
+    assert_direct_call(implicit_call.kind(), implicit, &[]);
+    assert_direct_call(keep_call.kind(), keep, &[calls_parameter.value()]);
+    assert_direct_call(identity_call.kind(), identity, &[calls_parameter.value()]);
+    for call in [
+        explicit_call,
+        bare_call,
+        implicit_call,
+        keep_call,
+        identity_call,
+    ] {
+        assert_eq!(call.result_type(), calls.return_type());
+    }
+    let distinct_results = block
+        .instructions()
+        .iter()
+        .map(|instruction| instruction.result())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(distinct_results.len(), block.instructions().len());
+    assert_return(block, identity_call.result());
+    assert!(matches!(
+        identity.origin(),
+        MonomorphicLIRFunctionOrigin::Call { caller, .. } if caller == calls.id()
+    ));
+
+    let dump = dump_monomorphic_lir(&first);
+    assert_eq!(dump, dump_monomorphic_lir(&second));
+    assert_eq!(
+        dump.matches(" = unit : Unit").count(),
+        3,
+        "all three Unit completion forms must remain visible in the runtime dump:\n{dump}"
+    );
+    assert!(dump.contains("function keep [linkage: keep](%0 value: Unit) -> Unit"));
+}
+
+#[test]
 fn unsupported_concrete_runtime_types_fail_before_a_program_is_published() {
     const SOURCE: &str = "func keep(value: Int) -> Int { return value }\n";
     let generic = lower(SOURCE);
@@ -148,11 +249,11 @@ fn unsupported_concrete_runtime_types_fail_before_a_program_is_published() {
 
     assert_eq!(
         diagnostic.message(),
-        "monomorphic LIR currently supports only Int32 runtime values"
+        "monomorphic LIR currently supports only Int32 and Unit runtime values"
     );
     assert_eq!(
         diagnostic.primary().message(),
-        "this runtime type is outside the sealed Int32 subset"
+        "this runtime type is outside the sealed Int32-and-Unit subset"
     );
     assert_eq!(diagnostic.primary().span().start().offset(), 0);
     assert_eq!(
@@ -238,8 +339,38 @@ fn function_named<'program>(
     function
 }
 
+fn only_block(function: &MonomorphicLIRFunction) -> &lace_ir::MonomorphicLIRBlock {
+    let [block] = function.blocks() else {
+        panic!("the source function should seal with one entry block")
+    };
+    block
+}
+
+fn assert_direct_call(
+    kind: &MonomorphicLIRInstructionKind,
+    expected_target: &MonomorphicLIRFunction,
+    expected_arguments: &[lace_ir::MonomorphicLIRValueID],
+) {
+    let MonomorphicLIRInstructionKind::Call {
+        callable: MonomorphicLIRCallable::Function(target),
+        arguments,
+    } = kind
+    else {
+        panic!("the source call should name an exact monomorphic function")
+    };
+
+    assert_eq!(*target, expected_target.id());
+    assert_eq!(arguments, expected_arguments);
+}
+
+fn assert_return(block: &lace_ir::MonomorphicLIRBlock, expected: lace_ir::MonomorphicLIRValueID) {
+    let MonomorphicLIRTerminatorKind::Return(actual) = block.terminator().kind();
+    assert_eq!(*actual, expected);
+}
+
 fn assert_runtime_type(type_: MonomorphicLIRType) {
     match type_ {
+        MonomorphicLIRType::Unit => {}
         MonomorphicLIRType::Int32 => {}
     }
 }

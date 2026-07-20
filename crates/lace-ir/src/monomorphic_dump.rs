@@ -72,6 +72,10 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
                 let result = instruction.result().index();
                 let type_ = format_type(instruction.result_type());
                 match instruction.kind() {
+                    MonomorphicLIRInstructionKind::UnitConstant => {
+                        writeln!(output, "    %{result} = unit : {type_}")
+                            .expect("writing to a string cannot fail");
+                    }
                     MonomorphicLIRInstructionKind::IntegerConstant(value) => {
                         writeln!(output, "    %{result} = integer {value} : {type_}")
                             .expect("writing to a string cannot fail");
@@ -107,6 +111,7 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
 
 fn format_type(type_: MonomorphicLIRType) -> &'static str {
     match type_ {
+        MonomorphicLIRType::Unit => "Unit",
         MonomorphicLIRType::Int32 => "Int32",
     }
 }

@@ -30,26 +30,39 @@
 // `generate_target_artifact_with_llvm` function:
 
 /// Generates one target artifact from a sealed monomorphic LIR program.
+///
+/// The backend first rejects sealed runtime forms it does not yet support, so
+/// an [`LLVMCodeGenerationErrorKind::UnsupportedLIR`] is returned before LLVM
+/// state is constructed. Capability-approved programs are then lowered to LLVM
+/// IR and materialized in the requested target format.
 pub fn generate_target_artifact_with_llvm(
     lir_program: &MonomorphicLIRProgram,
     target: Target,
     target_artifact_format: TargetArtifactFormat,
 ) -> Result<TargetArtifact, LLVMCodeGenerationError> {
-    // We can decompose the process of generating the requested artifact into two steps:
+    // We can decompose generation of the requested artifact into three steps:
     //
-    // - Generating a module of LLVM IR from the LIR program, using LLVM via the Inkwell library:
+    // - Checking that the LLVM backend supports every sealed runtime form in
+    //   the LIR program. This runs before LLVM state is constructed.
+
+    backend_capability::ensure_llvm_backend_supports_program(lir_program)?;
+
+    // - Generating a module of LLVM IR from the capability-approved LIR
+    //   program, using LLVM via the Inkwell library.
 
     let context = Context::create();
     let llvm_module = lower_lir_to_llvm::lower_lir_to_llvm(&context, lir_program);
 
-    // - Materializing the requested target artifact from the generated LLVM module:
+    // - Materializing the requested target artifact from the generated LLVM
+    //   module.
 
     target_artifact::materialize_target_artifact(&llvm_module, target, target_artifact_format)
 }
 
-// The two steps - `lower_lir_to_llvm` and `materialize_target_artifact` - are implemented as
-// sub-modules:
+// The three steps are implemented as separate submodules so their contracts
+// remain explicit at the orchestration boundary:
 
+mod backend_capability;
 mod lower_lir_to_llvm;
 mod target_artifact;
 pub use target_artifact::{Target, TargetArtifact, TargetArtifactFormat};

@@ -1,10 +1,14 @@
-//! Translation from sealed monomorphic LIR into LLVM IR.
+//! Translation from LLVM-capability-approved monomorphic LIR into LLVM IR.
 //!
-//! Every callable and SSA value arrives with an owner-qualified identity. The
-//! lowerer preserves those identities in two deliberately separate tables: a
-//! program-wide function table supports calls regardless of declaration order,
-//! while a fresh value table for each function prevents operands from leaking
-//! across function boundaries.
+//! The public code-generation entry point runs the backend capability check
+//! before calling this private lowerer. Consequently, every callable and SSA
+//! value arrives both structurally sealed and supported by this backend. The
+//! lowerer preserves owner-qualified identities in two deliberately separate
+//! tables: a program-wide function table supports calls regardless of
+//! declaration order, while a fresh value table for each function prevents
+//! operands from leaking across function boundaries. Arms for sealed but not
+//! yet supported forms, such as Unit, are invariant checks for that phase
+//! precondition rather than user-facing rejection paths.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -21,7 +25,7 @@ use lace_ir::{
     MonomorphicLIRType, MonomorphicLIRValueID,
 };
 
-/// Emits an LLVM module from a program whose generic state has already been sealed away.
+/// Emits an LLVM module from a sealed program approved by the backend capability check.
 pub(super) fn lower_lir_to_llvm<'ctx>(
     context: &'ctx Context,
     program: &MonomorphicLIRProgram,
@@ -108,12 +112,18 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             .collect::<Vec<BasicMetadataTypeEnum<'ctx>>>();
 
         match function.return_type() {
+            MonomorphicLIRType::Unit => {
+                unreachable!("LLVM backend capability preflight excludes Unit function results")
+            }
             MonomorphicLIRType::Int32 => self.context.i32_type().fn_type(&parameter_types, false),
         }
     }
 
     fn llvm_parameter_type(&self, type_: MonomorphicLIRType) -> BasicMetadataTypeEnum<'ctx> {
         match type_ {
+            MonomorphicLIRType::Unit => {
+                unreachable!("LLVM backend capability preflight excludes Unit parameters")
+            }
             MonomorphicLIRType::Int32 => self.context.i32_type().into(),
         }
     }
@@ -164,6 +174,9 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         values: &HashMap<MonomorphicLIRValueID, BasicValueEnum<'ctx>>,
     ) -> BasicValueEnum<'ctx> {
         match instruction.kind() {
+            MonomorphicLIRInstructionKind::UnitConstant => {
+                unreachable!("LLVM backend capability preflight excludes Unit constants")
+            }
             MonomorphicLIRInstructionKind::IntegerConstant(value) => {
                 // Inkwell accepts raw bits plus a signed interpretation flag.
                 // Casting through `u64` preserves the two's-complement pattern.
@@ -192,9 +205,9 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                         .expect("a monomorphic call target was predeclared"),
                     MonomorphicLIRCallable::KernelIntrinsic(
                         MonomorphicLIRKernelIntrinsic::WidenInt32ToInt,
-                    ) => unreachable!(
-                        "sealed Int32-only monomorphic LIR cannot contain an Int-producing call"
-                    ),
+                    ) => {
+                        unreachable!("sealed monomorphic LIR cannot contain an Int-producing call")
+                    }
                 };
                 assert_eq!(
                     target.count_params() as usize,

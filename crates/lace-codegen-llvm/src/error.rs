@@ -1,11 +1,12 @@
 // # Reporting LLVM Code Generation Failures
 //
 // LLVM code generation starts after semantic analysis, generic-LIR lowering,
-// and monomorphization have accepted the program. User-language and backend-
-// readiness diagnostics are therefore reported before this crate. The errors
-// here classify target-environment failures and artifact failures reported by
-// LLVM itself. Broken sealed LIR or invalid generated LLVM IR remains an
-// internal compiler bug and is handled where the invariant is violated.
+// and monomorphization have accepted the program. The sealed runtime vocabulary
+// is backend-independent, however, and can contain a form for which this crate
+// has not yet selected an LLVM representation. The errors here distinguish that
+// explicit capability boundary from target-environment and artifact failures.
+// Broken sealed LIR or invalid generated LLVM IR remains an internal compiler
+// bug and is handled where the invariant is violated.
 
 // ## Dependencies
 //
@@ -20,6 +21,9 @@ use std::fmt;
 ///
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LLVMCodeGenerationErrorKind {
+    /// The sealed program uses a runtime form this backend cannot represent.
+    ///
+    UnsupportedLIR,
     /// LLVM could not provide the requested target environment.
     ///
     TargetUnavailable,
@@ -41,6 +45,14 @@ impl LLVMCodeGenerationError {
     ///
     pub fn kind(&self) -> LLVMCodeGenerationErrorKind {
         self.kind
+    }
+
+    /// Records a valid sealed program outside the backend's current vocabulary.
+    pub(crate) fn unsupported_lir(message: impl Into<String>) -> Self {
+        Self {
+            kind: LLVMCodeGenerationErrorKind::UnsupportedLIR,
+            message: message.into(),
+        }
     }
 
     /// Records failure to initialize or construct the requested target machine.

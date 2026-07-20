@@ -24,6 +24,8 @@ use crate::{
     GenericLIRProgram, MonomorphizationError, PlannedCallable, PlannedFunctionOrigin,
 };
 
+mod validation;
+
 static NEXT_MONOMORPHIC_PROGRAM_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -213,6 +215,8 @@ impl MonomorphicLIRParameter {
 /// Runtime types currently admitted by native monomorphization.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MonomorphicLIRType {
+    /// The singleton value of the built-in Unit type.
+    Unit,
     /// A signed, two's-complement 32-bit integer.
     Int32,
 }
@@ -276,9 +280,15 @@ impl MonomorphicLIRInstruction {
 /// Executable operations only; generic materialization has no counterpart.
 #[derive(Debug)]
 pub enum MonomorphicLIRInstructionKind {
+    /// Materializes the singleton Unit value.
+    UnitConstant,
     /// Materializes one signed Int32 constant.
     IntegerConstant(i32),
-    /// Invokes an exact monomorphic function or compiler-known kernel operation.
+    /// Invokes an exact monomorphic function or representable kernel operation.
+    ///
+    /// The current sealed runtime subset has no representable kernel operation,
+    /// so validation accepts only [`MonomorphicLIRCallable::Function`] here.
+    /// Kernel identities remain available to specialization evidence.
     Call {
         /// The exact operation selected by semantic checking and specialization.
         callable: MonomorphicLIRCallable,
@@ -287,19 +297,23 @@ pub enum MonomorphicLIRInstructionKind {
     },
 }
 
-/// An exact executable call target with no overload or generic selection left.
+/// A resolved callable identity with no overload or generic selection left.
+///
+/// Function identities are executable call targets. Kernel identities may also
+/// occur in specialization evidence, while instruction calls accept them only
+/// when their operands and results have representable monomorphic LIR types.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MonomorphicLIRCallable {
     /// A function owned by the same sealed program.
     Function(MonomorphicLIRFunctionID),
-    /// A compiler-known runtime operation.
+    /// A compiler-known target retained for evidence and representable calls.
     KernelIntrinsic(MonomorphicLIRKernelIntrinsic),
 }
 
-/// Compiler-known runtime operations admitted by sealed monomorphic LIR.
+/// Compiler-known callable identities retained by sealed monomorphic LIR.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MonomorphicLIRKernelIntrinsic {
-    /// Converts an Int32 operand to the platform `Int` representation.
+    /// Converts Int32 to Int; executable use awaits a sealed Int representation.
     WidenInt32ToInt,
 }
 
@@ -424,6 +438,9 @@ fn seal_monomorphic_lir(
                             let result = MonomorphicLIRValueID::new(id, instruction.result.index());
                             let result_type = seal_type(draft, instruction.result_type, span)?;
                             let kind = match &instruction.kind {
+                                TypeSpecializedInstructionKind::UnitConstant => {
+                                    MonomorphicLIRInstructionKind::UnitConstant
+                                }
                                 TypeSpecializedInstructionKind::IntegerConstant(value) => {
                                     let value = i32::try_from(*value).map_err(|_| {
                                         readiness_error(
@@ -571,9 +588,12 @@ fn seal_type(
         CanonicalSpecializationTermKind::Concrete(CanonicalSpecializationValue::BuiltinType(
             GenericLIRBuiltinType::Int32,
         )) => Ok(MonomorphicLIRType::Int32),
+        CanonicalSpecializationTermKind::Concrete(CanonicalSpecializationValue::BuiltinType(
+            GenericLIRBuiltinType::Unit,
+        )) => Ok(MonomorphicLIRType::Unit),
         _ => Err(readiness_error(
-            "monomorphic LIR currently supports only Int32 runtime values",
-            "this runtime type is outside the sealed Int32 subset",
+            "monomorphic LIR currently supports only Int32 and Unit runtime values",
+            "this runtime type is outside the sealed Int32-and-Unit subset",
             span,
         )),
     }
@@ -604,54 +624,4 @@ fn declaration_name(
         .declaration(id)
         .and_then(|declaration| program.binding(declaration.binding()))
         .and_then(|binding| binding.name().text())
-}
-
-impl MonomorphicLIRProgram {
-    fn assert_structural_invariants(&self) {
-        for (index, function) in self.functions.iter().enumerate() {
-            assert_eq!(function.id, MonomorphicLIRFunctionID::new(self.id, index));
-            let mut defined = function
-                .parameters
-                .iter()
-                .map(|parameter| parameter.value)
-                .collect::<std::collections::HashSet<_>>();
-            for parameter in &function.parameters {
-                assert_eq!(parameter.value.function, function.id);
-            }
-            for evidence in &function.evidence {
-                for target in &evidence.requirement_targets {
-                    if let MonomorphicLIRCallable::Function(target) = target {
-                        self.function(*target)
-                            .expect("monomorphic evidence targets its owning program");
-                    }
-                }
-            }
-            for block in &function.blocks {
-                for instruction in &block.instructions {
-                    assert_eq!(instruction.result.function, function.id);
-                    if let MonomorphicLIRInstructionKind::Call {
-                        callable,
-                        arguments,
-                    } = &instruction.kind
-                    {
-                        if let MonomorphicLIRCallable::Function(target) = callable {
-                            self.function(*target)
-                                .expect("a monomorphic call targets its owning program");
-                        }
-                        assert!(arguments.iter().all(|argument| {
-                            argument.function == function.id && defined.contains(argument)
-                        }));
-                    }
-                    assert!(defined.insert(instruction.result));
-                }
-                let MonomorphicLIRTerminatorKind::Return(value) = block.terminator.kind;
-                assert_eq!(value.function, function.id);
-                assert!(defined.contains(&value));
-            }
-        }
-        for root in &self.roots {
-            self.function(*root)
-                .expect("a monomorphic root belongs to its program");
-        }
-    }
 }

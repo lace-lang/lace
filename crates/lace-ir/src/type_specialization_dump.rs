@@ -71,6 +71,10 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                 let result = instruction.result.index();
                 let type_ = format_term(draft.source, draft.plan, instruction.result_type.term());
                 match &instruction.kind {
+                    TypeSpecializedInstructionKind::UnitConstant => {
+                        writeln!(output, "    %{result} = unit : {type_}")
+                            .expect("writing to a string cannot fail");
+                    }
                     TypeSpecializedInstructionKind::IntegerConstant(value) => {
                         writeln!(output, "    %{result} = integer {value} : {type_}")
                             .expect("writing to a string cannot fail");

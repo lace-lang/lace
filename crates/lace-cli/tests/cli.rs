@@ -373,9 +373,41 @@ fn lir_emission_succeeds_for_unit_values() {
 }
 
 #[test]
-fn json_unit_monomorphization_failure_is_an_unsupported_failure() {
+fn json_unit_backend_capability_failure_is_an_unsupported_failure() {
     let path = temporary_path("lace");
     fs::write(&path, "func main() -> Unit\n{\n}\n").unwrap();
+
+    let output = lace()
+        .args([
+            "compile",
+            path.to_str().unwrap(),
+            "--emit",
+            "llvm-ir",
+            "--diagnostic-format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+
+    assert_diagnostics_only_failure(&output);
+    let failure = parse_json_failure(&output);
+    assert_json_failure_identity(&failure, "unsupported", "codegen");
+    assert_eq!(
+        failure["message"],
+        format!(
+            "failed to generate LLVM target artifact for {}: LLVM code generation does not support Unit values yet",
+            path.display()
+        )
+    );
+    assert!(failure["diagnostics"].as_array().unwrap().is_empty());
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn json_monomorphization_failure_remains_an_unsupported_failure() {
+    let path = temporary_path("lace");
+    fs::write(&path, "func keep(value: Int) -> Int { return value }\n").unwrap();
 
     let output = lace()
         .args([
@@ -395,18 +427,18 @@ fn json_unit_monomorphization_failure_is_an_unsupported_failure() {
     assert_eq!(
         failure["message"],
         format!(
-            "failed to monomorphize LIR for {}: monomorphization failed: native specialization does not support Unit values",
+            "failed to monomorphize LIR for {}: monomorphization failed: monomorphic LIR currently supports only Int32 and Unit runtime values",
             path.display()
         )
     );
     assert_eq!(failure["diagnostics"].as_array().unwrap().len(), 1);
     assert_eq!(
         failure["diagnostics"][0]["message"],
-        "native specialization does not support Unit values"
+        "monomorphic LIR currently supports only Int32 and Unit runtime values"
     );
     assert_eq!(
         failure["diagnostics"][0]["primary"]["message"],
-        "this reachable Unit value has no supported native runtime representation"
+        "this runtime type is outside the sealed Int32-and-Unit subset"
     );
 
     fs::remove_file(path).unwrap();

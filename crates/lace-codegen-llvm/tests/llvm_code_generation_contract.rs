@@ -2,15 +2,17 @@
 //
 // These tests exercise the public backend boundary with sealed monomorphic LIR.
 // Each source fixture passes through checking, generic LIR, and explicit
-// monomorphization before LLVM can observe it. Backend tests therefore contain
-// only positive runtime contracts; unsupported generic states are diagnosed by
-// the earlier monomorphizer and cannot be supplied to this API.
+// monomorphization before LLVM can observe it. The sealed vocabulary can grow
+// ahead of this backend, so these tests cover both successful translation and
+// explicit capability rejection. A valid sealed program that the backend does
+// not yet represent must return an unsupported-LIR error before LLVM lowering;
+// it must never reach an `unreachable!` arm or panic.
 
 use std::collections::HashSet;
 
 use lace_codegen_llvm::{
-    generate_target_artifact_with_llvm, LLVMCodeGenerationError, Target, TargetArtifact,
-    TargetArtifactFormat,
+    generate_target_artifact_with_llvm, LLVMCodeGenerationError, LLVMCodeGenerationErrorKind,
+    Target, TargetArtifact, TargetArtifactFormat,
 };
 use lace_ir::{
     MonomorphicLIRCallable, MonomorphicLIRFunction, MonomorphicLIRInstructionKind,
@@ -151,6 +153,30 @@ fn distinct_type_and_value_specializations_keep_exact_stable_linkage() {
     assert!(!object.is_empty());
 }
 
+#[test]
+fn sealed_unit_programs_are_rejected_as_an_unsupported_backend_capability() {
+    let programs = [
+        monomorphic_program("func keep(value: Unit) -> Unit { return value }\n"),
+        monomorphic_program("func main() -> Int32 { ()\n return 0 }\n"),
+    ];
+
+    for program in &programs {
+        for format in [
+            TargetArtifactFormat::TextualLLVMIR,
+            TargetArtifactFormat::ObjectCode,
+        ] {
+            let error = generate_target_artifact_with_llvm(program, Target::Host, format)
+                .expect_err("the current backend should reject sealed Unit without panicking");
+
+            assert_eq!(error.kind(), LLVMCodeGenerationErrorKind::UnsupportedLIR);
+            assert_eq!(
+                error.to_string(),
+                "LLVM code generation does not support Unit values yet"
+            );
+        }
+    }
+}
+
 fn generate_llvm_ir(program: &MonomorphicLIRProgram) -> Result<String, LLVMCodeGenerationError> {
     let artifact = generate_target_artifact_with_llvm(
         program,
@@ -240,6 +266,7 @@ fn only_called_function<'program>(
                 ..
             } => Some(*target),
             MonomorphicLIRInstructionKind::IntegerConstant(_)
+            | MonomorphicLIRInstructionKind::UnitConstant
             | MonomorphicLIRInstructionKind::Call {
                 callable: MonomorphicLIRCallable::KernelIntrinsic(_),
                 ..

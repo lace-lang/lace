@@ -124,8 +124,13 @@ pub(crate) struct TypeSpecializedInstruction {
     pub(crate) kind: TypeSpecializedInstructionKind,
 }
 
+/// One runtime operation with all compile-time types and values resolved.
 pub(crate) enum TypeSpecializedInstructionKind {
+    /// Materializes the payload-free singleton Unit value.
+    UnitConstant,
+    /// Materializes a closed signed integer value.
     IntegerConstant(i128),
+    /// Invokes the exact target selected by specialization planning.
     Call {
         callable: TypeSpecializedCallable,
         arguments: Vec<TypeSpecializedValueID>,
@@ -212,12 +217,8 @@ pub(crate) fn materialize_type_specializations<'input>(
                             assert_eq!(closed.source_result, instruction.result());
                             let kind = match instruction.kind() {
                                 GenericLIRInstructionKind::UnitConstant => {
-                                    // Planning traverses every materialized instance and rejects
-                                    // this operation before publishing the plan. Reaching it here
-                                    // would mean materialization received an invalid phase contract.
-                                    unreachable!(
-                                        "published specialization plans exclude reachable Unit values"
-                                    )
+                                    assert!(closed.materialization.is_none());
+                                    TypeSpecializedInstructionKind::UnitConstant
                                 }
                                 GenericLIRInstructionKind::IntegerConstant(value) => {
                                     assert!(closed.materialization.is_none());
@@ -449,7 +450,8 @@ impl TypeSpecializationDraft<'_> {
                                 .iter()
                                 .all(|argument| argument.function == function.id))
                         }
-                        TypeSpecializedInstructionKind::IntegerConstant(_) => {}
+                        TypeSpecializedInstructionKind::UnitConstant
+                        | TypeSpecializedInstructionKind::IntegerConstant(_) => {}
                     }
                 }
                 assert_eq!(

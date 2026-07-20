@@ -35,6 +35,44 @@ fn a_direct_type_application_specializes_signatures_values_and_call_results() {
 }
 
 #[test]
+fn unit_values_calls_and_aliases_survive_type_specialization() {
+    let source = "alias Done = Unit\n\
+                  func identity<T>(value: T) -> T { return value }\n\
+                  func explicit() -> Done { return () }\n\
+                  func bare() -> Unit { return }\n\
+                  func implicit() -> Done {}\n\
+                  func calls(value: Done) -> Unit {\n\
+                      explicit()\n\
+                      bare()\n\
+                      implicit()\n\
+                      return identity<Unit>(value)\n\
+                  }\n";
+    let first = specialized_dump(source);
+    let second = specialized_dump(source);
+    let functions = parse_functions(&first);
+    let explicit = only_function_named(&functions, "explicit");
+    let bare = only_function_named(&functions, "bare");
+    let implicit = only_function_named(&functions, "implicit");
+    let identity = only_function_named(&functions, "identity");
+    let calls = only_function_named(&functions, "calls");
+
+    assert_eq!(first, second, "Unit specialization must be deterministic");
+    for completion in [explicit, bare, implicit] {
+        assert_eq!(completion.signature, "() -> Unit");
+        assert_body_line(completion, "%0 = unit : Unit");
+        assert_body_line(completion, "return %0");
+    }
+    assert_eq!(identity.signature, "(%0: Unit) -> Unit");
+    assert_body_line(identity, "return %0");
+    assert_eq!(calls.signature, "(%0: Unit) -> Unit");
+    assert_body_line(calls, &format!("%1 = call {}() : Unit", explicit.linkage));
+    assert_body_line(calls, &format!("%2 = call {}() : Unit", bare.linkage));
+    assert_body_line(calls, &format!("%3 = call {}() : Unit", implicit.linkage));
+    assert_body_line(calls, &format!("%4 = call {}(%0) : Unit", identity.linkage));
+    assert_body_line(calls, "return %4");
+}
+
+#[test]
 fn a_concrete_type_forwards_through_a_generic_calling_a_generic() {
     let dump = specialized_dump(
         "func identity<T>(value: T) -> T { return value }\n\

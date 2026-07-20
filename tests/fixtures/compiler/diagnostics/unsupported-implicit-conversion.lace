@@ -6,5 +6,5 @@ func caller(value: Int32) -> Int32
     return 0
 }
 
-// CHECK: error: monomorphic LIR currently supports only Int32 runtime values
-// CHECK-NEXT: unsupported-implicit-conversion.lace:5:13: this runtime type is outside the sealed Int32 subset
+// CHECK: error: monomorphic LIR currently supports only Int32 and Unit runtime values
+// CHECK-NEXT: unsupported-implicit-conversion.lace:5:13: this runtime type is outside the sealed Int32-and-Unit subset
