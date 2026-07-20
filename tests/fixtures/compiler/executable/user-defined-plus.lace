@@ -1,0 +1,20 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --emit executable -o %{artifact}
+// RUN: exit 73 -- %{artifact}
+
+// The compiler temporarily recognizes compile-time `Int32` addition through
+// an isolated exact-identity bridge. This same-spelled runtime operator must
+// still lower as an ordinary Lace call: accidental intrinsic authority would
+// add the operands and return 92 instead of the function's chosen right value.
+precedence Selection { associativity: left }
+infix operator + : Selection
+
+infix func +(left: Int32, right: Int32) -> Int32
+{
+    return right
+}
+
+func main() -> Int32
+{
+    return 19 + 73
+}

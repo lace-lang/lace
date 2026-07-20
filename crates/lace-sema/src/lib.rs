@@ -25,6 +25,7 @@ mod protocol_contract_tests;
 #[cfg(test)]
 mod protocol_declaration_contract_tests;
 mod protocols;
+mod provisional_compile_time_operator_bridge;
 mod query;
 mod semantic_database;
 mod solver;
@@ -111,6 +112,10 @@ use local_scope::{
 };
 use operator_metadata::{OperatorCallableSource, OperatorMetadataIndexer};
 use overload::{DeferredCall, DeferredExplicitGenericArguments, DeferredOverloadSet};
+use provisional_compile_time_operator_bridge::{
+    ProvisionalCallableSelection, ProvisionalCompileTimeOperatorBridge,
+    ProvisionalOperatorSelection,
+};
 use solver::{
     ActiveInferenceRoot, InferenceRootBoundary, InferenceRootClosureReason, SolvedInferenceRoot,
 };
@@ -127,7 +132,7 @@ use lace_syntax::{
     FunctionRequirementSyntax, FunctionSignatureSyntax, GenericApplicationExpressionSyntax,
     GenericParameterSyntax, IdentifierExpressionSyntax, IfStatementSyntax,
     ImplementationDeclarationSyntax, InfixOperatorSequenceExpressionSyntax,
-    InterfaceDeclarationSyntax, InterfaceRequirementSyntax, ModuleSyntax,
+    InterfaceDeclarationSyntax, InterfaceRequirementSyntax, ModuleSyntax, OperatorFixity,
     ParsedDeclarationScrapReference, ParsedStatementScrapReference, ReturnStatementSyntax,
     ScrapReferenceStatementSyntax, ScrapReferenceSyntax, SimpleBindingPatternAtomSyntax,
     SomeExpressionSyntax, StatementSequenceSyntax, StatementSyntax, WhereClauseSyntax,
@@ -2331,6 +2336,11 @@ struct SemanticChecker<'syntax> {
     operator_metadata_indexer: Option<OperatorMetadataIndexer<'syntax>>,
     /// Validated metadata available to later signature and protocol checks.
     operator_metadata: Option<OperatorMetadataStore>,
+    /// Isolated bootstrap authority for compile-time `Int32` addition.
+    ///
+    /// This private registry never enters provider metadata, declaration
+    /// lookup, runtime operator association, or the finished checked program.
+    provisional_compile_time_operators: ProvisionalCompileTimeOperatorBridge,
     protocols: ProtocolStore,
     semantic_database: SemanticDatabase,
     compile_time_terms: CompileTimeTermStore,
@@ -2540,6 +2550,8 @@ impl<'syntax> SemanticChecker<'syntax> {
         let solver = solver::Solver::new(&types);
         let declarations = DeclarationIndex::new(program, &types);
         let protocols = ProtocolStore::new(program);
+        let provisional_compile_time_operators =
+            ProvisionalCompileTimeOperatorBridge::new(program, types.int32());
 
         Self {
             types,
@@ -2547,6 +2559,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             declarations,
             operator_metadata_indexer: Some(OperatorMetadataIndexer::new(program)),
             operator_metadata: None,
+            provisional_compile_time_operators,
             protocols,
             semantic_database: SemanticDatabase::new(),
             compile_time_terms: CompileTimeTermStore::new(),
@@ -7356,8 +7369,9 @@ impl<'syntax> SemanticChecker<'syntax> {
     ///
     /// This operation recognizes syntax and declaration meaning, while the
     /// normalizer remains deliberately ignorant of source spellings. In
-    /// particular, the sole supported infix form becomes an explicit
-    /// `IntegerAdd` intrinsic before it reaches specialization.
+    /// particular, the sole provisional infix form must resolve the bridge's
+    /// exact metadata and callable identities and satisfy its `Int32` signature
+    /// before this boundary reifies `IntegerAdd` for specialization.
     fn pre_check_compile_time_argument(
         &mut self,
         inference_root: &ActiveInferenceRoot,
@@ -7540,7 +7554,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     "compile-time infix sequences with more than one operator are not implemented yet",
                     Label::new(
                         sequence.span(),
-                        "operator precedence resolution is a later capability",
+                        "this compile-time expression contains more than one operator application",
                     ),
                 ),
             );
@@ -7548,7 +7562,11 @@ impl<'syntax> SemanticChecker<'syntax> {
             return None;
         }
         let operator = &sequence.operators()[0];
-        if operator.text() != "+" {
+        let operator_key = OperatorKey::new(OperatorFixity::Infix, operator.text());
+        let Some(operator_selection) = self
+            .provisional_compile_time_operators
+            .resolve_operator(&operator_key)
+        else {
             self.emit_inference_diagnostic(
                 inference_root,
                 Diagnostic::new(
@@ -7565,16 +7583,31 @@ impl<'syntax> SemanticChecker<'syntax> {
             );
 
             return None;
-        }
+        };
         let [left, right] = sequence.operands() else {
             unreachable!("one operator in a valid infix CST has exactly two operands")
         };
-        let left = self.pre_check_compile_time_argument(inference_root, left, environment)?;
-        let right = self.pre_check_compile_time_argument(inference_root, right, environment)?;
+        let left_argument =
+            self.pre_check_compile_time_argument(inference_root, left, environment)?;
+        let right_argument =
+            self.pre_check_compile_time_argument(inference_root, right, environment)?;
+        let operands = [left, right];
+        let arguments = [left_argument, right_argument];
+        let callable_selection = self.select_provisional_compile_time_callable(
+            inference_root,
+            operator_selection,
+            operands,
+            arguments,
+            environment,
+        )?;
+
+        // Signature selection deliberately precedes this category check. A
+        // runtime operand may not cross the generic-argument boundary, but it
+        // must not evade the provisional callable's ordinary type contract.
         let (SpecializationArgument::CompileTime(left), SpecializationArgument::CompileTime(right)) =
-            (left, right)
+            (left_argument, right_argument)
         else {
-            let checked_type = match (left, right) {
+            let checked_type = match (left_argument, right_argument) {
                 (SpecializationArgument::RuntimeOnly { checked_type }, _)
                 | (_, SpecializationArgument::RuntimeOnly { checked_type }) => checked_type,
                 _ => unreachable!("compile-time addition operands have two exhaustive categories"),
@@ -7582,12 +7615,175 @@ impl<'syntax> SemanticChecker<'syntax> {
 
             return Some(SpecializationArgument::RuntimeOnly { checked_type });
         };
+        let intrinsic = self
+            .provisional_compile_time_operators
+            .intrinsic_for(callable_selection)
+            .expect("only the exact same-bridge callable reaches intrinsic reification");
         let term = self
             .compile_time_terms
-            .intrinsic_application(CompileTimeIntrinsic::IntegerAdd, [left, right])
+            .intrinsic_application(intrinsic, [left, right])
             .expect("the source checker supplies the intrinsic's exact arity");
 
         Some(SpecializationArgument::CompileTime(term))
+    }
+
+    /// Proves that exact provisional metadata and operand types select one callable.
+    ///
+    /// This is the semantic bridge between source-key lookup and intrinsic
+    /// authorization. It first recovers both already-checked operand types,
+    /// then checks the bridge-owned signature, leaving intrinsic reification
+    /// to the caller after compile-time category validation.
+    fn select_provisional_compile_time_callable(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        operator: ProvisionalOperatorSelection,
+        operands: [&ExpressionSyntax; 2],
+        arguments: [SpecializationArgument; 2],
+        environment: &FunctionBodyEnvironment<'_>,
+    ) -> Option<ProvisionalCallableSelection> {
+        let operand_types = [
+            self.normalize_compile_time_operator_operand_type(
+                inference_root,
+                operands[0],
+                arguments[0],
+                environment,
+            )?,
+            self.normalize_compile_time_operator_operand_type(
+                inference_root,
+                operands[1],
+                arguments[1],
+                environment,
+            )?,
+        ];
+        let provisional_signature = self
+            .provisional_compile_time_operators
+            .callable_signature(operator)
+            .expect("a same-bridge metadata selection retains its callable contract");
+        debug_assert_eq!(
+            provisional_signature.result_type(),
+            &provisional_signature.parameter_types()[0],
+            "the provisional integer-add signature is homogeneous",
+        );
+        let expected_types = provisional_signature.parameter_types().clone();
+        let Some(callable_selection) = self
+            .provisional_compile_time_operators
+            .select_callable(operator, &operand_types)
+        else {
+            self.diagnose_provisional_compile_time_signature_mismatch(
+                inference_root,
+                operands,
+                &operand_types,
+                &expected_types,
+            );
+            return None;
+        };
+
+        Some(callable_selection)
+    }
+
+    /// Recovers one checked operand type and reports normalization failure at its source.
+    fn normalize_compile_time_operator_operand_type(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        operand: &ExpressionSyntax,
+        argument: SpecializationArgument,
+        environment: &FunctionBodyEnvironment<'_>,
+    ) -> Option<CompileTimeNormalForm> {
+        match self.normalize_compile_time_argument_type(argument, environment) {
+            Ok(CompileTimeNormalForm::Poisoned { .. }) => None,
+            Ok(operand_type) => Some(operand_type),
+            Err(error) => {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "could not determine a compile-time operator operand type",
+                        Label::new(operand.span(), error.to_string()),
+                    ),
+                );
+
+                None
+            }
+        }
+    }
+
+    /// Explains every operand that failed the provisional callable's exact signature.
+    fn diagnose_provisional_compile_time_signature_mismatch(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        operands: [&ExpressionSyntax; 2],
+        actual_types: &[CompileTimeNormalForm; 2],
+        expected_types: &[CompileTimeNormalForm; 2],
+    ) {
+        let mut mismatches = operands
+            .into_iter()
+            .zip(actual_types.iter().zip(expected_types.iter()))
+            .filter(|(_, (actual, expected))| actual != expected)
+            .map(|(operand, (actual, _))| (operand.span(), self.display_normalized_type(actual)));
+        let (first_span, first_type) = mismatches
+            .next()
+            .expect("a rejected exact signature has at least one mismatched operand");
+        let mut diagnostic = Diagnostic::new(
+            Severity::Error,
+            "compile-time addition requires `Int32` operands",
+            Label::new(first_span, format!("this operand has type `{first_type}`")),
+        );
+        for (span, actual_type) in mismatches {
+            diagnostic = diagnostic.with_secondary_label(Label::new(
+                span,
+                format!("this operand also has type `{actual_type}`"),
+            ));
+        }
+        self.emit_inference_diagnostic(inference_root, diagnostic);
+    }
+
+    /// Normalizes the semantic type already established for one generic argument operand.
+    ///
+    /// Runtime-only operands still have checked types even though they cannot
+    /// cross the generic-argument evaluation boundary. Rigid parameters under
+    /// a signature currently being assembled use the explicit body environment
+    /// because their durable signature fact may not have been published yet;
+    /// every other compile-time term uses the program-owned type normalizer.
+    fn normalize_compile_time_argument_type(
+        &self,
+        argument: SpecializationArgument,
+        environment: &FunctionBodyEnvironment<'_>,
+    ) -> Result<CompileTimeNormalForm, CompileTimeNormalizationError> {
+        let normalizer = CompileTimeNormalizer::new(
+            &self.types,
+            &self.declarations,
+            &self.protocols,
+            &self.semantic_database,
+            &self.compile_time_terms,
+        );
+        let normalization_environment = normalizer.empty_environment();
+
+        match argument {
+            SpecializationArgument::RuntimeOnly { checked_type } => normalizer.normalize(
+                checked_type.as_compile_time_term(),
+                &normalization_environment,
+            ),
+            SpecializationArgument::CompileTime(CompileTimeTerm::RigidParameter(declaration)) => {
+                if let Some(parameter) = environment
+                    .generic_parameters
+                    .iter()
+                    .find(|parameter| parameter.declaration() == declaration)
+                {
+                    normalizer.normalize(
+                        parameter.declared_type().as_compile_time_term(),
+                        &normalization_environment,
+                    )
+                } else {
+                    normalizer.normalize_type_of(
+                        CompileTimeTerm::RigidParameter(declaration),
+                        &normalization_environment,
+                    )
+                }
+            }
+            SpecializationArgument::CompileTime(term) => {
+                normalizer.normalize_type_of(term, &normalization_environment)
+            }
+        }
     }
 
     fn diagnose_wrong_generic_argument_count(

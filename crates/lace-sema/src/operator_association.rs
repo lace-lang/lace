@@ -15,9 +15,10 @@
 //! selected by declared precedence.
 //!
 //! The provisional single-occurrence compile-time addition evaluator remains a
-//! separate bootstrap path. Passing runtime sequences through this module does
-//! not broaden compile-time evaluation or confer intrinsic authority on an
-//! operator spelling.
+//! separate bootstrap path with its own non-provider metadata and callable
+//! identities. Passing runtime sequences through this module does not broaden
+//! compile-time evaluation, expose that bridge to provider lookup, or confer
+//! intrinsic authority on an operator spelling.
 //!
 //! The implementation uses an operator-precedence stack. Operators on that
 //! stack have already been compared as actual neighbors, and every operator to

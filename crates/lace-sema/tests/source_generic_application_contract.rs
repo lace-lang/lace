@@ -203,7 +203,7 @@ fn multi_operator_compile_time_sequence_preserves_the_precedence_boundary() {
         "func value<N: Int32>() -> Int32 { return N }\n\
          func main() -> Int32 { return value<1 + 2 * 3>() }\n",
         "compile-time infix sequences with more than one operator are not implemented yet",
-        "operator precedence resolution is a later capability",
+        "this compile-time expression contains more than one operator application",
         "1 + 2 * 3",
     );
 }
