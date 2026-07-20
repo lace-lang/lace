@@ -2,9 +2,10 @@
 //!
 //! These tests deliberately build semantic terms through public APIs rather
 //! than through source infix syntax.  They specify the kernel that later
-//! source checking will call after it has resolved `+` to the compiler-known
-//! integer-add intrinsic.  In particular, normalization preserves declaration
-//! identity and operand order; it is not an algebraic theorem prover.
+//! source checking will call after ordinary overload selection has resolved `+`
+//! to the exact validated standard-add declaration. In particular,
+//! normalization preserves declaration identity and operand order; it is not an
+//! algebraic theorem prover.
 
 use lace_literate::TokenRange;
 use lace_sema::{

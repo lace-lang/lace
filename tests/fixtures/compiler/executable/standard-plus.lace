@@ -1,0 +1,11 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --emit executable -o %{artifact}
+// RUN: exit 3 -- %{artifact}
+
+// The standard `Int32` operator is an ordinary embedded-prelude function. This
+// bare runtime occurrence must select that declaration and reach its checked
+// kernel implementation through the same source-to-native path as any call.
+func main() -> Int32
+{
+    return 1 + 2
+}

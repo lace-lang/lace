@@ -270,7 +270,7 @@ fn distinct_value_arguments_materialize_distinct_integer_constants() {
 
 #[test]
 fn canonical_folding_shares_one_instance_and_materializes_the_folded_value() {
-    let dump = specialized_dump(
+    let dump = specialized_dump_with_prelude(
         "func value<N: Int32>() -> Int32 { return N }\n\
          func offset<M: Int32>() -> Int32 { return value<M + 1>() }\n\
          func from_sum() -> Int32 { return offset<3>() }\n\
@@ -511,7 +511,7 @@ fn specialized_dump(text: &str) -> String {
 fn specialized_dump_with_prelude(text: &str) -> String {
     let program = lower_with_prelude(text);
     let plan = plan_monomorphic_specializations(&program)
-        .expect("the conversion contract should have a finite concrete plan");
+        .expect("the prelude-backed type-specialization contract should have a finite plan");
     dump_type_specialized_lir(&program, &plan)
 }
 
@@ -531,7 +531,7 @@ fn parse_module(text: &str) -> ModuleSyntax {
 fn lower_with_prelude(text: &str) -> GenericLIRProgram {
     let mut sources = SourceManager::new();
     let prelude_id = sources.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE);
-    let user_id = sources.add_source("type-specialization-conversion.lace", text);
+    let user_id = sources.add_source("type-specialization-prelude-contract.lace", text);
     let prelude = parse_source(&sources, prelude_id);
     let user = parse_source(&sources, user_id);
     let checked = check_modules_with_prelude_and_scraps(
@@ -540,7 +540,7 @@ fn lower_with_prelude(text: &str) -> GenericLIRProgram {
         &[],
         &[],
     )
-    .expect("the embedded prelude and conversion fixture should check");
+    .expect("the embedded prelude and type-specialization fixture should check");
     lace_ir::lower_checked_program(&checked)
 }
 

@@ -9,8 +9,10 @@
 
 use lace_literate::TokenRange;
 use lace_sema::{
-    check_module, CheckedProgram, HIRCallExpression, HIRDeclaration, HIRExpression, HIRFunction,
-    HIRGenericDeclaration, HIRStatement, SemanticQuery, TypeConvertibilityWitness,
+    check_module, check_modules_with_prelude_and_scraps, CheckedProgram, HIRCallExpression,
+    HIRDeclaration, HIRExpression, HIRFunction, HIRGenericDeclaration, HIRStatement,
+    ModuleSyntaxInput, PreludeSyntaxInput, SemanticQuery, TypeConvertibilityWitness,
+    EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
@@ -109,12 +111,13 @@ fn generic_argument_arity_filters_candidates_before_runtime_call_checking() {
 
 #[test]
 fn only_the_selected_candidate_interns_an_environment_and_specialized_fact() {
-    let checked = check(
+    let checked = check_with_standard_prelude(
         "func choose<N: Int32>(value: Int32) -> Int32 { return value }\n\
          func choose<N: Int32>(value: Int) -> Int32 { return 0 }\n\
          func from_sum(value: Int32) -> Int32 { return choose<3 + 1>(value) }\n\
          func from_literal(value: Int32) -> Int32 { return choose<4>(value) }\n",
-    );
+    )
+    .expect("the standard addition declaration should elaborate the explicit argument");
     let from_sum = returned_call(function_named(&checked, "from_sum"));
     let from_literal = returned_call(function_named(&checked, "from_literal"));
     let selected_query = SemanticQuery::CallableSignature(from_sum.callee());
@@ -122,8 +125,8 @@ fn only_the_selected_candidate_interns_an_environment_and_specialized_fact() {
     assert_eq!(from_sum.callee(), from_literal.callee());
     assert_eq!(
         checked.declarations().substitution_environment_count(),
-        2,
-        "the empty environment and selected specialization should be the only frames",
+        3,
+        "only the empty frame, prelude conversion specialization, and selected call should exist",
     );
     assert!(checked.semantic_database().record(selected_query).is_some());
 }
@@ -209,6 +212,27 @@ fn check(text: &str) -> CheckedProgram {
     check_module(&parse_module(text)).expect("the explicit generic overload fixture should check")
 }
 
+fn check_with_standard_prelude(text: &str) -> Result<CheckedProgram, lace_sema::SemanticError> {
+    let mut sources = SourceManager::new();
+    let prelude = parse_named_module(
+        &mut sources,
+        EMBEDDED_PRELUDE_SOURCE_NAME,
+        EMBEDDED_PRELUDE_SOURCE,
+    );
+    let module = parse_named_module(
+        &mut sources,
+        "explicit-generic-overload-contract.lace",
+        text,
+    );
+
+    check_modules_with_prelude_and_scraps(
+        PreludeSyntaxInput::new(&prelude),
+        &[ModuleSyntaxInput::new(0, &module)],
+        &[],
+        &[],
+    )
+}
+
 fn function_named<'program>(
     program: &'program CheckedProgram,
     name: &str,
@@ -289,7 +313,15 @@ fn returned_call(function: &HIRFunction) -> &HIRCallExpression {
 
 fn parse_module(text: &str) -> ModuleSyntax {
     let mut sources = SourceManager::new();
-    let source_id = sources.add_source("explicit-generic-overload-contract.lace", text);
+    parse_named_module(
+        &mut sources,
+        "explicit-generic-overload-contract.lace",
+        text,
+    )
+}
+
+fn parse_named_module(sources: &mut SourceManager, source_name: &str, text: &str) -> ModuleSyntax {
+    let source_id = sources.add_source(source_name, text);
     let source = sources.source(source_id).expect("test source should exist");
     let whole_file_span = source
         .span(BytePosition::new(0), source.text().end_position())

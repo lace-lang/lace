@@ -9,9 +9,10 @@
 
 use lace_literate::TokenRange;
 use lace_sema::{
-    check_module, CheckedProgram, CompileTimeNormalForm, CompileTimeTerm, HIRCallExpression,
-    HIRDeclaration, HIRExpression, HIRFunction, HIRStatement, NameLookup, SemanticFact,
-    SemanticQuery, TypeConvertibilityWitness,
+    check_module, check_modules_with_prelude_and_scraps, CheckedProgram, CompileTimeNormalForm,
+    CompileTimeTerm, HIRCallExpression, HIRDeclaration, HIRExpression, HIRFunction, HIRStatement,
+    ModuleSyntaxInput, NameLookup, PreludeSyntaxInput, SemanticFact, SemanticQuery,
+    TypeConvertibilityWitness, EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
@@ -85,13 +86,14 @@ fn parenthesized_alias_value_is_the_same_concrete_type_value() {
 
 #[test]
 fn parenthesized_required_generic_arguments_keep_canonical_meaning() {
-    let checked = check(
+    let checked = check_with_standard_prelude(
         "func identity<T>(value: T) -> T { return value }\n\
          func value<N: Int32>() -> Int32 { return N }\n\
          func from_parenthesized_type() -> Int32 { return identity<((Int32))>(7) }\n\
          func from_parenthesized_sum() -> Int32 { return value<((3 + 1))>() }\n\
          func from_literal() -> Int32 { return value<4>() }\n",
-    );
+    )
+    .expect("the standard prelude should supply the grouped addition declaration");
     let type_call = returned_call(function_named(&checked, "from_parenthesized_type"));
     let type_frame = checked
         .declarations()
@@ -182,9 +184,30 @@ fn check(text: &str) -> CheckedProgram {
     check_module(&module).expect("parentheses should preserve the enclosed semantic meaning")
 }
 
+fn check_with_standard_prelude(text: &str) -> Result<CheckedProgram, lace_sema::SemanticError> {
+    let mut sources = SourceManager::new();
+    let prelude = parse_named_module(
+        &mut sources,
+        EMBEDDED_PRELUDE_SOURCE_NAME,
+        EMBEDDED_PRELUDE_SOURCE,
+    );
+    let module = parse_named_module(&mut sources, "parenthesized-expression-contract.lace", text);
+
+    check_modules_with_prelude_and_scraps(
+        PreludeSyntaxInput::new(&prelude),
+        &[ModuleSyntaxInput::new(0, &module)],
+        &[],
+        &[],
+    )
+}
+
 fn parse_module(text: &str) -> ModuleSyntax {
     let mut sources = SourceManager::new();
-    let source_id = sources.add_source("parenthesized-expression-contract.lace", text);
+    parse_named_module(&mut sources, "parenthesized-expression-contract.lace", text)
+}
+
+fn parse_named_module(sources: &mut SourceManager, source_name: &str, text: &str) -> ModuleSyntax {
+    let source_id = sources.add_source(source_name, text);
     let source = sources.source(source_id).expect("test source should exist");
     let whole_file_span = source
         .span(BytePosition::new(0), source.text().end_position())

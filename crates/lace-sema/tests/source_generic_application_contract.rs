@@ -9,9 +9,11 @@
 
 use lace_literate::TokenRange;
 use lace_sema::{
-    check_module, CheckedProgram, CompileTimeIntrinsic, CompileTimeNormalForm, CompileTimeTerm,
-    HIRCallExpression, HIRDeclaration, HIRExpression, HIRFunction, HIRGenericDeclaration,
-    HIRStatement, NeutralCompileTimeTerm, TypeConvertibilityWitness,
+    check_module, check_modules_with_prelude_and_scraps, CheckedProgram, CompileTimeIntrinsic,
+    CompileTimeNormalForm, CompileTimeTerm, HIRCallExpression, HIRDeclaration, HIRExpression,
+    HIRFunction, HIRGenericDeclaration, HIRStatement, ModuleSyntaxInput, NeutralCompileTimeTerm,
+    PreludeSyntaxInput, TypeConvertibilityWitness, EMBEDDED_PRELUDE_SOURCE,
+    EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
@@ -212,13 +214,13 @@ fn rigid_type_argument_specializes_a_call_without_losing_parametric_types() {
 }
 
 #[test]
-fn unsupported_compile_time_operator_is_diagnosed_at_its_token() {
+fn a_selected_runtime_only_operator_is_rejected_at_the_generic_argument_boundary() {
     assert_one_diagnostic(
         "func value<N: Int32>() -> Int32 { return N }\n\
          func main() -> Int32 { return value<3 * 1>() }\n",
-        "compile-time operator `*` is not implemented yet",
-        "the prototype currently supports only `+` in compile-time infix expressions",
-        "*",
+        "generic argument 1 to `value` is not available at compile time",
+        "this expression requires runtime evaluation",
+        "3 * 1",
     );
 }
 
@@ -330,8 +332,8 @@ fn assert_one_diagnostic(
     expected_primary_message: &str,
     primary_source: &str,
 ) {
-    let module = parse_module(text);
-    let error = check_module(&module).expect_err("the source should be rejected semantically");
+    let error =
+        check_with_standard_prelude(text).expect_err("the source should be rejected semantically");
     let [diagnostic] = error.diagnostics() else {
         panic!("the invalid application should produce exactly one diagnostic");
     };
@@ -415,13 +417,42 @@ fn type_value(checked_type: lace_sema::CheckedTypeTerm) -> lace_sema::ConcreteVa
 }
 
 fn check(text: &str) -> CheckedProgram {
-    let module = parse_module(text);
-    check_module(&module).expect("the explicit source specialization should check")
+    check_with_standard_prelude(text)
+        .expect("the standard-prelude source specialization should check")
+}
+
+fn check_with_standard_prelude(text: &str) -> Result<CheckedProgram, lace_sema::SemanticError> {
+    let mut sources = SourceManager::new();
+    let prelude = parse_named_module(
+        &mut sources,
+        EMBEDDED_PRELUDE_SOURCE_NAME,
+        EMBEDDED_PRELUDE_SOURCE,
+    );
+    let module = parse_named_module(
+        &mut sources,
+        "source-generic-application-contract.lace",
+        text,
+    );
+
+    check_modules_with_prelude_and_scraps(
+        PreludeSyntaxInput::new(&prelude),
+        &[ModuleSyntaxInput::new(0, &module)],
+        &[],
+        &[],
+    )
 }
 
 fn parse_module(text: &str) -> ModuleSyntax {
     let mut sources = SourceManager::new();
-    let source_id = sources.add_source("source-generic-application-contract.lace", text);
+    parse_named_module(
+        &mut sources,
+        "source-generic-application-contract.lace",
+        text,
+    )
+}
+
+fn parse_named_module(sources: &mut SourceManager, source_name: &str, text: &str) -> ModuleSyntax {
+    let source_id = sources.add_source(source_name, text);
     let source = sources.source(source_id).expect("test source should exist");
     let whole_file_span = source
         .span(BytePosition::new(0), source.text().end_position())

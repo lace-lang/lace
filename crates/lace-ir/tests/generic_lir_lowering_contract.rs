@@ -16,7 +16,11 @@ use lace_ir::{
     GenericLIRValueID,
 };
 use lace_literate::TokenRange;
-use lace_source::{BytePosition, SourceManager};
+use lace_sema::{
+    check_modules_with_prelude_and_scraps, ModuleSyntaxInput, PreludeSyntaxInput,
+    EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
+};
+use lace_source::{BytePosition, SourceID, SourceManager};
 use lace_syntax::ModuleSyntax;
 
 const CONSTRAINED_PROGRAM: &str = "\
@@ -272,7 +276,7 @@ fn a_compile_time_binder_used_at_runtime_is_materialized_explicitly() {
 
 #[test]
 fn definitionally_equal_concrete_calls_share_one_environment_and_template() {
-    let lir = lower(
+    let lir = lower_with_prelude(
         "func value<N: Int32>() -> Int32 { return N }\n\
          func from_sum() -> Int32 { return value<3 + 1>() }\n\
          func from_literal() -> Int32 { return value<4>() }\n",
@@ -387,7 +391,7 @@ fn generic_forwarding_uses_the_callers_rigid_term_without_duplicating_a_template
 
 #[test]
 fn symbolic_value_application_retains_an_owned_intrinsic_term() {
-    let lir = lower(
+    let lir = lower_with_prelude(
         "func value<N: Int32>() -> Int32 { return N }\n\
          func offset<M: Int32>() -> Int32 { return value<M + 1>() }\n",
     );
@@ -910,6 +914,31 @@ fn lower(text: &str) -> GenericLIRProgram {
 fn parse_module(text: &str) -> ModuleSyntax {
     let mut sources = SourceManager::new();
     let source_id = sources.add_source("generic-lir-lowering-contract.lace", text);
+    parse_source(&sources, source_id)
+}
+
+/// Checks source-level operator use through the same embedded prelude as the compiler driver.
+///
+/// Most contracts in this file deliberately remain kernel-only. Compile-time
+/// `+`, however, is ordinary declaration-backed syntax, so only fixtures that
+/// use it cross the production prelude boundary before generic lowering.
+fn lower_with_prelude(text: &str) -> GenericLIRProgram {
+    let mut sources = SourceManager::new();
+    let prelude_id = sources.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE);
+    let user_id = sources.add_source("generic-lir-lowering-contract.lace", text);
+    let prelude = parse_source(&sources, prelude_id);
+    let user = parse_source(&sources, user_id);
+    let checked = check_modules_with_prelude_and_scraps(
+        PreludeSyntaxInput::new(&prelude),
+        &[ModuleSyntaxInput::new(0, &user)],
+        &[],
+        &[],
+    )
+    .expect("the embedded prelude and generic LIR contract source should check");
+    lace_ir::lower_checked_program(&checked)
+}
+
+fn parse_source(sources: &SourceManager, source_id: SourceID) -> ModuleSyntax {
     let source = sources.source(source_id).expect("test source should exist");
     let whole_file_span = source
         .span(BytePosition::new(0), source.text().end_position())

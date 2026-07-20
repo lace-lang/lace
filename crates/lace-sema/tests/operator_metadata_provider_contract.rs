@@ -9,7 +9,7 @@ mod support;
 
 use lace_sema::{
     check_modules_with_prelude_and_scraps, check_modules_with_scraps, ModuleSyntaxInput,
-    PreludeSyntaxInput,
+    PreludeSyntaxInput, EMBEDDED_PRELUDE_SOURCE,
 };
 use lace_source::{SourceManager, Span};
 use lace_syntax::OperatorFixity;
@@ -229,18 +229,11 @@ fn user_operator_metadata_cannot_redeclare_a_prelude_exact_key() {
 #[test]
 fn user_functions_link_to_operator_metadata_supplied_by_the_prelude_provider() {
     let mut sources = SourceManager::new();
-    let prelude = support::parse_module(
-        &mut sources,
-        "<lace-prelude>",
-        &format!(
-            "{STANDARD_PRELUDE}precedence Addition {{}}\n\
-             infix operator + : Addition\n"
-        ),
-    );
+    let prelude = support::parse_module(&mut sources, "<lace-prelude>", EMBEDDED_PRELUDE_SOURCE);
     let user = support::parse_module(
         &mut sources,
         "user.lace",
-        "infix func +(left: Int32, right: Int32) -> Int32 { return left }\n",
+        "infix func +(left: Bool, right: Bool) -> Bool { return left }\n",
     );
     let checked = check_modules_with_prelude_and_scraps(
         PreludeSyntaxInput::new(&prelude),
@@ -256,7 +249,11 @@ fn user_functions_link_to_operator_metadata_supplied_by_the_prelude_provider() {
         .unwrap();
 
     assert_eq!(metadata.operator_providers(operator).unwrap().len(), 1);
-    assert_eq!(metadata.callables(operator).unwrap().len(), 1);
+    assert_eq!(
+        metadata.callables(operator).unwrap().len(),
+        2,
+        "the prelude Int32 implementation and user Bool implementation share one operator"
+    );
 }
 
 fn duplicate_snapshot(modules: &[ModuleSyntaxInput<'_>]) -> Vec<(String, Span, Vec<Span>)> {

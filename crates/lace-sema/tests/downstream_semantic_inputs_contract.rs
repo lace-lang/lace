@@ -11,16 +11,10 @@ use lace_sema::{
     check_module, check_modules_with_prelude_and_scraps, CheckedProgram, CompileTimeIntrinsic,
     CompileTimeNormalForm, CompileTimeNormalizationError, CompileTimeTerm, CompileTimeTermStore,
     DeclContentKind, DeclRef, HIRDeclaration, HIRGenericDeclaration, ModuleSyntaxInput, NameLookup,
-    NeutralCompileTimeTerm, PreludeSyntaxInput, SemanticError,
+    NeutralCompileTimeTerm, PreludeSyntaxInput, SemanticError, EMBEDDED_PRELUDE_SOURCE,
 };
 use lace_source::{BytePosition, SourceID, SourceManager};
 use lace_syntax::ModuleSyntax;
-
-const PRELUDE: &str = "interface ImplicitlyConvertibleTo<Destination: Type>\n\
-                       {\n\
-                           func convert_implicitly(this) -> Destination\n\
-                       }\n\
-                       func prelude_value() -> Int32 { return 1 }\n";
 
 #[test]
 fn program_owned_normalization_remains_available_after_checking() {
@@ -101,7 +95,7 @@ fn function_definitions_cover_module_prelude_and_implementation_members() {
         unique_in_scope(&checked, prelude.declaration_scope(), "prelude_value");
     let implementation_declaration = unique_in_scope(
         &checked,
-        only_implementation_member_scope(&checked),
+        implementation_member_scope_containing(&checked, "implementation_value"),
         "implementation_value",
     );
 
@@ -132,10 +126,15 @@ fn function_definitions_cover_module_prelude_and_implementation_members() {
         1,
         "user-module HIR remains the source-root view rather than a definition inventory"
     );
-    assert_eq!(
-        prelude.module().declarations().len(),
-        1,
-        "prelude HIR remains separate from user-module HIR"
+    assert!(
+        prelude.module().declarations().iter().any(|declaration| {
+            matches!(
+                declaration,
+                HIRDeclaration::Function(function)
+                    if function.declaration() == prelude_declaration
+            )
+        }),
+        "the fixture function should remain in prelude HIR rather than user HIR"
     );
 }
 
@@ -179,23 +178,27 @@ fn generic_named<'program>(
         .unwrap_or_else(|| panic!("expected a generic declaration named `{name}`"))
 }
 
-fn only_implementation_member_scope(program: &CheckedProgram) -> lace_sema::ScopeID {
-    let [binding] = program.declarations().implementation_bindings() else {
-        panic!("the fixture should contain exactly one implementation")
-    };
-    let binding = program
+fn implementation_member_scope_containing(
+    program: &CheckedProgram,
+    member_name: &str,
+) -> lace_sema::ScopeID {
+    program
         .declarations()
-        .binding(*binding)
-        .expect("the implementation binding should resolve");
-    let content = program
-        .declarations()
-        .content(binding.outermost_content())
-        .expect("the implementation binding should own content");
-    let DeclContentKind::Implementation(implementation) = content.kind() else {
-        panic!("the implementation inventory should contain implementation content")
-    };
-
-    implementation.member_scope()
+        .implementation_bindings()
+        .iter()
+        .filter_map(|binding| program.declarations().binding(*binding))
+        .filter_map(|binding| program.declarations().content(binding.outermost_content()))
+        .filter_map(|content| match content.kind() {
+            DeclContentKind::Implementation(implementation) => Some(implementation.member_scope()),
+            _ => None,
+        })
+        .find(|scope| {
+            !matches!(
+                program.declarations().lookup_direct(*scope, member_name),
+                NameLookup::NotFound
+            )
+        })
+        .unwrap_or_else(|| panic!("an implementation should declare `{member_name}`"))
 }
 
 fn unique_in_scope(program: &CheckedProgram, scope: lace_sema::ScopeID, name: &str) -> DeclRef {
@@ -223,7 +226,9 @@ struct Fixture {
 impl Fixture {
     fn new(user_text: &str) -> Self {
         let mut sources = SourceManager::new();
-        let prelude_source = sources.add_source("<test-prelude>", PRELUDE);
+        let prelude_text =
+            format!("{EMBEDDED_PRELUDE_SOURCE}\nfunc prelude_value() -> Int32 {{ return 1 }}\n");
+        let prelude_source = sources.add_source("<test-prelude>", prelude_text);
         let user_source = sources.add_source("downstream-semantic-inputs-contract.lace", user_text);
         let prelude = parse_module(&sources, prelude_source);
         let user = parse_module(&sources, user_source);

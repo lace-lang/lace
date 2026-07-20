@@ -12,7 +12,11 @@ use lace_ir::{
     GenericLIRProgram, MonomorphizationPlan, PlannedCallable,
 };
 use lace_literate::TokenRange;
-use lace_source::{BytePosition, SourceManager};
+use lace_sema::{
+    check_modules_with_prelude_and_scraps, ModuleSyntaxInput, PreludeSyntaxInput,
+    EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
+};
+use lace_source::{BytePosition, SourceID, SourceManager};
 use lace_syntax::ModuleSyntax;
 
 #[test]
@@ -146,7 +150,7 @@ fn concrete_types_forward_through_multiple_generic_call_frames() {
 
 #[test]
 fn normalized_value_arguments_share_one_canonical_specialization_key() {
-    let program = lower(
+    let program = lower_with_prelude(
         "func value<N: Int32>() -> Int32 { return N }\n\
          func offset<M: Int32>() -> Int32 { return value<M + 1>() }\n\
          func from_sum() -> Int32 { return offset<3>() }\n\
@@ -220,7 +224,7 @@ fn changing_key_recursion_reports_one_diagnostic_at_the_recursive_call() {
     let call_start = source
         .find(RECURSIVE_CALL)
         .expect("the recursive call should occur in the test source");
-    let program = lower(source);
+    let program = lower_with_prelude(source);
     let error = plan_monomorphic_specializations(&program)
         .expect_err("a changing-key recursive lineage is not finitely plannable");
     let [diagnostic] = error.diagnostics() else {
@@ -257,7 +261,7 @@ fn changing_key_recursion_is_independent_of_a_shared_instances_first_caller() {
         let expected_start = source
             .find(RECURSIVE_CALL)
             .expect("the changing-key call should occur in each source order");
-        let program = lower(source);
+        let program = lower_with_prelude(source);
         let error = plan_monomorphic_specializations(&program)
             .expect_err("both root orders expose the same changing-key call path");
         let [diagnostic] = error.diagnostics() else {
@@ -394,6 +398,31 @@ fn lower(text: &str) -> GenericLIRProgram {
 fn parse_module(text: &str) -> ModuleSyntax {
     let mut sources = SourceManager::new();
     let source_id = sources.add_source("specialization-planning-contract.lace", text);
+    parse_source(&sources, source_id)
+}
+
+/// Checks source-level operator use through the compiler driver's embedded prelude.
+///
+/// Specialization planning consumes already-checked declaration identity. Only
+/// fixtures containing ordinary `+` syntax need this setup; kernel-only planner
+/// contracts continue to use `lower` so their reachable inventories stay local.
+fn lower_with_prelude(text: &str) -> GenericLIRProgram {
+    let mut sources = SourceManager::new();
+    let prelude_id = sources.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE);
+    let user_id = sources.add_source("specialization-planning-contract.lace", text);
+    let prelude = parse_source(&sources, prelude_id);
+    let user = parse_source(&sources, user_id);
+    let checked = check_modules_with_prelude_and_scraps(
+        PreludeSyntaxInput::new(&prelude),
+        &[ModuleSyntaxInput::new(0, &user)],
+        &[],
+        &[],
+    )
+    .expect("the embedded prelude and specialization-planning contract source should check");
+    lace_ir::lower_checked_program(&checked)
+}
+
+fn parse_source(sources: &SourceManager, source_id: SourceID) -> ModuleSyntax {
     let source = sources.source(source_id).expect("test source should exist");
     let whole_file_span = source
         .span(BytePosition::new(0), source.text().end_position())

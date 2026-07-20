@@ -1,98 +1,101 @@
-//! Cross-phase contracts for prelude-only executable `Int32` kernel calls.
+//! Cross-phase contracts for standard `Int32` operator wrappers.
 //!
-//! Standard arithmetic and comparison operators remain outside this increment.
-//! A test-only extension of the ordinary Lace prelude makes the hidden kernel
-//! declarations reachable through trusted source, proving semantic selection
-//! and every later identity map without publishing a temporary user API.
+//! Ordinary source association and overload resolution select declarations in
+//! the embedded Lace prelude. Generic LIR must preserve that ordinary function
+//! edge, while each selected prelude body retains its exact hidden kernel call.
+//! Specialization and monomorphic sealing must preserve both identities rather
+//! than rediscovering either meaning from a symbolic spelling.
 
 use lace_ir::{
     dump_monomorphic_lir, dump_monomorphization_plan, dump_type_specialized_lir,
     lower_checked_program, monomorphize_lir, plan_monomorphic_specializations,
     GenericLIRCallableReference, GenericLIRFunction, GenericLIRInstructionKind,
-    GenericLIRKernelIntrinsic, GenericLIRProgram, MonomorphicLIRCallable,
-    MonomorphicLIRKernelIntrinsic,
+    GenericLIRKernelIntrinsic, GenericLIRProgram, MonomorphicLIRCallable, MonomorphicLIRFunction,
+    MonomorphicLIRInstructionKind, MonomorphicLIRKernelIntrinsic,
 };
 use lace_literate::TokenRange;
 use lace_sema::{
     check_modules_with_prelude_and_scraps, ModuleSyntaxInput, PreludeSyntaxInput,
-    EMBEDDED_PRELUDE_SOURCE,
+    EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 use lace_source::{BytePosition, SourceID, SourceManager};
 use lace_syntax::ModuleSyntax;
 
 #[test]
-fn trusted_prelude_calls_preserve_exact_int32_kernel_identities_through_every_lir() {
-    let generic = executable_int32_kernel_program();
+fn standard_int32_operators_preserve_wrapper_and_kernel_identities_through_every_lir() {
+    let generic = standard_int32_operator_program();
     let cases = [
         (
-            "test_checked_add",
+            "add",
+            "+",
             GenericLIRKernelIntrinsic::CheckedAddInt32,
             MonomorphicLIRKernelIntrinsic::CheckedAddInt32,
             "checked_add_int32",
         ),
         (
-            "test_checked_subtract",
+            "subtract",
+            "-",
             GenericLIRKernelIntrinsic::CheckedSubtractInt32,
             MonomorphicLIRKernelIntrinsic::CheckedSubtractInt32,
             "checked_subtract_int32",
         ),
         (
-            "test_checked_multiply",
+            "multiply",
+            "*",
             GenericLIRKernelIntrinsic::CheckedMultiplyInt32,
             MonomorphicLIRKernelIntrinsic::CheckedMultiplyInt32,
             "checked_multiply_int32",
         ),
         (
-            "test_signed_less_than",
+            "compare",
+            "<",
             GenericLIRKernelIntrinsic::SignedLessThanInt32,
             MonomorphicLIRKernelIntrinsic::SignedLessThanInt32,
             "signed_less_than_int32",
         ),
     ];
 
-    for (name, expected, _, _) in cases {
-        let function = generic_function_named(&generic, name);
-        let [left, right] = function.parameters() else {
-            panic!("`{name}` should retain two ordered Int32 parameters")
-        };
-        let [instruction] = function.blocks()[0].instructions() else {
-            panic!("`{name}` should lower to one kernel call")
-        };
-        let GenericLIRInstructionKind::Call {
-            callable: GenericLIRCallableReference::KernelIntrinsic(actual),
-            arguments,
-        } = instruction.kind()
-        else {
-            panic!("`{name}` should preserve its exact semantic kernel selection")
-        };
-        assert_eq!(*actual, expected);
-        assert_eq!(arguments, &[left.value(), right.value()]);
-        assert_eq!(instruction.result_type(), function.return_type());
+    for (user_name, wrapper_name, expected_kernel, _, _) in cases {
+        let wrapper = generic_function_named(&generic, wrapper_name);
+        let user = generic_function_named(&generic, user_name);
+        assert_generic_ordinary_call(user, wrapper);
+        assert_generic_kernel_wrapper(wrapper, expected_kernel);
     }
 
     let plan = plan_monomorphic_specializations(&generic)
-        .expect("the test-only executable Int32 wrappers should form a closed plan");
+        .expect("the standard operator call graph should form a finite closed plan");
     let monomorphic = monomorphize_lir(&generic)
-        .expect("all executable Int32 kernel contracts belong to monomorphic LIR");
+        .expect("every standard Int32 operator belongs to monomorphic LIR");
     let plan_dump = dump_monomorphization_plan(&generic, &plan);
     let specialized_dump = dump_type_specialized_lir(&generic, &plan);
     let monomorphic_dump = dump_monomorphic_lir(&monomorphic);
-    for (name, _, expected, stable_code) in cases {
-        let function = monomorphic
-            .functions()
-            .iter()
-            .find(|function| function.display_name() == name)
-            .unwrap_or_else(|| panic!("`{name}` should remain reachable after specialization"));
-        let [instruction] = function.blocks()[0].instructions() else {
-            panic!("`{name}` should retain one monomorphic instruction")
+
+    for (user_name, wrapper_name, _, expected_kernel, stable_code) in cases {
+        let wrapper = monomorphic_function_named(&monomorphic, wrapper_name);
+        let user = monomorphic_function_named(&monomorphic, user_name);
+        let [user_instruction] = user.blocks()[0].instructions() else {
+            panic!("`{user_name}` should retain one ordinary wrapper call")
         };
-        let MonomorphicLIRCallable::KernelIntrinsic(actual) = (match instruction.kind() {
-            lace_ir::MonomorphicLIRInstructionKind::Call { callable, .. } => *callable,
-            _ => panic!("`{name}` should remain a kernel call"),
-        }) else {
-            panic!("`{name}` should not become an ordinary function call")
+        let MonomorphicLIRInstructionKind::Call {
+            callable: MonomorphicLIRCallable::Function(actual_wrapper),
+            ..
+        } = user_instruction.kind()
+        else {
+            panic!("`{user_name}` must not become a direct kernel call")
         };
-        assert_eq!(actual, expected);
+        assert_eq!(*actual_wrapper, wrapper.id());
+
+        let [wrapper_instruction] = wrapper.blocks()[0].instructions() else {
+            panic!("the standard `{wrapper_name}` wrapper should retain one kernel call")
+        };
+        let MonomorphicLIRInstructionKind::Call {
+            callable: MonomorphicLIRCallable::KernelIntrinsic(actual_kernel),
+            ..
+        } = wrapper_instruction.kind()
+        else {
+            panic!("the standard `{wrapper_name}` wrapper should call its kernel identity")
+        };
+        assert_eq!(*actual_kernel, expected_kernel);
 
         for dump in [
             plan_dump.as_str(),
@@ -107,28 +110,54 @@ fn trusted_prelude_calls_preserve_exact_int32_kernel_identities_through_every_li
     }
 }
 
-fn executable_int32_kernel_program() -> GenericLIRProgram {
+fn assert_generic_ordinary_call(user: &GenericLIRFunction, wrapper: &GenericLIRFunction) {
+    let [left, right] = user.parameters() else {
+        panic!("the user operator function should retain two ordered operands")
+    };
+    let [instruction] = user.blocks()[0].instructions() else {
+        panic!("the user operator function should lower to one call")
+    };
+    let GenericLIRInstructionKind::Call {
+        callable: GenericLIRCallableReference::Function(actual_wrapper),
+        arguments,
+    } = instruction.kind()
+    else {
+        panic!("ordinary operator source must call its prelude declaration")
+    };
+    assert_eq!(actual_wrapper.template(), wrapper.id());
+    assert_eq!(arguments, &[left.value(), right.value()]);
+    assert_eq!(instruction.result_type(), user.return_type());
+}
+
+fn assert_generic_kernel_wrapper(
+    wrapper: &GenericLIRFunction,
+    expected: GenericLIRKernelIntrinsic,
+) {
+    let [left, right] = wrapper.parameters() else {
+        panic!("the standard wrapper should retain two ordered operands")
+    };
+    let [instruction] = wrapper.blocks()[0].instructions() else {
+        panic!("the standard wrapper should lower to one kernel call")
+    };
+    let GenericLIRInstructionKind::Call {
+        callable: GenericLIRCallableReference::KernelIntrinsic(actual),
+        arguments,
+    } = instruction.kind()
+    else {
+        panic!("the standard wrapper must retain its hidden kernel identity")
+    };
+    assert_eq!(*actual, expected);
+    assert_eq!(arguments, &[left.value(), right.value()]);
+    assert_eq!(instruction.result_type(), wrapper.return_type());
+}
+
+fn standard_int32_operator_program() -> GenericLIRProgram {
     let mut sources = SourceManager::new();
-    let prelude_text = format!(
-        "{EMBEDDED_PRELUDE_SOURCE}\n\
-         func test_checked_add(left: Int32, right: Int32) -> Int32 {{\n\
-             return __lace_checked_add_int32(left, right)\n\
-         }}\n\
-         func test_checked_subtract(left: Int32, right: Int32) -> Int32 {{\n\
-             return __lace_checked_subtract_int32(left, right)\n\
-         }}\n\
-         func test_checked_multiply(left: Int32, right: Int32) -> Int32 {{\n\
-             return __lace_checked_multiply_int32(left, right)\n\
-         }}\n\
-         func test_signed_less_than(left: Int32, right: Int32) -> Bool {{\n\
-             return __lace_signed_less_than_int32(left, right)\n\
-         }}\n"
-    );
-    let user_text = "func add(left: Int32, right: Int32) -> Int32 { return test_checked_add(left, right) }\n\
-                     func subtract(left: Int32, right: Int32) -> Int32 { return test_checked_subtract(left, right) }\n\
-                     func multiply(left: Int32, right: Int32) -> Int32 { return test_checked_multiply(left, right) }\n\
-                     func compare(left: Int32, right: Int32) -> Bool { return test_signed_less_than(left, right) }\n";
-    let prelude_source = sources.add_source("<int32-kernel-test-prelude>", prelude_text);
+    let user_text = "func add(left: Int32, right: Int32) -> Int32 { return left + right }\n\
+                     func subtract(left: Int32, right: Int32) -> Int32 { return left - right }\n\
+                     func multiply(left: Int32, right: Int32) -> Int32 { return left * right }\n\
+                     func compare(left: Int32, right: Int32) -> Bool { return left < right }\n";
+    let prelude_source = sources.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE);
     let user_source = sources.add_source("int32-kernel-lowering-contract.lace", user_text);
     let prelude = parse_module(&sources, prelude_source);
     let user = parse_module(&sources, user_source);
@@ -138,7 +167,7 @@ fn executable_int32_kernel_program() -> GenericLIRProgram {
         &[],
         &[],
     )
-    .expect("trusted prelude source should resolve every hidden Int32 kernel identity");
+    .expect("the embedded prelude should install every standard Int32 operator");
     lower_checked_program(&checked)
 }
 
@@ -157,6 +186,17 @@ fn generic_function_named<'program>(
                 == Some(name)
         })
         .unwrap_or_else(|| panic!("`{name}` should lower to generic LIR"))
+}
+
+fn monomorphic_function_named<'program>(
+    program: &'program lace_ir::MonomorphicLIRProgram,
+    name: &str,
+) -> &'program MonomorphicLIRFunction {
+    program
+        .functions()
+        .iter()
+        .find(|function| function.display_name() == name)
+        .unwrap_or_else(|| panic!("`{name}` should survive monomorphic sealing"))
 }
 
 fn parse_module(sources: &SourceManager, source_id: SourceID) -> ModuleSyntax {

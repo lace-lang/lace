@@ -7,6 +7,10 @@
 //! operations to exact program-owned identities. Downstream code consumes
 //! this registry; it never treats a matching source spelling as authority.
 
+mod standard_int32_operators;
+
+pub use standard_int32_operators::{StandardInt32OperatorRole, StandardInt32OperatorRoles};
+
 use lace_diagnostics::{Diagnostic, Label, Severity};
 use lace_source::Span;
 use lace_syntax::ModuleSyntax;
@@ -96,18 +100,28 @@ impl CheckedPrelude {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CompilerPreludeRoles {
     implicit_conversion: ImplicitConvertibilityRole,
+    standard_int32_operators: StandardInt32OperatorRoles,
 }
 
 impl CompilerPreludeRoles {
-    pub(crate) fn new(implicit_conversion: ImplicitConvertibilityRole) -> Self {
+    pub(crate) fn new(
+        implicit_conversion: ImplicitConvertibilityRole,
+        standard_int32_operators: StandardInt32OperatorRoles,
+    ) -> Self {
         Self {
             implicit_conversion,
+            standard_int32_operators,
         }
     }
 
     /// Returns the identities that define language-level implicit conversion.
     pub fn implicit_conversion(self) -> ImplicitConvertibilityRole {
         self.implicit_conversion
+    }
+
+    /// Returns the standard operator identities and `Int32` implementations.
+    pub fn standard_int32_operators(self) -> StandardInt32OperatorRoles {
+        self.standard_int32_operators
     }
 }
 
@@ -165,12 +179,15 @@ impl ImplicitConvertibilityRole {
 }
 
 impl SemanticChecker<'_> {
-    /// Validates and binds the prelude's implicit-conversion role atomically.
+    /// Validates and binds every compiler-known prelude role atomically.
     ///
-    /// Bootstrap performs one direct lookup by the normative source spelling.
-    /// Every fact published after this operation is identity based. In
-    /// particular, a same-named declaration in the inward user scope cannot
-    /// become compiler authority.
+    /// Bootstrap first validates the conversion interface and then the
+    /// standard operator family. No [`CompilerPreludeRoles`] value is
+    /// published unless both succeed. Each validator uses source spellings
+    /// only to find candidates in the prelude or metadata provider; every fact
+    /// published after this operation is identity based. In particular, a
+    /// same-named declaration in the inward user scope cannot become compiler
+    /// authority.
     pub(super) fn validate_compiler_prelude_roles(
         &mut self,
         prelude_span: Span,
@@ -412,7 +429,14 @@ impl SemanticChecker<'_> {
         })();
 
         match validation {
-            Ok(role) => Some(CompilerPreludeRoles::new(role)),
+            Ok(implicit_conversion) => {
+                let standard_int32_operators =
+                    self.validate_standard_int32_operator_roles(prelude_span)?;
+                Some(CompilerPreludeRoles::new(
+                    implicit_conversion,
+                    standard_int32_operators,
+                ))
+            }
             Err((span, detail)) => {
                 self.emit_invalid_prelude_role(span, detail);
                 None
@@ -421,9 +445,19 @@ impl SemanticChecker<'_> {
     }
 
     fn emit_invalid_prelude_role(&mut self, span: Span, detail: &'static str) {
+        self.emit_invalid_named_prelude_role("ImplicitlyConvertibleTo", span, detail);
+    }
+
+    /// Emits the uniform diagnostic owned by one compiler-known prelude role.
+    pub(super) fn emit_invalid_named_prelude_role(
+        &mut self,
+        role: &'static str,
+        span: Span,
+        detail: &'static str,
+    ) {
         self.emit_diagnostic(Diagnostic::new(
             Severity::Error,
-            "invalid prelude role `ImplicitlyConvertibleTo`",
+            format!("invalid prelude role `{role}`"),
             Label::new(span, detail),
         ));
     }

@@ -1,0 +1,480 @@
+//! Validation of the prelude's standard `Int32` operator identities.
+//!
+//! Operator syntax has two independently meaningful layers. Precedence groups
+//! and operator declarations determine how tokens associate, while ordinary
+//! function declarations participate in overload resolution. This module
+//! validates both layers and binds them together by program-owned identities.
+//! Later compiler work can consequently recognize the standard addition
+//! function only *after* ordinary overload resolution has selected it.
+
+use lace_source::Span;
+use lace_syntax::OperatorFixity;
+
+use crate::{
+    DeclContentKind, DeclOrigin, DeclRef, HIRExpression, HIRStatement, KernelIntrinsic,
+    OperatorCallable, OperatorCallableRole, OperatorDeclarationID, OperatorMetadataProviderID,
+    OperatorMetadataProviderSource, PrecedenceAssociativity, PrecedenceComparison,
+    PrecedenceGroupID, SemanticChecker, TypeConvertibilityWitness,
+};
+
+/// Validated metadata and ordinary function identity for one standard operator.
+///
+/// Keeping both identities prevents either symbolic spelling or a matching
+/// callable signature from independently impersonating standard-library
+/// meaning. `operator` governs source association; `function` is the exact
+/// overload candidate whose checked body delegates to the required kernel
+/// operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StandardInt32OperatorRole {
+    operator: OperatorDeclarationID,
+    function: DeclRef,
+}
+
+impl StandardInt32OperatorRole {
+    fn new(operator: OperatorDeclarationID, function: DeclRef) -> Self {
+        Self { operator, function }
+    }
+
+    /// Returns the operator declaration that gives the token its fixity and precedence.
+    pub fn operator(self) -> OperatorDeclarationID {
+        self.operator
+    }
+
+    /// Returns the exact ordinary prelude function implementing the operator.
+    pub fn function(self) -> DeclRef {
+        self.function
+    }
+}
+
+/// Complete compiler-known role for the standard `Int32` operator family.
+///
+/// The three group handles describe the normative precedence chain. Each
+/// operation then publishes its exact operator metadata and ordinary wrapper
+/// declaration. All handles belong to the checked program that owns this role;
+/// none are stable across independent semantic checks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StandardInt32OperatorRoles {
+    multiplication_precedence: PrecedenceGroupID,
+    addition_precedence: PrecedenceGroupID,
+    comparison_precedence: PrecedenceGroupID,
+    addition: StandardInt32OperatorRole,
+    subtraction: StandardInt32OperatorRole,
+    multiplication: StandardInt32OperatorRole,
+    less_than: StandardInt32OperatorRole,
+}
+
+impl StandardInt32OperatorRoles {
+    /// Returns the group in which standard multiplication associates.
+    pub fn multiplication_precedence(self) -> PrecedenceGroupID {
+        self.multiplication_precedence
+    }
+
+    /// Returns the group in which standard addition and subtraction associate.
+    pub fn addition_precedence(self) -> PrecedenceGroupID {
+        self.addition_precedence
+    }
+
+    /// Returns the non-associative group used by standard comparison.
+    pub fn comparison_precedence(self) -> PrecedenceGroupID {
+        self.comparison_precedence
+    }
+
+    /// Returns the standard checked `Int32 + Int32 -> Int32` role.
+    pub fn addition(self) -> StandardInt32OperatorRole {
+        self.addition
+    }
+
+    /// Returns the standard checked `Int32 - Int32 -> Int32` role.
+    pub fn subtraction(self) -> StandardInt32OperatorRole {
+        self.subtraction
+    }
+
+    /// Returns the standard checked `Int32 * Int32 -> Int32` role.
+    pub fn multiplication(self) -> StandardInt32OperatorRole {
+        self.multiplication
+    }
+
+    /// Returns the standard checked `Int32 < Int32 -> Bool` role.
+    pub fn less_than(self) -> StandardInt32OperatorRole {
+        self.less_than
+    }
+}
+
+/// Declarative contract for one standard operator wrapper.
+#[derive(Clone, Copy)]
+struct StandardOperatorContract {
+    spelling: &'static str,
+    role_name: &'static str,
+    result: StandardOperatorResult,
+    intrinsic: KernelIntrinsic,
+}
+
+#[derive(Clone, Copy)]
+enum StandardOperatorResult {
+    Int32,
+    Bool,
+}
+
+const ADDITION: StandardOperatorContract = StandardOperatorContract {
+    spelling: "+",
+    role_name: "Int32.+",
+    result: StandardOperatorResult::Int32,
+    intrinsic: KernelIntrinsic::CheckedAddInt32,
+};
+const SUBTRACTION: StandardOperatorContract = StandardOperatorContract {
+    spelling: "-",
+    role_name: "Int32.-",
+    result: StandardOperatorResult::Int32,
+    intrinsic: KernelIntrinsic::CheckedSubtractInt32,
+};
+const MULTIPLICATION: StandardOperatorContract = StandardOperatorContract {
+    spelling: "*",
+    role_name: "Int32.*",
+    result: StandardOperatorResult::Int32,
+    intrinsic: KernelIntrinsic::CheckedMultiplyInt32,
+};
+const LESS_THAN: StandardOperatorContract = StandardOperatorContract {
+    spelling: "<",
+    role_name: "Int32.<",
+    result: StandardOperatorResult::Bool,
+    intrinsic: KernelIntrinsic::SignedLessThanInt32,
+};
+
+impl SemanticChecker<'_> {
+    /// Validates the complete standard precedence and `Int32` wrapper family.
+    pub(super) fn validate_standard_int32_operator_roles(
+        &mut self,
+        prelude_span: Span,
+    ) -> Option<StandardInt32OperatorRoles> {
+        // Metadata sealing owns syntax-level duplicate, missing-reference, and
+        // cycle diagnostics. With no sealed store there is no identity-safe
+        // role to validate and another diagnostic would only be a cascade.
+        self.operator_metadata.as_ref()?;
+
+        let multiplication_precedence = self.validate_standard_precedence_group(
+            prelude_span,
+            "MultiplicationPrecedence",
+            PrecedenceAssociativity::Left,
+        )?;
+        let addition_precedence = self.validate_standard_precedence_group(
+            prelude_span,
+            "AdditionPrecedence",
+            PrecedenceAssociativity::Left,
+        )?;
+        let comparison_precedence = self.validate_standard_precedence_group(
+            prelude_span,
+            "ComparisonPrecedence",
+            PrecedenceAssociativity::None,
+        )?;
+
+        if !self.standard_precedence_is(
+            multiplication_precedence,
+            addition_precedence,
+            PrecedenceComparison::Higher,
+        ) || !self.standard_precedence_is(
+            addition_precedence,
+            comparison_precedence,
+            PrecedenceComparison::Higher,
+        ) {
+            self.emit_invalid_named_prelude_role(
+                "standard operator precedence",
+                prelude_span,
+                "precedence must be `MultiplicationPrecedence > AdditionPrecedence > ComparisonPrecedence`",
+            );
+            return None;
+        }
+
+        let multiplication = self.validate_standard_operator_wrapper(
+            prelude_span,
+            MULTIPLICATION,
+            multiplication_precedence,
+        )?;
+        let addition =
+            self.validate_standard_operator_wrapper(prelude_span, ADDITION, addition_precedence)?;
+        let subtraction = self.validate_standard_operator_wrapper(
+            prelude_span,
+            SUBTRACTION,
+            addition_precedence,
+        )?;
+        let less_than = self.validate_standard_operator_wrapper(
+            prelude_span,
+            LESS_THAN,
+            comparison_precedence,
+        )?;
+
+        Some(StandardInt32OperatorRoles {
+            multiplication_precedence,
+            addition_precedence,
+            comparison_precedence,
+            addition,
+            subtraction,
+            multiplication,
+            less_than,
+        })
+    }
+
+    fn validate_standard_precedence_group(
+        &mut self,
+        prelude_span: Span,
+        name: &'static str,
+        expected_associativity: PrecedenceAssociativity,
+    ) -> Option<PrecedenceGroupID> {
+        let metadata = self
+            .operator_metadata
+            .as_ref()
+            .expect("standard roles require sealed operator metadata");
+        let group = metadata
+            .precedence_group_named(metadata.program_closure(), name)
+            .expect("the program closure belongs to its metadata store");
+        let Some(group) = group else {
+            self.emit_invalid_named_prelude_role(
+                name,
+                prelude_span,
+                "prelude must declare this precedence group exactly once",
+            );
+            return None;
+        };
+        let group_data = metadata
+            .precedence_group(group)
+            .expect("a resolved group identity belongs to its metadata store");
+        let declaration_span = group_data.declaration_span();
+        let valid_associativity = group_data.associativity() == expected_associativity;
+        let providers = metadata
+            .precedence_group_providers(group)
+            .expect("a resolved group retains provider provenance")
+            .to_vec();
+
+        if !self.providers_are_exactly_embedded_prelude(&providers) {
+            self.emit_invalid_named_prelude_role(
+                name,
+                declaration_span,
+                "standard precedence group must originate in embedded prelude source",
+            );
+            return None;
+        }
+        if !valid_associativity {
+            self.emit_invalid_named_prelude_role(
+                name,
+                declaration_span,
+                "standard precedence group has the wrong associativity",
+            );
+            return None;
+        }
+
+        Some(group)
+    }
+
+    fn standard_precedence_is(
+        &self,
+        left: PrecedenceGroupID,
+        right: PrecedenceGroupID,
+        expected: PrecedenceComparison,
+    ) -> bool {
+        self.operator_metadata
+            .as_ref()
+            .expect("standard roles require sealed operator metadata")
+            .compare_precedence(left, right)
+            .is_ok_and(|comparison| comparison == expected)
+    }
+
+    fn validate_standard_operator_wrapper(
+        &mut self,
+        prelude_span: Span,
+        contract: StandardOperatorContract,
+        expected_precedence: PrecedenceGroupID,
+    ) -> Option<StandardInt32OperatorRole> {
+        let (operator, declaration_span, providers, callables) = {
+            let metadata = self
+                .operator_metadata
+                .as_ref()
+                .expect("standard roles require sealed operator metadata");
+            let operator = metadata
+                .operator_declared(
+                    metadata.program_closure(),
+                    OperatorFixity::Infix,
+                    contract.spelling,
+                )
+                .expect("the program closure belongs to its metadata store");
+            let Some(operator) = operator else {
+                self.emit_invalid_named_prelude_role(
+                    contract.role_name,
+                    prelude_span,
+                    "prelude must declare this infix operator exactly once",
+                );
+                return None;
+            };
+            let operator_data = metadata
+                .operator(operator)
+                .expect("a resolved operator identity belongs to its metadata store");
+            (
+                operator,
+                operator_data.declaration_span(),
+                metadata
+                    .operator_providers(operator)
+                    .expect("a resolved operator retains provider provenance")
+                    .to_vec(),
+                metadata
+                    .callables(operator)
+                    .expect("a resolved operator retains its callable inventory")
+                    .to_vec(),
+            )
+        };
+
+        if !self.providers_are_exactly_embedded_prelude(&providers) {
+            self.emit_invalid_named_prelude_role(
+                contract.role_name,
+                declaration_span,
+                "standard operator declaration must originate in embedded prelude source",
+            );
+            return None;
+        }
+        let actual_precedence = self
+            .operator_metadata
+            .as_ref()
+            .expect("standard roles require sealed operator metadata")
+            .operator(operator)
+            .expect("a resolved operator identity belongs to its metadata store")
+            .precedence_group();
+        if actual_precedence != Some(expected_precedence) {
+            self.emit_invalid_named_prelude_role(
+                contract.role_name,
+                declaration_span,
+                "standard operator is attached to the wrong precedence group",
+            );
+            return None;
+        }
+
+        let matching = callables
+            .iter()
+            .filter_map(|callable| self.standard_wrapper_candidate(callable, contract))
+            .collect::<Vec<_>>();
+        let [function] = matching.as_slice() else {
+            self.emit_invalid_named_prelude_role(
+                contract.role_name,
+                declaration_span,
+                "prelude must define exactly one nongeneric wrapper with the standard signature",
+            );
+            return None;
+        };
+
+        let function = *function;
+        let hir = self.query_checked_function(None, function.content())?;
+        if !self.function_is_exact_kernel_wrapper(&hir, contract.intrinsic) {
+            self.emit_invalid_named_prelude_role(
+                contract.role_name,
+                hir.span(),
+                "standard wrapper must return the corresponding kernel call with its parameters in order",
+            );
+            return None;
+        }
+
+        Some(StandardInt32OperatorRole::new(operator, function))
+    }
+
+    fn standard_wrapper_candidate(
+        &mut self,
+        callable: &OperatorCallable,
+        contract: StandardOperatorContract,
+    ) -> Option<DeclRef> {
+        if callable.role() != OperatorCallableRole::Function
+            || callable.exposed_declaration() != callable.callable_declaration()
+            || !self.providers_are_exactly_embedded_prelude(callable.providers())
+        {
+            return None;
+        }
+
+        let declaration = callable.exposed_declaration();
+        let content = self.declarations.content(declaration.content())?;
+        if !matches!(content.kind(), DeclContentKind::Function(_)) {
+            return None;
+        }
+        let binding = self.declarations.binding_for_reference(declaration)?;
+        if !matches!(binding.origin(), DeclOrigin::Prelude(_)) {
+            return None;
+        }
+
+        let signature = self.query_callable_signature(None, declaration);
+        let expected_result = match contract.result {
+            StandardOperatorResult::Int32 => self.types.int32(),
+            StandardOperatorResult::Bool => self.types.bool_type(),
+        };
+        (signature.parameter_types() == [self.types.int32(), self.types.int32()]
+            && signature.return_type() == expected_result)
+            .then_some(declaration)
+    }
+
+    fn providers_are_exactly_embedded_prelude(
+        &self,
+        providers: &[OperatorMetadataProviderID],
+    ) -> bool {
+        let [provider] = providers else {
+            return false;
+        };
+        self.operator_metadata
+            .as_ref()
+            .expect("standard roles require sealed operator metadata")
+            .provider(*provider)
+            .is_ok_and(|provider| {
+                matches!(
+                    provider.source(),
+                    OperatorMetadataProviderSource::EmbeddedPrelude { .. }
+                )
+            })
+    }
+
+    fn function_is_exact_kernel_wrapper(
+        &self,
+        function: &crate::HIRFunction,
+        expected_intrinsic: KernelIntrinsic,
+    ) -> bool {
+        let [left, right] = function.parameters() else {
+            return false;
+        };
+        let [HIRStatement::Return(return_statement)] = function.body().statements() else {
+            return false;
+        };
+        let HIRExpression::Call(call) = strip_identity_coercions(return_statement.expression())
+        else {
+            return false;
+        };
+        if !call.evidence_arguments().is_empty() || call.arguments().len() != 2 {
+            return false;
+        }
+        let Some(DeclContentKind::KernelIntrinsic(intrinsic)) = self
+            .declarations
+            .content(call.callee().content())
+            .map(|content| content.kind())
+        else {
+            return false;
+        };
+        if intrinsic.intrinsic() != expected_intrinsic {
+            return false;
+        }
+
+        [left.declaration(), right.declaration()]
+            .into_iter()
+            .zip(call.arguments())
+            .all(|(expected_parameter, argument)| {
+                matches!(
+                    strip_identity_coercions(argument),
+                    HIRExpression::ParameterReference(reference)
+                        if reference.declaration() == expected_parameter
+                )
+            })
+    }
+}
+
+/// Removes only representation-neutral identity adaptations from checked HIR.
+///
+/// The body validator must see through the coercions inserted at call and
+/// return boundaries, but accepting a subtype or user-defined conversion would
+/// make the wrapper's runtime meaning broader than the kernel contract.
+fn strip_identity_coercions(mut expression: &HIRExpression) -> &HIRExpression {
+    while let HIRExpression::Coercion(coercion) = expression {
+        if !matches!(coercion.witness(), TypeConvertibilityWitness::Identity(_)) {
+            break;
+        }
+        expression = coercion.operand();
+    }
+    expression
+}

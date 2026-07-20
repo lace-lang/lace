@@ -452,7 +452,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// site becomes poisoned without manufacturing an unknown-operator or
     /// overload cascade. A sealed store instead produces either a complete
     /// identity-bearing tree or focused association diagnostics.
-    fn precheck_infix_operator_sequence(
+    pub(super) fn precheck_infix_operator_sequence(
         &mut self,
         inference_root: &ActiveInferenceRoot,
         sequence: &InfixOperatorSequenceExpressionSyntax,

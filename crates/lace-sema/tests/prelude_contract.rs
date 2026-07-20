@@ -8,17 +8,16 @@
 use lace_literate::TokenRange;
 use lace_sema::{
     check_modules_with_prelude_and_scraps, CheckedProgram, DeclContentKind, DeclOrigin, DeclRef,
-    ModuleSyntaxInput, NameLookup, PreludeSyntaxInput, ProtocolSignature, SemanticError,
-    SemanticFact, SemanticQuery, SynthesizedDeclRole,
+    HIRExpression, HIRFunction, HIRStatement, KernelIntrinsic, ModuleSyntaxInput, NameLookup,
+    OperatorMetadataProviderSource, PrecedenceAssociativity, PrecedenceComparison,
+    PreludeSyntaxInput, ProtocolSignature, SemanticError, SemanticFact, SemanticQuery,
+    SynthesizedDeclRole, TypeConvertibilityWitness, EMBEDDED_PRELUDE_SOURCE,
 };
 use lace_source::{BytePosition, SourceID, SourceManager, Span};
-use lace_syntax::ModuleSyntax;
+use lace_syntax::{ModuleSyntax, OperatorFixity};
 
 const PRELUDE_NAME: &str = "<lace-prelude>";
-const STANDARD_PRELUDE: &str = "interface ImplicitlyConvertibleTo<Destination: Type>\n\
-                               {\n\
-                                   func convert_implicitly(this) -> Destination\n\
-                               }\n";
+const STANDARD_PRELUDE: &str = EMBEDDED_PRELUDE_SOURCE;
 
 #[test]
 fn checked_prelude_publishes_the_validated_conversion_role_and_provenance() {
@@ -141,6 +140,121 @@ fn checked_prelude_publishes_the_validated_conversion_role_and_provenance() {
 }
 
 #[test]
+fn checked_prelude_publishes_exact_standard_int32_operator_roles() {
+    let fixture = Fixture::new(STANDARD_PRELUDE, "");
+    let checked = fixture.check().expect("the standard prelude should check");
+    let roles = checked
+        .prelude()
+        .expect("prelude checking should publish complete roles")
+        .roles()
+        .standard_int32_operators();
+    let metadata = checked.operator_metadata();
+    let closure = metadata.program_closure();
+
+    for (name, identity, associativity) in [
+        (
+            "MultiplicationPrecedence",
+            roles.multiplication_precedence(),
+            PrecedenceAssociativity::Left,
+        ),
+        (
+            "AdditionPrecedence",
+            roles.addition_precedence(),
+            PrecedenceAssociativity::Left,
+        ),
+        (
+            "ComparisonPrecedence",
+            roles.comparison_precedence(),
+            PrecedenceAssociativity::None,
+        ),
+    ] {
+        assert_eq!(
+            metadata.precedence_group_named(closure, name).unwrap(),
+            Some(identity),
+            "the public role should retain the exact named group identity"
+        );
+        assert_eq!(
+            metadata.precedence_group(identity).unwrap().associativity(),
+            associativity
+        );
+        assert_embedded_prelude_providers(
+            &checked,
+            metadata.precedence_group_providers(identity).unwrap(),
+        );
+    }
+    assert_eq!(
+        metadata
+            .compare_precedence(
+                roles.multiplication_precedence(),
+                roles.addition_precedence(),
+            )
+            .unwrap(),
+        PrecedenceComparison::Higher
+    );
+    assert_eq!(
+        metadata
+            .compare_precedence(roles.addition_precedence(), roles.comparison_precedence(),)
+            .unwrap(),
+        PrecedenceComparison::Higher
+    );
+
+    for (spelling, role, precedence, intrinsic) in [
+        (
+            "+",
+            roles.addition(),
+            roles.addition_precedence(),
+            KernelIntrinsic::CheckedAddInt32,
+        ),
+        (
+            "-",
+            roles.subtraction(),
+            roles.addition_precedence(),
+            KernelIntrinsic::CheckedSubtractInt32,
+        ),
+        (
+            "*",
+            roles.multiplication(),
+            roles.multiplication_precedence(),
+            KernelIntrinsic::CheckedMultiplyInt32,
+        ),
+        (
+            "<",
+            roles.less_than(),
+            roles.comparison_precedence(),
+            KernelIntrinsic::SignedLessThanInt32,
+        ),
+    ] {
+        assert_eq!(
+            metadata
+                .operator_declared(closure, OperatorFixity::Infix, spelling)
+                .unwrap(),
+            Some(role.operator())
+        );
+        assert_eq!(
+            metadata
+                .operator(role.operator())
+                .unwrap()
+                .precedence_group(),
+            Some(precedence)
+        );
+        assert_eq!(
+            metadata.operator_for_callable(role.function()).unwrap(),
+            Some(role.operator())
+        );
+        assert_prelude_origin(&checked, role.function(), fixture.prelude_source);
+        assert_embedded_prelude_providers(
+            &checked,
+            metadata.operator_providers(role.operator()).unwrap(),
+        );
+        assert_exact_kernel_wrapper(
+            &checked,
+            checked_function(&checked, role.function()),
+            intrinsic,
+        );
+    }
+}
+
+#[test]
 fn user_modules_inherit_prelude_names_but_cannot_replace_compiler_roles() {
     let visible = Fixture::new(
         STANDARD_PRELUDE,
@@ -241,15 +355,96 @@ fn malformed_conversion_role_reports_a_stable_prelude_diagnostic() {
 }
 
 #[test]
+fn malformed_standard_operator_metadata_is_rejected_before_roles_are_published() {
+    for (old, new, role, detail) in [
+        (
+            "precedence AdditionPrecedence\n{\n    higher_than: ComparisonPrecedence\n    associativity: left\n}",
+            "precedence AdditionPrecedence\n{\n    higher_than: ComparisonPrecedence\n    associativity: none\n}",
+            "AdditionPrecedence",
+            "standard precedence group has the wrong associativity",
+        ),
+        (
+            "infix operator + : AdditionPrecedence",
+            "infix operator + : ComparisonPrecedence",
+            "Int32.+",
+            "standard operator is attached to the wrong precedence group",
+        ),
+    ] {
+        let malformed = STANDARD_PRELUDE.replacen(old, new, 1);
+        assert_ne!(malformed, STANDARD_PRELUDE, "fixture mutation must apply");
+        assert_invalid_role(&malformed, "", role, detail);
+    }
+}
+
+#[test]
+fn malformed_standard_operator_signature_and_kernel_meaning_are_rejected() {
+    for (old, new, detail) in [
+        (
+            "infix func +(left: Int32, right: Int32) -> Int32",
+            "infix func +(left: Int32, right: Int32) -> Bool",
+            "prelude must define exactly one nongeneric wrapper with the standard signature",
+        ),
+        (
+            "return __lace_checked_add_int32(left, right)",
+            "return __lace_checked_subtract_int32(left, right)",
+            "standard wrapper must return the corresponding kernel call with its parameters in order",
+        ),
+        (
+            "return __lace_checked_add_int32(left, right)",
+            "return __lace_checked_add_int32(right, left)",
+            "standard wrapper must return the corresponding kernel call with its parameters in order",
+        ),
+    ] {
+        let malformed = STANDARD_PRELUDE.replacen(old, new, 1);
+        assert_ne!(malformed, STANDARD_PRELUDE, "fixture mutation must apply");
+        assert_invalid_role(&malformed, "", "Int32.+", detail);
+    }
+}
+
+#[test]
+fn standard_precedence_identity_cannot_be_supplied_by_user_source() {
+    let malformed = STANDARD_PRELUDE.replacen(
+        "precedence AdditionPrecedence\n{",
+        "precedence RenamedAdditionPrecedence\n{",
+        1,
+    );
+    let user = "precedence AdditionPrecedence {\n\
+                    higher_than: ComparisonPrecedence\n\
+                    associativity: left\n\
+                }\n";
+
+    assert_invalid_role(
+        &malformed,
+        user,
+        "AdditionPrecedence",
+        "standard precedence group must originate in embedded prelude source",
+    );
+}
+
+#[test]
 fn checked_prelude_roles_are_owned_by_their_checked_program() {
     let fixture = Fixture::new(STANDARD_PRELUDE, "");
     let first = fixture.check().expect("the first program should check");
     let second = fixture.check().expect("the second program should check");
     let first_role = first.prelude().unwrap().roles().implicit_conversion();
     let second_role = second.prelude().unwrap().roles().implicit_conversion();
+    let first_operators = first.prelude().unwrap().roles().standard_int32_operators();
+    let second_operators = second.prelude().unwrap().roles().standard_int32_operators();
 
     assert_ne!(first_role.interface(), second_role.interface());
     assert_ne!(first_role.constructor(), second_role.constructor());
+    assert_ne!(
+        first_operators.addition_precedence(),
+        second_operators.addition_precedence()
+    );
+    assert_ne!(
+        first_operators.addition().operator(),
+        second_operators.addition().operator()
+    );
+    assert_ne!(
+        first_operators.addition().function(),
+        second_operators.addition().function()
+    );
     assert!(first
         .declarations()
         .binding_for_reference(second_role.interface())
@@ -258,6 +453,14 @@ fn checked_prelude_roles_are_owned_by_their_checked_program() {
         .protocols()
         .constructor(second_role.constructor())
         .is_none());
+    assert!(first
+        .declarations()
+        .binding_for_reference(second_operators.addition().function())
+        .is_none());
+    assert!(first
+        .operator_metadata()
+        .operator(second_operators.addition().operator())
+        .is_err());
 }
 
 struct Fixture {
@@ -324,6 +527,103 @@ fn protocol_signature(
     };
 
     signature
+}
+
+fn checked_function(checked: &CheckedProgram, declaration: DeclRef) -> &HIRFunction {
+    let record = checked
+        .semantic_database()
+        .record(SemanticQuery::CheckedFunction(declaration.content()))
+        .expect("a published standard wrapper should retain its checked-function fact");
+    let SemanticFact::CheckedFunction(Some(function)) = record.fact() else {
+        panic!("the standard wrapper query should contain checked HIR");
+    };
+
+    function
+}
+
+fn assert_exact_kernel_wrapper(
+    checked: &CheckedProgram,
+    function: &HIRFunction,
+    expected_intrinsic: KernelIntrinsic,
+) {
+    let [left, right] = function.parameters() else {
+        panic!("a standard binary wrapper should expose two parameters");
+    };
+    let [HIRStatement::Return(return_statement)] = function.body().statements() else {
+        panic!("a standard wrapper should contain one explicit return");
+    };
+    let HIRExpression::Call(call) = strip_identity_coercions(return_statement.expression()) else {
+        panic!("a standard wrapper should return one direct call");
+    };
+    let content = checked
+        .declarations()
+        .content(call.callee().content())
+        .expect("the kernel callee should resolve");
+    let DeclContentKind::KernelIntrinsic(intrinsic) = content.kind() else {
+        panic!("a standard wrapper should call kernel-intrinsic content");
+    };
+
+    assert_eq!(intrinsic.intrinsic(), expected_intrinsic);
+    assert!(call.evidence_arguments().is_empty());
+    let [left_argument, right_argument] = call.arguments() else {
+        panic!("a binary kernel call should retain two arguments");
+    };
+    for (argument, parameter) in [(left_argument, left), (right_argument, right)] {
+        let HIRExpression::ParameterReference(reference) = strip_identity_coercions(argument)
+        else {
+            panic!("each kernel operand should directly reference its wrapper parameter");
+        };
+        assert_eq!(reference.declaration(), parameter.declaration());
+    }
+}
+
+fn strip_identity_coercions(mut expression: &HIRExpression) -> &HIRExpression {
+    while let HIRExpression::Coercion(coercion) = expression {
+        let TypeConvertibilityWitness::Identity(_) = coercion.witness() else {
+            break;
+        };
+        expression = coercion.operand();
+    }
+    expression
+}
+
+fn assert_embedded_prelude_providers(
+    checked: &CheckedProgram,
+    providers: &[lace_sema::OperatorMetadataProviderID],
+) {
+    let [provider] = providers else {
+        panic!("a standard role should have exactly one metadata provider");
+    };
+    assert!(matches!(
+        checked
+            .operator_metadata()
+            .provider(*provider)
+            .expect("a standard provider should resolve")
+            .source(),
+        OperatorMetadataProviderSource::EmbeddedPrelude { .. }
+    ));
+}
+
+fn assert_invalid_role(prelude: &str, user: &str, role: &str, detail: &str) {
+    let fixture = Fixture::new(prelude, user);
+    let error = fixture
+        .check()
+        .expect_err("a malformed compiler-known prelude role must reject checking");
+    let diagnostic = error
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.message() == format!("invalid prelude role `{role}`"))
+        .unwrap_or_else(|| {
+            panic!(
+                "expected invalid `{role}` role diagnostic, got {:?}",
+                error
+                    .diagnostics()
+                    .iter()
+                    .map(|diagnostic| diagnostic.message())
+                    .collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(diagnostic.primary().message(), detail);
 }
 
 fn unique_in_scope(checked: &CheckedProgram, scope: lace_sema::ScopeID, name: &str) -> DeclRef {

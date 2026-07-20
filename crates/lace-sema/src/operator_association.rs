@@ -14,11 +14,11 @@
 //! what prevents a type-valid alternative tree from changing the meaning
 //! selected by declared precedence.
 //!
-//! The provisional single-occurrence compile-time addition evaluator remains a
-//! separate bootstrap path with its own non-provider metadata and callable
-//! identities. Passing runtime sequences through this module does not broaden
-//! compile-time evaluation, expose that bridge to provider lookup, or confer
-//! intrinsic authority on an operator spelling.
+//! Compile-time generic arguments use the same provider-visible association and
+//! ordinary callable selection for their currently supported infix form. Only
+//! the exact validated standard-add function may subsequently authorize
+//! compile-time integer addition; association itself confers no intrinsic
+//! authority on an operator spelling.
 //!
 //! The implementation uses an operator-precedence stack. Operators on that
 //! stack have already been compared as actual neighbors, and every operator to
