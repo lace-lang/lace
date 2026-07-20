@@ -19,7 +19,14 @@
 //!
 //! # Approach
 //!
-//! [`Lowerer::lower`] makes those dependencies explicit as an atomic sequence:
+//! [`lower_checked_program`] first preflights every nominal struct against the
+//! semantic runtime-readiness closure. This check keeps valid but unsupported
+//! source constructs out of the implementation lowerer: unsupported terminal
+//! field types retain their field-annotation provenance, while runtime-ready
+//! structs remain blocked until generic LIR can represent their definitions.
+//!
+//! Once preflight succeeds, [`Lowerer::lower`] makes graph dependencies
+//! explicit as an atomic sequence:
 //!
 //! 1. reserve presentation roots and all compiler-inventoried implementations;
 //! 2. discover the transitive executable-reference closure before linkage is
@@ -36,9 +43,11 @@
 //! than source order, defines specialization identity. The validation performed
 //! by [`GenericLIRProgram`](crate::GenericLIRProgram) is the final construction
 //! boundary: an incomplete or internally inconsistent graph never escapes.
+//!
 
 use std::collections::{HashMap, HashSet};
 
+use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_sema::{
     BuiltinType, CheckedProgram, CheckedTypeTerm, CompileTimeIntrinsic, CompileTimeNormalForm,
     ConcreteValue, ConformanceEvidence, ConformanceWitnessID, DeclBindingID, DeclContentID,
@@ -46,8 +55,9 @@ use lace_sema::{
     GenericParameterSignature, HIRBlock, HIRDeclaration, HIRExpression, HIRFunction,
     HIRFunctionCompletion, HIRStatement, ImplementationKind, KernelIntrinsic,
     NeutralCompileTimeTerm, NormalizationEnvironment, ProtocolConstructorID, ProtocolPropositionID,
-    ProtocolSignature, SemanticFact, SemanticQuery, SubstitutionEnvironment,
-    SubstitutionEnvironmentID, SynthesizedDeclRole, TypeConvertibilityWitness, TypeData, TypeID,
+    ProtocolSignature, SemanticFact, SemanticQuery, StructRuntimeReadiness,
+    SubstitutionEnvironment, SubstitutionEnvironmentID, SynthesizedDeclRole,
+    TypeConvertibilityWitness, TypeData, TypeID,
 };
 use lace_source::Span;
 
@@ -60,11 +70,101 @@ use function_cfg::CheckedFunctionCFGLowerer;
 
 /// Preserves a complete checked program without choosing concrete instances.
 ///
-/// Translation is total for successful checked HIR in the current language
-/// vocabulary. Malformed HIR or an internally inconsistent generic-LIR graph
-/// remains a compiler invariant violation rather than a source diagnostic.
-pub fn lower_checked_program(program: &CheckedProgram) -> GenericLIRProgram {
-    Lowerer::new(program).lower()
+/// A successful result owns the complete generic-LIR graph. A failure reports
+/// valid checked source whose runtime meaning is outside the current LIR
+/// vocabulary; it never publishes a partial program. Malformed checked state
+/// or an internally inconsistent generic-LIR graph remains a compiler invariant
+/// violation rather than a source diagnostic.
+///
+pub fn lower_checked_program(
+    program: &CheckedProgram,
+) -> Result<GenericLIRProgram, GenericLIRLoweringError> {
+    let diagnostics = generic_lir_readiness_diagnostics(program);
+    if !diagnostics.is_empty() {
+        return Err(GenericLIRLoweringError { diagnostics });
+    }
+
+    Ok(Lowerer::new(program).lower())
+}
+
+/// Returns diagnostics for checked nominal types that generic LIR cannot preserve.
+///
+/// Semantic runtime readiness is transitive: several enclosing structs may
+/// report the same unsupported terminal field. The terminal
+/// [`lace_sema::FieldID`] is the source fact that needs a remedy, so
+/// deduplicating that identity produces one diagnostic without discarding its
+/// exact annotation or checked type.
+///
+fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic> {
+    let mut diagnosed_terminal_fields = HashSet::new();
+    let mut diagnostics = Vec::new();
+
+    for definition in program.structs().definitions() {
+        let readiness = program
+            .struct_runtime_readiness(definition.id())
+            .expect("every checked struct must retain runtime-readiness evidence");
+
+        match readiness {
+            StructRuntimeReadiness::Ready => {
+                diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    "generic LIR does not yet represent nominal struct definitions",
+                    Label::new(
+                        definition.name_span(),
+                        format!(
+                            "struct `{}` is runtime-ready but cannot yet be lowered",
+                            definition.name()
+                        ),
+                    ),
+                )
+                .with_note(
+                    "this is a compiler capability limitation; the struct declaration is valid Lace",
+                ));
+            }
+            StructRuntimeReadiness::Unsupported(gap) => {
+                assert_eq!(
+                    gap.root(),
+                    definition.id(),
+                    "struct runtime readiness must retain the queried root identity"
+                );
+                let terminal_field = *gap
+                    .field_path()
+                    .last()
+                    .expect("an unsupported struct runtime path must end at one field");
+                if !diagnosed_terminal_fields.insert(terminal_field) {
+                    continue;
+                }
+
+                let field = program
+                    .structs()
+                    .field(terminal_field)
+                    .expect("a runtime-readiness path must name a checked stored field");
+                let unsupported_type =
+                    format_diagnostic_display(&program.types().display(gap.unsupported_type()));
+                diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    "generic LIR cannot represent a struct field's runtime type",
+                    Label::new(
+                        field.annotation_span(),
+                        format!(
+                            "field type `{unsupported_type}` is outside the current generic-LIR runtime vocabulary"
+                        ),
+                    ),
+                )
+                .with_note(
+                    "semantic checking accepted this type; this is a compiler capability limitation",
+                ));
+            }
+            StructRuntimeReadiness::Poisoned => {
+                unreachable!(
+                    "successful semantic output retained poisoned runtime readiness for struct `{}`",
+                    definition.name()
+                );
+            }
+        }
+    }
+
+    diagnostics
 }
 
 type RequirementKey = (DeclContentID, usize);

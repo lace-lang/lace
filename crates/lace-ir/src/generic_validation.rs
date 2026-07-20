@@ -1429,6 +1429,7 @@ mod tests {
         let checked = lace_sema::check_module(&module)
             .expect("the generic-validation fixture should pass semantic analysis");
         crate::lower_checked_program(&checked)
+            .expect("the struct-free validation fixture should lower to generic LIR")
     }
 
     fn parse_module(text: &str) -> ModuleSyntax {

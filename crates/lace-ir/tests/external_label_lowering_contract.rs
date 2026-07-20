@@ -66,7 +66,8 @@ fn label_selected_declaration_and_positional_operands_survive_runtime_lowering()
         "the second HIR operand should retain the exact identity-result binding"
     );
 
-    let generic = lower_checked_program(&checked);
+    let generic = lower_checked_program(&checked)
+        .expect("the struct-free label fixture should lower to generic LIR");
     let selected_generic = generic_function_with_span(&generic, selected_hir.span());
     let generic_identity = generic_function_named(&generic, "identity");
     let generic_main = generic_function_named(&generic, "main");

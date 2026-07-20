@@ -17,7 +17,9 @@ use lace_codegen_llvm::{
     Target, TargetArtifact, TargetArtifactFormat,
 };
 use lace_diagnostics::Diagnostic;
-use lace_ir::{GenericLIRProgram, MonomorphicLIRProgram, MonomorphizationError};
+use lace_ir::{
+    GenericLIRLoweringError, GenericLIRProgram, MonomorphicLIRProgram, MonomorphizationError,
+};
 use lace_lex::{LexError, LexedCodeBlock};
 use lace_link::LinkError;
 use lace_literate::{CodeBlockChunks, DocumentCodeBlock, ResolvedScrapGraph, ScrapResolutionError};
@@ -712,6 +714,9 @@ pub enum CompileFailureDomain {
     /// Checking parsed syntax and executable entry-point requirements.
     ///
     SemanticAnalysis,
+    /// Preserving checked meaning in backend-independent generic LIR.
+    ///
+    GenericLIRLowering,
     /// Sealing generic LIR into a finite monomorphic runtime program.
     ///
     Monomorphization,
@@ -803,6 +808,7 @@ impl CompileFailure {
             ResolveScraps { .. } | ParseSource { .. } | CheckSource { .. } => {
                 self.source_failure_class(CompileFailureClass::Source)
             }
+            LowerGenericLIR { .. } => self.source_failure_class(CompileFailureClass::Unsupported),
             MonomorphizeLIR { .. } => self.source_failure_class(CompileFailureClass::Unsupported),
             GenerateLLVMTargetArtifact { source, .. } => match source.kind() {
                 LLVMCodeGenerationErrorKind::TargetUnavailable => CompileFailureClass::Environment,
@@ -837,6 +843,7 @@ impl CompileFailure {
             CompileError::CheckSource { .. } | CompileError::MissingExecutableEntryPoint => {
                 CompileFailureDomain::SemanticAnalysis
             }
+            CompileError::LowerGenericLIR { .. } => CompileFailureDomain::GenericLIRLowering,
             CompileError::MonomorphizeLIR { .. } => CompileFailureDomain::Monomorphization,
             CompileError::GenerateLLVMTargetArtifact { .. } => {
                 CompileFailureDomain::LLVMCodeGeneration
@@ -858,6 +865,7 @@ impl CompileFailure {
             CompileError::ResolveScraps { source, .. } => source.diagnostics(),
             CompileError::ParseSource { source, .. } => source.diagnostics(),
             CompileError::CheckSource { source, .. } => source.diagnostics(),
+            CompileError::LowerGenericLIR { source, .. } => source.diagnostics(),
             CompileError::MonomorphizeLIR { source, .. } => source.diagnostics(),
             CompileError::LexSource { .. } => &self.materialized_diagnostics,
             CompileError::NoInputs
@@ -944,6 +952,12 @@ pub enum CompileError {
         source_name: String,
         source: SemanticError,
     },
+    /// Checked meaning lies outside the current generic-LIR vocabulary.
+    ///
+    LowerGenericLIR {
+        source_name: String,
+        source: GenericLIRLoweringError,
+    },
     /// Generic LIR could not be sealed for native code generation.
     MonomorphizeLIR {
         source_name: String,
@@ -1014,6 +1028,15 @@ impl fmt::Display for CompileError {
             } => {
                 write!(formatter, "failed to check {source_name}: {source}")
             }
+            CompileError::LowerGenericLIR {
+                source_name,
+                source,
+            } => {
+                write!(
+                    formatter,
+                    "failed to lower checked program for {source_name}: {source}"
+                )
+            }
             CompileError::MonomorphizeLIR {
                 source_name,
                 source,
@@ -1060,6 +1083,7 @@ impl Error for CompileError {
             CompileError::ResolveScraps { source, .. } => Some(source),
             CompileError::ParseSource { source, .. } => Some(source),
             CompileError::CheckSource { source, .. } => Some(source),
+            CompileError::LowerGenericLIR { source, .. } => Some(source),
             CompileError::MonomorphizeLIR { source, .. } => Some(source),
             CompileError::GenerateLLVMTargetArtifact { source, .. } => Some(source),
             CompileError::CreateTemporaryObjectDirectory { source } => Some(source),
@@ -1097,6 +1121,7 @@ impl CompileError {
             | CompileError::ResolveScraps { .. }
             | CompileError::ParseSource { .. }
             | CompileError::CheckSource { .. }
+            | CompileError::LowerGenericLIR { .. }
             | CompileError::MonomorphizeLIR { .. }
             | CompileError::GenerateLLVMTargetArtifact { .. }
             | CompileError::CreateTemporaryObjectDirectory { .. }
@@ -1248,7 +1273,8 @@ fn compile_validated_source_files(
         &parsed_scrap_references,
     )?;
     validate_executable_entry_point(emit, &checked_programs)?;
-    let lowered_programs = lower_checked_programs(emit, &checked_programs);
+    let lowered_programs =
+        lower_checked_programs(source_manager, &inputs, emit, &checked_programs)?;
     let monomorphic_programs =
         monomorphize_lowered_programs(source_manager, &inputs, emit, lowered_programs.as_deref())?;
     let llvm_ir = emit_llvm_ir(
@@ -2018,26 +2044,40 @@ fn check_parsed_modules(
 
 /// Preserves checked programs as generic LIR for stages that consume it.
 ///
-/// Successful semantic analysis supplies the complete current HIR vocabulary,
-/// so this translation is an infallible compiler-owned phase. Later sealing
-/// and target generation retain their distinct, genuinely fallible boundaries.
+/// Semantic checking intentionally accepts valid types whose runtime meaning
+/// the current backend-independent IR cannot preserve. This boundary therefore
+/// pairs each checked program with its explicit input for source-aware error
+/// routing and publishes the collection only when every translation succeeds.
+///
 fn lower_checked_programs(
+    source_manager: &SourceManager,
+    inputs: &[CompileInput],
     emit: EmitKind,
     checked_programs: &[CheckedProgram],
-) -> Option<Vec<GenericLIRProgram>> {
+) -> Result<Option<Vec<GenericLIRProgram>>, CompileError> {
     if !matches!(
         emit,
         EmitKind::LIR | EmitKind::LLVMIR | EmitKind::Object | EmitKind::Executable
     ) {
-        return None;
+        return Ok(None);
     }
 
-    Some(
-        checked_programs
-            .iter()
-            .map(lace_ir::lower_checked_program)
-            .collect(),
-    )
+    assert_eq!(
+        inputs.len(),
+        checked_programs.len(),
+        "each checked program must retain one explicit input for diagnostic routing"
+    );
+
+    let lowered_programs = checked_programs
+        .iter()
+        .zip(inputs)
+        .map(|(program, input)| {
+            lace_ir::lower_checked_program(program)
+                .map_err(|source| generic_lir_lowering_compile_error(source_manager, input, source))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(Some(lowered_programs))
 }
 
 fn emit_llvm_ir(
@@ -2213,6 +2253,23 @@ fn semantic_compile_error(
         .unwrap_or_else(|| source_name(source_manager, input.source_id()));
 
     CompileError::CheckSource {
+        source_name,
+        source,
+    }
+}
+
+fn generic_lir_lowering_compile_error(
+    source_manager: &SourceManager,
+    input: &CompileInput,
+    source: GenericLIRLoweringError,
+) -> CompileError {
+    let source_name = source
+        .diagnostics()
+        .first()
+        .map(|diagnostic| source_name(source_manager, diagnostic.primary().span().source_id()))
+        .unwrap_or_else(|| source_name(source_manager, input.source_id()));
+
+    CompileError::LowerGenericLIR {
         source_name,
         source,
     }
@@ -3513,6 +3570,40 @@ mod tests {
     }
 
     #[test]
+    fn compiler_owned_generic_lir_capability_failure_is_internal() {
+        let mut source_manager = SourceManager::new();
+        let source_id = source_manager.add_source(
+            EMBEDDED_PRELUDE_SOURCE_NAME,
+            "struct CompilerValue { let payload: Int32 }\n",
+        );
+        let source = source_manager.source(source_id).unwrap();
+        let span = source
+            .span(BytePosition::new(0), source.text().end_position())
+            .unwrap();
+        let lexed_code_block = lace_lex::lex_code_block(source, span).unwrap();
+        let chunks = lace_literate::chunk_code_block(&lexed_code_block);
+        let module = lace_syntax::parse_module_chunk(
+            &lexed_code_block,
+            chunks
+                .module_chunk()
+                .expect("source should be a module chunk"),
+        )
+        .unwrap();
+        let checked = lace_sema::check_module(&module).unwrap();
+        let lowering_error = lace_ir::lower_checked_program(&checked)
+            .expect_err("generic LIR does not yet represent nominal definitions");
+        let error = CompileError::LowerGenericLIR {
+            source_name: EMBEDDED_PRELUDE_SOURCE_NAME.to_owned(),
+            source: lowering_error,
+        };
+        let failure = CompileFailure::new(source_manager, vec![source_id], error);
+
+        assert_eq!(failure.class(), CompileFailureClass::Internal);
+        assert_eq!(failure.domain(), CompileFailureDomain::GenericLIRLowering);
+        assert_eq!(failure.diagnostics().len(), 1);
+    }
+
+    #[test]
     fn compile_hir_reports_parse_errors() {
         let path = temporary_path("lace");
         fs::write(&path, "return 0\n").unwrap();
@@ -3625,6 +3716,64 @@ mod tests {
         assert_eq!(
             diagnostic.primary().message(),
             "this closing brace is reachable"
+        );
+    }
+
+    #[test]
+    fn compile_lir_reports_runtime_ready_structs_at_the_lowering_boundary() {
+        let path = temporary_path("lace");
+        fs::write(&path, "struct Point { let x: Int32 }\n").unwrap();
+
+        let failure = compile_source_files(vec![path.clone()], EmitKind::LIR)
+            .expect_err("generic LIR cannot yet publish a nominal struct definition");
+
+        fs::remove_file(&path).unwrap();
+
+        assert_eq!(failure.class(), CompileFailureClass::Unsupported);
+        assert_eq!(failure.domain(), CompileFailureDomain::GenericLIRLowering);
+        let CompileError::LowerGenericLIR {
+            source_name,
+            source,
+        } = failure.error()
+        else {
+            panic!("a runtime-ready struct should stop checked-to-LIR lowering");
+        };
+        assert_eq!(source_name, &path.display().to_string());
+        let [diagnostic] = source.diagnostics() else {
+            panic!("one ready struct should produce one focused diagnostic");
+        };
+        assert_eq!(
+            diagnostic.message(),
+            "generic LIR does not yet represent nominal struct definitions"
+        );
+        assert!(std::ptr::eq(&failure.diagnostics()[0], diagnostic));
+    }
+
+    #[test]
+    fn compile_lir_reports_unsupported_struct_fields_at_the_lowering_boundary() {
+        let path = temporary_path("lace");
+        fs::write(&path, "struct Payload { let value: Int }\n").unwrap();
+
+        let failure = compile_source_files(vec![path.clone()], EmitKind::LIR)
+            .expect_err("an unsupported field runtime type must not publish generic LIR");
+
+        fs::remove_file(&path).unwrap();
+
+        assert_eq!(failure.class(), CompileFailureClass::Unsupported);
+        assert_eq!(failure.domain(), CompileFailureDomain::GenericLIRLowering);
+        let CompileError::LowerGenericLIR { source, .. } = failure.error() else {
+            panic!("an unsupported field runtime type should stop checked-to-LIR lowering");
+        };
+        let [diagnostic] = source.diagnostics() else {
+            panic!("one unsupported terminal field should produce one focused diagnostic");
+        };
+        assert_eq!(
+            diagnostic.message(),
+            "generic LIR cannot represent a struct field's runtime type"
+        );
+        assert_eq!(
+            diagnostic.primary().message(),
+            "field type `Int` is outside the current generic-LIR runtime vocabulary"
         );
     }
 
@@ -3893,7 +4042,7 @@ mod tests {
     }
 
     #[test]
-    fn compile_hir_indexes_nested_struct_body_scraps_before_signature_checking_stops() {
+    fn compile_hir_checks_fields_reached_through_nested_struct_body_scraps() {
         let path = temporary_path("lace");
         fs::write(
             &path,
@@ -3908,21 +4057,40 @@ mod tests {
         )
         .unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
+        let compiled = compile_source_files(vec![path.clone()], EmitKind::HIR)
+            .expect("valid nested field scraps should reach checked semantic output");
 
         fs::remove_file(&path).unwrap();
 
-        let CompileError::CheckSource { source, .. } = error.error() else {
-            panic!("valid nested field scraps should reach semantic analysis");
+        let [checked] = compiled.checked_programs() else {
+            panic!("one explicit input should produce one checked program");
         };
-        assert_eq!(source.diagnostics().len(), 1);
+        let mut structures = checked.structs().definitions();
+        let point = structures
+            .next()
+            .expect("the fixture should define one nominal struct");
+        assert!(
+            structures.next().is_none(),
+            "the fixture should not define a second struct"
+        );
+        let [x, y] = point.fields() else {
+            panic!("both direct and nested scrap definitions should contribute fields");
+        };
+
+        assert_eq!((x.name(), y.name()), ("x", "y"));
+        assert_eq!(x.source().expansion_path().len(), 1);
+        assert_eq!(y.source().expansion_path().len(), 2);
         assert_eq!(
-            source.diagnostics()[0].message(),
-            "struct field signatures are not checked yet"
+            checked
+                .struct_signature(point.id())
+                .expect("the struct should retain a checked signature")
+                .fields()
+                .len(),
+            2
         );
         assert_eq!(
-            source.diagnostics()[0].primary().message(),
-            "nominal identity is indexed, but field type annotations are not checked yet"
+            checked.struct_runtime_readiness(point.id()),
+            Some(&lace_sema::StructRuntimeReadiness::Ready)
         );
     }
 

@@ -24,6 +24,7 @@ use crate::{
     CallableSignature, CompileTimeTerm, ConformanceTemplate, DeclContentID, DeclRef,
     GenericSignature, HIRFunction, ImplementationSignature, ProtocolConstructorID,
     ProtocolPropositionID, ProtocolSignature, ScopeID, SpecializedProtocolSignature,
+    StructCopyableClosure, StructID, StructRuntimeClosure, StructSignature,
 };
 
 /// One demand that can be memoized by the initial semantic database.
@@ -51,6 +52,15 @@ pub enum SemanticQuery {
     /// remain rigid. Because substitutions are absent from this query shape,
     /// specialization cannot accidentally trigger a second body check.
     CheckedFunction(DeclContentID),
+    /// Check the ordered field and synthetic-constructor contract of one struct.
+    ///
+    StructSignature(StructID),
+    /// Classify the complete nominal containment graph for runtime materialization.
+    ///
+    StructRuntimeClosure,
+    /// Classify the complete nominal graph under the initial copyable closure.
+    ///
+    StructCopyableClosure,
 }
 
 impl SemanticQuery {
@@ -94,6 +104,18 @@ impl SemanticQuery {
             // Calls request signatures rather than checked bodies.  A body
             // recurrence would therefore expose an invalid provider edge.
             SemanticQuery::CheckedFunction(_) => SemanticQueryCyclePolicy::AcyclicByConstruction,
+            // A struct signature resolves nominal type names without demanding
+            // another struct's fields. Re-entry would therefore expose an
+            // invalid provider dependency rather than recursive containment.
+            //
+            SemanticQuery::StructSignature(_) => SemanticQueryCyclePolicy::AcyclicByConstruction,
+            // Both closure queries build the complete containment graph and
+            // analyze its strongly connected components directly. They never
+            // express graph recursion by re-entering the query runtime.
+            //
+            SemanticQuery::StructRuntimeClosure | SemanticQuery::StructCopyableClosure => {
+                SemanticQueryCyclePolicy::AcyclicByConstruction
+            }
         }
     }
 }
@@ -129,6 +151,15 @@ pub enum SemanticFact {
     /// Parametrically checked HIR for one inner function definition, or no HIR
     /// after recoverable diagnostics.
     CheckedFunction(Option<HIRFunction>),
+    /// Ordered checked fields and the dedicated memberwise constructor contract.
+    ///
+    StructSignature(StructSignature),
+    /// Runtime-materialization classifications for the complete struct graph.
+    ///
+    StructRuntimeClosure(StructRuntimeClosure),
+    /// Initial copyable-closure membership for the complete struct graph.
+    ///
+    StructCopyableClosure(StructCopyableClosure),
 }
 
 /// Invalid same-name declaration contents discovered in one lexical scope.

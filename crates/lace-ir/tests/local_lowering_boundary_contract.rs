@@ -260,6 +260,7 @@ fn lower(text: &str) -> GenericLIRProgram {
     let checked = lace_sema::check_module(&parse_module(text))
         .expect("the local-lowering contract should pass semantic analysis");
     lace_ir::lower_checked_program(&checked)
+        .expect("the struct-free local fixture should lower to generic LIR")
 }
 
 fn parse_module(text: &str) -> ModuleSyntax {

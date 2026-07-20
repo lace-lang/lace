@@ -33,6 +33,7 @@ mod query;
 mod semantic_database;
 mod solver;
 mod specialization;
+mod struct_checking;
 mod structs;
 mod types;
 mod while_checking;
@@ -104,9 +105,13 @@ pub use semantic_database::{
 };
 pub use specialization::{GenericSpecializationError, SpecializationArgument};
 pub use structs::{
-    StoredField, StoredFieldMutability, StructDefinition, StructFieldScrapDefinitionSource,
-    StructFieldScrapExpansion, StructFieldScrapReferenceSource, StructFieldSource, StructStore,
-    StructStoreError,
+    DeclarationVisibility, MemberwiseConstructorParameterSignature, MemberwiseConstructorSignature,
+    MemberwiseConstructorVisibility, MemberwiseConstructorVisibilityBlocker, StoredField,
+    StoredFieldMutability, StructClosureLookupError, StructCopyableClosure,
+    StructCopyableClosureGap, StructCopyableClosureMembership, StructDefinition,
+    StructFieldScrapDefinitionSource, StructFieldScrapExpansion, StructFieldScrapReferenceSource,
+    StructFieldSignature, StructFieldSource, StructRuntimeClosure, StructRuntimeGap,
+    StructRuntimeReadiness, StructSignature, StructStore, StructStoreError,
 };
 pub use types::{
     BuiltinType, CallableParameterSignature, ForeignTypeID, FunctionTypeData, TrueSubtypeRelation,
@@ -346,6 +351,61 @@ impl CheckedProgram {
     ///
     pub fn structs(&self) -> &StructStore {
         &self.structs
+    }
+
+    /// Returns the completed field and memberwise-constructor contract.
+    ///
+    /// This operation observes an already completed semantic fact and never
+    /// triggers checking. `None` means the identity is foreign, unknown, or
+    /// did not produce a healthy signature in this program.
+    ///
+    pub fn struct_signature(&self, structure: StructID) -> Option<&StructSignature> {
+        let record = self
+            .semantic_database
+            .record(SemanticQuery::StructSignature(structure))?;
+        let SemanticFact::StructSignature(signature) = record.fact() else {
+            unreachable!("a struct-signature query stores its matching fact")
+        };
+
+        (!signature.contains_error()).then_some(signature)
+    }
+
+    /// Returns this struct's current runtime-readiness classification.
+    ///
+    /// Valid Lace data outside the prototype's executable closure is retained
+    /// as [`StructRuntimeReadiness::Unsupported`], not reclassified as invalid
+    /// source. `None` means no complete closure fact or matching local identity
+    /// exists.
+    ///
+    pub fn struct_runtime_readiness(&self, structure: StructID) -> Option<&StructRuntimeReadiness> {
+        let record = self
+            .semantic_database
+            .record(SemanticQuery::StructRuntimeClosure)?;
+        let SemanticFact::StructRuntimeClosure(closure) = record.fact() else {
+            unreachable!("a struct-runtime-closure query stores its matching fact")
+        };
+
+        closure.readiness(structure).ok()
+    }
+
+    /// Returns membership in the initially specified copyable-type closure.
+    ///
+    /// Being outside this closure does not assert that a type can never become
+    /// copyable; it leaves ownership behavior to later language facilities.
+    /// `None` means no complete closure fact or matching local identity exists.
+    ///
+    pub fn struct_copyable_closure_membership(
+        &self,
+        structure: StructID,
+    ) -> Option<&StructCopyableClosureMembership> {
+        let record = self
+            .semantic_database
+            .record(SemanticQuery::StructCopyableClosure)?;
+        let SemanticFact::StructCopyableClosure(closure) = record.fact() else {
+            unreachable!("a struct-copyable-closure query stores its matching fact")
+        };
+
+        closure.membership(structure).ok()
     }
 
     /// Returns validated operator declarations and precedence meaning.
@@ -1719,11 +1779,27 @@ struct IndexedAlias<'syntax> {
 ///
 #[derive(Clone)]
 struct IndexedStruct<'syntax> {
+    structure: StructID,
     binding: DeclBindingID,
     content: DeclContentID,
     fields: Vec<IndexedStoredField>,
     has_structural_error: bool,
+    placement: IndexedStructPlacement,
     syntax: &'syntax StructDeclarationSyntax,
+}
+
+/// Where one indexed nominal struct belongs in the declaration graph.
+///
+/// Prelude and module structs may enter the initial checked product-type
+/// surface. An implementation member can depend on an enclosing rigid
+/// environment, so that form remains an explicit capability boundary until
+/// generic nominal declarations have a representation.
+///
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IndexedStructPlacement {
+    Prelude,
+    Module,
+    Implementation,
 }
 
 /// One owner-qualified field paired with its exact annotation syntax.
@@ -2862,6 +2938,13 @@ struct SemanticChecker<'syntax> {
     active_implicit_conversion_providers: Vec<DeclRef>,
     indexed_aliases: Vec<IndexedAlias<'syntax>>,
     indexed_structs: Vec<IndexedStruct<'syntax>>,
+    /// Struct identities whose signature queries are valid semantic roots.
+    ///
+    /// Structural and redeclaration failures are deliberately absent. The
+    /// whole-program closure queries use this list to record exact signature
+    /// dependencies without starting new checks for already-invalid structs.
+    ///
+    struct_signature_roots: Vec<StructID>,
     indexed_functions: Vec<IndexedFunction<'syntax>>,
     indexed_interfaces: Vec<IndexedInterface<'syntax>>,
     indexed_requirements: Vec<IndexedRequirement<'syntax>>,
@@ -3084,6 +3167,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             active_implicit_conversion_providers: Vec::new(),
             indexed_aliases: Vec::new(),
             indexed_structs: Vec::new(),
+            struct_signature_roots: Vec::new(),
             indexed_functions: Vec::new(),
             indexed_interfaces: Vec::new(),
             indexed_requirements: Vec::new(),
@@ -3194,39 +3278,51 @@ impl<'syntax> SemanticChecker<'syntax> {
             redeclaration_validations.insert(scope, validation);
         }
 
-        // Struct identity, flattened field order, and source provenance are
-        // complete at this point. Field annotations are intentionally not
-        // accepted into successful checked output until the struct-signature
-        // checker validates the entire signature. A structural failure suppresses this
-        // generic capability gate so invalid source receives one useful cause.
+        // Struct identity and provenance are complete before semantic meaning
+        // is demanded. Signature queries resolve every field without recursing
+        // into layout, so forward nominal references remain independent of
+        // source order. Structs nested in implementations remain outside this
+        // first non-generic subset because their annotations may depend on the
+        // implementation's rigid environment.
         //
+        let mut has_checked_struct = false;
+        let mut struct_closures_are_available = true;
         for struct_index in 0..self.indexed_structs.len() {
             let indexed = self.indexed_structs[struct_index].clone();
             debug_assert!(self.declarations.binding(indexed.binding).is_some());
             if indexed.has_structural_error
                 || self.redeclaration_is_invalid(&redeclaration_validations, indexed.content)
             {
+                struct_closures_are_available = false;
                 continue;
             }
-            debug_assert!(indexed
-                .fields
-                .iter()
-                .enumerate()
-                .all(|(ordinal, field)| field.id.ordinal() == ordinal
-                    && field.syntax.name().span()
-                        == self
-                            .structs
-                            .field(field.id)
-                            .expect("a structurally valid indexed field resolves")
-                            .name_span()));
-            self.emit_diagnostic(Diagnostic::new(
-                Severity::Error,
-                "struct field signatures are not checked yet",
-                Label::new(
-                    indexed.syntax.struct_token().span(),
-                    "nominal identity is indexed, but field type annotations are not checked yet",
-                ),
-            ));
+            if indexed.placement == IndexedStructPlacement::Implementation {
+                struct_closures_are_available = false;
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    "struct declarations inside implementations are not checked yet",
+                    Label::new(
+                        indexed.syntax.struct_token().span(),
+                        "move this non-generic struct to module scope for the current prototype",
+                    ),
+                ));
+                continue;
+            }
+
+            self.query_struct_signature(None, indexed.structure);
+            self.struct_signature_roots.push(indexed.structure);
+            has_checked_struct = true;
+        }
+
+        // Runtime materialization and copying are separate properties even
+        // though their current primitive bases happen to coincide. Analyze the
+        // complete containment graph only after every signature fact exists;
+        // the runtime query owns source-invalid cycles, while both queries keep
+        // valid unsupported leaves as non-diagnostic checked knowledge.
+        //
+        if has_checked_struct && struct_closures_are_available {
+            self.query_struct_runtime_closure();
+            self.query_struct_copyable_closure();
         }
 
         for alias_index in 0..self.indexed_aliases.len() {
@@ -3653,10 +3749,18 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
 
         self.indexed_structs.push(IndexedStruct {
+            structure,
             binding: indexed_declaration.binding(),
             content: indexed_declaration.content(),
             fields: indexed_fields,
             has_structural_error: !fields_are_structurally_valid,
+            placement: match context.implementation_content {
+                Some(_) => IndexedStructPlacement::Implementation,
+                None => match context.top_level_placement {
+                    IndexedTopLevelPlacement::Prelude => IndexedStructPlacement::Prelude,
+                    IndexedTopLevelPlacement::Module(_) => IndexedStructPlacement::Module,
+                },
+            },
             syntax,
         });
     }
@@ -6115,7 +6219,14 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .proposition(proposition)
                 .map(|proposition| proposition.declaration().content()),
             SemanticQuery::CheckedFunction(content) => Some(content),
-            SemanticQuery::RedeclarationValidation(_) => None,
+            SemanticQuery::StructSignature(structure) => self
+                .indexed_structs
+                .iter()
+                .find(|indexed| indexed.structure == structure)
+                .map(|indexed| indexed.content),
+            SemanticQuery::RedeclarationValidation(_)
+            | SemanticQuery::StructRuntimeClosure
+            | SemanticQuery::StructCopyableClosure => None,
         }?;
         let content = self
             .declarations

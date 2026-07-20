@@ -300,7 +300,8 @@ fn monomorphize(source: &str) -> MonomorphicLIRProgram {
     let syntax = parse_module(source);
     let checked = lace_sema::check_module(&syntax)
         .expect("the conditional monomorphization source should pass semantic analysis");
-    let generic = lower_checked_program(&checked);
+    let generic = lower_checked_program(&checked)
+        .expect("the struct-free conditional fixture should lower to generic LIR");
     monomorphize_lir(&generic).unwrap_or_else(|error| {
         panic!(
             "conditional CFGs should seal as monomorphic LIR: {:?}",

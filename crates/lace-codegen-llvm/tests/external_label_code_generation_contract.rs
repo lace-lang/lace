@@ -21,7 +21,8 @@ const SOURCE: &str =
 #[test]
 fn llvm_uses_the_selected_linkage_internal_names_and_positional_operands() {
     let checked = check(SOURCE);
-    let generic = lower_checked_program(&checked);
+    let generic = lower_checked_program(&checked)
+        .expect("the struct-free label fixture should lower to generic LIR");
     let monomorphic = monomorphize_lir(&generic)
         .expect("the closed labeled-call fixture should produce executable LIR");
     let selected_source_start = SOURCE

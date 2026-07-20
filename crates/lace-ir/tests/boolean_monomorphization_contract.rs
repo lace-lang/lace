@@ -121,7 +121,8 @@ fn monomorphize(source: &str) -> MonomorphicLIRProgram {
     let module = parse_module(source);
     let checked = lace_sema::check_module(&module)
         .expect("the Boolean monomorphization contract should pass semantic analysis");
-    let generic = lower_checked_program(&checked);
+    let generic = lower_checked_program(&checked)
+        .expect("the struct-free Boolean fixture should lower to generic LIR");
     monomorphize_lir(&generic).unwrap_or_else(|error| {
         panic!(
             "Boolean runtime values should seal as monomorphic LIR: {:?}",

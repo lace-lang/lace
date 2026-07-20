@@ -147,7 +147,8 @@ fn monomorphic_program(source: &str) -> MonomorphicLIRProgram {
         lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("source should parse");
     let checked = lace_sema::check_module(&syntax)
         .expect("the source conditional CFG contract should pass semantic analysis");
-    let generic = lace_ir::lower_checked_program(&checked);
+    let generic = lace_ir::lower_checked_program(&checked)
+        .expect("the struct-free conditional fixture should lower to generic LIR");
     lace_ir::monomorphize_lir(&generic).unwrap_or_else(|error| {
         panic!(
             "conditional CFGs should seal as monomorphic LIR: {:?}",

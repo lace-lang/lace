@@ -703,7 +703,8 @@ fn parse_module(
 fn monomorphize_checked_program(checked: &lace_sema::CheckedProgram) -> MonomorphicLIRProgram {
     use lace_ir::{lower_checked_program, monomorphize_lir};
 
-    let generic = lower_checked_program(checked);
+    let generic = lower_checked_program(checked)
+        .expect("the struct-free code-generation fixture should lower to generic LIR");
     monomorphize_lir(&generic).unwrap_or_else(|error| {
         panic!(
             "test source should seal as monomorphic LIR: {:?}",

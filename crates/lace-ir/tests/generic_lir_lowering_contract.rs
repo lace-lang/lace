@@ -909,6 +909,7 @@ fn lower(text: &str) -> GenericLIRProgram {
     let checked = lace_sema::check_module(&module)
         .expect("the generic contract source should pass semantic analysis");
     lace_ir::lower_checked_program(&checked)
+        .expect("the struct-free lowering fixture should lower to generic LIR")
 }
 
 fn parse_module(text: &str) -> ModuleSyntax {
@@ -936,6 +937,7 @@ fn lower_with_prelude(text: &str) -> GenericLIRProgram {
     )
     .expect("the embedded prelude and generic LIR contract source should check");
     lace_ir::lower_checked_program(&checked)
+        .expect("the struct-free prelude fixture should lower to generic LIR")
 }
 
 fn parse_source(sources: &SourceManager, source_id: SourceID) -> ModuleSyntax {

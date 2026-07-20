@@ -169,6 +169,7 @@ fn standard_int32_operator_program() -> GenericLIRProgram {
     )
     .expect("the embedded prelude should install every standard Int32 operator");
     lower_checked_program(&checked)
+        .expect("the struct-free kernel fixture should lower to generic LIR")
 }
 
 fn generic_function_named<'program>(

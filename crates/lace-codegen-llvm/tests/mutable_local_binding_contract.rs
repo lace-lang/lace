@@ -29,7 +29,8 @@ const MUTABLE_ASSIGNMENT_SOURCE: &str =
 #[test]
 fn mutable_local_introductions_remain_register_ssa_through_native_lowering() {
     let checked = checked_program(MUTABLE_LOCAL_SOURCE, "mutable-local-binding.lace");
-    let generic = lower_checked_program(&checked);
+    let generic = lower_checked_program(&checked)
+        .expect("the struct-free local fixture should lower to generic LIR");
     let retain = generic_function_named(&generic, "retain");
     let [parameter] = retain.parameters() else {
         panic!("retain should preserve its generic runtime parameter");
@@ -102,7 +103,8 @@ fn mutable_local_introductions_remain_register_ssa_through_native_lowering() {
 #[test]
 fn mutable_local_assignments_remain_register_ssa_through_native_lowering() {
     let checked = checked_program(MUTABLE_ASSIGNMENT_SOURCE, "mutable-local-assignment.lace");
-    let generic = lower_checked_program(&checked);
+    let generic = lower_checked_program(&checked)
+        .expect("the struct-free assignment fixture should lower to generic LIR");
     let main = generic_function_named(&generic, "main");
     let [block] = main.blocks() else {
         panic!("the accumulator should lower to one straight-line block");

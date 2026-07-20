@@ -128,6 +128,7 @@ fn lower(text: &str) -> GenericLIRProgram {
     let checked = lace_sema::check_module(&module)
         .expect("the kernel-call specialization fixture should check");
     crate::lower_checked_program(&checked)
+        .expect("the struct-free intrinsic fixture should lower to generic LIR")
 }
 
 fn parse_module(text: &str) -> ModuleSyntax {

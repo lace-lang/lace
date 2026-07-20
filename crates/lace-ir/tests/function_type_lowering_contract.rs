@@ -200,6 +200,7 @@ fn lower(text: &str) -> GenericLIRProgram {
     let checked = lace_sema::check_module(&module)
         .expect("the function-type lowering contract source should pass semantic analysis");
     lower_checked_program(&checked)
+        .expect("the struct-free function-type fixture should lower to generic LIR")
 }
 
 /// Parses one ordinary module chunk for the lowering contracts.

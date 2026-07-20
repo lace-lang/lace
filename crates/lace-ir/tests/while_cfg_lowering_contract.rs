@@ -303,6 +303,7 @@ fn lower(source: &str) -> GenericLIRProgram {
     let checked = lace_sema::check_module(&parse_module(source))
         .expect("the source while contract should pass semantic analysis");
     lace_ir::lower_checked_program(&checked)
+        .expect("the struct-free loop fixture should lower to generic LIR")
 }
 
 fn lower_scrap_loop(source: &str) -> GenericLIRProgram {
@@ -357,6 +358,7 @@ fn lower_scrap_loop(source: &str) -> GenericLIRProgram {
     )
     .expect("the resolved scrap loop should pass semantic analysis");
     lace_ir::lower_checked_program(&checked)
+        .expect("the struct-free scrap fixture should lower to generic LIR")
 }
 
 fn parse_module(source: &str) -> ModuleSyntax {

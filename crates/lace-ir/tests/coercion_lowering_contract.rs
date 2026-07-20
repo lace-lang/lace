@@ -52,7 +52,8 @@ fn identity_coercion_lowering_preserves_the_parameter_value() {
     );
     assert_eq!(parameter_reference.span().len(), "value".len());
 
-    let lir = lace_ir::lower_checked_program(&checked);
+    let lir = lace_ir::lower_checked_program(&checked)
+        .expect("the struct-free coercion fixture should lower to generic LIR");
     let [function] = lir.functions() else {
         panic!("keep should lower to one function");
     };
@@ -95,7 +96,8 @@ fn assignment_lowering_discovers_and_preserves_its_selected_conversion_call() {
              return 0\n\
          }\n",
     );
-    let lir = lace_ir::lower_checked_program(&checked);
+    let lir = lace_ir::lower_checked_program(&checked)
+        .expect("the struct-free call fixture should lower to generic LIR");
     let caller = lir
         .functions()
         .iter()
@@ -139,7 +141,8 @@ fn assert_user_defined_conversion_lowering(text: &str, conversion_extent: &str) 
         .expect("the fixture should contain its conversion context");
     let checked = check_with_embedded_prelude(text);
 
-    let lir = lace_ir::lower_checked_program(&checked);
+    let lir = lace_ir::lower_checked_program(&checked)
+        .expect("the struct-free conversion fixture should lower to generic LIR");
     let caller = lir
         .functions()
         .iter()

@@ -36,7 +36,8 @@ fn recursive_factorial_preserves_exact_calls_through_native_lowering() {
     let checked = checked_factorial();
     assert_exact_factorial_hir(&checked);
 
-    let generic = lower_checked_program(&checked);
+    let generic = lower_checked_program(&checked)
+        .expect("the struct-free factorial fixture should lower to generic LIR");
     let generic_factorial = generic_function_named(&generic, "factorial");
     let generic_main = generic_function_named(&generic, "main");
     let generic_roles = [

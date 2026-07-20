@@ -181,6 +181,7 @@ fn lower(source: &str) -> GenericLIRProgram {
     let checked = lace_sema::check_module(&module)
         .expect("the Boolean lowering contract should pass semantic analysis");
     lace_ir::lower_checked_program(&checked)
+        .expect("the struct-free Boolean fixture should lower to generic LIR")
 }
 
 fn parse_module(source: &str) -> ModuleSyntax {

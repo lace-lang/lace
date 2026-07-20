@@ -7,17 +7,15 @@
 //! preserve the same depth-first field order and source provenance as direct
 //! syntax.
 //!
-//! This increment stops after indexing: field annotations are not checked into
-//! a publishable struct signature until the following increment. The temporary
-//! staging diagnostic is therefore also useful evidence that a struct name was
-//! indexed and resolved before semantic checking reached that capability gate.
+//! Signature checking builds on these identities without replacing them. The
+//! contracts below therefore observe successful checked programs and confirm
+//! that the indexed owner and ordinal remain authoritative in the later facts.
 //!
 
-use lace_diagnostics::Diagnostic;
 use lace_literate::{DocumentCodeBlock, TokenRange};
 use lace_sema::{
     check_module, check_modules_with_scrap_input, ModuleSyntaxInput, ParsedScrapSyntaxInput,
-    SemanticError,
+    SemanticError, StructRuntimeReadiness,
 };
 use lace_source::{BytePosition, SourceManager, Span};
 use lace_syntax::{
@@ -25,18 +23,23 @@ use lace_syntax::{
     ParsedStructBodyScrapReference, StructBodyElementSyntax,
 };
 
-const STRUCT_SIGNATURE_STAGING_DIAGNOSTIC: &str = "struct field signatures are not checked yet";
-const STRUCT_SIGNATURE_STAGING_LABEL: &str =
-    "nominal identity is indexed, but field type annotations are not checked yet";
-
 #[test]
-fn a_struct_name_is_available_to_type_lookup_before_signature_checking_stops() {
+fn a_struct_name_is_available_to_type_lookup_during_signature_checking() {
     let source = "struct Point { let x: Int32 }\n\
                   func preserve(value: Point) -> Point { return value }\n";
-    let error = check_module(&parse_module(source))
-        .expect_err("the indexed type should reach the temporary struct-signature gate");
+    let checked = check_module(&parse_module(source))
+        .expect("the indexed nominal type should resolve in later annotations");
+    let point = checked
+        .structs()
+        .definitions()
+        .find(|definition| definition.name() == "Point")
+        .expect("Point should retain one nominal definition");
 
-    assert_only_struct_signature_staging_diagnostics(&error, 1);
+    assert!(checked.struct_signature(point.id()).is_some());
+    assert_eq!(
+        checked.struct_runtime_readiness(point.id()),
+        Some(&StructRuntimeReadiness::Ready)
+    );
 }
 
 #[test]
@@ -60,19 +63,43 @@ fn a_direct_duplicate_field_points_back_to_the_first_field_without_staging_noise
 fn equal_field_spellings_in_distinct_structs_do_not_share_an_owner() {
     let source = "struct First { let value: Int32 }\n\
                   struct Second { var value: Bool }\n";
-    let error = check_module(&parse_module(source))
-        .expect_err("both indexed structs should stop only at signature checking");
+    let checked = check_module(&parse_module(source))
+        .expect("equal owner-local field names should form valid distinct structs");
+    let definitions = checked.structs().definitions().collect::<Vec<_>>();
+    let [first, second] = definitions.as_slice() else {
+        panic!("the fixture should publish exactly two struct definitions");
+    };
+    let [first_value] = first.fields() else {
+        panic!("First should contain its value field");
+    };
+    let [second_value] = second.fields() else {
+        panic!("Second should contain its value field");
+    };
 
-    assert_only_struct_signature_staging_diagnostics(&error, 2);
+    assert_eq!(first_value.name(), second_value.name());
+    assert_ne!(first.id(), second.id());
+    assert_ne!(first_value.id(), second_value.id());
+    assert_eq!(first_value.id().owner(), first.id());
+    assert_eq!(second_value.id().owner(), second.id());
 }
 
 #[test]
-fn an_empty_struct_is_indexed_before_signature_checking_stops() {
+fn an_empty_struct_keeps_nominal_identity_without_field_slots() {
     let source = "struct Empty {}\n";
-    let error = check_module(&parse_module(source))
-        .expect_err("a zero-field nominal declaration should retain an indexed identity");
+    let checked = check_module(&parse_module(source))
+        .expect("a zero-field nominal declaration should form a checked signature");
+    let definitions = checked.structs().definitions().collect::<Vec<_>>();
+    let [empty] = definitions.as_slice() else {
+        panic!("the fixture should publish exactly one empty struct");
+    };
 
-    assert_only_struct_signature_staging_diagnostics(&error, 1);
+    assert!(empty.fields().is_empty());
+    assert!(checked
+        .struct_signature(empty.id())
+        .expect("Empty should retain its signature")
+        .constructor()
+        .parameters()
+        .is_empty());
 }
 
 #[test]
@@ -95,23 +122,6 @@ fn appending_struct_scraps_expand_nested_fields_before_the_next_definition() {
         ExpectedLabel::in_code_block(&parsed.lexed_code_blocks[3], texts[3], "y: Unit"),
         ExpectedLabel::in_code_block(&parsed.lexed_code_blocks[2], texts[2], "y: Bool"),
     );
-}
-
-fn assert_only_struct_signature_staging_diagnostics(error: &SemanticError, count: usize) {
-    assert_eq!(
-        error
-            .diagnostics()
-            .iter()
-            .map(Diagnostic::message)
-            .collect::<Vec<_>>(),
-        vec![STRUCT_SIGNATURE_STAGING_DIAGNOSTIC; count],
-        "type lookup and owner separation should not add cascading diagnostics",
-    );
-    assert!(error.diagnostics().iter().all(|diagnostic| {
-        diagnostic.primary().message() == STRUCT_SIGNATURE_STAGING_LABEL
-            && diagnostic.primary().span().len() == "struct".len()
-            && diagnostic.secondary_labels().is_empty()
-    }));
 }
 
 fn assert_duplicate_stored_field_diagnostic(

@@ -14,6 +14,10 @@
 //! Function templates carry typed control-flow graphs whose stable block IDs,
 //! block parameters, and branch arguments make SSA merging explicit without
 //! giving presentation order or display names semantic meaning.
+//! Before publishing that graph, lowering checks whether every semantic struct
+//! has runtime meaning the current LIR vocabulary can preserve. Valid but
+//! unsupported nominal types return [`GenericLIRLoweringError`] diagnostics;
+//! they never escape as a partial or silently incomplete LIR program.
 //!
 //! Lowering is intentionally distinct from monomorphization. A generic body is
 //! translated once under rigid binders; calls retain a template identity plus
@@ -22,6 +26,7 @@
 //! rechecking source-level meaning. [`MonomorphicLIRProgram`] is the sealed
 //! native boundary: its distinct runtime-only vocabulary makes residual
 //! generic operations unrepresentable to backend clients.
+//!
 
 mod cfg_validation;
 mod generic;
@@ -30,6 +35,7 @@ mod generic_cfg_builder;
 mod generic_cfg_test_support;
 mod generic_dump;
 mod generic_lowering;
+mod generic_lowering_error;
 mod generic_validation;
 mod kernel_intrinsic;
 #[cfg(test)]
@@ -45,6 +51,7 @@ mod type_specialization_dump;
 pub use generic::*;
 pub use generic_dump::dump_lir_program;
 pub use generic_lowering::lower_checked_program;
+pub use generic_lowering_error::GenericLIRLoweringError;
 pub use kernel_intrinsic::*;
 pub use monomorphic::*;
 pub use monomorphic_dump::dump_monomorphic_lir;

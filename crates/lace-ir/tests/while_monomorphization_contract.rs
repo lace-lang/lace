@@ -410,6 +410,7 @@ fn lower(source: &str) -> GenericLIRProgram {
     let checked = lace_sema::check_module(&parse_module(source))
         .expect("the while specialization source should pass semantic analysis");
     lower_checked_program(&checked)
+        .expect("the struct-free loop fixture should lower to generic LIR")
 }
 
 fn parse_module(source: &str) -> ModuleSyntax {

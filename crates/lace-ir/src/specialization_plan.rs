@@ -1922,6 +1922,7 @@ mod tests {
         let checked = lace_sema::check_module(&module)
             .expect("the planner white-box fixture should pass semantic analysis");
         crate::lower_checked_program(&checked)
+            .expect("the struct-free planning fixture should lower to generic LIR")
     }
 
     fn parse_module(text: &str) -> ModuleSyntax {

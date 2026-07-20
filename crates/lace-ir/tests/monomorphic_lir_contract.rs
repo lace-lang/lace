@@ -499,6 +499,7 @@ fn lower(text: &str) -> GenericLIRProgram {
     let checked = lace_sema::check_module(&module)
         .expect("the monomorphic-LIR contract source should pass semantic analysis");
     lace_ir::lower_checked_program(&checked)
+        .expect("the struct-free monomorphization fixture should lower to generic LIR")
 }
 
 fn lower_with_prelude(text: &str) -> (GenericLIRProgram, SourceID) {
@@ -514,7 +515,11 @@ fn lower_with_prelude(text: &str) -> (GenericLIRProgram, SourceID) {
         &[],
     )
     .expect("the embedded prelude and conversion fixture should pass semantic analysis");
-    (lace_ir::lower_checked_program(&checked), user_id)
+    (
+        lace_ir::lower_checked_program(&checked)
+            .expect("the struct-free conversion fixture should lower to generic LIR"),
+        user_id,
+    )
 }
 
 fn parse_module(text: &str) -> ModuleSyntax {

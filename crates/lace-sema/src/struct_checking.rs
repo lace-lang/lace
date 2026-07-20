@@ -1,0 +1,789 @@
+//! Checked struct signatures and whole-program value-property closures.
+//!
+//! Struct indexing establishes nominal identity, flattened field order, and
+//! literate provenance without interpreting annotations. This module owns the
+//! semantic meaning layered on that representation. A per-struct signature
+//! query resolves every field annotation and derives the dedicated
+//! memberwise-constructor contract. Two whole-program queries then analyze the
+//! alias-normalized containment graph for runtime-materialization prerequisites
+//! and initial copyability.
+//!
+//! Signature checking deliberately does not recurse through nominal fields.
+//! That separation permits forward references and retains recursive source as
+//! a complete graph for one deterministic strongly-connected-component pass.
+//! Runtime readiness diagnoses graph cycles because infinitely nested by-value
+//! storage is invalid source. Valid types outside the current backend closure
+//! remain checked knowledge and are diagnosed only if Generic LIR is requested.
+//!
+
+use super::*;
+
+/// One owner-qualified by-value edge in the checked containment graph.
+///
+/// The field identity supplies both source provenance and a stable ordering;
+/// the target is already alias-normalized by signature checking.
+///
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StructContainmentEdge {
+    field: FieldID,
+    target: StructID,
+}
+
+/// Complete alias-normalized graph paired with every checked signature fact.
+///
+/// Nodes use `StructID::index()` directly. Whole-graph analysis starts only
+/// after the scheduler has completed every identity-ordered signature. An
+/// absent signature would therefore be an internal scheduling defect rather
+/// than recoverable source poison and is not representable here.
+///
+struct StructContainmentGraph {
+    signatures: Vec<StructSignature>,
+    edges: Vec<Vec<StructContainmentEdge>>,
+}
+
+impl StructContainmentGraph {
+    /// Builds all nominal edges without classifying primitive field types.
+    ///
+    fn new(types: &TypeStore, signatures: Vec<StructSignature>) -> Self {
+        let mut edges = vec![Vec::new(); signatures.len()];
+
+        // Field order is the canonical edge order. Retaining it here makes SCC
+        // witnesses and the first unsupported path independent of hash-table
+        // iteration or source-query demand order.
+        //
+        for (expected_index, signature) in signatures.iter().enumerate() {
+            let owner = signature.structure().index();
+            assert_eq!(
+                owner, expected_index,
+                "containment graphs require signatures in nominal identity order"
+            );
+            for field in signature.fields() {
+                if let Some(TypeData::Struct(target)) = types.data(field.checked_type().type_id()) {
+                    assert!(
+                        target.index() < signatures.len(),
+                        "a checked struct field targets a local indexed nominal identity"
+                    );
+                    edges[owner].push(StructContainmentEdge {
+                        field: field.field(),
+                        target,
+                    });
+                }
+            }
+        }
+
+        Self { signatures, edges }
+    }
+
+    /// Finds deterministic strongly connected components with Kosaraju's pass.
+    ///
+    /// Both traversals visit nodes and edges in identity order. Components are
+    /// sorted by their least node afterward, making diagnostics stable even if
+    /// a later refactor changes the exact DFS finishing order.
+    ///
+    fn strongly_connected_components(&self) -> Vec<Vec<usize>> {
+        let mut visited = vec![false; self.edges.len()];
+        let mut finish_order = Vec::with_capacity(self.edges.len());
+        for vertex in 0..self.edges.len() {
+            finish_containment_vertex(vertex, &self.edges, &mut visited, &mut finish_order);
+        }
+
+        let mut reverse_edges = vec![Vec::new(); self.edges.len()];
+        for (source, outgoing) in self.edges.iter().enumerate() {
+            for edge in outgoing {
+                reverse_edges[edge.target.index()].push(source);
+            }
+        }
+        for incoming in &mut reverse_edges {
+            incoming.sort_unstable();
+            incoming.dedup();
+        }
+
+        visited.fill(false);
+        let mut components = Vec::new();
+        for vertex in finish_order.into_iter().rev() {
+            if visited[vertex] {
+                continue;
+            }
+            let mut component = Vec::new();
+            collect_reverse_component(vertex, &reverse_edges, &mut visited, &mut component);
+            component.sort_unstable();
+            components.push(component);
+        }
+        components.sort_by_key(|component| component[0]);
+        components
+    }
+
+    /// Returns whether this component requires infinitely recursive storage.
+    ///
+    fn component_is_cyclic(&self, component: &[usize]) -> bool {
+        component.len() > 1
+            || self.edges[component[0]]
+                .iter()
+                .any(|edge| edge.target.index() == component[0])
+    }
+
+    /// Selects one stable simple cycle beginning at the component's least node.
+    ///
+    /// An SCC guarantees a path from the canonical start back to itself. DFS
+    /// follows source-order fields and backtracks over already-tried branches,
+    /// so the selected witness is deterministic and contains no repeated node
+    /// other than its implicit closing return to the start.
+    ///
+    fn canonical_cycle(&self, component: &[usize]) -> Vec<StructContainmentEdge> {
+        let start = component[0];
+        let mut in_component = vec![false; self.edges.len()];
+        for &vertex in component {
+            in_component[vertex] = true;
+        }
+        let mut on_path = vec![false; self.edges.len()];
+        on_path[start] = true;
+        let mut path = Vec::new();
+        assert!(
+            find_cycle_from(
+                start,
+                start,
+                &self.edges,
+                &in_component,
+                &mut on_path,
+                &mut path,
+            ),
+            "a cyclic strongly connected component has a canonical witness"
+        );
+        path
+    }
+}
+
+/// Completes the first DFS pass and records vertices after their descendants.
+///
+fn finish_containment_vertex(
+    vertex: usize,
+    edges: &[Vec<StructContainmentEdge>],
+    visited: &mut [bool],
+    finish_order: &mut Vec<usize>,
+) {
+    if std::mem::replace(&mut visited[vertex], true) {
+        return;
+    }
+    for edge in &edges[vertex] {
+        finish_containment_vertex(edge.target.index(), edges, visited, finish_order);
+    }
+    finish_order.push(vertex);
+}
+
+/// Collects one reverse-graph component during the second DFS pass.
+///
+fn collect_reverse_component(
+    vertex: usize,
+    reverse_edges: &[Vec<usize>],
+    visited: &mut [bool],
+    component: &mut Vec<usize>,
+) {
+    if std::mem::replace(&mut visited[vertex], true) {
+        return;
+    }
+    component.push(vertex);
+    for &predecessor in &reverse_edges[vertex] {
+        collect_reverse_component(predecessor, reverse_edges, visited, component);
+    }
+}
+
+/// Searches source-order edges for a simple return path to `start`.
+///
+fn find_cycle_from(
+    vertex: usize,
+    start: usize,
+    edges: &[Vec<StructContainmentEdge>],
+    in_component: &[bool],
+    on_path: &mut [bool],
+    path: &mut Vec<StructContainmentEdge>,
+) -> bool {
+    for &edge in &edges[vertex] {
+        let target = edge.target.index();
+        if !in_component[target] {
+            continue;
+        }
+        path.push(edge);
+        if target == start {
+            return true;
+        }
+        if !on_path[target] {
+            on_path[target] = true;
+            if find_cycle_from(target, start, edges, in_component, on_path, path) {
+                return true;
+            }
+            on_path[target] = false;
+        }
+        path.pop();
+    }
+    false
+}
+
+impl<'syntax> SemanticChecker<'syntax> {
+    /// Demands one complete checked struct signature without forcing layout.
+    ///
+    pub(super) fn query_struct_signature(
+        &mut self,
+        parent_root: Option<&ActiveInferenceRoot>,
+        structure: StructID,
+    ) -> StructSignature {
+        let query = SemanticQuery::StructSignature(structure);
+        let query_span = self.declaration_query_span(query);
+
+        match self.semantic_database.begin(query) {
+            semantic_database::SemanticQueryEvaluation::Cached(fact) => {
+                let SemanticFact::StructSignature(signature) = *fact else {
+                    panic!("a struct-signature query must cache a struct signature");
+                };
+                signature
+            }
+            semantic_database::SemanticQueryEvaluation::Start => {
+                let root = self
+                    .solver
+                    .begin_inference_root(
+                        &self.types,
+                        parent_root,
+                        InferenceRootBoundary::Declaration(
+                            query_span.expect("a struct signature retains its declaration span"),
+                        ),
+                    )
+                    .expect("a cold struct-signature query begins one inference root");
+                let signature = self.compute_struct_signature(&root, structure);
+                let signature = self.finish_declaration_inference(root, query_span, signature);
+                self.semantic_database
+                    .finish(query, SemanticFact::StructSignature(signature.clone()));
+                signature
+            }
+            semantic_database::SemanticQueryEvaluation::Cycle(cycle) => {
+                panic!(
+                    "struct-signature queries are acyclic by construction, but observed {:?}",
+                    cycle.path()
+                );
+            }
+        }
+    }
+
+    /// Resolves every field annotation and derives redundant constructor facts.
+    ///
+    fn compute_struct_signature(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        structure: StructID,
+    ) -> StructSignature {
+        let indexed = self
+            .indexed_structs
+            .iter()
+            .find(|indexed| indexed.structure == structure)
+            .cloned()
+            .expect("a struct-signature query targets indexed struct syntax");
+        let definition = self
+            .structs
+            .definition(structure)
+            .expect("signature checking requires a structurally complete definition")
+            .clone();
+        let content = self
+            .declarations
+            .content(indexed.content)
+            .expect("an indexed struct retains declaration content");
+        let DeclContentKind::Struct(struct_content) = content.kind() else {
+            panic!("an indexed struct retains nominal struct content");
+        };
+        let structure_type = struct_content.checked_type();
+        let declaration = self.declarations.reference_to_content(indexed.content);
+        let annotation_scope = self
+            .declarations
+            .binding(indexed.binding)
+            .expect("an indexed struct retains its declaration binding")
+            .containing_scope();
+
+        // Resolve all fields even after one failure so independent annotation
+        // diagnostics survive. Non-data type values receive a field-specific
+        // category error and become ordinary poisoned type knowledge.
+        //
+        let mut checked_field_types = Vec::with_capacity(indexed.fields.len());
+        for indexed_field in &indexed.fields {
+            assert_eq!(
+                (indexed_field.id.owner(), indexed_field.id.ordinal()),
+                (structure, checked_field_types.len()),
+                "checker-local field syntax must retain store-owned field order"
+            );
+            let expression = indexed_field.syntax.annotation().expression();
+            let mut checked_type = self.resolve_rigid_type_expression(
+                inference_root,
+                expression,
+                annotation_scope,
+                &[],
+            );
+            if !checked_type.contains_error() && !self.types.is_data_type(checked_type) {
+                let written_type = format_diagnostic_display(&self.types.display(checked_type));
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "stored field annotation must denote a data type",
+                        Label::new(
+                            expression.span(),
+                            format!("`{written_type}` is not a data type"),
+                        ),
+                    ),
+                );
+                checked_type = self.types.error();
+            }
+            checked_field_types.push(checked_type);
+        }
+
+        StructSignature::new(
+            &self.structs,
+            &self.types,
+            &definition,
+            declaration,
+            structure_type,
+            checked_field_types,
+        )
+    }
+
+    /// Demands runtime-materialization knowledge for the complete struct graph.
+    ///
+    pub(super) fn query_struct_runtime_closure(&mut self) -> StructRuntimeClosure {
+        let query = SemanticQuery::StructRuntimeClosure;
+        match self.semantic_database.begin(query) {
+            semantic_database::SemanticQueryEvaluation::Cached(fact) => {
+                let SemanticFact::StructRuntimeClosure(closure) = *fact else {
+                    panic!("a struct-runtime-closure query must cache its closure");
+                };
+                closure
+            }
+            semantic_database::SemanticQueryEvaluation::Start => {
+                let closure = self.compute_struct_runtime_closure();
+                self.semantic_database
+                    .finish(query, SemanticFact::StructRuntimeClosure(closure.clone()));
+                closure
+            }
+            semantic_database::SemanticQueryEvaluation::Cycle(cycle) => {
+                panic!(
+                    "whole-graph runtime analysis cannot re-enter itself: {:?}",
+                    cycle.path()
+                );
+            }
+        }
+    }
+
+    /// Builds the graph once, diagnoses every cyclic SCC, and folds readiness.
+    ///
+    fn compute_struct_runtime_closure(&mut self) -> StructRuntimeClosure {
+        let graph = self.checked_struct_containment_graph();
+        let mut cyclic = vec![false; graph.edges.len()];
+
+        // SCC discovery precedes capability folding. An early unsupported leaf
+        // therefore cannot conceal a later source-invalid containment cycle.
+        //
+        for component in graph.strongly_connected_components() {
+            if !graph.component_is_cyclic(&component) {
+                continue;
+            }
+            for &structure in &component {
+                cyclic[structure] = true;
+            }
+            self.emit_struct_containment_cycle(&graph.canonical_cycle(&component));
+        }
+
+        let mut memo = vec![None; graph.edges.len()];
+        let mut active = vec![false; graph.edges.len()];
+        let readiness = (0..graph.edges.len())
+            .map(|index| {
+                classify_runtime_structure(
+                    index,
+                    &graph,
+                    &cyclic,
+                    &self.types,
+                    &self.structs,
+                    &mut memo,
+                    &mut active,
+                )
+            })
+            .collect::<Vec<_>>();
+        StructRuntimeClosure::new(&self.structs, readiness)
+    }
+
+    /// Demands independent initial copyable-closure membership for all structs.
+    ///
+    pub(super) fn query_struct_copyable_closure(&mut self) -> StructCopyableClosure {
+        let query = SemanticQuery::StructCopyableClosure;
+        match self.semantic_database.begin(query) {
+            semantic_database::SemanticQueryEvaluation::Cached(fact) => {
+                let SemanticFact::StructCopyableClosure(closure) = *fact else {
+                    panic!("a struct-copyable-closure query must cache its closure");
+                };
+                closure
+            }
+            semantic_database::SemanticQueryEvaluation::Start => {
+                // Runtime analysis owns containment-cycle diagnostics. Recording
+                // this dependency also makes query provenance state explicitly
+                // that copyability is interpreted only over a validated graph.
+                //
+                let _runtime = self.query_struct_runtime_closure();
+                let closure = self.compute_struct_copyable_closure();
+                self.semantic_database
+                    .finish(query, SemanticFact::StructCopyableClosure(closure.clone()));
+                closure
+            }
+            semantic_database::SemanticQueryEvaluation::Cycle(cycle) => {
+                panic!(
+                    "whole-graph copyability analysis cannot re-enter itself: {:?}",
+                    cycle.path()
+                );
+            }
+        }
+    }
+
+    /// Folds copyability independently from the current backend vocabulary.
+    ///
+    fn compute_struct_copyable_closure(&mut self) -> StructCopyableClosure {
+        let graph = self.checked_struct_containment_graph();
+        let mut cyclic = vec![false; graph.edges.len()];
+        for component in graph.strongly_connected_components() {
+            if graph.component_is_cyclic(&component) {
+                for structure in component {
+                    cyclic[structure] = true;
+                }
+            }
+        }
+
+        let mut memo = vec![None; graph.edges.len()];
+        let mut active = vec![false; graph.edges.len()];
+        let membership = (0..graph.edges.len())
+            .map(|index| {
+                classify_copyable_structure(
+                    index,
+                    &graph,
+                    &cyclic,
+                    &self.types,
+                    &self.structs,
+                    &mut memo,
+                    &mut active,
+                )
+            })
+            .collect::<Vec<_>>();
+        StructCopyableClosure::new(&self.structs, membership)
+    }
+
+    /// Demands every completed signature and assembles canonical containment edges.
+    ///
+    fn checked_struct_containment_graph(&mut self) -> StructContainmentGraph {
+        assert_eq!(
+            self.structs.definition_count(),
+            self.indexed_structs.len(),
+            "whole-graph queries require every indexed struct definition"
+        );
+        let mut signatures = Vec::with_capacity(self.indexed_structs.len());
+        for (expected_index, structure) in
+            self.struct_signature_roots.clone().into_iter().enumerate()
+        {
+            assert_eq!(
+                structure.index(),
+                expected_index,
+                "whole-graph signature roots must cover every struct in identity order"
+            );
+            let signature = self.query_struct_signature(None, structure);
+            signatures.push(signature);
+        }
+        assert_eq!(
+            signatures.len(),
+            self.indexed_structs.len(),
+            "whole-graph analysis requires one completed signature per indexed struct"
+        );
+        StructContainmentGraph::new(&self.types, signatures)
+    }
+
+    /// Emits one stable source diagnostic for a canonical simple cycle witness.
+    ///
+    fn emit_struct_containment_cycle(&mut self, cycle: &[StructContainmentEdge]) {
+        let closing = cycle
+            .last()
+            .expect("a cyclic component supplies at least one field edge");
+        let mut diagnostic = Diagnostic::new(
+            Severity::Error,
+            "recursive by-value struct containment",
+            Label::new(
+                self.struct_field_type_expression_span(closing.field),
+                "this field completes a by-value containment cycle",
+            ),
+        );
+
+        for edge in &cycle[..cycle.len() - 1] {
+            diagnostic = diagnostic.with_secondary_label(Label::new(
+                self.struct_field_type_expression_span(edge.field),
+                "this field participates earlier in the same cycle",
+            ));
+        }
+
+        let mut path = cycle
+            .iter()
+            .map(|edge| {
+                self.structs
+                    .definition(edge.field.owner())
+                    .expect("a containment edge owner remains indexed")
+                    .name()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+        let start = self
+            .structs
+            .definition(cycle[0].field.owner())
+            .expect("a containment cycle start remains indexed");
+        path.push(start.name().to_owned());
+        self.emit_diagnostic(
+            diagnostic.with_note(format!("containment cycle: {}", path.join(" -> "))),
+        );
+    }
+
+    /// Recovers the exact type-expression extent for one indexed field.
+    ///
+    /// [`StoredField::annotation_span`] deliberately retains the complete
+    /// colon annotation for general source provenance. Type-relationship
+    /// diagnostics should underline only the written type, so the checker-local
+    /// syntax inventory remains the authoritative source for this narrower span.
+    ///
+    fn struct_field_type_expression_span(&self, field: FieldID) -> Span {
+        let indexed = &self.indexed_structs[field.owner().index()];
+        let indexed_field = &indexed.fields[field.ordinal()];
+        assert_eq!(
+            indexed_field.id, field,
+            "checker-local field syntax must preserve store-owned identity"
+        );
+        indexed_field.syntax.annotation().expression().span()
+    }
+}
+
+/// Recursively classifies one acyclic root under the runtime-ready closure.
+///
+fn classify_runtime_structure(
+    index: usize,
+    graph: &StructContainmentGraph,
+    cyclic: &[bool],
+    types: &TypeStore,
+    structures: &StructStore,
+    memo: &mut [Option<StructRuntimeReadiness>],
+    active: &mut [bool],
+) -> StructRuntimeReadiness {
+    // Classification starts by reusing an earlier result or mapping a cycle
+    // already diagnosed by the SCC pass to poisoned recovery. The active guard
+    // then protects the premise that no recursive edge survived that pass;
+    // tripping it is a compiler defect rather than source recovery.
+    //
+    if let Some(readiness) = &memo[index] {
+        return readiness.clone();
+    }
+    if cyclic[index] {
+        let readiness = StructRuntimeReadiness::Poisoned;
+        memo[index] = Some(readiness.clone());
+        return readiness;
+    }
+    assert!(
+        !std::mem::replace(&mut active[index], true),
+        "SCC classification removes every recursive containment edge"
+    );
+
+    let signature = &graph.signatures[index];
+    let mut first_gap = None;
+    let mut has_poisoned_dependency = signature.contains_error();
+
+    // Next, inspect fields in declaration order. Primitive carrier types close
+    // immediately. A nominal child contributes its transitive result; only the
+    // first unsupported path is retained so diagnostics remain deterministic.
+    // Every other valid data type is a checked source type outside the current
+    // runtime-ready closure.
+    //
+    for field in signature.fields() {
+        let checked_type = field.checked_type();
+        if checked_type.contains_error() {
+            has_poisoned_dependency = true;
+            continue;
+        }
+        if types.is_builtin(checked_type, BuiltinType::Unit)
+            || types.is_builtin(checked_type, BuiltinType::Bool)
+            || types.is_builtin(checked_type, BuiltinType::Int32)
+        {
+            continue;
+        }
+
+        match types.data(checked_type.type_id()) {
+            Some(TypeData::Struct(child)) => {
+                match classify_runtime_structure(
+                    child.index(),
+                    graph,
+                    cyclic,
+                    types,
+                    structures,
+                    memo,
+                    active,
+                ) {
+                    StructRuntimeReadiness::Ready => {}
+                    StructRuntimeReadiness::Unsupported(child_gap) => {
+                        if first_gap.is_none() {
+                            let mut field_path =
+                                Vec::with_capacity(child_gap.field_path().len() + 1);
+                            field_path.push(field.field());
+                            field_path.extend_from_slice(child_gap.field_path());
+                            first_gap = Some(StructRuntimeGap::new(
+                                structures,
+                                types,
+                                &graph.signatures,
+                                signature.structure(),
+                                field_path,
+                                child_gap.unsupported_type(),
+                            ));
+                        }
+                    }
+                    StructRuntimeReadiness::Poisoned => has_poisoned_dependency = true,
+                }
+            }
+            _ if types.is_data_type(checked_type) => {
+                if first_gap.is_none() {
+                    first_gap = Some(StructRuntimeGap::new(
+                        structures,
+                        types,
+                        &graph.signatures,
+                        signature.structure(),
+                        vec![field.field()],
+                        checked_type,
+                    ));
+                }
+            }
+            _ => has_poisoned_dependency = true,
+        }
+    }
+
+    // Finally, source-invalid poison dominates a capability gap. Reporting an
+    // unsupported backend leaf from an already-invalid aggregate would turn a
+    // recovery artifact into a second user-facing cause. Healthy roots retain
+    // the first ordered gap, or become ready when no such gap exists.
+    //
+    active[index] = false;
+    let readiness = if has_poisoned_dependency {
+        StructRuntimeReadiness::Poisoned
+    } else if let Some(gap) = first_gap {
+        StructRuntimeReadiness::Unsupported(gap)
+    } else {
+        StructRuntimeReadiness::Ready
+    };
+    memo[index] = Some(readiness.clone());
+    readiness
+}
+
+/// Recursively classifies one acyclic root under the initial copyable closure.
+///
+/// This deliberately repeats the primitive decision instead of consulting
+/// runtime readiness. A later runtime-supported but move-only type can then
+/// change one property without silently entering the other.
+///
+fn classify_copyable_structure(
+    index: usize,
+    graph: &StructContainmentGraph,
+    cyclic: &[bool],
+    types: &TypeStore,
+    structures: &StructStore,
+    memo: &mut [Option<StructCopyableClosureMembership>],
+    active: &mut [bool],
+) -> StructCopyableClosureMembership {
+    // As with runtime readiness, memoized and SCC-poisoned results are settled
+    // before traversing fields. The active guard asserts that the diagnosed
+    // containment graph is now acyclic.
+    //
+    if let Some(membership) = &memo[index] {
+        return membership.clone();
+    }
+    if cyclic[index] {
+        let membership = StructCopyableClosureMembership::Poisoned;
+        memo[index] = Some(membership.clone());
+        return membership;
+    }
+    assert!(
+        !std::mem::replace(&mut active[index], true),
+        "SCC classification removes every recursive containment edge"
+    );
+
+    let signature = &graph.signatures[index];
+    let mut first_gap = None;
+    let mut has_poisoned_dependency = signature.contains_error();
+
+    // Traverse fields in their stable declaration order. Initial primitive
+    // members close immediately; nominal members contribute their transitive
+    // proof. Retaining only the first outside path makes the proof boundary
+    // deterministic without claiming that later fields belong to the closure.
+    //
+    for field in signature.fields() {
+        let checked_type = field.checked_type();
+        if checked_type.contains_error() {
+            has_poisoned_dependency = true;
+            continue;
+        }
+        if types.is_builtin(checked_type, BuiltinType::Unit)
+            || types.is_builtin(checked_type, BuiltinType::Bool)
+            || types.is_builtin(checked_type, BuiltinType::Int32)
+        {
+            continue;
+        }
+
+        match types.data(checked_type.type_id()) {
+            Some(TypeData::Struct(child)) => {
+                match classify_copyable_structure(
+                    child.index(),
+                    graph,
+                    cyclic,
+                    types,
+                    structures,
+                    memo,
+                    active,
+                ) {
+                    StructCopyableClosureMembership::Member => {}
+                    StructCopyableClosureMembership::Outside(child_gap) => {
+                        if first_gap.is_none() {
+                            let mut field_path =
+                                Vec::with_capacity(child_gap.field_path().len() + 1);
+                            field_path.push(field.field());
+                            field_path.extend_from_slice(child_gap.field_path());
+                            first_gap = Some(StructCopyableClosureGap::new(
+                                structures,
+                                types,
+                                &graph.signatures,
+                                signature.structure(),
+                                field_path,
+                                child_gap.outside_type(),
+                            ));
+                        }
+                    }
+                    StructCopyableClosureMembership::Poisoned => has_poisoned_dependency = true,
+                }
+            }
+            _ if types.is_data_type(checked_type) => {
+                if first_gap.is_none() {
+                    first_gap = Some(StructCopyableClosureGap::new(
+                        structures,
+                        types,
+                        &graph.signatures,
+                        signature.structure(),
+                        vec![field.field()],
+                        checked_type,
+                    ));
+                }
+            }
+            _ => has_poisoned_dependency = true,
+        }
+    }
+
+    // Source poison again dominates an incomplete capability proof, avoiding a
+    // secondary ownership limitation for a declaration that is already
+    // invalid. A healthy root is either outside at its first ordered gap or a
+    // member of the initial closure.
+    //
+    active[index] = false;
+    let membership = if has_poisoned_dependency {
+        StructCopyableClosureMembership::Poisoned
+    } else if let Some(gap) = first_gap {
+        StructCopyableClosureMembership::Outside(gap)
+    } else {
+        StructCopyableClosureMembership::Member
+    };
+    memo[index] = Some(membership.clone());
+    membership
+}

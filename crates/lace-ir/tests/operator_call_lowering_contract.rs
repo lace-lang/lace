@@ -220,6 +220,7 @@ fn lower(text: &str) -> GenericLIRProgram {
         .expect("the declaration-backed operator fixture should pass semantic analysis");
 
     lace_ir::lower_checked_program(&checked)
+        .expect("the struct-free operator fixture should lower to generic LIR")
 }
 
 fn parse_module(text: &str) -> ModuleSyntax {

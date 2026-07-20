@@ -439,6 +439,52 @@ fn json_monomorphization_failure_remains_an_unsupported_failure() {
 }
 
 #[test]
+fn json_generic_lir_lowering_failure_has_its_own_unsupported_domain() {
+    let path = temporary_path("lace");
+    fs::write(&path, "struct Point { let x: Int32 }\n").unwrap();
+
+    let output = lace()
+        .args([
+            "compile",
+            path.to_str().unwrap(),
+            "--emit",
+            "lir",
+            "--diagnostic-format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+
+    assert_diagnostics_only_failure(&output);
+    let failure = parse_json_failure(&output);
+    assert_json_failure_identity(&failure, "unsupported", "lowering");
+    assert_eq!(
+        failure["message"],
+        format!(
+            "failed to lower checked program for {}: generic-LIR lowering failed: generic LIR does not yet represent nominal struct definitions",
+            path.display()
+        )
+    );
+    let [diagnostic] = failure["diagnostics"].as_array().unwrap().as_slice() else {
+        panic!("one runtime-ready struct should produce one lowering diagnostic");
+    };
+    assert_eq!(
+        diagnostic["message"],
+        "generic LIR does not yet represent nominal struct definitions"
+    );
+    assert_eq!(
+        diagnostic["primary"]["message"],
+        "struct `Point` is runtime-ready but cannot yet be lowered"
+    );
+    assert_eq!(
+        diagnostic["primary"]["source"]["name"],
+        path.display().to_string()
+    );
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn json_missing_linker_failure_is_an_environment_failure() {
     let input_path = temporary_path("lace");
     let output_path = temporary_path("executable");

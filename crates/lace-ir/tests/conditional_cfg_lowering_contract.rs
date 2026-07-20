@@ -622,6 +622,7 @@ fn lower(source: &str) -> GenericLIRProgram {
     let checked = lace_sema::check_module(&module)
         .expect("the source conditional contract should pass semantic analysis");
     lace_ir::lower_checked_program(&checked)
+        .expect("the struct-free conditional fixture should lower to generic LIR")
 }
 
 fn lower_scrap_conditional(source: &str) -> (GenericLIRProgram, Span, Span) {
@@ -683,7 +684,8 @@ fn lower_scrap_conditional(source: &str) -> (GenericLIRProgram, Span, Span) {
     .expect("the resolved scrap conditional should pass semantic analysis");
 
     (
-        lace_ir::lower_checked_program(&checked),
+        lace_ir::lower_checked_program(&checked)
+            .expect("the struct-free nested conditional fixture should lower to generic LIR"),
         then_span,
         else_span,
     )

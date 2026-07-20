@@ -456,6 +456,7 @@ pub(crate) fn lower_program(text: &str) -> GenericLIRProgram {
     let checked = lace_sema::check_module(&module)
         .expect("the shared generic-CFG fixture should pass semantic analysis");
     crate::lower_checked_program(&checked)
+        .expect("the struct-free CFG fixture should lower to generic LIR")
 }
 
 fn parse_module(text: &str) -> ModuleSyntax {
