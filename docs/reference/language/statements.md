@@ -243,10 +243,11 @@ An assignment statement uses `=` to update an existing writable place:
 x = 42
 ```
 
-The assignment behavior defined here applies when the left-hand side is a
-simple identifier that resolves to a local introduced by `var`. A local
-introduced by `let` is a place, but it is not writable. A literal, call result,
-or other value is not a place and cannot be an assignment destination:
+The assignment behavior defined here applies when the left-hand side is either
+a local identifier or a chain of stored-field projections rooted at a local.
+The complete expression must designate a writable place. A local introduced by
+`let` is a place, but it is not writable. A literal, call result, or other value
+is not a place and cannot be an assignment destination:
 
 ```
 let fixed = 0
@@ -254,13 +255,59 @@ fixed = 1               // error: `fixed` is not writable
 make_value() = 1        // error: a call result is not a place
 
 var count: Int32 = 0
-count = "many"          // error: no conversion from `String` to `Int32`
+count = true             // error: `Bool` does not match `Int32`
 ```
+
+### Stored-Field Places
+
+A stored-field projection is a place only when its base is a place. It is
+writable only when the root place is writable and every field traversed by the
+projection is declared `var`. These conditions apply to the complete path, not
+only to the final field:
+
+```
+struct Inner
+{
+    var value: Int32
+}
+
+struct Outer
+{
+    var changing: Inner
+    let fixed: Inner
+}
+
+func demonstrate_field_places()
+{
+    var outer = Outer(
+        changing: Inner(value: 1),
+        fixed: Inner(value: 2))
+    outer.changing.value = 3 // valid: writable root and all-`var` path
+    outer.fixed.value = 4    // error: the path traverses `let` field `fixed`
+
+    outer = Outer(
+        changing: Inner(value: 7),
+        fixed: Inner(value: 8)) // valid: writes `outer`, not `outer.fixed`
+
+    let frozen = outer
+    frozen.changing.value = 5 // error: the root local is not writable
+
+    Outer(
+        changing: Inner(value: 1),
+        fixed: Inner(value: 2)).changing.value = 6
+    // error: the temporary base is a value, not a place
+}
+```
+
+A field's `let` restriction applies to writes through that projection path. It
+does not prevent replacing an enclosing writable local as a whole, as the
+second write to `outer` demonstrates.
 
 An assignment proceeds in this exact order:
 
-1. Resolve the destination and verify that it is an existing writable local
-   place. This happens before the right-hand side is evaluated.
+1. Resolve the destination exactly once and verify that it is a writable place.
+   For a field path, this resolves the root and every exact nominal field in
+   the path. This happens before the right-hand side is evaluated.
 2. Evaluate the right-hand side exactly once in a value-required context. The
    destination retains its old value throughout this evaluation and the
    following conversion.
@@ -269,7 +316,8 @@ An assignment proceeds in this exact order:
    Identity evidence executes no conversion operation. When a user-defined
    conversion is selected, execute that operation exactly once.
 4. Only after the right-hand side and conversion continue normally, write the
-   converted value to the destination.
+   converted value through the already-resolved destination. Field assignment
+   does not repeat member lookup or re-evaluate any part of the destination.
 
 The conversion is the same bounded contextual conversion used by annotations
 and other expected-type contexts:
@@ -289,15 +337,16 @@ x = next(x) // `next` receives the old value of `x`
 
 If right-hand-side evaluation or conversion does not continue normally, no
 write occurs. Initialization is not assignment: a binding statement creates a
-new place only after its initializer has been handled, whereas assignment
-requires an existing writable place. The ownership operation used to dispose
-of, move, or otherwise replace the overwritten value is deferred to the
-language's ownership model rather than settled by assignment evaluation order.
+new place only after its initializer has been handled, and a memberwise
+constructor establishes every field before its value exists. Assignment
+instead requires an existing writable place. The ownership operation used to
+dispose of, copy, move, or otherwise replace the overwritten value is governed
+by the ownership model rather than by assignment evaluation order.
 
-Field, tuple-element, property, and subscript destinations; parameter places;
-borrowing and general lvalue formation; uninitialized storage; and evaluation
-order for complex destinations require their own rules and are not established
-by the simple-local assignment contract above.
+Tuple-element, property, and subscript destinations; parameter places;
+borrowing and general lvalue formation; and uninitialized storage require their
+own rules and are not established by the local-and-field assignment contract
+above.
 
 > Note:
 >

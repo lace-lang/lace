@@ -434,82 +434,149 @@ The logical operators `and` and `or` are built-in syntax with hardcoded short-ci
 Struct Declarations
 -------------------
 
-A `struct` declaration introduces a named value type with a fixed set of fields.
+A `struct` declaration introduces a nominal value type with a fixed, ordered
+set of stored fields. The initially specified declaration form is
+non-generic:
 
 ```
 struct Point
 {
-    var x: Float
-    var y: Float
+    var x: Int32
+    var y: Int32
 }
 ```
 
-Struct types have value semantics: when a struct value is copied, the result is
-logically independent. Whether a particular binding, argument, or return
-copies, moves, or borrows the value is determined by the ownership and
-parameter-passing rules rather than by the fact that the value is a struct.
+A struct body contains only field declarations. Functions and other
+declarations associated with a struct type belong in `implement` blocks; a
+struct body does not create a nested declaration context. See [Types as
+Namespaces](#types-as-namespaces) for the relationship between the type and its
+associated declarations.
 
 ### Fields
 
-Fields are declared with `var` (mutable) or `let` (immutable):
+Every field has a unique name within its owning struct, an explicit type
+annotation, and either `let` or `var` mutability. The annotation must denote a
+[data type](./types.md#data-types). A field declaration does not have an
+initializer in the currently specified struct form:
 
 ```
+struct Status
+{
+    let code: Int32
+    var active: Bool
+    let marker: Unit
+}
+```
+
+A `let` field cannot be written after the containing value is initialized. A
+`var` field may participate in a writable field projection when the complete
+projection path is writable; the precise rule is given under [Assignment
+Statements](./statements.md#assignment-statements). Field mutability does not
+change the struct's value semantics or make a value implicitly shared.
+
+Field names identify source members only within their owning nominal type. Two
+structs may use the same field spelling without sharing a field or becoming
+structurally interchangeable. The spelling is copied into the corresponding
+memberwise constructor parameter as its external label, where it participates
+in that constructor's canonical callable signature under the ordinary
+[external-label identity](#overload-sets-and-redeclarations) rule. It does not
+replace the owner-qualified identity of the field itself or determine physical
+layout. Within one struct, a duplicate field name is an error:
+
+```
+struct Invalid
+{
+    let value: Int32
+    var value: Bool // error: duplicate field `value`
+}
+```
+
+Field declaration order supplies each field's logical ordinal. The same order
+determines the synthesized memberwise constructor's parameter order and the
+left-to-right evaluation order of its arguments. It does not specify physical
+offsets, padding, or a foreign ABI; see [Struct
+Layout](./types.md#struct-layout).
+
+### Forward Containment and Layout Cycles
+
+Field annotations may refer to structs declared later in the same declaration
+scope. A struct may therefore contain values of another non-generic struct by
+value without requiring source-order sorting:
+
+```
+struct Segment
+{
+    let start: Point
+    let end: Point
+}
+
 struct Point
 {
-    var x: Float
-    var y: Float
+    let x: Int32
+    let y: Int32
 }
 ```
 
-A field declared with `let` cannot be modified after initialization.
-
-Fields may have default values:
+The resulting by-value containment graph must be acyclic after aliases have
+been resolved. Cycle validity is determined from all nominal declarations in
+the scope, so every direct, mutual, or alias-exposed cycle is an error and
+declaration order cannot make a cycle valid:
 
 ```
-struct Config
+struct Direct
 {
-    var timeout: Int = 30
-    var retries: Int = 3
-    var verbose: Bool = false
+    let next: Direct // error: direct by-value cycle
 }
-```
 
-> Note:
->
-> The precise semantics of `let` fields---including how they interact with initialization and memberwise constructors---are still being refined.
-
-A struct body contains only field declarations.
-Functions and other declarations associated with a struct type are placed in `implement` blocks.
-See [Types as Namespaces](#types-as-namespaces) for how namespace membership works.
-
-### Interface Conformance
-
-A struct may declare conformance to one or more interfaces in its header:
-
-```
-struct Point: Printable
+struct Left
 {
-    var x: Float
-    var y: Float
+    let right: Right
 }
-```
 
-This is equivalent to writing a separate `implement Printable for Point {}` declaration.
-Each requirement must have one exact satisfying callable declaration, as
-described under [Satisfying Requirements](#satisfying-requirements).
-
-### Generic Structs
-
-A struct may declare generic parameters.
-See [Generic Declarations](#generic-declarations) for details.
-
-```
-struct Pair<A, B>
+struct Right
 {
-    var first: A
-    var second: B
+    let left: Left // error: mutual by-value cycle
+}
+
+alias AliasToNode = Node
+
+struct Node
+{
+    let next: AliasToNode // error: alias exposes a by-value cycle
 }
 ```
+
+This rule concerns containment of values in fields. It does not introduce
+nested struct declarations or imply any particular physical representation.
+
+### Zero-Field Structs
+
+A struct may have no fields. It still introduces a distinct nominal type and a
+zero-parameter memberwise constructor:
+
+```
+struct Empty {}
+
+func make_empty() -> Empty
+{
+    return Empty()
+}
+```
+
+### Deferred Struct Surface
+
+Field default expressions, generic struct parameter clauses, conformance lists
+in struct headers, user-defined constructors, and field-level access modifiers
+are not part of this struct contract. Conformance is expressed with a separate
+`implement Interface for Type` declaration. Visibility instead follows the
+literate document that contributed each declaration; in particular, a field
+supplied by a private scrap remains hidden from clients of an otherwise visible
+struct. See [The Public
+Interface](../literate/packages.md#the-public-interface).
+
+Structs have value semantics. Copying, moving, and borrowing remain ownership
+operations rather than consequences of the `struct` spelling; see [Struct
+Value Semantics](./types.md#struct-value-semantics).
 
 Enum Declarations
 -----------------
@@ -547,21 +614,15 @@ See [Types as Namespaces](#types-as-namespaces) for how namespace membership wor
 
 ### Interface Conformance
 
-An enum may declare conformance to one or more interfaces in its header:
+An enum declares conformance with a separate `implement` declaration:
 
 ```
-enum Direction: Printable
-{
-    case North
-    case South
-    case East
-    case West
-}
+implement Printable for Direction {}
 ```
 
-This is equivalent to writing a separate `implement Printable for Direction {}` declaration.
 Each requirement must have one exact satisfying callable declaration, as
 described under [Satisfying Requirements](#satisfying-requirements).
+Conformance-list syntax in a type header is deferred.
 
 ### Generic Enums
 
@@ -590,7 +651,9 @@ record MyThing
 }
 ```
 
-As with structs, fields are declared with `var` (mutable) or `let` (immutable), and may have default values.
+As with structs, fields are declared with `var` (mutable) or `let`
+(immutable). Record construction and record-field default expressions are not
+specified by the initial struct contract and remain deferred.
 
 ### Abstract Records
 
@@ -664,16 +727,13 @@ See [Types as Namespaces](#types-as-namespaces) for how namespace membership wor
 
 ### Interface Conformance
 
-A record may declare conformance to one or more interfaces in its header, alongside any `extends` clause:
+A record declares conformance with a separate `implement` declaration:
 
 ```
-record LiteralExpr extends Expr : Printable
-{
-    var value: Int
-}
+implement Printable for LiteralExpr {}
 ```
 
-This is equivalent to writing a separate `implement Printable for LiteralExpr {}` declaration.
+Conformance-list syntax alongside an `extends` clause is deferred.
 
 Interface Declarations
 ----------------------
@@ -820,21 +880,19 @@ An `implement Type` declaration (without an interface name) injects declarations
 ```
 implement Point
 {
-    func distance_to(this, other: Point) -> Float
+    func dot_product(this, other: Point) -> Int32
     {
-        let dx = this.x - other.x
-        let dy = this.y - other.y
-        return sqrt(dx * dx + dy * dy)
+        return this.x * other.x + this.y * other.y
     }
 
     func origin() -> Point
     {
-        return Point(x: 0.0, y: 0.0)
+        return Point(x: 0, y: 0)
     }
 }
 ```
 
-The function `distance_to` has a `this` parameter, so it is callable via both `p.distance_to(q)` and `distance_to(p, q)`.
+The function `dot_product` has a `this` parameter, so it is callable via both `p.dot_product(q)` and `dot_product(p, q)`.
 The function `origin` has no `this` parameter, so it is an *associated function* callable only via `Point.origin()`.
 
 Plain `implement` blocks serve the same organizational role as `impl` blocks in Rust or `extension` declarations in Swift: they group declarations that are conceptually associated with a type, without requiring those declarations to appear inside the type body.
@@ -1458,8 +1516,11 @@ surface rather than implicit members of this partial order.
 Generic Declarations
 --------------------
 
-Many kinds of declarations---including functions, structs, enums, and interfaces---may be parameterized with *generic parameters*.
-This section describes the shared syntax for declaring and constraining generic parameters, which applies uniformly across all declaration forms that support them.
+Several declaration forms may be parameterized with *generic parameters*.
+This section describes the shared syntax for declaring and constraining those
+parameters. Each declaration form separately determines whether it accepts a
+generic parameter clause; the initial [struct](#struct-declarations) form does
+not.
 
 ### Generic Parameter Clauses
 
@@ -1468,15 +1529,9 @@ A *generic parameter clause* is a comma-separated list of parameter declarations
 ```
 func first<T>(items: Array<_, T>) -> T { ... }
 
-struct Pair<A: Type, B: Type>
+func preserve<N: Int32, T: Type>(value: T) -> T
 {
-    first: A
-    second: B
-}
-
-struct Buffer<N: Int, Element: Type>
-{
-    storage: Array<N, Element>
+    return value
 }
 ```
 
@@ -1586,11 +1641,10 @@ Types as Namespaces
 -------------------
 
 Every type declaration (`struct`, `enum`, `record`) defines a *namespace*.
-Declarations are placed in a type's namespace in three ways:
+Declarations are placed in a type's namespace in two ways:
 
-1. **Auto-generated members**: memberwise constructors (for `struct` and `record`) and enum cases are automatically part of the type's namespace.
+1. **Auto-generated members**: the synthetic memberwise constructor for a `struct` and the cases of an `enum` are automatically part of the type's namespace.
 2. **`implement` blocks**: declarations inside an `implement Type { ... }` or `implement Interface for Type { ... }` block are placed in the type's namespace.
-3. **Interface conformance in the type header**: listing interfaces in a type declaration header (e.g., `struct Point: Printable`) is sugar for an `implement` block.
 
 Type bodies themselves contain only data: fields for `struct` and `record`, cases for `enum`.
 Functions, properties, constants, and other declarations that should be associated with a type are placed in `implement` blocks.
@@ -1616,7 +1670,7 @@ A function in a type's namespace is a viable candidate for unqualified lookup on
 Functions in type namespaces that have no `this` parameter are *not* found by unqualified lookup---they must be reached via qualified lookup (`Point.origin()`).
 
 This rule keeps `f(x)` and `x.f()` as close to equivalent as possible.
-A function declared inside `implement Point { ... }` with a `this` parameter can be called as `p.distance_to(q)`, `Point.distance_to(p, q)`, or simply `distance_to(p, q)`.
+A function declared inside `implement Point { ... }` with a `this` parameter can be called as `p.dot_product(q)`, `Point.dot_product(p, q)`, or simply `dot_product(p, q)`.
 
 ### Associated Functions
 
@@ -1628,7 +1682,7 @@ implement Point
 {
     func origin() -> Point
     {
-        return Point(x: 0.0, y: 0.0)
+        return Point(x: 0, y: 0)
     }
 }
 
@@ -1640,57 +1694,57 @@ The absence of a `this` parameter is sufficient to distinguish associated functi
 
 ### Constructors
 
-Types that have fields (`struct` and `record`) have an auto-generated *memberwise constructor* that lives in the type's namespace.
-The constructor is invoked by using the type name as a function call:
+A `struct` has exactly one synthesized *memberwise constructor*. The
+constructor has a stable identity owned by the nominal struct and lives in the
+struct's type namespace. It is invoked by calling the type name:
 
 ```
-let p = Point(x: 1.0, y: 2.0)
+let point = Point(x: 1, y: 2)
 ```
 
-For a struct with default field values, the constructor allows those fields to be omitted:
+The constructor has one parameter for each field in field declaration order.
+Every parameter is required and has an external label equal to its field name.
+Its internal parameter identity is synthesized and anonymous rather than a
+source name. Consequently, even a field named `this` does not synthesize a
+receiver or make the constructor available through dot-call lookup:
 
 ```
-let config = Config(timeout: 60)
-```
-
-User-defined constructors would be declared inside `implement` blocks.
-
-> Note:
->
-> The full details of constructor declarations---including user-defined constructors, initialization safety, definite assignment, and how constructors interact with record hierarchies---are deferred to a future discussion.
-> The examples above illustrate the intended call-site syntax and the basic auto-generated behavior.
-
-### Interface Conformance in Type Headers
-
-A type declaration may list one or more interfaces after a colon in its header:
-
-```
-struct Point: Printable, Hashable
+struct Envelope
 {
-    var x: Float
-    var y: Float
+    let this: Int32
+}
+
+func enclose(value: Int32) -> Envelope
+{
+    return Envelope(this: value)
 }
 ```
 
-This is syntactic sugar for writing separate `implement` declarations:
+The synthetic constructor is not an ordinary `func` declaration and has no
+fabricated body. Calling the type selects this struct-owned identity directly;
+it does not search an unrelated ordinary function overload set. User-defined
+constructors and record construction are deferred, so they neither add
+candidates nor replace the synthetic constructor in the currently specified
+language.
 
-```
-implement Printable for Point {}
-implement Hashable for Point {}
-```
+The constructor is visible at a call site only when the struct and every one of
+its fields are visible there. A private field therefore hides the complete
+memberwise constructor from a client rather than producing a constructor that
+could omit or bypass that field. See [The Public
+Interface](../literate/packages.md#the-public-interface).
 
-Each requirement must have one exact satisfying callable declaration, as
-described under [Satisfying Requirements](#satisfying-requirements).
-The header syntax is purely a convenience for declaring intent; it does not change lookup rules or visibility.
+Construction initializes every field exactly once before the struct value
+exists. Field defaults and omitted memberwise arguments are not part of this
+contract. Argument correspondence, diagnostics, conversions, and evaluation
+order are specified under [Constructor
+Calls](./expressions.md#constructor-calls).
 
-For record types that extend a base type, interface conformances appear after the `extends` clause:
+### Type-Header Conformance (Deferred)
 
-```
-record LiteralExpr extends Expr : Printable
-{
-    var value: Int
-}
-```
+The currently specified language expresses conformance only through a separate
+`implement Interface for Type` declaration. A conformance list in a `struct`,
+`enum`, or `record` header is reserved for future specification and does not
+implicitly populate the type namespace.
 
 Visibility
 ----------

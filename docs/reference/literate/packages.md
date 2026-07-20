@@ -248,7 +248,23 @@ Clients of the module see:
 Scrap definitions from documents outside D+ (reachable only via `(private)` or `(tests)` edges) are **opaque** to clients.
 The scrap reference is visible, but the code filling it is not.
 
-This mechanism enables information hiding: for example, struct fields declared via a scrap definition in a `(private)` part effectively act as private fields.
+This provenance rule applies to declarations contributed inside a type body as
+well as to top-level declarations. A struct field supplied by a scrap
+definition in a `(private)` part remains invisible to clients even when the
+scrap reference and owning struct are public. Client member lookup behaves as
+if that field were absent; expanding the scrap into a public document does not
+promote the field's visibility.
+
+The [synthesized memberwise
+constructor](../language/declarations.md#constructors) is available at a call
+site only when the owning struct and every required field are visible there.
+If even one field comes from an opaque private definition, clients receive no
+memberwise constructor candidate at all. Lace does not synthesize a reduced
+constructor that omits private fields, because doing so would expose a
+partially initialized value and make document placement silently change
+construction semantics. Code that can see all fields may still use the
+complete constructor, and a public associated function may deliberately
+provide a narrower construction API.
 
 ### Module Visibility
 

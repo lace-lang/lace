@@ -81,7 +81,7 @@ Single-character names are acceptable when there is little risk of confusion:
 
 ```
 func identity<T>(value: T) -> T { ... }
-struct Dictionary<Key, Value> { ... }
+func replace<Old, New>(old: Old, with new: New) -> New { return new }
 ```
 
 Compile-Time Constants

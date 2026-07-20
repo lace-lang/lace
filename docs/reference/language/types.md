@@ -227,11 +227,17 @@ executable subset.
 For example:
 
 ```
-struct Slots<N: Int32> {}
+func preserve<N: Int32>(value: Int32) -> Int32
+{
+    return value
+}
 
-alias FiveSlots = Slots<2 + 3>
-alias TooManySlots = Slots<2147483647 + 1> // error: checked addition overflows
-alias BadLiteral = Slots<2147483648>       // error: literal is not Int32-representable
+func check_compile_time_arguments()
+{
+    let five = preserve<2 + 3>(5)
+    let too_many = preserve<2147483647 + 1>(0) // error: checked addition overflows
+    let bad_literal = preserve<2147483648>(0)  // error: literal is not Int32-representable
+}
 ```
 
 Compile-time source uses the same operator metadata, association, and ordinary
@@ -735,9 +741,106 @@ User-Defined Types
 ### Struct Types
 
 A `struct` declaration introduces a nominal value type with named fields.
-Struct types support member access but do not support subtyping or inheritance.
-A struct body contains only field declarations; functions and other declarations associated with the type are placed in `implement` blocks, which populate the type's namespace.
-See [Declarations](./declarations.md#struct-declarations).
+The declaration, rather than the sequence of field names and types, determines
+type identity. Struct types support member access but do not support subtyping
+or inheritance:
+
+```
+struct Point
+{
+    let x: Int32
+    let y: Int32
+}
+
+struct Size
+{
+    let x: Int32
+    let y: Int32
+}
+
+func reject_structural_substitution()
+{
+    let point: Point = Point(x: 1, y: 2)
+    let size: Size = point // error: `Point` and `Size` are distinct nominal types
+}
+```
+
+A struct body contains only field declarations. Functions and other
+declarations associated with the type are placed in `implement` blocks, which
+populate the type's namespace. See [Struct
+Declarations](./declarations.md#struct-declarations).
+
+#### By-Value Containment
+
+A field of one non-generic struct may store another non-generic struct by
+value. Containment uses the field type's nominal identity and may refer
+forward to a declaration that appears later in the same scope. After aliases
+are resolved, the complete by-value containment graph must be acyclic. A
+direct, mutual, or alias-exposed cycle would require a value to contain itself
+at unbounded depth and is therefore invalid. See [Forward Containment and
+Layout Cycles](./declarations.md#forward-containment-and-layout-cycles).
+
+#### Struct Value Semantics
+
+Structs have value semantics. When an ownership operation copies a struct
+value, the destination receives logically independent storage for every field;
+later mutation through one copy cannot change the other:
+
+```
+struct Counter
+{
+    var value: Int32
+}
+
+func demonstrate_copy_independence() -> Int32
+{
+    let original = Counter(value: 1)
+    var copied = original
+    copied.value = 2
+
+    return original.value * 10 + copied.value // returns 12
+}
+```
+
+The initial *copyable-type closure* contains `Unit`, `Bool`, `Int32`, and every
+struct whose fields all recursively belong to that closure. When a
+value-required local initializer, assignment right-hand side, ordinary
+by-value argument, or by-value return uses a readable place containing one of
+these types, that context copies the value and leaves the source place
+initialized and usable. Thus `var copied = original` in the example performs a
+copy rather than invalidating `original`.
+
+A place read remains ownership-neutral by itself: the consuming context makes
+the copy decision. Types outside the initial copyable closure remain subject to
+the general ownership and parameter-passing rules, which decide whether a use
+copies, moves, or borrows. A future pointer- or handle-like data field is
+itself copied according to that data type's semantics; struct value semantics
+do not imply a recursive deep copy of storage reached through the pointer or
+handle.
+
+#### Struct Layout
+
+Field declaration order determines stable logical field ordinals. Those
+ordinals govern memberwise parameter order and argument evaluation order. A
+member projection denotes an owner-qualified field identity rather than a name
+or physical offset. Neither identity nor ordinal promises physical byte
+offsets, padding, alignment, a stable Lace ABI, or compatibility with a C
+struct. An implementation may choose any physical aggregate layout and
+pass/return convention that preserves the language's nominal identity, field
+behavior, and value semantics.
+
+#### Current Executable Struct Closure
+
+The current executable compiler subset materializes a struct only when every
+field belongs to the recursive runtime closure of `Unit`, `Bool`, `Int32`, and
+acyclic non-generic structs over those types. This is a prototype capability
+boundary, not the definition of a valid Lace struct or data type.
+
+For example, `Never` remains a valid data type and may make a struct
+uninhabited, but it is outside this executable closure. The compiler reports an
+unsupported target capability before publishing generic LIR when a field has
+`Never` or any other otherwise-valid data type outside the closure. It must not
+misdiagnose such source as an invalid field annotation.
 
 ### Enum Types
 
@@ -1087,6 +1190,14 @@ writable place. These capabilities belong to the place rather than to its
 stored data type. Consequently, `let` prevents writes through that local place
 but does not make the stored value's type deeply immutable or make state
 reachable through other places or explicit references immutable.
+
+A stored-field projection preserves place meaning only when its base is a
+place. The projected place is readable when its base is readable. It is
+writable only when the root place is writable and every field on the complete
+projection path is declared `var`. A `let` root, a `let` field anywhere on the
+path, or a temporary value base therefore prevents writes through that
+projection. These rules derive capabilities from an already-resolved nominal
+field path; they do not search for fields by structural shape.
 
 Using a readable place in a value-required context performs a *place read* and
 produces a value of the place's stored data type. A place read is not an

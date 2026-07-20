@@ -581,25 +581,53 @@ This makes the passing mode visible at the call site, so that a reader can see w
 
 ### Constructor Calls
 
-When the callee of a function-call expression resolves to a type, the call is treated as a *constructor call*.
-The type name is used as the callee, and the arguments are matched against the parameters of the selected constructor:
+When the callee of a function-call expression denotes a `struct` type, the call
+is a *constructor call*. The nominal type selects its own synthesized
+memberwise constructor directly; construction does not add an unrelated
+ordinary function overload set or dot-call candidates:
 
 ```
-let origin = Point(x: 0.0, y: 0.0)
-let name = String(repeating: "ha", count: 3)
+let origin = Point(x: 0, y: 0)
+let empty = Empty()
 ```
 
-A constructor call considers two kinds of candidates:
+Each constructor parameter has the corresponding field name as its required
+external label, and parameters occur in field declaration order. Constructor
+arguments use the same [argument-label](#argument-labels) and [monotonic
+ordering](#argument-ordering) rules as an ordinary call. In particular, labels
+do not reorder arguments, and each argument must match exactly one field:
 
-* Any `constructor` declaration that is visible at the call site and whose declared return type matches the type being constructed.
-* Any `constructor` declaration that is defined in the scope (namespace) of the type being constructed, regardless of its declared return type.
+```
+Point(x: 1, y: 2)        // valid
+Point(1, y: 2)           // error: missing label `x`
+Point(x: 1)              // error: missing argument for field `y`
+Point(x: 1, x: 2)        // error: duplicate label `x`
+Point(z: 1, y: 2)        // error: unexpected label `z`; `Point` has no field `z`
+Point(y: 2, x: 1)        // error: labels are out of declaration order
+Point(x: true, y: 2)     // error: `Bool` does not match field type `Int32`
+```
 
-The implicitly defined memberwise constructor for a `struct` or non-`abstract` `record` type is considered to be of the second form---it is defined in the type's own scope.
+Label compatibility is established before argument types are inferred or
+converted. After the field mapping is fixed, each initializer is checked
+against its field type using identity evidence or the ordinary single
+contextual conversion. Diagnostics retain both the argument location and the
+field declaration that supplied the expected label and type. An unknown field
+label is the ordinary unexpected-label error presented with struct context; an
+omitted required field is the ordinary missing-argument error. Construction
+does not introduce separate label semantics or change those diagnostic
+categories.
 
-> Note:
->
-> The `constructor` declaration form has not yet been fully specified.
-> The details of how constructors are declared, how they interact with inheritance and record subtypes, and how implicit memberwise constructors are generated will be covered in a future revision of the [Declarations](./declarations.md) chapter.
+At runtime, initializer arguments are evaluated exactly once from left to right
+in field declaration order. The result of one initializer is not observable as
+a partially constructed value while later initializers run. Only after every
+initializer and required conversion continues normally does the fully
+initialized struct value exist. If an initializer or conversion does not
+continue normally, no partial or uninitialized struct value is produced.
+
+The constructor is available only when the type and all of its required fields
+are visible at the call site. Field defaults, omitted fields, user-defined
+constructors, and record construction are deferred; none changes this matching
+or completion rule.
 
 Member Access Expressions
 ------------------------
@@ -609,6 +637,38 @@ The dot operator (`.`) accesses a member of a value:
 ```
 point.x
 name.length
+```
+
+### Stored-Field Access
+
+For a base whose static type is a struct, `base.field` first looks for a visible
+stored field with that spelling in the nominal struct. A successful access
+retains that exact field of that exact struct; another struct using the same
+field spelling is unrelated. If the static struct has no visible field with
+the written name, the stored-field lookup fails at the member name rather than
+choosing a similarly shaped struct:
+
+```
+let x = point.x
+let missing = point.z // error: `Point` has no visible field `z`
+```
+
+The expression has two related meanings according to context:
+
+* In a value-required context, it reads the selected field and produces that
+  field's data value.
+* In a place-required context, it designates a field place only when its base
+  already designates a place. Its read and write capabilities are derived from
+  the complete projection path as specified under [Places and Stored
+  Types](./types.md#places-and-stored-types) and [Assignment
+  Statements](./statements.md#assignment-statements).
+
+A temporary struct value therefore permits a field read but cannot become an
+assignment destination:
+
+```
+let x = Point(x: 1, y: 2).x
+Point(x: 1, y: 2).x = 3 // error: the temporary base is not a place
 ```
 
 ### Tuple Element Access
