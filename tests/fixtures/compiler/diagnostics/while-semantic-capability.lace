@@ -1,0 +1,13 @@
+// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+
+func wait(condition: Bool) -> Int32
+{
+    while condition
+    {
+        condition
+    }
+    return 0
+}
+
+// CHECK: error: `while` is not implemented by semantic checking yet
+// CHECK: this loop cannot be checked or compiled yet

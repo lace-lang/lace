@@ -5915,6 +5915,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 // Its binders are planned when that frame is entered and must
                 // never enter the enclosing sequence's future suffix.
                 StatementSyntax::If(_)
+                | StatementSyntax::While(_)
                 | StatementSyntax::Assignment(_)
                 | StatementSyntax::Expression(_)
                 | StatementSyntax::Return(_) => {}
@@ -6032,6 +6033,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             StatementSyntax::Expression(_)
             | StatementSyntax::Assignment(_)
             | StatementSyntax::If(_)
+            | StatementSyntax::While(_)
             | StatementSyntax::Return(_)
             | StatementSyntax::ScrapReference(_) => (None, None),
         };
@@ -6219,6 +6221,25 @@ impl<'syntax> SemanticChecker<'syntax> {
                 environment,
                 sequence,
             ),
+            StatementSyntax::While(loop_statement) => {
+                // Parsing may publish a complete loop CST before checked loop
+                // HIR and CFG lowering are available. Reject the whole node at
+                // this boundary: partially checking its condition or body
+                // could manufacture meaning that infallible lowering cannot
+                // preserve.
+                self.emit_inference_diagnostic(
+                    statement_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "`while` is not implemented by semantic checking yet",
+                        Label::new(
+                            loop_statement.while_token().span(),
+                            "this loop cannot be checked or compiled yet",
+                        ),
+                    ),
+                );
+                None
+            }
             StatementSyntax::Return(statement) => {
                 let environment = environment.with_local_bindings(&sequence.local_bindings);
                 Some(self.check_return_statement(

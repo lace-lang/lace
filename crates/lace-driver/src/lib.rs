@@ -1737,6 +1737,20 @@ fn collect_scrap_references_in_statements(
                     )?;
                 }
             }
+            StatementSyntax::While(loop_statement) => {
+                // A loop body is another nested statement container in the
+                // same source code block. Discover its references before
+                // semantic checking so syntax accepted ahead of HIR support
+                // cannot hide unresolved or malformed literate definitions.
+                collect_scrap_references_in_statements(
+                    source_manager,
+                    lexed_code_blocks,
+                    resolved_scrap_graph,
+                    local_code_block_index,
+                    loop_statement.body().statements(),
+                    parsed_input,
+                )?;
+            }
             StatementSyntax::ScrapReference(reference) => {
                 let parsed_reference = parse_statement_scrap_reference(
                     source_manager,
@@ -3648,6 +3662,46 @@ mod tests {
             panic!("compile HIR should report malformed statement scrap bodies as parse errors")
         };
 
+        assert_eq!(source_name, &path.display().to_string());
+        assert_eq!(
+            source.diagnostic().message(),
+            "expected statement terminator"
+        );
+        assert_eq!(
+            source.diagnostic().primary().message(),
+            "expected `;`, a line break, a closing delimiter, or end of input"
+        );
+    }
+
+    #[test]
+    fn compile_hir_visits_statement_scraps_inside_while_bodies_before_semantic_checking() {
+        let path = temporary_path("lace");
+        fs::write(
+            &path,
+            "func wait(condition: Bool) -> Int32\n\
+             {\n\
+                 while condition\n\
+                 {\n\
+                     <<loop body>>\n\
+                 }\n\
+                 return 0\n\
+             }\n\
+             <<loop body>>=\n\
+                 func nested() {}\n",
+        )
+        .unwrap();
+
+        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
+
+        fs::remove_file(&path).unwrap();
+
+        let CompileError::ParseSource {
+            source_name,
+            source,
+        } = error.error()
+        else {
+            panic!("the malformed loop-body scrap should fail before semantic loop checking")
+        };
         assert_eq!(source_name, &path.display().to_string());
         assert_eq!(
             source.diagnostic().message(),

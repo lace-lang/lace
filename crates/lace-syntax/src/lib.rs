@@ -1262,6 +1262,8 @@ pub enum StatementSyntax {
     Assignment(Box<AssignmentStatementSyntax>),
     /// A statement-position `if` / `else if` / `else` chain.
     If(Box<IfStatementSyntax>),
+    /// A condition-controlled `while` loop.
+    While(Box<WhileStatementSyntax>),
     /// A `return` statement.
     Return(ReturnStatementSyntax),
     /// A statement-position literate scrap reference.
@@ -1276,6 +1278,7 @@ impl StatementSyntax {
             StatementSyntax::Binding(statement) => statement.span(),
             StatementSyntax::Assignment(statement) => statement.span(),
             StatementSyntax::If(statement) => statement.span(),
+            StatementSyntax::While(statement) => statement.span(),
             StatementSyntax::Return(statement) => statement.span(),
             StatementSyntax::ScrapReference(statement) => statement.span(),
         }
@@ -1328,6 +1331,42 @@ impl IfStatementSyntax {
     /// Returns the final unconditional `else` clause, when written.
     pub fn else_clause(&self) -> Option<&ElseClauseSyntax> {
         self.else_clause.as_ref()
+    }
+}
+
+/// Concrete syntax for one condition-controlled loop statement.
+///
+/// The condition is retained as an ordinary expression and the body as its
+/// exact braced block. Later semantic phases decide whether the expression is
+/// contextually convertible to `Bool`; the CST does not encode that judgment
+/// or fabricate an unconditional-loop representation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WhileStatementSyntax {
+    span: Span,
+    while_token: SyntaxToken,
+    condition: ExpressionSyntax,
+    body: BlockSyntax,
+}
+
+impl WhileStatementSyntax {
+    /// Returns the source extent from `while` through the body's closing brace.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the contextual `while` token that introduces the loop.
+    pub fn while_token(&self) -> &SyntaxToken {
+        &self.while_token
+    }
+
+    /// Returns the ordinary expression evaluated before each iteration.
+    pub fn condition(&self) -> &ExpressionSyntax {
+        &self.condition
+    }
+
+    /// Returns the braced sequence repeated while the condition succeeds.
+    pub fn body(&self) -> &BlockSyntax {
+        &self.body
     }
 }
 
@@ -2447,6 +2486,50 @@ enum SyntaxConstruct {
     ImplementationDeclaration,
     PrecedenceGroupDeclaration,
     ReturnStatement,
+    WhileStatement,
+}
+
+/// Source head whose condition is parsed by the shared statement-condition
+/// grammar.
+///
+/// Keeping the head explicit centralizes ordinary-expression admission while
+/// preserving construct-specific missing-condition and selected-subset
+/// diagnostics. The parser does not infer semantics from this classification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StatementConditionHead {
+    If,
+    ElseIf,
+    While,
+}
+
+impl StatementConditionHead {
+    fn missing_condition_diagnostic(self) -> (&'static str, &'static str) {
+        match self {
+            StatementConditionHead::If => (
+                "expected a condition after `if`",
+                "this `if` has no condition expression",
+            ),
+            StatementConditionHead::ElseIf => (
+                "expected a condition after `else if`",
+                "this `else if` has no condition expression",
+            ),
+            StatementConditionHead::While => (
+                "expected a condition after `while`",
+                "this `while` has no condition expression",
+            ),
+        }
+    }
+
+    fn ordinary_condition_label(self) -> &'static str {
+        match self {
+            StatementConditionHead::If | StatementConditionHead::ElseIf => {
+                "this initial conditional subset accepts an ordinary expression condition"
+            }
+            StatementConditionHead::While => {
+                "this initial while subset accepts an ordinary expression condition"
+            }
+        }
+    }
 }
 
 /// A context-sensitive token that delimits an expression without belonging to
@@ -2492,7 +2575,7 @@ struct GenericProbeDecision {
 }
 
 /// Backtracking state shared by every nested choice in one outer probe.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct GenericApplicationProbeState {
     decisions: Vec<GenericProbeDecision>,
     next_decision: usize,
@@ -2517,12 +2600,13 @@ impl SyntaxConstruct {
             | SyntaxConstruct::PrecedenceGroupDeclaration => SyntaxCategory::Declaration,
             SyntaxConstruct::BindingStatement
             | SyntaxConstruct::IfStatement
-            | SyntaxConstruct::ReturnStatement => SyntaxCategory::Statement,
+            | SyntaxConstruct::ReturnStatement
+            | SyntaxConstruct::WhileStatement => SyntaxCategory::Statement,
         }
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct SyntaxRegistry {
     by_introducer: HashMap<&'static str, Vec<SyntaxConstruct>>,
 }
@@ -2542,6 +2626,7 @@ impl SyntaxRegistry {
         registry.register("let", SyntaxConstruct::BindingStatement);
         registry.register("var", SyntaxConstruct::BindingStatement);
         registry.register("return", SyntaxConstruct::ReturnStatement);
+        registry.register("while", SyntaxConstruct::WhileStatement);
 
         registry
     }
@@ -2562,7 +2647,7 @@ impl SyntaxRegistry {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Parser<'code> {
     lexed_code_block: &'code LexedCodeBlock,
     range: TokenRange,
@@ -2673,7 +2758,8 @@ impl<'code> Parser<'code> {
                 .map(DeclarationSyntax::PrecedenceGroup),
             SyntaxConstruct::BindingStatement
             | SyntaxConstruct::IfStatement
-            | SyntaxConstruct::ReturnStatement => {
+            | SyntaxConstruct::ReturnStatement
+            | SyntaxConstruct::WhileStatement => {
                 unreachable!("statements are not declarations")
             }
         }
@@ -3451,6 +3537,10 @@ impl<'code> Parser<'code> {
                     .parse_if_statement()
                     .map(Box::new)
                     .map(StatementSyntax::If),
+                SyntaxConstruct::WhileStatement => self
+                    .parse_while_statement()
+                    .map(Box::new)
+                    .map(StatementSyntax::While),
                 SyntaxConstruct::ReturnStatement => {
                     self.parse_return_statement().map(StatementSyntax::Return)
                 }
@@ -3560,8 +3650,8 @@ impl<'code> Parser<'code> {
 
         let result = (|| {
             let if_token = self.expect_contextual_identifier("if", "`if`")?;
-            let condition = self.parse_conditional_condition(false)?;
-            let then_block = self.parse_conditional_block(
+            let condition = self.parse_statement_condition(StatementConditionHead::If)?;
+            let then_block = self.parse_required_statement_block(
                 "expected a block after conditional condition",
                 "expected `{` to begin the conditional body",
             )?;
@@ -3572,8 +3662,9 @@ impl<'code> Parser<'code> {
                 let else_token = self.consume_current_token()?;
                 if self.current_token_is_contextual_identifier("if") {
                     let repeated_if_token = self.consume_current_token()?;
-                    let condition = self.parse_conditional_condition(true)?;
-                    let body = self.parse_conditional_block(
+                    let condition =
+                        self.parse_statement_condition(StatementConditionHead::ElseIf)?;
+                    let body = self.parse_required_statement_block(
                         "expected a block after conditional condition",
                         "expected `{` to begin the conditional body",
                     )?;
@@ -3588,7 +3679,7 @@ impl<'code> Parser<'code> {
                     continue;
                 }
 
-                let body = self.parse_conditional_block(
+                let body = self.parse_required_statement_block(
                     "expected a block after `else`",
                     "expected `{` to begin the else body",
                 )?;
@@ -3623,29 +3714,42 @@ impl<'code> Parser<'code> {
         result
     }
 
-    /// Parses the ordinary expression controlling one conditional arm.
-    fn parse_conditional_condition(
+    /// Parses one source-exact condition-controlled loop.
+    fn parse_while_statement(&mut self) -> Result<WhileStatementSyntax, ParseError> {
+        self.context_stack.push("while parsing a `while` statement");
+
+        let result = (|| {
+            let while_token = self.expect_contextual_identifier("while", "`while`")?;
+            let condition = self.parse_statement_condition(StatementConditionHead::While)?;
+            let body = self.parse_required_statement_block(
+                "expected a block after while condition",
+                "expected `{` to begin the while body",
+            )?;
+            Ok(WhileStatementSyntax {
+                span: span_between(while_token.span(), body.span()),
+                while_token,
+                condition,
+                body,
+            })
+        })();
+
+        self.context_stack.pop();
+        result
+    }
+
+    /// Parses the ordinary expression controlling one statement construct.
+    fn parse_statement_condition(
         &mut self,
-        is_else_if: bool,
+        head: StatementConditionHead,
     ) -> Result<ExpressionSyntax, ParseError> {
-        if self.current_token_is_contextual_identifier("let") {
+        if self.current_tokens_begin_binding_condition() {
             return Err(self.error_at_current(
                 "binding conditions are not implemented yet",
-                "this initial conditional subset accepts an ordinary expression condition",
+                head.ordinary_condition_label(),
             ));
         }
         if !self.current_token_can_start_primary_expression() {
-            let (message, label) = if is_else_if {
-                (
-                    "expected a condition after `else if`",
-                    "this `else if` has no condition expression",
-                )
-            } else {
-                (
-                    "expected a condition after `if`",
-                    "this `if` has no condition expression",
-                )
-            };
+            let (message, label) = head.missing_condition_diagnostic();
             return Err(self.error_at_current(message, label));
         }
 
@@ -3653,7 +3757,7 @@ impl<'code> Parser<'code> {
     }
 
     /// Requires a braced block with construct-specific diagnostic wording.
-    fn parse_conditional_block(
+    fn parse_required_statement_block(
         &mut self,
         message: &'static str,
         label: &'static str,
@@ -4872,6 +4976,17 @@ impl<'code> Parser<'code> {
             return None;
         }
 
+        // `while` is both an ordinary identifier and a statement introducer.
+        // Probe both complete shapes before committing: a condition followed
+        // by `{` selects the loop, while a complete identifier expression such
+        // as `while(value)` remains an expression statement. If neither shape
+        // succeeds, statement grammar owns the malformed loop diagnostic.
+        if construct == SyntaxConstruct::WhileStatement
+            && !self.current_tokens_begin_while_statement()
+        {
+            return None;
+        }
+
         Some(construct)
     }
 
@@ -5135,6 +5250,63 @@ impl<'code> Parser<'code> {
             self.next_token_kind(),
             Some(TokenKind::LeftParenthesis | TokenKind::Dot | TokenKind::Operator)
         ) || self.next_token_is_contextual_identifier("as")
+    }
+
+    /// Reports whether the current `let` begins a binding-shaped condition.
+    ///
+    /// `let` remains an ordinary identifier in conditions such as `let()`.
+    /// Probing the shared simple-pattern grammar distinguishes that call from
+    /// the currently deferred `let pattern = initializer` surface without
+    /// reserving the spelling or maintaining a second pattern approximation.
+    fn current_tokens_begin_binding_condition(&self) -> bool {
+        if !self.current_token_is_contextual_identifier("let") {
+            return false;
+        }
+
+        let mut probe = self.clone();
+        probe
+            .consume_current_token()
+            .expect("a classified let introducer must be consumable");
+        probe.parse_simple_binding_pattern().is_ok()
+            && probe.current_token_kind() == Some(&TokenKind::Equals)
+    }
+
+    /// Reports whether the remaining tokens complete a `while` statement head.
+    ///
+    /// This parser state begins immediately after a contextual `while`. A
+    /// successful ordinary condition followed by `{` proves the loop shape;
+    /// otherwise the consumed spelling remains eligible for ordinary postfix
+    /// syntax such as a call or type ascription.
+    fn current_tokens_finish_while_statement_head(&self) -> bool {
+        let mut probe = self.clone();
+        probe
+            .parse_statement_condition(StatementConditionHead::While)
+            .is_ok()
+            && probe.current_token_kind() == Some(&TokenKind::LeftBrace)
+    }
+
+    /// Distinguishes a `while` statement head from an identifier expression.
+    ///
+    /// A parenthesized loop condition and a call through a function named
+    /// `while` share the same token prefix. Speculative parsing uses the real
+    /// expression and terminator grammars instead of approximating either one
+    /// with punctuation lookahead. The probes mutate only cloned parser state,
+    /// so the selected parse still consumes every source token exactly once.
+    fn current_tokens_begin_while_statement(&self) -> bool {
+        debug_assert!(self.current_token_is_contextual_identifier("while"));
+
+        let mut condition_probe = self.clone();
+        condition_probe
+            .consume_current_token()
+            .expect("a classified while introducer must be consumable");
+        if condition_probe.current_tokens_finish_while_statement_head() {
+            return true;
+        }
+
+        let mut expression_probe = self.clone();
+        expression_probe
+            .parse_expression_or_assignment_statement()
+            .is_err()
     }
 
     /// Returns the next token's lexical information without escaping this parser's range.

@@ -561,6 +561,20 @@ while let item = iterator.next()
 }
 ```
 
+The condition is evaluated before the first possible iteration and again after every body execution that completes normally or performs a `continue` targeting this loop.
+If condition evaluation produces `false`, execution skips the body and continues after the loop; consequently a `while` body may execute zero times.
+If it produces `true`, the body executes once before control returns to condition evaluation.
+Any other abrupt outcome from the condition or body is propagated according to that construct's ordinary control-flow rules instead of beginning another iteration.
+
+The body is a nested sequential statement scope.
+Names introduced in it are visible only from their introduction through the remainder of that iteration's body; they are not visible in the loop condition or after the loop.
+For a binding condition such as `while let`, names introduced when the condition succeeds are visible in that iteration's body, but not in their own initializer, a later condition evaluation, or after the loop.
+Assignments may update writable places from an enclosing scope, and each later condition evaluation and iteration observes the values left by the preceding continuing iteration.
+Values left in enclosing writable places by the final continuing path remain visible after the condition becomes false.
+
+These rules describe runtime behavior rather than compile-time reachability proofs.
+As specified under [Control-Flow Summaries and Reachability](#control-flow-summaries-and-reachability), semantic checking conservatively retains the condition-false continuation without using a literal or constant-folded condition to declare the body or following statement unreachable.
+
 ### Loop
 
 A `loop` statement introduces an unconditional loop (equivalent to `while true`):
