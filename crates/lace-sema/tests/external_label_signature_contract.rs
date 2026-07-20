@@ -5,8 +5,9 @@
 //! a body binding. Semantic checking must preserve that distinction while it
 //! resolves types, compares overloads, specializes generic requirements, and
 //! selects interface implementations. These tests observe those decisions
-//! through checked-program facts and source-facing HIR. The call checker is a
-//! separate capability boundary and explicitly rejects labeled arguments.
+//! through checked-program facts and source-facing HIR. Unique direct calls
+//! consume the same canonical label identity; label-aware overload and generic
+//! candidate selection remains a separate capability boundary.
 //!
 
 use lace_diagnostics::Diagnostic;
@@ -248,24 +249,18 @@ fn exact_requirement_matching_rejects_an_external_label_mismatch() {
     );
 }
 
-// ## Call-Site Capability Boundary
+// ## Unique Call Integration
 //
-// Signature identity is established independently from call matching. The call
-// checker does not map written labels to canonical parameter ordinals, so it
-// rejects a labeled call explicitly instead of silently treating it as a
-// positional call.
+// The unique direct-call path consumes the same canonical signature identity
+// established above. Matching an exact label proves that retaining it in the
+// signature is operational rather than presentation-only metadata.
 //
 
 #[test]
-fn labeled_calls_receive_an_explicit_capability_diagnostic() {
-    let error = check_error(
+fn labeled_calls_match_the_canonical_signature_contract() {
+    check(
         "func consume(using value: Int32) -> Int32 { return value }\n\
          func main() -> Int32 { return consume(using: 1) }\n",
-    );
-
-    assert_eq!(
-        diagnostic_messages(&error),
-        ["external argument labels are not matched yet"]
     );
 }
 

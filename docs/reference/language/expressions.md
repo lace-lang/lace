@@ -559,15 +559,15 @@ move(from: origin)
 // error: missing argument for `to`, not a missing-label error
 ```
 
-A *missing label* is an unlabeled argument occupying a labeled slot. An
-*unexpected label* is blocked by an incompatible required positional slot or
-names no slot reachable by skipping only incompatible defaulted parameters. A
-*duplicate label* is rejected at the call boundary,
-independently of overload candidates. An *out-of-order label* names a known
-slot but cannot participate in a monotonic match with the other written
-arguments. Failure to supply a required parameter remains a missing-argument
-diagnostic. Calls with more than one defect may require more than one
-diagnostic; these categories do not reinterpret an arity error as punctuation.
+A *missing label* is an unlabeled argument occupying a labeled slot.
+An *unexpected label* is written at a required positional slot or names no remaining labeled slot reachable through this call notation.
+A required positional slot owns that classification even when the spelling also belongs to a later labeled parameter; labels cannot skip the positional argument that must occupy it.
+A parameter already supplied implicitly, such as a dot-call receiver, is not a remaining slot.
+A *duplicate label* is rejected at the call boundary, independently of overload candidates.
+An *out-of-order label* names an otherwise reachable labeled slot that the monotonic walk has not reached yet or has already passed.
+When the current required labeled slot expects a different label, this classification takes precedence over treating the known spelling as merely unexpected.
+Failure to supply a required parameter remains a missing-argument diagnostic.
+Calls with more than one defect may require more than one diagnostic; these categories do not reinterpret an arity error as punctuation.
 
 ### Overload Resolution
 

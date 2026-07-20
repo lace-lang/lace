@@ -1,9 +1,10 @@
 //! Semantic guardrails for source forms that remain beyond runtime checking.
 //!
-//! Callable signatures retain declaration labels and function-type expressions
-//! form semantic types in type positions. Call matching and runtime evaluation
-//! of a function-type expression remain separate capabilities. Checking rejects
-//! those operations explicitly rather than publishing erased meaning.
+//! Unique direct calls match labels semantically. When written or candidate
+//! labels require label-aware viability, overload and generic candidates still
+//! stop before candidate-local inference. Runtime evaluation of a function-type
+//! expression remains a separate capability. Checking rejects those deferred
+//! operations explicitly rather than publishing erased meaning.
 //!
 
 use lace_literate::TokenRange;
@@ -12,40 +13,50 @@ use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
 
 #[test]
-fn call_labels_are_never_silently_treated_as_positional() {
-    assert_single_capability_diagnostic(
-        "func consume(value: Int32) {}\n\
-         func main() { consume(in: 0) }\n",
-        "external argument labels are not matched yet",
-        "the parser preserves this label, but call matching is not available yet",
-    );
-}
-
-#[test]
-fn unlabeled_calls_cannot_bypass_a_labeled_callable_contract() {
-    assert_single_capability_diagnostic(
-        "func consume(in value: Int32) {}\n\
-         func main() { consume(0) }\n",
-        "external argument labels are not matched yet",
-        "this callable contract uses external labels, but call matching is not available yet",
-    );
-}
-
-#[test]
 fn overloaded_and_generic_calls_share_the_labeled_contract_boundary() {
-    for text in [
-        "func select(left value: Int32) -> Int32 { return value }\n\
-         func select(right value: Int32) -> Int32 { return value }\n\
-         func main() -> Int32 { return select(0) }\n",
-        "func identity<T>(using value: T) -> T { return value }\n\
-         func main() -> Int32 { return identity<Int32>(0) }\n",
-        "func identity<T>(using value: T) -> T { return value }\n\
-         func main() -> Int32 { return identity(0) }\n",
+    for (text, primary_source) in [
+        (
+            "func select(left value: Int32) -> Int32 { return value }\n\
+             func select(right value: Int32) -> Int32 { return value }\n\
+             func main() -> Int32 { return select(0) }\n",
+            "select",
+        ),
+        (
+            "func identity<T>(using value: T) -> T { return value }\n\
+             func main() -> Int32 { return identity<Int32>(0) }\n",
+            "identity",
+        ),
+        (
+            "func identity<T>(using value: T) -> T { return value }\n\
+             func main() -> Int32 { return identity(0) }\n",
+            "identity",
+        ),
     ] {
         assert_single_capability_diagnostic(
             text,
             "external argument labels are not matched yet",
             "this callable contract uses external labels, but call matching is not available yet",
+            primary_source,
+        );
+    }
+}
+
+#[test]
+fn written_labels_cannot_bypass_deferred_candidate_matching() {
+    for text in [
+        "func select(value: Int32) -> Int32 { return value }\n\
+         func select(value: Bool) -> Bool { return value }\n\
+         func main() -> Int32 { return select(in: 0) }\n",
+        "func identity<T>(value: T) -> T { return value }\n\
+         func main() -> Int32 { return identity(in: 0) }\n",
+        "func identity<T>(value: T) -> T { return value }\n\
+         func main() -> Int32 { return identity<Int32>(in: 0) }\n",
+    ] {
+        assert_single_capability_diagnostic(
+            text,
+            "external argument labels are not matched yet",
+            "the parser preserves this label, but call matching is not available yet",
+            "in",
         );
     }
 }
@@ -65,7 +76,14 @@ fn function_type_expressions_stop_at_the_runtime_value_boundary() {
     );
 }
 
-fn assert_single_capability_diagnostic(text: &str, message: &str, primary: &str) {
+/// Requires one deferred semantic surface to emit its focused boundary error.
+///
+fn assert_single_capability_diagnostic(
+    text: &str,
+    message: &str,
+    primary: &str,
+    primary_source: &str,
+) {
     let module = parse_module(text);
     let error = check_module(&module).expect_err("the accepted syntax is not semantic yet");
     let [diagnostic] = error.diagnostics() else {
@@ -74,8 +92,18 @@ fn assert_single_capability_diagnostic(text: &str, message: &str, primary: &str)
 
     assert_eq!(diagnostic.message(), message);
     assert_eq!(diagnostic.primary().message(), primary);
+    let primary_start = text
+        .rfind(primary_source)
+        .expect("the fixture should contain the expected primary source");
+    assert_eq!(diagnostic.primary().span().start().offset(), primary_start);
+    assert_eq!(
+        diagnostic.primary().span().end().offset(),
+        primary_start + primary_source.len(),
+    );
 }
 
+/// Parses one ordinary module chunk for capability-boundary checking.
+///
 fn parse_module(text: &str) -> ModuleSyntax {
     let mut sources = SourceManager::new();
     let source_id = sources.add_source("external-label-capability.lace", text);
