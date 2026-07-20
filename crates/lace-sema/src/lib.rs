@@ -99,15 +99,15 @@ use std::fmt::{self, Write};
 use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_source::Span;
 use lace_syntax::{
-    AliasDeclarationSyntax, BlockSyntax, CallExpressionSyntax, DeclarationSyntax,
-    DiscardBindingStatementSyntax, ExpressionStatementSyntax, ExpressionSyntax,
-    FunctionDeclarationSyntax, FunctionRequirementSyntax, FunctionSignatureSyntax,
-    GenericApplicationExpressionSyntax, GenericParameterSyntax, IdentifierExpressionSyntax,
-    ImplementationDeclarationSyntax, InfixOperatorSequenceExpressionSyntax,
-    InterfaceDeclarationSyntax, InterfaceRequirementSyntax, ModuleSyntax,
-    ParsedDeclarationScrapReference, ParsedStatementScrapReference, ReturnStatementSyntax,
-    ScrapReferenceStatementSyntax, ScrapReferenceSyntax, SomeExpressionSyntax,
-    StatementSequenceSyntax, StatementSyntax, WhereClauseSyntax, WhereConstraintSyntax,
+    AliasDeclarationSyntax, BindingStatementSyntax, BlockSyntax, CallExpressionSyntax,
+    DeclarationSyntax, ExpressionStatementSyntax, ExpressionSyntax, FunctionDeclarationSyntax,
+    FunctionRequirementSyntax, FunctionSignatureSyntax, GenericApplicationExpressionSyntax,
+    GenericParameterSyntax, IdentifierExpressionSyntax, ImplementationDeclarationSyntax,
+    InfixOperatorSequenceExpressionSyntax, InterfaceDeclarationSyntax, InterfaceRequirementSyntax,
+    ModuleSyntax, ParsedDeclarationScrapReference, ParsedStatementScrapReference,
+    ReturnStatementSyntax, ScrapReferenceStatementSyntax, ScrapReferenceSyntax,
+    SimpleBindingPatternAtomSyntax, SomeExpressionSyntax, StatementSequenceSyntax, StatementSyntax,
+    WhereClauseSyntax, WhereConstraintSyntax,
 };
 
 /// Checks one parsed module against the compiler kernel only.
@@ -5399,8 +5399,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             StatementSyntax::Expression(statement) => {
                 self.check_expression_statement(statement_root, statement, environment)
             }
-            StatementSyntax::DiscardBinding(statement) => {
-                Some(self.check_discard_statement(statement_root, statement, environment))
+            StatementSyntax::Binding(statement) => {
+                self.check_binding_statement(statement_root, statement, environment)
             }
             StatementSyntax::Return(statement) => Some(self.check_return_statement(
                 statement_root,
@@ -5546,16 +5546,68 @@ impl<'syntax> SemanticChecker<'syntax> {
         false
     }
 
+    /// Checks the currently implemented subset of simple binding patterns.
+    ///
+    /// Syntax accepts the complete identifier-or-wildcard, optionally
+    /// ascribed subset so the CST remains stable as local semantics arrive.
+    /// Semantic checking currently admits only an unannotated wildcard. Every
+    /// other parsed form receives one explicit capability diagnostic here,
+    /// before its initializer could introduce unrelated cascading failures.
+    ///
+    fn check_binding_statement(
+        &mut self,
+        statement_root: &ActiveInferenceRoot,
+        statement: &BindingStatementSyntax,
+        environment: &FunctionBodyEnvironment<'_>,
+    ) -> Option<CheckedStatementDraft> {
+        match (
+            statement.pattern().atom(),
+            statement.pattern().type_ascription(),
+        ) {
+            (SimpleBindingPatternAtomSyntax::Wildcard(_), None) => {
+                Some(self.check_wildcard_discard_binding(statement_root, statement, environment))
+            }
+            (SimpleBindingPatternAtomSyntax::Identifier(identifier), _) => {
+                self.emit_inference_diagnostic(
+                    statement_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "named binding patterns are not implemented yet",
+                        Label::new(
+                            identifier.span(),
+                            "this binding would introduce a local name",
+                        ),
+                    ),
+                );
+                None
+            }
+            (SimpleBindingPatternAtomSyntax::Wildcard(_), Some(ascription)) => {
+                self.emit_inference_diagnostic(
+                    statement_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "binding-pattern type ascriptions are not implemented yet",
+                        Label::new(
+                            ascription.span(),
+                            "semantic checking cannot apply this pattern type yet",
+                        ),
+                    ),
+                );
+                None
+            }
+        }
+    }
+
     /// Checks the initializer of an explicit wildcard discard without context.
     ///
     /// A discard communicates what to do with the resulting value, but it says
     /// nothing about that value's type. The initializer must therefore cross
     /// the ordinary precheck/synthesis boundary before HIR records the
     /// statement. In particular, deferred syntax can never leak to lowering.
-    fn check_discard_statement(
+    fn check_wildcard_discard_binding(
         &mut self,
         statement_root: &ActiveInferenceRoot,
-        statement: &DiscardBindingStatementSyntax,
+        statement: &BindingStatementSyntax,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> CheckedStatementDraft {
         let initializer =

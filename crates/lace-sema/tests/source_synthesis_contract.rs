@@ -57,6 +57,57 @@ fn wildcard_discard_synthesizes_an_int_literal_before_recording_discard_intent()
 }
 
 #[test]
+fn named_and_ascribed_bindings_report_their_deferred_semantic_capabilities() {
+    let named_text = "func main() -> Int32 { let value = missing\nreturn 0 }\n";
+    let named_error = check_module(&parse_module(named_text))
+        .expect_err("named bindings remain outside the current semantic subset");
+    let [named_diagnostic] = named_error.diagnostics() else {
+        panic!("the named binding should produce one non-cascading diagnostic");
+    };
+    assert_eq!(
+        named_diagnostic.message(),
+        "named binding patterns are not implemented yet"
+    );
+    assert_eq!(
+        named_diagnostic.primary().message(),
+        "this binding would introduce a local name"
+    );
+    assert_eq!(
+        named_diagnostic.primary().span().start().offset(),
+        named_text.find("value").unwrap()
+    );
+    assert!(!named_error
+        .diagnostics()
+        .iter()
+        .any(|diagnostic| diagnostic.message() == "unknown name `missing`"));
+
+    let ascribed_text = "func main() -> Int32 { let _: Int32 = missing\nreturn 0 }\n";
+    let ascribed_error = check_module(&parse_module(ascribed_text))
+        .expect_err("ascribed patterns remain outside the current semantic subset");
+    let [ascribed_diagnostic] = ascribed_error.diagnostics() else {
+        panic!("the ascribed wildcard should produce one non-cascading diagnostic");
+    };
+    assert_eq!(
+        ascribed_diagnostic.message(),
+        "binding-pattern type ascriptions are not implemented yet"
+    );
+    assert_eq!(
+        ascribed_diagnostic.primary().message(),
+        "semantic checking cannot apply this pattern type yet"
+    );
+    let ascription_start = ascribed_text.find(": Int32").unwrap();
+    assert_span_offsets(
+        ascribed_diagnostic.primary().span(),
+        ascription_start,
+        ascription_start + ": Int32".len(),
+    );
+    assert!(!ascribed_error
+        .diagnostics()
+        .iter()
+        .any(|diagnostic| diagnostic.message() == "unknown name `missing`"));
+}
+
+#[test]
 fn empty_array_without_element_context_produces_one_actionable_diagnostic() {
     let text = "func main() -> Int32 {\n    let _ = []\n    return 0\n}\n";
     let module = parse_module(text);

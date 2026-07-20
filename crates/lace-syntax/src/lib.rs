@@ -990,8 +990,8 @@ impl ParsedScrapDefinitionBody {
 pub enum StatementSyntax {
     /// An ordinary expression used as a statement.
     Expression(ExpressionStatementSyntax),
-    /// A `let _ = expression` discard binding.
-    DiscardBinding(DiscardBindingStatementSyntax),
+    /// A simple binding introduced by `let`.
+    Binding(Box<BindingStatementSyntax>),
     /// A `return` statement.
     Return(ReturnStatementSyntax),
     /// A statement-position literate scrap reference.
@@ -1003,7 +1003,7 @@ impl StatementSyntax {
     pub fn span(&self) -> Span {
         match self {
             StatementSyntax::Expression(statement) => statement.span(),
-            StatementSyntax::DiscardBinding(statement) => statement.span(),
+            StatementSyntax::Binding(statement) => statement.span(),
             StatementSyntax::Return(statement) => statement.span(),
             StatementSyntax::ScrapReference(statement) => statement.span(),
         }
@@ -1065,43 +1065,45 @@ impl ExpressionStatementSyntax {
     }
 }
 
-/// Concrete syntax for a `let _ = expression` discard binding.
+/// Concrete syntax for one simple binding statement.
 ///
-/// The wildcard is retained as a token rather than generalized into a binding
-/// pattern that would imply support for named or destructuring locals. The
-/// initializer nevertheless uses the ordinary expression grammar.
+/// The node preserves the binding introducer independently from its pattern so
+/// that immutable and mutable bindings can share one statement shape. Only
+/// `let` enters this grammar today. Semantic checking decides whether the
+/// pattern introduces a name or explicitly discards the initializer.
+///
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DiscardBindingStatementSyntax {
+pub struct BindingStatementSyntax {
     span: Span,
-    let_token: SyntaxToken,
-    wildcard: SyntaxToken,
+    introducer: SyntaxToken,
+    pattern: SimpleBindingPatternSyntax,
     equals: SyntaxToken,
     initializer: ExpressionSyntax,
     terminator: StatementTerminatorSyntax,
 }
 
-impl DiscardBindingStatementSyntax {
-    /// Returns the source span covered by this discard binding.
+impl BindingStatementSyntax {
+    /// Returns the source span covered by this binding statement.
     pub fn span(&self) -> Span {
         self.span
     }
 
-    /// Returns the `let` introducer token.
-    pub fn let_token(&self) -> &SyntaxToken {
-        &self.let_token
+    /// Returns the token that introduces this binding.
+    pub fn introducer(&self) -> &SyntaxToken {
+        &self.introducer
     }
 
-    /// Returns the `_` wildcard token.
-    pub fn wildcard(&self) -> &SyntaxToken {
-        &self.wildcard
+    /// Returns the simple pattern that receives the initializer.
+    pub fn pattern(&self) -> &SimpleBindingPatternSyntax {
+        &self.pattern
     }
 
-    /// Returns the `=` token separating the wildcard and initializer.
+    /// Returns the `=` token separating the pattern and initializer.
     pub fn equals(&self) -> &SyntaxToken {
         &self.equals
     }
 
-    /// Returns the ordinary expression whose value is explicitly discarded.
+    /// Returns the ordinary expression that initializes the binding.
     pub fn initializer(&self) -> &ExpressionSyntax {
         &self.initializer
     }
@@ -1109,6 +1111,92 @@ impl DiscardBindingStatementSyntax {
     /// Returns how the statement was terminated.
     pub fn terminator(&self) -> &StatementTerminatorSyntax {
         &self.terminator
+    }
+}
+
+/// Concrete syntax for an identifier-or-wildcard binding pattern.
+///
+/// A **simple binding pattern** has one atomic receiver and an optional type
+/// ascription over that entire receiver. Keeping the ascription outside the
+/// atom preserves the common structure of `name: T` and `_: T` without
+/// confusing source syntax with either form's eventual semantic meaning.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SimpleBindingPatternSyntax {
+    span: Span,
+    atom: SimpleBindingPatternAtomSyntax,
+    type_ascription: Option<BindingPatternTypeAscriptionSyntax>,
+}
+
+impl SimpleBindingPatternSyntax {
+    /// Returns the source span covered by this complete simple pattern.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the identifier or wildcard at the center of this pattern.
+    pub fn atom(&self) -> &SimpleBindingPatternAtomSyntax {
+        &self.atom
+    }
+
+    /// Returns the whole-pattern type ascription, when one was written.
+    pub fn type_ascription(&self) -> Option<&BindingPatternTypeAscriptionSyntax> {
+        self.type_ascription.as_ref()
+    }
+}
+
+/// The atomic receiver of a simple binding pattern.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SimpleBindingPatternAtomSyntax {
+    /// The identifier token written as this pattern atom.
+    Identifier(SyntaxToken),
+    /// The `_` token written as this pattern atom.
+    Wildcard(SyntaxToken),
+}
+
+impl SimpleBindingPatternAtomSyntax {
+    /// Returns the source token that spells this pattern atom.
+    pub fn token(&self) -> &SyntaxToken {
+        match self {
+            SimpleBindingPatternAtomSyntax::Identifier(token)
+            | SimpleBindingPatternAtomSyntax::Wildcard(token) => token,
+        }
+    }
+
+    /// Returns the source span covered by this pattern atom.
+    pub fn span(&self) -> Span {
+        self.token().span()
+    }
+}
+
+/// Concrete syntax for a whole-pattern `: type-expression` ascription.
+///
+/// The ascription retains its punctuation and complete type expression as one
+/// source construct. It does not assert that the expression denotes a type;
+/// that distinction belongs to semantic checking.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BindingPatternTypeAscriptionSyntax {
+    span: Span,
+    colon: SyntaxToken,
+    type_expression: ExpressionSyntax,
+}
+
+impl BindingPatternTypeAscriptionSyntax {
+    /// Returns the source span covered by this type ascription.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the `:` token that introduces this type ascription.
+    pub fn colon(&self) -> &SyntaxToken {
+        &self.colon
+    }
+
+    /// Returns the expression written as the pattern's declared type.
+    pub fn type_expression(&self) -> &ExpressionSyntax {
+        &self.type_expression
     }
 }
 
@@ -1806,7 +1894,7 @@ enum SyntaxCategory {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SyntaxConstruct {
     AliasDeclaration,
-    DiscardBindingStatement,
+    BindingStatement,
     FunctionDeclaration,
     InterfaceDeclaration,
     ImplementationDeclaration,
@@ -1834,7 +1922,7 @@ impl SyntaxConstruct {
             | SyntaxConstruct::FunctionDeclaration
             | SyntaxConstruct::InterfaceDeclaration
             | SyntaxConstruct::ImplementationDeclaration => SyntaxCategory::Declaration,
-            SyntaxConstruct::DiscardBindingStatement | SyntaxConstruct::ReturnStatement => {
+            SyntaxConstruct::BindingStatement | SyntaxConstruct::ReturnStatement => {
                 SyntaxCategory::Statement
             }
         }
@@ -1856,7 +1944,7 @@ impl SyntaxRegistry {
         registry.register("func", SyntaxConstruct::FunctionDeclaration);
         registry.register("interface", SyntaxConstruct::InterfaceDeclaration);
         registry.register("implement", SyntaxConstruct::ImplementationDeclaration);
-        registry.register("let", SyntaxConstruct::DiscardBindingStatement);
+        registry.register("let", SyntaxConstruct::BindingStatement);
         registry.register("return", SyntaxConstruct::ReturnStatement);
 
         registry
@@ -1972,7 +2060,7 @@ impl<'code> Parser<'code> {
                 .parse_implementation_declaration()
                 .map(Box::new)
                 .map(DeclarationSyntax::Implementation),
-            SyntaxConstruct::DiscardBindingStatement | SyntaxConstruct::ReturnStatement => {
+            SyntaxConstruct::BindingStatement | SyntaxConstruct::ReturnStatement => {
                 unreachable!("statements are not declarations")
             }
         }
@@ -2454,9 +2542,10 @@ impl<'code> Parser<'code> {
 
         if let Some(construct) = self.construct_for_lookahead(SyntaxCategory::Statement) {
             return match construct {
-                SyntaxConstruct::DiscardBindingStatement => self
-                    .parse_discard_binding_statement()
-                    .map(StatementSyntax::DiscardBinding),
+                SyntaxConstruct::BindingStatement => self
+                    .parse_binding_statement()
+                    .map(Box::new)
+                    .map(StatementSyntax::Binding),
                 SyntaxConstruct::ReturnStatement => {
                     self.parse_return_statement().map(StatementSyntax::Return)
                 }
@@ -2499,33 +2588,102 @@ impl<'code> Parser<'code> {
         })
     }
 
-    fn parse_discard_binding_statement(
-        &mut self,
-    ) -> Result<DiscardBindingStatementSyntax, ParseError> {
-        let let_token = self.expect_token_kind(TokenKind::Identifier, "`let`")?;
-        if self.current_token_kind() != Some(&TokenKind::Wildcard) {
-            return Err(self.error_at_current(
-                "expected a wildcard discard binding",
-                "the prototype currently supports only `_` after `let`; named local bindings are not implemented yet",
+    /// Parses one source-exact simple binding statement.
+    ///
+    /// Statement recognition has already selected the registered `let`
+    /// introducer. Parsing then separates the receiver pattern, its optional
+    /// whole-pattern ascription, and the initializer so later phases never need
+    /// to reconstruct those boundaries from a flat token sequence.
+    ///
+    fn parse_binding_statement(&mut self) -> Result<BindingStatementSyntax, ParseError> {
+        let introducer = self.expect_token_kind(TokenKind::Identifier, "binding introducer")?;
+        let pattern = self.parse_simple_binding_pattern()?;
+        let equals = self.expect_token_kind(TokenKind::Equals, "`=` after binding pattern")?;
+        if !self.current_token_can_start_primary_expression() {
+            return Err(self.error_at_span(
+                equals.span(),
+                "expected a binding initializer",
+                "this `=` has no initializer expression",
             ));
         }
-        let wildcard = self.consume_current_token()?;
-        let equals = self.expect_token_kind(TokenKind::Equals, "`=` after wildcard")?;
         let initializer = self.parse_expression()?;
         let terminator = self.parse_statement_terminator()?;
         let end_span = match &terminator {
             StatementTerminatorSyntax::Semicolon(semicolon) => semicolon.span(),
             StatementTerminatorSyntax::Implicit => initializer.span(),
         };
-        let span = span_between(let_token.span(), end_span);
+        let span = span_between(introducer.span(), end_span);
 
-        Ok(DiscardBindingStatementSyntax {
+        Ok(BindingStatementSyntax {
             span,
-            let_token,
-            wildcard,
+            introducer,
+            pattern,
             equals,
             initializer,
             terminator,
+        })
+    }
+
+    /// Parses the shared identifier-or-wildcard binding-pattern subset.
+    ///
+    /// The optional type expression uses the ordinary expression grammar. The
+    /// following `=` is not an expression operator, so it provides an exact
+    /// natural boundary without a second type-expression parser.
+    ///
+    fn parse_simple_binding_pattern(&mut self) -> Result<SimpleBindingPatternSyntax, ParseError> {
+        let atom = match self.current_token_kind() {
+            Some(TokenKind::Identifier) => {
+                SimpleBindingPatternAtomSyntax::Identifier(self.consume_current_token()?)
+            }
+            Some(TokenKind::Wildcard) => {
+                SimpleBindingPatternAtomSyntax::Wildcard(self.consume_current_token()?)
+            }
+            _ => {
+                return Err(self.error_at_current(
+                    "expected a simple binding pattern",
+                    "expected an identifier or `_` after the binding introducer",
+                ));
+            }
+        };
+
+        if !matches!(
+            self.current_token_kind(),
+            Some(TokenKind::Colon | TokenKind::Equals)
+        ) {
+            return Err(self.error_at_current(
+                "expected `:` or `=` after binding pattern",
+                "this token cannot continue a simple binding pattern",
+            ));
+        }
+
+        let type_ascription = if self.current_token_kind() == Some(&TokenKind::Colon) {
+            let colon = self.consume_current_token()?;
+            if !self.current_token_can_start_primary_expression() {
+                return Err(self.error_at_span(
+                    colon.span(),
+                    "expected a type expression after `:`",
+                    "this binding-pattern ascription has no type expression",
+                ));
+            }
+            let type_expression = self.parse_expression()?;
+            let span = span_between(colon.span(), type_expression.span());
+            Some(BindingPatternTypeAscriptionSyntax {
+                span,
+                colon,
+                type_expression,
+            })
+        } else {
+            None
+        };
+        let end_span = type_ascription
+            .as_ref()
+            .map_or_else(|| atom.span(), BindingPatternTypeAscriptionSyntax::span);
+        let span = span_between(atom.span(), end_span);
+
+        Ok(SimpleBindingPatternSyntax {
+            span,
+            atom,
+            type_ascription,
         })
     }
 
@@ -3783,15 +3941,20 @@ mod tests {
     }
 
     #[test]
-    fn rejects_named_local_bindings_at_the_discard_pattern_boundary() {
-        let error = parse_source("func main() { let value = 0\n}\n").unwrap_err();
-        let diagnostic = error.diagnostic();
+    fn contextual_let_can_name_a_simple_binding() {
+        let module = parse_source("func main() { let let = 0\n}\n").unwrap();
+        let DeclarationSyntax::Function(function) = &module.declarations()[0] else {
+            panic!("module declaration should be a function");
+        };
+        let StatementSyntax::Binding(binding) = &function.body().statements()[0] else {
+            panic!("function body statement should be a binding");
+        };
+        let SimpleBindingPatternAtomSyntax::Identifier(identifier) = binding.pattern().atom()
+        else {
+            panic!("binding pattern should retain its identifier");
+        };
 
-        assert_eq!(diagnostic.message(), "expected a wildcard discard binding");
-        assert_eq!(
-            diagnostic.primary().message(),
-            "the prototype currently supports only `_` after `let`; named local bindings are not implemented yet"
-        );
+        assert_eq!(identifier.text(), "let");
     }
 
     #[test]

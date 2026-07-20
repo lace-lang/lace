@@ -71,7 +71,7 @@ fn zero_element_tuple_uses_the_ordinary_postfix_expression_grammar() {
 fn expression_statements_preserve_expression_intent_spans_and_terminators() {
     let text = "func perform() { action();\n()\nlet _ = value\n}\n";
     let module = parse_module(text);
-    let [StatementSyntax::Expression(call_statement), StatementSyntax::Expression(unit_statement), StatementSyntax::DiscardBinding(discard)] =
+    let [StatementSyntax::Expression(call_statement), StatementSyntax::Expression(unit_statement), StatementSyntax::Binding(discard)] =
         only_function(&module).body().statements()
     else {
         panic!("the body should distinguish two expressions from the explicit discard");
