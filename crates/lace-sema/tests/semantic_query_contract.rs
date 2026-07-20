@@ -46,7 +46,7 @@ fn checked_program_preserves_one_callable_signature_record_per_declaration() {
     let SemanticFact::CallableSignature(zero_signature) = zero_record.fact() else {
         panic!("the callable-signature query should preserve a callable-signature fact");
     };
-    assert!(zero_signature.parameter_types().is_empty());
+    assert!(zero_signature.parameters().is_empty());
     assert_eq!(zero_signature.return_type(), checked.types().int32());
 
     let identity_query = SemanticQuery::CallableSignature(identity);
@@ -62,8 +62,8 @@ fn checked_program_preserves_one_callable_signature_record_per_declaration() {
         panic!("the callable-signature query should preserve a callable-signature fact");
     };
     assert_eq!(
-        identity_signature.parameter_types(),
-        &[checked.types().int32()]
+        identity_signature.parameters()[0].checked_type(),
+        checked.types().int32()
     );
     assert_eq!(identity_signature.return_type(), checked.types().int32());
 }
@@ -137,7 +137,10 @@ fn generic_telescope_and_inner_callable_are_separate_semantic_facts() {
     let symbolic_type = generic_signature.parameters()[0]
         .type_term()
         .expect("T should denote one rigid type");
-    assert_eq!(callable_signature.parameter_types(), &[symbolic_type]);
+    assert_eq!(
+        callable_signature.parameters()[0].checked_type(),
+        symbolic_type
+    );
     assert_eq!(callable_signature.return_type(), symbolic_type);
 }
 
@@ -192,7 +195,10 @@ fn specialized_callable_signature_instantiates_one_parametric_body() {
     let SemanticFact::CallableSignature(signature) = specialized_signature_record.fact() else {
         panic!("the specialized query should retain callable-signature knowledge");
     };
-    assert_eq!(signature.parameter_types(), &[checked.types().int32()]);
+    assert_eq!(
+        signature.parameters()[0].checked_type(),
+        checked.types().int32()
+    );
     assert_eq!(signature.return_type(), checked.types().int32());
 
     let parametric_body_query =

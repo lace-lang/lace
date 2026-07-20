@@ -99,7 +99,7 @@ fn initializer_sees_the_parameter_before_the_local_shadows_it() {
 
     assert_eq!(initializer.declaration(), parameter.declaration());
     assert_eq!(initializer.checked_type(), checked.types().int32());
-    assert_eq!(introduced_local(binding).name(), parameter.name());
+    assert_eq!(introduced_local(binding).name(), parameter.internal_name());
     assert_eq!(
         introduced_local(binding).id().owner(),
         normalize.declaration()

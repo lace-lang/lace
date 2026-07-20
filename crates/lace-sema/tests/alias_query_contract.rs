@@ -84,7 +84,10 @@ fn forward_alias_chains_canonicalize_function_signatures() {
     let SemanticFact::CallableSignature(signature) = signature_record.fact() else {
         panic!("the callable query should preserve its signature");
     };
-    assert_eq!(signature.parameter_types(), &[checked.types().int32()]);
+    assert_eq!(
+        signature.parameters()[0].checked_type(),
+        checked.types().int32()
+    );
     assert_eq!(signature.return_type(), checked.types().int32());
 
     let Some(HIRDeclaration::Function(function)) = checked.modules()[0].declarations().first()

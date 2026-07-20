@@ -391,12 +391,24 @@ impl SemanticChecker<'_> {
                     "conversion requirement must have exactly one `this` receiver",
                 ));
             }
+            // Ordinary `this` parameters may carry labels, but this compiler
+            // role names the exact standard-prelude contract documented for
+            // implicit conversions. Accepting a label here would publish a
+            // different callable identity under the same compiler-known role.
+            //
+            if let Some(external_label) = source_parameters[0].external_label() {
+                return Err((
+                    external_label.span(),
+                    "conversion requirement receiver must be unlabeled",
+                ));
+            }
 
             let callable = requirement.contract().signature();
-            if callable.parameter_types()
-                != [this
-                    .type_term()
-                    .expect("the validated `This` parameter should denote a type")]
+            let expected_this_type = this
+                .type_term()
+                .expect("the validated `This` parameter should denote a type");
+            if callable.parameters().len() != 1
+                || callable.parameters()[0].checked_type() != expected_this_type
             {
                 return Err((
                     source_parameters[0].span(),

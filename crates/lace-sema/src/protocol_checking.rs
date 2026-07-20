@@ -48,12 +48,12 @@ use crate::specialization::{
     prepare_generic_specialization_with_signature,
 };
 use crate::{
-    ActiveInferenceRoot, CallableContract, CallableSignature, CheckedTypeTerm,
-    CompileTimeNormalizer, CompileTimeTerm, DeclContentKind, DeclRef, FunctionBodyEnvironment,
-    GenericParameterSignature, GenericSignature, ImplementationKind, InferenceRootBoundary,
-    NameLookup, OverloadCandidateValidation, ProtocolConstructorID, ProtocolPropositionID,
-    RequirementImplementation, RigidGenericEnvironment, SemanticChecker, SemanticFact,
-    SemanticQuery, SpecializationArgument,
+    ActiveInferenceRoot, CallableContract, CallableParameterSignature, CallableSignature,
+    CheckedTypeTerm, CompileTimeNormalizer, CompileTimeTerm, DeclContentKind, DeclRef,
+    FunctionBodyEnvironment, GenericParameterSignature, GenericSignature, ImplementationKind,
+    InferenceRootBoundary, NameLookup, OverloadCandidateValidation, ProtocolConstructorID,
+    ProtocolPropositionID, RequirementImplementation, RigidGenericEnvironment, SemanticChecker,
+    SemanticFact, SemanticQuery, SpecializationArgument,
 };
 
 // ## Semantic Fact Vocabulary
@@ -892,9 +892,11 @@ impl<'syntax> SemanticChecker<'syntax> {
         });
 
         // Callable parameter and result types follow the same two-part
-        // substitution. Declaration references receive the proposition frame as
-        // well, so the exposed name, optional generic shell, and callable content
-        // all denote one coherent specialized contract.
+        // substitution, while external labels copy the source contract exactly.
+        // Declaration references receive the proposition frame as well, so the
+        // exposed name, optional generic shell, and callable content all denote
+        // one coherent specialized contract.
+        //
         let instantiate_type = |checked_type| {
             let normalized = normalizer
                 .normalize_checked_type(checked_type, environment)
@@ -902,12 +904,16 @@ impl<'syntax> SemanticChecker<'syntax> {
             Self::rebind_local_rigid_type(normalized, &local_rigid_replacements)
         };
         let signature = CallableSignature {
-            parameter_types: source
+            parameters: source
                 .signature()
-                .parameter_types()
+                .parameters()
                 .iter()
-                .copied()
-                .map(instantiate_type)
+                .map(|parameter| {
+                    CallableParameterSignature::new(
+                        parameter.external_label().map(str::to_owned),
+                        instantiate_type(parameter.checked_type()),
+                    )
+                })
                 .collect(),
             return_type: instantiate_type(source.signature().return_type()),
             poisoned: source.signature().contains_error(),
@@ -1808,14 +1814,14 @@ impl<'syntax> SemanticChecker<'syntax> {
         name: &str,
         candidates: &[DeclRef],
     ) {
-        let classification = if candidates.is_empty() {
-            "missing"
+        let predicate = if candidates.is_empty() {
+            "is missing"
         } else {
             "has no exact match"
         };
         let mut diagnostic = Diagnostic::new(
             Severity::Error,
-            format!("requirement `{name}` is {classification}"),
+            format!("requirement `{name}` {predicate}"),
             Label::new(
                 implementation.syntax.implement_token().span(),
                 "this conformance does not provide the required callable contract",

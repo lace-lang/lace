@@ -294,7 +294,7 @@ fn duplicate_runtime_parameter_names_are_diagnosed_at_their_bindings() {
     assert_eq!(error.diagnostics().len(), 1);
     assert_eq!(
         error.diagnostics()[0].message(),
-        "duplicate function parameter `value`"
+        "duplicate internal parameter name `value`"
     );
     assert_eq!(
         error.diagnostics()[0].primary().span().start().offset(),

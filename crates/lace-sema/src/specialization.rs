@@ -17,12 +17,12 @@ use std::error::Error;
 use std::fmt;
 
 use crate::{
-    CallableSignature, CheckedProgram, CheckedTypeTerm, CompileTimeNormalForm,
-    CompileTimeNormalizationError, CompileTimeNormalizer, CompileTimeTerm, CompileTimeTermStore,
-    ConformanceEvidence, DeclContentID, DeclContentKind, DeclRef, DeclarationIndex,
-    GenericSignature, NormalizationEnvironment, ProtocolStore, SemanticDatabase, SemanticFact,
-    SemanticQuery, SubstitutionEnvironmentError, TrueSubtypeRelation, TypeID, TypeStore,
-    TypeStoreError,
+    CallableParameterSignature, CallableSignature, CheckedProgram, CheckedTypeTerm,
+    CompileTimeNormalForm, CompileTimeNormalizationError, CompileTimeNormalizer, CompileTimeTerm,
+    CompileTimeTermStore, ConformanceEvidence, DeclContentID, DeclContentKind, DeclRef,
+    DeclarationIndex, GenericSignature, NormalizationEnvironment, ProtocolStore, SemanticDatabase,
+    SemanticFact, SemanticQuery, SubstitutionEnvironmentError, TrueSubtypeRelation, TypeID,
+    TypeStore, TypeStoreError,
 };
 
 /// Read-only semantic services needed to prepare one generic specialization.
@@ -310,7 +310,9 @@ impl PreparedGenericSpecialization {
     ///
     /// Consuming the generic plan makes the resulting wrapper the sole owner
     /// of the eventual commit. Candidate ranking can inspect the instantiated
-    /// signature while the declaration inventory remains unchanged.
+    /// signature while the declaration inventory remains unchanged. External
+    /// labels copy exactly because only checked types depend on the telescope.
+    ///
     pub(crate) fn instantiate_callable(
         self,
         context: SpecializationContext<'_>,
@@ -323,11 +325,15 @@ impl PreparedGenericSpecialization {
                 .expect("a validated specialization must instantiate its inner callable types")
         };
         let callable_signature = CallableSignature {
-            parameter_types: template
-                .parameter_types()
+            parameters: template
+                .parameters()
                 .iter()
-                .copied()
-                .map(instantiate)
+                .map(|parameter| {
+                    CallableParameterSignature::new(
+                        parameter.external_label().map(str::to_owned),
+                        instantiate(parameter.checked_type()),
+                    )
+                })
                 .collect(),
             return_type: instantiate(template.return_type()),
             poisoned: template.contains_error(),

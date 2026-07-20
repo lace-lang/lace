@@ -299,9 +299,12 @@ fn duplicate_parameters_suppress_explicit_generic_base_ambiguity() {
 
     assert_eq!(
         diagnostic.message(),
-        "duplicate function parameter `choose`"
+        "duplicate internal parameter name `choose`"
     );
-    assert_eq!(diagnostic.primary().message(), "this name is repeated");
+    assert_eq!(
+        diagnostic.primary().message(),
+        "this internal name is repeated"
+    );
 }
 
 #[test]

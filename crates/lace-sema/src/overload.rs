@@ -51,10 +51,10 @@ use super::{
         GenericSpecializationError, PreparedCallableSpecialization, PreparedGenericArgumentPrefix,
         SpecializationArgument,
     },
-    CallableSignature, CheckedTypeTerm, ConformanceEvidence, ConformanceResolutionError,
-    ConformanceVisibilityContext, DeclContent, DeclContentKind, DeclOrigin, DeclRef,
-    GenericConformanceRequirement, GenericSignature, HIRCallExpression, HIRCallSite,
-    HIRErrorExpression, HIRExpression, OperatorCallableRole, OperatorDeclarationID,
+    CallableParameterSignature, CallableSignature, CheckedTypeTerm, ConformanceEvidence,
+    ConformanceResolutionError, ConformanceVisibilityContext, DeclContent, DeclContentKind,
+    DeclOrigin, DeclRef, GenericConformanceRequirement, GenericSignature, HIRCallExpression,
+    HIRCallSite, HIRErrorExpression, HIRExpression, OperatorCallableRole, OperatorDeclarationID,
     ProtocolConstructorID, SemanticChecker, SynthesizedDeclRole, TypeConvertibilityWitness,
 };
 
@@ -719,17 +719,17 @@ impl<'syntax> SemanticChecker<'syntax> {
             {
                 assert_eq!(
                     arguments.len(),
-                    signature.parameter_types().len(),
+                    signature.parameters().len(),
                     "sealed infix functions have exactly two operand slots",
                 );
                 let arguments = arguments
                     .into_iter()
-                    .zip(signature.parameter_types().iter().copied())
-                    .map(|(argument, parameter_type)| {
+                    .zip(signature.parameters())
+                    .map(|(argument, parameter)| {
                         self.coerce_expression(
                             inference_root,
                             argument,
-                            parameter_type,
+                            parameter.checked_type(),
                             environment.visibility,
                         )
                         .into_subexpression(self, inference_root)
@@ -1244,7 +1244,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     } else {
                         None
                     };
-                    let expected_arity = callable_signature.parameter_types().len();
+                    let expected_arity = callable_signature.parameters().len();
                     if arguments.len() != expected_arity {
                         self.close_unselected_candidate(candidate);
                         return CandidateDisposition::Refuted(Box::new(CandidateRejection {
@@ -1334,12 +1334,12 @@ impl<'syntax> SemanticChecker<'syntax> {
                 return CandidateDisposition::Poisoned;
             }
         };
-        if arguments.len() != signature.parameter_types().len() {
+        if arguments.len() != signature.parameters().len() {
             self.close_unselected_ground_candidate(candidate);
             return CandidateDisposition::Refuted(Box::new(CandidateRejection {
                 declaration,
                 reason: CandidateRejectionReason::WrongArity {
-                    expected: signature.parameter_types().len(),
+                    expected: signature.parameters().len(),
                     provided: arguments.len(),
                 },
             }));
@@ -1349,7 +1349,12 @@ impl<'syntax> SemanticChecker<'syntax> {
             Vec::with_capacity(arguments.len() + usize::from(expected_result.is_some()));
         for (ordinal, (argument, parameter_type)) in arguments
             .iter()
-            .zip(signature.parameter_types().iter().copied())
+            .zip(
+                signature
+                    .parameters()
+                    .iter()
+                    .map(CallableParameterSignature::checked_type),
+            )
             .enumerate()
         {
             let preparation = self
@@ -1797,8 +1802,12 @@ impl<'syntax> SemanticChecker<'syntax> {
             inferred_terms.push(inferred);
         }
 
-        let mut parameter_types = Vec::with_capacity(callable_signature.parameter_types().len());
-        for parameter_type in callable_signature.parameter_types().iter().copied() {
+        let mut parameter_types = Vec::with_capacity(callable_signature.parameters().len());
+        for parameter_type in callable_signature
+            .parameters()
+            .iter()
+            .map(CallableParameterSignature::checked_type)
+        {
             match candidate.import_candidate_type_value(
                 &self.types,
                 &normalizer,

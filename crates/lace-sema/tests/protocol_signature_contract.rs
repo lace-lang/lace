@@ -6,6 +6,7 @@
 //! matched against ordinary callable declarations. These tests exercise that
 //! behavior through checked-program facts rather than through index-only
 //! implementation details.
+//!
 
 use std::ops::Range;
 
@@ -104,8 +105,8 @@ fn exact_direct_member_maps_the_specialized_requirement_and_checks_elided_this()
         requirement.contract().exposed_declaration()
     );
     assert_eq!(
-        requirement.contract().signature().parameter_types(),
-        &[checked.types().int32(), checked.types().int32()]
+        checked_parameter_types(requirement.contract().signature()),
+        [checked.types().int32(), checked.types().int32()]
     );
     assert_eq!(
         requirement.contract().signature().return_type(),
@@ -272,7 +273,7 @@ fn unique_exact_visible_fallback_ignores_inexact_overloads_and_source_order() {
         let SemanticFact::CallableSignature(signature) = signature_record.fact() else {
             panic!("the selected fallback should be an ordinary callable");
         };
-        assert_eq!(signature.parameter_types().len(), 2);
+        assert_eq!(signature.parameters().len(), 2);
         assert_selected_scope(checked, "Unary", SelectedScope::Module);
     }
 }
@@ -342,8 +343,8 @@ fn generic_requirement_is_checked_rigidly_then_specialized_alpha_equivalently() 
         .type_term()
         .unwrap();
     assert_eq!(
-        base_signature.parameter_types(),
-        &[rigid_this, rigid_input, rigid_output]
+        checked_parameter_types(base_signature),
+        [rigid_this, rigid_input, rigid_output]
     );
     assert_eq!(base_signature.return_type(), rigid_output);
 
@@ -354,8 +355,8 @@ fn generic_requirement_is_checked_rigidly_then_specialized_alpha_equivalently() 
         .type_term()
         .unwrap();
     assert_eq!(
-        specialized_contract.signature().parameter_types(),
-        &[
+        checked_parameter_types(specialized_contract.signature()),
+        [
             checked.types().int(),
             checked.types().int32(),
             specialized_output
@@ -401,8 +402,8 @@ fn generic_requirement_is_checked_rigidly_then_specialized_alpha_equivalently() 
     };
     let selected_result = selected_generic.parameters()[0].type_term().unwrap();
     assert_eq!(
-        selected_callable.parameter_types(),
-        &[
+        checked_parameter_types(selected_callable),
+        [
             checked.types().int(),
             checked.types().int32(),
             selected_result
@@ -670,11 +671,13 @@ fn generic_identity_template_shape(checked: &CheckedProgram) -> GenericIdentityT
     GenericIdentityTemplateShape {
         has_one_type_parameter: parameter.declared_type() == checked.types().type_classifier(),
         target_is_rigid_parameter: header.target_type() == rigid_t,
-        requirement_parameter_is_rigid: requirement_signature.parameter_types() == [rigid_t],
+        requirement_parameter_is_rigid: requirement_signature.parameters().len() == 1
+            && requirement_signature.parameters()[0].checked_type() == rigid_t,
         requirement_result_is_rigid: requirement_signature.return_type() == rigid_t,
         map_uses_specialized_requirement: mapping.requirement()
             == requirement.contract().exposed_declaration(),
-        selected_parameter_is_rigid: selected_signature.parameter_types() == [rigid_t],
+        selected_parameter_is_rigid: selected_signature.parameters().len() == 1
+            && selected_signature.parameters()[0].checked_type() == rigid_t,
         selected_result_is_rigid: selected_signature.return_type() == rigid_t,
         selected_member_is_direct: selected_binding.containing_scope() == member_scope,
         checked_body_parameter_is_rigid: body.parameters()[0].checked_type() == rigid_t,
@@ -874,6 +877,18 @@ fn occurrence_range(text: &str, needle: &str, ordinal: usize) -> Range<usize> {
         .map(|(start, _)| start)
         .unwrap_or_else(|| panic!("fixture should contain occurrence {ordinal} of `{needle}`"));
     start..start + needle.len()
+}
+
+/// Collects only the checked types for contracts whose labels are irrelevant.
+///
+fn checked_parameter_types(
+    signature: &lace_sema::CallableSignature,
+) -> Vec<lace_sema::CheckedTypeTerm> {
+    signature
+        .parameters()
+        .iter()
+        .map(lace_sema::CallableParameterSignature::checked_type)
+        .collect()
 }
 
 fn check(text: &str) -> CheckedProgram {

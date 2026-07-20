@@ -67,9 +67,14 @@ fn checked_prelude_publishes_the_validated_conversion_role_and_provenance() {
         role.conversion_requirement()
     );
     assert!(requirement.contract().generic_parameters().is_empty());
+    assert_eq!(requirement.contract().signature().parameters().len(), 1);
     assert_eq!(
-        requirement.contract().signature().parameter_types(),
-        &[this.type_term().expect("`This` should denote a rigid type")]
+        requirement.contract().signature().parameters()[0].external_label(),
+        None
+    );
+    assert_eq!(
+        requirement.contract().signature().parameters()[0].checked_type(),
+        this.type_term().expect("`This` should denote a rigid type")
     );
     assert_eq!(
         requirement.contract().signature().return_type(),
@@ -384,6 +389,32 @@ fn malformed_conversion_role_reports_a_stable_prelude_diagnostic() {
     assert_eq!(
         diagnostic.primary().span(),
         occurrence_span(fixture.prelude_source, prelude, "This")
+    );
+}
+
+#[test]
+fn labeled_conversion_receivers_do_not_redefine_the_compiler_known_role() {
+    assert_eq!(
+        STANDARD_PRELUDE
+            .matches("func convert_implicitly(this)")
+            .count(),
+        2,
+        "the standard requirement and implementation must share the unlabeled contract"
+    );
+    let malformed = STANDARD_PRELUDE.replace(
+        "func convert_implicitly(this)",
+        "func convert_implicitly(using this)",
+    );
+    assert_ne!(
+        malformed, STANDARD_PRELUDE,
+        "the fixture must label the requirement and its implementation"
+    );
+
+    assert_invalid_role(
+        &malformed,
+        "",
+        "ImplicitlyConvertibleTo",
+        "conversion requirement receiver must be unlabeled",
     );
 }
 

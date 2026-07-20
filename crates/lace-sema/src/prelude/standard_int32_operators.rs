@@ -398,7 +398,11 @@ impl SemanticChecker<'_> {
             StandardOperatorResult::Int32 => self.types.int32(),
             StandardOperatorResult::Bool => self.types.bool_type(),
         };
-        (signature.parameter_types() == [self.types.int32(), self.types.int32()]
+        (signature.parameters().len() == 2
+            && signature
+                .parameters()
+                .iter()
+                .all(|parameter| parameter.checked_type() == self.types.int32())
             && signature.return_type() == expected_result)
             .then_some(declaration)
     }

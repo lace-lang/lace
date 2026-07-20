@@ -399,7 +399,10 @@ fn typed_parameters_form_one_ordered_dependent_telescope() {
     assert_eq!(format!("{}", checked.types().display(symbolic_type)), "T");
 
     let callable_signature = callable_signature(&checked, signature.inner_declaration());
-    assert_eq!(callable_signature.parameter_types(), &[symbolic_type]);
+    assert_eq!(
+        callable_signature.parameters()[0].checked_type(),
+        symbolic_type
+    );
     assert_eq!(callable_signature.return_type(), symbolic_type);
 
     let outer_content = checked

@@ -14,7 +14,8 @@ mod support;
 use lace_sema::{
     check_module, CheckedProgram, CheckedTypeTerm, ConformanceEvidence, HIRCallExpression,
     HIRCallSite, HIRDeclaration, HIRExpression, HIRFunction, HIRGenericDeclaration, HIRStatement,
-    OperatorCallableRole, OperatorDeclarationID, TypeConvertibilityWitness,
+    OperatorCallableRole, OperatorDeclarationID, SemanticFact, SemanticQuery,
+    TypeConvertibilityWitness,
 };
 use lace_source::SourceManager;
 use lace_syntax::OperatorFixity;
@@ -89,7 +90,7 @@ fn a_generic_operator_retains_its_specialization_and_conformance_evidence() {
                 infix operator + : Addition\n\
                 interface Marker {}\n\
                 implement Marker for Int32 {}\n\
-                infix func +<T: Marker>(left: T, right: T) -> T { return left }\n\
+                infix func +<T: Marker>(left lhs: T, right rhs: T) -> T { return lhs }\n\
                 func relay<U: Marker>(left: U, right: U) -> U { return left + right }\n\
                 func caller(left: Int32, right: Int32) -> Int32 { return left + right }\n";
     let checked = check(text);
@@ -121,6 +122,14 @@ fn a_generic_operator_retains_its_specialization_and_conformance_evidence() {
         .expect("the parametric operator call should retain a specialization frame");
     assert_eq!(relay_frame.evidence(), relay_call.evidence_arguments());
     assert_eq!(
+        specialized_parameter_labels(&checked, call),
+        ["left", "right"]
+    );
+    assert_eq!(
+        specialized_parameter_labels(&checked, relay_call),
+        ["left", "right"]
+    );
+    assert_eq!(
         relay_call.call_site().operator_declaration(),
         Some(operator_declaration(&checked, "+"))
     );
@@ -131,6 +140,31 @@ fn a_generic_operator_retains_its_specialization_and_conformance_evidence() {
         "+",
         operator_occurrence_offset(text, "left + right", "+"),
     );
+}
+
+/// Returns the labels retained by one selected specialized callable fact.
+///
+fn specialized_parameter_labels<'program>(
+    checked: &'program CheckedProgram,
+    call: &HIRCallExpression,
+) -> Vec<&'program str> {
+    let record = checked
+        .semantic_database()
+        .record(SemanticQuery::CallableSignature(call.callee()))
+        .expect("the selected generic operator should retain its specialized signature");
+    let SemanticFact::CallableSignature(signature) = record.fact() else {
+        panic!("the callable-signature query should retain its matching fact");
+    };
+
+    signature
+        .parameters()
+        .iter()
+        .map(|parameter| {
+            parameter
+                .external_label()
+                .expect("each generic operator operand should retain its source label")
+        })
+        .collect()
 }
 
 /// Returns the concrete function wrapped by one generic declaration.

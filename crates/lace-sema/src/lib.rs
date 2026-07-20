@@ -643,7 +643,8 @@ impl HIRFunction {
         self.name_span
     }
 
-    /// Returns checked positional parameters in declaration order.
+    /// Returns checked source parameters in declaration order.
+    ///
     pub fn parameters(&self) -> &[HIRParameter] {
         &self.parameters
     }
@@ -714,37 +715,81 @@ impl HIRImplicitFunctionCompletion {
     }
 }
 
-/// HIR for a checked positional function parameter.
+/// The source-facing external label retained for one checked HIR parameter.
+///
+/// Labels remain declaration and call-selection information. Retaining their
+/// spelling and source span here supports diagnostics and HIR inspection while
+/// keeping them out of body bindings and positional lowering.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HIRExternalParameterLabel {
+    spelling: String,
+    span: Span,
+}
+
+impl HIRExternalParameterLabel {
+    /// Returns the identifier-shaped label spelling.
+    ///
+    pub fn spelling(&self) -> &str {
+        &self.spelling
+    }
+
+    /// Returns the source span covered by the label token.
+    ///
+    pub fn span(&self) -> Span {
+        self.span
+    }
+}
+
+/// HIR for one checked function parameter.
+///
+/// The external label belongs to the callable contract, while the internal
+/// name introduces the binding used by the body. Keeping both concepts
+/// explicit prevents declaration identity from depending on a local name.
+///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRParameter {
     declaration: DeclRef,
     span: Span,
-    name: String,
-    name_span: Span,
+    external_label: Option<HIRExternalParameterLabel>,
+    internal_name: String,
+    internal_name_span: Span,
     checked_type: CheckedTypeTerm,
 }
 
 impl HIRParameter {
     /// Returns the stable parameter declaration under enclosing substitutions.
+    ///
     pub fn declaration(&self) -> DeclRef {
         self.declaration
     }
+
     /// Returns the source span covered by this parameter.
+    ///
     pub fn span(&self) -> Span {
         self.span
     }
 
-    /// Returns the internal parameter name.
-    pub fn name(&self) -> &str {
-        &self.name
+    /// Returns the external label required at a direct call, when present.
+    ///
+    pub fn external_label(&self) -> Option<&HIRExternalParameterLabel> {
+        self.external_label.as_ref()
     }
 
-    /// Returns the source span covered by the parameter name.
-    pub fn name_span(&self) -> Span {
-        self.name_span
+    /// Returns the internal name introduced into the function body.
+    ///
+    pub fn internal_name(&self) -> &str {
+        &self.internal_name
+    }
+
+    /// Returns the source span covered by the internal parameter name.
+    ///
+    pub fn internal_name_span(&self) -> Span {
+        self.internal_name_span
     }
 
     /// Returns the checked parameter type.
+    ///
     pub fn checked_type(&self) -> CheckedTypeTerm {
         self.checked_type
     }
@@ -1676,14 +1721,57 @@ enum GenericParameterAnnotationClassification {
     Poisoned,
 }
 
+/// One canonical parameter entry in a checked callable signature.
+///
+/// External labels participate in callable identity; internal names and source
+/// spans do not. Specialization therefore copies `external_label` exactly and
+/// substitutes only `checked_type`.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CallableParameterSignature {
+    external_label: Option<String>,
+    checked_type: CheckedTypeTerm,
+}
+
+impl CallableParameterSignature {
+    /// Builds one canonical parameter from its identity-bearing components.
+    ///
+    pub(crate) fn new(external_label: Option<String>, checked_type: CheckedTypeTerm) -> Self {
+        Self {
+            external_label,
+            checked_type,
+        }
+    }
+
+    /// Builds an unlabeled parameter for a compiler-provided callable.
+    ///
+    pub(crate) fn unlabeled(checked_type: CheckedTypeTerm) -> Self {
+        Self::new(None, checked_type)
+    }
+
+    /// Returns the external label spelling that direct calls must match.
+    ///
+    pub fn external_label(&self) -> Option<&str> {
+        self.external_label.as_deref()
+    }
+
+    /// Returns the canonical checked parameter type.
+    ///
+    pub fn checked_type(&self) -> CheckedTypeTerm {
+        self.checked_type
+    }
+}
+
 /// The canonical callable information available before any function body is checked.
 ///
-/// Internal parameter names are deliberately absent.  Result information is
-/// present because Lace permits the expected result type to distinguish
-/// overloads.
+/// Each parameter retains exactly the source contract that contributes to
+/// callable identity: its optional external label and checked type. Internal
+/// names are deliberately absent. Result information is present because Lace
+/// permits the expected result type to distinguish overloads.
+///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CallableSignature {
-    parameter_types: Vec<CheckedTypeTerm>,
+    parameters: Vec<CallableParameterSignature>,
     return_type: CheckedTypeTerm,
     poisoned: bool,
 }
@@ -2115,7 +2203,8 @@ impl CallableContract {
         self.operator_declaration
     }
 
-    /// Returns the canonical positional and result types.
+    /// Returns the canonical callable parameter contracts and result type.
+    ///
     pub fn signature(&self) -> &CallableSignature {
         &self.signature
     }
@@ -2214,7 +2303,12 @@ fn generic_callable_signatures_are_alpha_equivalent(
         || right_callable.contains_error()
         || left_generic.parameters.len() != right_generic.parameters.len()
         || left_generic.requirements.len() != right_generic.requirements.len()
-        || left_callable.parameter_types.len() != right_callable.parameter_types.len()
+        || left_callable.parameters.len() != right_callable.parameters.len()
+        || !left_callable
+            .parameters
+            .iter()
+            .zip(&right_callable.parameters)
+            .all(|(left, right)| left.external_label == right.external_label)
     {
         return false;
     }
@@ -2259,13 +2353,13 @@ fn generic_callable_signatures_are_alpha_equivalent(
                 )
             })
         && left_callable
-            .parameter_types
+            .parameters
             .iter()
-            .zip(&right_callable.parameter_types)
-            .all(|(left_type, right_type)| {
+            .zip(&right_callable.parameters)
+            .all(|(left_parameter, right_parameter)| {
                 generic_type_terms_are_alpha_equivalent(
-                    *left_type,
-                    *right_type,
+                    left_parameter.checked_type,
+                    right_parameter.checked_type,
                     left_generic,
                     right_generic,
                     types,
@@ -2382,12 +2476,14 @@ fn generic_type_terms_are_alpha_equivalent(
 }
 
 impl CallableSignature {
-    /// Returns canonical parameter types in positional order.
-    pub fn parameter_types(&self) -> &[CheckedTypeTerm] {
-        &self.parameter_types
+    /// Returns canonical parameter contracts in declaration order.
+    ///
+    pub fn parameters(&self) -> &[CallableParameterSignature] {
+        &self.parameters
     }
 
     /// Returns the canonical result type.
+    ///
     pub fn return_type(&self) -> CheckedTypeTerm {
         self.return_type
     }
@@ -2396,9 +2492,9 @@ impl CallableSignature {
         self.poisoned
             || self.return_type.contains_error()
             || self
-                .parameter_types
+                .parameters
                 .iter()
-                .any(|parameter_type| parameter_type.contains_error())
+                .any(|parameter| parameter.checked_type.contains_error())
     }
 }
 
@@ -4534,7 +4630,12 @@ impl<'syntax> SemanticChecker<'syntax> {
         {
             let signature = intrinsic.checked_signature(&self.types);
             return CallableSignature {
-                parameter_types: signature.parameter_types().to_vec(),
+                parameters: signature
+                    .parameter_types()
+                    .iter()
+                    .copied()
+                    .map(CallableParameterSignature::unlabeled)
+                    .collect(),
                 return_type: signature.return_type(),
                 poisoned: false,
             };
@@ -4633,7 +4734,9 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// empty-context identities of its rigid parameters. Overlaying those exact
     /// identities makes nested selection safe: an outer environment may have
     /// recontextualized the applied generic, but cannot change which template
-    /// binder each callable type denotes.
+    /// binder each callable type denotes. External labels are invariant source
+    /// contract and copy exactly while checked types are instantiated.
+    ///
     fn compute_specialized_callable_signature(
         &mut self,
         inference_root: &ActiveInferenceRoot,
@@ -4689,15 +4792,19 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .expect("a successfully checked generic argument must instantiate callable types")
         };
         let return_type = instantiate(template_callable.return_type());
-        let parameter_types = template_callable
-            .parameter_types()
+        let parameters = template_callable
+            .parameters()
             .iter()
-            .copied()
-            .map(instantiate)
+            .map(|parameter| {
+                CallableParameterSignature::new(
+                    parameter.external_label().map(str::to_owned),
+                    instantiate(parameter.checked_type()),
+                )
+            })
             .collect();
 
         CallableSignature {
-            parameter_types,
+            parameters,
             return_type,
             poisoned: template_callable.contains_error(),
         }
@@ -4728,35 +4835,14 @@ impl<'syntax> SemanticChecker<'syntax> {
         contextual_this_type: Option<CheckedTypeTerm>,
         opaque_parameter_types: &[Option<CheckedTypeTerm>],
     ) -> CallableSignature {
-        // Source syntax lands before canonical callable identity. This checker
-        // does not represent an external label in that identity, so reject the
-        // first preserved label instead of accidentally erasing it.
-        //
-        let unsupported_external_label = signature
-            .parameters()
-            .parameters()
-            .iter()
-            .find_map(ParameterSyntax::external_label);
-        if let Some(label) = unsupported_external_label {
-            self.emit_inference_diagnostic(
-                inference_root,
-                Diagnostic::new(
-                    Severity::Error,
-                    "external argument labels are not checked yet",
-                    Label::new(
-                        label.span(),
-                        "the parser preserves this label, but callable signature semantics are not available yet",
-                    ),
-                ),
-            );
-        }
-        let parameter_types = signature
-            .parameters()
-            .parameters()
+        let source_parameters = signature.parameters().parameters();
+        let parameters_are_unique =
+            self.validate_callable_parameter_names(inference_root, source_parameters);
+        let parameters = source_parameters
             .iter()
             .enumerate()
             .map(|(parameter_ordinal, parameter)| {
-                if let Some(type_expression) = parameter.type_expression() {
+                let checked_type = if let Some(type_expression) = parameter.type_expression() {
                     if let Some(opaque_type) = opaque_parameter_types
                         .get(parameter_ordinal)
                         .copied()
@@ -4766,9 +4852,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                             type_expression.unparenthesized(),
                             ExpressionSyntax::Some(_)
                         ));
-                        return opaque_type;
-                    }
-                    if let ExpressionSyntax::Any(_) = type_expression.unparenthesized() {
+                        opaque_type
+                    } else if let ExpressionSyntax::Any(_) = type_expression.unparenthesized() {
                         self.emit_inference_diagnostic(
                             inference_root,
                             Diagnostic::new(
@@ -4780,30 +4865,32 @@ impl<'syntax> SemanticChecker<'syntax> {
                                 ),
                             ),
                         );
-                        return self.types.error();
+                        self.types.error()
+                    } else {
+                        self.resolve_rigid_type_expression(
+                            inference_root,
+                            type_expression,
+                            signature_scope,
+                            generic_parameters,
+                        )
                     }
-                    return self.resolve_rigid_type_expression(
-                        inference_root,
-                        type_expression,
-                        signature_scope,
-                        generic_parameters,
-                    );
-                }
-                if parameter.internal_name().text() == "this" {
+                } else if parameter.internal_name().text() == "this" {
                     if let Some(contextual_this_type) = contextual_this_type {
-                        return contextual_this_type;
-                    }
-                    self.emit_inference_diagnostic(
-                        inference_root,
-                        Diagnostic::new(
-                            Severity::Error,
-                            "an elided `this` type requires an interface or implementation context",
-                            Label::new(
-                                parameter.span(),
-                                "write an explicit parameter type in this callable declaration",
+                        contextual_this_type
+                    } else {
+                        self.emit_inference_diagnostic(
+                            inference_root,
+                            Diagnostic::new(
+                                Severity::Error,
+                                "an elided `this` type requires an interface or implementation context",
+                                Label::new(
+                                    parameter.span(),
+                                    "write an explicit parameter type in this callable declaration",
+                                ),
                             ),
-                        ),
-                    );
+                        );
+                        self.types.error()
+                    }
                 } else {
                     let name = parameter.internal_name().text();
                     self.emit_inference_diagnostic(
@@ -4817,8 +4904,15 @@ impl<'syntax> SemanticChecker<'syntax> {
                             ),
                         ),
                     );
-                }
-                self.types.error()
+                    self.types.error()
+                };
+
+                CallableParameterSignature::new(
+                    parameter
+                        .external_label()
+                        .map(|label| label.text().to_owned()),
+                    checked_type,
+                )
             })
             .collect();
         let return_type = if let Some(return_type_clause) = signature.return_type() {
@@ -4865,13 +4959,74 @@ impl<'syntax> SemanticChecker<'syntax> {
         // A module-level generic owns its trailing constraints in the outer
         // `GenericSignature`; callable checking therefore has no independent
         // constraint payload to elaborate here.
-        let poisoned = unsupported_external_label.is_some();
+        let poisoned = !parameters_are_unique;
 
         CallableSignature {
-            parameter_types,
+            parameters,
             return_type,
             poisoned,
         }
+    }
+
+    /// Validates the independent internal-name and external-label namespaces.
+    ///
+    /// Internal names introduce body bindings, whereas present external labels
+    /// participate in callable identity. Equal spellings across those two
+    /// namespaces are valid; only repetitions within one namespace diagnose.
+    ///
+    fn validate_callable_parameter_names(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        parameters: &[ParameterSyntax],
+    ) -> bool {
+        let mut first_internal_names = HashMap::<String, Span>::new();
+        let mut first_external_labels = HashMap::<String, Span>::new();
+        let mut valid = true;
+
+        for parameter in parameters {
+            let internal_name = parameter.internal_name();
+            if let Some(first_span) = first_internal_names.get(internal_name.text()) {
+                valid = false;
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!(
+                            "duplicate internal parameter name `{}`",
+                            internal_name.text()
+                        ),
+                        Label::new(internal_name.span(), "this internal name is repeated"),
+                    )
+                    .with_secondary_label(Label::new(*first_span, "first declared here")),
+                );
+            } else {
+                first_internal_names.insert(internal_name.text().to_owned(), internal_name.span());
+            }
+
+            let Some(external_label) = parameter.external_label() else {
+                continue;
+            };
+            if let Some(first_span) = first_external_labels.get(external_label.text()) {
+                valid = false;
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!(
+                            "duplicate external parameter label `{}`",
+                            external_label.text()
+                        ),
+                        Label::new(external_label.span(), "this external label is repeated"),
+                    )
+                    .with_secondary_label(Label::new(*first_span, "first declared here")),
+                );
+            } else {
+                first_external_labels
+                    .insert(external_label.text().to_owned(), external_label.span());
+            }
+        }
+
+        valid
     }
 
     fn resolve_rigid_type_expression(
@@ -5115,7 +5270,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         );
 
         CallableSignature {
-            parameter_types: Vec::new(),
+            parameters: Vec::new(),
             return_type: self.types.error(),
             poisoned: true,
         }
@@ -5485,15 +5640,13 @@ impl<'syntax> SemanticChecker<'syntax> {
             "indexed runtime parameters must parallel source parameters",
         );
         let diagnostics_before = self.diagnostic_checkpoint();
-        let has_duplicate_parameters =
-            self.diagnose_duplicate_function_parameters(declaration_root, function);
         let parameters = function
             .parameters()
             .parameters()
             .iter()
             .zip(function_kind.parameters())
-            .zip(signature.parameter_types.iter().copied())
-            .map(|((parameter, parameter_binding), checked_type)| {
+            .zip(signature.parameters.iter())
+            .map(|((parameter, parameter_binding), checked_parameter)| {
                 let parameter_content = self
                     .declarations
                     .binding(*parameter_binding)
@@ -5503,9 +5656,15 @@ impl<'syntax> SemanticChecker<'syntax> {
                 HIRParameter {
                     declaration: DeclRef::new(parameter_content, declaration.substitutions()),
                     span: parameter.span(),
-                    name: parameter.internal_name().text().to_owned(),
-                    name_span: parameter.internal_name().span(),
-                    checked_type,
+                    external_label: parameter.external_label().map(|label| {
+                        HIRExternalParameterLabel {
+                            spelling: label.text().to_owned(),
+                            span: label.span(),
+                        }
+                    }),
+                    internal_name: parameter.internal_name().text().to_owned(),
+                    internal_name_span: parameter.internal_name().span(),
+                    checked_type: checked_parameter.checked_type(),
                 }
             })
             .collect::<Vec<_>>();
@@ -5547,7 +5706,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .truncate(active_conversion_depth);
         let body = body?;
 
-        if has_duplicate_parameters || self.diagnostics_changed_since(diagnostics_before) {
+        if self.diagnostics_changed_since(diagnostics_before) {
             return None;
         }
 
@@ -5610,35 +5769,6 @@ impl<'syntax> SemanticChecker<'syntax> {
             exit_target,
             completion,
         })
-    }
-
-    fn diagnose_duplicate_function_parameters(
-        &mut self,
-        inference_root: &ActiveInferenceRoot,
-        function: &FunctionDeclarationSyntax,
-    ) -> bool {
-        let mut first_bindings = HashMap::<String, Span>::new();
-        let mut found_duplicate = false;
-
-        for parameter in function.parameters().parameters() {
-            let name = parameter.internal_name().text();
-            if let Some(first_span) = first_bindings.get(name) {
-                found_duplicate = true;
-                self.emit_inference_diagnostic(
-                    inference_root,
-                    Diagnostic::new(
-                        Severity::Error,
-                        format!("duplicate function parameter `{name}`"),
-                        Label::new(parameter.internal_name().span(), "this name is repeated"),
-                    )
-                    .with_secondary_label(Label::new(*first_span, "first declared here")),
-                );
-            } else {
-                first_bindings.insert(name.to_owned(), parameter.internal_name().span());
-            }
-        }
-
-        found_duplicate
     }
 
     /// Resolves an identifier through one frozen lexical scope chain.
@@ -7078,6 +7208,15 @@ impl<'syntax> SemanticChecker<'syntax> {
                             HIRErrorExpression::new(expression.span(), self.types.error()),
                         ));
                     };
+                    if self.callable_candidates_use_external_labels(inference_root, &candidates) {
+                        self.diagnose_unavailable_call_label_matching(
+                            inference_root,
+                            callee_syntax.span(),
+                        );
+                        return PrecheckedExpression::Checked(HIRExpression::Error(
+                            HIRErrorExpression::new(expression.span(), self.types.error()),
+                        ));
+                    }
 
                     let arguments = expression
                         .arguments()
@@ -7130,6 +7269,18 @@ impl<'syntax> SemanticChecker<'syntax> {
                         })
                         .is_some_and(|inner| matches!(inner.kind(), DeclContentKind::Function(_)));
                     if is_generic_function {
+                        if self.callable_candidates_use_external_labels(
+                            inference_root,
+                            std::slice::from_ref(&candidate),
+                        ) {
+                            self.diagnose_unavailable_call_label_matching(
+                                inference_root,
+                                callee_syntax.span(),
+                            );
+                            return PrecheckedExpression::Checked(HIRExpression::Error(
+                                HIRErrorExpression::new(expression.span(), self.types.error()),
+                            ));
+                        }
                         let arguments = expression
                             .arguments()
                             .iter()
@@ -7280,13 +7431,21 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
         };
 
-        if expression.arguments().len() != signature.parameter_types.len() {
+        if Self::callable_signature_uses_external_labels(&signature) {
+            self.diagnose_unavailable_call_label_matching(inference_root, callee_span);
+            return PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
+                expression.span(),
+                self.types.error(),
+            )));
+        }
+
+        if expression.arguments().len() != signature.parameters.len() {
             self.diagnose_wrong_argument_count(
                 inference_root,
                 expression,
                 callee,
                 &callee_name,
-                signature.parameter_types.len(),
+                signature.parameters.len(),
             );
 
             return PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
@@ -7298,12 +7457,12 @@ impl<'syntax> SemanticChecker<'syntax> {
         let arguments = expression
             .arguments()
             .iter()
-            .zip(signature.parameter_types.iter().copied())
-            .map(|(argument, parameter_type)| {
+            .zip(signature.parameters.iter())
+            .map(|(argument, parameter)| {
                 self.fully_check_expression(
                     inference_root,
                     argument.expression(),
-                    parameter_type,
+                    parameter.checked_type,
                     environment,
                 )
                 .into_subexpression(self, inference_root)
@@ -7321,6 +7480,70 @@ impl<'syntax> SemanticChecker<'syntax> {
             evidence_arguments: Vec::new(),
             checked_type: signature.return_type,
         })))
+    }
+
+    /// Reports whether one checked callable contract requires label matching.
+    ///
+    fn callable_signature_uses_external_labels(signature: &CallableSignature) -> bool {
+        signature
+            .parameters()
+            .iter()
+            .any(|parameter| parameter.external_label().is_some())
+    }
+
+    /// Reports whether any valid source candidate requires label matching.
+    ///
+    /// Generic candidates expose an outer declaration but store parameter
+    /// contracts on their inner callable fact. Reusing declaration-signature
+    /// queries keeps this capability guard aligned with redeclaration identity.
+    /// Poisoned signatures already own declaration diagnostics and therefore do
+    /// not add a call-site capability cascade.
+    ///
+    fn callable_candidates_use_external_labels(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        candidates: &[LookupCandidate],
+    ) -> bool {
+        candidates.iter().any(|candidate| {
+            let Some(indexed) = self
+                .indexed_functions
+                .iter()
+                .copied()
+                .find(|indexed| indexed.exposed_content == candidate.declaration().content())
+            else {
+                return false;
+            };
+            let declaration_signature = self.query_declaration_signature(inference_root, indexed);
+            if declaration_signature.contains_error() {
+                return false;
+            }
+            match declaration_signature {
+                DeclarationSignature::Ordinary(callable)
+                | DeclarationSignature::Generic { callable, .. } => {
+                    Self::callable_signature_uses_external_labels(&callable)
+                }
+            }
+        })
+    }
+
+    /// Emits the capability diagnostic for a call whose contract uses labels.
+    ///
+    fn diagnose_unavailable_call_label_matching(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        callee_span: Span,
+    ) {
+        self.emit_inference_diagnostic(
+            inference_root,
+            Diagnostic::new(
+                Severity::Error,
+                "external argument labels are not matched yet",
+                Label::new(
+                    callee_span,
+                    "this callable contract uses external labels, but call matching is not available yet",
+                ),
+            ),
+        );
     }
 
     /// Rejects a call whose callee name has already selected local storage.
@@ -7367,6 +7590,14 @@ impl<'syntax> SemanticChecker<'syntax> {
         candidates: &[LookupCandidate],
         environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
+        if self.callable_candidates_use_external_labels(inference_root, candidates) {
+            self.diagnose_unavailable_call_label_matching(inference_root, base.span());
+            return PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
+                call.span(),
+                self.types.error(),
+            )));
+        }
+
         let mut generic_arguments = Vec::with_capacity(application.arguments().len());
         let mut generic_argument_spans = Vec::with_capacity(application.arguments().len());
         let mut generic_argument_names = Vec::with_capacity(application.arguments().len());
@@ -8283,9 +8514,13 @@ impl<'program> HIRTreeDumper<'program> {
                 .parameters()
                 .iter()
                 .map(|parameter| {
+                    let source_names = parameter.external_label().map_or_else(
+                        || parameter.internal_name().to_owned(),
+                        |label| format!("{} {}", label.spelling(), parameter.internal_name()),
+                    );
                     format!(
                         "{}: {}",
-                        parameter.name(),
+                        source_names,
                         format_diagnostic_display(&self.types.display(parameter.checked_type()))
                     )
                 })
@@ -8805,7 +9040,7 @@ mod tests {
 
         let parameter = &function.parameters()[0];
 
-        assert_eq!(parameter.name(), "value");
+        assert_eq!(parameter.internal_name(), "value");
         assert_eq!(parameter.checked_type(), checked.types().int32());
     }
 

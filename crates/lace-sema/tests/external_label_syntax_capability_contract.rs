@@ -1,25 +1,14 @@
 //! Semantic guardrails for syntax accepted ahead of external-label matching.
 //!
-//! The syntax layer preserves labels and function types in source-exact records.
-//! The semantic representations exercised here cannot encode labels or function
-//! types, so checking rejects them at explicit boundaries. Treating a labeled
-//! call as positional, or a function type as an ordinary call, would publish a
-//! plausible but incorrect program meaning.
+//! Callable signatures now retain declaration labels, while call matching and
+//! function-type identity remain absent. Checking rejects those unsupported
+//! forms at explicit boundaries rather than publishing erased meaning.
 //!
 
 use lace_literate::TokenRange;
 use lace_sema::check_module;
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
-
-#[test]
-fn declaration_labels_stop_at_the_callable_signature_boundary() {
-    assert_single_capability_diagnostic(
-        "func classify(in value: Int32) {}\n",
-        "external argument labels are not checked yet",
-        "the parser preserves this label, but callable signature semantics are not available yet",
-    );
-}
 
 #[test]
 fn call_labels_are_never_silently_treated_as_positional() {
@@ -29,6 +18,35 @@ fn call_labels_are_never_silently_treated_as_positional() {
         "external argument labels are not matched yet",
         "the parser preserves this label, but call matching is not available yet",
     );
+}
+
+#[test]
+fn unlabeled_calls_cannot_bypass_a_labeled_callable_contract() {
+    assert_single_capability_diagnostic(
+        "func consume(in value: Int32) {}\n\
+         func main() { consume(0) }\n",
+        "external argument labels are not matched yet",
+        "this callable contract uses external labels, but call matching is not available yet",
+    );
+}
+
+#[test]
+fn overloaded_and_generic_calls_share_the_labeled_contract_boundary() {
+    for text in [
+        "func select(left value: Int32) -> Int32 { return value }\n\
+         func select(right value: Int32) -> Int32 { return value }\n\
+         func main() -> Int32 { return select(0) }\n",
+        "func identity<T>(using value: T) -> T { return value }\n\
+         func main() -> Int32 { return identity<Int32>(0) }\n",
+        "func identity<T>(using value: T) -> T { return value }\n\
+         func main() -> Int32 { return identity(0) }\n",
+    ] {
+        assert_single_capability_diagnostic(
+            text,
+            "external argument labels are not matched yet",
+            "this callable contract uses external labels, but call matching is not available yet",
+        );
+    }
 }
 
 #[test]
