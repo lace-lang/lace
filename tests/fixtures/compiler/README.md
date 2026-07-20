@@ -8,12 +8,13 @@ fixture that fails.
 
 ## Run Directives
 
-A `RUN:` directive has one of three status contracts:
+A `RUN:` directive has one of four status contracts:
 
 ```text
 // RUN: <command>
 // RUN: not <lace-compiler-command>
 // RUN: exit <N> -- <command>
+// RUN: trap -- %{artifact}
 ```
 
 - A bare command must terminate normally with status `0`.
@@ -25,6 +26,13 @@ A `RUN:` directive has one of three status contracts:
 - `exit N --` requires exactly the unsigned status `N` in the range `0..=255`.
   Use it for an executable whose intended result is nonzero; `exit 1 --` is an
   ordinary program result and is not treated as compiler rejection.
+- `trap --` is reserved for invoking the generated `%{artifact}` directly. It
+  succeeds only when the host reports that program stopped by abort or signal.
+  A normal nonzero exit, compiler rejection or crash, timeout, spawn failure,
+  or unclassified abnormal termination does not satisfy it. The exact signal
+  is target-specific and is deliberately not part of the Lace language
+  contract; the directive proves that execution trapped, not how one host
+  encoded that trap.
 
 Every command has a ten-second deadline. The harness launches the producer and
 its descendants in an isolated process group, kills that group on timeout,
@@ -100,6 +108,15 @@ asserts the program's exact result:
 // RUN: exit 7 -- %{artifact}
 ```
 
+An executable whose specified behavior is a runtime trap uses the same profile
+and compilation step, followed by the artifact-only trap expectation:
+
+```text
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --emit executable -o %{artifact}
+// RUN: trap -- %{artifact}
+```
+
 ## Adding Procedural Proofs
 
 Add each Procedural Language Core proof as soon as its prerequisite slice
@@ -112,7 +129,9 @@ lands. Keep the source and its public command-line contract in one fixture:
    cannot satisfy the test silently.
 3. Put runnable programs under `executable`, declare
    `PROFILE: hosted-native-test`, compile to `%{artifact}`, and invoke it with
-   `exit N --` even when `N` is zero.
+   `exit N --` even when `N` is zero. Use `trap -- %{artifact}` only when the
+   language contract intentionally requires abnormal runtime termination, such
+   as a checked arithmetic overflow.
 4. Keep fixtures self-contained. If a proof needs controlled stdin, separate
    stream assertions, target selection, or auxiliary objects/libraries, leave
    that extension to later implementation instead of embedding shell behavior in `RUN:`.

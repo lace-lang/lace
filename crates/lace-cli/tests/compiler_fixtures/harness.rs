@@ -202,6 +202,11 @@ impl RunDirective {
                 "line {source_line}: expected source rejection must check its diagnostic"
             ));
         }
+        if expected == ExpectedTermination::RuntimeTrap && words[0] != "%{artifact}" {
+            return Err(format!(
+                "line {source_line}: `trap` is reserved for a generated `%{{artifact}}`"
+            ));
+        }
 
         Ok(Self {
             source_line,
@@ -250,6 +255,10 @@ impl RunDirective {
                 i32::from(expected) == actual
             }
             (ExpectedTermination::SourceRejection, ObservedTermination::ExitCode(1)) => true,
+            (
+                ExpectedTermination::RuntimeTrap,
+                ObservedTermination::Aborted | ObservedTermination::Signaled(_),
+            ) => true,
             _ => false,
         };
 
@@ -262,6 +271,7 @@ impl RunDirective {
             ExpectedTermination::SourceRejection => {
                 "Lace source rejection with normal exit 1".to_string()
             }
+            ExpectedTermination::RuntimeTrap => "runtime trap by abort or signal".to_string(),
         };
         let observed = if self.expected == ExpectedTermination::SourceRejection
             && output.termination == ObservedTermination::ExitCode(101)
@@ -289,11 +299,17 @@ impl RunDirective {
     }
 }
 
-/// Exact outcome classes prevent `not` from accepting crashes by accident.
+/// Exact outcome classes keep source rejection, runtime traps, and exits disjoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExpectedTermination {
     ExitCode(u8),
     SourceRejection,
+    /// A generated program stopped through a host-observed trap mechanism.
+    ///
+    /// The exact signal is target-specific and therefore is not part of the
+    /// Lace contract. Timeouts, normal nonzero exits, and harness failures are
+    /// intentionally separate outcomes.
+    RuntimeTrap,
 }
 
 #[derive(Debug)]
@@ -401,6 +417,25 @@ fn parse_expectation(
         return Ok((command.trim(), ExpectedTermination::ExitCode(status)));
     }
 
+    if let Some(expectation) = producer.strip_prefix("trap ") {
+        if expectation == "--" {
+            return Err(format!(
+                "line {source_line}: trap expectation has no command"
+            ));
+        }
+        let Some(command) = expectation.strip_prefix("-- ") else {
+            return Err(format!(
+                "line {source_line}: trap expectation must be `trap -- <command>`"
+            ));
+        };
+        if command.trim().is_empty() {
+            return Err(format!(
+                "line {source_line}: trap expectation has no command"
+            ));
+        }
+        return Ok((command.trim(), ExpectedTermination::RuntimeTrap));
+    }
+
     Ok((producer.trim(), ExpectedTermination::ExitCode(0)))
 }
 
@@ -476,11 +511,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_success_rejection_and_exact_status_contracts() {
+    fn parses_success_rejection_exact_status_and_trap_contracts() {
         let source = r#"
 // RUN: /bin/true
 // RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
 // RUN: exit 7 -- %{artifact}
+// RUN: trap -- %{artifact}
 "#;
         let fixture = Fixture::parse(&format!("// PROFILE: {HOSTED_NATIVE_PROFILE}\n{source}"))
             .expect("fixture contract should parse");
@@ -501,6 +537,10 @@ mod tests {
             fixture.directives[2].expected,
             ExpectedTermination::ExitCode(7)
         );
+        assert_eq!(
+            fixture.directives[3].expected,
+            ExpectedTermination::RuntimeTrap
+        );
     }
 
     #[test]
@@ -516,6 +556,12 @@ mod tests {
             ),
             ("// RUN: exit 256 -- /bin/true", "not between 0 and 255"),
             ("// RUN: exit 7 /bin/true", "must be `exit N -- <command>`"),
+            ("// RUN: trap /bin/false", "must be `trap -- <command>`"),
+            ("// RUN: trap -- ", "trap expectation has no command"),
+            (
+                "// RUN: trap -- %{lace} compile %s --emit hir",
+                "reserved for a generated `%{artifact}`",
+            ),
             ("// RUN: /bin/true | cat", "unsupported fixture checker"),
             ("// RUN: /bin/true ; /bin/false", "unsupported shell syntax"),
             ("// RUN: %{lace}-suffix", "complete argument"),
@@ -547,6 +593,8 @@ mod tests {
 
         Fixture::parse("// PROFILE: hosted-native-test\n// RUN: exit 0 -- %{artifact}\n")
             .expect("hosted profile should authorize an artifact invocation");
+        Fixture::parse("// PROFILE: hosted-native-test\n// RUN: trap -- %{artifact}\n")
+            .expect("hosted profile should authorize a trapping artifact invocation");
     }
 
     #[test]
@@ -595,5 +643,47 @@ mod tests {
         directive
             .verify_termination("/bin/false", &output)
             .expect("program status one is not source rejection");
+    }
+
+    #[test]
+    fn runtime_trap_accepts_only_abort_or_signal_termination() {
+        let directive =
+            RunDirective::parse(3, "trap -- %{artifact}").expect("runtime trap directive");
+
+        for termination in [
+            ObservedTermination::Aborted,
+            ObservedTermination::Signaled(4),
+        ] {
+            directive
+                .verify_termination(
+                    "generated artifact",
+                    &CapturedProcess {
+                        termination,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    },
+                )
+                .expect("abort and signal termination both satisfy the trap contract");
+        }
+
+        for termination in [
+            ObservedTermination::ExitCode(0),
+            ObservedTermination::ExitCode(1),
+            ObservedTermination::ExitCode(101),
+            ObservedTermination::Abnormal,
+            ObservedTermination::TimedOut(Duration::from_secs(10)),
+        ] {
+            let error = directive
+                .verify_termination(
+                    "generated artifact",
+                    &CapturedProcess {
+                        termination,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    },
+                )
+                .expect_err("non-trap outcomes must retain their distinct classifications");
+            assert!(error.contains("expected runtime trap by abort or signal"));
+        }
     }
 }
