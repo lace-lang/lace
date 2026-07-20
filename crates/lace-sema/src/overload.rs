@@ -1,20 +1,25 @@
 //! Transactional selection of a direct call from a same-named declaration set.
 //!
 //! An overloaded call has two kinds of state that must not be confused. Its
-//! source meaning—callee spelling, candidates, and prechecked arguments—is
-//! durable enough to defer. Candidate inference state is conditional: every
-//! declaration receives an isolated child world, and only a selected child's
-//! delta may reach the enclosing statement root.
+//! source meaning—callee spelling, candidates, written labels, and prechecked
+//! expressions—is durable enough to defer. A pure preflight first maps that
+//! evidence to each callable signature. Declarations with incompatible labels
+//! or arity never receive candidate-local inference state, and their mismatch
+//! explanations disappear once any callable signature matches.
 //!
-//! The selector uses arity plus a labeled vector of argument and, when known,
-//! result conversions. Conversion quality is deliberately only a partial order:
-//! a candidate wins when it is no worse at every site and strictly better at
-//! least one, and selection requires that candidate to dominate every viable
-//! alternative. Each candidate retains diagnostic-free coercion plans rather
-//! than checked HIR. Once comparison finds a unique universal dominator, its
-//! transaction commits and those exact plans materialize the call. Rejections
-//! remain structured data used by one call-site diagnostic; they are never
-//! emitted as speculative standalone errors.
+//! Every matching declaration then receives an isolated child world, and only
+//! a selected child's delta may reach the enclosing statement root. The
+//! selector ranks a vector of argument conversions and, when known, a result
+//! conversion.
+//! Conversion quality is deliberately only a partial order: a candidate wins
+//! when it is no worse at every site and strictly better at least one site, and
+//! selection requires that candidate to dominate every viable alternative.
+//! Labels contribute no ranking quality. Each candidate retains diagnostic-free
+//! coercion plans rather than checked HIR. Once comparison finds a unique
+//! universal dominator, its transaction commits and those exact plans
+//! materialize the call in canonical parameter order. Rejections remain
+//! structured data used by one call-site diagnostic; they are never emitted as
+//! speculative standalone errors.
 //!
 //! An explicit generic clause follows the same ownership rule. Its source terms
 //! cross into the compile-time category once, but each generic candidate only
@@ -34,6 +39,10 @@ use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_source::Span;
 
 use super::{
+    argument_matching::{
+        match_arguments, ArgumentMatch, ArgumentMatchFailure, ArgumentNotation, MatchableParameter,
+        ParameterProvision, UnexpectedLabelContext, ValidatedWrittenArguments, WrittenArgument,
+    },
     compile_time::CompileTimeNormalizer,
     conformance_resolution::{
         PreparedGroundConformanceResolution, PreparedGroundConformanceWitness,
@@ -99,19 +108,30 @@ impl DeferredOverloadSet {
     }
 }
 
-/// Source notation that produced one deferred positional call.
+/// Source notation that produced one deferred call.
 ///
-/// The operator alternative deliberately has no written argument labels. Its
-/// left and right positions implicitly satisfy the two callable slots and add
-/// no label viability or ranking evidence. The named alternative can later
-/// attach written-label matching without changing operator meaning.
+/// Named syntax enforces its candidate-independent written labels. The operator
+/// alternative instead lets left and right positions implicitly satisfy the two
+/// callable slots, so labels add neither viability nor ranking evidence.
+///
+#[derive(Clone, Copy)]
 enum DeferredCallSite {
     Named,
     InfixOperator(OperatorDeclarationID),
 }
 
 impl DeferredCallSite {
+    /// Selects the label policy contributed by this source notation.
+    ///
+    fn argument_notation(self) -> ArgumentNotation {
+        match self {
+            Self::Named => ArgumentNotation::ExplicitLabels,
+            Self::InfixOperator(_) => ArgumentNotation::ImplicitPositional,
+        }
+    }
+
     /// Converts deferred notation into public HIR provenance after selection.
+    ///
     fn materialize(self, callee: &DeferredOverloadSet) -> HIRCallSite {
         match self {
             Self::Named => HIRCallSite::Named {
@@ -173,23 +193,95 @@ impl<'context> OperatorCallEnvironment<'context> {
     }
 }
 
-/// An overloaded call whose arguments have completed context-independent work.
+/// Candidate-independent evidence and expression state for one argument list.
+///
+/// Construction proves that the two sequences remain aligned in source
+/// evaluation order. The private representation prevents later call paths from
+/// retaining labels without expressions, or expressions without the exact
+/// label and span evidence used during candidate matching.
+///
+struct PrecheckedCallArguments {
+    written: ValidatedWrittenArguments,
+    expressions: Box<[PrecheckedExpression]>,
+}
+
+impl PrecheckedCallArguments {
+    /// Joins validated source evidence to its prechecked expressions.
+    ///
+    fn new(
+        written: ValidatedWrittenArguments,
+        expressions: impl Into<Box<[PrecheckedExpression]>>,
+    ) -> Self {
+        let expressions = expressions.into();
+        assert_eq!(
+            expressions.len(),
+            written.arguments().len(),
+            "prechecked expressions must parallel validated written arguments",
+        );
+        Self {
+            written,
+            expressions,
+        }
+    }
+
+    /// Synthesizes unlabeled evidence for notation that supplies positions.
+    ///
+    fn implicit_positional(expressions: impl Into<Box<[PrecheckedExpression]>>) -> Self {
+        let expressions = expressions.into();
+        let written = ValidatedWrittenArguments::try_new(
+            expressions
+                .iter()
+                .map(|argument| WrittenArgument::new(argument.span(), None))
+                .collect::<Vec<_>>(),
+        )
+        .expect("implicit positional notation cannot contain duplicate labels");
+        Self::new(written, expressions)
+    }
+
+    /// Returns expression state in source evaluation order.
+    ///
+    fn expressions(&self) -> &[PrecheckedExpression] {
+        &self.expressions
+    }
+
+    /// Returns validated label and source-span evidence in the same order.
+    ///
+    fn written(&self) -> &ValidatedWrittenArguments {
+        &self.written
+    }
+
+    /// Consumes the boundary record after candidate selection.
+    ///
+    fn into_expressions(self) -> Box<[PrecheckedExpression]> {
+        self.expressions
+    }
+}
+
+/// A direct call preserved until contextual candidate selection can finish.
+///
+/// The inventory, source notation, generic clause, argument boundary, and
+/// lexical conformance environment together contain every durable input. Solver
+/// worlds and coercion plans are intentionally absent until resolution.
+///
 pub(super) struct DeferredCall {
     span: Span,
     callee: DeferredOverloadSet,
     call_site: DeferredCallSite,
     explicit_generic_arguments: Option<DeferredExplicitGenericArguments>,
-    arguments: Box<[PrecheckedExpression]>,
+    arguments: PrecheckedCallArguments,
     visibility: ConformanceVisibilityContext,
     available_requirements: Box<[GenericConformanceRequirement]>,
 }
 
 impl DeferredCall {
+    /// Preserves one named call for contextual candidate selection.
+    ///
     pub(super) fn new(
         span: Span,
         callee: DeferredOverloadSet,
         explicit_generic_arguments: Option<DeferredExplicitGenericArguments>,
         arguments: impl Into<Box<[PrecheckedExpression]>>,
+        written_arguments: ValidatedWrittenArguments,
         visibility: ConformanceVisibilityContext,
         available_requirements: impl Into<Box<[GenericConformanceRequirement]>>,
     ) -> Self {
@@ -198,13 +290,14 @@ impl DeferredCall {
             callee,
             call_site: DeferredCallSite::Named,
             explicit_generic_arguments,
-            arguments: arguments.into(),
+            arguments: PrecheckedCallArguments::new(written_arguments, arguments),
             visibility,
             available_requirements: available_requirements.into(),
         }
     }
 
     /// Creates a two-operand call whose labels are implicit in operator position.
+    ///
     pub(super) fn infix_operator(
         span: Span,
         operator: OperatorDeclarationID,
@@ -218,18 +311,22 @@ impl DeferredCall {
             callee,
             call_site: DeferredCallSite::InfixOperator(operator),
             explicit_generic_arguments: None,
-            arguments: arguments.into(),
+            arguments: PrecheckedCallArguments::implicit_positional(arguments),
             visibility,
             available_requirements: available_requirements.into(),
         }
     }
 
+    /// Returns the complete source span of the call expression.
+    ///
     pub(super) fn span(&self) -> Span {
         self.span
     }
 
+    /// Returns prechecked expressions in written evaluation order.
+    ///
     pub(super) fn arguments(&self) -> &[PrecheckedExpression] {
-        &self.arguments
+        self.arguments.expressions()
     }
 }
 
@@ -328,6 +425,25 @@ impl CandidateShape {
             | Self::Poisoned { declaration } => *declaration,
         }
     }
+}
+
+/// A callable declaration paired with its complete source-to-parameter map.
+///
+/// Construction occurs only in the pure call-boundary preflight. Candidate
+/// inference therefore cannot begin without the ordinals that all later type
+/// constraints, coercions, and HIR materialization must share.
+///
+struct MatchedCandidateShape {
+    shape: CandidateShape,
+    argument_match: ArgumentMatch,
+}
+
+/// One callable signature rejected before candidate-local semantic work.
+///
+struct CandidateArgumentMismatch {
+    declaration: DeclRef,
+    parameter_count: usize,
+    failure: Box<ArgumentMatchFailure>,
 }
 
 enum CandidateDisposition {
@@ -515,10 +631,13 @@ fn universal_dominator_index(evidence: &[&CandidateEvidence]) -> Option<usize> {
         })
 }
 
+/// One viable candidate whose isolated effects and exact plans can be committed.
+///
 struct PreparedCandidate {
     source_declaration: DeclRef,
     callee: PreparedCallee,
     signature: CallableSignature,
+    argument_match: ArgumentMatch,
     argument_plans: Box<[PreparedCoercion]>,
     result_plan: Option<PreparedCoercion>,
     evidence: CandidateEvidence,
@@ -543,6 +662,8 @@ enum PreparedConformanceArgument {
     Concrete(Box<PreparedGroundConformanceWitness>),
 }
 
+/// Candidate-independent call facts borrowed by each isolated preparation.
+///
 #[derive(Clone, Copy)]
 struct CandidateCallContext<'call> {
     inference_root: &'call ActiveInferenceRoot,
@@ -564,11 +685,14 @@ struct InferredGenericCandidateContext<'call> {
     generic_signature: &'call GenericSignature,
     callable_signature: &'call CallableSignature,
     arguments: &'call [PrecheckedExpression],
+    argument_match: &'call ArgumentMatch,
     expected_result: Option<CheckedTypeTerm>,
     prepared_written_prefix: Option<&'call PreparedGenericArgumentPrefix>,
     written_arguments: &'call [SpecializationArgument],
 }
 
+/// One generic callable imported into its candidate-local inference world.
+///
 struct CandidateCallablePattern {
     parameter_types: Box<[CandidateImportedTypeValue]>,
     return_type: CandidateImportedTypeValue,
@@ -621,10 +745,6 @@ struct RecursiveUserConversionRejection {
 }
 
 enum CandidateRejectionReason {
-    WrongArity {
-        expected: usize,
-        provided: usize,
-    },
     Argument {
         ordinal: usize,
         expected: super::CheckedTypeTerm,
@@ -717,22 +837,59 @@ impl<'syntax> SemanticChecker<'syntax> {
                 signature,
             } = self.overload_candidate_shape(inference_root, *declaration)
             {
-                assert_eq!(
-                    arguments.len(),
-                    signature.parameters().len(),
-                    "sealed infix functions have exactly two operand slots",
+                let written_arguments = ValidatedWrittenArguments::try_new(
+                    arguments
+                        .iter()
+                        .map(|argument| WrittenArgument::new(argument.span(), None))
+                        .collect::<Vec<_>>(),
+                )
+                .expect("implicit operator positions cannot duplicate written labels");
+                let parameters = signature
+                    .parameters()
+                    .iter()
+                    .enumerate()
+                    .map(|(ordinal, parameter)| {
+                        MatchableParameter::new(ordinal, parameter, ParameterProvision::Required)
+                    })
+                    .collect::<Vec<_>>();
+                let argument_match = match_arguments(
+                    &parameters,
+                    &written_arguments,
+                    ArgumentNotation::ImplicitPositional,
+                )
+                .expect("sealed infix functions have exactly two implicit operand slots");
+                assert!(
+                    argument_match.omitted_parameter_ordinals().is_empty(),
+                    "the implemented operator subset has no defaulted parameters",
                 );
-                let arguments = arguments
+
+                let mut positional_arguments = (0..signature.parameters().len())
+                    .map(|_| None)
+                    .collect::<Vec<Option<HIRExpression>>>();
+                for (argument, parameter_ordinal) in arguments
                     .into_iter()
-                    .zip(signature.parameters())
-                    .map(|(argument, parameter)| {
-                        self.coerce_expression(
+                    .zip(argument_match.parameter_ordinals())
+                {
+                    let parameter = &signature.parameters()[*parameter_ordinal];
+                    let checked = self
+                        .coerce_expression(
                             inference_root,
                             argument,
                             parameter.checked_type(),
                             environment.visibility,
                         )
-                        .into_subexpression(self, inference_root)
+                        .into_subexpression(self, inference_root);
+                    assert!(
+                        positional_arguments[*parameter_ordinal]
+                            .replace(checked)
+                            .is_none(),
+                        "operator matching assigns each parameter ordinal at most once",
+                    );
+                }
+                let arguments = positional_arguments
+                    .into_iter()
+                    .map(|argument| {
+                        argument.expect("an all-required operator match supplies every parameter")
                     })
                     .collect::<Vec<_>>();
                 if arguments.iter().any(HIRExpression::contains_error) {
@@ -823,11 +980,12 @@ impl<'syntax> SemanticChecker<'syntax> {
         )))
     }
 
-    /// Forces one deferred call using every conversion site currently known.
+    /// Resolves one deferred call through pure matching and transactional work.
     ///
     /// Synthesis supplies no result site. Coercion supplies the required result
     /// type before candidates are compared, so the selected candidate retains
     /// the exact result witness that justified its use.
+    ///
     pub(super) fn resolve_deferred_call(
         &mut self,
         inference_root: &ActiveInferenceRoot,
@@ -843,19 +1001,77 @@ impl<'syntax> SemanticChecker<'syntax> {
             visibility,
             available_requirements,
         } = call;
-
         // Semantic queries are declaration-owned, not candidate-owned. Demand
-        // all immutable callable and conversion-provider shapes before forking
-        // so every candidate transaction is based on the exact same root
-        // revision. Conversion applicability varies with each candidate's
-        // ground endpoint types, but its visible provider inventory depends
-        // only on this call's lexical scope and the compiler-known prelude
-        // constructor.
+        // every immutable callable shape, then match its label vector before
+        // conversion preflight or a candidate solver fork. This partitions the
+        // declaration inventory using source evidence alone: once any callable
+        // matches, incompatible declarations have no part in later diagnostics
+        // or ranking.
+        //
         let shapes = callee
             .candidates()
             .iter()
             .map(|candidate| self.overload_candidate_shape(inference_root, *candidate))
             .collect::<Vec<_>>();
+        let mut matched_shapes = Vec::new();
+        let mut argument_mismatches = Vec::new();
+        let mut structural_rejections = Vec::new();
+        let mut poisoned = false;
+        for shape in shapes {
+            match shape {
+                CandidateShape::Ordinary { .. } | CandidateShape::Generic { .. } => {
+                    match Self::match_callable_candidate_arguments(
+                        shape,
+                        arguments.written(),
+                        call_site.argument_notation(),
+                    ) {
+                        Ok(matched) => matched_shapes.push(matched),
+                        Err(mismatch) => argument_mismatches.push(mismatch),
+                    }
+                }
+                CandidateShape::NonCallable { declaration } => {
+                    structural_rejections.push(CandidateRejection {
+                        declaration,
+                        reason: CandidateRejectionReason::NonCallable,
+                    });
+                }
+                CandidateShape::Poisoned { .. } => poisoned = true,
+            }
+        }
+        if poisoned {
+            self.recover_deferred_argument_questions(inference_root, arguments.expressions());
+            return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
+        }
+        if matched_shapes.is_empty() && !argument_mismatches.is_empty() {
+            self.diagnose_candidate_argument_mismatches(
+                inference_root,
+                span,
+                &callee,
+                arguments.expressions().len(),
+                &argument_mismatches,
+            );
+            self.recover_deferred_argument_questions(inference_root, arguments.expressions());
+            return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
+        }
+        if matched_shapes.is_empty() {
+            self.diagnose_no_applicable_overload(
+                inference_root,
+                span,
+                &callee,
+                expected_result,
+                &structural_rejections,
+            );
+            self.recover_deferred_argument_questions(inference_root, arguments.expressions());
+            return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
+        }
+        let matched_candidate_count = matched_shapes.len();
+
+        // Conversion applicability varies with each matched candidate's ground
+        // endpoint types, but its visible provider inventory depends only on
+        // this call's lexical scope and the compiler-known prelude constructor.
+        // Demand that shared inventory before any candidate forks so each child
+        // observes the same root revision.
+        //
         if let Some(roles) = self.compiler_prelude_roles {
             let conversion_constructor = roles.implicit_conversion().constructor();
             self.demand_structural_conformance_facts(
@@ -871,14 +1087,14 @@ impl<'syntax> SemanticChecker<'syntax> {
             inference_root,
             call_span: span,
             explicit_generic_arguments: explicit_generic_arguments.as_ref(),
-            arguments: &arguments,
+            arguments: arguments.expressions(),
             expected_result,
             visibility,
             available_requirements: &available_requirements,
         };
-        let dispositions = shapes
+        let dispositions = matched_shapes
             .into_iter()
-            .map(|shape| self.prepare_overload_candidate(shape, candidate_context))
+            .map(|matched| self.prepare_overload_candidate(matched, candidate_context))
             .collect::<Vec<_>>();
 
         let mut viable = Vec::new();
@@ -897,12 +1113,12 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
 
         if poisoned {
-            self.recover_deferred_argument_questions(inference_root, &arguments);
+            self.recover_deferred_argument_questions(inference_root, arguments.expressions());
             return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
         }
         if has_indeterminate {
             self.diagnose_indeterminate_overload(inference_root, &callee);
-            self.recover_deferred_argument_questions(inference_root, &arguments);
+            self.recover_deferred_argument_questions(inference_root, arguments.expressions());
             return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
         }
 
@@ -917,7 +1133,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                 }] = rejected.as_slice()
                 {
                     self.diagnose_ambiguous_candidate_conversion(inference_root, reason);
-                    self.recover_deferred_argument_questions(inference_root, &arguments);
+                    self.recover_deferred_argument_questions(
+                        inference_root,
+                        arguments.expressions(),
+                    );
                     return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
                 }
                 if let [CandidateRejection {
@@ -932,7 +1151,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                         rejection.destination,
                         &rejection.path,
                     );
-                    self.recover_deferred_argument_questions(inference_root, &arguments);
+                    self.recover_deferred_argument_questions(
+                        inference_root,
+                        arguments.expressions(),
+                    );
                     return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
                 }
                 if let [CandidateRejection {
@@ -945,10 +1167,13 @@ impl<'syntax> SemanticChecker<'syntax> {
                         rejection.span,
                         rejection.provider,
                     );
-                    self.recover_deferred_argument_questions(inference_root, &arguments);
+                    self.recover_deferred_argument_questions(
+                        inference_root,
+                        arguments.expressions(),
+                    );
                     return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
                 }
-                if callee.candidates().len() == 1 {
+                if matched_candidate_count == 1 {
                     if let (
                         [CandidateRejection {
                             reason: CandidateRejectionReason::GenericSpecialization { error, .. },
@@ -963,7 +1188,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                             explicit,
                             error,
                         );
-                        self.recover_deferred_argument_questions(inference_root, &arguments);
+                        self.recover_deferred_argument_questions(
+                            inference_root,
+                            arguments.expressions(),
+                        );
                         return HIRExpression::Error(HIRErrorExpression::new(
                             span,
                             self.types.error(),
@@ -980,9 +1208,12 @@ impl<'syntax> SemanticChecker<'syntax> {
                         span,
                         &callee,
                         parameters,
-                        &arguments,
+                        arguments.expressions(),
                     );
-                    self.recover_deferred_argument_questions(inference_root, &arguments);
+                    self.recover_deferred_argument_questions(
+                        inference_root,
+                        arguments.expressions(),
+                    );
                     return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
                 }
                 self.diagnose_no_applicable_overload(
@@ -992,7 +1223,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     expected_result,
                     &rejected,
                 );
-                self.recover_deferred_argument_questions(inference_root, &arguments);
+                self.recover_deferred_argument_questions(inference_root, arguments.expressions());
                 return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
             }
             _ => {
@@ -1002,7 +1233,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .collect::<Vec<_>>();
                 let Some(selected_index) = universal_dominator_index(&evidence) else {
                     self.diagnose_ambiguous_overload(inference_root, span, &callee, &viable);
-                    self.recover_deferred_argument_questions(inference_root, &arguments);
+                    self.recover_deferred_argument_questions(
+                        inference_root,
+                        arguments.expressions(),
+                    );
                     return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
                 };
                 viable.swap_remove(selected_index)
@@ -1014,11 +1248,13 @@ impl<'syntax> SemanticChecker<'syntax> {
             span,
             callee,
             call_site,
-            arguments,
+            arguments.into_expressions(),
             *selected,
         )
     }
 
+    /// Demands immutable declaration facts before any speculative work begins.
+    ///
     fn overload_candidate_shape(
         &mut self,
         inference_root: &ActiveInferenceRoot,
@@ -1076,11 +1312,68 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
     }
 
+    /// Matches one callable shape without opening candidate-local state.
+    ///
+    /// The generic alternative deliberately contributes its template callable
+    /// signature. Specialization may replace parameter types, but it must
+    /// preserve the canonical parameter count, labels, and ordinal mapping
+    /// established here.
+    ///
+    fn match_callable_candidate_arguments(
+        shape: CandidateShape,
+        written_arguments: &ValidatedWrittenArguments,
+        notation: ArgumentNotation,
+    ) -> Result<MatchedCandidateShape, CandidateArgumentMismatch> {
+        let (declaration, signature) = match &shape {
+            CandidateShape::Ordinary {
+                declaration,
+                signature,
+            } => (*declaration, signature),
+            CandidateShape::Generic {
+                declaration,
+                callable_signature,
+                ..
+            } => (*declaration, callable_signature),
+            CandidateShape::NonCallable { .. } | CandidateShape::Poisoned { .. } => {
+                unreachable!("argument preflight receives only callable candidate shapes")
+            }
+        };
+        let parameters = signature
+            .parameters()
+            .iter()
+            .enumerate()
+            .map(|(ordinal, parameter)| {
+                MatchableParameter::new(ordinal, parameter, ParameterProvision::Required)
+            })
+            .collect::<Vec<_>>();
+        match match_arguments(&parameters, written_arguments, notation) {
+            Ok(argument_match) => Ok(MatchedCandidateShape {
+                shape,
+                argument_match,
+            }),
+            Err(failure) => Err(CandidateArgumentMismatch {
+                declaration,
+                parameter_count: signature.parameters().len(),
+                failure: Box::new(failure),
+            }),
+        }
+    }
+
+    /// Prepares one label-compatible candidate inside an isolated solver world.
+    ///
+    /// The supplied mapping is the only authority for argument-to-parameter
+    /// correspondence. Generic inference, ground coercion planning, ranking
+    /// sites, and eventual HIR materialization all consume that same mapping.
+    ///
     fn prepare_overload_candidate(
         &mut self,
-        shape: CandidateShape,
+        matched: MatchedCandidateShape,
         context: CandidateCallContext<'_>,
     ) -> CandidateDisposition {
+        let MatchedCandidateShape {
+            shape,
+            argument_match,
+        } = matched;
         let CandidateCallContext {
             inference_root,
             call_span,
@@ -1091,10 +1384,20 @@ impl<'syntax> SemanticChecker<'syntax> {
             available_requirements,
         } = context;
         let declaration = shape.declaration();
-        // Every declaration receives a world, including candidates that the
-        // selector can classify structurally. This makes rejection uniformly
-        // inert and subjects structural and argument-based classifications to
-        // the same candidate-local scope lifecycle.
+        assert!(
+            argument_match.omitted_parameter_ordinals().is_empty(),
+            "the implemented deferred-call subset has no defaulted parameters",
+        );
+        assert_eq!(
+            argument_match.parameter_ordinals().len(),
+            arguments.len(),
+            "candidate preflight maps every source argument exactly once",
+        );
+
+        // Argument matching occurred before this candidate owns solver state.
+        // All remaining inference, conversion, and conformance failures stay in
+        // this child world until selection commits exactly one transaction.
+        //
         let candidate = self
             .solver
             .fork_candidate_world(&self.types, inference_root)
@@ -1244,22 +1547,12 @@ impl<'syntax> SemanticChecker<'syntax> {
                     } else {
                         None
                     };
-                    let expected_arity = callable_signature.parameters().len();
-                    if arguments.len() != expected_arity {
-                        self.close_unselected_candidate(candidate);
-                        return CandidateDisposition::Refuted(Box::new(CandidateRejection {
-                            declaration,
-                            reason: CandidateRejectionReason::WrongArity {
-                                expected: expected_arity,
-                                provided: arguments.len(),
-                            },
-                        }));
-                    }
                     let inference_context = InferredGenericCandidateContext {
                         declaration,
                         generic_signature: &generic_signature,
                         callable_signature: &callable_signature,
                         arguments,
+                        argument_match: &argument_match,
                         expected_result,
                         prepared_written_prefix: prepared_written_prefix.as_ref(),
                         written_arguments: explicit_generic_arguments
@@ -1322,41 +1615,31 @@ impl<'syntax> SemanticChecker<'syntax> {
                     }
                 }
             }
-            CandidateShape::NonCallable { .. } => {
-                self.close_unselected_candidate(candidate);
-                return CandidateDisposition::Refuted(Box::new(CandidateRejection {
-                    declaration,
-                    reason: CandidateRejectionReason::NonCallable,
-                }));
-            }
-            CandidateShape::Poisoned { .. } => {
-                self.close_unselected_candidate(candidate);
-                return CandidateDisposition::Poisoned;
+            CandidateShape::NonCallable { .. } | CandidateShape::Poisoned { .. } => {
+                unreachable!("only matched callable shapes may enter candidate preparation")
             }
         };
-        if arguments.len() != signature.parameters().len() {
-            self.close_unselected_ground_candidate(candidate);
-            return CandidateDisposition::Refuted(Box::new(CandidateRejection {
-                declaration,
-                reason: CandidateRejectionReason::WrongArity {
-                    expected: signature.parameters().len(),
-                    provided: arguments.len(),
-                },
-            }));
-        }
+        assert_eq!(
+            signature.parameters().len(),
+            argument_match.parameter_ordinals().len(),
+            "specialization preserves the all-required parameter shape matched in preflight",
+        );
+        assert!(
+            argument_match
+                .parameter_ordinals()
+                .iter()
+                .all(|ordinal| *ordinal < signature.parameters().len()),
+            "preflight parameter ordinals remain valid after specialization",
+        );
         let mut plans = Vec::with_capacity(arguments.len());
         let mut criteria =
             Vec::with_capacity(arguments.len() + usize::from(expected_result.is_some()));
-        for (ordinal, (argument, parameter_type)) in arguments
+        for (argument_ordinal, (argument, parameter_ordinal)) in arguments
             .iter()
-            .zip(
-                signature
-                    .parameters()
-                    .iter()
-                    .map(CallableParameterSignature::checked_type),
-            )
+            .zip(argument_match.parameter_ordinals())
             .enumerate()
         {
+            let parameter_type = signature.parameters()[*parameter_ordinal].checked_type();
             let preparation = self
                 .prepare_candidate_coercion(
                     inference_root,
@@ -1369,7 +1652,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             match preparation {
                 CoercionPreparation::Ready(plan) => {
                     criteria.push(ConversionCriterion::new(
-                        ConversionSite::Argument(ordinal),
+                        ConversionSite::Argument(argument_ordinal),
                         ConversionQuality::from_prepared_coercion(&plan),
                     ));
                     plans.push(plan);
@@ -1383,7 +1666,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                         declaration,
                         reason: CandidateRejectionReason::AmbiguousUserConversion(Box::new(
                             AmbiguousUserConversionRejection {
-                                site: ConversionSite::Argument(ordinal),
+                                site: ConversionSite::Argument(argument_ordinal),
                                 span: argument.span(),
                                 source,
                                 destination: parameter_type,
@@ -1401,7 +1684,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                         declaration,
                         reason: CandidateRejectionReason::MissingDirectUserConversion(Box::new(
                             MissingDirectUserConversionRejection {
-                                site: ConversionSite::Argument(ordinal),
+                                site: ConversionSite::Argument(argument_ordinal),
                                 span: argument.span(),
                                 source,
                                 destination: parameter_type,
@@ -1419,7 +1702,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                         declaration,
                         reason: CandidateRejectionReason::RecursiveUserConversion(Box::new(
                             RecursiveUserConversionRejection {
-                                site: ConversionSite::Argument(ordinal),
+                                site: ConversionSite::Argument(argument_ordinal),
                                 span: argument.span(),
                                 source,
                                 destination: parameter_type,
@@ -1433,7 +1716,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     return CandidateDisposition::Refuted(Box::new(CandidateRejection {
                         declaration,
                         reason: CandidateRejectionReason::Argument {
-                            ordinal,
+                            ordinal: argument_ordinal,
                             expected: parameter_type,
                             source: self.overload_argument_description(argument),
                         },
@@ -1545,6 +1828,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     source_declaration: declaration,
                     callee,
                     signature,
+                    argument_match,
                     argument_plans: plans.into_boxed_slice(),
                     result_plan,
                     evidence: CandidateEvidence::new(criteria.into_boxed_slice()),
@@ -1682,6 +1966,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             generic_signature,
             callable_signature,
             arguments,
+            argument_match,
             expected_result,
             prepared_written_prefix,
             written_arguments,
@@ -1865,48 +2150,50 @@ impl<'syntax> SemanticChecker<'syntax> {
             return_type,
         };
 
-        if arguments.len() == pattern.parameter_types.len() {
-            for (argument, parameter_type) in arguments.iter().zip(&pattern.parameter_types) {
-                if !parameter_type.flexible {
-                    continue;
+        for (argument, parameter_ordinal) in
+            arguments.iter().zip(argument_match.parameter_ordinals())
+        {
+            let parameter_type = &pattern.parameter_types[*parameter_ordinal];
+            if !parameter_type.flexible {
+                continue;
+            }
+            let Some(argument_type) = argument.value_source_type() else {
+                // A deferred literal has no source type to invent. Another
+                // site may still solve the telescope before the ground pass
+                // contextually materializes it.
+                //
+                continue;
+            };
+            if argument.contains_error() || argument_type.contains_error() {
+                self.close_unselected_candidate(candidate);
+                return InferredGenericPreparation::Poisoned;
+            }
+            let source = candidate
+                .import_type_value(&self.types, argument_type)
+                .expect("a checked argument type belongs to this semantic program");
+            match candidate
+                .enforce_type_convertibility(
+                    &self.types,
+                    source,
+                    parameter_type.term,
+                    InferenceOrigin::candidate(Some(argument.span())),
+                )
+                .expect("candidate argument constraints preserve solver ownership")
+            {
+                CandidateConstraintOutcome::Accepted => {}
+                CandidateConstraintOutcome::Refuted => {
+                    self.close_unselected_candidate(candidate);
+                    return InferredGenericPreparation::Refuted(
+                        CandidateRejectionReason::ContradictoryRequirements,
+                    );
                 }
-                let Some(argument_type) = argument.value_source_type() else {
-                    // A deferred literal has no source type to invent. Another
-                    // site may still solve the telescope before the ground pass
-                    // contextually materializes it.
-                    continue;
-                };
-                if argument.contains_error() || argument_type.contains_error() {
+                CandidateConstraintOutcome::Indeterminate => {
+                    self.close_unselected_candidate(candidate);
+                    return InferredGenericPreparation::Indeterminate;
+                }
+                CandidateConstraintOutcome::Poisoned => {
                     self.close_unselected_candidate(candidate);
                     return InferredGenericPreparation::Poisoned;
-                }
-                let source = candidate
-                    .import_type_value(&self.types, argument_type)
-                    .expect("a checked argument type belongs to this semantic program");
-                match candidate
-                    .enforce_type_convertibility(
-                        &self.types,
-                        source,
-                        parameter_type.term,
-                        InferenceOrigin::candidate(Some(argument.span())),
-                    )
-                    .expect("candidate argument constraints preserve solver ownership")
-                {
-                    CandidateConstraintOutcome::Accepted => {}
-                    CandidateConstraintOutcome::Refuted => {
-                        self.close_unselected_candidate(candidate);
-                        return InferredGenericPreparation::Refuted(
-                            CandidateRejectionReason::ContradictoryRequirements,
-                        );
-                    }
-                    CandidateConstraintOutcome::Indeterminate => {
-                        self.close_unselected_candidate(candidate);
-                        return InferredGenericPreparation::Indeterminate;
-                    }
-                    CandidateConstraintOutcome::Poisoned => {
-                        self.close_unselected_candidate(candidate);
-                        return InferredGenericPreparation::Poisoned;
-                    }
                 }
             }
         }
@@ -2014,22 +2301,31 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// Closes a candidate scope whose policy outcome is already known.
     ///
     /// The resulting transaction or solver classification is deliberately
-    /// discarded: structural arity, unsupported surface, or argument evidence
-    /// has already made this candidate non-selectable. Closing still exercises
-    /// the same scope-lifecycle checks as a viable candidate, while leaving the
-    /// parent root untouched.
+    /// discarded: generic specialization or another candidate-local policy
+    /// result has already made this declaration non-selectable. Closing still
+    /// exercises the same scope-lifecycle checks as a viable candidate, while
+    /// leaving the parent root untouched.
+    ///
     fn close_unselected_candidate(&self, candidate: CandidateInferenceWorld) {
         let _ = candidate
             .finish(&self.types)
             .expect("an unselected candidate scope closes without parent mutation");
     }
 
+    /// Closes an already-ground candidate without publishing its transaction.
+    ///
     fn close_unselected_ground_candidate(&self, candidate: GroundCandidateInferenceWorld) {
         let _ = candidate
             .finish(&self.types)
             .expect("an unselected ground candidate closes without parent mutation");
     }
 
+    /// Commits one selected world and materializes parameter-ordered HIR.
+    ///
+    /// Coercions are applied in written evaluation order before expressions are
+    /// deposited at their matched canonical parameter ordinals. Labels remain
+    /// source-level viability evidence and do not enter the HIR call payload.
+    ///
     fn materialize_selected_candidate(
         &mut self,
         inference_root: &ActiveInferenceRoot,
@@ -2105,13 +2401,28 @@ impl<'syntax> SemanticChecker<'syntax> {
                 (declaration, evidence_arguments)
             }
         };
-        let arguments = arguments
+        let mut positional_arguments = (0..selected.signature.parameters().len())
+            .map(|_| None)
+            .collect::<Vec<Option<HIRExpression>>>();
+        for ((argument, plan), parameter_ordinal) in arguments
             .into_vec()
             .into_iter()
             .zip(selected.argument_plans.into_vec())
-            .map(|(argument, plan)| {
-                let draft = self.apply_prepared_coercion(inference_root, argument, plan);
-                draft.into_subexpression(self, inference_root)
+            .zip(selected.argument_match.parameter_ordinals())
+        {
+            let draft = self.apply_prepared_coercion(inference_root, argument, plan);
+            let checked = draft.into_subexpression(self, inference_root);
+            assert!(
+                positional_arguments[*parameter_ordinal]
+                    .replace(checked)
+                    .is_none(),
+                "candidate matching assigns each parameter ordinal at most once",
+            );
+        }
+        let arguments = positional_arguments
+            .into_iter()
+            .map(|argument| {
+                argument.expect("an all-required successful match supplies every parameter")
             })
             .collect();
 
@@ -2638,11 +2949,182 @@ impl<'syntax> SemanticChecker<'syntax> {
             .unwrap_or_else(|| "<unknown interface>".to_owned())
     }
 
+    /// Diagnoses the pure matching phase after every callable candidate failed.
+    ///
+    /// A singleton retains the focused direct-call contract. Multiple failures
+    /// collapse into one call-wide overload diagnostic whose declaration labels
+    /// explain the independently rejected candidate vectors in inventory order.
+    /// No candidate-local diagnostic has been emitted at this point.
+    ///
+    fn diagnose_candidate_argument_mismatches(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        call_span: Span,
+        callee: &DeferredOverloadSet,
+        provided_count: usize,
+        mismatches: &[CandidateArgumentMismatch],
+    ) {
+        if let [mismatch] = mismatches {
+            match mismatch.failure.as_ref() {
+                ArgumentMatchFailure::TooFewArguments { .. }
+                | ArgumentMatchFailure::TooManyArguments { .. } => {
+                    self.diagnose_unique_deferred_argument_count(
+                        inference_root,
+                        call_span,
+                        callee,
+                        provided_count,
+                        mismatch,
+                    );
+                }
+                ArgumentMatchFailure::MissingLabel { .. }
+                | ArgumentMatchFailure::UnexpectedLabel { .. }
+                | ArgumentMatchFailure::OutOfOrderLabel { .. } => {
+                    self.diagnose_unique_deferred_argument_label_mismatch(
+                        inference_root,
+                        mismatch.failure.as_ref(),
+                    );
+                }
+            }
+            return;
+        }
+
+        let mut diagnostic = Diagnostic::new(
+            Severity::Error,
+            format!("no overload of `{}` accepts these arguments", callee.name()),
+            Label::new(call_span, "call has no applicable declaration"),
+        );
+        for mismatch in mismatches {
+            if let Some(declaration_span) = self.declaration_name_span(mismatch.declaration) {
+                diagnostic = diagnostic.with_secondary_label(Label::new(
+                    declaration_span,
+                    Self::candidate_argument_mismatch_message(mismatch, provided_count),
+                ));
+            }
+        }
+        self.emit_inference_diagnostic(inference_root, diagnostic);
+    }
+
+    /// Restores the ordinary direct-call arity diagnostic for one candidate.
+    ///
+    fn diagnose_unique_deferred_argument_count(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        call_span: Span,
+        callee: &DeferredOverloadSet,
+        provided_count: usize,
+        mismatch: &CandidateArgumentMismatch,
+    ) {
+        let expected_count = mismatch.parameter_count;
+        let expected_noun = if expected_count == 1 {
+            "argument"
+        } else {
+            "arguments"
+        };
+        let provided_verb = if provided_count == 1 { "was" } else { "were" };
+        let mut diagnostic = Diagnostic::new(
+            Severity::Error,
+            format!(
+                "function `{}` expects {expected_count} {expected_noun}, but {provided_count} {provided_verb} provided",
+                callee.name(),
+            ),
+            Label::new(call_span, "call has the wrong number of arguments"),
+        );
+        if let Some(declaration_span) = self.declaration_name_span(mismatch.declaration) {
+            diagnostic = diagnostic
+                .with_secondary_label(Label::new(declaration_span, "function declared here"));
+        }
+        self.emit_inference_diagnostic(inference_root, diagnostic);
+    }
+
+    /// Explains one candidate's first greedy matching failure.
+    ///
+    fn candidate_argument_mismatch_message(
+        mismatch: &CandidateArgumentMismatch,
+        provided_count: usize,
+    ) -> String {
+        match mismatch.failure.as_ref() {
+            ArgumentMatchFailure::TooFewArguments { .. }
+            | ArgumentMatchFailure::TooManyArguments { .. } => {
+                let expected_noun = if mismatch.parameter_count == 1 {
+                    "argument"
+                } else {
+                    "arguments"
+                };
+                let provided_verb = if provided_count == 1 { "was" } else { "were" };
+                format!(
+                    "candidate expects {} {expected_noun}, but {provided_count} {provided_verb} provided",
+                    mismatch.parameter_count,
+                )
+            }
+            ArgumentMatchFailure::MissingLabel {
+                argument_ordinal,
+                expected_label,
+                ..
+            } => format!(
+                "candidate argument {} requires label `{expected_label}`, but none was written",
+                argument_ordinal + 1,
+            ),
+            ArgumentMatchFailure::UnexpectedLabel {
+                argument_ordinal,
+                spelling,
+                context,
+                ..
+            } => match context {
+                UnexpectedLabelContext::PositionalParameter => format!(
+                    "candidate argument {} is positional, but label `{spelling}` was written",
+                    argument_ordinal + 1,
+                ),
+                UnexpectedLabelContext::RequiredLabel(expected) => format!(
+                    "candidate argument {} requires label `{expected}`, but `{spelling}` was written",
+                    argument_ordinal + 1,
+                ),
+                UnexpectedLabelContext::NoRemainingParameter => format!(
+                    "candidate has no remaining parameter for argument {} labeled `{spelling}`",
+                    argument_ordinal + 1,
+                ),
+            },
+            ArgumentMatchFailure::OutOfOrderLabel {
+                argument_ordinal,
+                spelling,
+                expected_label,
+                ..
+            } => expected_label.as_ref().map_or_else(
+                || {
+                    format!(
+                        "candidate argument {} uses label `{spelling}` after its parameter position",
+                        argument_ordinal + 1,
+                    )
+                },
+                |expected| {
+                    format!(
+                        "candidate argument {} uses label `{spelling}` before required label `{expected}`",
+                        argument_ordinal + 1,
+                    )
+                },
+            ),
+        }
+    }
+
+    /// Emits the focused diagnostic retained by a one-candidate deferred call.
+    ///
+    /// Candidate matching keeps diagnostics inert because an incompatible
+    /// declaration may simply lose an overload set. Once cardinality proves
+    /// that a named call had one label contract, its failure uses the same
+    /// source-focused categories as the unique nongeneric path.
+    ///
+    fn diagnose_unique_deferred_argument_label_mismatch(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        failure: &ArgumentMatchFailure,
+    ) {
+        let diagnostic = super::focused_argument_label_mismatch_diagnostic(failure);
+        self.emit_inference_diagnostic(inference_root, diagnostic);
+    }
+
+    /// Describes one rejected candidate without emitting speculative errors.
+    ///
     fn candidate_rejection_message(&self, reason: &CandidateRejectionReason) -> String {
         match reason {
-            CandidateRejectionReason::WrongArity { expected, provided } => {
-                format!("candidate expects {expected} arguments, but {provided} were provided")
-            }
             CandidateRejectionReason::Argument {
                 ordinal,
                 expected,
@@ -2731,8 +3213,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 error,
                 argument_span: Some(argument_span),
             } => Some((*argument_span, error.to_string())),
-            CandidateRejectionReason::WrongArity { .. }
-            | CandidateRejectionReason::Argument { .. }
+            CandidateRejectionReason::Argument { .. }
             | CandidateRejectionReason::Result { .. }
             | CandidateRejectionReason::AmbiguousUserConversion(_)
             | CandidateRejectionReason::MissingDirectUserConversion(_)

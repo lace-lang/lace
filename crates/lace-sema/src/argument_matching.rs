@@ -22,30 +22,37 @@ use lace_source::Span;
 
 use crate::CallableParameterSignature;
 
-/// The exact source evidence attached to one written external label.
+/// Owned source evidence attached to one written external label.
 ///
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct WrittenExternalLabel<'source> {
-    spelling: &'source str,
+/// Deferred calls outlive their borrowed syntax traversal, so the spelling is
+/// copied exactly once at the call boundary while its token span remains the
+/// authoritative diagnostic anchor.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct WrittenExternalLabel {
+    spelling: String,
     span: Span,
 }
 
-impl<'source> WrittenExternalLabel<'source> {
+impl WrittenExternalLabel {
     /// Captures the spelling and token span without interpreting the word.
     ///
-    pub(super) const fn new(spelling: &'source str, span: Span) -> Self {
-        Self { spelling, span }
+    pub(super) fn new(spelling: impl Into<String>, span: Span) -> Self {
+        Self {
+            spelling: spelling.into(),
+            span,
+        }
     }
 
     /// Returns the exact identifier-shaped spelling.
     ///
-    pub(super) const fn spelling(self) -> &'source str {
-        self.spelling
+    pub(super) fn spelling(&self) -> &str {
+        &self.spelling
     }
 
     /// Returns the span of the label token, excluding its colon.
     ///
-    pub(super) const fn span(self) -> Span {
+    pub(super) const fn span(&self) -> Span {
         self.span
     }
 }
@@ -55,19 +62,16 @@ impl<'source> WrittenExternalLabel<'source> {
 /// The whole span remains available for a missing-label diagnostic, where no
 /// label token exists. Present labels retain their narrower token spans.
 ///
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct WrittenArgument<'source> {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct WrittenArgument {
     span: Span,
-    external_label: Option<WrittenExternalLabel<'source>>,
+    external_label: Option<WrittenExternalLabel>,
 }
 
-impl<'source> WrittenArgument<'source> {
+impl WrittenArgument {
     /// Captures one argument before any candidate supplies a parameter type.
     ///
-    pub(super) const fn new(
-        span: Span,
-        external_label: Option<WrittenExternalLabel<'source>>,
-    ) -> Self {
+    pub(super) const fn new(span: Span, external_label: Option<WrittenExternalLabel>) -> Self {
         Self {
             span,
             external_label,
@@ -76,31 +80,31 @@ impl<'source> WrittenArgument<'source> {
 
     /// Returns the complete argument span.
     ///
-    pub(super) const fn span(self) -> Span {
+    pub(super) const fn span(&self) -> Span {
         self.span
     }
 
     /// Returns the written label evidence, when present.
     ///
-    pub(super) const fn external_label(self) -> Option<WrittenExternalLabel<'source>> {
-        self.external_label
+    pub(super) fn external_label(&self) -> Option<&WrittenExternalLabel> {
+        self.external_label.as_ref()
     }
 }
 
 /// A repeated written label rejected independently of any callable candidate.
 ///
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct DuplicateWrittenLabel<'source> {
-    spelling: &'source str,
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct DuplicateWrittenLabel {
+    spelling: String,
     first_span: Span,
     repeated_span: Span,
 }
 
-impl DuplicateWrittenLabel<'_> {
+impl DuplicateWrittenLabel {
     /// Returns the repeated spelling.
     ///
-    pub(super) const fn spelling(&self) -> &str {
-        self.spelling
+    pub(super) fn spelling(&self) -> &str {
+        &self.spelling
     }
 
     /// Returns the first occurrence's exact token span.
@@ -123,16 +127,16 @@ impl DuplicateWrittenLabel<'_> {
 /// without re-emitting a call-wide diagnostic.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct ValidatedWrittenArguments<'source> {
-    arguments: Box<[WrittenArgument<'source>]>,
+pub(super) struct ValidatedWrittenArguments {
+    arguments: Box<[WrittenArgument]>,
 }
 
-impl<'source> ValidatedWrittenArguments<'source> {
+impl ValidatedWrittenArguments {
     /// Validates source-order arguments and preserves their complete evidence.
     ///
     pub(super) fn try_new(
-        arguments: impl Into<Box<[WrittenArgument<'source>]>>,
-    ) -> Result<Self, DuplicateWrittenLabel<'source>> {
+        arguments: impl Into<Box<[WrittenArgument]>>,
+    ) -> Result<Self, DuplicateWrittenLabel> {
         let arguments = arguments.into();
         let mut first_label_spans = HashMap::new();
         for argument in &arguments {
@@ -141,7 +145,7 @@ impl<'source> ValidatedWrittenArguments<'source> {
             };
             if let Some(first_span) = first_label_spans.get(label.spelling()) {
                 return Err(DuplicateWrittenLabel {
-                    spelling: label.spelling(),
+                    spelling: label.spelling().to_owned(),
                     first_span: *first_span,
                     repeated_span: label.span(),
                 });
@@ -154,24 +158,8 @@ impl<'source> ValidatedWrittenArguments<'source> {
 
     /// Returns the validated source-order arguments.
     ///
-    pub(super) fn arguments(&self) -> &[WrittenArgument<'source>] {
+    pub(super) fn arguments(&self) -> &[WrittenArgument] {
         &self.arguments
-    }
-
-    /// Reports whether call syntax contains any explicit external label.
-    ///
-    pub(super) fn has_explicit_labels(&self) -> bool {
-        self.arguments
-            .iter()
-            .any(|argument| argument.external_label().is_some())
-    }
-
-    /// Returns the first written label in source order.
-    ///
-    pub(super) fn first_external_label(&self) -> Option<WrittenExternalLabel<'source>> {
-        self.arguments
-            .iter()
-            .find_map(|argument| argument.external_label())
     }
 }
 
@@ -272,6 +260,10 @@ impl ArgumentMatch {
 
 /// One candidate-specific reason that ordered arguments do not match.
 ///
+/// Label failures retain the written argument's source-order ordinal in
+/// addition to exact spans. Aggregate overload diagnostics can therefore name
+/// the same reader-visible position without rediscovering it from source text.
+///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum ArgumentMatchFailure {
     /// Too few arguments were written to satisfy all required parameters.
@@ -285,6 +277,7 @@ pub(super) enum ArgumentMatchFailure {
     /// An unlabeled argument occupies a parameter slot that requires a label.
     ///
     MissingLabel {
+        argument_ordinal: usize,
         argument_span: Span,
         parameter_ordinal: usize,
         expected_label: String,
@@ -292,6 +285,7 @@ pub(super) enum ArgumentMatchFailure {
     /// A written label is unknown or is blocked by a positional parameter.
     ///
     UnexpectedLabel {
+        argument_ordinal: usize,
         label_span: Span,
         spelling: String,
         context: UnexpectedLabelContext,
@@ -303,6 +297,7 @@ pub(super) enum ArgumentMatchFailure {
     /// exhausted the signature.
     ///
     OutOfOrderLabel {
+        argument_ordinal: usize,
         label_span: Span,
         spelling: String,
         expected_label: Option<String>,
@@ -334,7 +329,7 @@ pub(super) enum UnexpectedLabelContext {
 ///
 pub(super) fn match_arguments(
     parameters: &[MatchableParameter<'_>],
-    arguments: &ValidatedWrittenArguments<'_>,
+    arguments: &ValidatedWrittenArguments,
     notation: ArgumentNotation,
 ) -> Result<ArgumentMatch, ArgumentMatchFailure> {
     let mut parameter_cursor = 0;
@@ -345,7 +340,8 @@ pub(super) fn match_arguments(
         let Some(parameter) = parameters.get(parameter_cursor).copied() else {
             return Err(classify_argument_after_parameter_exhaustion(
                 parameters,
-                arguments.arguments()[argument_cursor],
+                &arguments.arguments()[argument_cursor],
+                argument_cursor,
                 notation,
             ));
         };
@@ -354,7 +350,7 @@ pub(super) fn match_arguments(
             continue;
         }
 
-        let argument = arguments.arguments()[argument_cursor];
+        let argument = &arguments.arguments()[argument_cursor];
         if labels_are_compatible(argument, parameter, notation) {
             parameter_ordinals.push(parameter.ordinal);
             parameter_cursor += 1;
@@ -367,7 +363,12 @@ pub(super) fn match_arguments(
             continue;
         }
 
-        return Err(classify_label_mismatch(parameters, argument, parameter));
+        return Err(classify_label_mismatch(
+            parameters,
+            argument,
+            argument_cursor,
+            parameter,
+        ));
     }
 
     for parameter in &parameters[parameter_cursor..] {
@@ -390,7 +391,7 @@ pub(super) fn match_arguments(
 }
 
 fn labels_are_compatible(
-    argument: WrittenArgument<'_>,
+    argument: &WrittenArgument,
     parameter: MatchableParameter<'_>,
     notation: ArgumentNotation,
 ) -> bool {
@@ -404,7 +405,8 @@ fn labels_are_compatible(
 
 fn classify_label_mismatch(
     parameters: &[MatchableParameter<'_>],
-    argument: WrittenArgument<'_>,
+    argument: &WrittenArgument,
+    argument_ordinal: usize,
     parameter: MatchableParameter<'_>,
 ) -> ArgumentMatchFailure {
     let Some(label) = argument.external_label() else {
@@ -412,6 +414,7 @@ fn classify_label_mismatch(
             .external_label()
             .expect("an unlabeled argument mismatches only a labeled required parameter");
         return ArgumentMatchFailure::MissingLabel {
+            argument_ordinal,
             argument_span: argument.span(),
             parameter_ordinal: parameter.ordinal,
             expected_label: expected_label.to_owned(),
@@ -427,6 +430,7 @@ fn classify_label_mismatch(
         });
         if names_another_labeled_parameter {
             return ArgumentMatchFailure::OutOfOrderLabel {
+                argument_ordinal,
                 label_span: label.span(),
                 spelling: label.spelling().to_owned(),
                 expected_label: Some(expected_label.to_owned()),
@@ -435,6 +439,7 @@ fn classify_label_mismatch(
     }
 
     ArgumentMatchFailure::UnexpectedLabel {
+        argument_ordinal,
         label_span: label.span(),
         spelling: label.spelling().to_owned(),
         context: expected_label.map_or(UnexpectedLabelContext::PositionalParameter, |label| {
@@ -452,7 +457,8 @@ fn classify_label_mismatch(
 ///
 fn classify_argument_after_parameter_exhaustion(
     parameters: &[MatchableParameter<'_>],
-    argument: WrittenArgument<'_>,
+    argument: &WrittenArgument,
+    argument_ordinal: usize,
     notation: ArgumentNotation,
 ) -> ArgumentMatchFailure {
     if notation == ArgumentNotation::ExplicitLabels {
@@ -463,12 +469,14 @@ fn classify_argument_after_parameter_exhaustion(
             });
             if names_earlier_writable_parameter {
                 return ArgumentMatchFailure::OutOfOrderLabel {
+                    argument_ordinal,
                     label_span: label.span(),
                     spelling: label.spelling().to_owned(),
                     expected_label: None,
                 };
             }
             return ArgumentMatchFailure::UnexpectedLabel {
+                argument_ordinal,
                 label_span: label.span(),
                 spelling: label.spelling().to_owned(),
                 context: UnexpectedLabelContext::NoRemainingParameter,
@@ -622,6 +630,7 @@ mod tests {
         assert_eq!(
             failure,
             ArgumentMatchFailure::UnexpectedLabel {
+                argument_ordinal: 0,
                 label_span: wrong_span,
                 spelling: "wrong".to_owned(),
                 context: UnexpectedLabelContext::RequiredLabel("from".to_owned()),
@@ -640,6 +649,7 @@ mod tests {
         assert_eq!(
             failure,
             ArgumentMatchFailure::UnexpectedLabel {
+                argument_ordinal: 0,
                 label_span: using_span,
                 spelling: "using".to_owned(),
                 context: UnexpectedLabelContext::NoRemainingParameter,
@@ -665,6 +675,7 @@ mod tests {
         assert_eq!(
             failure,
             ArgumentMatchFailure::UnexpectedLabel {
+                argument_ordinal: 0,
                 label_span: using_span,
                 spelling: "using".to_owned(),
                 context: UnexpectedLabelContext::NoRemainingParameter,
@@ -695,6 +706,7 @@ mod tests {
         assert_eq!(
             failure,
             ArgumentMatchFailure::OutOfOrderLabel {
+                argument_ordinal: 1,
                 label_span: from_span,
                 spelling: "from".to_owned(),
                 expected_label: None,
@@ -722,6 +734,7 @@ mod tests {
         assert_eq!(
             failure,
             ArgumentMatchFailure::UnexpectedLabel {
+                argument_ordinal: 0,
                 label_span: receiver_span,
                 spelling: "receiver".to_owned(),
                 context: UnexpectedLabelContext::RequiredLabel("value".to_owned()),
@@ -737,15 +750,13 @@ mod tests {
 
     /// Builds a labeled argument whose whole span equals its token span.
     ///
-    fn labeled_argument<'source>(spelling: &'source str, span: Span) -> WrittenArgument<'source> {
+    fn labeled_argument(spelling: &str, span: Span) -> WrittenArgument {
         WrittenArgument::new(span, Some(WrittenExternalLabel::new(spelling, span)))
     }
 
     /// Applies the candidate-independent validation expected by matching.
     ///
-    fn validated<'source, const N: usize>(
-        arguments: [WrittenArgument<'source>; N],
-    ) -> ValidatedWrittenArguments<'source> {
+    fn validated<const N: usize>(arguments: [WrittenArgument; N]) -> ValidatedWrittenArguments {
         ValidatedWrittenArguments::try_new(arguments.to_vec())
             .expect("focused matcher fixtures use unique written labels")
     }

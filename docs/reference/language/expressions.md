@@ -579,6 +579,18 @@ label-distinguished overloads can be selected by an ordinary direct call, but
 one exact label match is not "better" than another when both candidates are
 otherwise viable.
 
+Candidate matching is diagnostic-free while declarations remain speculative.
+If exactly one callable candidate exists and its argument vector does not
+match, Lace reports the focused missing-label, unexpected-label,
+out-of-order-label, or arity diagnostic described above. If multiple callable
+candidates exist and none matches, Lace emits exactly one call-site overload
+diagnostic with one candidate-specific mismatch explanation per declaration;
+candidate multiplicity does not duplicate one source defect. Once at least one
+candidate matches, mismatching declarations are discarded completely and do
+not contribute inference state, ranking evidence, or later diagnostics. The
+candidate-independent duplicate-written-label diagnostic remains the earlier
+exception to this aggregation rule.
+
 When lookup and contextual checking leave more than one viable function, Lace
 compares the candidates using the evidence visible at the call site. Candidate
 `A` is better than candidate `B` only when `A` is no worse by every applicable

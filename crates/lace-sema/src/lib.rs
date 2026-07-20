@@ -154,12 +154,12 @@ use lace_syntax::{
 /// This focused seam intentionally does not inject the standard Lace prelude;
 /// the production driver uses [`check_modules_with_prelude_and_scraps`]. It is
 /// retained for semantic tests and tools that need to isolate kernel behavior.
-/// The current semantic surface supports direct functions with exact external-
-/// label matching for unique nongeneric callees. Ordinary and generic overloads
-/// retain argument-directed selection, while labeled candidate selection
-/// remains an explicit capability boundary. Labeled structural function types
-/// work in compile-time positions alongside dependent generic signatures and
-/// bodies, explicit generic function calls, inference of
+/// The current semantic surface supports exact external-label matching for
+/// unique functions, ordinary overloads, and inferred or explicit generic
+/// applications. Operator notation supplies labeled parameters positionally
+/// without treating labels as ranking evidence. Labeled structural function
+/// types work in compile-time positions alongside dependent generic signatures
+/// and bodies, explicit generic function calls, inference of
 /// structurally evidenced generic type arguments, and unannotated transparent
 /// aliases whose initializer is a supported type expression. Generic bodies
 /// are checked once under rigid parameters and remain
@@ -2530,6 +2530,74 @@ struct ResolvedDirectCallee {
     source_span: Span,
     declaration: DeclRef,
     signature: CallableSignature,
+}
+
+/// Builds the focused diagnostic shared by every unique callable path.
+///
+/// Argument matching itself remains pure and diagnostic-free. This translation
+/// runs only after call selection proves that one candidate-specific label
+/// failure owns the source-level diagnostic.
+///
+fn focused_argument_label_mismatch_diagnostic(failure: &ArgumentMatchFailure) -> Diagnostic {
+    match failure {
+        ArgumentMatchFailure::MissingLabel {
+            argument_span,
+            expected_label,
+            ..
+        } => Diagnostic::new(
+            Severity::Error,
+            format!("missing argument label `{expected_label}`"),
+            Label::new(
+                *argument_span,
+                format!("this argument must be labeled `{expected_label}`"),
+            ),
+        ),
+        ArgumentMatchFailure::UnexpectedLabel {
+            label_span,
+            spelling,
+            context,
+            ..
+        } => Diagnostic::new(
+            Severity::Error,
+            format!("unexpected argument label `{spelling}`"),
+            Label::new(
+                *label_span,
+                match context {
+                    UnexpectedLabelContext::PositionalParameter => {
+                        "this parameter is positional".to_owned()
+                    }
+                    UnexpectedLabelContext::RequiredLabel(expected) => {
+                        format!("this argument must use label `{expected}`")
+                    }
+                    UnexpectedLabelContext::NoRemainingParameter => {
+                        "no remaining parameter accepts this label".to_owned()
+                    }
+                },
+            ),
+        ),
+        ArgumentMatchFailure::OutOfOrderLabel {
+            label_span,
+            spelling,
+            expected_label,
+            ..
+        } => Diagnostic::new(
+            Severity::Error,
+            "argument labels are out of declaration order",
+            Label::new(
+                *label_span,
+                expected_label.as_ref().map_or_else(
+                    || format!("label `{spelling}` appears after its parameter position"),
+                    |expected| {
+                        format!("label `{spelling}` appears before required label `{expected}`")
+                    },
+                ),
+            ),
+        ),
+        ArgumentMatchFailure::TooFewArguments { .. }
+        | ArgumentMatchFailure::TooManyArguments { .. } => {
+            unreachable!("arity mismatches retain their dedicated call diagnostic")
+        }
+    }
 }
 
 /// Result of interpreting one raw same-name bucket as an overload set.
@@ -7484,19 +7552,6 @@ impl<'syntax> SemanticChecker<'syntax> {
                             HIRErrorExpression::new(expression.span(), self.types.error()),
                         ));
                     };
-                    if written_arguments.has_explicit_labels()
-                        || self.callable_candidates_use_external_labels(inference_root, &candidates)
-                    {
-                        self.diagnose_unavailable_call_label_matching(
-                            inference_root,
-                            &written_arguments,
-                            callee_syntax.span(),
-                        );
-                        return PrecheckedExpression::Checked(HIRExpression::Error(
-                            HIRErrorExpression::new(expression.span(), self.types.error()),
-                        ));
-                    }
-
                     let arguments = expression
                         .arguments()
                         .iter()
@@ -7522,6 +7577,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                             callee,
                             None,
                             arguments,
+                            written_arguments.clone(),
                             ConformanceVisibilityContext::new(environment.body_scope),
                             environment.generic_requirements.to_vec(),
                         ),
@@ -7548,21 +7604,6 @@ impl<'syntax> SemanticChecker<'syntax> {
                         })
                         .is_some_and(|inner| matches!(inner.kind(), DeclContentKind::Function(_)));
                     if is_generic_function {
-                        if written_arguments.has_explicit_labels()
-                            || self.callable_candidates_use_external_labels(
-                                inference_root,
-                                std::slice::from_ref(&candidate),
-                            )
-                        {
-                            self.diagnose_unavailable_call_label_matching(
-                                inference_root,
-                                &written_arguments,
-                                callee_syntax.span(),
-                            );
-                            return PrecheckedExpression::Checked(HIRExpression::Error(
-                                HIRErrorExpression::new(expression.span(), self.types.error()),
-                            ));
-                        }
                         let arguments = expression
                             .arguments()
                             .iter()
@@ -7585,6 +7626,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                                 callee,
                                 None,
                                 arguments,
+                                written_arguments.clone(),
                                 ConformanceVisibilityContext::new(environment.body_scope),
                                 environment.generic_requirements.to_vec(),
                             ),
@@ -7734,7 +7776,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         &mut self,
         inference_root: &ActiveInferenceRoot,
         expression: &CallExpressionSyntax,
-        written_arguments: &ValidatedWrittenArguments<'_>,
+        written_arguments: &ValidatedWrittenArguments,
         resolved_callee: ResolvedDirectCallee,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
@@ -7821,56 +7863,12 @@ impl<'syntax> SemanticChecker<'syntax> {
         })))
     }
 
-    /// Reports whether one checked callable contract requires label matching.
-    ///
-    fn callable_signature_uses_external_labels(signature: &CallableSignature) -> bool {
-        signature
-            .parameters()
-            .iter()
-            .any(|parameter| parameter.external_label().is_some())
-    }
-
-    /// Reports whether any valid source candidate requires label matching.
-    ///
-    /// Generic candidates expose an outer declaration but store parameter
-    /// contracts on their inner callable fact. Reusing declaration-signature
-    /// queries keeps this capability guard aligned with redeclaration identity.
-    /// Poisoned signatures already own declaration diagnostics and therefore do
-    /// not add a call-site capability cascade.
-    ///
-    fn callable_candidates_use_external_labels(
-        &mut self,
-        inference_root: &ActiveInferenceRoot,
-        candidates: &[LookupCandidate],
-    ) -> bool {
-        candidates.iter().any(|candidate| {
-            let Some(indexed) = self
-                .indexed_functions
-                .iter()
-                .copied()
-                .find(|indexed| indexed.exposed_content == candidate.declaration().content())
-            else {
-                return false;
-            };
-            let declaration_signature = self.query_declaration_signature(inference_root, indexed);
-            if declaration_signature.contains_error() {
-                return false;
-            }
-            match declaration_signature {
-                DeclarationSignature::Ordinary(callable)
-                | DeclarationSignature::Generic { callable, .. } => {
-                    Self::callable_signature_uses_external_labels(&callable)
-                }
-            }
-        })
-    }
-
     /// Emits the one call-boundary diagnostic for a repeated written label.
     ///
     fn diagnose_duplicate_written_argument_label(
         &mut self,
         inference_root: &ActiveInferenceRoot,
-        duplicate: DuplicateWrittenLabel<'_>,
+        duplicate: DuplicateWrittenLabel,
     ) {
         self.emit_inference_diagnostic(
             inference_root,
@@ -7901,11 +7899,11 @@ impl<'syntax> SemanticChecker<'syntax> {
         signature: &CallableSignature,
         failure: ArgumentMatchFailure,
     ) {
-        let diagnostic = match failure {
+        match &failure {
             ArgumentMatchFailure::TooFewArguments {
                 first_missing_parameter_ordinal,
             } => {
-                debug_assert!(first_missing_parameter_ordinal < signature.parameters().len());
+                debug_assert!(*first_missing_parameter_ordinal < signature.parameters().len());
                 self.diagnose_wrong_argument_count(
                     inference_root,
                     expression,
@@ -7932,98 +7930,20 @@ impl<'syntax> SemanticChecker<'syntax> {
                 return;
             }
             ArgumentMatchFailure::MissingLabel {
-                argument_span,
                 parameter_ordinal,
                 expected_label,
+                ..
             } => {
                 debug_assert_eq!(
-                    signature.parameters()[parameter_ordinal].external_label(),
+                    signature.parameters()[*parameter_ordinal].external_label(),
                     Some(expected_label.as_str()),
                 );
-                Diagnostic::new(
-                    Severity::Error,
-                    format!("missing argument label `{expected_label}`"),
-                    Label::new(
-                        argument_span,
-                        format!("this argument must be labeled `{expected_label}`"),
-                    ),
-                )
             }
-            ArgumentMatchFailure::UnexpectedLabel {
-                label_span,
-                spelling,
-                context,
-            } => Diagnostic::new(
-                Severity::Error,
-                format!("unexpected argument label `{spelling}`"),
-                Label::new(
-                    label_span,
-                    match context {
-                        UnexpectedLabelContext::PositionalParameter => {
-                            "this parameter is positional".to_owned()
-                        }
-                        UnexpectedLabelContext::RequiredLabel(expected) => {
-                            format!("this argument must use label `{expected}`")
-                        }
-                        UnexpectedLabelContext::NoRemainingParameter => {
-                            "no remaining parameter accepts this label".to_owned()
-                        }
-                    },
-                ),
-            ),
-            ArgumentMatchFailure::OutOfOrderLabel {
-                label_span,
-                spelling,
-                expected_label,
-            } => Diagnostic::new(
-                Severity::Error,
-                "argument labels are out of declaration order",
-                Label::new(
-                    label_span,
-                    expected_label.map_or_else(
-                        || format!("label `{spelling}` appears after its parameter position"),
-                        |expected| {
-                            format!("label `{spelling}` appears before required label `{expected}`")
-                        },
-                    ),
-                ),
-            ),
-        };
+            ArgumentMatchFailure::UnexpectedLabel { .. }
+            | ArgumentMatchFailure::OutOfOrderLabel { .. } => {}
+        }
+        let diagnostic = focused_argument_label_mismatch_diagnostic(&failure);
         self.emit_inference_diagnostic(inference_root, diagnostic);
-    }
-
-    /// Emits the temporary capability diagnostic for a deferred labeled call.
-    ///
-    /// Written label evidence takes source ownership when available. An
-    /// unlabeled call to a labeled deferred candidate instead points at the
-    /// callee whose contract cannot yet participate in candidate selection.
-    ///
-    fn diagnose_unavailable_call_label_matching(
-        &mut self,
-        inference_root: &ActiveInferenceRoot,
-        written_arguments: &ValidatedWrittenArguments<'_>,
-        callee_span: Span,
-    ) {
-        let (span, message) = written_arguments.first_external_label().map_or(
-            (
-                callee_span,
-                "this callable contract uses external labels, but call matching is not available yet",
-            ),
-            |label| {
-                (
-                    label.span(),
-                    "the parser preserves this label, but call matching is not available yet",
-                )
-            },
-        );
-        self.emit_inference_diagnostic(
-            inference_root,
-            Diagnostic::new(
-                Severity::Error,
-                "external argument labels are not matched yet",
-                Label::new(span, message),
-            ),
-        );
     }
 
     /// Rejects a call whose callee name has already selected local storage.
@@ -8056,14 +7976,13 @@ impl<'syntax> SemanticChecker<'syntax> {
         )))
     }
 
-    /// Preserves one label-compatible explicit application for selection.
+    /// Preserves one explicit application for contextual candidate selection.
     ///
-    /// Calls requiring label matching stop at the shared capability boundary
-    /// before candidate-local work. Otherwise, translating source arguments
-    /// into compile-time terms does not depend on a candidate telescope, so it
-    /// happens once here. Telescope validation and specialization identity
-    /// remain deferred with the runtime call: candidate checking can discard
-    /// every non-winner without interning an environment.
+    /// Translating source generic arguments into compile-time terms does not
+    /// depend on a candidate telescope, so it happens once here. Runtime label
+    /// evidence and telescope validation remain deferred with the call:
+    /// candidate checking can reject every non-winner before interning an
+    /// environment.
     ///
     fn precheck_explicit_generic_call(
         &mut self,
@@ -8071,26 +7990,12 @@ impl<'syntax> SemanticChecker<'syntax> {
         call: &CallExpressionSyntax,
         application: &GenericApplicationExpressionSyntax,
         candidates: &[LookupCandidate],
-        written_arguments: &ValidatedWrittenArguments<'_>,
+        written_arguments: &ValidatedWrittenArguments,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
         let ExpressionSyntax::Identifier(base) = application.base().unparenthesized() else {
             unreachable!("explicit generic call preparation receives an identifier base")
         };
-        if written_arguments.has_explicit_labels()
-            || self.callable_candidates_use_external_labels(inference_root, candidates)
-        {
-            self.diagnose_unavailable_call_label_matching(
-                inference_root,
-                written_arguments,
-                base.span(),
-            );
-            return PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
-                call.span(),
-                self.types.error(),
-            )));
-        }
-
         let mut generic_arguments = Vec::with_capacity(application.arguments().len());
         let mut generic_argument_spans = Vec::with_capacity(application.arguments().len());
         let mut generic_argument_names = Vec::with_capacity(application.arguments().len());
@@ -8145,6 +8050,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             callee,
             Some(explicit_generic_arguments),
             arguments,
+            written_arguments.clone(),
             ConformanceVisibilityContext::new(environment.body_scope),
             environment.generic_requirements.to_vec(),
         ))))

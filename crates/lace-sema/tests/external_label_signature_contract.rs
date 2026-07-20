@@ -5,9 +5,9 @@
 //! a body binding. Semantic checking must preserve that distinction while it
 //! resolves types, compares overloads, specializes generic requirements, and
 //! selects interface implementations. These tests observe those decisions
-//! through checked-program facts and source-facing HIR. Unique direct calls
-//! consume the same canonical label identity; label-aware overload and generic
-//! candidate selection remains a separate capability boundary.
+//! through checked-program facts and source-facing HIR. Unique direct calls,
+//! ordinary overloads, and generic applications all consume the same canonical
+//! label identity before type-directed selection begins.
 //!
 
 use lace_diagnostics::Diagnostic;
