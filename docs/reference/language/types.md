@@ -624,9 +624,59 @@ Each parameter in a function type may include:
 Func (Int, Int) -> Int
 Func (from: String, to: String) -> Bool
 Func (a: inout Int, b: inout Int) -> Unit
+Func (in: Int32, true: Bool, and: Bool) -> Unit
 ```
 
-A function type with labeled parameters is distinct from one without: `Func (x: Int, y: Int) -> Int` and `Func (Int, Int) -> Int` are different types.
+Function types contain external labels but never internal parameter names. This
+makes the declaration-to-type correspondence intentionally asymmetric:
+
+```
+func add(left: Int32, right: Int32) -> Int32 { ... }
+// `add` has type `Func (Int32, Int32) -> Int32`
+
+func move(from source: Point, to destination: Point) { ... }
+// `move` has type `Func (from: Point, to: Point) -> Unit`
+```
+
+The one-name declaration form supplies an internal name and no label, so
+`left` and `right` disappear from `add`'s function type. The two-name form
+supplies an external label followed by an internal name, so `from` and `to`
+remain while `source` and `destination` disappear. Conversely, `x: Int` in a
+function type can only mean an externally labeled slot; there is no syntax for
+an internal name there.
+
+As in declarations and calls, a function-type label may be any
+[identifier-shaped
+word](./lexical-syntax.md#identifier-shaped-words-in-label-positions) except
+exactly `_`. Label position is recognized before a spelling's keyword,
+literal, word-operator, or semi-keyword meaning. Thus `in`, `true`, and `and`
+are labels in the example above. `_`, symbolic operators, and punctuation
+cannot be function-type labels.
+
+All present external labels in one function type must be unique. Unlabeled
+slots do not violate this rule, because absence of a label is not a shared
+label:
+
+```
+Func (to: Point, to: Point) -> Unit // error: duplicate external label `to`
+Func (Point, Point) -> Unit         // valid: two unlabeled slots
+```
+
+The ordered sequence of absent or present external labels is part of function
+type identity. A labeled slot is distinct from an unlabeled slot, and two
+differently labeled slots are distinct even when their parameter types are
+definitionally identical. For example, all three of these types are distinct:
+
+```
+Func (Int32) -> Unit
+Func (left: Int32) -> Unit
+Func (right: Int32) -> Unit
+```
+
+There is no implicit label erasure, insertion, or replacement that makes these
+types equivalent. Internal names, source spans, annotation spelling, and
+default expressions are absent from function types and therefore cannot affect
+their identity.
 
 ### Result Types
 

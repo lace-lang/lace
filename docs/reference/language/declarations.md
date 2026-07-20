@@ -44,8 +44,47 @@ expression after `->` in a return type clause.
 
 If a parameter is declared with a single name, it has no external label and is passed positionally at the call site.
 If a parameter is declared with two names, the first is the external label and the second is the internal name.
-The internal parameter names of one function must be unique, because they are
-introduced together in the same parameter scope.
+The one-name form is the unlabeled form; `_` is not label-suppression syntax.
+An external label may have the same spelling as its internal name:
+
+```
+func trace(value: Int32) { ... }          // no external label
+func send(to value: Int32) { ... }        // external `to`, internal `value`
+func measure(value value: Int32) { ... }  // external and internal both `value`
+```
+
+External labels occupy a label-only namespace. They introduce no binding in
+the function body. Any [identifier-shaped
+word](./lexical-syntax.md#identifier-shaped-words-in-label-positions) except
+exactly `_` may be an external label, including a contextual keyword such as
+`in`, a reserved literal word such as `true`, or a word-form operator such as
+`not`. A word in this position is classified as a label before its other
+language meaning:
+
+```
+func classify(in value: Int32, true flag: Bool, not predicate: Bool)
+{
+    inspect(value, flag, predicate)
+}
+
+classify(in: 1, true: true, not: false)
+```
+
+The internal names of one callable must be unique, because they are introduced
+together in the same parameter scope. Its external labels must also be unique,
+independently of the internal names. Any number of parameters may have no
+external label.
+
+```
+func combine(left value: Int32, right value: Int32) { ... }
+// error: both internal names are `value`
+
+func move(to first: Point, to second: Point) { ... }
+// error: both external labels are `to`
+
+func add(left: Int32, right: Int32) { ... }
+// valid: both parameter slots are unlabeled
+```
 
 #### Parameter Scope
 
@@ -177,8 +216,43 @@ surrounding context provides enough evidence to select one declaration.
 If the available context does not establish a unique best declaration, the use is ambiguous and the compiler reports an error at that use.
 
 Two functions with the same name and the same canonical callable signature in one declaration scope are instead an invalid redeclaration, which the compiler diagnoses at the later declaration.
-The canonical signature describes the callable interface rather than incidental source details such as parameter-internal names.
-It includes any result information that can distinguish overloads when a call is checked against an expected result type, so this rule does not preclude contextual result overloading.
+The canonical signature describes the callable interface rather than incidental
+source details. It contains the ordered external-label vector alongside the
+normalized local generic telescope, parameter types, result type, constraints,
+and any parameter modes or effects that are part of the function type. Each
+parameter slot is therefore either unlabeled or has one particular external
+label; labeled and unlabeled slots are distinct.
+
+The canonical signature excludes internal parameter names, source spans,
+equivalent annotation spellings, and default-value expressions. The presence
+or value of a default does not distinguish redeclarations. Function types
+likewise retain external labels but have no internal parameter names, and Lace
+does not implicitly erase or replace labels to make two signatures equivalent.
+Result information remains part of the signature when it can distinguish
+overloads under an expected result type, so this rule does not preclude
+contextual result overloading.
+
+Consequently overloads may differ only in their external-label vectors:
+
+```
+func choose(left value: Int32) -> Int32 { return value }
+func choose(right value: Int32) -> Int32 { return value }
+
+choose(left: 1)   // selects the first declaration
+choose(right: 1)  // selects the second declaration
+```
+
+Changing only an internal name does not create an overload:
+
+```
+func move(from source: Point) { ... }
+func move(from value: Point) { ... }
+// error: invalid redeclaration; both have external label `from`
+
+func inspect(value: Int32) { ... }
+func inspect(item: Int32) { ... }
+// error: invalid redeclaration; both parameter slots are unlabeled
+```
 
 Declarations that are not functions do not overload. Two aliases with the same
 name, an alias and a function with the same name, or any corresponding
@@ -194,6 +268,10 @@ declaration anchors each diagnostic.
 Any parameter of a function may be named `this`.
 A `this` parameter is not syntactically special---it may appear at any position in the parameter list and may have an external label, a type annotation, and a default value like any other parameter.
 Its significance is that it enables *dot-call syntax* at the call site.
+Receiver recognition uses the internal name, not the external label:
+`to this: T` declares a receiver parameter labeled `to`, while
+`this value: T` declares an ordinary parameter labeled `this` whose internal
+name is `value`.
 
 When the compiler encounters a call of the form `x.foo(...)`, it considers all functions named `foo` that have a `this` parameter, and checks whether the expression `x` can be matched to that parameter.
 If the `this` parameter has an external label, the dot-call syntax implicitly satisfies it---the caller does not spell out the label.
@@ -212,6 +290,29 @@ x.append(y)
 ```
 
 In the second form, `x` is matched to the `this` parameter, and the external label `to` is implicitly satisfied by the dot-call notation.
+
+Because internal names are absent from canonical callable identity, the
+spelling `this` does not distinguish overloads and exact interface-requirement
+matching ignores it. Two otherwise-identical declarations cannot overload
+merely because one calls an internal parameter `this`. Dot-call lookup
+separately restricts candidates to declarations whose internal parameter
+inventory contains `this`.
+
+Waiving the receiver's external label can make label-distinguished overloads
+indistinguishable in dot syntax:
+
+```
+func store(into this: Box, value: Int32) { ... }
+func store(on this: Box, value: Int32) { ... }
+
+store(into: box, 1) // selects the `into` overload
+store(on: box, 1)   // selects the `on` overload
+box.store(1)        // error: ambiguous; the receiver labels are implicit
+```
+
+The implicit label supplies no overload-ranking advantage. If the remaining
+arguments and context do not distinguish these candidates, neither declaration
+is preferred.
 
 This mechanism is the sole basis for "method-like" call syntax in Lace.
 There is no special `method` declaration form; any function with a `this` parameter can be called with dot syntax, and any function without one cannot.
@@ -264,6 +365,25 @@ The example's internal names and labels do not reverse the positional mapping:
 `item` is the first operand and `collection` is the second. A default value also
 does not change the declared arity, and operator syntax always supplies both
 operands rather than omitting one by default.
+
+External labels remain part of each operator function's canonical callable
+identity and must match exactly when the function satisfies an interface
+requirement. Operator syntax merely satisfies the two labels implicitly; label
+compatibility contributes no ranking evidence. Label-distinguished operator
+overloads are therefore valid declarations but are indistinguishable at an
+operator occurrence:
+
+```
+infix operator <+> : AdditionPrecedence
+
+infix func <+>(left lhs: Int32, right rhs: Int32) -> Int32 { ... }
+infix func <+>(first lhs: Int32, second rhs: Int32) -> Int32 { ... }
+
+a <+> b // error: ambiguous; operand positions waive both label vectors
+```
+
+Lace does not rank one candidate by its labels or invent a label preference for
+the left or right operand.
 
 Functions with one or three explicit parameters do not implement an infix
 declaration:
@@ -746,9 +866,50 @@ Once the direct tier selects an exact match, the fallback tier is not examined.
 Conversely, an inexact direct declaration does not hide an exact fallback declaration.
 Nested anonymous `implement` declarations are not direct named callable declarations for this purpose.
 
-Two callable signatures match exactly when their normalized local generic telescopes have the same arity, parameter types, and constraints modulo alpha-renaming, and their positional parameter and result types are definitionally identical.
-Parameter names do not participate in this comparison; an implicit `this` parameter is an ordinary positional parameter after elaboration.
-Implicit conversions, subtyping, conformance, default arguments, overload ranking, source order, and specialization preferences do not make signatures exact or select among matches.
+Two callable signatures match exactly when their normalized local generic
+telescopes have the same arity, parameter annotations, and constraints modulo
+alpha-renaming, their ordered parameter slots have identical external labels
+(including identical absence of a label), modes, and definitionally identical
+types, and their result types and effects are definitionally identical.
+Internal parameter names do not participate in this comparison and may differ;
+an implicit `this` parameter is an ordinary positional parameter after
+elaboration, and its internal spelling is not identity. Default presence and
+default expressions are likewise ignored. Implicit conversions, subtyping,
+conformance, overload ranking, source order, and specialization preferences
+cannot repair an external-label mismatch or select among matches.
+
+For example, changing the internal name `destination` to `target` still
+satisfies this requirement because the external label remains `to`:
+
+```
+interface Relocatable
+{
+    func relocate(to destination: Point, this)
+}
+
+implement Relocatable for Sprite
+{
+    func relocate(to target: Point, this: Sprite)
+    {
+        this.position = target
+    }
+}
+```
+
+Changing the external label does not satisfy it, even when the parameter types
+are identical and an ordinary call could otherwise use the function:
+
+```
+implement Relocatable for BadSprite
+{
+    func relocate(toward target: Point, this: BadSprite)
+    {
+        this.position = target
+    }
+}
+// error: requirement label `to` does not match declaration label `toward`
+```
+
 If neither tier contains a callable with the required name, the requirement is missing; if same-name callables exist but none is exact, their signatures are mismatched.
 
 For example, if a module-scope function already provides the right signature:

@@ -370,6 +370,14 @@ is retained by stable identity with its conversion and conformance evidence for
 later lowering; an operator-specific overload engine or a second selection by
 spelling would change the program's meaning and is not permitted.
 
+The left and right operand positions implicitly satisfy every external label
+on the corresponding operator-function parameters. Those labels remain part of
+the declarations' canonical callable identities and of exact interface
+requirement matching, but are neither viability tests nor ranking evidence at
+operator syntax. Consequently two operator-function overloads that differ only
+in labels are equally viable and ambiguous at an operator occurrence; Lace
+does not choose one by label spelling, declaration order, or operand side.
+
 Consequently, declared metadata with no applicable implementation produces an
 ordinary no-applicable-overload error, while two equally good implementations
 produce the ordinary ambiguity diagnostic.
@@ -421,6 +429,18 @@ add(1, 2)
 
 When a parameter has an external label, the corresponding argument at the call site *must* use that label.
 When a parameter has no external label, the argument is positional and must not use a label.
+The label is the identifier-shaped word immediately before `:`; it does not
+denote a value or expression. Label position is classified before ordinary
+keyword, literal, or word-operator meaning, so any [identifier-shaped
+word](./lexical-syntax.md#identifier-shaped-words-in-label-positions) other
+than exactly `_` is valid:
+
+```
+classify(in: 1, true: true, not: false)
+```
+
+Here `in`, `true`, and `not` are labels. The `_` spelling, punctuation, and
+symbolic operators cannot be call labels.
 
 There are two exceptions where labeled parameters do not require labels at the call site:
 
@@ -429,7 +449,39 @@ There are two exceptions where labeled parameters do not require labels at the c
 
 ### Argument Ordering
 
-Arguments must appear in the same order as the corresponding parameters on the callee.
+Before considering any callee candidate, a call rejects a label that is written
+more than once in its argument list. For each candidate, the remaining
+arguments are then matched to parameter slots by a greedy, monotonic
+declaration-order walk. Compare the next written argument with the earliest
+remaining parameter. If they are label-compatible, match them; a compatible
+parameter is never skipped. If they are incompatible, skip that parameter only
+when it has a default value, then compare the same argument with the next
+parameter. An incompatible required parameter makes that candidate fail.
+Consequently:
+
+* A positional argument matches only an unlabeled parameter.
+* A labeled argument matches only a parameter with the identical external
+  label.
+* A parameter may be left unmatched only when it has a default value and is
+  incompatible with the next written argument, or when no written arguments
+  remain.
+* Every written argument must match exactly one parameter, and every remaining
+  parameter without a default value is missing.
+
+The correspondence preserves the order of both sequences. Labels identify
+slots but never reorder arguments. Equivalently, when no parameter is omitted,
+a call needs the same arity as the candidate and the exact same ordered pattern
+of absent or present labels.
+
+The greedy rule makes omission unambiguous even when adjacent parameters could
+accept the same argument:
+
+```
+func choose(first: Int32 = 0, second: Int32 = 0) { ... }
+
+choose(1) // matches `first`; it does not skip to `second`
+```
+
 Parameters with default values may be omitted, but the relative ordering of all non-omitted arguments must match the parameter order:
 
 ```
@@ -440,7 +492,47 @@ connect(to: "example.com", port: 8080)
 connect(to: "example.com", using: "http")
 ```
 
+Label diagnostics describe distinct contract failures:
+
+```
+func move(from source: Point, to destination: Point) { ... }
+func add(left: Int32, right: Int32) -> Int32 { ... }
+
+move(origin, to: destination)
+// error: missing label `from` on the first argument
+
+add(left: 1, 2)
+// error: unexpected label `left`; `add`'s first slot is positional
+
+move(from: origin, from: destination)
+// error: duplicate written label `from`
+
+move(to: destination, from: origin)
+// error: labels are out of declaration order
+
+move(from: origin)
+// error: missing argument for `to`, not a missing-label error
+```
+
+A *missing label* is an unlabeled argument occupying a labeled slot. An
+*unexpected label* is blocked by an incompatible required positional slot or
+names no slot reachable by skipping only incompatible defaulted parameters. A
+*duplicate label* is rejected at the call boundary,
+independently of overload candidates. An *out-of-order label* names a known
+slot but cannot participate in a monotonic match with the other written
+arguments. Failure to supply a required parameter remains a missing-argument
+diagnostic. Calls with more than one defect may require more than one
+diagnostic; these categories do not reinterpret an arity error as punctuation.
+
 ### Overload Resolution
+
+External-label compatibility is a binary candidate-viability condition. Lace
+checks it before candidate-local type inference, conversions, and conformance
+selection. An incompatible label vector eliminates a candidate; a compatible
+one contributes no quality or other evidence to overload ranking. Thus
+label-distinguished overloads can be selected by an ordinary direct call, but
+one exact label match is not "better" than another when both candidates are
+otherwise viable.
 
 When lookup and contextual checking leave more than one viable function, Lace
 compares the candidates using the evidence visible at the call site. Candidate
@@ -600,6 +692,10 @@ Order of evaluation is generally left-to-right within expressions, and the recei
 
 The receiver `x` is matched to the `this` parameter regardless of where `this` appears in the parameter list.
 The usual checks for external labels and parameter-passing mode keywords are waived for the receiver---no label or mode keyword is written for `x` at the call site.
+Receiver recognition is based on that internal name: an external label named
+`this` does not create a receiver, while a receiver may have any external
+label. The waived label and parameter-mode syntax are neither
+candidate-viability tests nor overload-ranking evidence.
 
 For the purpose of matching the remaining arguments (the `(...)` portion), the `this` parameter is treated as if it were defaulted: its position is skipped, and the remaining arguments are matched against the remaining parameters in order, following the normal rules for [argument labels](#argument-labels), [argument ordering](#argument-ordering), and [parameter-passing modes](#parameter-passing-modes).
 
@@ -614,6 +710,25 @@ let d = p.distance(to: q)
 
 In this example, `p` is matched to the `this` parameter (labeled `from`), and `q` is matched to the `other` parameter (labeled `to`).
 The `from` label is not written at the call site for `p`.
+
+The receiver occupies its declared parameter position; dot syntax does not
+move it to the first parameter. The receiver expression is still evaluated
+first as specified above, while the callee receives it in the declared slot.
+
+If overloads differ only in the receiver's external label, direct calls can
+distinguish them but dot calls cannot:
+
+```
+func store(into this: Box, value: Int32) { ... }
+func store(on this: Box, value: Int32) { ... }
+
+store(into: box, 1) // selects the first declaration
+store(on: box, 1)   // selects the second declaration
+box.store(1)        // error: ambiguous
+```
+
+Both receiver labels are implicitly satisfied in the last call, and neither
+candidate gains a ranking advantage from its label.
 
 Subscript Access Expressions
 ----------------------------

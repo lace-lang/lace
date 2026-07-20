@@ -80,6 +80,52 @@ keyword syntax rather than symbolic operator tokens: user declarations cannot
 define them, and symbolic operator lookup does not give them meaning. See
 [Operator Expressions](./expressions.md#operator-expressions).
 
+### Identifier-Shaped Words in Label Positions
+
+An *identifier-shaped word* is any spelling that has the lexical shape of an
+identifier, whether the spelling would ordinarily be interpreted as an
+identifier, contextual keyword, built-in literal token, word-form operator, or
+semi-keyword. Every identifier-shaped word except exactly `_` may be an
+external argument label. This includes contextual words such as `in`, all
+built-in literal words (`true`, `false`, and `null`), all word-form operators
+(`not`, `and`, and `or`), and future keywords.
+
+Label position is classified before the word's ordinary keyword, literal, or
+operator meaning in all three places that write an external label:
+
+* The first word of a two-name function parameter
+* The word before `:` in a call argument
+* The word before `:` in a function-type parameter
+
+For example, `in`, `true`, and `not` are labels in these contexts:
+
+```
+func classify(in value: Int32, true flag: Bool, not predicate: Bool) { ... }
+classify(in: 1, true: true, not: false)
+Func (in: Int32, true: Bool, not: Bool) -> Unit
+```
+
+They do not introduce ordinary bindings or denote their otherwise-special
+language constructs there. This contextual classification means that adding a
+keyword to a future version of Lace cannot invalidate an existing API label.
+It does not make these spellings available as internal parameter names or
+other user-defined names where their ordinary restrictions still apply. For
+example, the single-name parameter in `func invalid(true: Bool) { ... }` is an
+internal name rather than a label, so the built-in literal restriction makes
+that declaration invalid.
+
+The single underscore is neither a label nor label-suppression syntax. A
+function parameter with one internal name is the syntax for an unlabeled
+parameter. Symbolic operators and punctuation are not identifier-shaped words
+and cannot be labels. Thus all of the following label uses are invalid:
+
+```
+func hidden(_ value: Int32) { ... }       // `_` is not an external label
+hidden(_: 1)                              // `_` is not a call label
+Func (_: Int32) -> Unit                   // `_` is not a type parameter label
+func symbolic(+ value: Int32) { ... }     // `+` is not a word label
+```
+
 ### Semi-Keywords
 
 The identifiers `Func` and `Array` are *semi-keywords*: they trigger special parsing behavior when followed by specific tokens (a parenthesized parameter list for `Func`, or a square bracket for `Array`), but may otherwise appear as ordinary identifiers in contexts where the special syntax is not triggered.
