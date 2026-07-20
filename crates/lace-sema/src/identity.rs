@@ -128,6 +128,107 @@ impl SyntaxID {
     }
 }
 
+// ## Nominal Struct Identity
+//
+// A struct is nominal: its source spelling and field shape do not determine
+// equality. `StructID` therefore addresses the declaration itself. Fields use
+// the structural address `(struct, ordinal)` because field order is part of a
+// closed product declaration, while the synthetic memberwise constructor has
+// exactly one identity derived from its owning struct. Keeping all three
+// handles owner-qualified prevents similarly shaped declarations in different
+// semantic programs from aliasing one another.
+//
+
+/// Identifies one nominal struct declaration in a semantic-program revision.
+///
+/// The append-only index names the declaration rather than its spelling or
+/// shape. Consequently, two same-shaped structs intentionally have distinct
+/// identities even when they share a source name in different scopes.
+///
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct StructID {
+    program: SemanticProgramID,
+    index: usize,
+}
+
+impl StructID {
+    pub(crate) fn new(program: SemanticProgramID, index: usize) -> Self {
+        Self { program, index }
+    }
+
+    pub(crate) fn belongs_to(self, program: SemanticProgramID) -> bool {
+        self.program == program
+    }
+
+    /// Returns the table index used for directed debugging.
+    ///
+    pub fn index(self) -> usize {
+        self.index
+    }
+}
+
+/// Identifies one stored field by its owning struct and source-order ordinal.
+///
+/// Field names are lookup keys, not identities. The owner component permits
+/// unrelated structs to use the same field spelling without collision, and
+/// the ordinal preserves identity through later layout and specialization.
+///
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct FieldID {
+    owner: StructID,
+    ordinal: usize,
+}
+
+impl FieldID {
+    pub(crate) fn new(owner: StructID, ordinal: usize) -> Self {
+        Self { owner, ordinal }
+    }
+
+    pub(crate) fn belongs_to(self, program: SemanticProgramID) -> bool {
+        self.owner.belongs_to(program)
+    }
+
+    /// Returns the nominal struct that owns this field.
+    ///
+    pub fn owner(self) -> StructID {
+        self.owner
+    }
+
+    /// Returns the field's zero-based position in its owning declaration.
+    ///
+    pub fn ordinal(self) -> usize {
+        self.ordinal
+    }
+}
+
+/// Identifies the synthetic memberwise constructor owned by one struct.
+///
+/// A struct has exactly one such constructor identity. It is deliberately not
+/// a declaration or overload identity: later callable synthesis can expose the
+/// constructor without pretending that the programmer wrote an ordinary
+/// function declaration.
+///
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct StructConstructorID {
+    owner: StructID,
+}
+
+impl StructConstructorID {
+    pub(crate) fn new(owner: StructID) -> Self {
+        Self { owner }
+    }
+
+    pub(crate) fn belongs_to(self, program: SemanticProgramID) -> bool {
+        self.owner.belongs_to(program)
+    }
+
+    /// Returns the nominal struct that owns this constructor.
+    ///
+    pub fn owner(self) -> StructID {
+        self.owner
+    }
+}
+
 // ## Operator Metadata Identity
 //
 // Operator metadata belongs to provider closures rather than lexical scopes.

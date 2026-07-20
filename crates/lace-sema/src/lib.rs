@@ -33,6 +33,7 @@ mod query;
 mod semantic_database;
 mod solver;
 mod specialization;
+mod structs;
 mod types;
 mod while_checking;
 
@@ -60,17 +61,17 @@ pub use declarations::{
     ImplementationDeclContent, ImplementationKind, ImplementationMemberError, IndexedSyntax,
     IndexedSyntaxKind, KernelIntrinsicDeclContent, LookupCandidate, NameLookup, NamedDeclName,
     OverloadSet, ProtocolDeclContent, ReservedInterfaceThisBinding, Scope, SourceSyntaxOrigin,
-    SubstitutionEnvironment, SubstitutionEnvironmentError, SynthesizedDeclOrigin,
-    SynthesizedDeclRole,
+    StructDeclContent, SubstitutionEnvironment, SubstitutionEnvironmentError,
+    SynthesizedDeclOrigin, SynthesizedDeclRole,
 };
 pub use generic_constraints::{
     ConformanceEvidence, GenericConformanceRequirement, GenericConformanceRequirementRef,
 };
 pub use identity::{
-    ConformanceWitnessID, DeclBindingID, DeclContentID, FunctionTypeID, OperatorDeclarationID,
-    OperatorMetadataClosureID, OperatorMetadataProviderID, PrecedenceGroupID,
-    ProtocolConstructorID, ProtocolPropositionID, ScopeID, SemanticProgramID,
-    SubstitutionEnvironmentID, SyntaxID, TypeID,
+    ConformanceWitnessID, DeclBindingID, DeclContentID, FieldID, FunctionTypeID,
+    OperatorDeclarationID, OperatorMetadataClosureID, OperatorMetadataProviderID,
+    PrecedenceGroupID, ProtocolConstructorID, ProtocolPropositionID, ScopeID, SemanticProgramID,
+    StructConstructorID, StructID, SubstitutionEnvironmentID, SyntaxID, TypeID,
 };
 pub use kernel::{CheckedKernelIntrinsicSignature, KernelIntrinsic, KernelIntrinsicSignature};
 pub use locals::{
@@ -102,6 +103,11 @@ pub use semantic_database::{
     SemanticQueryCyclePolicy,
 };
 pub use specialization::{GenericSpecializationError, SpecializationArgument};
+pub use structs::{
+    StoredField, StoredFieldMutability, StructDefinition, StructFieldScrapDefinitionSource,
+    StructFieldScrapExpansion, StructFieldScrapReferenceSource, StructFieldSource, StructStore,
+    StructStoreError,
+};
 pub use types::{
     BuiltinType, CallableParameterSignature, ForeignTypeID, FunctionTypeData, TrueSubtypeRelation,
     TrueSubtypeWitness, TypeData, TypeIdentityWitness, TypeProjectionError, TypeStore,
@@ -143,16 +149,17 @@ use lace_syntax::{
     GenericApplicationExpressionSyntax, GenericParameterSyntax, IdentifierExpressionSyntax,
     IfStatementSyntax, ImplementationDeclarationSyntax, InfixOperatorSequenceExpressionSyntax,
     InterfaceDeclarationSyntax, InterfaceRequirementSyntax, ModuleSyntax, ParameterSyntax,
-    ParsedDeclarationScrapReference, ParsedStatementScrapReference, ReturnStatementSyntax,
-    ScrapReferenceStatementSyntax, ScrapReferenceSyntax, SimpleBindingPatternAtomSyntax,
-    SomeExpressionSyntax, StatementSequenceSyntax, StatementSyntax, WhereClauseSyntax,
-    WhereConstraintSyntax,
+    ParsedDeclarationScrapReference, ParsedStatementScrapReference, ParsedStructBodyScrapReference,
+    ReturnStatementSyntax, ScrapReferenceStatementSyntax, ScrapReferenceSyntax,
+    SimpleBindingPatternAtomSyntax, SomeExpressionSyntax, StatementSequenceSyntax, StatementSyntax,
+    StoredFieldDeclarationSyntax, StoredFieldIntroducerSyntax, StructBodyElementSyntax,
+    StructDeclarationSyntax, WhereClauseSyntax, WhereConstraintSyntax,
 };
 
 /// Checks one parsed module against the compiler kernel only.
 ///
 /// This focused seam intentionally does not inject the standard Lace prelude;
-/// the production driver uses [`check_modules_with_prelude_and_scraps`]. It is
+/// the production driver uses [`check_modules_with_prelude_and_scrap_input`]. It is
 /// retained for semantic tests and tools that need to isolate kernel behavior.
 /// The current semantic surface supports exact external-label matching for
 /// unique functions, ordinary overloads, and inferred or explicit generic
@@ -186,12 +193,13 @@ pub fn check_module(module: &ModuleSyntax) -> Result<CheckedProgram, SemanticErr
     check_modules_with_scraps(&[input], &[], &[])
 }
 
-/// Checks one parsed module and its already-parsed literate scrap bodies.
+/// Checks one parsed module and its declaration- and statement-position scraps.
 ///
 /// `module_code_block_index` and the code-block indexes inside the parsed scrap
 /// references are local to one source document. This mirrors the resolver's
-/// first-slice scope while keeping driver-owned input grouping out of semantic
-/// analysis.
+/// first-slice scope. Call [`check_module_with_scrap_input`] when the module may
+/// also contain struct-body references.
+///
 pub fn check_module_with_scraps(
     module_code_block_index: usize,
     module: &ModuleSyntax,
@@ -207,22 +215,61 @@ pub fn check_module_with_scraps(
     )
 }
 
+/// Checks one parsed module with all three literate grammar contexts.
+///
+/// `module_code_block_index` and every coordinate in `scraps` must be local to
+/// the same source document.
+///
+pub fn check_module_with_scrap_input(
+    module_code_block_index: usize,
+    module: &ModuleSyntax,
+    scraps: ParsedScrapSyntaxInput<'_>,
+) -> Result<CheckedProgram, SemanticError> {
+    check_modules_with_scrap_input(
+        &[ModuleSyntaxInput::new(module_code_block_index, module)],
+        scraps,
+    )
+}
+
 /// Checks parsed module chunks from one input-local semantic scope.
 ///
 /// Like [`check_module`], this is a kernel-only seam. Call
-/// [`check_modules_with_prelude_and_scraps`] for ordinary language compilation.
+/// [`check_modules_with_prelude_and_scrap_input`] for ordinary language compilation.
 ///
 /// Declarations are indexed across all supplied module chunks and declaration
-/// scrap definitions before any body is checked. Same-name functions form
-/// structured candidate sets; other same-name groups and canonical
-/// same-signature function redeclarations are diagnosed before bodies.
+/// scrap definitions before any body is checked. This compatibility seam does
+/// not accept struct-body scraps; use [`check_modules_with_scrap_input`] when
+/// those may occur. Same-name functions form structured candidate sets; other
+/// same-name groups and canonical same-signature function redeclarations are
+/// diagnosed before bodies.
+///
 pub fn check_modules_with_scraps(
     modules: &[ModuleSyntaxInput<'_>],
     declaration_scrap_references: &[ParsedDeclarationScrapReference],
     statement_scrap_references: &[ParsedStatementScrapReference],
 ) -> Result<CheckedProgram, SemanticError> {
-    SemanticChecker::new(declaration_scrap_references, statement_scrap_references)
-        .check_modules(None, modules)
+    check_modules_with_scrap_input(
+        modules,
+        ParsedScrapSyntaxInput::new(
+            declaration_scrap_references,
+            &[],
+            statement_scrap_references,
+        ),
+    )
+}
+
+/// Checks parsed module chunks with all three literate grammar contexts.
+///
+/// Grouping the parallel reference inventories in [`ParsedScrapSyntaxInput`]
+/// keeps this boundary explicit as new syntax positions acquire specialized
+/// grammars. Every reference and module chunk must use code-block indexes local
+/// to the same source document.
+///
+pub fn check_modules_with_scrap_input(
+    modules: &[ModuleSyntaxInput<'_>],
+    scraps: ParsedScrapSyntaxInput<'_>,
+) -> Result<CheckedProgram, SemanticError> {
+    SemanticChecker::new_with_scrap_input(scraps).check_modules(None, modules)
 }
 
 /// Checks user modules with one explicit parsed Lace-prelude dependency.
@@ -230,15 +277,38 @@ pub fn check_modules_with_scraps(
 /// The dependency is indexed before user syntax under the dedicated prelude
 /// scope and provenance domain. Its functions are checked through the same
 /// semantic queries as user functions, but its HIR and compiler-known roles
-/// are published separately so source-module output remains user-only.
+/// are published separately so source-module output remains user-only. This
+/// compatibility seam omits struct-body scraps; use
+/// [`check_modules_with_prelude_and_scrap_input`] when those may occur.
+///
 pub fn check_modules_with_prelude_and_scraps(
     prelude: PreludeSyntaxInput<'_>,
     modules: &[ModuleSyntaxInput<'_>],
     declaration_scrap_references: &[ParsedDeclarationScrapReference],
     statement_scrap_references: &[ParsedStatementScrapReference],
 ) -> Result<CheckedProgram, SemanticError> {
-    SemanticChecker::new(declaration_scrap_references, statement_scrap_references)
-        .check_modules(Some(prelude), modules)
+    check_modules_with_prelude_and_scrap_input(
+        prelude,
+        modules,
+        ParsedScrapSyntaxInput::new(
+            declaration_scrap_references,
+            &[],
+            statement_scrap_references,
+        ),
+    )
+}
+
+/// Checks user modules and a prelude with every literate grammar context.
+///
+/// The prelude remains a separate dependency domain; `scraps` describes only
+/// the one source document represented by `modules`.
+///
+pub fn check_modules_with_prelude_and_scrap_input(
+    prelude: PreludeSyntaxInput<'_>,
+    modules: &[ModuleSyntaxInput<'_>],
+    scraps: ParsedScrapSyntaxInput<'_>,
+) -> Result<CheckedProgram, SemanticError> {
+    SemanticChecker::new_with_scrap_input(scraps).check_modules(Some(prelude), modules)
 }
 
 /// Successful semantic output and the identity tables that give its HIR meaning.
@@ -252,6 +322,7 @@ pub fn check_modules_with_prelude_and_scraps(
 pub struct CheckedProgram {
     types: TypeStore,
     declarations: DeclarationIndex,
+    structs: StructStore,
     operator_metadata: OperatorMetadataStore,
     protocols: ProtocolStore,
     semantic_database: SemanticDatabase,
@@ -269,6 +340,12 @@ impl CheckedProgram {
     /// Returns the program-owned declaration inventory.
     pub fn declarations(&self) -> &DeclarationIndex {
         &self.declarations
+    }
+
+    /// Returns nominal struct definitions and their owner-qualified fields.
+    ///
+    pub fn structs(&self) -> &StructStore {
+        &self.structs
     }
 
     /// Returns validated operator declarations and precedence meaning.
@@ -414,6 +491,55 @@ impl<'syntax> ModuleSyntaxInput<'syntax> {
     /// Returns the parsed module syntax.
     pub fn module(self) -> &'syntax ModuleSyntax {
         self.module
+    }
+}
+
+/// Parsed literate references grouped by the grammar of their use site.
+///
+/// Resolution determines which definition chunks a reference expands, while
+/// syntax parsing must still interpret those chunks under the declaration,
+/// struct-body, or statement grammar selected by the reference position. This
+/// borrowed aggregate prevents those distinct inventories from being paired by
+/// convention at the semantic boundary.
+///
+#[derive(Clone, Copy, Debug)]
+pub struct ParsedScrapSyntaxInput<'syntax> {
+    declaration_references: &'syntax [ParsedDeclarationScrapReference],
+    struct_body_references: &'syntax [ParsedStructBodyScrapReference],
+    statement_references: &'syntax [ParsedStatementScrapReference],
+}
+
+impl<'syntax> ParsedScrapSyntaxInput<'syntax> {
+    /// Groups parsed references from one document-local resolution scope.
+    ///
+    pub fn new(
+        declaration_references: &'syntax [ParsedDeclarationScrapReference],
+        struct_body_references: &'syntax [ParsedStructBodyScrapReference],
+        statement_references: &'syntax [ParsedStatementScrapReference],
+    ) -> Self {
+        Self {
+            declaration_references,
+            struct_body_references,
+            statement_references,
+        }
+    }
+
+    /// Returns references whose definitions use module declaration grammar.
+    ///
+    pub fn declaration_references(self) -> &'syntax [ParsedDeclarationScrapReference] {
+        self.declaration_references
+    }
+
+    /// Returns references whose definitions use struct-body grammar.
+    ///
+    pub fn struct_body_references(self) -> &'syntax [ParsedStructBodyScrapReference] {
+        self.struct_body_references
+    }
+
+    /// Returns references whose definitions use statement grammar.
+    ///
+    pub fn statement_references(self) -> &'syntax [ParsedStatementScrapReference] {
+        self.statement_references
     }
 }
 
@@ -1585,6 +1711,74 @@ struct IndexedAlias<'syntax> {
     syntax: &'syntax AliasDeclarationSyntax,
 }
 
+/// Checker-local bridge from indexed struct identities to unvalidated syntax.
+///
+/// This record deliberately does not enter HIR. The struct-signature checker
+/// consumes the exact field annotations, validates a complete signature, and
+/// only then publishes executable semantic output for the declaration.
+///
+#[derive(Clone)]
+struct IndexedStruct<'syntax> {
+    binding: DeclBindingID,
+    content: DeclContentID,
+    fields: Vec<IndexedStoredField>,
+    has_structural_error: bool,
+    syntax: &'syntax StructDeclarationSyntax,
+}
+
+/// One owner-qualified field paired with its exact annotation syntax.
+///
+/// Nested scrap syntax is cloned from the parsed-reference inventory because
+/// indexing must recurse mutably through the checker. Identity and provenance
+/// remain store-owned and do not depend on this temporary CST copy.
+///
+#[derive(Clone)]
+struct IndexedStoredField {
+    id: FieldID,
+    syntax: StoredFieldDeclarationSyntax,
+}
+
+/// Correlated state for flattening one struct's effective field sequence.
+///
+/// A single traversal assigns logical ordinals, snapshots nested literate
+/// provenance, detects owner-local duplicate names, and builds the durable and
+/// checker-local inventories together. Keeping those outputs in one state
+/// prevents separate passes from disagreeing about field order.
+///
+struct StructFieldIndexingState {
+    owner: StructID,
+    expansion_path: Vec<StructFieldScrapExpansion>,
+    first_name_spans: HashMap<String, Span>,
+    stored_fields: Vec<StoredField>,
+    indexed_fields: Vec<IndexedStoredField>,
+    is_structurally_valid: bool,
+}
+
+impl StructFieldIndexingState {
+    /// Starts an empty effective field sequence for one nominal owner.
+    ///
+    fn new(owner: StructID) -> Self {
+        Self {
+            owner,
+            expansion_path: Vec::new(),
+            first_name_spans: HashMap::new(),
+            stored_fields: Vec::new(),
+            indexed_fields: Vec::new(),
+            is_structurally_valid: true,
+        }
+    }
+
+    /// Separates the completed durable fields from checker-local syntax.
+    ///
+    fn finish(self) -> (bool, Vec<StoredField>, Vec<IndexedStoredField>) {
+        (
+            self.is_structurally_valid,
+            self.stored_fields,
+            self.indexed_fields,
+        )
+    }
+}
+
 #[derive(Clone, Copy)]
 struct IndexedFunction<'syntax> {
     binding: DeclBindingID,
@@ -2626,6 +2820,7 @@ struct SemanticChecker<'syntax> {
     types: TypeStore,
     solver: solver::Solver,
     declarations: DeclarationIndex,
+    structs: StructStore,
     /// Syntax-backed metadata shells consumed by the eager sealing phase.
     operator_metadata_indexer: Option<OperatorMetadataIndexer<'syntax>>,
     /// Validated metadata available to later signature and protocol checks.
@@ -2666,10 +2861,18 @@ struct SemanticChecker<'syntax> {
     /// for its own result before the member has become valid knowledge.
     active_implicit_conversion_providers: Vec<DeclRef>,
     indexed_aliases: Vec<IndexedAlias<'syntax>>,
+    indexed_structs: Vec<IndexedStruct<'syntax>>,
     indexed_functions: Vec<IndexedFunction<'syntax>>,
     indexed_interfaces: Vec<IndexedInterface<'syntax>>,
     indexed_requirements: Vec<IndexedRequirement<'syntax>>,
     indexed_implementations: Vec<IndexedImplementation<'syntax>>,
+    /// Stable syntax identity for each leaf stored-field occurrence.
+    ///
+    /// One literate definition may be expanded into more than one owner. Its
+    /// field syntax is still one source occurrence even though each expansion
+    /// receives a distinct owner-qualified [`FieldID`].
+    ///
+    indexed_stored_field_syntaxes: HashMap<Span, SyntaxID>,
     /// Source declarations already indexed or rejected during discovery.
     ///
     /// Literate traversal may present the same syntax occurrence through more
@@ -2678,6 +2881,7 @@ struct SemanticChecker<'syntax> {
     claimed_declaration_spans: HashSet<Span>,
     diagnostics: Vec<Diagnostic>,
     declaration_scrap_references: &'syntax [ParsedDeclarationScrapReference],
+    struct_body_scrap_references: &'syntax [ParsedStructBodyScrapReference],
     statement_scrap_references: &'syntax [ParsedStatementScrapReference],
 }
 
@@ -2840,19 +3044,34 @@ enum SemanticDiagnosticCheckpoint {
 }
 
 impl<'syntax> SemanticChecker<'syntax> {
+    /// Creates a focused test checker without struct-body scrap references.
+    ///
+    #[cfg(test)]
     fn new(
         declaration_scrap_references: &'syntax [ParsedDeclarationScrapReference],
         statement_scrap_references: &'syntax [ParsedStatementScrapReference],
     ) -> Self {
+        Self::new_with_scrap_input(ParsedScrapSyntaxInput::new(
+            declaration_scrap_references,
+            &[],
+            statement_scrap_references,
+        ))
+    }
+
+    /// Creates a semantic checker with every parsed literate grammar context.
+    ///
+    fn new_with_scrap_input(scraps: ParsedScrapSyntaxInput<'syntax>) -> Self {
         let program = SemanticProgramID::fresh();
         let types = TypeStore::new(program);
         let solver = solver::Solver::new(&types);
         let declarations = DeclarationIndex::new(program, &types);
+        let structs = StructStore::new(program);
         let protocols = ProtocolStore::new(program);
         Self {
             types,
             solver,
             declarations,
+            structs,
             operator_metadata_indexer: Some(OperatorMetadataIndexer::new(program)),
             operator_metadata: None,
             protocols,
@@ -2864,14 +3083,17 @@ impl<'syntax> SemanticChecker<'syntax> {
             active_redeclaration_validations: Vec::new(),
             active_implicit_conversion_providers: Vec::new(),
             indexed_aliases: Vec::new(),
+            indexed_structs: Vec::new(),
             indexed_functions: Vec::new(),
             indexed_interfaces: Vec::new(),
             indexed_requirements: Vec::new(),
             indexed_implementations: Vec::new(),
+            indexed_stored_field_syntaxes: HashMap::new(),
             claimed_declaration_spans: HashSet::new(),
             diagnostics: Vec::new(),
-            declaration_scrap_references,
-            statement_scrap_references,
+            declaration_scrap_references: scraps.declaration_references(),
+            struct_body_scrap_references: scraps.struct_body_references(),
+            statement_scrap_references: scraps.statement_references(),
         }
     }
 
@@ -2970,6 +3192,41 @@ impl<'syntax> SemanticChecker<'syntax> {
         for scope in namespace_scopes {
             let validation = self.query_redeclaration_validation(None, scope);
             redeclaration_validations.insert(scope, validation);
+        }
+
+        // Struct identity, flattened field order, and source provenance are
+        // complete at this point. Field annotations are intentionally not
+        // accepted into successful checked output until the struct-signature
+        // checker validates the entire signature. A structural failure suppresses this
+        // generic capability gate so invalid source receives one useful cause.
+        //
+        for struct_index in 0..self.indexed_structs.len() {
+            let indexed = self.indexed_structs[struct_index].clone();
+            debug_assert!(self.declarations.binding(indexed.binding).is_some());
+            if indexed.has_structural_error
+                || self.redeclaration_is_invalid(&redeclaration_validations, indexed.content)
+            {
+                continue;
+            }
+            debug_assert!(indexed
+                .fields
+                .iter()
+                .enumerate()
+                .all(|(ordinal, field)| field.id.ordinal() == ordinal
+                    && field.syntax.name().span()
+                        == self
+                            .structs
+                            .field(field.id)
+                            .expect("a structurally valid indexed field resolves")
+                            .name_span()));
+            self.emit_diagnostic(Diagnostic::new(
+                Severity::Error,
+                "struct field signatures are not checked yet",
+                Label::new(
+                    indexed.syntax.struct_token().span(),
+                    "nominal identity is indexed, but field type annotations are not checked yet",
+                ),
+            ));
         }
 
         for alias_index in 0..self.indexed_aliases.len() {
@@ -3307,22 +3564,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                         .index_precedence_group(context.metadata_provider, precedence);
                 }
                 DeclarationSyntax::Struct(structure) => {
-                    // Struct syntax and field-position literate parsing land
-                    // before the nominal semantic identities they require.
-                    // Rejecting the declaration here prevents successful HIR
-                    // from silently dropping a source declaration during that
-                    // deliberately short staging interval.
-                    //
-                    if self.claimed_declaration_spans.insert(structure.span()) {
-                        self.emit_diagnostic(Diagnostic::new(
-                            Severity::Error,
-                            "struct declarations are not checked yet",
-                            Label::new(
-                                structure.struct_token().span(),
-                                "syntax and literate fields are available, but nominal struct semantics are the next compiler increment",
-                            ),
-                        ));
-                    }
+                    self.index_struct(context, structure);
                 }
                 DeclarationSyntax::ScrapReference(reference) => {
                     self.index_declaration_scrap_reference(context, reference);
@@ -3340,6 +3582,229 @@ impl<'syntax> SemanticChecker<'syntax> {
                 "move this metadata declaration outside the `implement` body",
             ),
         ));
+    }
+
+    /// Indexes one nominal struct and its flattened owner-local field sequence.
+    ///
+    /// This phase assigns stable identity and provenance only. It does not
+    /// interpret field annotation expressions; the post-index capability gate
+    /// prevents those unchecked signatures from entering [`CheckedProgram`].
+    ///
+    fn index_struct(
+        &mut self,
+        context: DeclarationIndexingContext,
+        syntax: &'syntax StructDeclarationSyntax,
+    ) {
+        if !self.claimed_declaration_spans.insert(syntax.span()) {
+            return;
+        }
+
+        // Reserve the nominal owner first. The declaration binding, its type,
+        // every field, and the synthesized constructor can then share that one
+        // identity even when field annotations refer to later structs.
+        //
+        let structure = self.structs.reserve_structure();
+        let checked_type = self
+            .types
+            .intern_struct_type(structure, syntax.name().text());
+        let indexed_declaration = self.declarations.index_struct_in_domain(
+            context.domain,
+            context.code_block_index,
+            context.declaration_scope,
+            structure,
+            checked_type,
+            syntax,
+        );
+        self.record_direct_implementation_member(
+            context.implementation_content,
+            indexed_declaration.binding(),
+        );
+
+        // Flatten the body exactly once into the semantic field order. This
+        // single traversal builds both the durable store input and the
+        // checker-local syntax inventory used by the next signature phase.
+        //
+        let mut field_indexing = StructFieldIndexingState::new(structure);
+        self.index_struct_body_elements(
+            context.code_block_index,
+            syntax.body().elements(),
+            &mut field_indexing,
+        );
+        let (fields_are_structurally_valid, stored_fields, indexed_fields) =
+            field_indexing.finish();
+
+        // Publish only a complete, structurally valid definition. The
+        // checker-local inventory survives a failure so its diagnostics remain
+        // source-exact, but successful checked output never exposes a reserved
+        // or partly defined struct.
+        //
+        if fields_are_structurally_valid {
+            let definition = StructDefinition::new(
+                structure,
+                indexed_declaration.syntax(),
+                syntax.name().text().to_owned(),
+                syntax.span(),
+                syntax.name().span(),
+                stored_fields,
+            );
+            self.structs
+                .define_structure(definition)
+                .expect("a structurally validated struct definition must satisfy store invariants");
+        }
+
+        self.indexed_structs.push(IndexedStruct {
+            binding: indexed_declaration.binding(),
+            content: indexed_declaration.content(),
+            fields: indexed_fields,
+            has_structural_error: !fields_are_structurally_valid,
+            syntax,
+        });
+    }
+
+    /// Flattens direct and literate fields in resolver definition order.
+    ///
+    /// `state.expansion_path` is ordered from the owning struct toward the
+    /// current definition. Every stored field receives a snapshot, so later
+    /// visibility and diagnostics never need to reconstruct how it entered the
+    /// owner. The state also records whether the complete sequence is safe to
+    /// publish in the struct store.
+    ///
+    fn index_struct_body_elements(
+        &mut self,
+        code_block_index: usize,
+        elements: &[StructBodyElementSyntax],
+        state: &mut StructFieldIndexingState,
+    ) {
+        for element in elements {
+            match element {
+                StructBodyElementSyntax::StoredField(field) => {
+                    let ordinal = state.stored_fields.len();
+                    let field_id = FieldID::new(state.owner, ordinal);
+
+                    // One definition syntax occurrence may be expanded by
+                    // multiple references. Reuse its SyntaxID while giving
+                    // every owner-local expansion a distinct FieldID and
+                    // provenance path.
+                    //
+                    let syntax_id = if let Some(syntax_id) = self
+                        .indexed_stored_field_syntaxes
+                        .get(&field.span())
+                        .copied()
+                    {
+                        let indexed = self
+                            .declarations
+                            .syntax(syntax_id)
+                            .expect("a remembered stored-field syntax identity resolves");
+                        assert_eq!(
+                            indexed.origin().code_block_index(),
+                            code_block_index,
+                            "one stored-field syntax occurrence has one code-block origin"
+                        );
+                        syntax_id
+                    } else {
+                        let syntax_id = self
+                            .declarations
+                            .register_stored_field_syntax(code_block_index, field);
+                        self.indexed_stored_field_syntaxes
+                            .insert(field.span(), syntax_id);
+                        syntax_id
+                    };
+                    let mutability = match field.introducer() {
+                        StoredFieldIntroducerSyntax::Let(_) => StoredFieldMutability::Immutable,
+                        StoredFieldIntroducerSyntax::Var(_) => StoredFieldMutability::Mutable,
+                    };
+                    let stored = StoredField::new(
+                        field_id,
+                        StructFieldSource::new(syntax_id, state.expansion_path.clone()),
+                        field.name().text().to_owned(),
+                        field.span(),
+                        field.name().span(),
+                        field.annotation().span(),
+                        mutability,
+                    );
+
+                    // Duplicate detection follows the flattened owner-local
+                    // sequence, so direct and scrap-contributed fields obey
+                    // the same uniqueness rule and cite the first spelling.
+                    //
+                    if let Some(first_span) =
+                        state.first_name_spans.get(field.name().text()).copied()
+                    {
+                        state.is_structurally_valid = false;
+                        self.emit_diagnostic(
+                            Diagnostic::new(
+                                Severity::Error,
+                                format!("duplicate stored field `{}`", field.name().text()),
+                                Label::new(
+                                    field.name().span(),
+                                    "this field name is already used by the same struct",
+                                ),
+                            )
+                            .with_secondary_label(Label::new(first_span, "first declared here")),
+                        );
+                    } else {
+                        state
+                            .first_name_spans
+                            .insert(field.name().text().to_owned(), field.name().span());
+                    }
+
+                    state.stored_fields.push(stored);
+                    state.indexed_fields.push(IndexedStoredField {
+                        id: field_id,
+                        syntax: (**field).clone(),
+                    });
+                }
+                StructBodyElementSyntax::ScrapReference(reference) => {
+                    let Some(parsed_reference) = self
+                        .parsed_struct_body_scrap_reference(code_block_index, reference)
+                        .cloned()
+                    else {
+                        state.is_structurally_valid = false;
+                        self.emit_diagnostic(Diagnostic::new(
+                            Severity::Error,
+                            format!(
+                                "unresolved struct-body scrap reference `{}`",
+                                reference.raw_name()
+                            ),
+                            Label::new(
+                                reference.span(),
+                                "semantic analysis needs parsed struct-body definitions",
+                            ),
+                        ));
+                        continue;
+                    };
+
+                    // Push one edge before descending and pop it immediately
+                    // afterward. Each leaf snapshots the complete outer-to-
+                    // inner expansion path without leaking an edge to its
+                    // following sibling.
+                    //
+                    for definition in parsed_reference.definition_bodies() {
+                        state.expansion_path.push(StructFieldScrapExpansion::new(
+                            StructFieldScrapReferenceSource::new(
+                                code_block_index,
+                                reference.span(),
+                                reference.token().token_index(),
+                                reference.raw_name().to_owned(),
+                            ),
+                            StructFieldScrapDefinitionSource::new(
+                                definition.code_block_index(),
+                                definition.introduction_token_index(),
+                                definition.introduction_span(),
+                                definition.raw_name().to_owned(),
+                                definition.body().span(),
+                            ),
+                        ));
+                        self.index_struct_body_elements(
+                            definition.code_block_index(),
+                            definition.body().elements(),
+                            state,
+                        );
+                        state.expansion_path.pop();
+                    }
+                }
+            }
+        }
     }
 
     fn index_alias(
@@ -3795,6 +4260,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::BuiltinType(builtin_type) => {
                 builtin_type.checked_type().as_compile_time_term()
             }
+            DeclContentKind::Struct(structure) => structure.checked_type().as_compile_time_term(),
             DeclContentKind::Alias(_) => self.query_alias_value(Some(inference_root), declaration),
             DeclContentKind::Function(_)
             | DeclContentKind::KernelIntrinsic(_)
@@ -4584,7 +5050,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             .expect("lookup candidates resolve in the declaration inventory")
             .kind()
         {
-            DeclContentKind::BuiltinType(_) | DeclContentKind::Alias(_) => true,
+            DeclContentKind::BuiltinType(_)
+            | DeclContentKind::Struct(_)
+            | DeclContentKind::Alias(_) => true,
             DeclContentKind::GenericParameter(_) => parameters.iter().any(|parameter| {
                 parameter.declaration().content() == declaration.content()
                     && parameter.type_term().is_some()
@@ -5700,9 +6168,14 @@ impl<'syntax> SemanticChecker<'syntax> {
             .extend(self.semantic_database.aggregate_diagnostics());
 
         if self.diagnostics.is_empty() {
+            assert!(
+                self.structs.all_reserved_structures_are_defined(),
+                "successful semantic output cannot retain a partly indexed struct"
+            );
             Ok(CheckedProgram {
                 types: self.types,
                 declarations: self.declarations,
+                structs: self.structs,
                 operator_metadata: self
                     .operator_metadata
                     .expect("a successful check must retain sealed operator metadata"),
@@ -6075,6 +6548,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         match content_kind {
             DeclContentKind::BuiltinType(builtin_type) => return builtin_type.checked_type(),
+            DeclContentKind::Struct(structure) => return structure.checked_type(),
             DeclContentKind::Alias(_) => {
                 let value = self.query_alias_value(Some(inference_root), declaration);
 
@@ -7173,6 +7647,27 @@ impl<'syntax> SemanticChecker<'syntax> {
             })
     }
 
+    /// Finds the parsed definitions selected for one field-position reference.
+    ///
+    /// Code-block, token, and source identity together form the same exact
+    /// coordinate used by declaration and statement scrap inventories.
+    ///
+    fn parsed_struct_body_scrap_reference(
+        &self,
+        code_block_index: usize,
+        reference: &ScrapReferenceSyntax,
+    ) -> Option<&'syntax ParsedStructBodyScrapReference> {
+        self.struct_body_scrap_references
+            .iter()
+            .find(|parsed_reference| {
+                parsed_reference.reference_code_block_index() == code_block_index
+                    && parsed_reference.reference().token().token_index()
+                        == reference.token().token_index()
+                    && parsed_reference.reference().token().span().source_id()
+                        == reference.token().span().source_id()
+            })
+    }
+
     fn check_return_statement(
         &mut self,
         statement_root: &ActiveInferenceRoot,
@@ -7268,6 +7763,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .is_some_and(|inner| matches!(inner.kind(), DeclContentKind::Function(_))),
             DeclContentKind::Alias(_)
             | DeclContentKind::BuiltinType(_)
+            | DeclContentKind::Struct(_)
             | DeclContentKind::GenericParameter(_)
             | DeclContentKind::FunctionParameter(_)
             | DeclContentKind::Protocol(_)
@@ -7360,6 +7856,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .map(|parameter| (parameter.declaration, parameter.declared_type)),
             DeclContentKind::Alias(_)
             | DeclContentKind::BuiltinType(_)
+            | DeclContentKind::Struct(_)
             | DeclContentKind::Function(_)
             | DeclContentKind::KernelIntrinsic(_)
             | DeclContentKind::Generic(_)
@@ -8370,6 +8867,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::BuiltinType(builtin) => Some(SpecializationArgument::CompileTime(
                 builtin.checked_type().as_compile_time_term(),
             )),
+            DeclContentKind::Struct(structure) => Some(SpecializationArgument::CompileTime(
+                structure.checked_type().as_compile_time_term(),
+            )),
             DeclContentKind::Alias(_) => Some(SpecializationArgument::CompileTime(
                 self.query_alias_value(Some(inference_root), declaration),
             )),
@@ -8751,7 +9251,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::FunctionRequirement(_)
             | DeclContentKind::FunctionRequirementParameter(_)
             | DeclContentKind::Implementation(_)
-            | DeclContentKind::BuiltinType(_) => {
+            | DeclContentKind::BuiltinType(_)
+            | DeclContentKind::Struct(_) => {
                 self.emit_inference_diagnostic(
                     inference_root,
                     Diagnostic::new(

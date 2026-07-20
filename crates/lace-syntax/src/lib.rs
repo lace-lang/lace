@@ -1497,6 +1497,7 @@ impl ParsedStructBodyScrapReference {
 pub struct ParsedStructBodyScrapDefinition {
     code_block_index: usize,
     introduction_token_index: usize,
+    introduction_span: Span,
     raw_name: String,
     body: StructBodyElementSequenceSyntax,
 }
@@ -1512,6 +1513,12 @@ impl ParsedStructBodyScrapDefinition {
     ///
     pub fn introduction_token_index(&self) -> usize {
         self.introduction_token_index
+    }
+
+    /// Returns the source span of the scrap definition introduction.
+    ///
+    pub fn introduction_span(&self) -> Span {
+        self.introduction_span
     }
 
     /// Returns the exact scrap name text between `<<` and `>>`.
@@ -2998,6 +3005,7 @@ pub fn parse_resolved_struct_body_scrap_reference(
         definition_bodies.push(ParsedStructBodyScrapDefinition {
             code_block_index: definition.code_block_index(),
             introduction_token_index: definition.introduction_token_index(),
+            introduction_span: definition.span(),
             raw_name: definition.raw_name().to_owned(),
             body,
         });

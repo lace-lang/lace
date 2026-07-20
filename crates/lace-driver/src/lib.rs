@@ -1972,11 +1972,6 @@ fn check_parsed_modules(
         parsed_scrap_references.struct_bodies.len(),
         "parsed struct-body scrap groups should match inputs"
     );
-    // Struct-body definitions are parse-owned until nominal struct identities
-    // exist. The semantic indexer rejects the owning declaration explicitly;
-    // keeping this inventory at the driver boundary still guarantees every
-    // nested definition was resolved and parsed before that capability gate.
-    //
     debug_assert_eq!(
         inputs.len(),
         parsed_scrap_references.statements.len(),
@@ -2002,11 +1997,15 @@ fn check_parsed_modules(
             })
             .collect::<Vec<_>>();
 
-        let input_program = lace_sema::check_modules_with_prelude_and_scraps(
+        let scrap_input = lace_sema::ParsedScrapSyntaxInput::new(
+            parsed_scrap_references.declarations[input_index].references(),
+            parsed_scrap_references.struct_bodies[input_index].references(),
+            parsed_scrap_references.statements[input_index].references(),
+        );
+        let input_program = lace_sema::check_modules_with_prelude_and_scrap_input(
             PreludeSyntaxInput::new(embedded_prelude.module()),
             &module_inputs,
-            parsed_scrap_references.declarations[input_index].references(),
-            parsed_scrap_references.statements[input_index].references(),
+            scrap_input,
         )
         .map_err(|source| semantic_compile_error(source_manager, input, source))?;
 
@@ -3894,7 +3893,7 @@ mod tests {
     }
 
     #[test]
-    fn compile_hir_parses_nested_struct_body_scraps_before_the_semantic_capability_gate() {
+    fn compile_hir_indexes_nested_struct_body_scraps_before_signature_checking_stops() {
         let path = temporary_path("lace");
         fs::write(
             &path,
@@ -3919,11 +3918,11 @@ mod tests {
         assert_eq!(source.diagnostics().len(), 1);
         assert_eq!(
             source.diagnostics()[0].message(),
-            "struct declarations are not checked yet"
+            "struct field signatures are not checked yet"
         );
         assert_eq!(
             source.diagnostics()[0].primary().message(),
-            "syntax and literate fields are available, but nominal struct semantics are the next compiler increment"
+            "nominal identity is indexed, but field type annotations are not checked yet"
         );
     }
 

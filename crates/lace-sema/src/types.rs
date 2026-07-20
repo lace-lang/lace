@@ -4,8 +4,9 @@
 //! created it. [`TypeStore`] supplies that owner boundary and gives canonical
 //! meaning to each [`TypeID`](crate::TypeID). Builtin types and universes use
 //! structural addresses because their identity is already determined by a
-//! small value. Interned indexes give symbolic generic-parameter types and
-//! recursively structural function types canonical identities.
+//! small value. Interned indexes give nominal structs, symbolic
+//! generic-parameter types, and recursively structural function types
+//! canonical identities.
 //!
 //! This module deliberately separates three questions that superficially look
 //! similar. A checked type term *denotes* a type. Projecting the most specific
@@ -16,7 +17,7 @@
 //!
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::error::Error;
 use std::fmt;
 
@@ -25,7 +26,7 @@ use lace_diagnostics::{DiagnosticDisplay, DiagnosticFormatter};
 use crate::compile_time::{CheckedTypeTerm, CompileTimeTerm, ConcreteValue};
 use crate::declarations::DeclRef;
 use crate::identity::{
-    FunctionTypeID, ProtocolPropositionID, SemanticProgramID, TypeAddress, TypeID,
+    FunctionTypeID, ProtocolPropositionID, SemanticProgramID, StructID, TypeAddress, TypeID,
 };
 
 /// One compiler-known type in the bootstrap declaration graph.
@@ -102,6 +103,13 @@ pub enum TypeData {
     /// recursive parameter and result structure.
     ///
     Function(FunctionTypeID),
+    /// One nominal struct type declared in this semantic program.
+    ///
+    /// Only nominal identity participates in canonical type identity. Stored
+    /// fields, source order, and eventual runtime layout belong to the struct
+    /// store and later lowering stages rather than this type descriptor.
+    ///
+    Struct(StructID),
     /// The type denoted by a rigid generic parameter.
     ///
     /// This case exists only after checking has proven that the parameter's
@@ -363,6 +371,7 @@ pub struct TypeStore {
     program: SemanticProgramID,
     interner: RefCell<TypeInterner>,
     rigid_parameter_names: HashMap<DeclRef, String>,
+    struct_names: HashMap<StructID, String>,
 }
 
 /// Mutually indexed storage for canonical type identities and descriptors.
@@ -386,6 +395,7 @@ impl TypeStore {
             program,
             interner: RefCell::new(TypeInterner::default()),
             rigid_parameter_names: HashMap::new(),
+            struct_names: HashMap::new(),
         }
     }
 
@@ -552,6 +562,37 @@ impl TypeStore {
         Ok(self.checked_type(type_id))
     }
 
+    /// Canonicalizes the type value introduced by one nominal struct.
+    ///
+    /// The spelling is diagnostic presentation only: the owner-qualified
+    /// [`StructID`] determines identity. Repeating registration for the same
+    /// identity must preserve the original spelling, while two same-named
+    /// structs remain distinct type values.
+    ///
+    pub(crate) fn intern_struct_type(
+        &mut self,
+        structure: StructID,
+        source_name: &str,
+    ) -> CheckedTypeTerm {
+        assert!(
+            structure.belongs_to(self.program),
+            "a nominal struct type must share its type store's semantic owner"
+        );
+        match self.struct_names.entry(structure) {
+            Entry::Occupied(previous) => assert_eq!(
+                previous.get(),
+                source_name,
+                "one nominal struct identity cannot acquire a different source name"
+            ),
+            Entry::Vacant(entry) => {
+                entry.insert(source_name.to_owned());
+            }
+        }
+
+        let type_id = self.intern(TypeData::Struct(structure));
+        self.checked_type(type_id)
+    }
+
     /// Returns an owned snapshot of one canonical function-type descriptor.
     ///
     /// `None` means the checked term is foreign, poisoned, or denotes another
@@ -625,7 +666,8 @@ impl TypeStore {
             Some(
                 TypeData::Builtin(
                     BuiltinType::Unit | BuiltinType::Bool | BuiltinType::Int | BuiltinType::Int32
-                ) | TypeData::RigidParameterType(_)
+                ) | TypeData::Struct(_)
+                    | TypeData::RigidParameterType(_)
             )
         )
     }
@@ -666,6 +708,7 @@ impl TypeStore {
             TypeData::Universe(level) => Ok(self.universe(level.successor()?)),
             TypeData::ProtocolProposition(_) => Ok(self.protocol_classifier()),
             TypeData::Function(_) => Ok(self.type_classifier()),
+            TypeData::Struct(_) => Ok(self.type_classifier()),
             TypeData::RigidParameterType(_) => Ok(self.type_classifier()),
         }
     }
@@ -946,6 +989,13 @@ impl DiagnosticDisplay for TypeDisplay<'_> {
             }
             Some(TypeData::ProtocolProposition(_)) => formatter.write_str("<protocol-proposition>"),
             Some(TypeData::Function(_)) => self.fmt_function_type_diagnostic(formatter),
+            Some(TypeData::Struct(structure)) => formatter.write_str(
+                self.store
+                    .struct_names
+                    .get(&structure)
+                    .map(String::as_str)
+                    .unwrap_or("<struct>"),
+            ),
             Some(TypeData::RigidParameterType(declaration)) => formatter.write_str(
                 self.store
                     .rigid_parameter_names
@@ -967,6 +1017,13 @@ impl fmt::Display for TypeDisplay<'_> {
             Some(TypeData::Universe(level)) => write!(formatter, "Universe({})", level.value()),
             Some(TypeData::ProtocolProposition(_)) => formatter.write_str("<protocol-proposition>"),
             Some(TypeData::Function(_)) => self.fmt_function_type(formatter),
+            Some(TypeData::Struct(structure)) => formatter.write_str(
+                self.store
+                    .struct_names
+                    .get(&structure)
+                    .map(String::as_str)
+                    .unwrap_or("<struct>"),
+            ),
             Some(TypeData::RigidParameterType(declaration)) => formatter.write_str(
                 self.store
                     .rigid_parameter_names
@@ -982,7 +1039,7 @@ impl fmt::Display for TypeDisplay<'_> {
 #[cfg(test)]
 mod tests {
     use crate::declarations::DeclRef;
-    use crate::identity::{DeclContentID, SemanticProgramID, SubstitutionEnvironmentID};
+    use crate::identity::{DeclContentID, SemanticProgramID, StructID, SubstitutionEnvironmentID};
 
     use super::{
         BuiltinType, CallableParameterSignature, CompileTimeTerm, TypeData, TypeProjectionError,
@@ -1006,6 +1063,32 @@ mod tests {
             store.type_classifier()
         );
         assert_eq!(format!("{}", store.display(unit)), "Unit");
+    }
+
+    #[test]
+    fn nominal_struct_types_are_distinct_named_data_types() {
+        let program = SemanticProgramID::fresh();
+        let mut store = TypeStore::new(program);
+        let first_identity = StructID::new(program, 0);
+        let second_identity = StructID::new(program, 1);
+        let first = store.intern_struct_type(first_identity, "Point");
+        let repeated = store.intern_struct_type(first_identity, "Point");
+        let second = store.intern_struct_type(second_identity, "Point");
+
+        assert_eq!(first, repeated);
+        assert_ne!(first, second);
+        assert_eq!(
+            store.data(first.type_id()),
+            Some(TypeData::Struct(first_identity))
+        );
+        assert!(store.is_data_type(first));
+        assert_eq!(
+            store
+                .most_specific_type_of(first)
+                .expect("a nominal data type has the ordinary type classifier"),
+            store.type_classifier()
+        );
+        assert_eq!(format!("{}", store.display(first)), "Point");
     }
 
     #[test]

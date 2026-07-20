@@ -341,6 +341,13 @@ impl<'program> Lowerer<'program> {
             DeclContentKind::Alias(_)
             | DeclContentKind::BuiltinType(_)
             | DeclContentKind::KernelIntrinsic(_) => {}
+            DeclContentKind::Struct(_) => {
+                // Struct signature checking owns the transition from indexed
+                // source identity to checked IR. Until that transition exists,
+                // semantic analysis withholds every struct-bearing program.
+                //
+                unreachable!("unchecked struct declarations cannot enter generic LIR")
+            }
             DeclContentKind::Function(function) => {
                 self.ensure_function(key);
                 for binding in function.parameters() {
@@ -694,6 +701,9 @@ impl<'program> Lowerer<'program> {
                 ),
                 DeclContentKind::KernelIntrinsic(intrinsic) => {
                     GenericLIRDeclarationKind::KernelIntrinsic(lower_kernel(intrinsic.intrinsic()))
+                }
+                DeclContentKind::Struct(_) => {
+                    unreachable!("unchecked struct declarations cannot enter generic LIR")
                 }
             };
             self.declarations[index] = Some(GenericLIRDeclaration {
@@ -1151,6 +1161,13 @@ impl<'program> Lowerer<'program> {
                     self.builtin_term(GenericLIRBuiltinType::Type),
                 ));
                 self.intern_term(descriptor, GenericLIRCompileTimeTermKind::Binder(reference))
+            }
+            TypeData::Struct(_) => {
+                // A nominal struct type is interned during declaration
+                // indexing, but cannot occur in successful checked output
+                // before its complete field signature has been validated.
+                //
+                unreachable!("unchecked nominal struct types cannot enter generic LIR")
             }
         }
     }

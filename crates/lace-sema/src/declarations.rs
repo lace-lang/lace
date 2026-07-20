@@ -5,16 +5,23 @@
 //! related identities: a [`DeclBinding`] for the logical declaration, named or
 //! anonymous, and one or more [`DeclContent`] layers for what that declaration
 //! denotes. A generic declaration has one programmer-visible binding whose
-//! generic content wraps function, record, or protocol content. Its parameters
-//! are separate bindings arranged in persistent prefix scopes, so the frozen
-//! inventory records telescope visibility without relying on checking order.
+//! generic content wraps the declaration content it parameterizes. Its
+//! parameters are separate bindings arranged in persistent prefix scopes, so
+//! the frozen inventory records telescope visibility without relying on
+//! checking order.
 //! A function's runtime parameters are likewise separate bindings, but they
 //! share one body scope because they become visible together when checking the
 //! function body.
 //!
+//! A nominal struct contributes one ordinary type name and type-denoting
+//! content layer. Its stored fields retain indexed syntax provenance, but they
+//! stay out of lexical declaration scopes because the struct store gives each
+//! field an owner-qualified identity and preserves field order.
+//!
 //! The inventory is intentionally not a semantic query engine.  It is frozen
 //! before checking and supplies stable keys to the demand-driven facts retained
 //! by the adjacent semantic database.
+//!
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -24,15 +31,21 @@ use lace_source::Span;
 use lace_syntax::{
     AliasDeclarationSyntax, ExpressionSyntax, FunctionDeclarationSyntax, FunctionRequirementSyntax,
     ImplementationDeclarationSyntax, InterfaceDeclarationSyntax, InterfaceRequirementSyntax,
+    StoredFieldDeclarationSyntax, StructDeclarationSyntax,
 };
 
 use crate::{
     CheckedKernelIntrinsicSignature, CheckedTypeTerm, CompileTimeNormalForm, ConformanceEvidence,
-    DeclBindingID, DeclContentID, KernelIntrinsic, ScopeID, SemanticProgramID,
+    DeclBindingID, DeclContentID, KernelIntrinsic, ScopeID, SemanticProgramID, StructID,
     SubstitutionEnvironmentID, SyntaxID, TypeStore,
 };
 
-/// Source information for an indexed syntax occurrence.
+/// Direct source location for an indexed syntax occurrence.
+///
+/// This coordinate identifies the occurrence itself; it is not a complete
+/// literate-expansion provenance chain. Semantic entities contributed through
+/// nested scraps retain that additional path in their owning store.
+///
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SourceSyntaxOrigin {
     code_block_index: usize,
@@ -58,6 +71,15 @@ pub enum IndexedSyntaxKind {
     AliasDeclaration,
     /// A function declaration occurrence.
     FunctionDeclaration,
+    /// A nominal struct declaration occurrence.
+    ///
+    StructDeclaration,
+    /// A stored-field occurrence inside a nominal struct body.
+    ///
+    /// Stored fields enter the syntax inventory for exact provenance, but do
+    /// not become lexical declaration bindings.
+    ///
+    StoredFieldDeclaration,
     /// An interface declaration occurrence.
     InterfaceDeclaration,
     /// An anonymous plain or conformance implementation occurrence.
@@ -326,6 +348,9 @@ pub enum DeclContentKind {
     Alias(AliasDeclContent),
     /// A function declaration's concrete callable content.
     Function(FunctionDeclContent),
+    /// A nominal struct declaration's type-denoting content.
+    ///
+    Struct(StructDeclContent),
     /// One runtime parameter introduced by function content.
     FunctionParameter(FunctionParameterDeclContent),
     /// A generic binder layer wrapping another content layer.
@@ -350,6 +375,34 @@ pub enum DeclContentKind {
 /// Concrete content for a transparent compile-time alias.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AliasDeclContent;
+
+/// Type-denoting content for one nominal struct declaration.
+///
+/// `structure` selects the owner-qualified definition in the struct store.
+/// `checked_type` is the canonical type term published through ordinary name
+/// lookup. Retaining both identities lets type resolution remain a declaration
+/// query while later struct-specific work recovers the definition without
+/// searching by syntax or spelling.
+///
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StructDeclContent {
+    structure: StructID,
+    checked_type: CheckedTypeTerm,
+}
+
+impl StructDeclContent {
+    /// Returns the nominal struct identity denoted by this declaration.
+    ///
+    pub fn struct_id(self) -> StructID {
+        self.structure
+    }
+
+    /// Returns the canonical checked type introduced by this declaration.
+    ///
+    pub fn checked_type(self) -> CheckedTypeTerm {
+        self.checked_type
+    }
+}
 
 /// Concrete function content and the runtime bindings visible in its body.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -700,6 +753,40 @@ impl IndexedFunctionDeclaration {
 
     pub(crate) fn signature_scope(self) -> ScopeID {
         self.signature_scope
+    }
+}
+
+/// Stable declaration-graph identities allocated for one nominal struct.
+///
+/// A struct contributes one named lexical binding and one type-denoting
+/// content layer. Its fields deliberately do not appear here: the struct store
+/// owns their ordered, owner-qualified identities, while the declaration index
+/// records each field only as a source syntax occurrence.
+///
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct IndexedStructDeclaration {
+    syntax: SyntaxID,
+    binding: DeclBindingID,
+    content: DeclContentID,
+}
+
+impl IndexedStructDeclaration {
+    /// Returns the indexed source occurrence for the struct declaration.
+    ///
+    pub(crate) fn syntax(self) -> SyntaxID {
+        self.syntax
+    }
+
+    /// Returns the lexical binding introduced by the nominal type name.
+    ///
+    pub(crate) fn binding(self) -> DeclBindingID {
+        self.binding
+    }
+
+    /// Returns the type-denoting content selected by the struct binding.
+    ///
+    pub(crate) fn content(self) -> DeclContentID {
+        self.content
     }
 }
 
@@ -1729,6 +1816,152 @@ impl DeclarationIndex {
             [candidate] => NameLookup::Unique(*candidate),
             _ => NameLookup::Overloaded(OverloadSet { candidates }),
         }
+    }
+
+    /// Indexes a source struct in the program module scope.
+    ///
+    #[allow(
+        dead_code,
+        reason = "module-scope convenience remains a focused declaration-index test seam"
+    )]
+    pub(crate) fn index_struct(
+        &mut self,
+        code_block_index: usize,
+        structure: StructID,
+        checked_type: CheckedTypeTerm,
+        syntax: &StructDeclarationSyntax,
+    ) -> IndexedStructDeclaration {
+        self.index_struct_in_scope(
+            code_block_index,
+            self.module_scope,
+            structure,
+            checked_type,
+            syntax,
+        )
+    }
+
+    /// Indexes a source struct directly into an explicit containing scope.
+    ///
+    /// This operation introduces only the nominal type name. Stored fields
+    /// remain owner-qualified struct members and never enter lexical lookup.
+    ///
+    pub(crate) fn index_struct_in_scope(
+        &mut self,
+        code_block_index: usize,
+        declaration_scope: ScopeID,
+        structure: StructID,
+        checked_type: CheckedTypeTerm,
+        syntax: &StructDeclarationSyntax,
+    ) -> IndexedStructDeclaration {
+        self.index_struct_in_domain(
+            DeclarationSyntaxDomain::Source,
+            code_block_index,
+            declaration_scope,
+            structure,
+            checked_type,
+            syntax,
+        )
+    }
+
+    /// Indexes a struct from an explicit syntax domain and containing scope.
+    ///
+    /// The caller allocates the nominal struct identity and canonical checked
+    /// type before declaration indexing. This operation publishes that pair
+    /// through an ordinary named declaration without creating field bindings.
+    ///
+    pub(crate) fn index_struct_in_domain(
+        &mut self,
+        domain: DeclarationSyntaxDomain,
+        code_block_index: usize,
+        declaration_scope: ScopeID,
+        structure: StructID,
+        checked_type: CheckedTypeTerm,
+        syntax: &StructDeclarationSyntax,
+    ) -> IndexedStructDeclaration {
+        assert!(
+            self.scope(declaration_scope).is_some(),
+            "a struct requires an indexed same-program containing scope"
+        );
+        assert!(
+            structure.belongs_to(self.program),
+            "a struct declaration requires a same-program nominal identity"
+        );
+        assert!(
+            checked_type.type_id().belongs_to(self.program),
+            "a struct declaration requires a same-program checked type"
+        );
+        self.index_struct_at_site(
+            SyntaxDeclarationSite::new(domain, code_block_index, declaration_scope),
+            structure,
+            checked_type,
+            syntax,
+        )
+    }
+
+    /// Indexes one nominal struct binding at an already validated syntax site.
+    ///
+    fn index_struct_at_site(
+        &mut self,
+        site: SyntaxDeclarationSite,
+        structure: StructID,
+        checked_type: CheckedTypeTerm,
+        syntax: &StructDeclarationSyntax,
+    ) -> IndexedStructDeclaration {
+        let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+        self.syntaxes.push(IndexedSyntax {
+            origin: SourceSyntaxOrigin {
+                code_block_index: site.code_block_index(),
+                span: syntax.span(),
+            },
+            kind: IndexedSyntaxKind::StructDeclaration,
+        });
+
+        let binding_id = DeclBindingID::new(self.program, self.bindings.len());
+        let content_id = DeclContentID::new(self.program, self.contents.len());
+        self.bindings.push(DeclBinding {
+            origin: site.origin(syntax_id),
+            name: DeclName::named(syntax.name().text(), Some(syntax.name().span())),
+            containing_scope: site.declaration_scope(),
+            outermost_content: content_id,
+        });
+        self.contents.push(DeclContent {
+            binding: binding_id,
+            outer_content: None,
+            kind: DeclContentKind::Struct(StructDeclContent {
+                structure,
+                checked_type,
+            }),
+        });
+        self.insert_binding_into_scope(binding_id);
+
+        IndexedStructDeclaration {
+            syntax: syntax_id,
+            binding: binding_id,
+            content: content_id,
+        }
+    }
+
+    /// Registers one stored-field syntax occurrence without a lexical binding.
+    ///
+    /// The caller supplies the code block that contains the field because a
+    /// field-position scrap expansion can place the occurrence in a different
+    /// block from its owning struct declaration. The returned syntax identity
+    /// preserves that exact origin for the struct store and diagnostics.
+    ///
+    pub(crate) fn register_stored_field_syntax(
+        &mut self,
+        code_block_index: usize,
+        field: &StoredFieldDeclarationSyntax,
+    ) -> SyntaxID {
+        let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+        self.syntaxes.push(IndexedSyntax {
+            origin: SourceSyntaxOrigin {
+                code_block_index,
+                span: field.span(),
+            },
+            kind: IndexedSyntaxKind::StoredFieldDeclaration,
+        });
+        syntax_id
     }
 
     #[allow(
@@ -3001,7 +3234,7 @@ mod tests {
     use crate::{ConcreteValue, ConformanceWitnessID, GenericConformanceRequirementRef};
     use lace_literate::TokenRange;
     use lace_source::{BytePosition, SourceManager};
-    use lace_syntax::{DeclarationSyntax, ModuleSyntax};
+    use lace_syntax::{DeclarationSyntax, ModuleSyntax, StructBodyElementSyntax};
 
     fn declaration_index() -> (TypeStore, DeclarationIndex) {
         let program = SemanticProgramID::fresh();
@@ -3415,6 +3648,89 @@ mod tests {
                 .parent(),
             Some(declarations.module_scope())
         );
+    }
+
+    #[test]
+    fn structs_publish_one_type_binding_while_fields_remain_syntax_only() {
+        let program = SemanticProgramID::fresh();
+        let structure = StructID::new(program, 0);
+        let mut types = TypeStore::new(program);
+        let checked_type = types.intern_struct_type(structure, "Point");
+        let mut declarations = DeclarationIndex::new(program, &types);
+        let syntax = parse_struct("struct Point { let x: Int32\n var y: Int32\n }\n");
+        let indexed = declarations.index_struct(5, structure, checked_type, &syntax);
+        let binding_count_before_fields = declarations.bindings.len();
+        let content_count_before_fields = declarations.contents.len();
+        let fields = syntax
+            .body()
+            .elements()
+            .iter()
+            .map(|element| {
+                let StructBodyElementSyntax::StoredField(field) = element else {
+                    panic!("the struct fixture should contain only direct stored fields");
+                };
+                field.as_ref()
+            })
+            .collect::<Vec<_>>();
+
+        let first_field_syntax = declarations.register_stored_field_syntax(11, fields[0]);
+        let second_field_syntax = declarations.register_stored_field_syntax(17, fields[1]);
+
+        assert_eq!(
+            declarations.syntax(indexed.syntax()),
+            Some(&IndexedSyntax {
+                origin: SourceSyntaxOrigin {
+                    code_block_index: 5,
+                    span: syntax.span(),
+                },
+                kind: IndexedSyntaxKind::StructDeclaration,
+            })
+        );
+        let binding = declarations
+            .binding(indexed.binding())
+            .expect("the nominal type binding should resolve");
+        let content = declarations
+            .content(indexed.content())
+            .expect("the nominal type content should resolve");
+        let DeclContentKind::Struct(struct_content) = content.kind() else {
+            panic!("the struct binding should expose nominal struct content");
+        };
+        assert_eq!(binding.name().text(), Some("Point"));
+        assert_eq!(binding.name().written_span(), Some(syntax.name().span()));
+        assert_eq!(binding.outermost_content(), indexed.content());
+        assert_eq!(content.binding(), indexed.binding());
+        assert_eq!(content.outer_content(), None);
+        assert_eq!(struct_content.struct_id(), structure);
+        assert_eq!(struct_content.checked_type(), checked_type);
+
+        let NameLookup::Unique(candidate) =
+            declarations.lookup(declarations.module_scope(), "Point")
+        else {
+            panic!("the struct name should participate in ordinary type lookup");
+        };
+        assert_eq!(candidate.declaration().content(), indexed.content());
+
+        for (field_syntax, code_block_index, field) in [
+            (first_field_syntax, 11, fields[0]),
+            (second_field_syntax, 17, fields[1]),
+        ] {
+            let indexed_field = declarations
+                .syntax(field_syntax)
+                .expect("the field occurrence should retain indexed syntax");
+            assert_eq!(
+                indexed_field.kind(),
+                IndexedSyntaxKind::StoredFieldDeclaration
+            );
+            assert_eq!(indexed_field.origin().code_block_index(), code_block_index);
+            assert_eq!(indexed_field.origin().span(), field.span());
+            assert_eq!(
+                declarations.lookup(declarations.module_scope(), field.name().text()),
+                NameLookup::NotFound,
+                "a stored field must not become a lexical declaration binding"
+            );
+        }
+        assert_eq!(declarations.bindings.len(), binding_count_before_fields);
+        assert_eq!(declarations.contents.len(), content_count_before_fields);
     }
 
     #[test]
@@ -4397,6 +4713,15 @@ mod tests {
         };
 
         function.as_ref().clone()
+    }
+
+    fn parse_struct(text: &str) -> StructDeclarationSyntax {
+        let module = parse_module(text);
+        let [DeclarationSyntax::Struct(structure)] = module.declarations() else {
+            panic!("test source should contain exactly one struct");
+        };
+
+        structure.as_ref().clone()
     }
 
     fn generic_parameter_syntax(
