@@ -1,39 +1,161 @@
-//! Generic-LIR boundary contract for checked immutable local HIR.
+//! Public value-flow contracts for immutable locals in generic LIR.
 //!
-//! later implementation establishes local identity, places, and reads in semantic HIR;
-//! later implementation owns their value-flow translation. The intermediate compiler
-//! must report that missing lowering capability as a structured diagnostic,
-//! never panic or silently discard a checked local program.
+//! HIR deliberately represents a local name as a readable place, but the
+//! current immutable subset needs no runtime storage. Lowering evaluates the
+//! binding initializer once and treats every subsequent read as an alias of
+//! that exact function-local SSA value. These contracts observe that boundary
+//! through public LIR identities: a binding or read must never create a second
+//! instruction, value, load, or store.
 
+use lace_ir::{
+    GenericLIRCallableReference, GenericLIRFunction, GenericLIRInstruction,
+    GenericLIRInstructionKind, GenericLIRProgram, GenericLIRTerminatorKind, GenericLIRValueID,
+};
 use lace_literate::TokenRange;
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
 
 #[test]
-fn checked_local_hir_reaches_a_structured_lowering_boundary() {
-    let text = "func main() -> Int { let value = 7\nreturn value }\n";
-    let checked = lace_sema::check_module(&parse_module(text))
-        .expect("the inferred local should be valid semantic HIR");
-    let error = lace_ir::lower_checked_program(&checked)
-        .expect_err("immutable local value flow belongs to later implementation");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("the unsupported lowering boundary should emit one diagnostic");
+fn inferred_and_ascribed_locals_reuse_initializer_values_in_calls_and_returns() {
+    let program = lower(
+        "func relay(value: Int32) -> Int32 { return value }\n\
+         func inferred(value: Int32) -> Int32 {\n\
+             let local = relay(value)\n\
+             return relay(local)\n\
+         }\n\
+         func ascribed(value: Int32) -> Int32 {\n\
+             let local: Int32 = relay(value)\n\
+             return local\n\
+         }\n",
+    );
+    let relay = function_named(&program, "relay");
+
+    let inferred = function_named(&program, "inferred");
+    let [inferred_parameter] = inferred.parameters() else {
+        panic!("inferred should retain its source parameter")
+    };
+    let inferred_block = only_block(inferred);
+    let [initializer, consumer] = inferred_block.instructions() else {
+        panic!("inferred should evaluate exactly its two written calls")
     };
 
-    assert_eq!(
-        diagnostic.message(),
-        "immutable local value flow is not lowered yet"
+    assert_direct_call(initializer, relay, &[inferred_parameter.value()]);
+    assert_direct_call(consumer, relay, &[initializer.result()]);
+    assert_return(inferred_block, consumer.result());
+
+    let ascribed = function_named(&program, "ascribed");
+    let [ascribed_parameter] = ascribed.parameters() else {
+        panic!("ascribed should retain its source parameter")
+    };
+    let ascribed_block = only_block(ascribed);
+    let [initializer] = ascribed_block.instructions() else {
+        panic!("the ascribed binding should evaluate its initializer once")
+    };
+
+    assert_direct_call(initializer, relay, &[ascribed_parameter.value()]);
+    assert_return(ascribed_block, initializer.result());
+}
+
+#[test]
+fn a_generic_local_aliases_its_symbolically_typed_parameter() {
+    let program = lower(
+        "func identity<T>(value: T) -> T {\n\
+             let local = value\n\
+             return local\n\
+         }\n",
     );
-    assert_eq!(
-        diagnostic.primary().message(),
-        "generic LIR support for local bindings belongs to later implementation"
+    let identity = function_named(&program, "identity");
+    let [parameter] = identity.parameters() else {
+        panic!("identity should retain its symbolically typed parameter")
+    };
+    let block = only_block(identity);
+
+    assert!(
+        block.instructions().is_empty(),
+        "binding and reading an immutable local must not materialize runtime operations"
     );
-    let binding_start = text.find("let value = 7").unwrap();
-    assert_eq!(diagnostic.primary().span().start().offset(), binding_start);
-    assert_eq!(
-        diagnostic.primary().span().end().offset(),
-        binding_start + "let value = 7".len()
+    assert_eq!(parameter.type_(), identity.return_type());
+    assert_return(block, parameter.value());
+}
+
+#[test]
+fn a_unit_local_reuses_the_call_value_that_initialized_it() {
+    let program = lower(
+        "func make() -> Unit { return () }\n\
+         func relay() -> Unit {\n\
+             let local: Unit = make()\n\
+             return local\n\
+         }\n",
     );
+    let make = function_named(&program, "make");
+    let relay = function_named(&program, "relay");
+    let relay_block = only_block(relay);
+    let [initializer] = relay_block.instructions() else {
+        panic!("the Unit initializer call should be evaluated exactly once")
+    };
+
+    assert_direct_call(initializer, make, &[]);
+    assert_eq!(initializer.result_type(), relay.return_type());
+    assert_return(relay_block, initializer.result());
+}
+
+fn assert_direct_call(
+    instruction: &GenericLIRInstruction,
+    expected_target: &GenericLIRFunction,
+    expected_arguments: &[GenericLIRValueID],
+) {
+    let GenericLIRInstructionKind::Call {
+        callable: GenericLIRCallableReference::Function(target),
+        arguments,
+    } = instruction.kind()
+    else {
+        panic!("the source call should lower to an exact Lace function reference")
+    };
+
+    assert_eq!(target.template(), expected_target.id());
+    assert_eq!(arguments, expected_arguments);
+}
+
+fn function_named<'program>(
+    program: &'program GenericLIRProgram,
+    expected_name: &str,
+) -> &'program GenericLIRFunction {
+    let matching = program
+        .functions()
+        .iter()
+        .filter(|function| {
+            let declaration = program
+                .declaration(function.declaration())
+                .expect("function declarations belong to their generic LIR program");
+            program
+                .binding(declaration.binding())
+                .and_then(|binding| binding.name().text())
+                == Some(expected_name)
+        })
+        .collect::<Vec<_>>();
+    let [function] = matching.as_slice() else {
+        panic!("expected one lowered function named `{expected_name}`, found {matching:#?}")
+    };
+    function
+}
+
+fn only_block(function: &GenericLIRFunction) -> &lace_ir::GenericLIRBlock {
+    let [block] = function.blocks() else {
+        panic!("the source function should lower to one entry block")
+    };
+    block
+}
+
+fn assert_return(block: &lace_ir::GenericLIRBlock, expected: GenericLIRValueID) {
+    let GenericLIRTerminatorKind::Return(actual) = block.terminator().kind();
+    assert_eq!(*actual, expected);
+}
+
+fn lower(text: &str) -> GenericLIRProgram {
+    let checked = lace_sema::check_module(&parse_module(text))
+        .expect("the immutable-local lowering contract should pass semantic analysis");
+    lace_ir::lower_checked_program(&checked)
+        .expect("checked immutable locals should lower as generic-LIR value flow")
 }
 
 fn parse_module(text: &str) -> ModuleSyntax {
@@ -50,5 +172,5 @@ fn parse_module(text: &str) -> ModuleSyntax {
         .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
 
     lace_syntax::parse_module_chunk(&lexed, module_chunk)
-        .expect("the local-lowering fixture should parse")
+        .expect("the immutable-local lowering contract should parse")
 }

@@ -1,0 +1,30 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --emit executable -o %{artifact}
+// RUN: exit 37 -- %{artifact}
+
+// A generic function may name its parameter through an immutable local without
+// adding a runtime copy. Specialization must preserve that value flow.
+func identity<T>(value: T) -> T
+{
+    let local = value
+    return local
+}
+
+func relay_unit(value: Unit) -> Unit
+{
+    let local = value
+    return local
+}
+
+func main() -> Int32
+{
+    // Both contextual checking and inferred checking feed the same immutable
+    // SSA flow. Unit follows that path before LLVM erases it, while the final
+    // wildcard retains its call solely for evaluation.
+    let relayed_unit = relay_unit(())
+    let _ = relayed_unit
+    let answer: Int32 = identity<Int32>(37)
+    let relayed = answer
+    let _ = identity<Int32>(relayed)
+    return relayed
+}

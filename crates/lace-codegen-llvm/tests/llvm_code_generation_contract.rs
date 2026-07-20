@@ -42,6 +42,45 @@ fn returned_parameters_are_seeded_for_textual_and_object_emission() {
 }
 
 #[test]
+fn immutable_local_aliases_reach_llvm_without_storage_operations() {
+    let program = monomorphic_program(
+        "func identity<T>(value: T) -> T {\n\
+             let local = value\n\
+             return local\n\
+         }\n\
+         func relay_unit(value: Unit) -> Unit {\n\
+             let local = value\n\
+             return local\n\
+         }\n\
+         func main() -> Int32 {\n\
+             let unit = relay_unit(())\n\
+             let _ = unit\n\
+             let answer: Int32 = identity<Int32>(37)\n\
+             return answer\n\
+         }\n",
+    );
+    let identity = only_function_named(&program, "identity");
+    let relay_unit = only_function_named(&program, "relay_unit");
+    let llvm_ir = generate_llvm_ir(&program).expect("immutable SSA aliases should generate");
+    let object = generate_object(&program).expect("immutable SSA aliases should form an object");
+
+    assert!(llvm_ir.contains(&format!(
+        "define i32 @{}(i32 %value)",
+        identity.linkage_name()
+    )));
+    assert!(llvm_ir.contains("ret i32 %value"));
+    assert!(llvm_ir.contains(&format!("define void @{}()", relay_unit.linkage_name())));
+    assert!(llvm_ir.contains("ret void"));
+    for storage_operation in ["alloca", " load ", " store "] {
+        assert!(
+            !llvm_ir.contains(storage_operation),
+            "immutable SSA aliases must not introduce `{storage_operation}`:\n{llvm_ir}"
+        );
+    }
+    assert!(!object.is_empty());
+}
+
+#[test]
 fn forward_calls_use_predeclared_exact_targets_in_textual_and_object_emission() {
     let program = monomorphic_program(
         "func caller(value: Int32) -> Int32 { return later(value) }\n\

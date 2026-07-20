@@ -35,6 +35,24 @@ fn a_direct_type_application_specializes_signatures_values_and_call_results() {
 }
 
 #[test]
+fn a_generic_local_remains_an_ssa_alias_after_type_specialization() {
+    let dump = specialized_dump(
+        "func identity<T>(value: T) -> T {\n\
+             let local = value\n\
+             return local\n\
+         }\n\
+         func main() -> Int32 { return identity<Int32>(17) }\n",
+    );
+    let functions = parse_functions(&dump);
+    let identity = only_function_named(&functions, "identity");
+    let main = only_function_named(&functions, "main");
+
+    assert_eq!(identity.signature, "(%0: Int32) -> Int32");
+    assert_body_line(identity, "return %0");
+    assert_single_returned_call(main, &identity.linkage, "%0", "Int32");
+}
+
+#[test]
 fn unit_values_calls_and_aliases_survive_type_specialization() {
     let source = "alias Done = Unit\n\
                   func identity<T>(value: T) -> T { return value }\n\

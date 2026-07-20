@@ -138,6 +138,30 @@ fn direct_calls_and_specialization_origins_use_only_monomorphic_function_ids() {
 }
 
 #[test]
+fn a_generic_immutable_local_seals_as_the_parameter_value_it_aliases() {
+    let program = monomorphize(
+        "func identity<T>(value: T) -> T {\n\
+             let local = value\n\
+             return local\n\
+         }\n\
+         func main() -> Int32 { return identity<Int32>(17) }\n",
+    );
+    let identity = function_named(&program, "identity");
+    let [parameter] = identity.parameters() else {
+        panic!("identity<Int32> should retain its monomorphic parameter")
+    };
+    let block = only_block(identity);
+
+    assert!(
+        block.instructions().is_empty(),
+        "sealing an immutable alias must not invent storage or a copy instruction"
+    );
+    assert_eq!(parameter.type_(), MonomorphicLIRType::Int32);
+    assert_eq!(identity.return_type(), MonomorphicLIRType::Int32);
+    assert_return(block, parameter.value());
+}
+
+#[test]
 fn unit_values_survive_sealing_as_ordinary_typed_ssa_values() {
     const SOURCE: &str = "alias Done = Unit\n\
          func identity<T>(value: T) -> T { return value }\n\

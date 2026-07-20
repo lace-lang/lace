@@ -74,6 +74,56 @@ fn wildcard_binding_lowering_preserves_the_checked_int_computation() {
     ));
 }
 
+#[test]
+fn wildcard_binding_evaluates_a_call_once_without_publishing_an_alias() {
+    let checked = lace_sema::check_module(&parse_module(
+        "func observe(value: Int32) -> Int32 { return value }\n\
+         func main() -> Int32 {\n\
+             let _ = observe(7)\n\
+             return 9\n\
+         }\n",
+    ))
+    .expect("discarding a call result should pass semantic analysis");
+    let lir = lace_ir::lower_checked_program(&checked)
+        .expect("a wildcard should preserve its initializer without creating a local alias");
+    let observe = lir
+        .functions()
+        .iter()
+        .find(|function| function.linkage_stem() == "observe")
+        .expect("observe should lower as a callable template");
+    let main = lir
+        .functions()
+        .iter()
+        .find(|function| function.linkage_stem() == "main")
+        .expect("main should lower as the entry function");
+    let [block] = main.blocks() else {
+        panic!("main should lower to one entry block")
+    };
+    let [argument, call, returned] = block.instructions() else {
+        panic!("only the written argument, call, and return literal should define values")
+    };
+    let lace_ir::GenericLIRInstructionKind::Call {
+        callable: lace_ir::GenericLIRCallableReference::Function(target),
+        arguments,
+    } = call.kind()
+    else {
+        panic!("the wildcard initializer should remain one direct call")
+    };
+
+    assert!(matches!(
+        argument.kind(),
+        lace_ir::GenericLIRInstructionKind::IntegerConstant(7)
+    ));
+    assert_eq!(target.template(), observe.id());
+    assert_eq!(arguments, &[argument.result()]);
+    assert!(matches!(
+        returned.kind(),
+        lace_ir::GenericLIRInstructionKind::IntegerConstant(9)
+    ));
+    let lace_ir::GenericLIRTerminatorKind::Return(returned_value) = block.terminator().kind();
+    assert_eq!(*returned_value, returned.result());
+}
+
 fn parse_module(text: &str) -> ModuleSyntax {
     let mut sources = SourceManager::new();
     let source_id = sources.add_source("discard-lowering-contract.lace", text);
