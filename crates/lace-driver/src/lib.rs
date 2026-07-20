@@ -3621,10 +3621,13 @@ mod tests {
         };
 
         assert_eq!(source_name, &path.display().to_string());
-        assert_eq!(source.diagnostic().message(), "expected a statement");
+        assert_eq!(
+            source.diagnostic().message(),
+            "expected statement terminator"
+        );
         assert_eq!(
             source.diagnostic().primary().message(),
-            "this token cannot start a statement"
+            "expected `;`, a line break, a closing delimiter, or end of input"
         );
     }
 
@@ -3650,10 +3653,13 @@ mod tests {
         let CompileError::ParseSource { source, .. } = error.error() else {
             panic!("the nested scrap must be parsed before the implementation capability check")
         };
-        assert_eq!(source.diagnostic().message(), "expected a statement");
+        assert_eq!(
+            source.diagnostic().message(),
+            "expected statement terminator"
+        );
         assert_eq!(
             source.diagnostic().primary().message(),
-            "this token cannot start a statement"
+            "expected `;`, a line break, a closing delimiter, or end of input"
         );
     }
 
@@ -3862,10 +3868,13 @@ mod tests {
         };
 
         assert_eq!(source_name, &path.display().to_string());
-        assert_eq!(source.diagnostic().message(), "expected a statement");
+        assert_eq!(
+            source.diagnostic().message(),
+            "expected statement terminator"
+        );
         assert_eq!(
             source.diagnostic().primary().message(),
-            "this token cannot start a statement"
+            "expected `;`, a line break, a closing delimiter, or end of input"
         );
     }
 

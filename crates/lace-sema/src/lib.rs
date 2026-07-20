@@ -4771,6 +4771,10 @@ impl<'syntax> SemanticChecker<'syntax> {
         expression: &ExpressionSyntax,
     ) -> CheckedTypeTerm {
         let (message, label) = match expression {
+            ExpressionSyntax::Tuple(_) => (
+                "tuple expressions in type annotations are not implemented yet",
+                "the syntax is valid, but Unit and tuple type elaboration are not available yet",
+            ),
             ExpressionSyntax::EmptyArrayLiteral(_) => (
                 "empty array literals in type annotations are not implemented yet",
                 "the syntax is valid, but this collection literal does not denote a type here",
@@ -5047,6 +5051,20 @@ impl<'syntax> SemanticChecker<'syntax> {
         environment: &FunctionBodyEnvironment<'_>,
     ) -> Option<CheckedStatementDraft> {
         match statement {
+            StatementSyntax::Expression(statement) => {
+                self.emit_inference_diagnostic(
+                    statement_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "expression statements are not checked yet",
+                        Label::new(
+                            statement.span(),
+                            "the parser preserves this statement, but semantic checking is not available yet",
+                        ),
+                    ),
+                );
+                None
+            }
             StatementSyntax::DiscardBinding(statement) => {
                 Some(self.check_discard_statement(statement_root, statement, environment))
             }
@@ -5893,6 +5911,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 self.pre_check_compile_time_infix_sequence(inference_root, sequence, environment)
             }
             ExpressionSyntax::StringLiteral(_)
+            | ExpressionSyntax::Tuple(_)
             | ExpressionSyntax::EmptyArrayLiteral(_)
             | ExpressionSyntax::Call(_)
             | ExpressionSyntax::GenericApplication(_)

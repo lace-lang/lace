@@ -988,6 +988,8 @@ impl ParsedScrapDefinitionBody {
 /// A statement syntax node.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StatementSyntax {
+    /// An ordinary expression used as a statement.
+    Expression(ExpressionStatementSyntax),
     /// A `let _ = expression` discard binding.
     DiscardBinding(DiscardBindingStatementSyntax),
     /// A `return` statement.
@@ -1000,6 +1002,7 @@ impl StatementSyntax {
     /// Returns the source span covered by this statement.
     pub fn span(&self) -> Span {
         match self {
+            StatementSyntax::Expression(statement) => statement.span(),
             StatementSyntax::DiscardBinding(statement) => statement.span(),
             StatementSyntax::Return(statement) => statement.span(),
             StatementSyntax::ScrapReference(statement) => statement.span(),
@@ -1028,6 +1031,37 @@ impl ScrapReferenceSyntax {
     /// Returns the source span covered by this scrap reference.
     pub fn span(&self) -> Span {
         self.token.span()
+    }
+}
+
+/// Concrete syntax for an ordinary expression statement.
+///
+/// This node records the source-level intent to evaluate an expression as a
+/// statement. It remains distinct from a wildcard discard because parsing does
+/// not decide whether the checked expression's source type makes plain
+/// statement use semantically admissible.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExpressionStatementSyntax {
+    span: Span,
+    expression: ExpressionSyntax,
+    terminator: StatementTerminatorSyntax,
+}
+
+impl ExpressionStatementSyntax {
+    /// Returns the source span covered by this expression statement.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the ordinary expression evaluated by this statement.
+    pub fn expression(&self) -> &ExpressionSyntax {
+        &self.expression
+    }
+
+    /// Returns how the statement was terminated.
+    pub fn terminator(&self) -> &StatementTerminatorSyntax {
+        &self.terminator
     }
 }
 
@@ -1156,6 +1190,8 @@ impl StatementTerminatorSyntax {
 /// An expression syntax node.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExpressionSyntax {
+    /// A tuple expression, including the zero-element `()` form.
+    Tuple(Box<TupleExpressionSyntax>),
     /// An empty array literal expression.
     EmptyArrayLiteral(Box<EmptyArrayLiteralExpressionSyntax>),
     /// An integer literal expression.
@@ -1184,6 +1220,7 @@ impl ExpressionSyntax {
     /// Returns the source span covered by this expression.
     pub fn span(&self) -> Span {
         match self {
+            ExpressionSyntax::Tuple(expression) => expression.span(),
             ExpressionSyntax::EmptyArrayLiteral(expression) => expression.span(),
             ExpressionSyntax::IntegerLiteral(expression)
             | ExpressionSyntax::StringLiteral(expression) => expression.span(),
@@ -1196,6 +1233,49 @@ impl ExpressionSyntax {
             ExpressionSyntax::TypeAscription(expression) => expression.span(),
             ExpressionSyntax::InfixOperatorSequence(expression) => expression.span(),
         }
+    }
+}
+
+/// Concrete syntax for a parenthesized tuple expression.
+///
+/// Tuple delimiters, elements, and separating commas have independent source
+/// provenance. The current parser constructs only the zero-element case, while
+/// the representation admits later non-empty tuple parsing without replacing
+/// the Unit syntax node or reconstructing punctuation.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TupleExpressionSyntax {
+    span: Span,
+    left_parenthesis: SyntaxToken,
+    elements: Vec<ExpressionSyntax>,
+    comma_tokens: Vec<SyntaxToken>,
+    right_parenthesis: SyntaxToken,
+}
+
+impl TupleExpressionSyntax {
+    /// Returns the source span from the opening through the closing parenthesis.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the opening parenthesis.
+    pub fn left_parenthesis(&self) -> &SyntaxToken {
+        &self.left_parenthesis
+    }
+
+    /// Returns tuple elements in source order.
+    pub fn elements(&self) -> &[ExpressionSyntax] {
+        &self.elements
+    }
+
+    /// Returns comma separators in source order.
+    pub fn comma_tokens(&self) -> &[SyntaxToken] {
+        &self.comma_tokens
+    }
+
+    /// Returns the closing parenthesis.
+    pub fn right_parenthesis(&self) -> &SyntaxToken {
+        &self.right_parenthesis
     }
 }
 
@@ -2372,27 +2452,51 @@ impl<'code> Parser<'code> {
                 .map(StatementSyntax::ScrapReference);
         }
 
-        let Some(construct) = self.construct_for_lookahead(SyntaxCategory::Statement) else {
+        if let Some(construct) = self.construct_for_lookahead(SyntaxCategory::Statement) {
+            return match construct {
+                SyntaxConstruct::DiscardBindingStatement => self
+                    .parse_discard_binding_statement()
+                    .map(StatementSyntax::DiscardBinding),
+                SyntaxConstruct::ReturnStatement => {
+                    self.parse_return_statement().map(StatementSyntax::Return)
+                }
+                SyntaxConstruct::AliasDeclaration
+                | SyntaxConstruct::FunctionDeclaration
+                | SyntaxConstruct::InterfaceDeclaration
+                | SyntaxConstruct::ImplementationDeclaration => {
+                    unreachable!("declarations are not statements")
+                }
+            };
+        }
+
+        // Contextual spellings registered for another grammar category remain
+        // ordinary identifiers here. Only a statement construct selected above
+        // claims its introducer before the expression grammar gets a chance.
+        if !self.current_token_can_start_primary_expression() {
             return Err(self.error_at_current(
                 "expected a statement",
                 "this token cannot start a statement",
             ));
-        };
-
-        match construct {
-            SyntaxConstruct::DiscardBindingStatement => self
-                .parse_discard_binding_statement()
-                .map(StatementSyntax::DiscardBinding),
-            SyntaxConstruct::ReturnStatement => {
-                self.parse_return_statement().map(StatementSyntax::Return)
-            }
-            SyntaxConstruct::AliasDeclaration
-            | SyntaxConstruct::FunctionDeclaration
-            | SyntaxConstruct::InterfaceDeclaration
-            | SyntaxConstruct::ImplementationDeclaration => {
-                unreachable!("declarations are not statements")
-            }
         }
+
+        self.parse_expression_statement()
+            .map(StatementSyntax::Expression)
+    }
+
+    fn parse_expression_statement(&mut self) -> Result<ExpressionStatementSyntax, ParseError> {
+        let expression = self.parse_expression()?;
+        let terminator = self.parse_statement_terminator()?;
+        let end_span = match &terminator {
+            StatementTerminatorSyntax::Semicolon(semicolon) => semicolon.span(),
+            StatementTerminatorSyntax::Implicit => expression.span(),
+        };
+        let span = span_between(expression.span(), end_span);
+
+        Ok(ExpressionStatementSyntax {
+            span,
+            expression,
+            terminator,
+        })
     }
 
     fn parse_discard_binding_statement(
@@ -2592,6 +2696,7 @@ impl<'code> Parser<'code> {
 
     fn parse_primary_expression(&mut self) -> Result<ExpressionSyntax, ParseError> {
         match self.current_token_kind() {
+            Some(TokenKind::LeftParenthesis) => self.parse_parenthesized_or_tuple_expression(),
             Some(TokenKind::IntegerLiteral) => {
                 let token = self.consume_current_token()?;
                 Ok(ExpressionSyntax::IntegerLiteral(LiteralExpressionSyntax {
@@ -2640,6 +2745,46 @@ impl<'code> Parser<'code> {
                 "this token cannot start an expression",
             )),
         }
+    }
+
+    /// Parses the shared parenthesized-expression and tuple-expression prefix.
+    ///
+    /// The zero-element alternative is complete as soon as `)` follows `(`.
+    /// Other alternatives intentionally remain outside this increment, but
+    /// this branch point and [`TupleExpressionSyntax`] retain the grammar and
+    /// provenance needed to add them without changing the Unit representation.
+    ///
+    fn parse_parenthesized_or_tuple_expression(&mut self) -> Result<ExpressionSyntax, ParseError> {
+        let left_parenthesis =
+            self.expect_token_kind(TokenKind::LeftParenthesis, "opening tuple parenthesis")?;
+        if self.current_token_kind() != Some(&TokenKind::RightParenthesis) {
+            let current_is_missing_closer =
+                self.is_at_end() || self.current_token_kind() == Some(&TokenKind::RightBrace);
+            let (message, label) = if current_is_missing_closer {
+                (
+                    "expected `)` to complete the zero-element tuple",
+                    "this tuple expression has no closing parenthesis",
+                )
+            } else {
+                (
+                    "non-empty parenthesized expressions are not implemented yet",
+                    "the prototype currently parses only the zero-element tuple `()`",
+                )
+            };
+
+            return Err(self.error_at_current(message, label));
+        }
+
+        let right_parenthesis = self.consume_current_token()?;
+        let span = span_between(left_parenthesis.span(), right_parenthesis.span());
+
+        Ok(ExpressionSyntax::Tuple(Box::new(TupleExpressionSyntax {
+            span,
+            left_parenthesis,
+            elements: Vec::new(),
+            comma_tokens: Vec::new(),
+            right_parenthesis,
+        })))
     }
 
     fn parse_empty_array_literal_expression(
@@ -2831,6 +2976,7 @@ impl<'code> Parser<'code> {
                 TokenKind::Identifier
                     | TokenKind::IntegerLiteral
                     | TokenKind::StringLiteral
+                    | TokenKind::LeftParenthesis
                     | TokenKind::LeftBracket
             )
         )
@@ -3457,10 +3603,10 @@ mod tests {
             parse_statement_sequence(&lexed, TokenRange::new(0, lexed.tokens().len())).unwrap_err();
         let diagnostic = error.diagnostic();
 
-        assert_eq!(diagnostic.message(), "expected a statement");
+        assert_eq!(diagnostic.message(), "expected statement terminator");
         assert_eq!(
             diagnostic.primary().message(),
-            "this token cannot start a statement"
+            "expected `;`, a line break, a closing delimiter, or end of input"
         );
     }
 
@@ -3534,10 +3680,10 @@ mod tests {
                 .unwrap_err();
         let diagnostic = error.diagnostic();
 
-        assert_eq!(diagnostic.message(), "expected a statement");
+        assert_eq!(diagnostic.message(), "expected statement terminator");
         assert_eq!(
             diagnostic.primary().message(),
-            "this token cannot start a statement"
+            "expected `;`, a line break, a closing delimiter, or end of input"
         );
         assert_eq!(diagnostic.secondary_labels().len(), 1);
         assert_eq!(

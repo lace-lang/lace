@@ -230,6 +230,23 @@ impl<'syntax> SemanticChecker<'syntax> {
         environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
         match expression {
+            ExpressionSyntax::Tuple(_) => {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "tuple expressions are not checked yet",
+                        Label::new(
+                            expression.span(),
+                            "the parser preserves this tuple, but Unit and tuple elaboration are not available yet",
+                        ),
+                    ),
+                );
+                PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
+                    expression.span(),
+                    self.types.error(),
+                )))
+            }
             ExpressionSyntax::EmptyArrayLiteral(expression) => {
                 let classifier = self
                     .solver
