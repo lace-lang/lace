@@ -288,6 +288,9 @@ impl<'syntax> SemanticChecker<'syntax> {
         environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
         match expression {
+            ExpressionSyntax::Parenthesized(parenthesized) => {
+                self.precheck_expression(inference_root, parenthesized.expression(), environment)
+            }
             ExpressionSyntax::Tuple(expression) if expression.elements().is_empty() => {
                 self.prechecked_unit_expression(expression.span())
             }

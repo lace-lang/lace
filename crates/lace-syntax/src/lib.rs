@@ -1392,6 +1392,9 @@ impl StatementTerminatorSyntax {
 /// An expression syntax node.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExpressionSyntax {
+    /// An expression enclosed in parentheses for explicit grouping.
+    ///
+    Parenthesized(Box<ParenthesizedExpressionSyntax>),
     /// A tuple expression, including the zero-element `()` form.
     Tuple(Box<TupleExpressionSyntax>),
     /// An empty array literal expression.
@@ -1424,6 +1427,7 @@ impl ExpressionSyntax {
     /// Returns the source span covered by this expression.
     pub fn span(&self) -> Span {
         match self {
+            ExpressionSyntax::Parenthesized(expression) => expression.span(),
             ExpressionSyntax::Tuple(expression) => expression.span(),
             ExpressionSyntax::EmptyArrayLiteral(expression) => expression.span(),
             ExpressionSyntax::IntegerLiteral(expression)
@@ -1438,6 +1442,62 @@ impl ExpressionSyntax {
             ExpressionSyntax::TypeAscription(expression) => expression.span(),
             ExpressionSyntax::InfixOperatorSequence(expression) => expression.span(),
         }
+    }
+
+    /// Returns the first enclosed expression that is not parenthesized.
+    ///
+    /// Syntax clients use this operation when parentheses have completed their
+    /// grouping role and the enclosed semantic category is what matters. The
+    /// original node remains available to clients that need delimiter or outer
+    /// span provenance.
+    ///
+    pub fn unparenthesized(&self) -> &ExpressionSyntax {
+        let mut expression = self;
+        while let ExpressionSyntax::Parenthesized(parenthesized) = expression {
+            expression = parenthesized.expression();
+        }
+        expression
+    }
+}
+
+/// Concrete syntax for one expression enclosed in grouping parentheses.
+///
+/// Parentheses determine which operators belong to the nested expression, but
+/// they do not create a value or type constructor of their own. Keeping this
+/// node distinct from [`TupleExpressionSyntax`] preserves that semantic
+/// distinction while retaining both delimiters for source-faithful tools.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParenthesizedExpressionSyntax {
+    span: Span,
+    left_parenthesis: SyntaxToken,
+    expression: ExpressionSyntax,
+    right_parenthesis: SyntaxToken,
+}
+
+impl ParenthesizedExpressionSyntax {
+    /// Returns the source span from the opening through the closing parenthesis.
+    ///
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the opening parenthesis.
+    ///
+    pub fn left_parenthesis(&self) -> &SyntaxToken {
+        &self.left_parenthesis
+    }
+
+    /// Returns the independently grouped expression inside the parentheses.
+    ///
+    pub fn expression(&self) -> &ExpressionSyntax {
+        &self.expression
+    }
+
+    /// Returns the closing parenthesis.
+    ///
+    pub fn right_parenthesis(&self) -> &SyntaxToken {
+        &self.right_parenthesis
     }
 }
 
@@ -3203,44 +3263,54 @@ impl<'code> Parser<'code> {
         }
     }
 
-    /// Parses the shared parenthesized-expression and tuple-expression prefix.
+    /// Parses the two implemented meanings of a parenthesis-delimited prefix.
     ///
-    /// The zero-element alternative is complete as soon as `)` follows `(`.
-    /// Other alternatives intentionally remain outside this increment, but
-    /// this branch point and [`TupleExpressionSyntax`] retain the grammar and
-    /// provenance needed to add them without changing the Unit representation.
+    /// Empty parentheses are the zero-element tuple that denotes Unit. A
+    /// nonempty pair instead groups one complete expression, including an
+    /// independently collected infix sequence. A comma distinguishes the
+    /// still-unsupported nonempty tuple grammar after that first expression;
+    /// diagnosing it here avoids misrepresenting a tuple as grouping.
     ///
     fn parse_parenthesized_or_tuple_expression(&mut self) -> Result<ExpressionSyntax, ParseError> {
         let left_parenthesis =
-            self.expect_token_kind(TokenKind::LeftParenthesis, "opening tuple parenthesis")?;
-        if self.current_token_kind() != Some(&TokenKind::RightParenthesis) {
-            let current_is_missing_closer =
-                self.is_at_end() || self.current_token_kind() == Some(&TokenKind::RightBrace);
-            let (message, label) = if current_is_missing_closer {
-                (
-                    "expected `)` to complete the zero-element tuple",
-                    "this tuple expression has no closing parenthesis",
-                )
-            } else {
-                (
-                    "non-empty parenthesized expressions are not implemented yet",
-                    "the prototype currently parses only the zero-element tuple `()`",
-                )
-            };
+            self.expect_token_kind(TokenKind::LeftParenthesis, "opening parenthesis")?;
+        if self.current_token_kind() == Some(&TokenKind::RightParenthesis) {
+            let right_parenthesis = self.consume_current_token()?;
+            let span = span_between(left_parenthesis.span(), right_parenthesis.span());
 
-            return Err(self.error_at_current(message, label));
+            return Ok(ExpressionSyntax::Tuple(Box::new(TupleExpressionSyntax {
+                span,
+                left_parenthesis,
+                elements: Vec::new(),
+                comma_tokens: Vec::new(),
+                right_parenthesis,
+            })));
         }
 
+        let expression = self.parse_expression()?;
+        if self.current_token_kind() == Some(&TokenKind::Comma) {
+            return Err(self.error_at_current(
+                "non-empty tuple expressions are not implemented yet",
+                "this comma starts a non-empty tuple",
+            ));
+        }
+        if self.current_token_kind() != Some(&TokenKind::RightParenthesis) {
+            return Err(self.error_at_current(
+                "expected `)` to close parenthesized expression",
+                "this parenthesized expression has no closing delimiter",
+            ));
+        }
         let right_parenthesis = self.consume_current_token()?;
         let span = span_between(left_parenthesis.span(), right_parenthesis.span());
 
-        Ok(ExpressionSyntax::Tuple(Box::new(TupleExpressionSyntax {
-            span,
-            left_parenthesis,
-            elements: Vec::new(),
-            comma_tokens: Vec::new(),
-            right_parenthesis,
-        })))
+        Ok(ExpressionSyntax::Parenthesized(Box::new(
+            ParenthesizedExpressionSyntax {
+                span,
+                left_parenthesis,
+                expression,
+                right_parenthesis,
+            },
+        )))
     }
 
     fn parse_empty_array_literal_expression(

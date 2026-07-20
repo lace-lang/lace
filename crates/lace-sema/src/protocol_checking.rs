@@ -1227,11 +1227,13 @@ impl<'syntax> SemanticChecker<'syntax> {
         scope: crate::ScopeID,
         parameters: &[GenericParameterSignature],
     ) -> Option<(ProtocolConstructorID, Vec<SpecializationArgument>)> {
+        let expression = expression.unparenthesized();
         let (base, arguments): (&crate::IdentifierExpressionSyntax, &[ExpressionSyntax]) =
             match expression {
                 ExpressionSyntax::Identifier(base) => (base, &[]),
                 ExpressionSyntax::GenericApplication(application) => {
-                    let ExpressionSyntax::Identifier(base) = application.base() else {
+                    let ExpressionSyntax::Identifier(base) = application.base().unparenthesized()
+                    else {
                         self.diagnose_interface_expression(inference_root, expression);
                         return None;
                     };

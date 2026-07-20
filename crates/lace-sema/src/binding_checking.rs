@@ -206,7 +206,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         type_expression: &ExpressionSyntax,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> CheckedTypeTerm {
-        if let ExpressionSyntax::Identifier(identifier) = type_expression {
+        if let ExpressionSyntax::Identifier(identifier) = type_expression.unparenthesized() {
             let name = identifier.name().text();
             if let Some(local) = environment.find_active_local_type_shadow(name) {
                 if local.stored_type.contains_error() {

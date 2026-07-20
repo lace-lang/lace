@@ -214,45 +214,12 @@ fn resolved_statement_scrap_definitions_preserve_expression_statements() {
     ));
 }
 
-#[test]
-fn malformed_parenthesized_forms_report_the_first_unimplemented_or_missing_part() {
-    assert_parenthesized_error(
-        "func malformed() { (value) }\n",
-        "value",
-        "non-empty parenthesized expressions are not implemented yet",
-    );
-    assert_parenthesized_error(
-        "func malformed() { (,) }\n",
-        ",",
-        "non-empty parenthesized expressions are not implemented yet",
-    );
-    assert_parenthesized_error(
-        "func malformed() { ( }\n",
-        "}",
-        "expected `)` to complete the zero-element tuple",
-    );
-}
-
 fn only_function(module: &ModuleSyntax) -> &lace_syntax::FunctionDeclarationSyntax {
     let [DeclarationSyntax::Function(function)] = module.declarations() else {
         panic!("the test module should contain one function declaration");
     };
 
     function
-}
-
-fn assert_parenthesized_error(text: &str, unexpected: &str, expected_message: &str) {
-    let error =
-        parse_module_result(text).expect_err("the malformed parentheses should be rejected");
-    let diagnostic = error.diagnostic();
-    let unexpected_start = text.find(unexpected).unwrap();
-
-    assert_eq!(diagnostic.message(), expected_message);
-    assert_span(
-        diagnostic.primary().span(),
-        unexpected_start,
-        unexpected_start + unexpected.len(),
-    );
 }
 
 fn assert_token(token: &lace_syntax::SyntaxToken, kind: TokenKind, text: &str) {

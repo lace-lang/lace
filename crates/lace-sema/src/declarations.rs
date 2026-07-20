@@ -1828,7 +1828,8 @@ impl DeclarationIndex {
             .iter()
             .enumerate()
             .filter_map(|(parameter_ordinal, parameter)| {
-                let ExpressionSyntax::Some(some) = parameter.type_expression()? else {
+                let ExpressionSyntax::Some(some) = parameter.type_expression()?.unparenthesized()
+                else {
                     return None;
                 };
                 Some((parameter_ordinal, some.span()))

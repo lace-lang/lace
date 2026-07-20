@@ -3096,7 +3096,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         alias: &AliasDeclarationSyntax,
         starting_scope: ScopeID,
     ) -> CompileTimeTerm {
-        let ExpressionSyntax::Identifier(identifier) = alias.value() else {
+        let ExpressionSyntax::Identifier(identifier) = alias.value().unparenthesized() else {
             self.emit_inference_diagnostic(
                 inference_root,
                 Diagnostic::new(
@@ -3633,7 +3633,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             .iter()
             .enumerate()
             .filter_map(|(parameter_ordinal, parameter)| {
-                let ExpressionSyntax::Some(syntax) = parameter.type_expression()? else {
+                let ExpressionSyntax::Some(syntax) = parameter.type_expression()?.unparenthesized()
+                else {
                     return None;
                 };
                 Some((parameter_ordinal, syntax.as_ref()))
@@ -3856,10 +3857,11 @@ impl<'syntax> SemanticChecker<'syntax> {
         expression: &ExpressionSyntax,
         environment: GenericTelescopeTypeEnvironment<'_>,
     ) -> GenericParameterAnnotationClassification {
-        let (base, is_plain_identifier) = match expression {
+        let (base, is_plain_identifier) = match expression.unparenthesized() {
             ExpressionSyntax::Identifier(identifier) => (identifier, true),
             ExpressionSyntax::GenericApplication(application) => {
-                let ExpressionSyntax::Identifier(identifier) = application.base() else {
+                let ExpressionSyntax::Identifier(identifier) = application.base().unparenthesized()
+                else {
                     return GenericParameterAnnotationClassification::DeclaredType(
                         self.resolve_telescope_type_expression(
                             inference_root,
@@ -4342,10 +4344,13 @@ impl<'syntax> SemanticChecker<'syntax> {
                         .copied()
                         .flatten()
                     {
-                        assert!(matches!(type_expression, ExpressionSyntax::Some(_)));
+                        assert!(matches!(
+                            type_expression.unparenthesized(),
+                            ExpressionSyntax::Some(_)
+                        ));
                         return opaque_type;
                     }
-                    if let ExpressionSyntax::Any(_) = type_expression {
+                    if let ExpressionSyntax::Any(_) = type_expression.unparenthesized() {
                         self.emit_inference_diagnostic(
                             inference_root,
                             Diagnostic::new(
@@ -4400,7 +4405,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .collect();
         let return_type = if let Some(return_type_clause) = signature.return_type() {
             let expression = return_type_clause.type_expression();
-            match expression {
+            match expression.unparenthesized() {
                 ExpressionSyntax::Some(_) => {
                     self.emit_inference_diagnostic(
                         inference_root,
@@ -4458,6 +4463,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         starting_scope: ScopeID,
         generic_parameters: &[GenericParameterSignature],
     ) -> CheckedTypeTerm {
+        let expression = expression.unparenthesized();
         if matches!(expression, ExpressionSyntax::Tuple(tuple) if tuple.elements().is_empty()) {
             return self.types.unit();
         }
@@ -5348,6 +5354,9 @@ impl<'syntax> SemanticChecker<'syntax> {
         expression: &ExpressionSyntax,
     ) -> CheckedTypeTerm {
         let (message, label) = match expression {
+            ExpressionSyntax::Parenthesized(_) => {
+                unreachable!("type-expression resolution removes grouping before diagnosis")
+            }
             ExpressionSyntax::Tuple(_) => (
                 "non-empty tuple expressions in type annotations are not implemented yet",
                 "only the zero-element Unit type is part of the current semantic subset",
@@ -5422,6 +5431,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         expression: &ExpressionSyntax,
         environment: GenericTelescopeTypeEnvironment<'_>,
     ) -> CheckedTypeTerm {
+        let expression = expression.unparenthesized();
         if matches!(expression, ExpressionSyntax::Tuple(tuple) if tuple.elements().is_empty()) {
             return self.types.unit();
         }
@@ -6535,7 +6545,10 @@ impl<'syntax> SemanticChecker<'syntax> {
         expression: &CallExpressionSyntax,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
-        let (callee_name, callee_span, callee, signature) = match expression.callee() {
+        let (callee_name, callee_span, callee, signature) = match expression
+            .callee()
+            .unparenthesized()
+        {
             ExpressionSyntax::Identifier(callee_syntax) => {
                 if let Some(local) = environment
                     .resolve_active_local(callee_syntax.name().text(), callee_syntax.span())
@@ -6662,7 +6675,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 )
             }
             ExpressionSyntax::GenericApplication(application) => {
-                if let ExpressionSyntax::Identifier(base) = application.base() {
+                if let ExpressionSyntax::Identifier(base) = application.base().unparenthesized() {
                     if let Some(local) =
                         environment.resolve_active_local(base.name().text(), base.span())
                     {
@@ -6850,7 +6863,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let mut generic_argument_names = Vec::with_capacity(application.arguments().len());
         for argument in application.arguments() {
             generic_argument_spans.push(argument.span());
-            generic_argument_names.push(match argument {
+            generic_argument_names.push(match argument.unparenthesized() {
                 ExpressionSyntax::Identifier(identifier) => {
                     Some(identifier.name().text().to_owned())
                 }
@@ -6910,7 +6923,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         application: &GenericApplicationExpressionSyntax,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> Option<(String, Span, DeclRef, CallableSignature)> {
-        let ExpressionSyntax::Identifier(base) = application.base() else {
+        let ExpressionSyntax::Identifier(base) = application.base().unparenthesized() else {
             self.emit_inference_diagnostic(
                 inference_root,
                 Diagnostic::new(
@@ -7049,7 +7062,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         expression: &ExpressionSyntax,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> Option<SpecializationArgument> {
-        match expression {
+        match expression.unparenthesized() {
             ExpressionSyntax::IntegerLiteral(literal) => {
                 let value = match literal.token().text().parse::<i32>() {
                     Ok(value) => value,
@@ -7079,6 +7092,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
             ExpressionSyntax::InfixOperatorSequence(sequence) => {
                 self.pre_check_compile_time_infix_sequence(inference_root, sequence, environment)
+            }
+            ExpressionSyntax::Parenthesized(_) => {
+                unreachable!("compile-time argument checking removes grouping before dispatch")
             }
             ExpressionSyntax::BooleanLiteral(_)
             | ExpressionSyntax::StringLiteral(_)
@@ -7342,7 +7358,9 @@ impl<'syntax> SemanticChecker<'syntax> {
         let diagnostic = match &error {
             GenericSpecializationError::RuntimeOnlyArgument { argument_index, .. } => {
                 let argument = argument.expect("runtime-only errors identify an argument");
-                let label = if let ExpressionSyntax::Identifier(identifier) = argument {
+                let label = if let ExpressionSyntax::Identifier(identifier) =
+                    argument.unparenthesized()
+                {
                     format!(
                         "runtime parameter `{}` cannot be used as a generic argument",
                         identifier.name().text()
