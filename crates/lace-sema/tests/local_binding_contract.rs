@@ -1,11 +1,11 @@
-//! Public contracts for immutable local identity, places, and value reads.
+//! Public contracts for local identity, places, and value reads.
 //!
 //! A local name is source-facing presentation, not the semantic link between
 //! its binding and uses. These tests require HIR to retain a function-owned
-//! identity, a typed read-only place, and an explicit place read whenever a
-//! value context consumes that place. Whole-pattern annotations and wildcard
-//! bindings use the same checked statement representation; only a named
-//! pattern introduces identity-bearing storage.
+//! identity, a typed place with source-selected capabilities, and an explicit
+//! place read whenever a value context consumes that place. Whole-pattern
+//! annotations and wildcard bindings use the same checked statement
+//! representation; only a named pattern introduces identity-bearing storage.
 
 use lace_literate::{DocumentCodeBlock, TokenRange};
 use lace_sema::{
@@ -205,6 +205,42 @@ fn a_scrap_definition_publishes_its_binding_to_following_source() {
         "return from_scrap",
         "from_scrap",
     );
+}
+
+#[test]
+fn a_literate_scrap_preserves_mutable_capabilities_at_its_reference_site() {
+    let text = "func main() -> Int {\n\
+                    <<mutable setup>>\n\
+                    return from_scrap\n\
+                }\n\
+                <<mutable setup>>=\n\
+                    var from_scrap = 5\n";
+    let parsed = parse_source_with_scraps(text);
+    let checked = check_module_with_scraps(0, &parsed.module, &[], &parsed.statement_scraps)
+        .expect("a scrap definition should retain its mutable binding semantics");
+    let main = function_named(&checked, "main");
+    let [HIRStatement::ScrapReference(reference), HIRStatement::Return(returned)] =
+        main.body().statements()
+    else {
+        panic!("main should retain the scrap wrapper before its return");
+    };
+    let [definition] = reference.definition_bodies() else {
+        panic!("the reference should retain its one definition body");
+    };
+    let [HIRStatement::Binding(binding)] = definition.statements() else {
+        panic!("the definition should retain its mutable local binding");
+    };
+    let local = introduced_local(binding);
+    assert!(local.capabilities().is_readable());
+    assert!(local.capabilities().is_writable());
+
+    let HIRExpression::PlaceRead(read) = strip_identity_coercions(returned.expression()) else {
+        panic!("the reference-site return should read the mutable scrap local");
+    };
+    let HIRPlace::Local(place) = read.place();
+    assert_eq!(place.binding(), local.id());
+    assert!(place.capabilities().is_readable());
+    assert!(place.capabilities().is_writable());
 }
 
 #[test]

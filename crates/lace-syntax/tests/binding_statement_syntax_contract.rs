@@ -11,9 +11,9 @@ use lace_lex::{LexedCodeBlock, TokenKind};
 use lace_literate::{chunk_code_block, resolve_scraps_in_document, DocumentCodeBlock, TokenRange};
 use lace_source::{BytePosition, SourceManager, Span};
 use lace_syntax::{
-    parse_resolved_statement_scrap_reference, BindingStatementSyntax, DeclarationSyntax,
-    EmptyArrayLiteralExpressionSyntax, ExpressionSyntax, ModuleSyntax, ParseError,
-    SimpleBindingPatternAtomSyntax, StatementSyntax, StatementTerminatorSyntax,
+    parse_resolved_statement_scrap_reference, BindingIntroducerSyntax, BindingStatementSyntax,
+    DeclarationSyntax, EmptyArrayLiteralExpressionSyntax, ExpressionSyntax, ModuleSyntax,
+    ParseError, SimpleBindingPatternAtomSyntax, StatementSyntax, StatementTerminatorSyntax,
 };
 
 #[test]
@@ -26,7 +26,10 @@ fn unannotated_identifier_and_wildcard_bindings_preserve_source_structure() {
         panic!("the function should contain two binding statements");
     };
 
-    assert_token(named.introducer(), TokenKind::Identifier, "let");
+    let BindingIntroducerSyntax::Let(named_introducer) = named.introducer() else {
+        panic!("the first statement should retain its immutable introducer");
+    };
+    assert_token(named_introducer, TokenKind::Identifier, "let");
     let SimpleBindingPatternAtomSyntax::Identifier(name) = named.pattern().atom() else {
         panic!("the first pattern should retain its identifier");
     };
@@ -147,7 +150,7 @@ fn resolved_statement_scrap_definitions_parse_all_simple_binding_forms() {
         "definition syntax should retain the definition code block's source identity"
     );
     for token in [
-        typed.introducer(),
+        typed.introducer().token(),
         typed.pattern().atom().token(),
         typed
             .pattern()
@@ -236,8 +239,8 @@ fn malformed_binding_parts_receive_focused_diagnostics() {
         "expected an identifier or `_` after the binding introducer",
     );
     assert_parse_error(
-        "func malformed() { let (value) = 1\n}\n",
-        "(",
+        "func malformed() { let [value] = 1\n}\n",
+        "[",
         "expected a simple binding pattern",
         "expected an identifier or `_` after the binding introducer",
     );
@@ -275,15 +278,39 @@ fn malformed_binding_parts_receive_focused_diagnostics() {
 
 #[test]
 fn contextual_spellings_remain_legal_binding_names() {
-    let module = parse_module("func bind() { let let = 1\n}\n");
-    let [StatementSyntax::Binding(binding)] = only_function(&module).body().statements() else {
-        panic!("the function should contain one binding statement");
+    let module =
+        parse_module("func bind() { let let = 1\nvar var = 2\nlet var = 3\nvar let = 4\n}\n");
+    let [StatementSyntax::Binding(let_let), StatementSyntax::Binding(var_var), StatementSyntax::Binding(let_var), StatementSyntax::Binding(var_let)] =
+        only_function(&module).body().statements()
+    else {
+        panic!("the function should retain all contextual binding names");
     };
 
-    assert!(matches!(
-        binding.pattern().atom(),
-        SimpleBindingPatternAtomSyntax::Identifier(token) if token.text() == "let"
-    ));
+    assert_binding_introducer_and_name(let_let, false, "let");
+    assert_binding_introducer_and_name(var_var, true, "var");
+    assert_binding_introducer_and_name(let_var, false, "var");
+    assert_binding_introducer_and_name(var_let, true, "let");
+}
+
+#[test]
+fn binding_introducers_remain_ordinary_identifiers_in_expression_shapes() {
+    let module = parse_module("func calls() { let()\nvar()\n}\n");
+    let [StatementSyntax::Expression(let_call), StatementSyntax::Expression(var_call)] =
+        only_function(&module).body().statements()
+    else {
+        panic!("call-shaped contextual spellings should remain expression statements");
+    };
+
+    for (statement, expected_name) in [(let_call, "let"), (var_call, "var")] {
+        let ExpressionSyntax::Call(call) = statement.expression() else {
+            panic!("the contextual spelling should remain an ordinary call expression");
+        };
+        assert!(matches!(
+            call.callee(),
+            ExpressionSyntax::Identifier(identifier) if identifier.name().text() == expected_name
+        ));
+        assert!(call.arguments().is_empty());
+    }
 }
 
 #[test]
@@ -336,6 +363,21 @@ fn assert_binding_ascription(binding: &BindingStatementSyntax, atom: &str, type_
         )
         .unwrap()
     );
+}
+
+fn assert_binding_introducer_and_name(
+    binding: &BindingStatementSyntax,
+    mutable: bool,
+    expected_name: &str,
+) {
+    assert_eq!(
+        matches!(binding.introducer(), BindingIntroducerSyntax::Var(_)),
+        mutable
+    );
+    assert!(matches!(
+        binding.pattern().atom(),
+        SimpleBindingPatternAtomSyntax::Identifier(token) if token.text() == expected_name
+    ));
 }
 
 fn only_function(module: &ModuleSyntax) -> &lace_syntax::FunctionDeclarationSyntax {

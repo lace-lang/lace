@@ -1,0 +1,19 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --emit executable -o %{artifact}
+// RUN: exit 37 -- %{artifact}
+
+// A mutable local begins as an SSA alias of its initializer. Merely choosing
+// `var` must not force a runtime allocation before any assignment exists.
+func retain<T>(value: T) -> T
+{
+    var current = value
+    return current
+}
+
+func main() -> Int32
+{
+    var unit_value: Unit = retain<Unit>(())
+    var _ = unit_value
+    var answer: Int32 = retain<Int32>(37)
+    return answer
+}

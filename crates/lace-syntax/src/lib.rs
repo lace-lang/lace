@@ -1445,17 +1445,45 @@ impl ExpressionStatementSyntax {
     }
 }
 
+/// Source-exact introducer for one simple binding statement.
+///
+/// Lace's declaration-like spellings are contextual identifiers rather than
+/// globally reserved tokens. This enum records which binding grammar claimed
+/// the token so later phases can consume a typed distinction without comparing
+/// raw source text again.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BindingIntroducerSyntax {
+    /// The `let` introducer for an immutable local.
+    Let(SyntaxToken),
+    /// The `var` introducer for a mutable local.
+    Var(SyntaxToken),
+}
+
+impl BindingIntroducerSyntax {
+    /// Returns the contextual identifier token claimed as the introducer.
+    pub fn token(&self) -> &SyntaxToken {
+        match self {
+            Self::Let(token) | Self::Var(token) => token,
+        }
+    }
+
+    /// Returns the source extent of the introducer token.
+    pub fn span(&self) -> Span {
+        self.token().span()
+    }
+}
+
 /// Concrete syntax for one simple binding statement.
 ///
-/// The node preserves the binding introducer independently from its pattern so
-/// that immutable and mutable bindings can share one statement shape. Only
-/// `let` enters this grammar today. Semantic checking decides whether the
+/// The node preserves the typed binding introducer independently from its
+/// pattern so immutable and mutable bindings share one statement shape without
+/// losing their semantic distinction. Semantic checking decides whether the
 /// pattern introduces a name or explicitly discards the initializer.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BindingStatementSyntax {
     span: Span,
-    introducer: SyntaxToken,
+    introducer: BindingIntroducerSyntax,
     pattern: SimpleBindingPatternSyntax,
     equals: SyntaxToken,
     initializer: ExpressionSyntax,
@@ -1468,8 +1496,8 @@ impl BindingStatementSyntax {
         self.span
     }
 
-    /// Returns the token that introduces this binding.
-    pub fn introducer(&self) -> &SyntaxToken {
+    /// Returns the source-exact kind and token that introduce this binding.
+    pub fn introducer(&self) -> &BindingIntroducerSyntax {
         &self.introducer
     }
 
@@ -2466,6 +2494,7 @@ impl SyntaxRegistry {
         registry.register("precedence", SyntaxConstruct::PrecedenceGroupDeclaration);
         registry.register("if", SyntaxConstruct::IfStatement);
         registry.register("let", SyntaxConstruct::BindingStatement);
+        registry.register("var", SyntaxConstruct::BindingStatement);
         registry.register("return", SyntaxConstruct::ReturnStatement);
 
         registry
@@ -3547,13 +3576,19 @@ impl<'code> Parser<'code> {
 
     /// Parses one source-exact simple binding statement.
     ///
-    /// Statement recognition has already selected the registered `let`
+    /// Statement recognition has already selected a registered `let` or `var`
     /// introducer. Parsing then separates the receiver pattern, its optional
     /// whole-pattern ascription, and the initializer so later phases never need
     /// to reconstruct those boundaries from a flat token sequence.
     ///
     fn parse_binding_statement(&mut self) -> Result<BindingStatementSyntax, ParseError> {
-        let introducer = self.expect_token_kind(TokenKind::Identifier, "binding introducer")?;
+        let introducer_token =
+            self.expect_token_kind(TokenKind::Identifier, "binding introducer")?;
+        let introducer = match introducer_token.text() {
+            "let" => BindingIntroducerSyntax::Let(introducer_token),
+            "var" => BindingIntroducerSyntax::Var(introducer_token),
+            _ => unreachable!("only registered binding introducers reach binding parsing"),
+        };
         let pattern = self.parse_simple_binding_pattern()?;
         let equals = self.expect_token_kind(TokenKind::Equals, "`=` after binding pattern")?;
         if !self.current_token_can_start_primary_expression() {
@@ -4720,8 +4755,23 @@ impl<'code> Parser<'code> {
             return None;
         }
 
-        self.registry
-            .construct_for(self.current_token_text()?, category)
+        let construct = self
+            .registry
+            .construct_for(self.current_token_text()?, category)?;
+
+        // Binding introducers are contextual identifiers. An immediate call,
+        // member, operator, or ascription continuation therefore belongs to
+        // the ordinary identifier-expression grammar (`var()`, `let.member`,
+        // and so on), not to a malformed binding. Binding-shaped successors
+        // still let the statement grammar claim the spelling and produce its
+        // focused diagnostics.
+        if construct == SyntaxConstruct::BindingStatement
+            && self.next_token_can_continue_identifier_expression()
+        {
+            return None;
+        }
+
+        Some(construct)
     }
 
     fn current_token_is_contextual_identifier(&self, spelling: &str) -> bool {

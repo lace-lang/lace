@@ -9,10 +9,10 @@
 //!
 //! A place is not itself a value.  It designates typed storage with explicit
 //! access capabilities; a value context records a [`HIRPlaceReadExpression`]
-//! instead of discarding that distinction during name lookup.  Immutable
-//! locals currently expose readable, non-writable places.  Mutable locals can
-//! extend the capability vocabulary without changing the meaning of the data
-//! type stored in a place.
+//! instead of discarding that distinction during name lookup. `let` and `var`
+//! store the same kinds of data but authorize different operations on their
+//! places, so mutability is durable semantic meaning rather than a parser-only
+//! spelling.
 
 use lace_source::Span;
 
@@ -65,6 +65,10 @@ impl HIRPlaceCapabilities {
         readable: true,
         writable: false,
     };
+    pub(super) const READ_WRITE: Self = Self {
+        readable: true,
+        writable: true,
+    };
 
     /// Reports whether a value may be loaded from the place.
     pub fn is_readable(self) -> bool {
@@ -77,7 +81,39 @@ impl HIRPlaceCapabilities {
     }
 }
 
-/// Checked metadata published by an immutable named binding statement.
+/// Whether a named local permits replacement of its current value.
+///
+/// This is deliberately separate from the stored data type. Generic lowering
+/// realizes either kind as an SSA value; mutable bindings acquire later SSA
+/// versions when assignment is lowered rather than requiring addressable stack
+/// storage merely because their source introducer is `var`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LocalBindingMutability {
+    /// A `let` binding whose place can only be read.
+    Immutable,
+    /// A `var` binding whose place can be read and assigned.
+    Mutable,
+}
+
+impl LocalBindingMutability {
+    /// Returns the place operations authorized by this mutability contract.
+    pub fn capabilities(self) -> HIRPlaceCapabilities {
+        match self {
+            Self::Immutable => HIRPlaceCapabilities::READ_ONLY,
+            Self::Mutable => HIRPlaceCapabilities::READ_WRITE,
+        }
+    }
+
+    /// Returns the canonical source introducer represented by this contract.
+    pub fn introducer_spelling(self) -> &'static str {
+        match self {
+            Self::Immutable => "let",
+            Self::Mutable => "var",
+        }
+    }
+}
+
+/// Checked metadata published by a named binding statement.
 ///
 /// The source name remains useful for diagnostics and HIR dumps, but clients
 /// must use [`Self::id`] to relate this declaration to local places and reads.
@@ -88,7 +124,7 @@ pub struct HIRLocalBinding {
     name_span: Span,
     pattern_span: Span,
     stored_type: CheckedTypeTerm,
-    capabilities: HIRPlaceCapabilities,
+    mutability: LocalBindingMutability,
 }
 
 impl HIRLocalBinding {
@@ -96,6 +132,7 @@ impl HIRLocalBinding {
         reserved: ReservedLocalBinding,
         pattern_span: Span,
         stored_type: CheckedTypeTerm,
+        mutability: LocalBindingMutability,
     ) -> Self {
         Self {
             id: reserved.id,
@@ -103,7 +140,7 @@ impl HIRLocalBinding {
             name_span: reserved.name_span,
             pattern_span,
             stored_type,
-            capabilities: HIRPlaceCapabilities::READ_ONLY,
+            mutability,
         }
     }
 
@@ -131,9 +168,14 @@ impl HIRLocalBinding {
         self.stored_type
     }
 
+    /// Returns whether the source binding permits later assignment.
+    pub fn mutability(&self) -> LocalBindingMutability {
+        self.mutability
+    }
+
     /// Returns the access operations authorized for this local place.
     pub fn capabilities(&self) -> HIRPlaceCapabilities {
-        self.capabilities
+        self.mutability.capabilities()
     }
 }
 

@@ -72,7 +72,7 @@ pub use identity::{
 pub use kernel::{CheckedKernelIntrinsicSignature, KernelIntrinsic, KernelIntrinsicSignature};
 pub use locals::{
     HIRBindingPattern, HIRBindingStatement, HIRLocalBinding, HIRLocalPlace, HIRPlace,
-    HIRPlaceCapabilities, HIRPlaceReadExpression, LocalBindingID,
+    HIRPlaceCapabilities, HIRPlaceReadExpression, LocalBindingID, LocalBindingMutability,
 };
 pub use operator_metadata::{
     OperatorCallable, OperatorCallableRole, OperatorDeclaration, OperatorKey,
@@ -105,7 +105,7 @@ pub use types::{
     UniverseLevelOverflow,
 };
 
-use binding_checking::CheckedBindingStatementDraft;
+use binding_checking::{local_binding_mutability, CheckedBindingStatementDraft};
 use declarations::DeclarationSyntaxDomain;
 use elaboration::{CheckedExpressionDraft, DeferredExpression, PrecheckedExpression};
 use implicit_conversions::{ImplicitConversionGraph, ImplicitConversionSearchSession};
@@ -779,7 +779,7 @@ impl HIRBlock {
 pub enum HIRStatement {
     /// An ordinary expression admitted in statement position without result context.
     Expression(HIRExpressionStatement),
-    /// A named or wildcard immutable binding applied after checking its initializer.
+    /// A named or wildcard binding applied after checking its initializer.
     Binding(HIRBindingStatement),
     /// An ordered statement-position conditional chain with structurally joined flow.
     Conditional(HIRConditionalStatement),
@@ -5995,19 +5995,22 @@ impl<'syntax> SemanticChecker<'syntax> {
         // from the future suffix while retaining it separately for a possible
         // self-use.  Reservation also detects duplicates against only the
         // already-active prefix, which is the language's sequential rule.
-        let local_introduction = match statement {
+        let (local_introduction, named_binding_mutability) = match statement {
             StatementSyntax::Binding(binding) => match binding.pattern().atom() {
-                SimpleBindingPatternAtomSyntax::Identifier(identifier) => Some(
-                    sequence
-                        .local_bindings
-                        .begin_introduction(identifier.text(), identifier.span()),
+                SimpleBindingPatternAtomSyntax::Identifier(identifier) => (
+                    Some(
+                        sequence
+                            .local_bindings
+                            .begin_introduction(identifier.text(), identifier.span()),
+                    ),
+                    Some(local_binding_mutability(binding.introducer())),
                 ),
-                SimpleBindingPatternAtomSyntax::Wildcard(_) => None,
+                SimpleBindingPatternAtomSyntax::Wildcard(_) => (None, None),
             },
             StatementSyntax::Expression(_)
             | StatementSyntax::If(_)
             | StatementSyntax::Return(_)
-            | StatementSyntax::ScrapReference(_) => None,
+            | StatementSyntax::ScrapReference(_) => (None, None),
         };
         if let Some(introduction) = &local_introduction {
             if let Some(earlier_name_span) = introduction.duplicate_name_span() {
@@ -6070,6 +6073,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                         sequence,
                         introduction,
                         named_binding_recovery_type,
+                        named_binding_mutability
+                            .expect("every reserved named binding has source mutability recovery"),
                     );
                 }
                 return None;
@@ -6113,6 +6118,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                         sequence,
                         introduction,
                         named_binding_recovery_type,
+                        named_binding_mutability
+                            .expect("every reserved named binding has source mutability recovery"),
                     );
                 }
             }
@@ -6133,21 +6140,25 @@ impl<'syntax> SemanticChecker<'syntax> {
         statement
     }
 
-    /// Publishes the one durable type fact retained from a failed binding.
+    /// Publishes durable type and mutability facts retained from a failed binding.
     ///
     /// Both inference-root failure and solved error HIR use this boundary. A
     /// valid written ascription has already resolved to a canonical data type
     /// and survives either failure; every other failure publishes the error
-    /// type solely to suppress later name-resolution cascades.
+    /// type solely to suppress later name-resolution cascades. The source
+    /// introducer independently survives as mutability so later recovery never
+    /// misdiagnoses a failed `var` as an immutable place.
     fn publish_failed_local_introduction(
         &mut self,
         sequence: &mut EffectiveStatementSequence,
         introduction: &LocalBindingIntroduction,
         ascribed_type: Option<CheckedTypeTerm>,
+        mutability: LocalBindingMutability,
     ) {
         sequence.local_bindings.publish_poisoned(
             introduction,
             ascribed_type.unwrap_or_else(|| self.types.error()),
+            mutability,
         );
     }
 
@@ -8165,7 +8176,8 @@ impl<'program> HIRTreeDumper<'program> {
     fn dump_binding_statement(&mut self, statement: &HIRBindingStatement) {
         match statement.pattern() {
             HIRBindingPattern::Named(binding) => self.line(format_args!(
-                "binding {} local#{} : {}",
+                "{} {} local#{} : {}",
+                binding.mutability().introducer_spelling(),
                 binding.name(),
                 binding.id().ordinal(),
                 format_diagnostic_display(&self.types.display(binding.stored_type())),

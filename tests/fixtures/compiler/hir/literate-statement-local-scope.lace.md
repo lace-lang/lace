@@ -47,30 +47,30 @@ second definition can therefore read a local introduced by the first.
 
 // CHECK-LABEL: function assembled(input: Int32) -> Int32
 // CHECK-NEXT: block
-// CHECK-NEXT: binding direct local#0 : Int32
+// CHECK-NEXT: let direct local#0 : Int32
 // CHECK-NEXT: parameter input : Int32
 // CHECK-NEXT: statement scrap `sole middle`
 // CHECK-NEXT: definition body
 // CHECK-NEXT: block
-// CHECK-NEXT: binding from_sole local#1 : Int32
+// CHECK-NEXT: let from_sole local#1 : Int32
 // CHECK-NEXT: read local#0 : Int32
 // CHECK-NEXT: statement scrap `nested middle`
 // CHECK-NEXT: definition body
 // CHECK-NEXT: block
-// CHECK-NEXT: binding from_nested local#2 : Int32
+// CHECK-NEXT: let from_nested local#2 : Int32
 // CHECK-NEXT: read local#1 : Int32
-// CHECK-NEXT: binding between local#3 : Int32
+// CHECK-NEXT: let between local#3 : Int32
 // CHECK-NEXT: read local#2 : Int32
 // CHECK-NEXT: statement scrap `appended middle`
 // CHECK-NEXT: definition body
 // CHECK-NEXT: block
-// CHECK-NEXT: binding from_first_append local#4 : Int32
+// CHECK-NEXT: let from_first_append local#4 : Int32
 // CHECK-NEXT: read local#3 : Int32
 // CHECK-NEXT: definition body
 // CHECK-NEXT: block
-// CHECK-NEXT: binding from_second_append local#5 : Int32
+// CHECK-NEXT: let from_second_append local#5 : Int32
 // CHECK-NEXT: read local#4 : Int32
-// CHECK-NEXT: binding after local#6 : Int32
+// CHECK-NEXT: let after local#6 : Int32
 // CHECK-NEXT: read local#5 : Int32
 // CHECK-NEXT: return
 // CHECK-NEXT: coercion identity : Int32

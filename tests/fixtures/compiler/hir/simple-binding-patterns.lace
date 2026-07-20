@@ -10,11 +10,11 @@ func shape() -> Int32
 
 // CHECK-LABEL: function shape -> Int32
 // CHECK-NEXT: block
-// CHECK-NEXT: binding first local#0 : Int32
+// CHECK-NEXT: let first local#0 : Int32
 // CHECK-NEXT: integer 7 : Int32
 // CHECK-NEXT: binding _
 // CHECK-NEXT: read local#0 : Int32
-// CHECK-NEXT: binding second local#1 : Int32
+// CHECK-NEXT: let second local#1 : Int32
 // CHECK-NEXT: integer 8 : Int32
 // CHECK-NEXT: return
 // CHECK-NEXT: coercion identity : Int32

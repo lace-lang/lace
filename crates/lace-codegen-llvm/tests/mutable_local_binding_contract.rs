@@ -1,0 +1,185 @@
+//! Native-lowering contract for the first SSA version of a mutable local.
+//!
+//! The companion fixture is also compiled, linked, and executed by the hosted
+//! compiler suite. Here the same source is observed at generic LIR and LLVM:
+//! `var` introduction and reading must reuse existing values, without silently
+//! selecting addressable storage or memory traffic.
+
+use lace_codegen_llvm::{
+    generate_target_artifact_with_llvm, Target, TargetArtifact, TargetArtifactFormat,
+};
+use lace_ir::{
+    lower_checked_program, monomorphize_lir, GenericLIRFunction, GenericLIRProgram,
+    GenericLIRTerminatorKind, MonomorphicLIRProgram, MonomorphicLIRTerminatorKind,
+};
+use lace_literate::TokenRange;
+use lace_sema::{
+    check_modules_with_prelude_and_scraps, ModuleSyntaxInput, PreludeSyntaxInput,
+    EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
+};
+use lace_source::{BytePosition, SourceID, SourceManager};
+use lace_syntax::ModuleSyntax;
+
+const MUTABLE_LOCAL_SOURCE: &str =
+    include_str!("../../../tests/fixtures/compiler/executable/mutable-local-binding.lace");
+
+#[test]
+fn mutable_local_introductions_remain_register_ssa_through_native_lowering() {
+    let checked = checked_program();
+    let generic = lower_checked_program(&checked);
+    let retain = generic_function_named(&generic, "retain");
+    let [parameter] = retain.parameters() else {
+        panic!("retain should preserve its generic runtime parameter");
+    };
+    let [block] = retain.blocks() else {
+        panic!("retain should lower to one straight-line block");
+    };
+    assert!(
+        block.instructions().is_empty(),
+        "var introduction and reading should not emit generic-LIR operations"
+    );
+    let GenericLIRTerminatorKind::Return(returned) = block.terminator().kind() else {
+        panic!("retain should end by returning its current local value");
+    };
+    assert_eq!(*returned, parameter.value());
+
+    let monomorphic = monomorphize_lir(&generic)
+        .expect("the Int32 and Unit retain calls should specialize completely");
+    let source_functions = monomorphic
+        .functions()
+        .iter()
+        .filter(|function| matches!(function.display_name(), "retain" | "main"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        source_functions
+            .iter()
+            .filter(|function| function.display_name() == "retain")
+            .count(),
+        2,
+        "both concrete source calls should materialize retain"
+    );
+    for retain in source_functions
+        .iter()
+        .copied()
+        .filter(|function| function.display_name() == "retain")
+    {
+        let [parameter] = retain.parameters() else {
+            panic!("each concrete retain should preserve its runtime parameter");
+        };
+        let [block] = retain.blocks() else {
+            panic!("each concrete retain should preserve one block");
+        };
+        assert!(
+            block.instructions().is_empty(),
+            "monomorphic var introduction and reading should remain pure SSA reuse"
+        );
+        let MonomorphicLIRTerminatorKind::Return(returned) = block.terminator().kind() else {
+            panic!("each concrete retain should return its local's current SSA value");
+        };
+        assert_eq!(*returned, parameter.value());
+    }
+
+    let llvm = generate_llvm_ir(&monomorphic);
+    for function in source_functions {
+        let definition = llvm_function_definition(&llvm, function.linkage_name());
+        assert!(
+            !definition.contains("alloca ")
+                && !definition.contains("load ")
+                && !definition.contains("store "),
+            "{} should retain register SSA rather than memory-backed local storage:\n{definition}",
+            function.display_name()
+        );
+    }
+    assert!(
+        !generate_object(&monomorphic).is_empty(),
+        "the register-SSA program should emit a nonempty host object"
+    );
+}
+
+fn checked_program() -> lace_sema::CheckedProgram {
+    let mut sources = SourceManager::new();
+    let prelude_source = sources.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE);
+    let user_source = sources.add_source("mutable-local-binding.lace", MUTABLE_LOCAL_SOURCE);
+    let prelude = parse_module(&sources, prelude_source);
+    let user = parse_module(&sources, user_source);
+    check_modules_with_prelude_and_scraps(
+        PreludeSyntaxInput::new(&prelude),
+        &[ModuleSyntaxInput::new(0, &user)],
+        &[],
+        &[],
+    )
+    .expect("the mutable-local fixture should pass semantic checking")
+}
+
+fn parse_module(sources: &SourceManager, source_id: SourceID) -> ModuleSyntax {
+    let source = sources.source(source_id).expect("test source should exist");
+    let span = source
+        .span(BytePosition::new(0), source.text().end_position())
+        .expect("the complete source should form a valid span");
+    let lexed = lace_lex::lex_code_block(source, span).expect("test source should lex");
+    let chunks = lace_literate::chunk_code_block(&lexed);
+    let module = chunks
+        .module_chunk()
+        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
+    lace_syntax::parse_module_chunk(&lexed, module).expect("test source should parse")
+}
+
+fn generic_function_named<'program>(
+    program: &'program GenericLIRProgram,
+    expected_name: &str,
+) -> &'program GenericLIRFunction {
+    program
+        .functions()
+        .iter()
+        .find(|function| {
+            program
+                .declaration(function.declaration())
+                .and_then(|declaration| program.binding(declaration.binding()))
+                .and_then(|binding| binding.name().text())
+                == Some(expected_name)
+        })
+        .unwrap_or_else(|| panic!("generic LIR should contain `{expected_name}`"))
+}
+
+fn generate_llvm_ir(program: &MonomorphicLIRProgram) -> String {
+    let artifact = generate_target_artifact_with_llvm(
+        program,
+        Target::Host,
+        TargetArtifactFormat::TextualLLVMIR,
+    )
+    .expect("mutable-local source should generate textual LLVM IR");
+    let TargetArtifact::TextualLLVMIR(llvm) = artifact else {
+        unreachable!("LLVM IR request returned object code")
+    };
+    llvm
+}
+
+fn generate_object(program: &MonomorphicLIRProgram) -> Vec<u8> {
+    let artifact =
+        generate_target_artifact_with_llvm(program, Target::Host, TargetArtifactFormat::ObjectCode)
+            .expect("mutable-local source should generate a host object");
+    let TargetArtifact::ObjectCode(object) = artifact else {
+        unreachable!("object request returned textual LLVM IR")
+    };
+    object
+}
+
+fn llvm_function_definition<'module>(module: &'module str, linkage: &str) -> &'module str {
+    let start = module
+        .lines()
+        .scan(0, |offset, line| {
+            let start = *offset;
+            *offset += line.len() + 1;
+            Some((start, line))
+        })
+        .find_map(|(offset, line)| {
+            (line.starts_with("define ") && line.contains(&format!("@{linkage}(")))
+                .then_some(offset)
+        })
+        .unwrap_or_else(|| panic!("LLVM should define `{linkage}`:\n{module}"));
+    let end = module[start..]
+        .find("\n}\n")
+        .map(|relative| start + relative + "\n}\n".len())
+        .unwrap_or(module.len());
+    &module[start..end]
+}

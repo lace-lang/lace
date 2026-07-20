@@ -1,10 +1,11 @@
-//! Checking simple immutable binding patterns inside one inference island.
+//! Checking simple `let` and `var` binding patterns inside one inference island.
 //!
-//! A simple binding combines two independent decisions. Its optional
-//! ascription supplies an expected data type to ordinary expression checking;
-//! its named or wildcard atom decides whether the resulting value acquires
-//! local identity and storage. Keeping those decisions orthogonal makes all
-//! four source forms use one initializer path and one durable HIR statement.
+//! A simple binding combines three independent decisions. Its `let` or `var`
+//! introducer determines place mutability; its optional ascription supplies an
+//! expected data type to ordinary expression checking; and its named or
+//! wildcard atom decides whether the resulting value acquires local identity
+//! and storage. Keeping those decisions orthogonal lets every combination use
+//! one initializer path and one durable HIR statement.
 //!
 //! Named bindings also cross a publication boundary. Their identity is
 //! reserved before initializer checking, but their place becomes visible only
@@ -15,21 +16,38 @@
 
 use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_source::Span;
-use lace_syntax::{BindingStatementSyntax, ExpressionSyntax, SimpleBindingPatternAtomSyntax};
+use lace_syntax::{
+    BindingIntroducerSyntax, BindingStatementSyntax, ExpressionSyntax,
+    SimpleBindingPatternAtomSyntax,
+};
 
 use super::{
     elaboration::CheckedExpressionDraft,
     local_scope::ReservedLocalBinding,
-    locals::{HIRBindingPattern, HIRBindingStatement, HIRLocalBinding},
+    locals::{HIRBindingPattern, HIRBindingStatement, HIRLocalBinding, LocalBindingMutability},
     solver::{ActiveInferenceRoot, InferenceDraftOwner, SolvedInferenceRoot, SolverError},
     CheckedTypeTerm, FunctionBodyEnvironment, SemanticChecker,
 };
+
+/// Converts source binding syntax into the durable semantic access policy.
+///
+/// Keeping this translation at the binding-checking boundary gives successful
+/// HIR and failed-binding recovery one shared account of `let` versus `var`.
+pub(super) fn local_binding_mutability(
+    introducer: &BindingIntroducerSyntax,
+) -> LocalBindingMutability {
+    match introducer {
+        BindingIntroducerSyntax::Let(_) => LocalBindingMutability::Immutable,
+        BindingIntroducerSyntax::Var(_) => LocalBindingMutability::Mutable,
+    }
+}
 
 /// The named or wildcard pattern withheld until its initializer has zonked.
 enum CheckedBindingPatternDraft {
     Named {
         reserved: ReservedLocalBinding,
         pattern_span: Span,
+        mutability: LocalBindingMutability,
     },
     Wildcard {
         span: Span,
@@ -68,6 +86,7 @@ impl CheckedBindingStatementDraft {
             CheckedBindingPatternDraft::Named {
                 reserved,
                 pattern_span,
+                mutability,
             } => {
                 let stored_type = self
                     .named_recovery_type
@@ -83,7 +102,12 @@ impl CheckedBindingStatementDraft {
                     checker.types.is_data_type(stored_type) || stored_type.contains_error(),
                     "a durable named local must store a data type or diagnosed recovery"
                 );
-                HIRBindingPattern::Named(HIRLocalBinding::new(reserved, pattern_span, stored_type))
+                HIRBindingPattern::Named(HIRLocalBinding::new(
+                    reserved,
+                    pattern_span,
+                    stored_type,
+                    mutability,
+                ))
             }
             CheckedBindingPatternDraft::Wildcard { span } => HIRBindingPattern::Wildcard { span },
         };
@@ -99,7 +123,7 @@ impl CheckedBindingStatementDraft {
 }
 
 impl<'syntax> SemanticChecker<'syntax> {
-    /// Checks one simple immutable binding without publishing named meaning.
+    /// Checks one simple binding without publishing named meaning.
     ///
     /// An ascription resolves to a canonical data type before it supplies the
     /// expected type to [`Self::fully_check_expression`]. Without an
@@ -113,11 +137,13 @@ impl<'syntax> SemanticChecker<'syntax> {
         reserved_binding: Option<ReservedLocalBinding>,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> Option<CheckedBindingStatementDraft> {
+        let mutability = local_binding_mutability(statement.introducer());
         let pattern = match statement.pattern().atom() {
             SimpleBindingPatternAtomSyntax::Identifier(_) => CheckedBindingPatternDraft::Named {
                 reserved: reserved_binding
                     .expect("every named binding reserves stable identity before checking"),
                 pattern_span: statement.pattern().span(),
+                mutability,
             },
             SimpleBindingPatternAtomSyntax::Wildcard(_) => {
                 assert!(

@@ -23,11 +23,13 @@
 //! optional else body, and finally a join only when checked HIR says a normal
 //! continuation exists. The leading condition remains in the incoming block.
 //! Preallocation gives every forward edge a stable target before nested arm CFGs
-//! allocate their own blocks. Every arm starts from the same cloned immutable-
-//! local environment; after it is lowered, that environment is restored. Thus
-//! pre-branch SSA aliases survive because their definitions dominate the join,
-//! while branch-local aliases escape to neither siblings nor the continuation.
-//! Joins consequently need no parameters in the current immutable-local subset.
+//! allocate their own blocks. Every arm starts from the same cloned local-value
+//! environment; after it is lowered, that environment is restored. Thus
+//! pre-branch SSA versions survive because their definitions dominate the join,
+//! while branch-local versions escape to neither siblings nor the continuation.
+//! The current subset can introduce a mutable place but cannot assign it yet,
+//! so joins need no value parameters until assignment lowering adds divergent
+//! versions.
 //!
 //! # Expression translation
 //!
@@ -62,12 +64,14 @@ use crate::{
 
 use super::Lowerer;
 
-/// One immutable local's exact function-local SSA realization.
+/// One local's current function-local SSA realization.
 ///
-/// Checked HIR preserves a local as a place, while immutable generic lowering
-/// needs only the value that initialized that place. The canonical stored type
-/// remains beside the value so every later read validates the checked place
-/// contract rather than trusting source spelling or LIR type coincidence.
+/// Checked HIR preserves a local as a place, while generic lowering represents
+/// its currently visible contents directly as an SSA value. A `var`
+/// introduction begins with its initializer value just like `let`; later
+/// assignment replaces this map entry with a new version rather than forcing
+/// every mutable binding into stack storage. The canonical stored type remains
+/// beside the value so every read validates the checked place contract.
 #[derive(Clone, Copy)]
 struct LoweredLocalValue {
     value: GenericLIRValueID,
@@ -88,8 +92,8 @@ struct ConditionalSkeleton {
 
 /// Lowers one checked function body into an explicit generic-LIR CFG.
 ///
-/// Runtime parameters and immutable local places reuse exact SSA values by
-/// stable semantic identity. The visible `local_values` map is forked across
+/// Runtime parameters and local places reuse exact SSA values by stable
+/// semantic identity. The visible `local_values` map is forked across
 /// alternatives, while `published_local_ids` is never forked and proves that a
 /// semantic local identity is introduced only once anywhere in the function.
 /// Statement-scrap bodies recurse through the same state because they expand
@@ -364,7 +368,7 @@ impl CheckedFunctionCFGLowerer {
         }
     }
 
-    /// Evaluates one initializer and publishes its named SSA alias, if any.
+    /// Evaluates one initializer and publishes its named first SSA version, if any.
     ///
     /// Wildcards stop after evaluation: they consume no local identity and
     /// leave no entry that a later place read could select.
@@ -379,7 +383,7 @@ impl CheckedFunctionCFGLowerer {
         }
     }
 
-    /// Publishes one initializer under its exact function-owned local identity.
+    /// Publishes an initializer as a local's first SSA version.
     fn publish_local_value(
         &mut self,
         binding: &HIRLocalBinding,
@@ -397,13 +401,13 @@ impl CheckedFunctionCFGLowerer {
             "a checked local binding belongs to the function body that contains it"
         );
         assert!(
-            binding.capabilities().is_readable() && !binding.capabilities().is_writable(),
-            "the immutable local subset publishes a readable, non-writable place"
+            binding.capabilities().is_readable(),
+            "every initialized local place must be readable"
         );
         assert_eq!(
             binding.stored_type(),
             initializer.checked_type(),
-            "a checked immutable binding stores its initializer's canonical type"
+            "a checked binding stores its initializer's canonical type"
         );
         assert!(
             self.published_local_ids.insert(binding.id()),
@@ -715,7 +719,7 @@ impl CheckedFunctionCFGLowerer {
     }
 }
 
-/// Creates one zero-argument edge for the current immutable-local subset.
+/// Creates one edge without local-version arguments in the pre-assignment subset.
 fn empty_destination(target: GenericLIRBlockID) -> GenericLIRBranchDestination {
     GenericLIRBranchDestination::new(target, Vec::new())
 }

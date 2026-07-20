@@ -40,8 +40,8 @@ use std::collections::VecDeque;
 use lace_source::Span;
 
 use super::{
-    CheckedTypeTerm, DeclRef, HIRLocalBinding, HIRLocalPlace, HIRPlace, HIRPlaceCapabilities,
-    LocalBindingID,
+    CheckedTypeTerm, DeclRef, HIRLocalBinding, HIRLocalPlace, HIRPlace, LocalBindingID,
+    LocalBindingMutability,
 };
 
 /// One named introduction in the not-yet-checked sequence suffix.
@@ -164,16 +164,17 @@ impl ActiveLocalBinding {
 
 /// Private durable meaning for a named statement that failed to produce HIR.
 ///
-/// Keeping identity, type, and capabilities makes this entry structurally
-/// ready for ascribed recovery. Inferred or invalid-ascription failures use the
-/// error type, so lookup suppresses cascades without authorizing a place read.
+/// Keeping identity, type, and mutability makes this entry structurally ready
+/// for assignment-aware recovery. Inferred or invalid-ascription failures use
+/// the error type, so lookup suppresses cascades without authorizing a place
+/// read.
 #[derive(Debug)]
 struct PoisonedLocalBinding {
     id: LocalBindingID,
     name: String,
     name_span: Span,
     stored_type: CheckedTypeTerm,
-    capabilities: HIRPlaceCapabilities,
+    mutability: LocalBindingMutability,
 }
 
 /// The future suffix and active prefix of one sequential statement scope.
@@ -321,6 +322,7 @@ impl LocalBindingEnvironment {
         &mut self,
         introduction: &LocalBindingIntroduction,
         stored_type: CheckedTypeTerm,
+        mutability: LocalBindingMutability,
     ) {
         assert!(
             introduction.is_unique(),
@@ -334,7 +336,7 @@ impl LocalBindingEnvironment {
                 name: reserved.name.clone(),
                 name_span: reserved.name_span,
                 stored_type,
-                capabilities: HIRPlaceCapabilities::READ_ONLY,
+                mutability,
             }));
     }
 
@@ -362,8 +364,8 @@ impl LocalBindingEnvironment {
                     "poisoned recovery remains owned by this function"
                 );
                 debug_assert!(
-                    binding.capabilities.is_readable() && !binding.capabilities.is_writable(),
-                    "immutable recovery retains read-only place capabilities"
+                    binding.mutability.capabilities().is_readable(),
+                    "binding recovery retains a readable place capability"
                 );
                 ActiveLocalResolution::Poisoned(binding.stored_type)
             }

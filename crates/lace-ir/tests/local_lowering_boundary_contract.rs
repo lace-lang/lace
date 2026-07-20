@@ -1,11 +1,12 @@
-//! Public value-flow contracts for immutable locals in generic LIR.
+//! Public value-flow contracts for local bindings in generic LIR.
 //!
 //! HIR deliberately represents a local name as a readable place, but the
-//! current immutable subset needs no runtime storage. Lowering evaluates the
-//! binding initializer once and treats every subsequent read as an alias of
-//! that exact function-local SSA value. These contracts observe that boundary
-//! through public LIR identities: a binding or read must never create a second
-//! instruction, value, load, or store.
+//! generic LIR needs no runtime storage merely because a place is mutable.
+//! Lowering evaluates the binding initializer once and records it as the
+//! local's current SSA value. These contracts observe that boundary through
+//! public LIR identities: introduction and reads must never create a second
+//! instruction, value, load, or store. Assignment will replace the current
+//! version in a later language increment.
 
 use lace_ir::{
     GenericLIRCallableReference, GenericLIRFunction, GenericLIRInstruction,
@@ -75,6 +76,51 @@ fn a_generic_local_aliases_its_symbolically_typed_parameter() {
         "binding and reading an immutable local must not materialize runtime operations"
     );
     assert_eq!(parameter.type_(), identity.return_type());
+    assert_return(block, parameter.value());
+}
+
+#[test]
+fn a_generic_mutable_local_publishes_its_initializer_as_the_first_ssa_version() {
+    let program = lower(
+        "func identity<T>(value: T) -> T {\n\
+             var local = value\n\
+             return local\n\
+         }\n",
+    );
+    let identity = function_named(&program, "identity");
+    let [parameter] = identity.parameters() else {
+        panic!("identity should retain its symbolically typed parameter")
+    };
+    let block = only_block(identity);
+
+    assert!(
+        block.instructions().is_empty(),
+        "introducing and reading a var must not materialize allocation, load, or store operations"
+    );
+    assert_eq!(parameter.type_(), identity.return_type());
+    assert_return(block, parameter.value());
+}
+
+#[test]
+fn mutable_wildcards_publish_neither_values_nor_local_aliases() {
+    let program = lower(
+        "func retain(value: Int32) -> Int32 {\n\
+             var _ = value\n\
+             var _: Int32 = value\n\
+             var current = value\n\
+             return current\n\
+         }\n",
+    );
+    let retain = function_named(&program, "retain");
+    let [parameter] = retain.parameters() else {
+        panic!("retain should preserve its source parameter")
+    };
+    let block = only_block(retain);
+
+    assert!(
+        block.instructions().is_empty(),
+        "wildcard evaluation and the named first version should reuse the parameter value"
+    );
     assert_return(block, parameter.value());
 }
 
@@ -155,7 +201,7 @@ fn assert_return(block: &lace_ir::GenericLIRBlock, expected: GenericLIRValueID) 
 
 fn lower(text: &str) -> GenericLIRProgram {
     let checked = lace_sema::check_module(&parse_module(text))
-        .expect("the immutable-local lowering contract should pass semantic analysis");
+        .expect("the local-lowering contract should pass semantic analysis");
     lace_ir::lower_checked_program(&checked)
 }
 
