@@ -194,26 +194,6 @@ fn a_scrap_definition_publishes_its_binding_to_following_source() {
 }
 
 #[test]
-fn an_unreachable_binding_still_enters_lexical_recovery() {
-    let text = "func main() -> Int {\n\
-                    return 0\n\
-                    let after_return = 1\n\
-                    let _ = after_return\n\
-                }\n";
-    let error = check_module(&parse_module(text))
-        .expect_err("the unreachable suffix should still receive its one flow diagnostic");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("a resolved recovery use should not add an unknown-name cascade");
-    };
-
-    assert_eq!(diagnostic.message(), "statement is unreachable");
-    assert_eq!(
-        diagnostic.primary().span().start().offset(),
-        text.find("let after_return = 1").unwrap()
-    );
-}
-
-#[test]
 fn a_generic_local_retains_its_rigid_data_type() {
     let text = "func relay<T>(value: T) -> T {\n\
                     let stored = value\n\

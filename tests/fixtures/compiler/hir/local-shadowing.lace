@@ -1,0 +1,15 @@
+// RUN: %{lace} compile %s --emit hir | %{filecheck} %s
+
+func preserve(value: Int32) -> Int32
+{
+    let value = value
+    return value
+}
+
+// CHECK-LABEL: function preserve(value: Int32) -> Int32
+// CHECK-NEXT: block
+// CHECK-NEXT: binding value local#0 : Int32
+// CHECK-NEXT: parameter value : Int32
+// CHECK-NEXT: return
+// CHECK-NEXT: coercion identity : Int32
+// CHECK-NEXT: read local#0 : Int32

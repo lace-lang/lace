@@ -14,7 +14,8 @@ use lace_syntax::BindingStatementSyntax;
 
 use super::{
     elaboration::CheckedExpressionDraft,
-    locals::{HIRBindingStatement, HIRLocalBinding, ReservedLocalBinding},
+    local_scope::ReservedLocalBinding,
+    locals::{HIRBindingStatement, HIRLocalBinding},
     solver::{ActiveInferenceRoot, InferenceDraftOwner, SolvedInferenceRoot, SolverError},
     FunctionBodyEnvironment, SemanticChecker,
 };

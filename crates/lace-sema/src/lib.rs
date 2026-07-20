@@ -13,6 +13,7 @@ mod elaboration;
 mod generic_constraints;
 mod identity;
 mod implicit_conversions;
+mod local_scope;
 mod locals;
 mod overload;
 mod prelude;
@@ -94,7 +95,9 @@ use binding_checking::CheckedBindingStatementDraft;
 use declarations::DeclarationSyntaxDomain;
 use elaboration::{CheckedExpressionDraft, DeferredExpression, PrecheckedExpression};
 use implicit_conversions::{ImplicitConversionGraph, ImplicitConversionSearchSession};
-use locals::LocalBindingEnvironment;
+use local_scope::{
+    ActiveLocalResolution, FutureLocalBinding, LocalBindingEnvironment, LocalBindingIntroduction,
+};
 use overload::{DeferredCall, DeferredExplicitGenericArguments, DeferredOverloadSet};
 use solver::{
     ActiveInferenceRoot, InferenceRootBoundary, InferenceRootClosureReason, SolvedInferenceRoot,
@@ -1511,8 +1514,13 @@ struct FunctionBodyEnvironment<'hir> {
     /// Signature checking and focused semantic tests have no function-local
     /// sequence, so they retain `None`.  Function-body statement checking
     /// constructs a short-lived view over the separately threaded mutable
-    /// environment after any prospective binding identity has been reserved.
+    /// environment.
     local_bindings: Option<&'hir LocalBindingEnvironment>,
+    /// The named introduction currently having its initializer checked.
+    ///
+    /// Its entry has already been claimed from the future queue, so keeping it
+    /// separate preserves both self-reference diagnostics and suffix alignment.
+    current_local_introduction: Option<&'hir FutureLocalBinding>,
 }
 
 impl<'hir> FunctionBodyEnvironment<'hir> {
@@ -1528,12 +1536,36 @@ impl<'hir> FunctionBodyEnvironment<'hir> {
             generic_requirements: self.generic_requirements,
             function_parameters: self.function_parameters,
             local_bindings: Some(local_bindings),
+            current_local_introduction: None,
         }
     }
 
-    /// Resolves an active local before declaration-index lookup.
-    fn lookup_local_place(&self, name: &str, span: Span) -> Option<HIRPlace> {
-        self.local_bindings?.lookup_place(name, span)
+    /// Borrows scope while one claimed named introduction is being initialized.
+    fn with_local_introduction<'statement>(
+        &'statement self,
+        local_bindings: &'statement LocalBindingEnvironment,
+        introduction: &'statement LocalBindingIntroduction,
+    ) -> FunctionBodyEnvironment<'statement> {
+        FunctionBodyEnvironment {
+            body_scope: self.body_scope,
+            exit_target: self.exit_target,
+            generic_parameters: self.generic_parameters,
+            generic_requirements: self.generic_requirements,
+            function_parameters: self.function_parameters,
+            local_bindings: Some(local_bindings),
+            current_local_introduction: Some(introduction.future_binding()),
+        }
+    }
+
+    /// Resolves durable active-local meaning before declaration-index lookup.
+    fn resolve_active_local(&self, name: &str, span: Span) -> Option<ActiveLocalResolution> {
+        self.local_bindings?.resolve_active(name, span)
+    }
+
+    /// Finds a later introduction only after ordinary lookup has failed.
+    fn find_future_local(&self, name: &str) -> Option<&FutureLocalBinding> {
+        self.local_bindings?
+            .find_future(name, self.current_local_introduction)
     }
 }
 
@@ -1561,9 +1593,9 @@ struct EffectiveStatementSequence {
 }
 
 impl EffectiveStatementSequence {
-    fn new(owner: DeclRef) -> Self {
+    fn new(owner: DeclRef, future_local_bindings: Vec<FutureLocalBinding>) -> Self {
         Self {
-            local_bindings: LocalBindingEnvironment::new(owner),
+            local_bindings: LocalBindingEnvironment::new(owner, future_local_bindings),
             reachability: SequenceReachability::reachable_entry(),
         }
     }
@@ -1574,6 +1606,16 @@ struct StatementSliceInput<'syntax> {
     code_block_index: usize,
     span: Span,
     statements: &'syntax [StatementSyntax],
+}
+
+/// One statement paired with the document-local code block that contains it.
+///
+/// Scrap-reference resolution needs both pieces as a single source identity;
+/// carrying them together prevents statement checking from losing that
+/// provenance while it threads semantic context separately.
+struct StatementInput<'syntax> {
+    code_block_index: usize,
+    syntax: &'syntax StatementSyntax,
 }
 
 impl SequenceReachability {
@@ -3809,6 +3851,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 generic_requirements: available_requirements,
                 function_parameters: &[],
                 local_bindings: None,
+                current_local_introduction: None,
             };
             let Some(subject) = self.pre_check_compile_time_argument(
                 inference_root,
@@ -4900,8 +4943,12 @@ impl<'syntax> SemanticChecker<'syntax> {
             generic_requirements,
             function_parameters: &parameters,
             local_bindings: None,
+            current_local_introduction: None,
         };
-        let mut statement_sequence = EffectiveStatementSequence::new(declaration);
+        let future_local_bindings =
+            self.future_local_bindings_for_block(indexed.code_block_index, function.body());
+        let mut statement_sequence =
+            EffectiveStatementSequence::new(declaration, future_local_bindings);
         let active_conversion_providers = self.implicit_conversion_providers_for_function(indexed);
         let active_conversion_depth = self.active_implicit_conversion_providers.len();
         self.active_implicit_conversion_providers
@@ -4914,6 +4961,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             &environment,
             &mut statement_sequence,
         );
+        statement_sequence
+            .local_bindings
+            .assert_future_plan_consumed();
         assert_eq!(
             &self.active_implicit_conversion_providers[active_conversion_depth..],
             active_conversion_providers,
@@ -5317,6 +5367,63 @@ impl<'syntax> SemanticChecker<'syntax> {
         )
     }
 
+    /// Precomputes named introductions in one function's effective sequence.
+    ///
+    /// The checker needs this owned lookahead before it starts mutating lexical
+    /// state.  Traversal mirrors semantic scrap expansion exactly: direct
+    /// statements retain source order, and every referenced definition is
+    /// recursively spliced at the reference site in resolved definition order.
+    fn future_local_bindings_for_block(
+        &self,
+        code_block_index: usize,
+        block: &BlockSyntax,
+    ) -> Vec<FutureLocalBinding> {
+        let mut bindings = Vec::new();
+        self.collect_future_local_bindings(code_block_index, block.statements(), &mut bindings);
+        bindings
+    }
+
+    /// Appends one syntax slice's recursively expanded named binders.
+    fn collect_future_local_bindings(
+        &self,
+        code_block_index: usize,
+        statements: &[StatementSyntax],
+        bindings: &mut Vec<FutureLocalBinding>,
+    ) {
+        for statement in statements {
+            match statement {
+                StatementSyntax::Binding(binding) => {
+                    if let SimpleBindingPatternAtomSyntax::Identifier(identifier) =
+                        binding.pattern().atom()
+                    {
+                        bindings.push(FutureLocalBinding::new(
+                            identifier.text(),
+                            identifier.span(),
+                        ));
+                    }
+                }
+                StatementSyntax::ScrapReference(reference) => {
+                    let Some(parsed) =
+                        self.parsed_statement_scrap_reference(code_block_index, reference)
+                    else {
+                        // Ordinary checking owns the unresolved-reference
+                        // diagnostic.  Omitting its unavailable expansion keeps
+                        // precomputation diagnostic-free.
+                        continue;
+                    };
+                    for definition in parsed.definition_bodies() {
+                        self.collect_future_local_bindings(
+                            definition.code_block_index(),
+                            definition.body().statements(),
+                            bindings,
+                        );
+                    }
+                }
+                StatementSyntax::Expression(_) | StatementSyntax::Return(_) => {}
+            }
+        }
+    }
+
     fn check_statement_sequence(
         &mut self,
         parent_statement_root: &ActiveInferenceRoot,
@@ -5408,13 +5515,50 @@ impl<'syntax> SemanticChecker<'syntax> {
                 Label::new(statement.span(), "control cannot reach this statement"),
             ));
         }
+        // Claiming the introduction before initializer checking removes it
+        // from the future suffix while retaining it separately for a possible
+        // self-use.  Reservation also detects duplicates against only the
+        // already-active prefix, which is the language's sequential rule.
+        let local_introduction = match statement {
+            StatementSyntax::Binding(binding) => match binding.pattern().atom() {
+                SimpleBindingPatternAtomSyntax::Identifier(identifier) => Some(
+                    sequence
+                        .local_bindings
+                        .begin_introduction(identifier.text(), identifier.span()),
+                ),
+                SimpleBindingPatternAtomSyntax::Wildcard(_) => None,
+            },
+            StatementSyntax::Expression(_)
+            | StatementSyntax::Return(_)
+            | StatementSyntax::ScrapReference(_) => None,
+        };
+        if let Some(introduction) = &local_introduction {
+            if let Some(earlier_name_span) = introduction.duplicate_name_span() {
+                let name = introduction.future_binding().name();
+                self.emit_inference_diagnostic(
+                    &statement_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!("duplicate local binding `{name}`"),
+                        Label::new(
+                            introduction.future_binding().name_span(),
+                            "this name is already bound in this sequential statement scope",
+                        ),
+                    )
+                    .with_secondary_label(Label::new(earlier_name_span, "first bound here")),
+                );
+            }
+        }
         let draft = self.check_statement_draft(
             &statement_root,
-            code_block_index,
-            statement,
+            StatementInput {
+                code_block_index,
+                syntax: statement,
+            },
             return_type,
             environment,
             sequence,
+            local_introduction.as_ref(),
         );
 
         let mut solved = match self
@@ -5433,6 +5577,14 @@ impl<'syntax> SemanticChecker<'syntax> {
                     self.diagnose_missing_empty_array_context(span);
                 } else {
                     self.diagnose_inference_root_failure(statement.span(), reason);
+                }
+                if let Some(introduction) = local_introduction
+                    .as_ref()
+                    .filter(|entry| entry.is_unique())
+                {
+                    sequence
+                        .local_bindings
+                        .publish_poisoned(introduction, self.types.error());
                 }
                 return None;
             }
@@ -5453,9 +5605,24 @@ impl<'syntax> SemanticChecker<'syntax> {
             .finish_inference_root(&mut solved)
             .expect("a zonked statement root must finish exactly once");
         self.route_inference_diagnostics(diagnostics);
-        if let Some(HIRStatement::Binding(binding)) = &statement {
-            if !binding.initializer().contains_error() {
-                sequence.local_bindings.commit(binding.binding().clone());
+        if let Some(introduction) = local_introduction
+            .as_ref()
+            .filter(|introduction| introduction.is_unique())
+        {
+            match &statement {
+                Some(HIRStatement::Binding(binding)) if !binding.initializer().contains_error() => {
+                    sequence
+                        .local_bindings
+                        .publish_checked(introduction, binding.binding().clone());
+                }
+                _ => {
+                    // Failed or poisoned statement meaning remains lexical only.
+                    // No successful HIR declaration is manufactured, but later
+                    // uses see error meaning instead of an unknown-name cascade.
+                    sequence
+                        .local_bindings
+                        .publish_poisoned(introduction, self.types.error());
+                }
             }
         }
         if let Some(statement) = &statement {
@@ -5477,13 +5644,13 @@ impl<'syntax> SemanticChecker<'syntax> {
     fn check_statement_draft(
         &mut self,
         statement_root: &ActiveInferenceRoot,
-        code_block_index: usize,
-        statement: &StatementSyntax,
+        statement: StatementInput<'_>,
         return_type: CheckedTypeTerm,
         environment: &FunctionBodyEnvironment<'_>,
         sequence: &mut EffectiveStatementSequence,
+        local_introduction: Option<&LocalBindingIntroduction>,
     ) -> Option<CheckedStatementDraft> {
-        match statement {
+        match statement.syntax {
             StatementSyntax::Expression(statement) => {
                 let environment = environment.with_local_bindings(&sequence.local_bindings);
                 self.check_expression_statement(statement_root, statement, &environment)
@@ -5492,7 +5659,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                 statement_root,
                 statement,
                 environment,
-                &mut sequence.local_bindings,
+                &sequence.local_bindings,
+                local_introduction,
             ),
             StatementSyntax::Return(statement) => {
                 let environment = environment.with_local_bindings(&sequence.local_bindings);
@@ -5506,7 +5674,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             StatementSyntax::ScrapReference(reference) => self
                 .check_statement_scrap_reference(
                     statement_root,
-                    code_block_index,
+                    statement.code_block_index,
                     reference,
                     return_type,
                     environment,
@@ -5654,7 +5822,8 @@ impl<'syntax> SemanticChecker<'syntax> {
         statement_root: &ActiveInferenceRoot,
         statement: &BindingStatementSyntax,
         environment: &FunctionBodyEnvironment<'_>,
-        local_bindings: &mut LocalBindingEnvironment,
+        local_bindings: &LocalBindingEnvironment,
+        local_introduction: Option<&LocalBindingIntroduction>,
     ) -> Option<CheckedStatementDraft> {
         match (
             statement.pattern().atom(),
@@ -5665,12 +5834,14 @@ impl<'syntax> SemanticChecker<'syntax> {
                 Some(self.check_wildcard_discard_binding(statement_root, statement, &environment))
             }
             (SimpleBindingPatternAtomSyntax::Identifier(identifier), None) => {
-                let reserved = local_bindings.reserve(identifier.text(), identifier.span());
-                let environment = environment.with_local_bindings(local_bindings);
+                let introduction = local_introduction
+                    .expect("every named binding claims its planned introduction");
+                debug_assert_eq!(introduction.future_binding().name(), identifier.text());
+                let environment = environment.with_local_introduction(local_bindings, introduction);
                 self.check_named_binding_statement(
                     statement_root,
                     statement,
-                    reserved,
+                    introduction.reserved_binding(),
                     &environment,
                 )
                 .map(CheckedStatementDraft::Binding)
@@ -5800,6 +5971,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                 parsed_reference.reference_code_block_index() == code_block_index
                     && parsed_reference.reference().token().token_index()
                         == reference.token().token_index()
+                    && parsed_reference.reference().token().span().source_id()
+                        == reference.token().span().source_id()
             })
     }
 
@@ -5818,6 +5991,13 @@ impl<'syntax> SemanticChecker<'syntax> {
                         .token()
                         .token_index()
                         == reference.reference().token().token_index()
+                    && parsed_reference
+                        .reference()
+                        .reference()
+                        .token()
+                        .span()
+                        .source_id()
+                        == reference.reference().token().span().source_id()
             })
     }
 
@@ -5867,8 +6047,13 @@ impl<'syntax> SemanticChecker<'syntax> {
         environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
         let name = expression.name().text();
-        if let Some(place) = environment.lookup_local_place(name, expression.span()) {
-            return PrecheckedExpression::Place(place);
+        if let Some(local) = environment.resolve_active_local(name, expression.span()) {
+            return match local {
+                ActiveLocalResolution::Place(place) => PrecheckedExpression::Place(place),
+                ActiveLocalResolution::Poisoned(recovery_type) => PrecheckedExpression::Checked(
+                    HIRExpression::Error(HIRErrorExpression::new(expression.span(), recovery_type)),
+                ),
+            };
         }
         let lookup = self.declarations.lookup(environment.body_scope, name);
         let declaration = match lookup {
@@ -5886,7 +6071,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 ));
             }
             NameLookup::NotFound => {
-                self.diagnose_unknown_name(inference_root, expression);
+                self.diagnose_unresolved_body_name(inference_root, expression, environment);
                 return PrecheckedExpression::Checked(HIRExpression::Error(
                     HIRErrorExpression::new(expression.span(), self.types.error()),
                 ));
@@ -6036,15 +6221,31 @@ impl<'syntax> SemanticChecker<'syntax> {
     ) -> PrecheckedExpression {
         let (callee_name, callee_span, callee, signature) = match expression.callee() {
             ExpressionSyntax::Identifier(callee_syntax) => {
-                if environment
-                    .lookup_local_place(callee_syntax.name().text(), callee_syntax.span())
-                    .is_some()
+                if let Some(local) = environment
+                    .resolve_active_local(callee_syntax.name().text(), callee_syntax.span())
                 {
-                    return self.diagnose_unsupported_local_call(
-                        inference_root,
-                        expression,
-                        callee_syntax,
-                    );
+                    return match local {
+                        ActiveLocalResolution::Place(_) => self.diagnose_unsupported_local_call(
+                            inference_root,
+                            expression,
+                            callee_syntax,
+                        ),
+                        ActiveLocalResolution::Poisoned(recovery_type) => {
+                            PrecheckedExpression::Checked(HIRExpression::Error(
+                                HIRErrorExpression::new(expression.span(), recovery_type),
+                            ))
+                        }
+                    };
+                }
+                if matches!(
+                    self.declarations
+                        .lookup(environment.body_scope, callee_syntax.name().text()),
+                    NameLookup::NotFound
+                ) {
+                    self.diagnose_unresolved_body_name(inference_root, callee_syntax, environment);
+                    return PrecheckedExpression::Checked(HIRExpression::Error(
+                        HIRErrorExpression::new(expression.span(), self.types.error()),
+                    ));
                 }
                 if let NameLookup::Overloaded(overloads) = self
                     .declarations
@@ -6146,15 +6347,28 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
             ExpressionSyntax::GenericApplication(application) => {
                 if let ExpressionSyntax::Identifier(base) = application.base() {
-                    if environment
-                        .lookup_local_place(base.name().text(), base.span())
-                        .is_some()
+                    if let Some(local) =
+                        environment.resolve_active_local(base.name().text(), base.span())
                     {
-                        return self.diagnose_unsupported_local_call(
-                            inference_root,
-                            expression,
-                            base,
-                        );
+                        return match local {
+                            ActiveLocalResolution::Place(_) => self
+                                .diagnose_unsupported_local_call(inference_root, expression, base),
+                            ActiveLocalResolution::Poisoned(recovery_type) => {
+                                PrecheckedExpression::Checked(HIRExpression::Error(
+                                    HIRErrorExpression::new(expression.span(), recovery_type),
+                                ))
+                            }
+                        };
+                    }
+                    if matches!(
+                        self.declarations
+                            .lookup(environment.body_scope, base.name().text()),
+                        NameLookup::NotFound
+                    ) {
+                        self.diagnose_unresolved_body_name(inference_root, base, environment);
+                        return PrecheckedExpression::Checked(HIRExpression::Error(
+                            HIRErrorExpression::new(expression.span(), self.types.error()),
+                        ));
                     }
                     match self
                         .declarations
@@ -6401,7 +6615,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .lookup(environment.body_scope, generic_name)
         {
             NameLookup::NotFound => {
-                self.diagnose_unknown_name(inference_root, base);
+                self.diagnose_unresolved_body_name(inference_root, base, environment);
 
                 return None;
             }
@@ -6583,14 +6797,21 @@ impl<'syntax> SemanticChecker<'syntax> {
         environment: &FunctionBodyEnvironment<'_>,
     ) -> Option<SpecializationArgument> {
         let name = identifier.name().text();
-        if let Some(place) = environment.lookup_local_place(name, identifier.span()) {
-            return Some(SpecializationArgument::RuntimeOnly {
-                checked_type: place.stored_type(),
-            });
+        if let Some(local) = environment.resolve_active_local(name, identifier.span()) {
+            return match local {
+                ActiveLocalResolution::Place(place) => Some(SpecializationArgument::RuntimeOnly {
+                    checked_type: place.stored_type(),
+                }),
+                ActiveLocalResolution::Poisoned(recovery_type) => {
+                    Some(SpecializationArgument::RuntimeOnly {
+                        checked_type: recovery_type,
+                    })
+                }
+            };
         }
         let declaration = match self.declarations.lookup(environment.body_scope, name) {
             NameLookup::NotFound => {
-                self.diagnose_unknown_name(inference_root, identifier);
+                self.diagnose_unresolved_body_name(inference_root, identifier, environment);
 
                 return None;
             }
@@ -7005,6 +7226,40 @@ impl<'syntax> SemanticChecker<'syntax> {
             ),
         );
     }
+
+    /// Diagnoses a genuinely unresolved body identifier with local lookahead.
+    ///
+    /// Callers invoke this only after active-local and ordinary declaration
+    /// lookup have both failed.  The future plan refines that absence into a
+    /// use-before-introduction diagnostic without making the later local
+    /// visible or overriding any declaration meaning found at the use site.
+    fn diagnose_unresolved_body_name(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        expression: &IdentifierExpressionSyntax,
+        environment: &FunctionBodyEnvironment<'_>,
+    ) {
+        let name = expression.name().text();
+        if let Some(future) = environment.find_future_local(name) {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    format!("use of local binding `{name}` before its introduction"),
+                    Label::new(
+                        expression.span(),
+                        "this use occurs before the local enters scope",
+                    ),
+                )
+                .with_secondary_label(Label::new(
+                    future.name_span(),
+                    "the local is introduced here",
+                )),
+            );
+        } else {
+            self.diagnose_unknown_name(inference_root, expression);
+        }
+    }
 }
 
 struct HIRTreeDumper<'program> {
@@ -7418,6 +7673,7 @@ mod tests {
             generic_requirements: &[],
             function_parameters: &[],
             local_bindings: None,
+            current_local_introduction: None,
         }
     }
 

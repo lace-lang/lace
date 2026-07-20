@@ -16,7 +16,10 @@
 
 use lace_source::Span;
 
-use super::{CheckedTypeTerm, DeclRef, HIRControlFlowSummary, HIRExpression};
+use super::{
+    local_scope::ReservedLocalBinding, CheckedTypeTerm, DeclRef, HIRControlFlowSummary,
+    HIRExpression,
+};
 
 /// Stable identity of one local binding within one checked function.
 ///
@@ -31,7 +34,7 @@ pub struct LocalBindingID {
 }
 
 impl LocalBindingID {
-    fn new(owner: DeclRef, ordinal: usize) -> Self {
+    pub(super) fn new(owner: DeclRef, ordinal: usize) -> Self {
         Self { owner, ordinal }
     }
 
@@ -58,7 +61,7 @@ pub struct HIRPlaceCapabilities {
 }
 
 impl HIRPlaceCapabilities {
-    const READ_ONLY: Self = Self {
+    pub(super) const READ_ONLY: Self = Self {
         readable: true,
         writable: false,
     };
@@ -215,7 +218,7 @@ pub struct HIRLocalPlace {
 }
 
 impl HIRLocalPlace {
-    fn at_use(binding: &HIRLocalBinding, span: Span) -> Self {
+    pub(super) fn at_use(binding: &HIRLocalBinding, span: Span) -> Self {
         Self {
             span,
             binding: binding.id(),
@@ -277,75 +280,5 @@ impl HIRPlaceReadExpression {
     /// Returns the type of the value loaded from the place.
     pub fn checked_type(&self) -> CheckedTypeTerm {
         self.place.stored_type()
-    }
-}
-
-/// Identity reserved before an initializer is checked but not yet in scope.
-///
-/// Reservation advances the owner's ordinal even if checking later fails.
-/// Keeping this state distinct from [`HIRLocalBinding`] makes it impossible to
-/// publish a solver-owned or non-data stored type to sequential lookup.
-#[derive(Debug)]
-pub(super) struct ReservedLocalBinding {
-    id: LocalBindingID,
-    name: String,
-    name_span: Span,
-}
-
-/// Mutable lexical state threaded through one effective function-body sequence.
-///
-/// Statement scrap definitions receive this same environment, so their
-/// bindings and uses participate in the surrounding source order.  Expression
-/// checking only borrows the active prefix; mutation occurs at the statement
-/// boundary after inference finishes.
-#[derive(Debug)]
-pub(super) struct LocalBindingEnvironment {
-    owner: DeclRef,
-    next_ordinal: usize,
-    active: Vec<HIRLocalBinding>,
-}
-
-impl LocalBindingEnvironment {
-    pub(super) fn new(owner: DeclRef) -> Self {
-        Self {
-            owner,
-            next_ordinal: 0,
-            active: Vec::new(),
-        }
-    }
-
-    /// Reserves a never-reused identity without making the name visible.
-    pub(super) fn reserve(
-        &mut self,
-        name: impl Into<String>,
-        name_span: Span,
-    ) -> ReservedLocalBinding {
-        let id = LocalBindingID::new(self.owner, self.next_ordinal);
-        self.next_ordinal += 1;
-        ReservedLocalBinding {
-            id,
-            name: name.into(),
-            name_span,
-        }
-    }
-
-    /// Publishes one fully checked binding to subsequent statements.
-    pub(super) fn commit(&mut self, binding: HIRLocalBinding) {
-        assert_eq!(
-            binding.id().owner(),
-            self.owner,
-            "a local environment accepts bindings owned by its function only"
-        );
-        self.active.push(binding);
-    }
-
-    /// Resolves the innermost active local with this spelling at one use site.
-    pub(super) fn lookup_place(&self, name: &str, span: Span) -> Option<HIRPlace> {
-        let binding = self
-            .active
-            .iter()
-            .rev()
-            .find(|binding| binding.name() == name)?;
-        Some(HIRPlace::Local(HIRLocalPlace::at_use(binding, span)))
     }
 }
