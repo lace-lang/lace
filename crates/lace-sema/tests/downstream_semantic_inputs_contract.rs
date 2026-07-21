@@ -128,18 +128,24 @@ fn function_definitions_cover_module_prelude_and_implementation_members() {
     );
 
     assert_eq!(
-        checked.modules()[0].declarations().len(),
+        checked.primary_hir_module().declarations().len(),
         1,
         "user-module HIR remains the source-root view rather than a definition inventory"
     );
     assert!(
-        prelude.module().declarations().iter().any(|declaration| {
-            matches!(
-                declaration,
-                HIRDeclaration::Function(function)
-                    if function.declaration() == prelude_declaration
-            )
-        }),
+        checked
+            .module(prelude.module_id())
+            .and_then(|module| module.hir())
+            .expect("checked prelude identity should resolve to HIR")
+            .declarations()
+            .iter()
+            .any(|declaration| {
+                matches!(
+                    declaration,
+                    HIRDeclaration::Function(function)
+                        if function.declaration() == prelude_declaration
+                )
+            }),
         "the fixture function should remain in prelude HIR rather than user HIR"
     );
 }
@@ -174,7 +180,8 @@ fn generic_named<'program>(
     program: &'program CheckedProgram,
     name: &str,
 ) -> &'program HIRGenericDeclaration {
-    program.modules()[0]
+    program
+        .primary_hir_module()
         .declarations()
         .iter()
         .find_map(|declaration| match declaration {

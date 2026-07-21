@@ -104,7 +104,7 @@ fn generic_telescope_and_inner_callable_are_separate_semantic_facts() {
     let checked = check_module(module.kernel_input(), module.module())
         .expect("identity should check under its rigid parameter");
     let outer = unique_declaration_named(&checked, "identity");
-    let [HIRDeclaration::Generic(generic)] = checked.modules()[0].declarations() else {
+    let [HIRDeclaration::Generic(generic)] = checked.primary_hir_module().declarations() else {
         panic!("identity should retain one generic HIR wrapper");
     };
     let HIRDeclaration::Function(function) = generic.inner_declaration() else {
@@ -158,7 +158,7 @@ fn specialized_callable_signature_instantiates_one_parametric_body() {
         .expect("the explicit generic call should check");
     let identity = unique_declaration_named(&checked, "identity");
     let [HIRDeclaration::Generic(generic), HIRDeclaration::Function(main)] =
-        checked.modules()[0].declarations()
+        checked.primary_hir_module().declarations()
     else {
         panic!("the module should retain generic identity followed by ordinary main");
     };
@@ -247,7 +247,7 @@ fn a_cold_signature_query_inside_one_statement_restores_later_statement_inferenc
     let identity = unique_declaration_named(&checked, "identity");
     let main = unique_declaration_named(&checked, "main");
     let [HIRDeclaration::Generic(generic), HIRDeclaration::Function(main_hir)] =
-        checked.modules()[0].declarations()
+        checked.primary_hir_module().declarations()
     else {
         panic!("the module should retain identity followed by main");
     };

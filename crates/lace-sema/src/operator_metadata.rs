@@ -21,7 +21,7 @@ use lace_source::Span;
 use lace_syntax::OperatorFixity;
 
 use crate::{
-    DeclContentID, DeclRef, OperatorDeclarationID, OperatorMetadataClosureID,
+    DeclContentID, DeclRef, ModuleID, OperatorDeclarationID, OperatorMetadataClosureID,
     OperatorMetadataProviderID, PrecedenceGroupID, SemanticProgramID,
 };
 
@@ -83,28 +83,39 @@ pub enum PrecedenceComparison {
 
 /// Source domain represented by one metadata provider.
 ///
-/// The current prototype seals one closure containing an optional embedded
-/// prelude and every user module chunk. Explicit provider records keep that
-/// temporary whole-program choice out of lexical scope machinery and leave an
-/// API seam for document-specific import and re-export closures.
+/// Each provider belongs to one logical module. Sealing builds a base closure
+/// from that module's providers plus inherited prelude providers; sibling
+/// modules never become visible merely because they share a checked program.
+/// Explicit provider records leave a seam for later import/re-export closures.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OperatorMetadataProviderSource {
     /// The compiler-supplied Lace prelude module.
     EmbeddedPrelude {
+        /// Logical module that owns this provider.
+        module: ModuleID,
         /// Document-local code-block index used by source diagnostics.
         code_block_index: usize,
         /// Span of the complete parsed prelude module.
         span: Span,
     },
-    /// One user module chunk in the semantic input.
+    /// One environment or primary-source module chunk in the semantic input.
     ModuleChunk {
-        /// Position of the chunk in the checked program's module output.
-        output_module_index: usize,
+        /// Logical module that owns this provider.
+        module: ModuleID,
         /// Document-local code-block index used by source diagnostics.
         code_block_index: usize,
         /// Span of the complete parsed module chunk.
         span: Span,
     },
+}
+
+impl OperatorMetadataProviderSource {
+    /// Returns the logical module that owns this metadata provider.
+    pub fn module(self) -> ModuleID {
+        match self {
+            Self::EmbeddedPrelude { module, .. } | Self::ModuleChunk { module, .. } => module,
+        }
+    }
 }
 
 /// One provider participating in operator-metadata visibility.
@@ -357,7 +368,8 @@ pub struct OperatorMetadataStore {
     program: SemanticProgramID,
     providers: Vec<OperatorMetadataProvider>,
     closures: Vec<OperatorMetadataClosure>,
-    program_closure: OperatorMetadataClosureID,
+    primary_module_closure: OperatorMetadataClosureID,
+    module_closures: HashMap<ModuleID, OperatorMetadataClosureID>,
     precedence_groups: Vec<PrecedenceGroup>,
     precedence_group_providers: Vec<Box<[OperatorMetadataProviderID]>>,
     operators: Vec<OperatorDeclaration>,
@@ -378,7 +390,9 @@ pub struct OperatorMetadataStore {
 struct ValidatedOperatorMetadata {
     program: SemanticProgramID,
     providers: Vec<OperatorMetadataProvider>,
-    closure: OperatorMetadataClosure,
+    closures: Vec<OperatorMetadataClosure>,
+    primary_closure: OperatorMetadataClosureID,
+    module_closures: HashMap<ModuleID, OperatorMetadataClosureID>,
     precedence_groups: Vec<PrecedenceGroup>,
     precedence_group_providers: Vec<Box<[OperatorMetadataProviderID]>>,
     operators: Vec<OperatorDeclaration>,
@@ -388,9 +402,32 @@ struct ValidatedOperatorMetadata {
 }
 
 impl OperatorMetadataStore {
-    /// Returns the closure used by the current whole-program prototype.
-    pub fn program_closure(&self) -> OperatorMetadataClosureID {
-        self.program_closure
+    /// Returns the base metadata closure visible from the primary module.
+    pub fn primary_module_closure(&self) -> OperatorMetadataClosureID {
+        self.primary_module_closure
+    }
+
+    /// Returns the base metadata closure visible from one logical module.
+    ///
+    /// The closure contains that module's providers plus prelude providers.
+    /// Import resolution can extend this seam with imported provider closures
+    /// without changing provider identity.
+    pub fn closure_for_module(&self, module: ModuleID) -> Option<OperatorMetadataClosureID> {
+        module
+            .belongs_to(self.program)
+            .then(|| self.module_closures.get(&module).copied())
+            .flatten()
+    }
+
+    /// Iterates providers physically owned by one logical module.
+    pub fn providers_for_module(
+        &self,
+        module: ModuleID,
+    ) -> impl Iterator<Item = &OperatorMetadataProvider> {
+        let known = module.belongs_to(self.program);
+        self.providers
+            .iter()
+            .filter(move |provider| known && provider.source.module() == module)
     }
 
     /// Resolves a provider identity.
@@ -525,7 +562,9 @@ impl OperatorMetadataStore {
         let ValidatedOperatorMetadata {
             program,
             providers,
-            closure,
+            closures,
+            primary_closure,
+            module_closures,
             precedence_groups,
             precedence_group_providers,
             operators,
@@ -540,15 +579,24 @@ impl OperatorMetadataStore {
             "sealed metadata providers must form a dense same-program arena"
         );
         assert!(
-            closure.id.belongs_to(program)
-                && closure.id.index() == 0
-                && closure.providers.len() == providers.len()
-                && closure
-                    .providers
-                    .iter()
-                    .zip(&providers)
-                    .all(|(provider_id, provider)| *provider_id == provider.id),
-            "the prototype closure must contain every provider exactly once in arena order"
+            closures.iter().enumerate().all(|(index, closure)| {
+                closure.id.belongs_to(program)
+                    && closure.id.index() == index
+                    && closure.providers.iter().all(|provider| {
+                        provider.belongs_to(program) && provider.index() < providers.len()
+                    })
+            }),
+            "metadata closures must be dense and contain known same-program providers",
+        );
+        assert!(
+            primary_closure.belongs_to(program)
+                && primary_closure.index() < closures.len()
+                && module_closures.iter().all(|(module, closure)| {
+                    module.belongs_to(program)
+                        && closure.belongs_to(program)
+                        && closure.index() < closures.len()
+                }),
+            "distinguished metadata closures must resolve in the sealed store",
         );
         assert_eq!(
             precedence_groups.len(),
@@ -590,8 +638,7 @@ impl OperatorMetadataStore {
             }),
             "sealed groups and operators must have dense owners and fixity-appropriate shape"
         );
-        let program_closure = closure.id;
-        let closures = vec![closure];
+        let primary_module_closure = primary_closure;
         let mut groups_by_closure = Vec::with_capacity(closures.len());
         let mut operators_by_closure = Vec::with_capacity(closures.len());
 
@@ -641,7 +688,8 @@ impl OperatorMetadataStore {
             program,
             providers,
             closures,
-            program_closure,
+            primary_module_closure,
+            module_closures,
             precedence_groups,
             precedence_group_providers,
             operators,

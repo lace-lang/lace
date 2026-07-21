@@ -4,7 +4,7 @@
 //! resolving any names, records every provider path to a syntax occurrence,
 //! and consumes all CST borrows when it produces the immutable public store.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use lace_diagnostics::{Diagnostic, Label, Severity};
 use lace_source::Span;
@@ -13,9 +13,10 @@ use lace_syntax::{
     PrecedenceAssociativitySyntax, PrecedenceGroupClauseSyntax, PrecedenceGroupDeclarationSyntax,
 };
 
+use crate::modules::SemanticModuleLayout;
 use crate::{
-    DeclRef, OperatorDeclarationID, OperatorMetadataClosureID, OperatorMetadataProviderID,
-    PrecedenceGroupID, SemanticProgramID,
+    DeclRef, ModuleID, OperatorDeclarationID, OperatorMetadataClosureID,
+    OperatorMetadataProviderID, PrecedenceGroupID, SemanticProgramID,
 };
 
 use super::precedence_graph::PrecedenceGraphValidation;
@@ -58,17 +59,20 @@ impl<'syntax> OperatorCallableSource<'syntax> {
 
 struct PrecedenceGroupShell<'syntax> {
     id: PrecedenceGroupID,
+    module: ModuleID,
     syntax: &'syntax PrecedenceGroupDeclarationSyntax,
     providers: Vec<OperatorMetadataProviderID>,
 }
 
 struct OperatorDeclarationShell<'syntax> {
     id: OperatorDeclarationID,
+    module: ModuleID,
     syntax: &'syntax InfixOperatorDeclarationSyntax,
     providers: Vec<OperatorMetadataProviderID>,
 }
 
 struct OperatorCallableShell<'syntax> {
+    module: ModuleID,
     source: OperatorCallableSource<'syntax>,
     providers: Vec<OperatorMetadataProviderID>,
 }
@@ -80,6 +84,7 @@ enum Resolution<Identity> {
 }
 
 type PrecedenceEdge = (usize, usize);
+type ModuleResolutions<Key, Identity> = HashMap<ModuleID, HashMap<Key, Resolution<Identity>>>;
 
 /// Validated group records plus the graph facts needed by operator sealing.
 struct PrecedenceValidation {
@@ -103,12 +108,12 @@ pub(crate) struct OperatorMetadataIndexer<'syntax> {
     program: SemanticProgramID,
     providers: Vec<OperatorMetadataProvider>,
     precedence_groups: Vec<PrecedenceGroupShell<'syntax>>,
-    precedence_group_by_span: HashMap<Span, usize>,
+    precedence_group_by_span: HashMap<(ModuleID, Span), usize>,
     operators: Vec<OperatorDeclarationShell<'syntax>>,
-    operator_by_span: HashMap<Span, usize>,
+    operator_by_span: HashMap<(ModuleID, Span), usize>,
     callables: Vec<OperatorCallableShell<'syntax>>,
     callable_by_declaration: HashMap<DeclRef, usize>,
-    callable_by_span: HashMap<Span, usize>,
+    callable_by_span: HashMap<(ModuleID, Span), usize>,
 }
 
 impl<'syntax> OperatorMetadataIndexer<'syntax> {
@@ -143,16 +148,22 @@ impl<'syntax> OperatorMetadataIndexer<'syntax> {
         syntax: &'syntax PrecedenceGroupDeclarationSyntax,
     ) -> PrecedenceGroupID {
         self.assert_provider(provider);
-        if let Some(index) = self.precedence_group_by_span.get(&syntax.span()).copied() {
+        let module = self.provider_module(provider);
+        if let Some(index) = self
+            .precedence_group_by_span
+            .get(&(module, syntax.span()))
+            .copied()
+        {
             add_provider_path(&mut self.precedence_groups[index].providers, provider);
             return self.precedence_groups[index].id;
         }
 
         let id = PrecedenceGroupID::new(self.program, self.precedence_groups.len());
         self.precedence_group_by_span
-            .insert(syntax.span(), self.precedence_groups.len());
+            .insert((module, syntax.span()), self.precedence_groups.len());
         self.precedence_groups.push(PrecedenceGroupShell {
             id,
+            module,
             syntax,
             providers: vec![provider],
         });
@@ -166,16 +177,18 @@ impl<'syntax> OperatorMetadataIndexer<'syntax> {
         syntax: &'syntax InfixOperatorDeclarationSyntax,
     ) -> OperatorDeclarationID {
         self.assert_provider(provider);
-        if let Some(index) = self.operator_by_span.get(&syntax.span()).copied() {
+        let module = self.provider_module(provider);
+        if let Some(index) = self.operator_by_span.get(&(module, syntax.span())).copied() {
             add_provider_path(&mut self.operators[index].providers, provider);
             return self.operators[index].id;
         }
 
         let id = OperatorDeclarationID::new(self.program, self.operators.len());
         self.operator_by_span
-            .insert(syntax.span(), self.operators.len());
+            .insert((module, syntax.span()), self.operators.len());
         self.operators.push(OperatorDeclarationShell {
             id,
+            module,
             syntax,
             providers: vec![provider],
         });
@@ -189,6 +202,7 @@ impl<'syntax> OperatorMetadataIndexer<'syntax> {
         source: OperatorCallableSource<'syntax>,
     ) {
         self.assert_provider(provider);
+        let module = self.provider_module(provider);
         if let Some(index) = self
             .callable_by_declaration
             .get(&source.exposed_declaration)
@@ -213,13 +227,14 @@ impl<'syntax> OperatorMetadataIndexer<'syntax> {
 
         assert!(
             self.callable_by_span
-                .insert(source.declaration_span, self.callables.len())
+                .insert((module, source.declaration_span), self.callables.len())
                 .is_none(),
             "one operator-callable source occurrence must have one exposed declaration"
         );
         self.callable_by_declaration
             .insert(source.exposed_declaration, self.callables.len());
         self.callables.push(OperatorCallableShell {
+            module,
             source,
             providers: vec![provider],
         });
@@ -237,42 +252,50 @@ impl<'syntax> OperatorMetadataIndexer<'syntax> {
         declaration_span: Span,
     ) {
         self.assert_provider(provider);
+        let module = self.provider_module(provider);
         let index = self
             .callable_by_span
-            .get(&declaration_span)
+            .get(&(module, declaration_span))
             .copied()
             .expect("a repeated operator callable must have been indexed on its first visit");
         add_provider_path(&mut self.callables[index].providers, provider);
     }
 
-    /// Validates the current all-provider closure and discards syntax borrows.
+    /// Validates every module-local base closure and discards syntax borrows.
     ///
     /// Invalid metadata returns all independent root diagnostics. No partially
     /// sealed store is published, although validation continues internally to
     /// find unrelated declaration errors in the same source.
-    pub(crate) fn seal(self) -> Result<OperatorMetadataStore, Vec<Diagnostic>> {
+    pub(crate) fn seal(
+        self,
+        modules: &SemanticModuleLayout,
+    ) -> Result<OperatorMetadataStore, Vec<Diagnostic>> {
         let mut diagnostics = Vec::new();
-        let group_resolution = self.classify_precedence_group_names(&mut diagnostics);
-        let precedence = self.validate_precedence(&group_resolution, &mut diagnostics);
-        let operator_resolution = self.classify_operator_keys(&mut diagnostics);
+        let group_resolution =
+            self.classify_precedence_group_names(modules.prelude, &mut diagnostics);
+        let precedence =
+            self.validate_precedence(&group_resolution, modules.prelude, &mut diagnostics);
+        let operator_resolution = self.classify_operator_keys(modules.prelude, &mut diagnostics);
         let operator_validation = self.validate_operator_declarations(
             &group_resolution,
             &operator_resolution,
+            modules.prelude,
             &precedence.poisoned_group_indexes,
             &mut diagnostics,
         );
         let callables = self.validate_operator_callables(
             &operator_resolution,
+            modules.prelude,
             &operator_validation.invalid_operator_indexes,
             &mut diagnostics,
         );
 
-        sort_diagnostics(&mut diagnostics);
         if !diagnostics.is_empty() {
             return Err(diagnostics);
         }
 
         Ok(self.into_store(
+            modules,
             precedence.groups,
             operator_validation.operators,
             callables,
@@ -280,17 +303,30 @@ impl<'syntax> OperatorMetadataIndexer<'syntax> {
         ))
     }
 
+    fn provider_module(&self, provider: OperatorMetadataProviderID) -> ModuleID {
+        self.providers[provider.index()].source.module()
+    }
+
     /// Checks associativity, directed relations, and cycles in dependency order.
     fn validate_precedence(
         &self,
-        group_resolution: &HashMap<String, Resolution<PrecedenceGroupID>>,
+        group_resolution: &ModuleResolutions<String, PrecedenceGroupID>,
+        prelude: Option<ModuleID>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> PrecedenceValidation {
         let mut poisoned_groups = HashSet::new();
-        let groups =
-            self.validate_associativity(group_resolution, &mut poisoned_groups, diagnostics);
-        let (normalized_edges, edge_anchors) =
-            self.collect_precedence_edges(group_resolution, &mut poisoned_groups, diagnostics);
+        let groups = self.validate_associativity(
+            group_resolution,
+            prelude,
+            &mut poisoned_groups,
+            diagnostics,
+        );
+        let (normalized_edges, edge_anchors) = self.collect_precedence_edges(
+            group_resolution,
+            prelude,
+            &mut poisoned_groups,
+            diagnostics,
+        );
         let graph = self.validate_precedence_cycles(
             &normalized_edges,
             &edge_anchors,
@@ -308,7 +344,8 @@ impl<'syntax> OperatorMetadataIndexer<'syntax> {
     /// Normalizes each unique group's optional associativity declaration.
     fn validate_associativity(
         &self,
-        group_resolution: &HashMap<String, Resolution<PrecedenceGroupID>>,
+        group_resolution: &ModuleResolutions<String, PrecedenceGroupID>,
+        prelude: Option<ModuleID>,
         poisoned_groups: &mut HashSet<usize>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Vec<Option<PrecedenceGroup>> {
@@ -316,7 +353,12 @@ impl<'syntax> OperatorMetadataIndexer<'syntax> {
 
         for shell in &self.precedence_groups {
             if !matches!(
-                group_resolution.get(shell.syntax.name().text()),
+                resolve_in_base_closure(
+                    group_resolution,
+                    prelude,
+                    shell.module,
+                    shell.syntax.name().text(),
+                ),
                 Some(Resolution::Unique(id)) if *id == shell.id
             ) {
                 continue;
@@ -373,7 +415,8 @@ impl<'syntax> OperatorMetadataIndexer<'syntax> {
     /// source locations needed to explain a later cycle.
     fn collect_precedence_edges(
         &self,
-        group_resolution: &HashMap<String, Resolution<PrecedenceGroupID>>,
+        group_resolution: &ModuleResolutions<String, PrecedenceGroupID>,
+        prelude: Option<ModuleID>,
         poisoned_groups: &mut HashSet<usize>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> (BTreeSet<PrecedenceEdge>, HashMap<PrecedenceEdge, Vec<Span>>) {
@@ -382,7 +425,12 @@ impl<'syntax> OperatorMetadataIndexer<'syntax> {
 
         for shell in &self.precedence_groups {
             if !matches!(
-                group_resolution.get(shell.syntax.name().text()),
+                resolve_in_base_closure(
+                    group_resolution,
+                    prelude,
+                    shell.module,
+                    shell.syntax.name().text(),
+                ),
                 Some(Resolution::Unique(id)) if *id == shell.id
             ) {
                 continue;
@@ -398,7 +446,12 @@ impl<'syntax> OperatorMetadataIndexer<'syntax> {
                     PrecedenceGroupClauseSyntax::Associativity(_) => continue,
                 };
                 for name in names {
-                    let Some(resolution) = group_resolution.get(name.text()) else {
+                    let Some(resolution) = resolve_in_base_closure(
+                        group_resolution,
+                        prelude,
+                        shell.module,
+                        name.text(),
+                    ) else {
                         diagnostics.push(Diagnostic::new(
                             Severity::Error,
                             format!("unknown precedence group `{}`", name.text()),
@@ -502,8 +555,9 @@ impl<'syntax> OperatorMetadataIndexer<'syntax> {
     /// Resolves every unique infix declaration to one healthy group identity.
     fn validate_operator_declarations(
         &self,
-        group_resolution: &HashMap<String, Resolution<PrecedenceGroupID>>,
-        operator_resolution: &HashMap<OperatorKey, Resolution<OperatorDeclarationID>>,
+        group_resolution: &ModuleResolutions<String, PrecedenceGroupID>,
+        operator_resolution: &ModuleResolutions<OperatorKey, OperatorDeclarationID>,
+        prelude: Option<ModuleID>,
         poisoned_groups: &HashSet<usize>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> OperatorValidation {
@@ -512,16 +566,19 @@ impl<'syntax> OperatorMetadataIndexer<'syntax> {
         for shell in &self.operators {
             let key = operator_key(shell.syntax);
             if !matches!(
-                operator_resolution.get(&key),
+                resolve_in_base_closure(operator_resolution, prelude, shell.module, &key),
                 Some(Resolution::Unique(id)) if *id == shell.id
             ) {
                 invalid_operators.insert(shell.id.index());
                 continue;
             }
-            let Some(group_resolution) = group_resolution
-                .get(shell.syntax.precedence_group_name().text())
-                .copied()
-            else {
+            let Some(group_resolution) = resolve_in_base_closure(
+                group_resolution,
+                prelude,
+                shell.module,
+                shell.syntax.precedence_group_name().text(),
+            )
+            .copied() else {
                 diagnostics.push(Diagnostic::new(
                     Severity::Error,
                     format!(
@@ -561,7 +618,8 @@ impl<'syntax> OperatorMetadataIndexer<'syntax> {
     /// Validates callable shape and links each healthy shell to its exact key.
     fn validate_operator_callables(
         &self,
-        operator_resolution: &HashMap<OperatorKey, Resolution<OperatorDeclarationID>>,
+        operator_resolution: &ModuleResolutions<OperatorKey, OperatorDeclarationID>,
+        prelude: Option<ModuleID>,
         invalid_operators: &HashSet<usize>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Vec<Vec<OperatorCallable>> {
@@ -569,19 +627,10 @@ impl<'syntax> OperatorMetadataIndexer<'syntax> {
         for shell in &self.callables {
             let parameter_count = shell.source.signature.parameters().parameters().len();
             let valid_arity = parameter_count == 2;
-            if !valid_arity {
-                diagnostics.push(Diagnostic::new(
-                    Severity::Error,
-                    "infix operator function must declare exactly two operands",
-                    Label::new(
-                        shell.source.signature.parameters().span(),
-                        format!("this declaration has {parameter_count} explicit parameters"),
-                    ),
-                ));
-            }
-
             let key = callable_key(shell.source.signature);
-            let Some(resolution) = operator_resolution.get(&key).copied() else {
+            let resolution =
+                resolve_in_base_closure(operator_resolution, prelude, shell.module, &key).copied();
+            if resolution.is_none() {
                 diagnostics.push(Diagnostic::new(
                     Severity::Error,
                     format!(
@@ -594,6 +643,18 @@ impl<'syntax> OperatorMetadataIndexer<'syntax> {
                         "declare metadata for this exact operator before implementing it",
                     ),
                 ));
+            }
+            if !valid_arity {
+                diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    "infix operator function must declare exactly two operands",
+                    Label::new(
+                        shell.source.signature.parameters().span(),
+                        format!("this declaration has {parameter_count} explicit parameters"),
+                    ),
+                ));
+            }
+            let Some(resolution) = resolution else {
                 continue;
             };
             let Resolution::Unique(operator) = resolution else {
@@ -622,16 +683,50 @@ impl<'syntax> OperatorMetadataIndexer<'syntax> {
     /// Consumes validated shells and discards every remaining syntax borrow.
     fn into_store(
         self,
+        modules: &SemanticModuleLayout,
         precedence_groups: Vec<Option<PrecedenceGroup>>,
         operators: Vec<Option<OperatorDeclaration>>,
         callables: Vec<Vec<OperatorCallable>>,
         graph: PrecedenceGraphValidation,
     ) -> OperatorMetadataStore {
         let providers = self.providers;
-        let closure = OperatorMetadataClosure {
-            id: OperatorMetadataClosureID::new(self.program, 0),
-            providers: providers.iter().map(|provider| provider.id).collect(),
-        };
+        let prelude_providers = modules.prelude.map_or_else(Vec::new, |prelude| {
+            providers
+                .iter()
+                .filter(|provider| provider.source.module() == prelude)
+                .map(|provider| provider.id)
+                .collect()
+        });
+        let closure_modules = modules
+            .prelude
+            .into_iter()
+            .chain(modules.environment.iter().map(|(_, module)| *module))
+            .chain(std::iter::once(modules.primary))
+            .collect::<Vec<_>>();
+        let mut closures = Vec::with_capacity(closure_modules.len());
+        let mut module_closures = HashMap::new();
+        for module in closure_modules {
+            let mut visible = prelude_providers.clone();
+            if Some(module) != modules.prelude {
+                visible.extend(
+                    providers
+                        .iter()
+                        .filter(|provider| provider.source.module() == module)
+                        .map(|provider| provider.id),
+                );
+            }
+            visible.sort_by_key(|provider| provider.index());
+            visible.dedup();
+            let id = OperatorMetadataClosureID::new(self.program, closures.len());
+            closures.push(OperatorMetadataClosure {
+                id,
+                providers: visible.into_boxed_slice(),
+            });
+            module_closures.insert(module, id);
+        }
+        let primary_closure = *module_closures
+            .get(&modules.primary)
+            .expect("the primary module always receives a metadata closure");
         let precedence_groups = precedence_groups
             .into_iter()
             .map(|group| group.expect("successful validation resolves every group shell"))
@@ -658,7 +753,9 @@ impl<'syntax> OperatorMetadataIndexer<'syntax> {
         OperatorMetadataStore::from_validated(ValidatedOperatorMetadata {
             program: self.program,
             providers,
-            closure,
+            closures,
+            primary_closure,
+            module_closures,
             precedence_groups,
             precedence_group_providers: group_providers,
             operators,
@@ -668,25 +765,35 @@ impl<'syntax> OperatorMetadataIndexer<'syntax> {
         })
     }
 
-    /// Classifies exact group-name uniqueness across the complete closure.
+    /// Classifies exact group-name uniqueness in each module's base closure.
     fn classify_precedence_group_names(
         &self,
+        prelude: Option<ModuleID>,
         diagnostics: &mut Vec<Diagnostic>,
-    ) -> HashMap<String, Resolution<PrecedenceGroupID>> {
-        let mut buckets = BTreeMap::<String, Vec<usize>>::new();
+    ) -> ModuleResolutions<String, PrecedenceGroupID> {
+        let mut buckets = HashMap::<(ModuleID, String), Vec<usize>>::new();
         for (index, shell) in self.precedence_groups.iter().enumerate() {
             buckets
-                .entry(shell.syntax.name().text().to_owned())
+                .entry((shell.module, shell.syntax.name().text().to_owned()))
                 .or_default()
                 .push(index);
         }
 
-        let mut resolution = HashMap::new();
-        for (name, mut indexes) in buckets {
+        let mut buckets = buckets.into_iter().collect::<Vec<_>>();
+        buckets.sort_by(
+            |((left_module, left_name), _), ((right_module, right_name), _)| {
+                left_module
+                    .index()
+                    .cmp(&right_module.index())
+                    .then_with(|| left_name.cmp(right_name))
+            },
+        );
+        let mut resolutions = ModuleResolutions::new();
+        for ((module, name), mut indexes) in buckets {
             indexes
                 .sort_by_key(|index| span_key(self.precedence_groups[*index].syntax.name().span()));
             if indexes.len() == 1 {
-                resolution.insert(
+                resolutions.entry(module).or_default().insert(
                     name,
                     Resolution::Unique(self.precedence_groups[indexes[0]].id),
                 );
@@ -706,33 +813,44 @@ impl<'syntax> OperatorMetadataIndexer<'syntax> {
                     .with_secondary_label(Label::new(first_span, "first provider is here")),
                 );
             }
-            resolution.insert(name, Resolution::Poisoned);
+            resolutions
+                .entry(module)
+                .or_default()
+                .insert(name, Resolution::Poisoned);
         }
-        resolution
+        self.poison_group_collisions_with_prelude(&mut resolutions, prelude, diagnostics);
+        resolutions
     }
 
-    /// Classifies exact fixity-and-spelling uniqueness across the closure.
+    /// Classifies exact fixity-and-spelling uniqueness in each base closure.
     fn classify_operator_keys(
         &self,
+        prelude: Option<ModuleID>,
         diagnostics: &mut Vec<Diagnostic>,
-    ) -> HashMap<OperatorKey, Resolution<OperatorDeclarationID>> {
-        let mut buckets = HashMap::<OperatorKey, Vec<usize>>::new();
+    ) -> ModuleResolutions<OperatorKey, OperatorDeclarationID> {
+        let mut buckets = HashMap::<(ModuleID, OperatorKey), Vec<usize>>::new();
         for (index, shell) in self.operators.iter().enumerate() {
             buckets
-                .entry(operator_key(shell.syntax))
+                .entry((shell.module, operator_key(shell.syntax)))
                 .or_default()
                 .push(index);
         }
         let mut buckets = buckets.into_iter().collect::<Vec<_>>();
-        buckets.sort_by(|(left, _), (right, _)| {
-            operator_key_sort_key(left).cmp(&operator_key_sort_key(right))
+        buckets.sort_by(|((left_module, left), _), ((right_module, right), _)| {
+            left_module
+                .index()
+                .cmp(&right_module.index())
+                .then_with(|| operator_key_sort_key(left).cmp(&operator_key_sort_key(right)))
         });
 
-        let mut resolution = HashMap::new();
-        for (key, mut indexes) in buckets {
+        let mut resolutions = ModuleResolutions::new();
+        for ((module, key), mut indexes) in buckets {
             indexes.sort_by_key(|index| span_key(self.operators[*index].syntax.symbol().span()));
             if indexes.len() == 1 {
-                resolution.insert(key, Resolution::Unique(self.operators[indexes[0]].id));
+                resolutions
+                    .entry(module)
+                    .or_default()
+                    .insert(key, Resolution::Unique(self.operators[indexes[0]].id));
                 continue;
             }
             let first_span = self.operators[indexes[0]].syntax.symbol().span();
@@ -753,9 +871,193 @@ impl<'syntax> OperatorMetadataIndexer<'syntax> {
                     .with_secondary_label(Label::new(first_span, "first provider is here")),
                 );
             }
-            resolution.insert(key, Resolution::Poisoned);
+            resolutions
+                .entry(module)
+                .or_default()
+                .insert(key, Resolution::Poisoned);
         }
-        resolution
+        self.poison_operator_collisions_with_prelude(&mut resolutions, prelude, diagnostics);
+        resolutions
+    }
+
+    /// Diagnoses local metadata that collides with inherited prelude groups.
+    ///
+    /// Classification first establishes unique module-local candidates. This
+    /// phase snapshots collision coordinates, sorts them by stable semantic and
+    /// source keys, emits diagnostics in that order, and only then poisons each
+    /// resolution. Separating discovery from mutation avoids `HashMap` order
+    /// leaking into diagnostics while preserving inherited-provider semantics.
+    fn poison_group_collisions_with_prelude(
+        &self,
+        resolutions: &mut ModuleResolutions<String, PrecedenceGroupID>,
+        prelude: Option<ModuleID>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let Some(prelude) = prelude else { return };
+        let Some(prelude_resolutions) = resolutions.get(&prelude).cloned() else {
+            return;
+        };
+        let mut collisions = resolutions
+            .iter()
+            .filter(|(module, _)| **module != prelude)
+            .flat_map(|(module, local)| {
+                local
+                    .iter()
+                    .filter(|(name, resolution)| {
+                        matches!(resolution, Resolution::Unique(_))
+                            && prelude_resolutions.contains_key(*name)
+                    })
+                    .map(|(name, _)| (*module, name.clone()))
+            })
+            .collect::<Vec<_>>();
+        collisions.sort_by(|(left_module, left_name), (right_module, right_name)| {
+            left_module
+                .index()
+                .cmp(&right_module.index())
+                .then_with(|| left_name.cmp(right_name))
+                .then_with(|| {
+                    let left = self
+                        .precedence_groups
+                        .iter()
+                        .find(|shell| {
+                            shell.module == *left_module && shell.syntax.name().text() == left_name
+                        })
+                        .expect("a classified group retains its declaration shell");
+                    let right = self
+                        .precedence_groups
+                        .iter()
+                        .find(|shell| {
+                            shell.module == *right_module
+                                && shell.syntax.name().text() == right_name
+                        })
+                        .expect("a classified group retains its declaration shell");
+                    span_key(left.syntax.name().span()).cmp(&span_key(right.syntax.name().span()))
+                })
+        });
+
+        for (module, name) in collisions {
+            let local_shell = self
+                .precedence_groups
+                .iter()
+                .find(|shell| shell.module == module && shell.syntax.name().text() == name)
+                .expect("a unique module resolution retains its declaration shell");
+            let prelude_shell = self
+                .precedence_groups
+                .iter()
+                .find(|shell| shell.module == prelude && shell.syntax.name().text() == name)
+                .expect("a prelude resolution retains its declaration shell");
+            diagnostics.push(
+                Diagnostic::new(
+                    Severity::Error,
+                    format!("duplicate precedence group `{name}`"),
+                    Label::new(
+                        local_shell.syntax.name().span(),
+                        "this module's base closure already contains the prelude group",
+                    ),
+                )
+                .with_secondary_label(Label::new(
+                    prelude_shell.syntax.name().span(),
+                    "prelude provider is here",
+                )),
+            );
+            *resolutions
+                .get_mut(&module)
+                .and_then(|local| local.get_mut(&name))
+                .expect("a classified collision retains its resolution") = Resolution::Poisoned;
+        }
+    }
+
+    /// Diagnoses local metadata that collides with inherited prelude operators.
+    ///
+    /// As with group collisions, collect and stably order exact coordinates
+    /// before mutating the classified resolution tables. A collision is local
+    /// versus inherited prelude metadata; unrelated sibling modules remain
+    /// independent base closures.
+    fn poison_operator_collisions_with_prelude(
+        &self,
+        resolutions: &mut ModuleResolutions<OperatorKey, OperatorDeclarationID>,
+        prelude: Option<ModuleID>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let Some(prelude) = prelude else { return };
+        let Some(prelude_resolutions) = resolutions.get(&prelude).cloned() else {
+            return;
+        };
+        let mut collisions = resolutions
+            .iter()
+            .filter(|(module, _)| **module != prelude)
+            .flat_map(|(module, local)| {
+                local
+                    .iter()
+                    .filter(|(key, resolution)| {
+                        matches!(resolution, Resolution::Unique(_))
+                            && prelude_resolutions.contains_key(*key)
+                    })
+                    .map(|(key, _)| (*module, key.clone()))
+            })
+            .collect::<Vec<_>>();
+        collisions.sort_by(|(left_module, left_key), (right_module, right_key)| {
+            left_module
+                .index()
+                .cmp(&right_module.index())
+                .then_with(|| {
+                    operator_key_sort_key(left_key).cmp(&operator_key_sort_key(right_key))
+                })
+                .then_with(|| {
+                    let left = self
+                        .operators
+                        .iter()
+                        .find(|shell| {
+                            shell.module == *left_module && operator_key(shell.syntax) == *left_key
+                        })
+                        .expect("a classified operator retains its declaration shell");
+                    let right = self
+                        .operators
+                        .iter()
+                        .find(|shell| {
+                            shell.module == *right_module
+                                && operator_key(shell.syntax) == *right_key
+                        })
+                        .expect("a classified operator retains its declaration shell");
+                    span_key(left.syntax.symbol().span())
+                        .cmp(&span_key(right.syntax.symbol().span()))
+                })
+        });
+
+        for (module, key) in collisions {
+            let local_shell = self
+                .operators
+                .iter()
+                .find(|shell| shell.module == module && operator_key(shell.syntax) == key)
+                .expect("a unique module resolution retains its operator shell");
+            let prelude_shell = self
+                .operators
+                .iter()
+                .find(|shell| shell.module == prelude && operator_key(shell.syntax) == key)
+                .expect("a prelude resolution retains its operator shell");
+            diagnostics.push(
+                Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "duplicate {} operator metadata `{}`",
+                        fixity_name(key.fixity()),
+                        key.spelling(),
+                    ),
+                    Label::new(
+                        local_shell.syntax.symbol().span(),
+                        "this module's base closure already contains the prelude operator",
+                    ),
+                )
+                .with_secondary_label(Label::new(
+                    prelude_shell.syntax.symbol().span(),
+                    "prelude provider is here",
+                )),
+            );
+            *resolutions
+                .get_mut(&module)
+                .and_then(|local| local.get_mut(&key))
+                .expect("a classified collision retains its resolution") = Resolution::Poisoned;
+        }
     }
 
     fn assert_provider(&self, provider: OperatorMetadataProviderID) {
@@ -818,18 +1120,32 @@ fn canonical_provider_paths(
     providers.into_boxed_slice()
 }
 
+/// Resolves one exact key in a module's owner-plus-prelude base closure.
+fn resolve_in_base_closure<'a, Key, Query, Identity>(
+    resolutions: &'a ModuleResolutions<Key, Identity>,
+    prelude: Option<ModuleID>,
+    module: ModuleID,
+    key: &Query,
+) -> Option<&'a Resolution<Identity>>
+where
+    Key: Eq + std::hash::Hash + std::borrow::Borrow<Query>,
+    Query: Eq + std::hash::Hash + ?Sized,
+{
+    resolutions
+        .get(&module)
+        .and_then(|local| local.get(key))
+        .or_else(|| {
+            (Some(module) != prelude)
+                .then(|| prelude.and_then(|prelude| resolutions.get(&prelude)))
+                .flatten()
+                .and_then(|prelude| prelude.get(key))
+        })
+}
+
 fn span_key(span: Span) -> (usize, usize, usize) {
     (
         span.source_id().index(),
         span.start().offset(),
         span.end().offset(),
     )
-}
-
-fn sort_diagnostics(diagnostics: &mut [Diagnostic]) {
-    diagnostics.sort_by(|left, right| {
-        span_key(left.primary().span())
-            .cmp(&span_key(right.primary().span()))
-            .then_with(|| left.message().cmp(right.message()))
-    });
 }

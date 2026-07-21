@@ -174,7 +174,9 @@ fn a_same_spelled_user_function_remains_an_ordinary_declaration() {
             .origin()
             .span()
             .source_id(),
-        checked.modules()[0].span().source_id()
+        checked.primary_module().source_chunks()[0]
+            .span()
+            .source_id()
     );
     assert_ne!(
         ordinary,

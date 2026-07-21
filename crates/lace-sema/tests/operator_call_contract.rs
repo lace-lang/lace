@@ -267,7 +267,8 @@ fn function_named<'program>(
     program: &'program CheckedProgram,
     name: &str,
 ) -> &'program HIRFunction {
-    program.modules()[0]
+    program
+        .primary_hir_module()
         .declarations()
         .iter()
         .find_map(|declaration| match declaration {
@@ -282,7 +283,8 @@ fn generic_named<'program>(
     program: &'program CheckedProgram,
     name: &str,
 ) -> &'program HIRGenericDeclaration {
-    program.modules()[0]
+    program
+        .primary_hir_module()
         .declarations()
         .iter()
         .find_map(|declaration| match declaration {
@@ -299,7 +301,8 @@ fn ordinary_operator_function<'program>(
     parameter_types: &[CheckedTypeTerm],
     result_type: CheckedTypeTerm,
 ) -> &'program HIRFunction {
-    let mut matches = program.modules()[0]
+    let mut matches = program
+        .primary_hir_module()
         .declarations()
         .iter()
         .filter_map(|declaration| match declaration {
@@ -370,7 +373,7 @@ fn operator_declaration(program: &CheckedProgram, spelling: &str) -> OperatorDec
     program
         .operator_metadata()
         .operator_declared(
-            program.operator_metadata().program_closure(),
+            program.operator_metadata().primary_module_closure(),
             OperatorFixity::Infix,
             spelling,
         )

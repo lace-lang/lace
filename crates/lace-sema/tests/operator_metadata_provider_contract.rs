@@ -1,8 +1,9 @@
 //! Provider-closure contracts for multi-chunk and embedded-prelude metadata.
 //!
-//! The prototype currently forms one explicit closure from every input module
-//! chunk plus the optional prelude. Input order may affect presentation IDs,
-//! but it must neither hide duplicates nor choose metadata meaning.
+//! Each logical module forms a base closure from its own physical providers plus
+//! optional prelude providers. Chunk order may affect presentation IDs, but it
+//! must neither hide duplicates nor choose metadata meaning; sibling modules do
+//! not inherit each other's providers.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
@@ -51,10 +52,14 @@ fn every_module_chunk_contributes_to_one_order_independent_closure() {
             check_modules_with_scraps(KernelSyntaxInput::new(kernel.module()), &modules, &[], &[])
                 .expect("forward metadata should resolve across module chunks in either order");
         let metadata = checked.operator_metadata();
-        let closure = metadata.closure(metadata.program_closure()).unwrap();
+        let closure = metadata.closure(metadata.primary_module_closure()).unwrap();
         assert_eq!(closure.providers().len(), 2);
         let operator = metadata
-            .operator_declared(metadata.program_closure(), OperatorFixity::Infix, "+")
+            .operator_declared(
+                metadata.primary_module_closure(),
+                OperatorFixity::Infix,
+                "+",
+            )
             .unwrap()
             .expect("the closure should expose the operator");
         assert_eq!(metadata.callables(operator).unwrap().len(), 1);
@@ -83,7 +88,7 @@ fn repeated_presentation_of_one_declaration_unions_provider_paths_without_duplic
     )
     .expect("two provider paths to the same syntax should retain one declaration identity");
     let metadata = checked.operator_metadata();
-    let closure = metadata.program_closure();
+    let closure = metadata.primary_module_closure();
     let group = metadata
         .precedence_group_named(closure, "Addition")
         .unwrap()
@@ -251,6 +256,52 @@ fn user_operator_metadata_cannot_redeclare_a_prelude_exact_key() {
 }
 
 #[test]
+fn multiple_prelude_collisions_have_stable_semantic_order() {
+    let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
+    let prelude = support::parse_module(
+        &mut sources,
+        "<lace-prelude>",
+        &format!(
+            "{STANDARD_PRELUDE}precedence Zeta {{}}\n\
+             precedence Alpha {{}}\n\
+             infix operator + : Zeta\n\
+             infix operator * : Alpha\n"
+        ),
+    );
+    let primary = support::parse_module(
+        &mut sources,
+        "primary.lace",
+        "infix operator + : Zeta\n\
+         precedence Zeta {}\n\
+         infix operator * : Alpha\n\
+         precedence Alpha {}\n",
+    );
+    let error = check_modules_with_prelude_and_scraps(
+        KernelSyntaxInput::new(kernel.module()),
+        PreludeSyntaxInput::new(&prelude),
+        &[ModuleSyntaxInput::new(0, &primary)],
+        &[],
+        &[],
+    )
+    .expect_err("every inherited collision should diagnose deterministically");
+
+    assert_eq!(
+        error
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| diagnostic.message())
+            .collect::<Vec<_>>(),
+        [
+            "duplicate precedence group `Alpha`",
+            "duplicate precedence group `Zeta`",
+            "duplicate infix operator metadata `*`",
+            "duplicate infix operator metadata `+`",
+        ],
+    );
+}
+
+#[test]
 fn user_functions_link_to_operator_metadata_supplied_by_the_prelude_provider() {
     let mut sources = SourceManager::new();
     let kernel = parse_standard_kernel(&mut sources);
@@ -270,7 +321,11 @@ fn user_functions_link_to_operator_metadata_supplied_by_the_prelude_provider() {
     .expect("ordinary user overloads may implement prelude-owned operator metadata");
     let metadata = checked.operator_metadata();
     let operator = metadata
-        .operator_declared(metadata.program_closure(), OperatorFixity::Infix, "+")
+        .operator_declared(
+            metadata.primary_module_closure(),
+            OperatorFixity::Infix,
+            "+",
+        )
         .unwrap()
         .unwrap();
 

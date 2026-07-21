@@ -154,7 +154,8 @@ fn hir_function_with_labels<'program>(
     name: &str,
     labels: &[&str],
 ) -> &'program HIRFunction {
-    program.modules()[0]
+    program
+        .primary_hir_module()
         .declarations()
         .iter()
         .filter_map(|declaration| match declaration {
@@ -177,7 +178,8 @@ fn hir_function_named<'program>(
     program: &'program CheckedProgram,
     name: &str,
 ) -> &'program HIRFunction {
-    let matching = program.modules()[0]
+    let matching = program
+        .primary_hir_module()
         .declarations()
         .iter()
         .filter_map(|declaration| match declaration {

@@ -611,7 +611,8 @@ fn generic_named<'program>(
     program: &'program CheckedProgram,
     name: &str,
 ) -> &'program HIRGenericDeclaration {
-    program.modules()[0]
+    program
+        .primary_hir_module()
         .declarations()
         .iter()
         .find_map(|declaration| match declaration {
@@ -622,7 +623,8 @@ fn generic_named<'program>(
 }
 
 fn ordinary_declaration_named(program: &CheckedProgram, name: &str) -> DeclRef {
-    program.modules()[0]
+    program
+        .primary_hir_module()
         .declarations()
         .iter()
         .find_map(|declaration| match declaration {

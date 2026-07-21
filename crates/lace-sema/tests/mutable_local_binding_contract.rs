@@ -201,7 +201,8 @@ fn direct_function_named<'program>(
     program: &'program CheckedProgram,
     expected_name: &str,
 ) -> &'program HIRFunction {
-    program.modules()[0]
+    program
+        .primary_hir_module()
         .declarations()
         .iter()
         .find_map(|declaration| match declaration {
@@ -217,7 +218,8 @@ fn generic_function_named<'program>(
     program: &'program CheckedProgram,
     expected_name: &str,
 ) -> &'program HIRFunction {
-    program.modules()[0]
+    program
+        .primary_hir_module()
         .declarations()
         .iter()
         .find_map(|declaration| {

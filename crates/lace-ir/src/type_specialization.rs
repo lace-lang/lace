@@ -1611,10 +1611,12 @@ impl LinkageEncoder<'_> {
 
     /// Names a nominal type by its lookup domain and source binding.
     ///
-    /// User modules may deliberately shadow a prelude struct with the same
-    /// spelling. Generic-LIR publication proves each domain contains at most
-    /// one struct under a given name, so the domain discriminator plus binding
-    /// text is a stable, injective coordinate without process-owned arena IDs.
+    /// Primary source, the prelude, and each exact environment role may own
+    /// same-spelled nominal structs. Generic-LIR publication proves each domain
+    /// contains at most one struct under a given name. The domain discriminator
+    /// plus binding text is therefore injective without process-owned arena IDs;
+    /// an environment role's stable name keeps sibling environment domains
+    /// distinct from one another as well as from primary and prelude domains.
     ///
     fn nominal_struct_identity(&self, structure: crate::GenericLIRStructID) -> String {
         let definition = self
@@ -1630,11 +1632,14 @@ impl LinkageEncoder<'_> {
             .binding(declaration.binding())
             .expect("a mangled nominal declaration resolves its binding");
         let domain = match binding.origin() {
-            crate::GenericLIRBindingOrigin::Source { .. } => "source",
+            crate::GenericLIRBindingOrigin::PrimarySource { .. } => "primary-source",
             crate::GenericLIRBindingOrigin::Prelude { .. } => "prelude",
+            crate::GenericLIRBindingOrigin::Environment { role, .. } => role.stable_name(),
             crate::GenericLIRBindingOrigin::Synthesized { .. }
             | crate::GenericLIRBindingOrigin::Kernel { .. } => {
-                unreachable!("published nominal structs originate in source or the prelude")
+                unreachable!(
+                    "published nominal structs originate in source, prelude, or environment modules"
+                )
             }
         };
         fields(
@@ -2113,10 +2118,15 @@ mod tests {
             }
             match binding.origin() {
                 crate::GenericLIRBindingOrigin::Prelude { .. } => prelude = Some(definition.id()),
-                crate::GenericLIRBindingOrigin::Source { .. } => user = Some(definition.id()),
+                crate::GenericLIRBindingOrigin::PrimarySource { .. } => {
+                    user = Some(definition.id())
+                }
+                crate::GenericLIRBindingOrigin::Environment { .. } => {
+                    panic!("the fixture should not contain environment structs")
+                }
                 crate::GenericLIRBindingOrigin::Synthesized { .. }
                 | crate::GenericLIRBindingOrigin::Kernel { .. } => {
-                    panic!("the fixture should contain only source-authored structs")
+                    panic!("the fixture should contain only prelude and primary-source structs")
                 }
             }
         }

@@ -511,8 +511,15 @@ impl<'syntax> SemanticChecker<'syntax> {
                 self.types.error(),
             )));
         };
-        let association =
-            associate_infix_operator_sequence(metadata, metadata.program_closure(), sequence);
+        let module = self
+            .declarations
+            .scope(environment.body_scope)
+            .expect("a function body retains its lexical scope")
+            .owning_module();
+        let closure = metadata
+            .closure_for_module(module)
+            .expect("every source module receives an operator metadata closure");
+        let association = associate_infix_operator_sequence(metadata, closure, sequence);
         match association {
             Ok(associated) => {
                 self.precheck_associated_infix_expression(inference_root, &associated, environment)
@@ -1671,7 +1678,7 @@ mod tests {
     #[test]
     fn checked_true_subtype_coercion_records_its_witness_and_derived_endpoints() {
         let checked = checked_test_program("func selected_type<T>() -> Type { return T }\n");
-        let [HIRDeclaration::Generic(generic)] = checked.modules()[0].declarations() else {
+        let [HIRDeclaration::Generic(generic)] = checked.primary_hir_module().declarations() else {
             panic!("test source should produce one generic declaration");
         };
         let HIRDeclaration::Function(function) = generic.inner_declaration() else {

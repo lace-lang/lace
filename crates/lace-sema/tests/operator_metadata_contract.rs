@@ -40,7 +40,7 @@ fn forward_metadata_seals_a_transitive_partial_order_and_callable_link() {
          func ordinary(value: Int32) -> Int32 { return value }\n",
     );
     let metadata = checked.operator_metadata();
-    let closure = metadata.program_closure();
+    let closure = metadata.primary_module_closure();
     assert!(matches!(
         checked
             .declarations()
@@ -174,7 +174,11 @@ fn generic_functions_requirements_and_members_preserve_distinct_callable_roles()
     );
     let metadata = checked.operator_metadata();
     let operator = metadata
-        .operator_declared(metadata.program_closure(), OperatorFixity::Infix, "+")
+        .operator_declared(
+            metadata.primary_module_closure(),
+            OperatorFixity::Infix,
+            "+",
+        )
         .unwrap()
         .expect("the shared exact operator should resolve");
     let callables = metadata.callables(operator).unwrap();
@@ -283,7 +287,7 @@ fn metadata_handles_are_rejected_by_a_different_program_owner() {
     let first = check(source);
     let second = check(source);
     let first_metadata = first.operator_metadata();
-    let first_closure = first_metadata.program_closure();
+    let first_closure = first_metadata.primary_module_closure();
     let first_provider = first_metadata.closure(first_closure).unwrap().providers()[0];
     let first_group = first_metadata
         .precedence_group_named(first_closure, "Addition")

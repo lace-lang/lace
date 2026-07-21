@@ -337,7 +337,7 @@ fn callable_signature(program: &CheckedProgram, declaration: DeclRef) -> &Callab
 /// Returns the only ordinary function retained by one focused fixture.
 ///
 fn only_ordinary_function(program: &CheckedProgram) -> &lace_sema::HIRFunction {
-    let [HIRDeclaration::Function(function)] = program.modules()[0].declarations() else {
+    let [HIRDeclaration::Function(function)] = program.primary_hir_module().declarations() else {
         panic!("the fixture should retain exactly one ordinary function");
     };
 

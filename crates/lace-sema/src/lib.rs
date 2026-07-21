@@ -1,6 +1,6 @@
 #![allow(
     clippy::upper_case_acronyms,
-    reason = "HIR and ID are repository-wide spellings for compiler acronyms."
+    reason = "HIR, ID, and POSIX use the repository's conventional compiler/domain spellings."
 )]
 
 //! Checked semantic meaning for Lace programs.
@@ -97,6 +97,7 @@ mod integer_literals;
 mod kernel;
 mod local_scope;
 mod locals;
+mod modules;
 mod operator_association;
 mod operator_metadata;
 mod overload;
@@ -150,7 +151,7 @@ pub use generic_constraints::{
     ConformanceEvidence, GenericConformanceRequirement, GenericConformanceRequirementRef,
 };
 pub use identity::{
-    ConformanceWitnessID, DeclBindingID, DeclContentID, FieldID, FunctionTypeID,
+    ConformanceWitnessID, DeclBindingID, DeclContentID, FieldID, FunctionTypeID, ModuleID,
     OperatorDeclarationID, OperatorMetadataClosureID, OperatorMetadataProviderID,
     PrecedenceGroupID, ProtocolConstructorID, ProtocolPropositionID, ScopeID, SemanticProgramID,
     StructConstructorID, StructID, SubstitutionEnvironmentID, SyntaxID, TypeID,
@@ -165,6 +166,12 @@ pub use locals::{
     HIRAssignmentStatement, HIRBindingPattern, HIRBindingStatement, HIRLocalBinding, HIRLocalPlace,
     HIRPlace, HIRPlaceCapabilities, HIRPlaceReadExpression, HIRStoredFieldPlace,
     HIRStoredFieldPlaceProjection, LocalBindingID, LocalBindingMutability,
+};
+pub use modules::{
+    CheckedModule, CheckedModuleInventory, CheckedModuleProvenance, EnvironmentModuleKind,
+    EnvironmentModuleRole, EnvironmentModuleSyntaxInput, KnownEnvironmentModule,
+    LogicalModuleSyntaxInput, ModuleName, ModuleSourceChunk, ModuleSyntaxInput,
+    SemanticProgramCheckError, SemanticProgramInput, SemanticProgramInputError,
 };
 pub use operator_metadata::{
     OperatorCallable, OperatorCallableRole, OperatorDeclaration, OperatorKey,
@@ -224,6 +231,7 @@ use local_scope::{
     ActiveLocalAssignmentResolution, ActiveLocalResolution, ActiveLocalTypeShadow,
     FutureLocalBinding, LocalBindingEnvironment, LocalBindingIntroduction,
 };
+use modules::SemanticModuleLayout;
 use operator_metadata::{OperatorCallableSource, OperatorMetadataIndexer};
 use overload::{DeferredCall, DeferredExplicitGenericArguments, DeferredOverloadSet};
 use solver::{
@@ -254,8 +262,9 @@ use lace_syntax::{
 /// Checks one parsed module against the compiler kernel only.
 ///
 /// This focused seam intentionally does not inject the standard Lace prelude;
-/// the production driver uses [`check_modules_with_prelude_and_scrap_input`]. It is
-/// retained for semantic tests and tools that need to isolate kernel behavior.
+/// the production driver uses [`check_semantic_program`] so every environment
+/// axis remains explicit. This API is retained for semantic tests and tools
+/// that need to isolate kernel behavior.
 /// `kernel` is the explicit trust boundary: callers must parse it in the same
 /// source-identity domain as `module` and deliberately construct
 /// [`KernelSyntaxInput`]. Its complete role inventory and closed callable shape
@@ -347,10 +356,11 @@ pub fn check_module_with_scrap_input(
     )
 }
 
-/// Checks parsed module chunks from one input-local semantic scope.
+/// Checks physical chunks of one primary logical module.
 ///
-/// Like [`check_module`], this is a kernel-only seam. Call
-/// [`check_modules_with_prelude_and_scrap_input`] for ordinary language compilation.
+/// Like [`check_module`], this is a kernel-only compatibility seam. Production
+/// compilation uses [`check_semantic_program`]; focused callers that need only
+/// a prelude dependency may use [`check_modules_with_prelude_and_scrap_input`].
 ///
 /// Declarations are indexed across all supplied module chunks and declaration
 /// scrap definitions before any body is checked. This compatibility seam does
@@ -379,7 +389,7 @@ pub fn check_modules_with_scraps(
     )
 }
 
-/// Checks parsed module chunks with all three literate grammar contexts.
+/// Checks physical chunks of one primary logical module with every scrap grammar.
 ///
 /// Grouping the parallel reference inventories in [`ParsedScrapSyntaxInput`]
 /// keeps this boundary explicit as new syntax positions acquire specialized
@@ -395,17 +405,24 @@ pub fn check_modules_with_scrap_input(
     scraps: ParsedScrapSyntaxInput<'_>,
 ) -> Result<CheckedProgram, SemanticError> {
     let validated_kernel = kernel::ValidatedKernelSyntax::validate(kernel)?;
-    let mut checker = SemanticChecker::new_with_scrap_input(scraps);
+    let mut checker = SemanticChecker::new_with_components(scraps, false, &[]);
     checker.bootstrap_kernel(validated_kernel)?;
-    checker.check_modules(None, modules)
+    checker.check_modules(
+        None,
+        &[],
+        &LogicalModuleSyntaxInput::new("<primary>", modules),
+        &[],
+        &[],
+        &[],
+    )
 }
 
-/// Checks user modules with one explicit parsed Lace-prelude dependency.
+/// Checks one primary logical module with an explicit parsed Lace prelude.
 ///
-/// The dependency is indexed before user syntax under the dedicated prelude
+/// The dependency is indexed before primary syntax under the dedicated prelude
 /// scope and provenance domain. Its functions are checked through the same
-/// semantic queries as user functions, but its HIR and compiler-known roles
-/// are published separately so source-module output remains user-only. This
+/// semantic queries as primary functions, but its HIR and compiler-known roles
+/// are published separately so output remains primary-only. This
 /// compatibility seam omits struct-body scraps; use
 /// [`check_modules_with_prelude_and_scrap_input`] when those may occur.
 ///
@@ -431,14 +448,14 @@ pub fn check_modules_with_prelude_and_scraps(
     )
 }
 
-/// Checks user modules and a prelude with every literate grammar context.
+/// Checks one primary logical module and a prelude with every scrap grammar.
 ///
 /// The prelude remains a separate dependency domain; `scraps` describes only
-/// the one source document represented by `modules`.
+/// the primary source document represented by the physical chunks in `modules`.
 ///
 /// `kernel` has the explicit trust and short-circuit contract described by
 /// [`check_module`]; kernel validation finishes before either the prelude or
-/// user modules are inspected.
+/// primary chunks are inspected.
 ///
 pub fn check_modules_with_prelude_and_scrap_input(
     kernel: KernelSyntaxInput<'_>,
@@ -447,9 +464,63 @@ pub fn check_modules_with_prelude_and_scrap_input(
     scraps: ParsedScrapSyntaxInput<'_>,
 ) -> Result<CheckedProgram, SemanticError> {
     let validated_kernel = kernel::ValidatedKernelSyntax::validate(kernel)?;
-    let mut checker = SemanticChecker::new_with_scrap_input(scraps);
+    let mut checker = SemanticChecker::new_with_components(scraps, true, &[]);
     checker.bootstrap_kernel(validated_kernel)?;
-    checker.check_modules(Some(prelude), modules)
+    checker.check_modules(
+        Some(prelude),
+        &[],
+        &LogicalModuleSyntaxInput::new("<primary>", modules),
+        &[],
+        &[],
+        &[],
+    )
+}
+
+/// Checks one structured inventory of semantic program components atomically.
+///
+/// Environment components are ordinary Lace syntax selected by a trusted
+/// driver role; their presence does not create an import edge. Known catalog
+/// and availability policy survive into successful output. Automatic-import
+/// policy is structurally validated but rejected as an unsupported capability
+/// until import resolution can construct its promised visibility edges. Invalid
+/// relationships among these trusted inventories return
+/// [`SemanticProgramCheckError::InvalidInput`]; they are integration failures,
+/// not malformed Lace source and therefore do not manufacture diagnostics.
+pub fn check_semantic_program(
+    kernel: KernelSyntaxInput<'_>,
+    input: SemanticProgramInput<'_>,
+) -> Result<CheckedProgram, SemanticProgramCheckError> {
+    input
+        .validate()
+        .map_err(SemanticProgramCheckError::InvalidInput)?;
+    if let Some(role) = input.automatic_environment_imports().first() {
+        return Err(SemanticProgramCheckError::UnsupportedAutomaticImport { role: *role });
+    }
+    let validated_kernel = kernel::ValidatedKernelSyntax::validate(kernel)
+        .map_err(SemanticProgramCheckError::Semantic)?;
+    let roles = input
+        .environment_modules()
+        .iter()
+        .map(EnvironmentModuleSyntaxInput::role)
+        .collect::<Vec<_>>();
+    let mut checker = SemanticChecker::new_with_components(
+        input.primary_scraps(),
+        input.prelude().is_some(),
+        &roles,
+    );
+    checker
+        .bootstrap_kernel(validated_kernel)
+        .map_err(SemanticProgramCheckError::Semantic)?;
+    checker
+        .check_modules(
+            input.prelude(),
+            input.environment_modules(),
+            input.primary(),
+            input.known_environment_modules(),
+            input.available_environment_modules(),
+            input.automatic_environment_imports(),
+        )
+        .map_err(SemanticProgramCheckError::Semantic)
 }
 
 /// Successful semantic output and the identity tables that give its HIR meaning.
@@ -478,7 +549,7 @@ pub struct CheckedProgram {
     compile_time_terms: CompileTimeTermStore,
     kernel: CheckedKernel,
     prelude: Option<CheckedPrelude>,
-    modules: Vec<HIRModule>,
+    module_inventory: CheckedModuleInventory,
 }
 
 impl CheckedProgram {
@@ -638,9 +709,9 @@ impl CheckedProgram {
         Some(signature)
     }
 
-    /// Returns the unordered declaration scope shared by the program's chunks.
+    /// Returns the unordered root scope of the primary logical module.
     pub fn module_scope(&self) -> ScopeID {
-        self.declarations.module_scope()
+        self.primary_module().declaration_scope()
     }
 
     /// Returns the atomically validated compiler-kernel dependency.
@@ -657,51 +728,67 @@ impl CheckedProgram {
         self.prelude.as_ref()
     }
 
-    /// Returns checked HIR modules in source chunk order.
-    pub fn modules(&self) -> &[HIRModule] {
-        &self.modules
+    /// Returns the complete logical module inventory for this semantic program.
+    pub fn module_inventory(&self) -> &CheckedModuleInventory {
+        &self.module_inventory
+    }
+
+    /// Resolves one owner-qualified logical module identity.
+    pub fn module(&self, module: ModuleID) -> Option<&CheckedModule> {
+        self.module_inventory.module(module)
+    }
+
+    /// Returns the authenticated compiler-kernel module record.
+    pub fn kernel_module(&self) -> &CheckedModule {
+        self.module(self.module_inventory.kernel_id())
+            .expect("the module inventory retains its kernel role")
+    }
+
+    /// Returns the checked prelude module record, when one was supplied.
+    pub fn prelude_module(&self) -> Option<&CheckedModule> {
+        self.module_inventory
+            .prelude_id()
+            .and_then(|module| self.module(module))
+    }
+
+    /// Returns one selected environment module by its exact typed role.
+    pub fn environment_module(&self, role: EnvironmentModuleRole) -> Option<&CheckedModule> {
+        self.module_inventory
+            .environment_id(role)
+            .and_then(|module| self.module(module))
+    }
+
+    /// Returns the primary source module used for output and root discovery.
+    pub fn primary_module(&self) -> &CheckedModule {
+        self.module(self.module_inventory.primary_id())
+            .expect("the module inventory retains its primary role")
+    }
+
+    /// Returns primary HIR as the output and executable-root presentation.
+    ///
+    /// Physical chunks aggregate into this one logical module. Dependency HIR
+    /// remains available through [`Self::prelude_module`] and
+    /// [`Self::environment_module`] without becoming user output or executable
+    /// root presentation.
+    pub fn primary_hir_module(&self) -> &HIRModule {
+        self.primary_module()
+            .hir()
+            .expect("the primary module always retains checked HIR")
     }
 }
 
-/// Formats every HIR module owned by one checked program.
+/// Formats the primary HIR presentation of one checked program.
 ///
-/// The dump is intended for tests and early compiler debugging, not as a stable
+/// Prelude and environment dependency HIR remain available through the module
+/// inventory but are intentionally excluded from user-facing output. The dump
+/// is intended for tests and early compiler debugging, not as a stable
 /// interchange format.
 pub fn dump_hir_program(program: &CheckedProgram) -> String {
     let mut dumper = HIRTreeDumper::new(program.types(), program.declarations(), program.structs());
 
-    for module in program.modules() {
-        dumper.dump_module(module);
-    }
+    dumper.dump_module(program.primary_hir_module());
 
     dumper.finish()
-}
-
-/// A parsed module chunk with its document-local code-block index.
-#[derive(Clone, Copy, Debug)]
-pub struct ModuleSyntaxInput<'syntax> {
-    code_block_index: usize,
-    module: &'syntax ModuleSyntax,
-}
-
-impl<'syntax> ModuleSyntaxInput<'syntax> {
-    /// Creates a semantic checker input for one parsed module chunk.
-    pub fn new(code_block_index: usize, module: &'syntax ModuleSyntax) -> Self {
-        Self {
-            code_block_index,
-            module,
-        }
-    }
-
-    /// Returns the document-local code-block index for this module chunk.
-    pub fn code_block_index(self) -> usize {
-        self.code_block_index
-    }
-
-    /// Returns the parsed module syntax.
-    pub fn module(self) -> &'syntax ModuleSyntax {
-        self.module
-    }
 }
 
 /// Parsed literate references grouped by the grammar of their use site.
@@ -720,9 +807,14 @@ pub struct ParsedScrapSyntaxInput<'syntax> {
 }
 
 impl<'syntax> ParsedScrapSyntaxInput<'syntax> {
+    /// Creates an input with no literate scrap references.
+    pub const fn empty() -> Self {
+        Self::new(&[], &[], &[])
+    }
+
     /// Groups parsed references from one document-local resolution scope.
     ///
-    pub fn new(
+    pub const fn new(
         declaration_references: &'syntax [ParsedDeclarationScrapReference],
         struct_body_references: &'syntax [ParsedStructBodyScrapReference],
         statement_references: &'syntax [ParsedStatementScrapReference],
@@ -753,25 +845,25 @@ impl<'syntax> ParsedScrapSyntaxInput<'syntax> {
     }
 }
 
-/// Checked presentation membership for one parsed source module.
+/// Checked presentation membership for one logical module.
 ///
 /// Nominal structs and executable declarations remain separate semantic kinds,
 /// so this module retains two stable, kind-local inventories without inventing
 /// a cross-kind source order. Struct membership records the module selected by
-/// indexing even when literate declaration syntax is physically defined in a
-/// separate scrap block.
+/// indexing across all of its physical chunks, including literate declaration
+/// syntax defined in a separate scrap block.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRModule {
-    span: Span,
+    module: ModuleID,
     nominal_structs: Vec<StructID>,
     declarations: Vec<HIRDeclaration>,
 }
 
 impl HIRModule {
-    /// Returns the source span covered by this module.
-    pub fn span(&self) -> Span {
-        self.span
+    /// Returns the logical module whose declarations this HIR presents.
+    pub fn module(&self) -> ModuleID {
+        self.module
     }
 
     /// Returns checked nominal structs owned by this module in kind-local order.
@@ -1948,6 +2040,16 @@ impl fmt::Display for SemanticError {
 
 impl Error for SemanticError {}
 
+/// Copies physical source provenance into one checked logical-module record.
+fn source_chunks(input: &LogicalModuleSyntaxInput<'_>) -> Box<[ModuleSourceChunk]> {
+    input
+        .chunks()
+        .iter()
+        .map(|chunk| ModuleSourceChunk::new(chunk.code_block_index(), chunk.module().span()))
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+}
+
 #[derive(Clone, Copy)]
 struct IndexedAlias<'syntax> {
     content: DeclContentID,
@@ -1982,7 +2084,7 @@ struct IndexedStruct<'syntax> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum IndexedStructPlacement {
     Prelude,
-    Module(usize),
+    Module(ModuleID),
     Implementation,
 }
 
@@ -2059,7 +2161,7 @@ struct IndexedFunction<'syntax> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum IndexedFunctionPlacement {
     Prelude,
-    Module(usize),
+    Module(ModuleID),
     Implementation(DeclContentID),
 }
 
@@ -2067,7 +2169,7 @@ enum IndexedFunctionPlacement {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum IndexedTopLevelPlacement {
     Prelude,
-    Module(usize),
+    Module(ModuleID),
 }
 
 impl IndexedTopLevelPlacement {
@@ -2149,6 +2251,19 @@ struct IndexedImplementation<'syntax> {
     member_scope: ScopeID,
     owning_implementation: Option<DeclContentID>,
     syntax: &'syntax ImplementationDeclarationSyntax,
+}
+
+/// Module-owned shell retained for import resolution after syntax indexing.
+///
+/// Import declarations still emit the explicit unsupported-feature diagnostic
+/// before a checked program can be published. Keeping the exact owner and
+/// source coordinate here lets later resolution consume indexed syntax instead
+/// of rediscovering imports from CST.
+#[derive(Clone, Copy)]
+struct IndexedImport<'syntax> {
+    module: ModuleID,
+    code_block_index: usize,
+    syntax: &'syntax ImportDeclarationSyntax,
 }
 
 /// The declaration-kind-neutral source of one generic-signature fact.
@@ -3079,6 +3194,8 @@ struct ActiveRedeclarationValidation {
 struct SemanticChecker<'syntax> {
     /// Owner shared by every semantic store and identity in this revision.
     program: SemanticProgramID,
+    /// Preallocated module identities shared by scopes, provenance, and HIR.
+    module_layout: SemanticModuleLayout,
     types: TypeStore,
     solver: solver::Solver,
     declarations: DeclarationIndex,
@@ -3137,19 +3254,20 @@ struct SemanticChecker<'syntax> {
     indexed_interfaces: Vec<IndexedInterface<'syntax>>,
     indexed_requirements: Vec<IndexedRequirement<'syntax>>,
     indexed_implementations: Vec<IndexedImplementation<'syntax>>,
+    indexed_imports: Vec<IndexedImport<'syntax>>,
     /// Stable syntax identity for each leaf stored-field occurrence.
     ///
     /// One literate definition may be expanded into more than one owner. Its
     /// field syntax is still one source occurrence even though each expansion
     /// receives a distinct owner-qualified [`FieldID`].
     ///
-    indexed_stored_field_syntaxes: HashMap<Span, SyntaxID>,
+    indexed_stored_field_syntaxes: HashMap<(ModuleID, Span), SyntaxID>,
     /// Source declarations already indexed or rejected during discovery.
     ///
     /// Literate traversal may present the same syntax occurrence through more
     /// than one path. Claiming its span makes indexing and staging diagnostics
     /// both obey a one-occurrence rule.
-    claimed_declaration_spans: HashSet<Span>,
+    claimed_declaration_spans: HashSet<(ModuleID, Span)>,
     diagnostics: Vec<Diagnostic>,
     declaration_scrap_references: &'syntax [ParsedDeclarationScrapReference],
     struct_body_scrap_references: &'syntax [ParsedStructBodyScrapReference],
@@ -3325,11 +3443,15 @@ impl<'syntax> SemanticChecker<'syntax> {
     ) -> Self {
         let validated_kernel = kernel::ValidatedKernelSyntax::validate(kernel)
             .expect("a white-box checker requires an explicitly valid kernel input");
-        let mut checker = Self::new_with_scrap_input(ParsedScrapSyntaxInput::new(
-            declaration_scrap_references,
+        let mut checker = Self::new_with_components(
+            ParsedScrapSyntaxInput::new(
+                declaration_scrap_references,
+                &[],
+                statement_scrap_references,
+            ),
+            false,
             &[],
-            statement_scrap_references,
-        ));
+        );
         checker
             .bootstrap_kernel(validated_kernel)
             .expect("a white-box checker requires valid kernel callable signatures");
@@ -3338,15 +3460,22 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     /// Creates a semantic checker with every parsed literate grammar context.
     ///
-    fn new_with_scrap_input(scraps: ParsedScrapSyntaxInput<'syntax>) -> Self {
+    fn new_with_components(
+        scraps: ParsedScrapSyntaxInput<'syntax>,
+        has_prelude: bool,
+        environment_roles: &[EnvironmentModuleRole],
+    ) -> Self {
         let program = SemanticProgramID::fresh();
+        let module_layout =
+            SemanticModuleLayout::new(program, has_prelude, environment_roles.iter().copied());
         let types = TypeStore::new(program);
         let solver = solver::Solver::new(&types);
-        let declarations = DeclarationIndex::new(program);
+        let declarations = DeclarationIndex::new_with_module_layout(program, &module_layout);
         let structs = StructStore::new(program);
         let protocols = ProtocolStore::new(program);
         Self {
             program,
+            module_layout,
             types,
             solver,
             declarations,
@@ -3369,6 +3498,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             indexed_interfaces: Vec::new(),
             indexed_requirements: Vec::new(),
             indexed_implementations: Vec::new(),
+            indexed_imports: Vec::new(),
             indexed_stored_field_syntaxes: HashMap::new(),
             claimed_declaration_spans: HashSet::new(),
             diagnostics: Vec::new(),
@@ -3669,109 +3799,141 @@ impl<'syntax> SemanticChecker<'syntax> {
         )
     }
 
-    fn check_modules(
-        mut self,
-        prelude: Option<PreludeSyntaxInput<'syntax>>,
-        modules: &[ModuleSyntaxInput<'syntax>],
-    ) -> Result<CheckedProgram, SemanticError> {
-        let mut prelude_hir = prelude.map(|prelude| HIRModule {
-            span: prelude.module().span(),
-            nominal_structs: Vec::new(),
-            declarations: Vec::new(),
-        });
-        let mut hir_modules = modules
-            .iter()
-            .map(|module| HIRModule {
-                span: module.module().span(),
+    /// Allocates one empty HIR presentation owner for every ordinary module.
+    ///
+    /// The vector is indexed by dense [`ModuleID`] ordinal. Kernel declarations
+    /// deliberately have no ordinary HIR slot; prelude, environment, and primary
+    /// modules each receive exactly one owner before any chunk is indexed.
+    fn allocate_module_hir_owners(
+        &self,
+        environment_modules: &[EnvironmentModuleSyntaxInput<'syntax>],
+    ) -> Vec<Option<HIRModule>> {
+        let mut hir_modules = (0..self.module_layout.module_count())
+            .map(|_| None)
+            .collect::<Vec<_>>();
+        let mut allocate = |module: ModuleID| {
+            hir_modules[module.index()] = Some(HIRModule {
+                module,
                 nominal_structs: Vec::new(),
                 declarations: Vec::new(),
-            })
-            .collect::<Vec<_>>();
-
-        if let Some(prelude) = prelude {
-            let metadata_provider = self.register_operator_metadata_provider(
-                OperatorMetadataProviderSource::EmbeddedPrelude {
-                    code_block_index: prelude.code_block_index(),
-                    span: prelude.module().span(),
-                },
-            );
-            self.index_declarations_in_scope(
-                DeclarationIndexingContext {
-                    domain: DeclarationSyntaxDomain::Prelude,
-                    top_level_placement: IndexedTopLevelPlacement::Prelude,
-                    metadata_provider,
-                    code_block_index: prelude.code_block_index(),
-                    declaration_scope: self.declarations.prelude_scope(),
-                    implementation_content: None,
-                },
-                prelude.module().declarations(),
-            );
+            });
+        };
+        if let Some(prelude) = self.module_layout.prelude {
+            allocate(prelude);
         }
+        for (role, module) in &self.module_layout.environment {
+            assert!(
+                environment_modules
+                    .iter()
+                    .any(|input| input.role() == *role),
+                "every allocated environment identity must retain input syntax",
+            );
+            allocate(*module);
+        }
+        allocate(self.module_layout.primary);
+        hir_modules
+    }
 
-        for (output_module_index, module) in modules.iter().enumerate() {
+    /// Indexes all physical chunks into one logical module's root namespace.
+    ///
+    /// Each chunk remains a distinct provenance/provider path, but declarations
+    /// share the module-owned scope and placement identity. This is the boundary
+    /// that prevents source-file partitioning from changing semantic lookup.
+    fn index_logical_module_chunks(
+        &mut self,
+        module: ModuleID,
+        input: &LogicalModuleSyntaxInput<'syntax>,
+    ) {
+        let declaration_scope = self
+            .declarations
+            .module_scope_for(module)
+            .expect("every ordinary logical module owns one root scope");
+        for chunk in input.chunks() {
             let metadata_provider = self.register_operator_metadata_provider(
                 OperatorMetadataProviderSource::ModuleChunk {
-                    output_module_index,
-                    code_block_index: module.code_block_index(),
-                    span: module.module().span(),
+                    module,
+                    code_block_index: chunk.code_block_index(),
+                    span: chunk.module().span(),
                 },
             );
             self.index_declarations_with_provider(
-                output_module_index,
+                module,
+                declaration_scope,
                 metadata_provider,
-                module.code_block_index(),
-                module.module().declarations(),
+                chunk.code_block_index(),
+                chunk.module().declarations(),
             );
         }
+    }
 
-        // Operator metadata is an eager whole-provider invariant. Sealing here
-        // permits every forward reference while ensuring unused duplicates,
-        // unknown groups, and graph cycles diagnose before semantic roots can
-        // make declaration demand appear source-order dependent.
+    /// Seals the eager owner-local operator-metadata base closures.
+    ///
+    /// Every provider has been indexed before this phase, so sealing admits
+    /// forward references while diagnosing duplicates, unknown groups, and
+    /// cycles before later semantic demand can become source-order dependent.
+    fn seal_operator_metadata(&mut self) {
         let metadata_indexer = self
             .operator_metadata_indexer
             .take()
             .expect("operator metadata seals exactly once after indexing");
-        match metadata_indexer.seal() {
+        match metadata_indexer.seal(&self.module_layout) {
             Ok(store) => self.operator_metadata = Some(store),
             Err(diagnostics) => self.diagnostics.extend(diagnostics),
         }
+    }
 
-        // Namespace validity precedes every declaration-specific root. The
-        // validation query may demand canonical function signatures, which in
-        // turn may evaluate the aliases used by those signatures, but a
-        // structural alias or mixed-kind collision itself never needs either
-        // declaration's meaning.
+    /// Demands namespace validity for every declaration-owning root scope.
+    ///
+    /// Namespace checking precedes declaration-specific roots. It may demand
+    /// canonical signatures and aliases, but a structural collision itself
+    /// never depends on either declaration's completed semantic meaning.
+    fn validate_declaration_namespaces(
+        &mut self,
+        has_prelude: bool,
+        primary_scope: ScopeID,
+    ) -> HashMap<ScopeID, RedeclarationValidation> {
         let mut namespace_scopes = Vec::new();
-        if prelude.is_some() {
+        if has_prelude {
             namespace_scopes.push(self.declarations.prelude_scope());
         }
-        namespace_scopes.push(self.declarations.module_scope());
+        namespace_scopes.extend(self.module_layout.environment.iter().map(|(_, module)| {
+            self.declarations
+                .module_scope_for(*module)
+                .expect("an environment module owns one root scope")
+        }));
+        namespace_scopes.push(primary_scope);
         for implementation in &self.indexed_implementations {
             if !namespace_scopes.contains(&implementation.member_scope) {
                 namespace_scopes.push(implementation.member_scope);
             }
         }
-        let mut redeclaration_validations = HashMap::new();
+
+        let mut validations = HashMap::new();
         for scope in namespace_scopes {
             let validation = self.query_redeclaration_validation(None, scope);
-            redeclaration_validations.insert(scope, validation);
+            validations.insert(scope, validation);
         }
+        validations
+    }
 
-        // Struct identity and provenance are complete before semantic meaning
-        // is demanded. Signature queries resolve every field without recursing
-        // into layout, so forward nominal references remain independent of
-        // source order. Structs nested in implementations remain outside this
-        // first non-generic subset because their annotations may depend on the
-        // implementation's rigid environment.
-        //
+    /// Checks nominal struct roots and records module-owned HIR membership.
+    ///
+    /// Signatures resolve every field without recursing into layout, so all
+    /// signature facts are demanded before runtime-materialization and copying
+    /// closures. Unsupported implementation-local structs suppress those
+    /// whole-inventory closures instead of publishing incomplete knowledge.
+    fn check_struct_roots(
+        &mut self,
+        redeclaration_validations: &HashMap<ScopeID, RedeclarationValidation>,
+        hir_modules: &mut [Option<HIRModule>],
+    ) {
         let mut has_checked_struct = false;
         let mut struct_closures_are_available = true;
         for struct_index in 0..self.indexed_structs.len() {
             let indexed = self.indexed_structs[struct_index].clone();
             debug_assert!(self.declarations.binding(indexed.binding).is_some());
             if indexed.has_structural_error
-                || self.redeclaration_is_invalid(&redeclaration_validations, indexed.content)
+                || self.redeclaration_is_invalid(redeclaration_validations, indexed.content)
             {
                 struct_closures_are_available = false;
                 continue;
@@ -3792,13 +3954,18 @@ impl<'syntax> SemanticChecker<'syntax> {
             self.query_struct_signature(None, indexed.structure);
             self.struct_signature_roots.push(indexed.structure);
             match indexed.placement {
-                IndexedStructPlacement::Prelude => prelude_hir
+                IndexedStructPlacement::Prelude => hir_modules[self
+                    .module_layout
+                    .prelude
+                    .expect("prelude struct placement requires a module identity")
+                    .index()]
+                .as_mut()
+                .expect("prelude struct placement requires a prelude HIR owner")
+                .nominal_structs
+                .push(indexed.structure),
+                IndexedStructPlacement::Module(module) => hir_modules[module.index()]
                     .as_mut()
-                    .expect("prelude struct placement requires a prelude HIR owner")
-                    .nominal_structs
-                    .push(indexed.structure),
-                IndexedStructPlacement::Module(output_module_index) => hir_modules
-                    [output_module_index]
+                    .expect("module struct placement requires a HIR owner")
                     .nominal_structs
                     .push(indexed.structure),
                 IndexedStructPlacement::Implementation => {
@@ -3808,20 +3975,20 @@ impl<'syntax> SemanticChecker<'syntax> {
             has_checked_struct = true;
         }
 
-        // Runtime materialization and copying are separate properties even
-        // though their current primitive bases happen to coincide. Analyze the
-        // complete containment graph only after every signature fact exists;
-        // the runtime query owns source-invalid cycles, while both queries keep
-        // valid unsupported leaves as non-diagnostic checked knowledge.
-        //
         if has_checked_struct && struct_closures_are_available {
             self.query_struct_runtime_closure();
             self.query_struct_copyable_closure();
         }
+    }
 
+    /// Checks all valid module-level aliases independently of function bodies.
+    fn check_alias_roots(
+        &mut self,
+        redeclaration_validations: &HashMap<ScopeID, RedeclarationValidation>,
+    ) {
         for alias_index in 0..self.indexed_aliases.len() {
             let indexed_alias = self.indexed_aliases[alias_index];
-            if self.redeclaration_is_invalid(&redeclaration_validations, indexed_alias.content) {
+            if self.redeclaration_is_invalid(redeclaration_validations, indexed_alias.content) {
                 continue;
             }
             if indexed_alias.implementation.is_some() {
@@ -3838,26 +4005,32 @@ impl<'syntax> SemanticChecker<'syntax> {
             let declaration = self
                 .declarations
                 .reference_to_content(indexed_alias.content);
-
             self.query_alias_value(None, declaration);
         }
+    }
 
+    /// Checks protocol signatures whose namespace entries remain valid.
+    fn check_protocol_roots(
+        &mut self,
+        redeclaration_validations: &HashMap<ScopeID, RedeclarationValidation>,
+    ) {
         for interface_index in 0..self.indexed_interfaces.len() {
             let indexed_interface = &self.indexed_interfaces[interface_index];
             if self.redeclaration_is_invalid(
-                &redeclaration_validations,
+                redeclaration_validations,
                 indexed_interface.generic_content,
             ) {
                 continue;
             }
-            let constructor = indexed_interface.constructor;
-            self.query_protocol_signature(None, constructor);
+            self.query_protocol_signature(None, indexed_interface.constructor);
         }
+    }
 
-        let prelude_roles = prelude
-            .and_then(|prelude| self.validate_compiler_prelude_roles(prelude.module().span()));
-        self.compiler_prelude_roles = prelude_roles;
-
+    /// Checks implementation signatures and conformance templates.
+    ///
+    /// Compiler-prelude roles have already been validated and installed before
+    /// this phase, so conformance checking observes one complete semantic base.
+    fn check_implementation_roots(&mut self) {
         for implementation_index in 0..self.indexed_implementations.len() {
             let implementation = self.indexed_implementations[implementation_index];
             let declaration = self
@@ -3868,44 +4041,57 @@ impl<'syntax> SemanticChecker<'syntax> {
                 self.query_conformance_template(None, declaration);
             }
         }
+    }
 
-        // Conversion cycles are declaration-graph errors, not discoveries to
-        // make while checking a coercion. Demand every conformance-bearing
-        // scope before bodies; each graph recursively inherits its lexical
-        // parent, so a component is diagnosed exactly where its closing edge
-        // first becomes visible.
-        if self.compiler_prelude_roles.is_some() {
-            let mut conversion_graph_scopes = vec![
-                self.declarations.prelude_scope(),
-                self.declarations.module_scope(),
-            ];
-            for implementation in &self.indexed_implementations {
-                if implementation.syntax.conformance().is_none() {
-                    continue;
-                }
-                let binding = self
-                    .declarations
-                    .content(implementation.exposed_content)
-                    .expect("an indexed implementation retains exposed content")
-                    .binding();
-                let scope = self
-                    .declarations
-                    .binding(binding)
-                    .expect("an indexed implementation retains its binding")
-                    .containing_scope();
-                if !conversion_graph_scopes.contains(&scope) {
-                    conversion_graph_scopes.push(scope);
-                }
-            }
-            for scope in conversion_graph_scopes {
-                self.query_implicit_conversion_graph(ConformanceVisibilityContext::new(scope));
-            }
+    /// Demands implicit-conversion graphs for every conformance-bearing scope.
+    ///
+    /// Conversion cycles are declaration-graph errors, not discoveries to make
+    /// while checking a coercion. Each graph recursively inherits its lexical
+    /// parent, so a cycle is diagnosed where its closing edge becomes visible.
+    fn check_implicit_conversion_roots(&mut self, primary_scope: ScopeID) {
+        if self.compiler_prelude_roles.is_none() {
+            return;
         }
 
+        let mut scopes = vec![self.declarations.prelude_scope(), primary_scope];
+        scopes.extend(self.module_layout.environment.iter().map(|(_, module)| {
+            self.declarations
+                .module_scope_for(*module)
+                .expect("an environment module owns one root scope")
+        }));
+        for implementation in &self.indexed_implementations {
+            if implementation.syntax.conformance().is_none() {
+                continue;
+            }
+            let binding = self
+                .declarations
+                .content(implementation.exposed_content)
+                .expect("an indexed implementation retains exposed content")
+                .binding();
+            let scope = self
+                .declarations
+                .binding(binding)
+                .expect("an indexed implementation retains its binding")
+                .containing_scope();
+            if !scopes.contains(&scope) {
+                scopes.push(scope);
+            }
+        }
+        for scope in scopes {
+            self.query_implicit_conversion_graph(ConformanceVisibilityContext::new(scope));
+        }
+    }
+
+    /// Checks function roots and appends each completed declaration to its HIR owner.
+    fn check_function_roots(
+        &mut self,
+        redeclaration_validations: &HashMap<ScopeID, RedeclarationValidation>,
+        hir_modules: &mut [Option<HIRModule>],
+    ) {
         for function_index in 0..self.indexed_functions.len() {
             let indexed_function = self.indexed_functions[function_index];
             if self.redeclaration_is_invalid(
-                &redeclaration_validations,
+                redeclaration_validations,
                 indexed_function.exposed_content,
             ) {
                 continue;
@@ -3926,33 +4112,227 @@ impl<'syntax> SemanticChecker<'syntax> {
             };
 
             match indexed_function.placement {
-                IndexedFunctionPlacement::Prelude => prelude_hir
+                IndexedFunctionPlacement::Prelude => hir_modules[self
+                    .module_layout
+                    .prelude
+                    .expect("prelude function placement requires a module identity")
+                    .index()]
+                .as_mut()
+                .expect("prelude function placement requires a prelude HIR owner")
+                .declarations
+                .push(declaration),
+                IndexedFunctionPlacement::Module(module) => hir_modules[module.index()]
                     .as_mut()
-                    .expect("prelude function placement requires a prelude HIR owner")
-                    .declarations
-                    .push(declaration),
-                IndexedFunctionPlacement::Module(output_module_index) => hir_modules
-                    [output_module_index]
+                    .expect("module function placement requires a HIR owner")
                     .declarations
                     .push(declaration),
                 IndexedFunctionPlacement::Implementation(_) => {}
             }
         }
+    }
 
-        let checked_prelude = match (prelude_hir, prelude_roles) {
+    /// Checks all admitted logical modules under one atomic semantic owner.
+    ///
+    /// The orchestration order is an invariant: allocate one HIR owner per
+    /// ordinary logical module; index every physical chunk into its owner-local
+    /// scope; seal namespace/operator metadata; demand declaration and body
+    /// facts; then assemble the checked inventory. A failed phase may leave
+    /// checker-local recovery state but can never publish a `CheckedProgram`.
+    fn check_modules(
+        mut self,
+        prelude: Option<PreludeSyntaxInput<'syntax>>,
+        environment_modules: &[EnvironmentModuleSyntaxInput<'syntax>],
+        primary: &LogicalModuleSyntaxInput<'syntax>,
+        known_environment_modules: &[KnownEnvironmentModule],
+        available_environment_modules: &[EnvironmentModuleRole],
+        automatic_environment_imports: &[EnvironmentModuleRole],
+    ) -> Result<CheckedProgram, SemanticError> {
+        assert_eq!(
+            prelude.is_some(),
+            self.module_layout.prelude.is_some(),
+            "checker construction and supplied prelude must agree",
+        );
+        assert_eq!(
+            environment_modules.len(),
+            self.module_layout.environment.len(),
+            "checker construction and supplied environment inventory must agree",
+        );
+        let mut hir_modules = self.allocate_module_hir_owners(environment_modules);
+
+        if let Some(prelude) = prelude {
+            let metadata_provider = self.register_operator_metadata_provider(
+                OperatorMetadataProviderSource::EmbeddedPrelude {
+                    module: self
+                        .module_layout
+                        .prelude
+                        .expect("prelude syntax requires a preallocated module identity"),
+                    code_block_index: prelude.code_block_index(),
+                    span: prelude.module().span(),
+                },
+            );
+            self.index_declarations_in_scope(
+                DeclarationIndexingContext {
+                    domain: DeclarationSyntaxDomain::Prelude,
+                    top_level_placement: IndexedTopLevelPlacement::Prelude,
+                    metadata_provider,
+                    code_block_index: prelude.code_block_index(),
+                    declaration_scope: self.declarations.prelude_scope(),
+                    implementation_content: None,
+                },
+                prelude.module().declarations(),
+            );
+        }
+
+        for environment in environment_modules {
+            let module_id = self
+                .module_layout
+                .environment_id(environment.role())
+                .expect("every environment input has a preallocated module identity");
+            self.index_logical_module_chunks(module_id, environment.module());
+        }
+
+        let primary_scope = self.declarations.module_scope();
+        self.index_logical_module_chunks(self.module_layout.primary, primary);
+
+        self.seal_operator_metadata();
+        let redeclaration_validations =
+            self.validate_declaration_namespaces(prelude.is_some(), primary_scope);
+
+        self.check_struct_roots(&redeclaration_validations, &mut hir_modules);
+        self.check_alias_roots(&redeclaration_validations);
+        self.check_protocol_roots(&redeclaration_validations);
+
+        let prelude_roles = prelude
+            .and_then(|prelude| self.validate_compiler_prelude_roles(prelude.module().span()));
+        self.compiler_prelude_roles = prelude_roles;
+
+        self.check_implementation_roots();
+        self.check_implicit_conversion_roots(primary_scope);
+        self.check_function_roots(&redeclaration_validations, &mut hir_modules);
+
+        let checked_prelude = match (self.module_layout.prelude, prelude_roles) {
             (Some(module), Some(roles)) => Some(CheckedPrelude::new(
                 self.declarations.prelude_scope(),
                 module,
                 roles,
             )),
-            (None, None) => None,
-            (Some(_), None) => None,
+            (None, None) | (Some(_), None) => None,
             (None, Some(_)) => {
                 unreachable!("prelude roles cannot exist without a parsed dependency")
             }
         };
 
-        self.finish(checked_prelude, hir_modules)
+        let module_inventory = self.assemble_checked_module_inventory(
+            prelude,
+            environment_modules,
+            primary,
+            primary_scope,
+            hir_modules,
+            known_environment_modules,
+            available_environment_modules,
+            automatic_environment_imports,
+        );
+
+        self.finish(checked_prelude, module_inventory)
+    }
+
+    /// Seals checked HIR owners, source provenance, scopes, and profile policy.
+    ///
+    /// This is an assertion boundary, not another semantic pass. Every input has
+    /// already been checked; assembly proves that dense role identities resolve
+    /// to the matching root scope and HIR owner before publishing an inventory.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the arguments are the independently checked module-inventory axes"
+    )]
+    fn assemble_checked_module_inventory(
+        &self,
+        prelude: Option<PreludeSyntaxInput<'syntax>>,
+        environment_modules: &[EnvironmentModuleSyntaxInput<'syntax>],
+        primary: &LogicalModuleSyntaxInput<'syntax>,
+        primary_scope: ScopeID,
+        mut hir_modules: Vec<Option<HIRModule>>,
+        known_environment_modules: &[KnownEnvironmentModule],
+        available_environment_modules: &[EnvironmentModuleRole],
+        automatic_environment_imports: &[EnvironmentModuleRole],
+    ) -> CheckedModuleInventory {
+        let checked_kernel = self
+            .checked_kernel
+            .as_ref()
+            .expect("module assembly follows successful kernel bootstrap");
+        let mut checked_modules = Vec::with_capacity(self.module_layout.module_count());
+        checked_modules.push(CheckedModule::new(
+            self.module_layout.kernel,
+            ModuleName::new("<kernel>"),
+            CheckedModuleProvenance::Kernel,
+            self.declarations.kernel_scope(),
+            vec![ModuleSourceChunk::new(0, checked_kernel.component_span())].into_boxed_slice(),
+            None,
+        ));
+        if let (Some(prelude_input), Some(prelude_id)) = (prelude, self.module_layout.prelude) {
+            checked_modules.push(CheckedModule::new(
+                prelude_id,
+                ModuleName::new("Lace"),
+                CheckedModuleProvenance::Prelude,
+                self.declarations.prelude_scope(),
+                vec![ModuleSourceChunk::new(
+                    prelude_input.code_block_index(),
+                    prelude_input.module().span(),
+                )]
+                .into_boxed_slice(),
+                hir_modules[prelude_id.index()].take(),
+            ));
+        }
+
+        let mut environment_ids = HashMap::new();
+        for environment in environment_modules {
+            let module_id = self
+                .module_layout
+                .environment_id(environment.role())
+                .expect("an environment input retains its allocated identity");
+            environment_ids.insert(environment.role(), module_id);
+            checked_modules.push(CheckedModule::new(
+                module_id,
+                environment.module().name().clone(),
+                CheckedModuleProvenance::Environment(environment.role()),
+                self.declarations
+                    .module_scope_for(module_id)
+                    .expect("an environment module retains its root scope"),
+                source_chunks(environment.module()),
+                hir_modules[module_id.index()].take(),
+            ));
+        }
+
+        let primary_id = self.module_layout.primary;
+        checked_modules.push(CheckedModule::new(
+            primary_id,
+            primary.name().clone(),
+            CheckedModuleProvenance::PrimarySource,
+            primary_scope,
+            source_chunks(primary),
+            hir_modules[primary_id.index()].take(),
+        ));
+        for module in &checked_modules {
+            assert_eq!(
+                self.declarations
+                    .scope(module.declaration_scope())
+                    .map(Scope::owning_module),
+                Some(module.id()),
+                "every checked module root scope must retain its enclosing module owner",
+            );
+        }
+
+        CheckedModuleInventory::new(
+            self.program,
+            checked_modules,
+            self.module_layout.kernel,
+            self.module_layout.prelude,
+            environment_ids,
+            primary_id,
+            known_environment_modules.to_vec().into_boxed_slice(),
+            available_environment_modules.to_vec().into_boxed_slice(),
+            automatic_environment_imports.to_vec().into_boxed_slice(),
+        )
     }
 
     /// Tests one declaration against its precomputed namespace fact.
@@ -4058,7 +4438,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     #[cfg(test)]
     fn index_declarations(
         &mut self,
-        output_module_index: usize,
+        _output_module_index: usize,
         code_block_index: usize,
         declarations: &'syntax [DeclarationSyntax],
     ) {
@@ -4068,12 +4448,13 @@ impl<'syntax> SemanticChecker<'syntax> {
             .expect("focused declaration-index tests provide a nonempty module");
         let metadata_provider =
             self.register_operator_metadata_provider(OperatorMetadataProviderSource::ModuleChunk {
-                output_module_index,
+                module: self.module_layout.primary,
                 code_block_index,
                 span: provider_span,
             });
         self.index_declarations_with_provider(
-            output_module_index,
+            self.module_layout.primary,
+            self.declarations.module_scope(),
             metadata_provider,
             code_block_index,
             declarations,
@@ -4082,7 +4463,8 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     fn index_declarations_with_provider(
         &mut self,
-        output_module_index: usize,
+        module: ModuleID,
+        declaration_scope: ScopeID,
         metadata_provider: OperatorMetadataProviderID,
         code_block_index: usize,
         declarations: &'syntax [DeclarationSyntax],
@@ -4090,10 +4472,10 @@ impl<'syntax> SemanticChecker<'syntax> {
         self.index_declarations_in_scope(
             DeclarationIndexingContext {
                 domain: DeclarationSyntaxDomain::Source,
-                top_level_placement: IndexedTopLevelPlacement::Module(output_module_index),
+                top_level_placement: IndexedTopLevelPlacement::Module(module),
                 metadata_provider,
                 code_block_index,
-                declaration_scope: self.declarations.module_scope(),
+                declaration_scope,
                 implementation_content: None,
             },
             declarations,
@@ -4120,11 +4502,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     self.index_function(context, function);
                 }
                 DeclarationSyntax::Import(import) => {
-                    if context.implementation_content.is_some() {
-                        self.diagnose_import_declaration_outside_module(import);
-                    } else {
-                        self.diagnose_unresolved_import_declaration(import);
-                    }
+                    self.index_import_declaration(context, import);
                 }
                 DeclarationSyntax::Interface(interface) => {
                     self.index_interface(context, interface);
@@ -4134,7 +4512,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 }
                 DeclarationSyntax::Operator(operator) => {
                     if context.implementation_content.is_some() {
-                        if self.claimed_declaration_spans.insert(operator.span()) {
+                        if self.claim_declaration_span(context.declaration_scope, operator.span()) {
                             self.diagnose_implementation_local_operator_metadata(
                                 operator.infix_token().span(),
                             );
@@ -4148,7 +4526,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                 }
                 DeclarationSyntax::PrecedenceGroup(precedence) => {
                     if context.implementation_content.is_some() {
-                        if self.claimed_declaration_spans.insert(precedence.span()) {
+                        if self.claim_declaration_span(context.declaration_scope, precedence.span())
+                        {
                             self.diagnose_implementation_local_operator_metadata(
                                 precedence.precedence_token().span(),
                             );
@@ -4164,13 +4543,62 @@ impl<'syntax> SemanticChecker<'syntax> {
                     self.index_struct(context, structure);
                 }
                 DeclarationSyntax::Kernel(kernel) => {
-                    self.reject_untrusted_kernel_declaration(context.domain, kernel);
+                    self.reject_untrusted_kernel_declaration(context, kernel);
                 }
                 DeclarationSyntax::ScrapReference(reference) => {
                     self.index_declaration_scrap_reference(context, reference);
                 }
             }
         }
+    }
+
+    /// Claims one syntax occurrence within its logical module owner.
+    ///
+    /// Literate references can expose the same occurrence repeatedly inside a
+    /// module, while an identical physical syntax tree may deliberately be
+    /// supplied to two sibling modules. The pair, not its span alone, is the
+    /// semantic occurrence key.
+    fn claim_declaration_span(&mut self, scope: ScopeID, span: Span) -> bool {
+        let module = self
+            .declarations
+            .scope(scope)
+            .expect("declaration indexing requires a known lexical scope")
+            .owning_module();
+        self.claimed_declaration_spans.insert((module, span))
+    }
+
+    /// Retains a module-owned import shell before enforcing the staging gate.
+    fn index_import_declaration(
+        &mut self,
+        context: DeclarationIndexingContext,
+        syntax: &'syntax ImportDeclarationSyntax,
+    ) {
+        if !self.claim_declaration_span(context.declaration_scope, syntax.span()) {
+            return;
+        }
+        if context.implementation_content.is_some() {
+            self.diagnose_import_declaration_outside_module(syntax);
+            return;
+        }
+
+        let module = self
+            .declarations
+            .scope(context.declaration_scope)
+            .expect("module import indexing requires its root scope")
+            .owning_module();
+        self.indexed_imports.push(IndexedImport {
+            module,
+            code_block_index: context.code_block_index,
+            syntax,
+        });
+        let indexed = self
+            .indexed_imports
+            .last()
+            .expect("the just-indexed import shell should be present");
+        debug_assert_eq!(indexed.module, module);
+        debug_assert_eq!(indexed.code_block_index, context.code_block_index);
+        debug_assert_eq!(indexed.syntax.span(), syntax.span());
+        self.diagnose_unresolved_import_declaration(syntax);
     }
 
     /// Rejects a module-position import until environment resolution consumes it.
@@ -4181,10 +4609,6 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// diagnostic keeps it explicit and unsuccessful until semantic resolution
     /// can validate environment availability and bind an exact module identity.
     fn diagnose_unresolved_import_declaration(&mut self, syntax: &ImportDeclarationSyntax) {
-        if !self.claimed_declaration_spans.insert(syntax.span()) {
-            return;
-        }
-
         self.emit_diagnostic(Diagnostic::new(
             Severity::Error,
             "module import resolution is not implemented yet",
@@ -4203,10 +4627,6 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// supplies the missing placement judgment without weakening source
     /// fidelity in the CST.
     fn diagnose_import_declaration_outside_module(&mut self, syntax: &ImportDeclarationSyntax) {
-        if !self.claimed_declaration_spans.insert(syntax.span()) {
-            return;
-        }
-
         self.emit_diagnostic(Diagnostic::new(
             Severity::Error,
             "`import` declarations are only allowed at module scope",
@@ -4226,16 +4646,16 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// a future compiler-owned input a deliberate authority-boundary change.
     fn reject_untrusted_kernel_declaration(
         &mut self,
-        domain: DeclarationSyntaxDomain,
+        context: DeclarationIndexingContext,
         syntax: &KernelDeclarationSyntax,
     ) {
-        let authority_failure = match domain {
+        let authority_failure = match context.domain {
             DeclarationSyntaxDomain::Source | DeclarationSyntaxDomain::Prelude => {
                 "this source domain cannot grant kernel authority"
             }
         };
 
-        if !self.claimed_declaration_spans.insert(syntax.span()) {
+        if !self.claim_declaration_span(context.declaration_scope, syntax.span()) {
             return;
         }
 
@@ -4268,7 +4688,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         context: DeclarationIndexingContext,
         syntax: &'syntax StructDeclarationSyntax,
     ) {
-        if !self.claimed_declaration_spans.insert(syntax.span()) {
+        if !self.claim_declaration_span(context.declaration_scope, syntax.span()) {
             return;
         }
 
@@ -4299,6 +4719,10 @@ impl<'syntax> SemanticChecker<'syntax> {
         //
         let mut field_indexing = StructFieldIndexingState::new(structure);
         self.index_struct_body_elements(
+            self.declarations
+                .scope(context.declaration_scope)
+                .expect("a struct declaration retains its lexical scope")
+                .owning_module(),
             context.code_block_index,
             syntax.body().elements(),
             &mut field_indexing,
@@ -4354,6 +4778,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     ///
     fn index_struct_body_elements(
         &mut self,
+        module: ModuleID,
         code_block_index: usize,
         elements: &[StructBodyElementSyntax],
         state: &mut StructFieldIndexingState,
@@ -4371,7 +4796,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     //
                     let syntax_id = if let Some(syntax_id) = self
                         .indexed_stored_field_syntaxes
-                        .get(&field.span())
+                        .get(&(module, field.span()))
                         .copied()
                     {
                         let indexed = self
@@ -4389,7 +4814,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                             .declarations
                             .register_stored_field_syntax(code_block_index, field);
                         self.indexed_stored_field_syntaxes
-                            .insert(field.span(), syntax_id);
+                            .insert((module, field.span()), syntax_id);
                         syntax_id
                     };
                     let mutability = match field.introducer() {
@@ -4439,7 +4864,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 }
                 StructBodyElementSyntax::ScrapReference(reference) => {
                     let Some(parsed_reference) = self
-                        .parsed_struct_body_scrap_reference(code_block_index, reference)
+                        .parsed_struct_body_scrap_reference(module, code_block_index, reference)
                         .cloned()
                     else {
                         state.is_structurally_valid = false;
@@ -4479,6 +4904,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                             ),
                         ));
                         self.index_struct_body_elements(
+                            module,
                             definition.code_block_index(),
                             definition.body().elements(),
                             state,
@@ -4495,7 +4921,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         context: DeclarationIndexingContext,
         alias: &'syntax AliasDeclarationSyntax,
     ) {
-        if !self.claimed_declaration_spans.insert(alias.span()) {
+        if !self.claim_declaration_span(context.declaration_scope, alias.span()) {
             return;
         }
 
@@ -4522,7 +4948,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         // presentation reference.  Its source span identifies the one syntax
         // occurrence within this compiler request, so it receives one semantic
         // binding no matter how many references expose it.
-        if !self.claimed_declaration_spans.insert(function.span()) {
+        if !self.claim_declaration_span(context.declaration_scope, function.span()) {
             if function.signature().fixity_modifier().is_some() {
                 self.operator_metadata_indexer
                     .as_mut()
@@ -4589,14 +5015,22 @@ impl<'syntax> SemanticChecker<'syntax> {
         context: DeclarationIndexingContext,
         interface: &'syntax InterfaceDeclarationSyntax,
     ) {
-        if !self.claimed_declaration_spans.insert(interface.span()) {
+        if !self.claim_declaration_span(context.declaration_scope, interface.span()) {
             // A claimed occurrence may have been rejected before it allocated
             // requirement identities. Only successfully indexed interfaces
             // have callable shells that another provider path can re-expose.
-            let was_indexed = self
-                .indexed_interfaces
-                .iter()
-                .any(|indexed| indexed.syntax.span() == interface.span());
+            let module = self
+                .declarations
+                .scope(context.declaration_scope)
+                .expect("a repeated interface retains its declaration scope")
+                .owning_module();
+            let was_indexed = self.indexed_interfaces.iter().any(|indexed| {
+                indexed.syntax.span() == interface.span()
+                    && self
+                        .declarations
+                        .binding_for_content(indexed.generic_content)
+                        .is_some_and(|binding| binding.module() == module)
+            });
             if was_indexed {
                 for requirement in interface.body().requirements() {
                     let InterfaceRequirementSyntax::Function(requirement) = requirement;
@@ -4719,12 +5153,23 @@ impl<'syntax> SemanticChecker<'syntax> {
         context: DeclarationIndexingContext,
         implementation: &'syntax ImplementationDeclarationSyntax,
     ) {
-        if !self.claimed_declaration_spans.insert(implementation.span()) {
+        if !self.claim_declaration_span(context.declaration_scope, implementation.span()) {
+            let module = self
+                .declarations
+                .scope(context.declaration_scope)
+                .expect("a repeated implementation retains its declaration scope")
+                .owning_module();
             let indexed = self
                 .indexed_implementations
                 .iter()
                 .copied()
-                .find(|indexed| indexed.syntax.span() == implementation.span())
+                .find(|indexed| {
+                    indexed.syntax.span() == implementation.span()
+                        && self
+                            .declarations
+                            .binding_for_content(indexed.exposed_content)
+                            .is_some_and(|binding| binding.module() == module)
+                })
                 .expect("a repeated implementation was indexed on its first presentation");
             self.index_declarations_in_scope(
                 context.implementation_body(indexed.member_scope, indexed.implementation_content),
@@ -5060,8 +5505,13 @@ impl<'syntax> SemanticChecker<'syntax> {
         context: DeclarationIndexingContext,
         reference: &ScrapReferenceSyntax,
     ) {
+        let module = self
+            .declarations
+            .scope(context.declaration_scope)
+            .expect("a declaration scrap reference retains its lexical scope")
+            .owning_module();
         let Some(parsed_reference) =
-            self.parsed_declaration_scrap_reference(context.code_block_index, reference)
+            self.parsed_declaration_scrap_reference(module, context.code_block_index, reference)
         else {
             self.emit_diagnostic(Diagnostic::new(
                 Severity::Error,
@@ -6856,7 +7306,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     fn finish(
         mut self,
         prelude: Option<CheckedPrelude>,
-        modules: Vec<HIRModule>,
+        module_inventory: CheckedModuleInventory,
     ) -> Result<CheckedProgram, SemanticError> {
         assert!(
             self.solver.is_quiescent(),
@@ -6884,13 +7334,60 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .checked_kernel
                     .expect("a successful semantic check requires a complete kernel"),
                 prelude,
-                modules,
+                module_inventory,
             })
         } else {
             Err(SemanticError {
                 diagnostics: self.diagnostics,
             })
         }
+    }
+
+    /// Builds the empty primary presentation used by checker white-box tests.
+    #[cfg(test)]
+    fn empty_test_module_inventory(&self) -> CheckedModuleInventory {
+        assert!(
+            self.module_layout.prelude.is_none() && self.module_layout.environment.is_empty(),
+            "the focused empty inventory supports kernel-only checker tests",
+        );
+        let kernel_span = self
+            .checked_kernel
+            .as_ref()
+            .expect("a test checker bootstraps its kernel")
+            .component_span();
+        let modules = vec![
+            CheckedModule::new(
+                self.module_layout.kernel,
+                ModuleName::new("<kernel>"),
+                CheckedModuleProvenance::Kernel,
+                self.declarations.kernel_scope(),
+                vec![ModuleSourceChunk::new(0, kernel_span)].into_boxed_slice(),
+                None,
+            ),
+            CheckedModule::new(
+                self.module_layout.primary,
+                ModuleName::new("<test-primary>"),
+                CheckedModuleProvenance::PrimarySource,
+                self.declarations.module_scope(),
+                Box::new([]),
+                Some(HIRModule {
+                    module: self.module_layout.primary,
+                    nominal_structs: Vec::new(),
+                    declarations: Vec::new(),
+                }),
+            ),
+        ];
+        CheckedModuleInventory::new(
+            self.program,
+            modules,
+            self.module_layout.kernel,
+            None,
+            HashMap::new(),
+            self.module_layout.primary,
+            Box::new([]),
+            Box::new([]),
+            Box::new([]),
+        )
     }
 
     /// Demands one checked function without allowing calls to force other bodies.
@@ -7099,8 +7596,16 @@ impl<'syntax> SemanticChecker<'syntax> {
             local_bindings: None,
             current_local_introduction: None,
         };
-        let future_local_bindings =
-            self.future_local_bindings_for_block(indexed.code_block_index, function.body());
+        let body_module = self
+            .declarations
+            .scope(environment.body_scope)
+            .expect("a function body scope retains its logical module")
+            .owning_module();
+        let future_local_bindings = self.future_local_bindings_for_block(
+            body_module,
+            indexed.code_block_index,
+            function.body(),
+        );
         let mut statement_sequence =
             EffectiveStatementSequence::new(declaration, future_local_bindings);
         let active_conversion_providers = self.implicit_conversion_providers_for_function(indexed);
@@ -7525,17 +8030,24 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// recursively spliced at the reference site in resolved definition order.
     fn future_local_bindings_for_block(
         &self,
+        module: ModuleID,
         code_block_index: usize,
         block: &BlockSyntax,
     ) -> Vec<FutureLocalBinding> {
         let mut bindings = Vec::new();
-        self.collect_future_local_bindings(code_block_index, block.statements(), &mut bindings);
+        self.collect_future_local_bindings(
+            module,
+            code_block_index,
+            block.statements(),
+            &mut bindings,
+        );
         bindings
     }
 
     /// Appends one syntax slice's recursively expanded named binders.
     fn collect_future_local_bindings(
         &self,
+        module: ModuleID,
         code_block_index: usize,
         statements: &[StatementSyntax],
         bindings: &mut Vec<FutureLocalBinding>,
@@ -7554,7 +8066,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 }
                 StatementSyntax::ScrapReference(reference) => {
                     let Some(parsed) =
-                        self.parsed_statement_scrap_reference(code_block_index, reference)
+                        self.parsed_statement_scrap_reference(module, code_block_index, reference)
                     else {
                         // Ordinary checking owns the unresolved-reference
                         // diagnostic.  Omitting its unavailable expansion keeps
@@ -7563,6 +8075,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     };
                     for definition in parsed.definition_bodies() {
                         self.collect_future_local_bindings(
+                            module,
                             definition.code_block_index(),
                             definition.body().statements(),
                             bindings,
@@ -8060,7 +8573,13 @@ impl<'syntax> SemanticChecker<'syntax> {
         environment: &FunctionBodyEnvironment<'_>,
         sequence: &mut EffectiveStatementSequence,
     ) -> Option<HIRBlock> {
-        let future_local_bindings = self.future_local_bindings_for_block(code_block_index, block);
+        let module = self
+            .declarations
+            .scope(environment.body_scope)
+            .expect("a nested statement block retains its logical module")
+            .owning_module();
+        let future_local_bindings =
+            self.future_local_bindings_for_block(module, code_block_index, block);
         sequence.local_bindings.enter_scope(future_local_bindings);
         let outer_reachability = std::mem::replace(
             &mut sequence.reachability,
@@ -8256,8 +8775,13 @@ impl<'syntax> SemanticChecker<'syntax> {
         environment: &FunctionBodyEnvironment<'_>,
         sequence: &mut EffectiveStatementSequence,
     ) -> Option<HIRStatementScrapReference> {
+        let module = self
+            .declarations
+            .scope(environment.body_scope)
+            .expect("a statement scrap reference retains its logical module")
+            .owning_module();
         let Some(parsed_reference) =
-            self.parsed_statement_scrap_reference(code_block_index, reference)
+            self.parsed_statement_scrap_reference(module, code_block_index, reference)
         else {
             self.emit_inference_diagnostic(
                 statement_root,
@@ -8319,9 +8843,13 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     fn parsed_declaration_scrap_reference(
         &self,
+        module: ModuleID,
         code_block_index: usize,
         reference: &ScrapReferenceSyntax,
     ) -> Option<&'syntax ParsedDeclarationScrapReference> {
+        if module != self.module_layout.primary {
+            return None;
+        }
         self.declaration_scrap_references
             .iter()
             .find(|parsed_reference| {
@@ -8335,9 +8863,13 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     fn parsed_statement_scrap_reference(
         &self,
+        module: ModuleID,
         code_block_index: usize,
         reference: &ScrapReferenceStatementSyntax,
     ) -> Option<&'syntax ParsedStatementScrapReference> {
+        if module != self.module_layout.primary {
+            return None;
+        }
         self.statement_scrap_references
             .iter()
             .find(|parsed_reference| {
@@ -8365,9 +8897,13 @@ impl<'syntax> SemanticChecker<'syntax> {
     ///
     fn parsed_struct_body_scrap_reference(
         &self,
+        module: ModuleID,
         code_block_index: usize,
         reference: &ScrapReferenceSyntax,
     ) -> Option<&'syntax ParsedStructBodyScrapReference> {
+        if module != self.module_layout.primary {
+            return None;
+        }
         self.struct_body_scrap_references
             .iter()
             .find(|parsed_reference| {
@@ -10612,11 +11148,12 @@ mod tests {
                 .operator_metadata_indexer
                 .take()
                 .expect("the focused checker should retain its unsealed metadata index")
-                .seal()
+                .seal(&checker.module_layout)
                 .expect("an empty provider closure should seal"),
         );
+        let module_inventory = checker.empty_test_module_inventory();
         let checked = checker
-            .finish(None, Vec::new())
+            .finish(None, module_inventory)
             .expect("a quiescent checker without source diagnostics should finish");
         let normalizer = checked.compile_time_normalizer();
 
@@ -10751,7 +11288,7 @@ mod tests {
 
         let checked = check_module(module.kernel_input(), &module)
             .expect("module should pass semantic analysis");
-        let hir_module = &checked.modules()[0];
+        let hir_module = checked.primary_hir_module();
 
         assert_eq!(hir_module.declarations().len(), 1);
 
@@ -10784,7 +11321,7 @@ mod tests {
 
         let checked = check_module(module.kernel_input(), &module)
             .expect("module should pass semantic analysis");
-        let function = first_ordinary_function(&checked.modules()[0]);
+        let function = first_ordinary_function(checked.primary_hir_module());
 
         assert_eq!(function.parameters().len(), 1);
 
@@ -10951,7 +11488,7 @@ mod tests {
         let module = parse_module("func main() {}\n");
         let checked = check_module(module.kernel_input(), &module)
             .expect("an omitted result type denotes Unit");
-        let [HIRDeclaration::Function(main)] = checked.modules()[0].declarations() else {
+        let [HIRDeclaration::Function(main)] = checked.primary_hir_module().declarations() else {
             panic!("the fixture should produce one ordinary function");
         };
 
@@ -11431,7 +11968,8 @@ mod tests {
             )
             .unwrap();
 
-        let _ = checker.finish(None, Vec::new());
+        let module_inventory = checker.empty_test_module_inventory();
+        let _ = checker.finish(None, module_inventory);
     }
 
     #[test]
@@ -11468,7 +12006,8 @@ mod tests {
             )
             .unwrap();
 
-        let _ = checker.finish(None, Vec::new());
+        let module_inventory = checker.empty_test_module_inventory();
+        let _ = checker.finish(None, module_inventory);
     }
 
     #[test]
@@ -11503,8 +12042,8 @@ mod tests {
         )
         .expect("declaration scrap definitions should pass semantic analysis");
 
-        assert_eq!(checked.modules()[0].declarations().len(), 1);
-        let helper = first_ordinary_function(&checked.modules()[0]);
+        assert_eq!(checked.primary_hir_module().declarations().len(), 1);
+        let helper = first_ordinary_function(checked.primary_hir_module());
         assert_eq!(helper.name(), "helper");
         let NameLookup::Unique(candidate) = checked
             .declarations()
@@ -11537,7 +12076,7 @@ mod tests {
             &parsed.statement_scraps,
         )
         .expect("statement scrap definitions should pass semantic analysis");
-        let function = first_ordinary_function(&checked.modules()[0]);
+        let function = first_ordinary_function(checked.primary_hir_module());
 
         assert_eq!(function.body().statements().len(), 1);
 
@@ -11584,7 +12123,7 @@ mod tests {
             "query, definition-statement, scrap-statement, and declaration roots should unwind",
         );
         let [HIRDeclaration::Generic(_), HIRDeclaration::Function(main)] =
-            checked.modules()[0].declarations()
+            checked.primary_hir_module().declarations()
         else {
             panic!("the checked module should retain identity and main");
         };

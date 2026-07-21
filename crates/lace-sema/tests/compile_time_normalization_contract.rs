@@ -595,7 +595,8 @@ fn generic_named<'program>(
     program: &'program lace_sema::CheckedProgram,
     name: &str,
 ) -> &'program HIRGenericDeclaration {
-    program.modules()[0]
+    program
+        .primary_hir_module()
         .declarations()
         .iter()
         .find_map(|declaration| match declaration {

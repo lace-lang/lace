@@ -223,9 +223,17 @@ impl SemanticChecker<'_> {
             .operator_metadata
             .as_ref()
             .expect("standard roles require sealed operator metadata");
+        let prelude_module = self
+            .declarations
+            .scope(self.declarations.prelude_scope())
+            .expect("the prelude root scope resolves")
+            .owning_module();
+        let prelude_closure = metadata
+            .closure_for_module(prelude_module)
+            .expect("a checked prelude receives its own metadata closure");
         let group = metadata
-            .precedence_group_named(metadata.program_closure(), name)
-            .expect("the program closure belongs to its metadata store");
+            .precedence_group_named(prelude_closure, name)
+            .expect("the prelude closure belongs to its metadata store");
         let Some(group) = group else {
             self.emit_invalid_named_prelude_role(
                 name,
@@ -288,13 +296,17 @@ impl SemanticChecker<'_> {
                 .operator_metadata
                 .as_ref()
                 .expect("standard roles require sealed operator metadata");
+            let prelude_module = self
+                .declarations
+                .scope(self.declarations.prelude_scope())
+                .expect("the prelude root scope resolves")
+                .owning_module();
+            let prelude_closure = metadata
+                .closure_for_module(prelude_module)
+                .expect("a checked prelude receives its own metadata closure");
             let operator = metadata
-                .operator_declared(
-                    metadata.program_closure(),
-                    OperatorFixity::Infix,
-                    contract.spelling,
-                )
-                .expect("the program closure belongs to its metadata store");
+                .operator_declared(prelude_closure, OperatorFixity::Infix, contract.spelling)
+                .expect("the prelude module closure belongs to its metadata store");
             let Some(operator) = operator else {
                 self.emit_invalid_named_prelude_role(
                     contract.role_name,

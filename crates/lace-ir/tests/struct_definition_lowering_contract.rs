@@ -175,7 +175,7 @@ fn a_shadowed_prelude_struct_is_retained_but_hidden_from_user_presentation() {
             definition_name(&lir, definition) == "Value"
                 && matches!(
                     definition_origin(&lir, definition),
-                    GenericLIRBindingOrigin::Source { .. }
+                    GenericLIRBindingOrigin::PrimarySource { .. }
                 )
         })
         .expect("the user nominal definition should remain present");
@@ -196,7 +196,7 @@ fn a_shadowed_prelude_struct_is_retained_but_hidden_from_user_presentation() {
         lir.binding(user_declaration.binding())
             .expect("the user nominal binding should resolve")
             .origin(),
-        GenericLIRBindingOrigin::Source { .. }
+        GenericLIRBindingOrigin::PrimarySource { .. }
     ));
     assert_ne!(prelude.id(), user.id());
     assert_ne!(prelude.type_(), user.type_());
@@ -252,7 +252,7 @@ fn a_declaration_scrap_keeps_reference_module_membership_not_definition_span_own
         &[],
     )
     .expect("the declaration scrap should contribute one valid struct");
-    let [semantic_structure] = checked.modules()[0].nominal_structs() else {
+    let [semantic_structure] = checked.primary_hir_module().nominal_structs() else {
         panic!("the referencing module should own the scrap-contributed struct");
     };
     let semantic_definition = checked
@@ -261,7 +261,8 @@ fn a_declaration_scrap_keeps_reference_module_membership_not_definition_span_own
         .expect("the presented semantic struct should resolve");
 
     assert!(
-        semantic_definition.span().start() >= checked.modules()[0].span().end(),
+        semantic_definition.span().start()
+            >= checked.primary_module().source_chunks()[0].span().end(),
         "the definition syntax intentionally lies outside the referencing module chunk"
     );
     let lir = lace_ir::lower_checked_program(&checked)

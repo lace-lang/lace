@@ -85,31 +85,28 @@ fn a_forward_call_targets_the_preindexed_later_function() {
 }
 
 #[test]
-fn a_call_can_target_a_function_in_a_later_module_chunk() {
+fn a_call_can_target_a_function_in_a_later_source_chunk() {
     let program = lower_modules(&[
         "func caller(value: Int32) -> Int32 { return later(value) }\n",
         "func later(value: Int32) -> Int32 { return value }\n",
     ]);
     let caller = function_named(&program, "caller", 1);
     let later = function_named(&program, "later", 1);
-    let [caller_module, later_module] = program.modules() else {
-        panic!("the two source chunks should remain distinct generic LIR modules")
+    let [module] = program.modules() else {
+        panic!("the two source chunks should aggregate into one logical LIR module")
     };
     let [block] = caller.blocks() else {
         panic!("caller should lower to one entry block")
     };
     let [instruction] = block.instructions() else {
-        panic!("caller should contain one cross-module call")
+        panic!("caller should contain one cross-chunk call")
     };
     let (call, _) = function_call(&program, instruction);
 
     assert_eq!(
-        module_function_ids(&program, caller_module),
-        vec![caller.id()]
-    );
-    assert_eq!(
-        module_function_ids(&program, later_module),
-        vec![later.id()]
+        module_function_ids(&program, module),
+        vec![caller.id(), later.id()],
+        "the logical module should preserve chunk and declaration order"
     );
     assert_eq!(call.template(), later.id());
 }

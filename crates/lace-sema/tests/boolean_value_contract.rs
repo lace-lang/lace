@@ -191,9 +191,9 @@ fn function_named<'program>(
     name: &str,
 ) -> &'program HIRFunction {
     program
-        .modules()
+        .primary_hir_module()
+        .declarations()
         .iter()
-        .flat_map(|module| module.declarations())
         .find_map(|declaration| match declaration {
             HIRDeclaration::Function(function) if function.name() == name => Some(function),
             HIRDeclaration::Function(_) | HIRDeclaration::Generic(_) => None,

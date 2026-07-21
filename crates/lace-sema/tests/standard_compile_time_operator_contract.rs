@@ -40,10 +40,14 @@ fn standard_addition_supplies_both_ordinary_metadata_and_compile_time_meaning() 
         .expect("the selected value specialization should retain its argument");
     let metadata = checked.operator_metadata();
     let closure = metadata
-        .closure(metadata.program_closure())
+        .closure(metadata.primary_module_closure())
         .expect("the program metadata closure should resolve");
     let operator = metadata
-        .operator_declared(metadata.program_closure(), OperatorFixity::Infix, "+")
+        .operator_declared(
+            metadata.primary_module_closure(),
+            OperatorFixity::Infix,
+            "+",
+        )
         .expect("the metadata lookup should belong to this program")
         .expect("the standard prelude should declare infix plus");
     let standard_add = prelude_function_named(&checked, "+");
@@ -146,7 +150,11 @@ fn a_distinct_bool_overload_participates_without_acquiring_integer_add_authority
         .expect("the compile-time sum should select one value specialization");
     let metadata = checked.operator_metadata();
     let operator = metadata
-        .operator_declared(metadata.program_closure(), OperatorFixity::Infix, "+")
+        .operator_declared(
+            metadata.primary_module_closure(),
+            OperatorFixity::Infix,
+            "+",
+        )
         .expect("the metadata lookup should belong to this program")
         .expect("the standard prelude should provide visible plus metadata");
     let callable = metadata
@@ -282,7 +290,8 @@ fn function_named<'program>(
     program: &'program CheckedProgram,
     name: &str,
 ) -> &'program HIRFunction {
-    program.modules()[0]
+    program
+        .primary_hir_module()
         .declarations()
         .iter()
         .find_map(|declaration| match declaration {
@@ -297,9 +306,9 @@ fn prelude_function_named<'program>(
     name: &str,
 ) -> &'program HIRFunction {
     program
-        .prelude()
-        .expect("the production fixture should publish a checked prelude")
-        .module()
+        .prelude_module()
+        .and_then(|module| module.hir())
+        .expect("the production fixture should publish checked prelude HIR")
         .declarations()
         .iter()
         .find_map(|declaration| match declaration {
@@ -313,7 +322,8 @@ fn generic_named<'program>(
     program: &'program CheckedProgram,
     name: &str,
 ) -> &'program HIRGenericDeclaration {
-    program.modules()[0]
+    program
+        .primary_hir_module()
         .declarations()
         .iter()
         .find_map(|declaration| match declaration {

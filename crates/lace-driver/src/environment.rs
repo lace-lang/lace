@@ -26,6 +26,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use lace_link::{CompilerDriverFlavor, CompilerDriverSelection, NativeLinkInput};
+use lace_sema::{EnvironmentModuleRole, KnownEnvironmentModule};
 use lace_target::Target;
 
 /// Process-environment override understood by the hosted test profile.
@@ -118,8 +119,9 @@ impl EnvironmentProfile {
             target,
             kernel_component: KernelEnvironmentComponent::LaceKernel,
             prelude_component: PreludeEnvironmentComponent::OrdinaryLacePrelude,
-            available_modules: Vec::new(),
-            automatically_imported_modules: Vec::new(),
+            known_environment_modules: Vec::new(),
+            available_module_roles: Vec::new(),
+            automatically_imported_module_roles: Vec::new(),
             required_runtime_contracts: Vec::new(),
             runtime_provider_selections: Vec::new(),
             executable_link_provider_selection,
@@ -162,15 +164,6 @@ pub enum PreludeEnvironmentComponent {
     ///
     OrdinaryLacePrelude,
 }
-
-/// Stable identity of an optional module contributed by an environment.
-///
-/// The initial profile resolver contributes no optional modules. Keeping this
-/// inventory typed and uninhabited prevents a future module from being modeled
-/// as an ad-hoc string or as a side effect of selecting hosted linking.
-///
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum EnvironmentModule {}
 
 /// Stable identity of a runtime service required by source semantics.
 ///
@@ -255,8 +248,9 @@ pub struct ResolvedEnvironment {
     target: Target,
     kernel_component: KernelEnvironmentComponent,
     prelude_component: PreludeEnvironmentComponent,
-    available_modules: Vec<EnvironmentModule>,
-    automatically_imported_modules: Vec<EnvironmentModule>,
+    known_environment_modules: Vec<KnownEnvironmentModule>,
+    available_module_roles: Vec<EnvironmentModuleRole>,
+    automatically_imported_module_roles: Vec<EnvironmentModuleRole>,
     required_runtime_contracts: Vec<RuntimeContract>,
     runtime_provider_selections: Vec<RuntimeProviderSelection>,
     executable_link_provider_selection: Option<ExecutableLinkProviderSelection>,
@@ -289,18 +283,28 @@ impl ResolvedEnvironment {
         self.prelude_component
     }
 
-    /// Returns optional modules available for explicit or automatic import.
+    /// Returns the complete source-facing catalog of known environment modules.
     ///
-    pub fn available_modules(&self) -> &[EnvironmentModule] {
-        &self.available_modules
+    /// Catalog membership does not imply availability, activation, or automatic
+    /// import under this profile. Each of those remains an independent axis.
+    pub fn known_environment_modules(&self) -> &[KnownEnvironmentModule] {
+        &self.known_environment_modules
     }
 
-    /// Returns modules made visible without a source import declaration.
+    /// Returns optional module roles available for explicit or automatic import.
     ///
-    /// Every returned identity must also occur in [`Self::available_modules`].
+    /// A role is profile policy, not a checked [`lace_sema::ModuleID`]. Source
+    /// activation and semantic module identity remain separate later steps.
+    pub fn available_module_roles(&self) -> &[EnvironmentModuleRole] {
+        &self.available_module_roles
+    }
+
+    /// Returns module roles made visible without a source import declaration.
     ///
-    pub fn automatically_imported_modules(&self) -> &[EnvironmentModule] {
-        &self.automatically_imported_modules
+    /// Every returned role must also occur in [`Self::available_module_roles`].
+    ///
+    pub fn automatically_imported_module_roles(&self) -> &[EnvironmentModuleRole] {
+        &self.automatically_imported_module_roles
     }
 
     /// Returns runtime contracts required to implement source semantics.

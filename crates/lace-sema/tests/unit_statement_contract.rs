@@ -130,7 +130,7 @@ fn zero_element_tuple_type_syntax_resolves_to_canonical_unit() {
 fn zero_element_tuple_type_syntax_resolves_inside_a_generic_telescope() {
     let checked = check("func generic_unit<Value: ()>() -> () { return Value }\n")
         .expect("zero-element tuple type syntax should type a generic value parameter");
-    let [HIRDeclaration::Generic(generic)] = checked.modules()[0].declarations() else {
+    let [HIRDeclaration::Generic(generic)] = checked.primary_hir_module().declarations() else {
         panic!("generic_unit should retain its generic HIR wrapper");
     };
     let [parameter] = generic.parameters() else {
@@ -194,7 +194,8 @@ fn function_named<'program>(
     checked: &'program CheckedProgram,
     expected_name: &str,
 ) -> &'program HIRFunction {
-    checked.modules()[0]
+    checked
+        .primary_hir_module()
         .declarations()
         .iter()
         .find_map(|declaration| match declaration {

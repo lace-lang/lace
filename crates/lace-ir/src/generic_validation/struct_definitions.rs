@@ -41,9 +41,9 @@ pub(crate) fn assert_struct_definitions_are_well_formed(program: &GenericLIRProg
 /// Checks one definition's declaration, presentation, spans, and nominal type.
 ///
 /// These facts establish what the product is independently of its field
-/// contents. Source definitions must appear in exactly one user module's
-/// kind-local presentation list; prelude definitions remain retained hidden
-/// dependencies. Both origins keep their exact declaration evidence.
+/// contents. Primary-source definitions must appear in the primary kind-local
+/// presentation list; prelude and environment definitions remain retained
+/// hidden dependencies. All three origins keep exact declaration evidence.
 ///
 fn assert_definition_identity(
     program: &GenericLIRProgram,
@@ -70,18 +70,18 @@ fn assert_definition_identity(
         "a struct definition retains its declaration binding's exact written name"
     );
     match binding.origin() {
-        GenericLIRBindingOrigin::Source { declaration_span } => {
+        GenericLIRBindingOrigin::PrimarySource { declaration_span } => {
             assert_eq!(
                 declaration_span,
                 definition.source_span(),
-                "a source struct retains its complete declaration span"
+                "a primary-source struct retains its complete declaration span"
             );
             assert!(
                 program
                     .modules()
                     .iter()
                     .any(|module| module.structs().contains(&definition.id())),
-                "every source struct belongs to one presented module"
+                "every primary-source struct belongs to the presented module"
             );
         }
         GenericLIRBindingOrigin::Prelude { declaration_span } => {
@@ -95,11 +95,27 @@ fn assert_definition_identity(
                     .modules()
                     .iter()
                     .all(|module| !module.structs().contains(&definition.id())),
-                "prelude structs remain dependencies rather than user module members"
+                "prelude structs remain dependencies rather than primary members"
+            );
+        }
+        GenericLIRBindingOrigin::Environment {
+            declaration_span, ..
+        } => {
+            assert_eq!(
+                declaration_span,
+                definition.source_span(),
+                "an environment struct retains its complete declaration span"
+            );
+            assert!(
+                program
+                    .modules()
+                    .iter()
+                    .all(|module| !module.structs().contains(&definition.id())),
+                "environment structs remain dependencies rather than primary members"
             );
         }
         GenericLIRBindingOrigin::Synthesized { .. } | GenericLIRBindingOrigin::Kernel { .. } => {
-            panic!("nominal struct definitions originate in source or the prelude")
+            panic!("nominal struct definitions originate in source modules")
         }
     }
     assert_contains_span(
@@ -118,8 +134,9 @@ fn assert_definition_identity(
 ///
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum NominalDeclarationDomain {
-    Source,
+    PrimarySource,
     Prelude,
+    Environment(lace_sema::EnvironmentModuleRole),
 }
 
 /// Returns the stable coordinate used by downstream nominal linkage encoding.
@@ -140,10 +157,15 @@ fn nominal_declaration_coordinate<'program>(
         .binding(declaration.binding())
         .expect("a nominal declaration resolves its binding");
     let domain = match binding.origin() {
-        GenericLIRBindingOrigin::Source { .. } => NominalDeclarationDomain::Source,
+        GenericLIRBindingOrigin::PrimarySource { .. } => NominalDeclarationDomain::PrimarySource,
         GenericLIRBindingOrigin::Prelude { .. } => NominalDeclarationDomain::Prelude,
+        GenericLIRBindingOrigin::Environment { role, .. } => {
+            NominalDeclarationDomain::Environment(role)
+        }
         GenericLIRBindingOrigin::Synthesized { .. } | GenericLIRBindingOrigin::Kernel { .. } => {
-            unreachable!("published nominal structs originate in source or the prelude")
+            unreachable!(
+                "published nominal structs originate in source, prelude, or environment modules"
+            )
         }
     };
     let name = binding

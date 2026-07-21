@@ -323,6 +323,32 @@ impl OperatorDeclarationID {
     }
 }
 
+/// Identifies one logical module in a checked semantic program.
+///
+/// The arena position is meaningful only together with the private semantic
+/// program owner. Two independent checks may both allocate module zero, but
+/// their handles remain intentionally non-interchangeable.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ModuleID {
+    program: SemanticProgramID,
+    index: usize,
+}
+
+impl ModuleID {
+    pub(crate) fn new(program: SemanticProgramID, index: usize) -> Self {
+        Self { program, index }
+    }
+
+    pub(crate) fn belongs_to(self, program: SemanticProgramID) -> bool {
+        self.program == program
+    }
+
+    /// Returns the table index used for diagnostics and directed debugging.
+    pub fn index(self) -> usize {
+        self.index
+    }
+}
+
 /// Identifies one lexical declaration scope.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ScopeID {

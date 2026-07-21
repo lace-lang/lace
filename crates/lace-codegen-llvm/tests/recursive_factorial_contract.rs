@@ -279,7 +279,8 @@ fn user_function_named<'program>(
     checked: &'program CheckedProgram,
     name: &str,
 ) -> &'program HIRFunction {
-    checked.modules()[0]
+    checked
+        .primary_hir_module()
         .declarations()
         .iter()
         .find_map(|declaration| match declaration {

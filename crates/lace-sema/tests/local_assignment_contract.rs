@@ -171,9 +171,9 @@ fn an_assignment_stored_type_guides_right_hand_overload_selection() {
         assert_eq!(call.checked_type(), checked.types().int32());
         assert_eq!(
             checked
-                .modules()
+                .primary_hir_module()
+                .declarations()
                 .iter()
-                .flat_map(|module| module.declarations())
                 .filter_map(|declaration| match declaration {
                     HIRDeclaration::Function(function)
                         if function.name() == "choose"
@@ -404,7 +404,8 @@ fn direct_function_named<'program>(
     program: &'program CheckedProgram,
     expected_name: &str,
 ) -> &'program HIRFunction {
-    program.modules()[0]
+    program
+        .primary_hir_module()
         .declarations()
         .iter()
         .find_map(|declaration| match declaration {
@@ -420,7 +421,8 @@ fn generic_function_named<'program>(
     program: &'program CheckedProgram,
     expected_name: &str,
 ) -> &'program HIRFunction {
-    program.modules()[0]
+    program
+        .primary_hir_module()
         .declarations()
         .iter()
         .find_map(|declaration| {

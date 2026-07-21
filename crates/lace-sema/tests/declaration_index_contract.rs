@@ -117,7 +117,8 @@ fn hir_functions_refer_to_the_same_declarations_as_lookup() {
     let checked = check_module(module.kernel_input(), module.module())
         .expect("the functions should pass semantic analysis");
     let declarations = checked.declarations();
-    let functions = checked.modules()[0]
+    let functions = checked
+        .primary_hir_module()
         .declarations()
         .iter()
         .filter_map(|declaration| match declaration {
@@ -267,7 +268,9 @@ fn specialization_changes_content_selection_without_changing_binding_provenance(
     let module = parse_module("func identity<T>(value: T) -> T { return value }\n");
     let mut checked = check_module(module.kernel_input(), module.module())
         .expect("the generic function should check");
-    let Some(HIRDeclaration::Generic(generic)) = checked.modules()[0].declarations().first() else {
+    let Some(HIRDeclaration::Generic(generic)) =
+        checked.primary_hir_module().declarations().first()
+    else {
         panic!("identity should retain an explicit generic wrapper");
     };
     let HIRDeclaration::Function(function) = generic.inner_declaration() else {
@@ -339,7 +342,8 @@ fn duplicate_runtime_parameter_names_are_diagnosed_at_their_bindings() {
 }
 
 fn first_ordinary_function(program: &lace_sema::CheckedProgram) -> &HIRFunction {
-    let Some(HIRDeclaration::Function(function)) = program.modules()[0].declarations().first()
+    let Some(HIRDeclaration::Function(function)) =
+        program.primary_hir_module().declarations().first()
     else {
         panic!("expected an ordinary function declaration");
     };

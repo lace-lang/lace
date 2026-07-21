@@ -468,9 +468,9 @@ fn ordinary_functions_named<'program>(
     name: &str,
 ) -> Vec<&'program HIRFunction> {
     checked
-        .modules()
+        .primary_hir_module()
+        .declarations()
         .iter()
-        .flat_map(|module| module.declarations())
         .filter_map(|declaration| match declaration {
             HIRDeclaration::Function(function) if function.name() == name => Some(function),
             HIRDeclaration::Function(_) | HIRDeclaration::Generic(_) => None,
@@ -483,9 +483,9 @@ fn unique_generic_named<'program>(
     name: &str,
 ) -> &'program HIRGenericDeclaration {
     let mut generics = checked
-        .modules()
+        .primary_hir_module()
+        .declarations()
         .iter()
-        .flat_map(|module| module.declarations())
         .filter_map(|declaration| match declaration {
             HIRDeclaration::Generic(generic) if generic.name() == name => Some(generic),
             HIRDeclaration::Function(_) | HIRDeclaration::Generic(_) => None,

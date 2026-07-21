@@ -50,14 +50,14 @@ use std::collections::{HashMap, HashSet};
 
 use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_sema::{
-    BuiltinType, CheckedProgram, CheckedTypeTerm, CompileTimeIntrinsic, CompileTimeNormalForm,
-    ConcreteValue, ConformanceEvidence, ConformanceWitnessID, DeclBindingID, DeclContentID,
-    DeclContentKind, DeclName, DeclOrigin, DeclRef, FieldID, GenericConformanceRequirement,
-    GenericParameterSignature, HIRBlock, HIRDeclaration, HIRExpression, HIRFunction,
-    HIRFunctionCompletion, HIRPlace, HIRStatement, ImplementationKind, KernelIntrinsic,
-    NeutralCompileTimeTerm, NormalizationEnvironment, ProtocolConstructorID, ProtocolPropositionID,
-    ProtocolSignature, SemanticFact, SemanticQuery, StoredFieldMutability, StructDefinition,
-    StructID, StructRuntimeReadiness, StructSignature, SubstitutionEnvironment,
+    BuiltinType, CheckedModuleProvenance, CheckedProgram, CheckedTypeTerm, CompileTimeIntrinsic,
+    CompileTimeNormalForm, ConcreteValue, ConformanceEvidence, ConformanceWitnessID, DeclBindingID,
+    DeclContentID, DeclContentKind, DeclName, DeclOrigin, DeclRef, FieldID,
+    GenericConformanceRequirement, GenericParameterSignature, HIRBlock, HIRDeclaration,
+    HIRExpression, HIRFunction, HIRFunctionCompletion, HIRPlace, HIRStatement, ImplementationKind,
+    KernelIntrinsic, NeutralCompileTimeTerm, NormalizationEnvironment, ProtocolConstructorID,
+    ProtocolPropositionID, ProtocolSignature, SemanticFact, SemanticQuery, StoredFieldMutability,
+    StructDefinition, StructID, StructRuntimeReadiness, StructSignature, SubstitutionEnvironment,
     SubstitutionEnvironmentID, SynthesizedDeclRole, TypeConvertibilityWitness, TypeData, TypeID,
 };
 use lace_source::Span;
@@ -368,53 +368,61 @@ impl<'program> Lowerer<'program> {
             self.ensure_struct(structure);
         }
 
-        for module in self.program.modules() {
-            let id = GenericLIRModuleID::new(self.owner, self.modules.len());
-            let semantic_structs = module.nominal_structs().to_vec();
-            let mut structs = Vec::with_capacity(semantic_structs.len());
-            for structure in semantic_structs {
-                let lowered = self.ensure_struct(structure);
-                let declaration = self
-                    .program
-                    .struct_signature(structure)
-                    .expect("a presented struct retains its checked signature")
-                    .declaration();
-                self.ensure_reference(declaration);
-                structs.push(lowered);
-            }
-            let mut bindings = Vec::new();
-            for declaration in module.declarations() {
-                let reference = hir_reference(declaration);
-                if let HIRDeclaration::Function(function) = declaration {
-                    let inserted = self
-                        .direct_module_functions
-                        .insert(function.declaration_content());
-                    assert!(inserted, "a direct module function is preindexed once");
-                }
-                self.ensure_reference(reference);
-                let binding = self.content(reference.content()).binding();
-                let binding = self.ensure_binding(binding);
-                if !bindings.contains(&binding) {
-                    bindings.push(binding);
-                }
-                self.ensure_hir(declaration);
-            }
-            self.modules.push(GenericLIRModule {
-                id,
-                source_span: Some(module.span()),
-                structs,
-                bindings,
-            });
+        let module = self.program.primary_hir_module();
+        let id = GenericLIRModuleID::new(self.owner, self.modules.len());
+        let semantic_structs = module.nominal_structs().to_vec();
+        let mut structs = Vec::with_capacity(semantic_structs.len());
+        for structure in semantic_structs {
+            let lowered = self.ensure_struct(structure);
+            let declaration = self
+                .program
+                .struct_signature(structure)
+                .expect("a presented struct retains its checked signature")
+                .declaration();
+            self.ensure_reference(declaration);
+            structs.push(lowered);
         }
-        if let Some(prelude) = self.program.prelude() {
-            for structure in prelude.module().nominal_structs() {
+        let mut bindings = Vec::new();
+        for declaration in module.declarations() {
+            let reference = hir_reference(declaration);
+            if let HIRDeclaration::Function(function) = declaration {
+                let inserted = self
+                    .direct_module_functions
+                    .insert(function.declaration_content());
+                assert!(inserted, "a direct module function is preindexed once");
+            }
+            self.ensure_reference(reference);
+            let binding = self.content(reference.content()).binding();
+            let binding = self.ensure_binding(binding);
+            if !bindings.contains(&binding) {
+                bindings.push(binding);
+            }
+            self.ensure_hir(declaration);
+        }
+        self.modules.push(GenericLIRModule {
+            id,
+            source_span: match self.program.primary_module().source_chunks() {
+                [chunk] => Some(chunk.span()),
+                _ => None,
+            },
+            structs,
+            bindings,
+        });
+        for dependency in self.program.module_inventory().iter().filter(|module| {
+            module.id() != self.program.primary_module().id()
+                && module.provenance() != CheckedModuleProvenance::Kernel
+        }) {
+            let Some(dependency_hir) = dependency.hir() else {
+                continue;
+            };
+            for structure in dependency_hir.nominal_structs() {
                 let signature = self
                     .program
                     .struct_signature(*structure)
-                    .expect("a prelude struct retains its checked signature");
+                    .expect("a dependency struct retains its checked signature");
                 self.ensure_reference(signature.declaration());
             }
-            for declaration in prelude.module().declarations() {
+            for declaration in dependency_hir.declarations() {
                 self.ensure_hir(declaration);
             }
         }
@@ -787,13 +795,32 @@ impl<'program> Lowerer<'program> {
                 DeclName::Anonymous => GenericLIRBindingName::Anonymous,
             };
             let origin = match binding.origin() {
-                DeclOrigin::Source(_) => GenericLIRBindingOrigin::Source {
-                    declaration_span: self
+                DeclOrigin::Source(_) => {
+                    let declaration_span = self
                         .program
                         .declarations()
                         .declaration_span_for_binding(key)
-                        .expect("source binding retains its declaration span"),
-                },
+                        .expect("source binding retains its declaration span");
+                    match self
+                        .program
+                        .module(binding.module())
+                        .expect("a source binding retains its logical module")
+                        .provenance()
+                    {
+                        CheckedModuleProvenance::PrimarySource => {
+                            GenericLIRBindingOrigin::PrimarySource { declaration_span }
+                        }
+                        CheckedModuleProvenance::Environment(role) => {
+                            GenericLIRBindingOrigin::Environment {
+                                role,
+                                declaration_span,
+                            }
+                        }
+                        CheckedModuleProvenance::Kernel | CheckedModuleProvenance::Prelude => {
+                            unreachable!("source provenance agrees with its logical module role")
+                        }
+                    }
+                }
                 DeclOrigin::Prelude(_) => GenericLIRBindingOrigin::Prelude {
                     declaration_span: self
                         .program

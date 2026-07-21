@@ -23,7 +23,7 @@ fn unannotated_wildcard_synthesizes_an_int_literal_without_expected_type() {
     let module = parse_module(text);
     let checked = check_module(module.kernel_input(), module.module())
         .expect("a discarded integer literal should synthesize");
-    let [HIRDeclaration::Function(main)] = checked.modules()[0].declarations() else {
+    let [HIRDeclaration::Function(main)] = checked.primary_hir_module().declarations() else {
         panic!("checked HIR should contain the main function");
     };
     let [HIRStatement::Binding(binding), HIRStatement::Return(_)] = main.body().statements() else {

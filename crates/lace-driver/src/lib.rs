@@ -35,9 +35,11 @@ use lace_literate::{
 };
 use lace_markdown::MarkdownParseError;
 use lace_sema::{
-    CheckedProgram, HIRDeclaration, HIRFunction, HIRModule, KernelSyntaxInput, ModuleSyntaxInput,
-    PreludeSyntaxInput, SemanticError, EMBEDDED_KERNEL_SOURCE, EMBEDDED_KERNEL_SOURCE_NAME,
-    EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
+    CheckedProgram, HIRDeclaration, HIRFunction, HIRModule, KernelSyntaxInput,
+    LogicalModuleSyntaxInput, ModuleSyntaxInput, PreludeSyntaxInput, SemanticError,
+    SemanticProgramCheckError, SemanticProgramInput, SemanticProgramInputError,
+    EMBEDDED_KERNEL_SOURCE, EMBEDDED_KERNEL_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE,
+    EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 use lace_source::{BytePosition, SourceID, SourceManager, Span};
 use lace_syntax::{
@@ -48,10 +50,11 @@ use lace_syntax::{
 use lace_target::Target;
 
 pub use environment::{
-    EnvironmentCapability, EnvironmentModule, EnvironmentProfile, EnvironmentProfileTargetError,
+    EnvironmentCapability, EnvironmentProfile, EnvironmentProfileTargetError,
     ExecutableLinkProvider, ExecutableLinkProviderSelection, KernelEnvironmentComponent,
     PreludeEnvironmentComponent, ResolvedEnvironment, RuntimeContract, RuntimeProviderSelection,
 };
+pub use lace_sema::{EnvironmentModuleRole, KnownEnvironmentModule};
 
 /// Typed native request and failure evidence exposed at the compiler boundary.
 pub use lace_link::{
@@ -1032,7 +1035,9 @@ impl CompileFailure {
                 LoadSourceError::ReadFailed { .. } => CompileFailureClass::Environment,
                 LoadSourceError::ParseMarkdown { .. } => CompileFailureClass::Internal,
             },
-            InvalidCompilerComponent { .. } => CompileFailureClass::Internal,
+            InvalidCompilerComponent { .. }
+            | InvalidSemanticProgramInput { .. }
+            | UnsupportedAutomaticEnvironmentImport { .. } => CompileFailureClass::Internal,
             LexSource { source, .. } => match source {
                 LexError::SpanSourceMismatch { .. }
                 | LexError::SpanOutOfBounds { .. }
@@ -1079,9 +1084,10 @@ impl CompileFailure {
             CompileError::LoadSource { .. } => CompileFailureDomain::SourceLoading,
             CompileError::LexSource { .. } => CompileFailureDomain::Lexing,
             CompileError::ParseSource { .. } => CompileFailureDomain::Parsing,
-            CompileError::CheckSource { .. } | CompileError::MissingExecutableEntryPoint => {
-                CompileFailureDomain::SemanticAnalysis
-            }
+            CompileError::CheckSource { .. }
+            | CompileError::InvalidSemanticProgramInput { .. }
+            | CompileError::UnsupportedAutomaticEnvironmentImport { .. }
+            | CompileError::MissingExecutableEntryPoint => CompileFailureDomain::SemanticAnalysis,
             CompileError::LowerGenericLIR { .. } => CompileFailureDomain::GenericLIRLowering,
             CompileError::MonomorphizeLIR { .. } => CompileFailureDomain::Monomorphization,
             CompileError::GenerateLLVMTargetArtifact { .. } => {
@@ -1116,6 +1122,8 @@ impl CompileFailure {
             | CompileError::UnsupportedMultipleInputs { .. }
             | CompileError::ResolveEnvironment { .. }
             | CompileError::MissingEnvironmentCapability { .. }
+            | CompileError::InvalidSemanticProgramInput { .. }
+            | CompileError::UnsupportedAutomaticEnvironmentImport { .. }
             | CompileError::MissingExecutableEntryPoint
             | CompileError::LoadSource { .. }
             | CompileError::GenerateLLVMTargetArtifact { .. }
@@ -1329,6 +1337,12 @@ pub enum CompileError {
         /// The structured source diagnostic explaining the invalid shape.
         diagnostic: Box<Diagnostic>,
     },
+    /// Compiler-selected semantic components violate their structural contract.
+    InvalidSemanticProgramInput { source: SemanticProgramInputError },
+    /// Valid environment policy requests automatic visibility not yet implemented.
+    UnsupportedAutomaticEnvironmentImport {
+        role: lace_sema::EnvironmentModuleRole,
+    },
     /// A loaded code chunk could not be lexed.
     LexSource {
         source_name: String,
@@ -1423,6 +1437,14 @@ impl fmt::Display for CompileError {
                 "failed to prepare compiler component {source_name}: {}",
                 diagnostic.message()
             ),
+            CompileError::InvalidSemanticProgramInput { source } => {
+                write!(formatter, "invalid compiler semantic input: {source}")
+            }
+            CompileError::UnsupportedAutomaticEnvironmentImport { role } => write!(
+                formatter,
+                "automatic import of environment role `{}` is not implemented",
+                role.stable_name(),
+            ),
             CompileError::LexSource {
                 source_name,
                 source,
@@ -1502,6 +1524,8 @@ impl Error for CompileError {
         match self {
             CompileError::LoadSource { source } => Some(source),
             CompileError::ResolveEnvironment { source } => Some(source),
+            CompileError::InvalidSemanticProgramInput { source } => Some(source),
+            CompileError::UnsupportedAutomaticEnvironmentImport { .. } => None,
             CompileError::LexSource { source, .. } => Some(source),
             CompileError::ResolveScraps { source, .. } => Some(source),
             CompileError::ParseSource { source, .. } => Some(source),
@@ -1548,6 +1572,8 @@ impl CompileError {
             | CompileError::MissingExecutableEntryPoint
             | CompileError::LoadSource { .. }
             | CompileError::InvalidCompilerComponent { .. }
+            | CompileError::InvalidSemanticProgramInput { .. }
+            | CompileError::UnsupportedAutomaticEnvironmentImport { .. }
             | CompileError::ResolveScraps { .. }
             | CompileError::ParseSource { .. }
             | CompileError::CheckSource { .. }
@@ -1816,6 +1842,7 @@ fn compile_validated_source_files(
         source_manager,
         &embedded_kernel,
         &embedded_prelude,
+        &resolved_environment,
         &inputs,
         &parsed_module_chunks,
         &parsed_scrap_references,
@@ -2596,6 +2623,7 @@ fn check_parsed_modules(
     source_manager: &SourceManager,
     embedded_kernel: &EmbeddedKernel,
     embedded_prelude: &EmbeddedPrelude,
+    resolved_environment: &ResolvedEnvironment,
     inputs: &[CompileInput],
     parsed_module_chunks: &[ParsedModuleChunk],
     parsed_scrap_references: &ParsedScrapReferenceGroups,
@@ -2640,13 +2668,32 @@ fn check_parsed_modules(
             parsed_scrap_references.struct_bodies[input_index].references(),
             parsed_scrap_references.statements[input_index].references(),
         );
-        let input_program = lace_sema::check_modules_with_prelude_and_scrap_input(
+        let logical_name = source_name(source_manager, input.source_id());
+        let input_program = lace_sema::check_semantic_program(
             KernelSyntaxInput::new(embedded_kernel.module()),
-            PreludeSyntaxInput::new(embedded_prelude.module()),
-            &module_inputs,
-            scrap_input,
+            SemanticProgramInput::new(
+                Some(PreludeSyntaxInput::new(embedded_prelude.module())),
+                &[],
+                LogicalModuleSyntaxInput::new(logical_name, &module_inputs),
+                scrap_input,
+            )
+            .with_known_environment_modules(resolved_environment.known_environment_modules())
+            .with_available_environment_modules(resolved_environment.available_module_roles())
+            .with_automatic_environment_imports(
+                resolved_environment.automatically_imported_module_roles(),
+            ),
         )
-        .map_err(|source| semantic_compile_error(source_manager, input, source))?;
+        .map_err(|source| match source {
+            SemanticProgramCheckError::InvalidInput(source) => {
+                CompileError::InvalidSemanticProgramInput { source }
+            }
+            SemanticProgramCheckError::UnsupportedAutomaticImport { role } => {
+                CompileError::UnsupportedAutomaticEnvironmentImport { role }
+            }
+            SemanticProgramCheckError::Semantic(source) => {
+                semantic_compile_error(source_manager, input, source)
+            }
+        })?;
 
         checked_programs.push(input_program);
         code_block_start = code_block_end;
@@ -2795,15 +2842,11 @@ fn validate_executable_entry_point(
     }
 
     let has_entry_point = checked_programs.iter().any(|program| {
-        program
-            .modules()
-            .iter()
-            .flat_map(direct_hir_functions)
-            .any(|function| {
-                function.name() == "main"
-                    && function.parameters().is_empty()
-                    && function.return_type() == program.types().int32()
-            })
+        direct_hir_functions(program.primary_hir_module()).any(|function| {
+            function.name() == "main"
+                && function.parameters().is_empty()
+                && function.return_type() == program.types().int32()
+        })
     });
 
     if has_entry_point {
@@ -3241,6 +3284,46 @@ mod tests {
     }
 
     #[test]
+    fn invalid_semantic_component_inventory_is_an_internal_semantic_failure() {
+        let failure = CompileFailure::new(
+            Target::Host,
+            EnvironmentProfile::MinimalHostTest,
+            SourceManager::new(),
+            Vec::new(),
+            CompileError::InvalidSemanticProgramInput {
+                source: SemanticProgramInputError::DuplicateAvailableRole {
+                    role: EnvironmentModuleRole::C,
+                },
+            },
+        );
+
+        assert_eq!(failure.class(), CompileFailureClass::Internal);
+        assert_eq!(failure.domain(), CompileFailureDomain::SemanticAnalysis);
+        assert!(failure.diagnostics().is_empty());
+    }
+
+    #[test]
+    fn unsupported_automatic_import_is_an_internal_semantic_failure() {
+        let failure = CompileFailure::new(
+            Target::Host,
+            EnvironmentProfile::MinimalHostTest,
+            SourceManager::new(),
+            Vec::new(),
+            CompileError::UnsupportedAutomaticEnvironmentImport {
+                role: EnvironmentModuleRole::POSIX,
+            },
+        );
+
+        assert_eq!(failure.class(), CompileFailureClass::Internal);
+        assert_eq!(failure.domain(), CompileFailureDomain::SemanticAnalysis);
+        assert!(failure.diagnostics().is_empty());
+        assert_eq!(
+            failure.error().to_string(),
+            "automatic import of environment role `posix` is not implemented",
+        );
+    }
+
+    #[test]
     fn loads_plain_lace_file_as_one_compile_input() {
         let path = temporary_path("lace");
         fs::write(&path, "return 0\n").unwrap();
@@ -3345,8 +3428,14 @@ mod tests {
         assert_eq!(compiled.parsed_struct_body_scrap_references().len(), 2);
         assert_eq!(compiled.parsed_statement_scrap_references().len(), 2);
         assert_eq!(compiled.checked_programs().len(), 2);
-        assert_eq!(compiled.checked_programs()[0].modules().len(), 1);
-        assert_eq!(compiled.checked_programs()[1].modules().len(), 1);
+        assert_eq!(
+            compiled.checked_programs()[0].primary_hir_module().module(),
+            compiled.checked_programs()[0].primary_module().id(),
+        );
+        assert_eq!(
+            compiled.checked_programs()[1].primary_hir_module().module(),
+            compiled.checked_programs()[1].primary_module().id(),
+        );
         assert_eq!(
             lexed_token_texts(&compiled.lexed_code_blocks()[0]),
             vec!["func", "first", "(", ")", "->", "Int32", "{", "return", "0", "}"]
@@ -3425,14 +3514,14 @@ mod tests {
             .references()
             .is_empty());
         assert_eq!(
-            direct_hir_functions(&compiled.checked_programs()[0].modules()[0])
+            direct_hir_functions(compiled.checked_programs()[0].primary_hir_module())
                 .next()
                 .unwrap()
                 .name(),
             "first"
         );
         assert_eq!(
-            direct_hir_functions(&compiled.checked_programs()[1].modules()[0])
+            direct_hir_functions(compiled.checked_programs()[1].primary_hir_module())
                 .next()
                 .unwrap()
                 .name(),
@@ -3529,7 +3618,10 @@ mod tests {
         assert_eq!(compiled.parsed_declaration_scrap_references().len(), 1);
         assert_eq!(compiled.parsed_statement_scrap_references().len(), 1);
         assert_eq!(compiled.checked_programs().len(), 1);
-        assert_eq!(compiled.checked_programs()[0].modules().len(), 1);
+        assert_eq!(
+            compiled.checked_programs()[0].primary_hir_module().module(),
+            compiled.checked_programs()[0].primary_module().id(),
+        );
         assert_eq!(
             parsed_function_name(compiled.parsed_module_chunks()[0].module()),
             "main"
@@ -3819,8 +3911,14 @@ mod tests {
         assert_eq!(compiled.inputs().len(), 2);
         assert_eq!(compiled.parsed_module_chunks().len(), 2);
         assert_eq!(compiled.checked_programs().len(), 2);
-        assert_eq!(compiled.checked_programs()[0].modules().len(), 1);
-        assert_eq!(compiled.checked_programs()[1].modules().len(), 1);
+        assert_eq!(
+            compiled.checked_programs()[0].primary_hir_module().module(),
+            compiled.checked_programs()[0].primary_module().id(),
+        );
+        assert_eq!(
+            compiled.checked_programs()[1].primary_hir_module().module(),
+            compiled.checked_programs()[1].primary_module().id(),
+        );
         assert_eq!(
             compiled.hir_dump(),
             "module\n  function first -> Int32\n    block\n      return\n        integer 0 : Int32\n\
@@ -4570,9 +4668,12 @@ mod tests {
             .references()
             .is_empty());
         assert_eq!(compiled.checked_programs().len(), 1);
-        assert_eq!(compiled.checked_programs()[0].modules().len(), 1);
         assert_eq!(
-            direct_hir_functions(&compiled.checked_programs()[0].modules()[0])
+            compiled.checked_programs()[0].primary_hir_module().module(),
+            compiled.checked_programs()[0].primary_module().id(),
+        );
+        assert_eq!(
+            direct_hir_functions(compiled.checked_programs()[0].primary_hir_module())
                 .next()
                 .unwrap()
                 .name(),
@@ -4611,7 +4712,14 @@ mod tests {
             .references()
             .is_empty());
         assert_eq!(compiled.checked_programs().len(), 1);
-        assert!(compiled.checked_programs()[0].modules().is_empty());
+        assert!(compiled.checked_programs()[0]
+            .primary_hir_module()
+            .declarations()
+            .is_empty());
+        assert!(compiled.checked_programs()[0]
+            .primary_module()
+            .source_chunks()
+            .is_empty());
     }
 
     #[test]
@@ -5072,11 +5180,7 @@ mod tests {
 
         fs::remove_file(&path).unwrap();
 
-        assert_eq!(compiled.checked_programs()[0].modules().len(), 2);
-        let functions = compiled.checked_programs()[0]
-            .modules()
-            .iter()
-            .flat_map(direct_hir_functions)
+        let functions = direct_hir_functions(compiled.checked_programs()[0].primary_hir_module())
             .collect::<Vec<_>>();
         assert_eq!(functions.len(), 2);
         assert_eq!(functions[0].name(), "choose");
@@ -5334,9 +5438,8 @@ mod tests {
             "helper"
         );
         assert_eq!(compiled.checked_programs().len(), 1);
-        assert_eq!(compiled.checked_programs()[0].modules().len(), 1);
         assert_eq!(
-            direct_hir_functions(&compiled.checked_programs()[0].modules()[0])
+            direct_hir_functions(compiled.checked_programs()[0].primary_hir_module())
                 .next()
                 .unwrap()
                 .name(),
@@ -5542,7 +5645,7 @@ mod tests {
         let [checked_program] = compiled.checked_programs() else {
             panic!("the Markdown input should produce one checked semantic program");
         };
-        let mut functions = direct_hir_functions(&checked_program.modules()[0]);
+        let mut functions = direct_hir_functions(checked_program.primary_hir_module());
         let choose = functions
             .next()
             .expect("the checked module should retain choose");
@@ -5866,16 +5969,15 @@ mod tests {
 
         assert!(return_statement.expression().is_some());
         assert_eq!(compiled.checked_programs().len(), 1);
-        assert_eq!(compiled.checked_programs()[0].modules().len(), 1);
         assert_eq!(
-            direct_hir_functions(&compiled.checked_programs()[0].modules()[0])
+            direct_hir_functions(compiled.checked_programs()[0].primary_hir_module())
                 .next()
                 .unwrap()
                 .name(),
             "main"
         );
 
-        let function = direct_hir_functions(&compiled.checked_programs()[0].modules()[0])
+        let function = direct_hir_functions(compiled.checked_programs()[0].primary_hir_module())
             .next()
             .unwrap();
         let HIRStatement::ScrapReference(reference) = &function.body().statements()[0] else {

@@ -800,9 +800,9 @@ impl<'program> Planner<'program> {
         Ok(plan)
     }
 
-    /// Root collection follows source presentation but excludes generic
-    /// wrappers and non-source declarations.  Prelude helpers become reachable
-    /// only through already selected calls.
+    /// Root collection follows primary presentation and excludes generic
+    /// wrappers plus every dependency declaration. Prelude and environment
+    /// helpers become reachable only through calls already selected in HIR.
     fn reserve_roots(&mut self) {
         for module in self.program.modules() {
             for binding_id in module.bindings() {
@@ -812,7 +812,7 @@ impl<'program> Planner<'program> {
                     .expect("module binding belongs to its generic LIR program");
                 if !matches!(
                     binding.origin(),
-                    crate::GenericLIRBindingOrigin::Source { .. }
+                    crate::GenericLIRBindingOrigin::PrimarySource { .. }
                 ) {
                     continue;
                 }

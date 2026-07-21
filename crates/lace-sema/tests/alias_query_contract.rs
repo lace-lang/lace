@@ -92,7 +92,8 @@ fn forward_alias_chains_canonicalize_function_signatures() {
     );
     assert_eq!(signature.return_type(), checked.types().int32());
 
-    let Some(HIRDeclaration::Function(function)) = checked.modules()[0].declarations().first()
+    let Some(HIRDeclaration::Function(function)) =
+        checked.primary_hir_module().declarations().first()
     else {
         panic!("the checked alias user should remain an ordinary function");
     };

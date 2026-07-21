@@ -35,9 +35,10 @@ use lace_syntax::{
 };
 
 use crate::kernel::{CheckedKernelIntrinsicClaim, ValidatedKernelTypeClaim};
+use crate::modules::SemanticModuleLayout;
 use crate::{
     CheckedKernelIntrinsicSignature, CheckedTypeTerm, CompileTimeNormalForm, ConformanceEvidence,
-    DeclBindingID, DeclContentID, KernelIntrinsic, KernelPrimitiveTypeRole, ScopeID,
+    DeclBindingID, DeclContentID, KernelIntrinsic, KernelPrimitiveTypeRole, ModuleID, ScopeID,
     SemanticProgramID, StructID, SubstitutionEnvironmentID, SyntaxID, TypeStore,
 };
 
@@ -127,7 +128,7 @@ impl IndexedSyntax {
 /// even when it is nested inside an interface or implementation body.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DeclarationSyntaxDomain {
-    /// Syntax supplied by a checked user module.
+    /// Syntax supplied by a checked environment or primary-source module.
     Source,
     /// Syntax supplied by the embedded language prelude.
     Prelude,
@@ -280,7 +281,7 @@ impl SynthesizedDeclOrigin {
 /// Describes how a declaration entered the semantic program.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeclOrigin {
-    /// The declaration was introduced by user source syntax.
+    /// Ordinary environment or primary-source syntax introduced the declaration.
     Source(SyntaxID),
     /// The declaration was introduced by Lace prelude syntax.
     Prelude(SyntaxID),
@@ -294,6 +295,7 @@ pub enum DeclOrigin {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeclBinding {
     origin: DeclOrigin,
+    module: ModuleID,
     name: DeclName,
     containing_scope: ScopeID,
     outermost_content: DeclContentID,
@@ -303,6 +305,15 @@ impl DeclBinding {
     /// Returns where this declaration came from.
     pub fn origin(&self) -> DeclOrigin {
         self.origin
+    }
+
+    /// Returns the logical module that owns this declaration.
+    ///
+    /// Syntax origin and module provenance are deliberately independent: one
+    /// literate syntax occurrence can be expanded into distinct module-owned
+    /// declarations, and synthesized children inherit their lexical owner.
+    pub fn module(&self) -> ModuleID {
+        self.module
     }
 
     /// Returns the declaration's explicit named or anonymous state.
@@ -1361,7 +1372,9 @@ pub enum NameLookup {
 /// One lexical scope and its same-name declaration buckets.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Scope {
+    owning_module: ModuleID,
     parent: Option<ScopeID>,
+    kernel_intrinsics_visible: bool,
     names: HashMap<String, Vec<DeclBindingID>>,
 }
 
@@ -1369,6 +1382,24 @@ impl Scope {
     /// Returns the lexically enclosing scope, if any.
     pub fn parent(&self) -> Option<ScopeID> {
         self.parent
+    }
+
+    /// Returns the logical module that owns declarations introduced here.
+    ///
+    /// Descendant telescope and body scopes retain the owner of their module
+    /// root. The owner therefore remains exact without recovering provenance
+    /// from a declaration's source span.
+    pub fn owning_module(&self) -> ModuleID {
+        self.owning_module
+    }
+
+    /// Reports whether compiler-kernel intrinsics participate in lookup here.
+    ///
+    /// This explicit visibility bit is inherited by lexical descendants. It is
+    /// true in trusted kernel and prelude source and false at every ordinary
+    /// environment or primary module root.
+    pub fn kernel_intrinsics_are_visible(&self) -> bool {
+        self.kernel_intrinsics_visible
     }
 }
 
@@ -1387,6 +1418,7 @@ pub struct DeclarationIndex {
     kernel_scope: ScopeID,
     prelude_scope: ScopeID,
     module_scope: ScopeID,
+    module_scopes: HashMap<ModuleID, ScopeID>,
     empty_substitutions: SubstitutionEnvironmentID,
 }
 
@@ -1396,7 +1428,17 @@ impl DeclarationIndex {
     /// Kernel declarations are intentionally absent. The bootstrap caller
     /// authenticates trusted syntax, binds primitive roles, checks every source
     /// callable signature, and only then binds the complete intrinsic registry.
+    #[cfg(test)]
     pub(crate) fn new(program: SemanticProgramID) -> Self {
+        let layout = SemanticModuleLayout::new(program, false, []);
+        Self::new_with_module_layout(program, &layout)
+    }
+
+    /// Allocates module-owned root scopes for one complete semantic input.
+    pub(crate) fn new_with_module_layout(
+        program: SemanticProgramID,
+        layout: &SemanticModuleLayout,
+    ) -> Self {
         let empty_substitutions = SubstitutionEnvironmentID::new(program, 0);
         let mut substitution_environment_ids = HashMap::new();
         let previous = substitution_environment_ids
@@ -1416,12 +1458,21 @@ impl DeclarationIndex {
             kernel_scope: ScopeID::new(program, 0),
             prelude_scope: ScopeID::new(program, 0),
             module_scope: ScopeID::new(program, 0),
+            module_scopes: HashMap::new(),
             empty_substitutions,
         };
 
-        let kernel_scope = index.allocate_scope(None);
-        let prelude_scope = index.allocate_scope(Some(kernel_scope));
-        let module_scope = index.allocate_scope(Some(prelude_scope));
+        let kernel_scope = index.allocate_module_root_scope(layout.kernel, None, true);
+        let prelude_scope = if let Some(prelude) = layout.prelude {
+            index.allocate_module_root_scope(prelude, Some(kernel_scope), true)
+        } else {
+            index.allocate_scope_with_owner(layout.kernel, Some(kernel_scope), true)
+        };
+        for (_, module) in &layout.environment {
+            index.allocate_module_root_scope(*module, Some(prelude_scope), false);
+        }
+        let module_scope =
+            index.allocate_module_root_scope(layout.primary, Some(prelude_scope), false);
         index.kernel_scope = kernel_scope;
         index.prelude_scope = prelude_scope;
         index.module_scope = module_scope;
@@ -1447,6 +1498,14 @@ impl DeclarationIndex {
     /// Returns the unordered declaration scope shared by this program's chunks.
     pub fn module_scope(&self) -> ScopeID {
         self.module_scope
+    }
+
+    /// Returns the root declaration scope of one known logical module.
+    pub fn module_scope_for(&self, module: ModuleID) -> Option<ScopeID> {
+        module
+            .belongs_to(self.program)
+            .then(|| self.module_scopes.get(&module).copied())
+            .flatten()
     }
 
     /// Iterates named bindings declared directly in one scope in index order.
@@ -1826,8 +1885,8 @@ impl DeclarationIndex {
     /// therefore controls visibility, not overload ranking.  All declarations
     /// in the selected visible bucket remain explicit candidates. Compiler
     /// kernel intrinsics are visible only to kernel and embedded-prelude
-    /// scopes; crossing the user-module boundary hides them without hiding the
-    /// kernel's ordinary language declarations.
+    /// scopes; entering an ordinary environment or primary module hides them
+    /// without hiding the kernel's ordinary language declarations.
     pub fn lookup(&self, starting_scope: ScopeID, name: &str) -> NameLookup {
         let kernel_intrinsics_are_visible = self.kernel_intrinsics_are_visible_from(starting_scope);
         let mut scope_id = Some(starting_scope);
@@ -1865,29 +1924,15 @@ impl DeclarationIndex {
         NameLookup::NotFound
     }
 
-    /// Reports whether lexical lookup begins inside the trusted source domain.
+    /// Reports whether lexical lookup begins where kernel intrinsics are visible.
     ///
-    /// Prelude declaration bodies descend from `prelude_scope`, while user
-    /// declaration bodies descend from `module_scope`. The scopes share normal
-    /// lexical inheritance, so this boundary is deliberately about declaration
-    /// identity rather than an identifier prefix such as `__`.
+    /// Kernel and prelude descendants inherit visibility; every ordinary
+    /// environment or primary module root explicitly turns it off. The scopes
+    /// otherwise share normal lexical inheritance, so this boundary is about
+    /// authenticated declaration identity rather than a prefix such as `__`.
     fn kernel_intrinsics_are_visible_from(&self, starting_scope: ScopeID) -> bool {
-        let mut scope_id = Some(starting_scope);
-
-        while let Some(current_scope_id) = scope_id {
-            if current_scope_id == self.module_scope {
-                return false;
-            }
-            if current_scope_id == self.prelude_scope || current_scope_id == self.kernel_scope {
-                return true;
-            }
-            let Some(scope) = self.scope(current_scope_id) else {
-                return false;
-            };
-            scope_id = scope.parent;
-        }
-
-        false
+        self.scope(starting_scope)
+            .is_some_and(Scope::kernel_intrinsics_are_visible)
     }
 
     fn binding_is_kernel_intrinsic(&self, binding: DeclBindingID) -> bool {
@@ -1904,7 +1949,7 @@ impl DeclarationIndex {
     ///
     /// This is raw declaration-scope inspection, not ordinary source name
     /// resolution: it deliberately does not apply the inherited visibility
-    /// policy that hides kernel intrinsics after crossing into user modules.
+    /// policy that hides kernel intrinsics inside ordinary source modules.
     ///
     /// Implementation requirement matching uses this operation to distinguish
     /// declarations supplied by the implementation body from declarations
@@ -2021,6 +2066,10 @@ impl DeclarationIndex {
         checked_type: CheckedTypeTerm,
         syntax: &StructDeclarationSyntax,
     ) -> IndexedStructDeclaration {
+        let module = self
+            .scope(site.declaration_scope())
+            .expect("a struct syntax site retains its declaration scope")
+            .owning_module();
         let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
         self.syntaxes.push(IndexedSyntax {
             origin: SourceSyntaxOrigin {
@@ -2034,6 +2083,7 @@ impl DeclarationIndex {
         let content_id = DeclContentID::new(self.program, self.contents.len());
         self.bindings.push(DeclBinding {
             origin: site.origin(syntax_id),
+            module,
             name: DeclName::named(syntax.name().text(), Some(syntax.name().span())),
             containing_scope: site.declaration_scope(),
             outermost_content: content_id,
@@ -2111,7 +2161,7 @@ impl DeclarationIndex {
 
     /// Indexes a function from an explicit syntax domain and containing scope.
     ///
-    /// The embedded prelude and user modules deliberately share the complete
+    /// The embedded prelude and ordinary source modules share the complete
     /// declaration-graph construction. Selecting a domain here changes only
     /// the provenance assigned to written syntax; compiler-synthesized binders
     /// retain their own explicit origins.
@@ -2139,6 +2189,10 @@ impl DeclarationIndex {
     ) -> IndexedFunctionDeclaration {
         let code_block_index = site.code_block_index();
         let declaration_scope = site.declaration_scope();
+        let module = self
+            .scope(declaration_scope)
+            .expect("a function syntax site retains its declaration scope")
+            .owning_module();
         let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
         self.syntaxes.push(IndexedSyntax {
             origin: SourceSyntaxOrigin {
@@ -2238,6 +2292,7 @@ impl DeclarationIndex {
             });
             indexed_generic_parameter_bindings.push(DeclBinding {
                 origin: parameter_origin,
+                module,
                 name: DeclName::named(parameter.name().text(), Some(parameter.name().span())),
                 containing_scope: visible_scope,
                 outermost_content: parameter_content_id,
@@ -2273,6 +2328,7 @@ impl DeclarationIndex {
                     SynthesizedDeclRole::ArgumentPositionSomeTypeParameter { parameter_ordinal },
                     Some(anchor),
                 )),
+                module,
                 name: DeclName::Anonymous,
                 containing_scope: visible_scope,
                 outermost_content: parameter_content_id,
@@ -2315,6 +2371,7 @@ impl DeclarationIndex {
             });
             indexed_runtime_parameter_bindings.push(DeclBinding {
                 origin: parameter_origin,
+                module,
                 name: DeclName::named(
                     parameter.internal_name().text(),
                     Some(parameter.internal_name().span()),
@@ -2337,6 +2394,7 @@ impl DeclarationIndex {
 
         self.bindings.push(DeclBinding {
             origin,
+            module,
             name: DeclName::named(function.name().text(), Some(function.name().span())),
             containing_scope: declaration_scope,
             outermost_content: exposed_content,
@@ -2457,6 +2515,10 @@ impl DeclarationIndex {
 
         let code_block_index = site.code_block_index();
         let declaration_scope = site.declaration_scope();
+        let module = self
+            .scope(declaration_scope)
+            .expect("an interface syntax site retains its declaration scope")
+            .owning_module();
         let interface_syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
         self.syntaxes.push(IndexedSyntax {
             origin: SourceSyntaxOrigin {
@@ -2513,6 +2575,7 @@ impl DeclarationIndex {
             });
             indexed_written_parameter_bindings.push(DeclBinding {
                 origin: site.origin(parameter_syntax_id),
+                module,
                 name: DeclName::named(parameter.name().text(), Some(parameter.name().span())),
                 containing_scope: visible_scope,
                 outermost_content: parameter_content_id,
@@ -2538,6 +2601,7 @@ impl DeclarationIndex {
 
         self.bindings.push(DeclBinding {
             origin: site.origin(interface_syntax_id),
+            module,
             name: DeclName::named(interface.name().text(), Some(interface.name().span())),
             containing_scope: declaration_scope,
             outermost_content: generic_content_id,
@@ -2548,6 +2612,7 @@ impl DeclarationIndex {
                 SynthesizedDeclRole::InterfaceThisParameter,
                 Some(interface.name().span()),
             )),
+            module,
             name: DeclName::named("This", None),
             containing_scope: this_visible_scope,
             outermost_content: this_parameter_content_id,
@@ -2683,6 +2748,10 @@ impl DeclarationIndex {
         requirement: &FunctionRequirementSyntax,
     ) -> IndexedFunctionRequirementDeclaration {
         let code_block_index = site.code_block_index();
+        let module = self
+            .scope(declaration_scope)
+            .expect("a requirement syntax site retains its declaration scope")
+            .owning_module();
         let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
         self.syntaxes.push(IndexedSyntax {
             origin: SourceSyntaxOrigin {
@@ -2747,6 +2816,7 @@ impl DeclarationIndex {
             });
             indexed_generic_parameter_bindings.push(DeclBinding {
                 origin: site.origin(parameter_syntax_id),
+                module,
                 name: DeclName::named(parameter.name().text(), Some(parameter.name().span())),
                 containing_scope: visible_scope,
                 outermost_content: generic_parameter_contents[ordinal],
@@ -2781,6 +2851,7 @@ impl DeclarationIndex {
             });
             indexed_requirement_parameter_bindings.push(DeclBinding {
                 origin: site.origin(parameter_syntax_id),
+                module,
                 name: DeclName::named(
                     parameter.internal_name().text(),
                     Some(parameter.internal_name().span()),
@@ -2803,6 +2874,7 @@ impl DeclarationIndex {
         let exposed_content = generic_content_id.unwrap_or(requirement_content_id);
         self.bindings.push(DeclBinding {
             origin: site.origin(syntax_id),
+            module,
             name: DeclName::named(signature.name().text(), Some(signature.name().span())),
             containing_scope: declaration_scope,
             outermost_content: exposed_content,
@@ -2914,6 +2986,10 @@ impl DeclarationIndex {
     ) -> IndexedImplementationDeclaration {
         let code_block_index = site.code_block_index();
         let declaration_scope = site.declaration_scope();
+        let module = self
+            .scope(declaration_scope)
+            .expect("an implementation syntax site retains its declaration scope")
+            .owning_module();
         let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
         self.syntaxes.push(IndexedSyntax {
             origin: SourceSyntaxOrigin {
@@ -2964,6 +3040,7 @@ impl DeclarationIndex {
             });
             indexed_generic_parameter_bindings.push(DeclBinding {
                 origin: site.origin(parameter_syntax_id),
+                module,
                 name: DeclName::named(parameter.name().text(), Some(parameter.name().span())),
                 containing_scope: visible_scope,
                 outermost_content: generic_parameter_contents[ordinal],
@@ -2992,6 +3069,7 @@ impl DeclarationIndex {
 
         self.bindings.push(DeclBinding {
             origin: site.origin(syntax_id),
+            module,
             name: DeclName::Anonymous,
             containing_scope: declaration_scope,
             outermost_content: exposed_content,
@@ -3151,6 +3229,10 @@ impl DeclarationIndex {
     ) -> (SyntaxID, DeclBindingID, DeclContentID) {
         let code_block_index = site.code_block_index();
         let declaration_scope = site.declaration_scope();
+        let module = self
+            .scope(declaration_scope)
+            .expect("an alias syntax site retains its declaration scope")
+            .owning_module();
         let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
         self.syntaxes.push(IndexedSyntax {
             origin: SourceSyntaxOrigin {
@@ -3166,6 +3248,7 @@ impl DeclarationIndex {
 
         self.bindings.push(DeclBinding {
             origin,
+            module,
             name: DeclName::named(alias.name().text(), Some(alias.name().span())),
             containing_scope: declaration_scope,
             outermost_content: content_id,
@@ -3190,9 +3273,44 @@ impl DeclarationIndex {
     }
 
     fn allocate_scope(&mut self, parent: Option<ScopeID>) -> ScopeID {
+        let parent_scope = parent
+            .and_then(|scope| self.scope(scope))
+            .expect("ordinary lexical scopes require a known parent");
+        self.allocate_scope_with_owner(
+            parent_scope.owning_module,
+            parent,
+            parent_scope.kernel_intrinsics_visible,
+        )
+    }
+
+    fn allocate_module_root_scope(
+        &mut self,
+        owning_module: ModuleID,
+        parent: Option<ScopeID>,
+        kernel_intrinsics_visible: bool,
+    ) -> ScopeID {
+        assert!(
+            owning_module.belongs_to(self.program),
+            "a module root scope requires a same-program owner",
+        );
+        let scope =
+            self.allocate_scope_with_owner(owning_module, parent, kernel_intrinsics_visible);
+        let previous = self.module_scopes.insert(owning_module, scope);
+        assert!(previous.is_none(), "one module owns exactly one root scope");
+        scope
+    }
+
+    fn allocate_scope_with_owner(
+        &mut self,
+        owning_module: ModuleID,
+        parent: Option<ScopeID>,
+        kernel_intrinsics_visible: bool,
+    ) -> ScopeID {
         let id = ScopeID::new(self.program, self.scopes.len());
         self.scopes.push(Scope {
+            owning_module,
             parent,
+            kernel_intrinsics_visible,
             names: HashMap::new(),
         });
         id
@@ -3233,6 +3351,10 @@ impl DeclarationIndex {
 
         self.bindings.push(DeclBinding {
             origin: DeclOrigin::Kernel(syntax_id),
+            module: self
+                .scope(self.kernel_scope)
+                .expect("the kernel binding scope resolves")
+                .owning_module(),
             name: DeclName::named(
                 type_declaration.name().text(),
                 Some(type_declaration.name().span()),
@@ -3289,6 +3411,10 @@ impl DeclarationIndex {
 
         self.bindings.push(DeclBinding {
             origin: DeclOrigin::Kernel(syntax_id),
+            module: self
+                .scope(self.kernel_scope)
+                .expect("the kernel binding scope resolves")
+                .owning_module(),
             name: DeclName::named(
                 function_declaration.signature().name().text(),
                 Some(function_declaration.signature().name().span()),
@@ -3328,6 +3454,7 @@ impl DeclarationIndex {
         let parent_binding = self
             .binding(parent)
             .expect("a synthesized declaration requires a same-program parent");
+        let module = parent_binding.module();
         let (ordinal, annotation_scope) = {
             let generic = self
                 .content(generic_content)
@@ -3354,6 +3481,7 @@ impl DeclarationIndex {
         let content_id = DeclContentID::new(self.program, self.contents.len());
         self.bindings.push(DeclBinding {
             origin: DeclOrigin::Synthesized(SynthesizedDeclOrigin::new(parent, role, anchor)),
+            module,
             name: DeclName::named(name, None),
             containing_scope: visible_scope,
             outermost_content: content_id,

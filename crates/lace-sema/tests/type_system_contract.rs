@@ -172,7 +172,8 @@ fn type_values_embed_through_semantic_categories_without_changing_identity() {
 }
 
 fn first_ordinary_function(program: &CheckedProgram) -> &HIRFunction {
-    let Some(HIRDeclaration::Function(function)) = program.modules()[0].declarations().first()
+    let Some(HIRDeclaration::Function(function)) =
+        program.primary_hir_module().declarations().first()
     else {
         panic!("expected an ordinary function declaration");
     };

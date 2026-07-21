@@ -79,7 +79,7 @@ fn source_generic_function_has_one_binding_with_generic_outer_and_function_inner
             .unwrap()
     );
 
-    let [HIRDeclaration::Generic(hir_generic)] = checked.modules()[0].declarations() else {
+    let [HIRDeclaration::Generic(hir_generic)] = checked.primary_hir_module().declarations() else {
         panic!("checked HIR should preserve the outer generic declaration");
     };
     assert_eq!(hir_generic.declaration(), generic_declaration);
@@ -147,7 +147,7 @@ fn mixed_type_and_value_parameters_survive_in_hir_and_value_binders_are_expressi
         .expect("the mixed generic body should check once");
     let declaration = unique_declaration_named(&checked, "select");
     let signature = generic_signature(&checked, declaration);
-    let [HIRDeclaration::Generic(generic)] = checked.modules()[0].declarations() else {
+    let [HIRDeclaration::Generic(generic)] = checked.primary_hir_module().declarations() else {
         panic!("select should remain an explicit generic HIR declaration");
     };
     let [type_parameter, integer_parameter, dependent_value] = generic.parameters() else {
@@ -201,7 +201,7 @@ fn a_type_valued_generic_parameter_is_also_an_ordinary_body_expression() {
     let module = parse_module("func selected_type<T>() -> Type { return T }\n");
     let checked = check_module(module.kernel_input(), module.module())
         .expect("T is a compile-time value of type Type");
-    let [HIRDeclaration::Generic(generic)] = checked.modules()[0].declarations() else {
+    let [HIRDeclaration::Generic(generic)] = checked.primary_hir_module().declarations() else {
         panic!("selected_type should remain generic HIR");
     };
     let [type_parameter] = generic.parameters() else {
@@ -275,7 +275,7 @@ fn an_ordinary_runtime_parameter_shadows_a_module_function_in_body_lookup() {
     let checked = check_module(module.kernel_input(), module.module())
         .expect("the body-local parameter should resolve");
     let [HIRDeclaration::Function(_), HIRDeclaration::Function(choose)] =
-        checked.modules()[0].declarations()
+        checked.primary_hir_module().declarations()
     else {
         panic!("ordinary declarations should remain in source order");
     };
@@ -309,7 +309,7 @@ fn hir_module_preserves_mixed_declaration_kinds_in_source_order() {
     let checked = check_module(module.kernel_input(), module.module())
         .expect("all three declarations should check");
     let [HIRDeclaration::Function(before), HIRDeclaration::Generic(identity), HIRDeclaration::Function(after)] =
-        checked.modules()[0].declarations()
+        checked.primary_hir_module().declarations()
     else {
         panic!("HIR should preserve the heterogeneous source declaration sequence");
     };
@@ -341,7 +341,7 @@ fn scrap_defined_generic_body_uses_the_enclosing_parameter_environment() {
         &parsed.statement_scraps,
     )
     .expect("the scrap definition should inherit identity's body environment");
-    let [HIRDeclaration::Generic(generic)] = checked.modules()[0].declarations() else {
+    let [HIRDeclaration::Generic(generic)] = checked.primary_hir_module().declarations() else {
         panic!("identity should remain an explicit generic declaration");
     };
     let HIRDeclaration::Function(function) = generic.inner_declaration() else {

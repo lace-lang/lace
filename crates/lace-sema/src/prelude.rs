@@ -16,7 +16,7 @@ use lace_source::Span;
 use lace_syntax::ModuleSyntax;
 
 use crate::{
-    DeclContentKind, DeclOrigin, DeclRef, HIRModule, NameLookup, ProtocolConstructorID, ScopeID,
+    DeclContentKind, DeclOrigin, DeclRef, ModuleID, NameLookup, ProtocolConstructorID, ScopeID,
     SemanticChecker, SynthesizedDeclRole,
 };
 
@@ -57,25 +57,26 @@ impl<'syntax> PreludeSyntaxInput<'syntax> {
 /// Successfully checked prelude knowledge published as one atomic unit.
 ///
 /// Kernel-only semantic test seams have no value of this type. The strict
-/// production entry point either constructs the complete HIR-and-role pair or
-/// rejects the program, so later conversion code cannot observe a partially
-/// validated standard library.
+/// production entry point either constructs the complete module identity and
+/// compiler-role registry or rejects the program. Prelude HIR and provenance
+/// live in the checked module inventory under this exact identity, so later
+/// conversion code cannot observe a partially validated standard library.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CheckedPrelude {
     declaration_scope: ScopeID,
-    module: HIRModule,
+    module_id: ModuleID,
     roles: CompilerPreludeRoles,
 }
 
 impl CheckedPrelude {
     pub(crate) fn new(
         declaration_scope: ScopeID,
-        module: HIRModule,
+        module_id: ModuleID,
         roles: CompilerPreludeRoles,
     ) -> Self {
         Self {
             declaration_scope,
-            module,
+            module_id,
             roles,
         }
     }
@@ -85,9 +86,9 @@ impl CheckedPrelude {
         self.declaration_scope
     }
 
-    /// Returns prelude function HIR, kept separate from user output modules.
-    pub fn module(&self) -> &HIRModule {
-        &self.module
+    /// Returns the exact identity of the prelude's checked module record.
+    pub fn module_id(&self) -> ModuleID {
+        self.module_id
     }
 
     /// Returns the validated semantic identities recognized by the compiler.

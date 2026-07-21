@@ -34,9 +34,17 @@ fn checked_prelude_publishes_the_validated_conversion_role_and_provenance() {
     let role = prelude.roles().implicit_conversion();
     let protocol = protocol_signature(&checked, role.constructor());
 
-    assert_eq!(prelude.module().span().source_id(), fixture.prelude_source);
     assert_eq!(
-        checked.modules().len(),
+        checked
+            .prelude_module()
+            .expect("the prelude module record should be present")
+            .source_chunks()[0]
+            .span()
+            .source_id(),
+        fixture.prelude_source,
+    );
+    assert_eq!(
+        usize::from(!checked.primary_hir_module().declarations().is_empty()),
         1,
         "user HIR remains a separate module"
     );
@@ -159,7 +167,7 @@ fn checked_prelude_publishes_exact_standard_int32_operator_roles() {
         .roles()
         .standard_int32_operators();
     let metadata = checked.operator_metadata();
-    let closure = metadata.program_closure();
+    let closure = metadata.primary_module_closure();
 
     for (name, identity, associativity) in [
         (
@@ -505,11 +513,16 @@ fn standard_precedence_identity_cannot_be_supplied_by_user_source() {
                     associativity: left\n\
                 }\n";
 
-    assert_invalid_role(
-        &malformed,
-        user,
-        "AdditionPrecedence",
-        "standard precedence group must originate in embedded prelude source",
+    let fixture = Fixture::new(&malformed, user);
+    let error = fixture
+        .check()
+        .expect_err("user metadata must not satisfy a prelude-owned reference");
+    assert!(
+        error.diagnostics().iter().all(|diagnostic| {
+            diagnostic.message() == "unknown precedence group `AdditionPrecedence`"
+                && diagnostic.primary().span().source_id() == fixture.prelude_source
+        }),
+        "prelude metadata resolves only through the prelude's base closure",
     );
 }
 
@@ -641,7 +654,8 @@ fn user_function_named<'program>(
     checked: &'program CheckedProgram,
     name: &str,
 ) -> &'program HIRFunction {
-    checked.modules()[0]
+    checked
+        .primary_hir_module()
         .declarations()
         .iter()
         .find_map(|declaration| match declaration {

@@ -34,6 +34,8 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use lace_sema::EnvironmentModuleRole;
+
 use lace_source::Span;
 
 use crate::{
@@ -1281,7 +1283,11 @@ impl GenericLIRProgram {
         self.resolve(id.owner, id.index, &self.implementations)
     }
 
-    /// Returns all source modules in stable arena order.
+    /// Returns primary/output presentation modules in stable arena order.
+    ///
+    /// Prelude and environment HIR is retained through dependency bindings and
+    /// definitions, not presented as output modules. The checked semantic module
+    /// inventory remains the complete inventory of logical module membership.
     pub fn modules(&self) -> &[GenericLIRModule] {
         &self.modules
     }
@@ -1308,13 +1314,14 @@ impl GenericLIRProgram {
     }
 }
 
-/// One source module with kind-local presentation membership.
+/// One primary/output module with kind-local presentation membership.
 ///
 /// Nominal structs and executable HIR declarations have separate stable lists
-/// because semantic HIR does not retain a truthful cross-kind source order. A
-/// module deliberately has no fabricated display name; retained source and
-/// kind-specific declaration identities are sufficient for deterministic dumps
-/// and diagnostics.
+/// because semantic HIR does not retain a truthful cross-kind source order.
+/// Dependency declarations may exist in the surrounding generic program but do
+/// not enter these presentation lists. A module deliberately has no fabricated
+/// display name; retained source and kind-specific declaration identities are
+/// sufficient for deterministic dumps and diagnostics.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GenericLIRModule {
@@ -1389,12 +1396,16 @@ pub enum GenericLIRSynthesizedBindingRole {
 /// Describes how a logical binding entered the generic LIR program.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GenericLIRBindingOrigin {
-    Source {
+    /// A declaration owned by the primary source presentation module.
+    PrimarySource { declaration_span: Span },
+    /// A declaration supplied by the ordinary compiler prelude.
+    Prelude { declaration_span: Span },
+    /// A declaration supplied by one compiler-selected environment module.
+    Environment {
+        role: EnvironmentModuleRole,
         declaration_span: Span,
     },
-    Prelude {
-        declaration_span: Span,
-    },
+    /// A compiler-created binding whose parent and semantic role are explicit.
     Synthesized {
         parent: GenericLIRBindingID,
         role: GenericLIRSynthesizedBindingRole,
@@ -1406,9 +1417,7 @@ pub enum GenericLIRBindingOrigin {
     /// preserves where that identity was authorized and remains independent of
     /// [`GenericLIRDeclarationKind::KernelIntrinsic`], which selects lowering
     /// behavior without rediscovering meaning from source text.
-    Kernel {
-        declaration_span: Span,
-    },
+    Kernel { declaration_span: Span },
 }
 
 /// One logical declaration, distinct from each of its content layers.

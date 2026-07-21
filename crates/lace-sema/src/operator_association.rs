@@ -476,7 +476,7 @@ mod tests {
              infix operator %% : Low\n",
         );
         let metadata = checked.operator_metadata();
-        let closure = metadata.program_closure();
+        let closure = metadata.primary_module_closure();
         let module = parse_module("alias Result = a %% b ^^ c\n");
         let sequence = only_infix_sequence(&module);
         let [low_token, high_token] = sequence.operators() else {
@@ -528,9 +528,12 @@ mod tests {
             let metadata = checked.operator_metadata();
             let module = parse_module("alias Result = a ^^ b %% c\n");
             let sequence = only_infix_sequence(&module);
-            let associated =
-                associate_infix_operator_sequence(metadata, metadata.program_closure(), sequence)
-                    .expect("declared associativity should determine one tree");
+            let associated = associate_infix_operator_sequence(
+                metadata,
+                metadata.primary_module_closure(),
+                sequence,
+            )
+            .expect("declared associativity should determine one tree");
             let root = associated
                 .application()
                 .expect("the chain should associate");
@@ -568,9 +571,12 @@ mod tests {
         let metadata = checked.operator_metadata();
         let module = parse_module("alias Result = a ^^ b %% c &&& d\n");
         let sequence = only_infix_sequence(&module);
-        let associated =
-            associate_infix_operator_sequence(metadata, metadata.program_closure(), sequence)
-                .expect("independent high-side reductions should commute");
+        let associated = associate_infix_operator_sequence(
+            metadata,
+            metadata.primary_module_closure(),
+            sequence,
+        )
+        .expect("independent high-side reductions should commute");
         let root = associated
             .application()
             .expect("the chain should associate");
@@ -608,9 +614,12 @@ mod tests {
         let [left, _, right] = sequence.operators() else {
             panic!("the fixture should contain three operator occurrences");
         };
-        let failure =
-            associate_infix_operator_sequence(metadata, metadata.program_closure(), sequence)
-                .expect_err("reducing the peak should expose the incomparable outer pair");
+        let failure = associate_infix_operator_sequence(
+            metadata,
+            metadata.primary_module_closure(),
+            sequence,
+        )
+        .expect_err("reducing the peak should expose the incomparable outer pair");
         let [diagnostic] = failure.diagnostics() else {
             panic!("one required incomparable comparison should produce one diagnostic");
         };
@@ -635,9 +644,12 @@ mod tests {
         let metadata = checked.operator_metadata();
         let module = parse_module("alias Result = a %% b &&& c\n");
         let sequence = only_infix_sequence(&module);
-        let failure =
-            associate_infix_operator_sequence(metadata, metadata.program_closure(), sequence)
-                .expect_err("both absent exact keys should diagnose before association");
+        let failure = associate_infix_operator_sequence(
+            metadata,
+            metadata.primary_module_closure(),
+            sequence,
+        )
+        .expect_err("both absent exact keys should diagnose before association");
 
         assert_eq!(
             failure

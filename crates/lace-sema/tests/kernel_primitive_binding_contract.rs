@@ -166,7 +166,10 @@ fn complete_kernel_is_required_by_the_all_scrap_context_single_module_api() {
     )
     .expect("an empty explicit scrap inventory should preserve ordinary checking");
 
-    assert_eq!(checked.modules().len(), 1);
+    assert_eq!(
+        checked.primary_hir_module().module(),
+        checked.primary_module().id()
+    );
     assert_eq!(checked.kernel().component_span(), kernel.module().span());
 }
 

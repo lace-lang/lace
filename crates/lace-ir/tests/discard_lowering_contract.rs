@@ -23,9 +23,7 @@ fn wildcard_binding_lowering_preserves_the_checked_int_computation() {
     let module = parse_module(text);
     let checked = lace_sema::check_module(module.kernel_input(), module.module())
         .expect("a wildcard discard with a synthesizable initializer should check");
-    let [checked_module] = checked.modules() else {
-        panic!("the source should produce exactly one checked module");
-    };
+    let checked_module = checked.primary_hir_module();
     let [HIRDeclaration::Function(main)] = checked_module.declarations() else {
         panic!("the source should produce exactly one checked function");
     };

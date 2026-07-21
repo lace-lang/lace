@@ -71,7 +71,7 @@ fn one_unspecialized_inner_query_owns_a_generic_body_and_depends_on_its_signatur
     let checked = check_module(module.kernel_input(), module.module())
         .expect("identity should check under rigid T");
     let outer = unique_declaration_named(&checked, "identity");
-    let [HIRDeclaration::Generic(generic)] = checked.modules()[0].declarations() else {
+    let [HIRDeclaration::Generic(generic)] = checked.primary_hir_module().declarations() else {
         panic!("identity should have an explicit generic wrapper");
     };
     let HIRDeclaration::Function(function) = generic.inner_declaration() else {
@@ -266,9 +266,9 @@ fn checked_function_named<'program>(
     expected_name: &str,
 ) -> &'program HIRFunction {
     program
-        .modules()
+        .primary_hir_module()
+        .declarations()
         .iter()
-        .flat_map(|module| module.declarations())
         .find_map(|declaration| checked_function_in_declaration(declaration, expected_name))
         .unwrap_or_else(|| panic!("checked HIR should contain `{expected_name}`"))
 }

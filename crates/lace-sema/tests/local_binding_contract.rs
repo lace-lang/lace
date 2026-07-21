@@ -268,7 +268,7 @@ fn a_generic_local_retains_its_rigid_data_type() {
                     return stored\n\
                 }\n";
     let checked = check(text);
-    let [HIRDeclaration::Generic(relay)] = checked.modules()[0].declarations() else {
+    let [HIRDeclaration::Generic(relay)] = checked.primary_hir_module().declarations() else {
         panic!("relay should retain its generic HIR wrapper");
     };
     let [type_parameter] = relay.parameters() else {
@@ -452,9 +452,9 @@ fn function_named<'program>(
     expected_name: &str,
 ) -> &'program HIRFunction {
     program
-        .modules()
+        .primary_hir_module()
+        .declarations()
         .iter()
-        .flat_map(|module| module.declarations())
         .filter_map(|declaration| match declaration {
             HIRDeclaration::Function(function) => Some(function),
             HIRDeclaration::Generic(_) => None,

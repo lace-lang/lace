@@ -207,7 +207,8 @@ fn function_named<'program>(
     checked: &'program CheckedProgram,
     expected_name: &str,
 ) -> &'program HIRFunction {
-    checked.modules()[0]
+    checked
+        .primary_hir_module()
         .declarations()
         .iter()
         .find_map(|declaration| match declaration {

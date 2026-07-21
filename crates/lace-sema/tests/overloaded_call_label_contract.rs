@@ -625,7 +625,8 @@ fn ordinary_functions_named<'program>(
     program: &'program CheckedProgram,
     expected_name: &str,
 ) -> Vec<&'program HIRFunction> {
-    program.modules()[0]
+    program
+        .primary_hir_module()
         .declarations()
         .iter()
         .filter_map(|declaration| match declaration {
@@ -706,7 +707,8 @@ fn generic_function_with_labels<'program>(
     name: &str,
     expected_labels: &[Option<&str>],
 ) -> &'program HIRGenericDeclaration {
-    let mut generics = program.modules()[0]
+    let mut generics = program
+        .primary_hir_module()
         .declarations()
         .iter()
         .filter_map(|declaration| match declaration {

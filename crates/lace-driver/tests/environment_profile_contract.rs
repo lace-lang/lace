@@ -52,8 +52,9 @@ fn profiles_resolve_independent_environment_axes_for_the_host_target() {
             resolved.prelude_component(),
             PreludeEnvironmentComponent::OrdinaryLacePrelude
         );
-        assert!(resolved.available_modules().is_empty());
-        assert!(resolved.automatically_imported_modules().is_empty());
+        assert!(resolved.known_environment_modules().is_empty());
+        assert!(resolved.available_module_roles().is_empty());
+        assert!(resolved.automatically_imported_module_roles().is_empty());
         assert!(resolved.required_runtime_contracts().is_empty());
         assert!(resolved.runtime_provider_selections().is_empty());
         assert!(resolved.profile_prefix_native_inputs().is_empty());
