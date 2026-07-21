@@ -233,6 +233,85 @@ fn unit_fields_keep_storage_position_but_erase_projection_and_update_payloads() 
     assert!(!generate_object(&program).is_empty());
 }
 
+#[test]
+fn a_nonempty_all_unit_product_keeps_its_shape_without_materializing_payloads() {
+    let program = monomorphic_program(
+        "struct Markers { var first: Unit\n var second: Unit }\n\
+         func make() -> Markers { return Markers(first: (), second: ()) }\n\
+         func relay(value: Markers) -> Markers { return value }\n\
+         func read_first(value: Markers) -> Unit { return value.first }\n\
+         func replace_second(value: Markers) -> Markers {\n\
+             var copy = value\n\
+             copy.second = ()\n\
+             return copy\n\
+         }\n",
+    );
+    let llvm_ir = generate_llvm_ir(&program);
+    let make = llvm_function_definition(&llvm_ir, function_named(&program, "make").linkage_name());
+    let markers_type = llvm_return_type(
+        make.lines()
+            .next()
+            .expect("an LLVM function definition has a header"),
+    );
+    let type_body = identified_type_body(&llvm_ir, markers_type);
+
+    assert_eq!(
+        type_body, "{ {}, {} }",
+        "each logical Unit field should retain one zero-sized physical slot"
+    );
+    assert!(
+        !make.contains("insertvalue"),
+        "constructing an all-Unit product should materialize no field payload:\n{make}"
+    );
+    assert!(
+        make.lines()
+            .any(|line| line.trim().starts_with(&format!("ret {markers_type} "))),
+        "construction should still return the nominal aggregate value:\n{make}"
+    );
+
+    let relay =
+        llvm_function_definition(&llvm_ir, function_named(&program, "relay").linkage_name());
+    assert!(
+        relay.starts_with(&format!(
+            "define {markers_type} @{}({markers_type} %value)",
+            function_named(&program, "relay").linkage_name()
+        )),
+        "an all-Unit nominal value should remain passable and returnable:\n{relay}"
+    );
+    assert!(
+        relay
+            .lines()
+            .any(|line| line.trim() == format!("ret {markers_type} %value")),
+        "relay should return the exact aggregate input:\n{relay}"
+    );
+
+    let read_first = llvm_function_definition(
+        &llvm_ir,
+        function_named(&program, "read_first").linkage_name(),
+    );
+    assert!(read_first.starts_with("define void "), "{read_first}");
+    assert!(
+        !read_first.contains("extractvalue"),
+        "projecting Unit should create no LLVM payload:\n{read_first}"
+    );
+
+    let replace_second = llvm_function_definition(
+        &llvm_ir,
+        function_named(&program, "replace_second").linkage_name(),
+    );
+    assert!(
+        !replace_second.contains("insertvalue"),
+        "replacing Unit should not materialize a payload:\n{replace_second}"
+    );
+    assert!(
+        replace_second
+            .lines()
+            .any(|line| line.trim() == format!("ret {markers_type} %value")),
+        "a Unit-only update should preserve the aggregate input:\n{replace_second}"
+    );
+    assert!(!generate_object(&program).is_empty());
+}
+
 fn generate_llvm_ir(program: &MonomorphicLIRProgram) -> String {
     let artifact = generate_target_artifact_with_llvm(
         program,

@@ -32,6 +32,12 @@ A high-level overview of the Lace system: its goals, the relationship between th
 
 The principles used to evaluate programmer-facing language, library, diagnostic, and tooling choices, with an emphasis on readable meaning and the path of least resistance.
 
+### [Language And Build Environments](./environment.md)
+
+The terminology and dependency contracts that distinguish compiler-trusted
+kernel facilities, the prelude, core and platform modules, runtime providers,
+environment profiles, and explicit native inputs.
+
 ### Part I: The Lace Language
 
 * [Lexical Syntax](./language/lexical-syntax.md) --- Lexemes (tokens and trivia) and the rules for how source text is decomposed into them.

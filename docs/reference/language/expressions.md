@@ -602,11 +602,16 @@ provides one.
 
 At one argument or result site, identity evidence is better than a proper,
 representation-preserving true-subtype conversion or a compiler-defined
-built-in conversion, and either of those is better than a user-defined
-conversion. Equivalent evidence has equal quality. This ordering is applied
-per site; it is not summed across a call. Thus a candidate that uses identity
-for one argument and a user conversion for another does not automatically beat
-one with those qualities reversed.
+conversion, and either of those is better than a user-defined conversion.
+Equivalent evidence has equal quality. This ordering is applied per site; it
+is not summed across a call. Thus a candidate that uses identity for one
+argument and a user conversion for another does not automatically beat one
+with those qualities reversed.
+
+The compiler-defined conversion tier is reserved but uninhabited in the
+currently specified standard environment. A prelude conversion remains
+user-defined for this comparison even when its implementation invokes a
+compiler intrinsic.
 
 When every other comparison is tied, a candidate that avoids a default another
 candidate needs is the better match. No single advantage is sufficient if that

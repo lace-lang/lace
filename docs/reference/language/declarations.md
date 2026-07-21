@@ -1121,6 +1121,12 @@ from collections import SortedMap, PriorityQueue
 ```
 
 The precise semantics of imports---including how they interact with the literate programming model's module structure---are still being defined.
+Only modules available in the selected [language and build
+environment](../environment.md) can be imported. Environment availability and
+automatic import are separate from ordinary module visibility: an available
+module may still require a written import, while an automatically imported
+core module remains an ordinary source dependency rather than part of the
+compiler kernel.
 
 Subscript Declarations
 ----------------------

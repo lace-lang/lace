@@ -1143,16 +1143,21 @@ coercion applies that implementation to the source value. Lookup does not
 search for a similarly named free function, infer a reverse edge, or substitute
 a conformance to a different specialization of the interface.
 
-A single coercion selects either identity or built-in subtype/conversion
-evidence, or one exact user-defined conversion edge. It does not compose a
-user-defined edge with a built-in subtype/conversion step, and it does not chain
-two user-defined conversions merely because `A` converts to `B` and `B` converts
-to `C`. Code that needs either composition must make an intermediate conversion
-explicit or declare a direct conversion from `A` to `C`. This remains true even
-when the compiler knows every declaration in an acyclic path from `A` through
-`B` to `C`: the path may explain why a direct declaration would be useful, but
-it never proves `A: ImplicitlyConvertibleTo<C>` and cannot justify the
-coercion.
+A single coercion selects identity evidence, true-subtype evidence, a reserved
+compiler-defined conversion, or one exact user-defined conversion edge. The
+currently specified environment contains no compiler-defined conversion; the
+category is kept distinct so a future language rule cannot be implemented
+dishonestly as a user-defined edge. A compiler intrinsic used inside an
+ordinary prelude conversion does not inhabit this reserved category.
+
+A coercion does not compose a user-defined edge with a subtype or
+compiler-defined conversion step, and it does not chain two user-defined
+conversions merely because `A` converts to `B` and `B` converts to `C`. Code
+that needs either composition must make an intermediate conversion explicit or
+declare a direct conversion from `A` to `C`. This remains true even when the
+compiler knows every declaration in an acyclic path from `A` through `B` to
+`C`: the path may explain why a direct declaration would be useful, but it
+never proves `A: ImplicitlyConvertibleTo<C>` and cannot justify the coercion.
 
 The visible declared conversion edges, including edges supplied by the
 standard prelude, must form a directed acyclic graph. For nongeneric

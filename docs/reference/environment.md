@@ -1,0 +1,139 @@
+Language And Build Environments
+===============================
+
+The Lace language specifies what a program means, while an **environment**
+supplies declarations and services that a particular build may use. Keeping
+those concerns separate lets the same language support a small freestanding
+artifact, an application with a full standard environment, and an explicitly
+hosted program without making any one host library part of every Lace program.
+
+This chapter names the layers and dependency relationships used throughout the
+reference. It deliberately does not choose how the compiler physically loads
+its trusted declarations. Compiler synthesis, compiler-owned Lace source, and
+a dedicated kernel module are implementation alternatives so long as they
+preserve the authority and dependency contracts below.
+
+Environment Layers
+------------------
+
+The layers below describe semantic roles, not necessarily separate packages,
+files, or binaries:
+
+* A **kernel facility** is an irreducible, compiler-trusted part of the
+  language implementation. Examples include universe machinery, primitive
+  runtime representations, and operations that cannot bootstrap from ordinary
+  Lace definitions. A kernel facility is not automatically a source name,
+  module member, runtime function, or native symbol.
+* A **compiler intrinsic** is behavior that a compiler implements specially for
+  one exact semantic identity. An intrinsic may operate during compile-time
+  evaluation or expand during runtime lowering. Familiar spelling or a
+  matching signature never grants intrinsic behavior to an ordinary
+  declaration.
+* A **privileged declaration** is a declaration whose compiler-owned provenance
+  permits a role that ordinary package source cannot claim. It still has one
+  stable declaration identity, a source location suitable for diagnostics, and
+  a checked contract. Privilege is attached by trusted provenance and exact
+  identity, not by recognizing a reserved-looking name.
+* The **prelude** is the smallest ordinary Lace source layer present in every
+  language environment. It may define language-facing operators, literal
+  behavior, protocols, and conversions on top of the kernel. It does not
+  depend on an operating system, a C library, or another optional native
+  provider.
+* A **core module** is an ordinary module that supplies familiar language-level
+  facilities beyond the prelude, such as collections or text. A profile may
+  import a core module automatically. Automatic import does not make that
+  module part of the prelude or authorize an undeclared native dependency.
+* A **runtime contract** describes a service needed to implement source
+  semantics, such as allocation or retained storage. A **runtime provider** is
+  a selected implementation of such a contract. Source code depends on the
+  contract; the build profile chooses a provider and therefore any native
+  dependencies used by that implementation.
+* A **platform module** exposes facilities associated with an operating system,
+  execution platform, or other hosted environment. A **foreign module**
+  exposes declarations implemented outside Lace through a specified foreign
+  interface. Such modules are ordinary dependencies even when distributed
+  with the compiler.
+* A **native input** is an object file, archive, shared library, search path, or
+  comparable build input named for native linking. Native inputs belong to an
+  artifact build request; they are not implied merely because the compiler
+  understands the corresponding calling convention.
+
+The word *built-in* is otherwise qualified in this reference. A built-in
+literal is reserved syntax, a built-in type is a language-provided semantic
+type, and a core module is an environment layer. Those uses do not
+by themselves imply that Rust code synthesized a declaration or that generated
+object code needs a host library.
+
+Independent Dependency Axes
+---------------------------
+
+Each environment component has independent answers to the following
+questions:
+
+* **Availability** --- is the component present in the selected language
+  environment?
+* **Visibility** --- can this source module name its declarations through the
+  ordinary module and import rules?
+* **Automatic import** --- does the environment make those declarations
+  visible without a written import?
+* **Bootstrap necessity** --- must the compiler load the component before it
+  can check later environment layers?
+* **Runtime necessity** --- can using the component require a selected runtime
+  contract or provider?
+* **Native-link necessity** --- does this artifact refer to native symbols or
+  require startup and linker inputs supplied outside Lace?
+
+No axis implies another. In particular, an automatically imported core module
+need not be part of the compiler bootstrap, and a compiler-known C calling
+convention does not link a C library. Conversely, a hosted executable can use
+native startup objects even when its Lace source contains no foreign call.
+
+Environment Profiles
+--------------------
+
+An **environment profile** is an explicit build contract that selects:
+
+* the compilation target and its data-layout and calling-convention facts;
+* the kernel, prelude, core, platform, and foreign components available to
+  source;
+* which available modules, if any, are imported automatically;
+* the runtime contracts and concrete providers used by the artifact;
+* the entry, startup, linker, and host facilities assumed by the artifact; and
+* the native inputs that the profile contributes independently of inputs named
+  by the artifact itself.
+
+Selecting a profile does not change the meaning of a declaration that exists
+in more than one profile. It changes which declarations and providers are
+available and which build dependencies are authorized. A diagnostic for a
+missing facility should therefore distinguish an unavailable source component,
+an unsupported target capability, a missing runtime provider, and a missing
+native link input.
+
+The prototype's `hosted-native-test` profile is an implementation and test
+profile, not the definition of Lace execution. Its currently audited host
+startup and linker behavior is recorded in the [compiler and development-
+environment principles](../../.agents/compiler-and-environment-design-principles.md#current-hosted-native-test-profile).
+Neither that convenience profile nor a future hosted profile makes libc a
+language-level dependency.
+
+Conversions And Lowering Adaptations
+------------------------------------
+
+A source-level implicit conversion exists only when semantic checking records
+conversion evidence. Implementing the selected conversion operation with a
+compiler intrinsic does not change the evidence into a compiler-defined
+conversion. For example, the prelude's `Int32`-to-`Int` conversion is a
+user-defined conversion even though its current body delegates to a
+compiler-known widening operation.
+
+The language reserves room for a distinct **compiler-defined conversion**
+category, but the currently specified environment supplies no conversion in
+that category. The first facility that introduces one must specify its exact
+source and destination types, evidence identity, and overload-ranking
+behavior; it must not impersonate a prelude or user-defined conversion.
+
+Representation changes at a lowering boundary are not implicit conversions.
+In particular, direct `Unit` values remain present through semantic checking
+and Lace IR even though native lowering erases their parameters and maps their
+results to `void`. Foreign calling-convention adaptation is likewise governed
+by the checked foreign signature rather than by ordinary Lace convertibility.

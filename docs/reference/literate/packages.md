@@ -52,6 +52,14 @@ The name of the artifact is the name of its directory.
 
 If the package configuration provides an explicit **Artifacts** list, that list is used instead of automatic discovery.
 
+Each artifact is built under an explicit [environment
+profile](../environment.md#environment-profiles). The profile selects target,
+available environment components, runtime providers, startup, and link policy;
+it is independent of the artifact type below. The package syntax for selecting
+profiles and naming additional native inputs remains to be specified, but a
+build tool must not infer those dependencies merely from the presence of a
+foreign declaration or a calling convention the compiler understands.
+
 ### Artifact Type
 
 The type of a build artifact is declared via the **Type** setting in the [structured metadata](./structured-metadata.md) of its primary document.
