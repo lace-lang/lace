@@ -953,6 +953,7 @@ enum ConcreteShape {
         value: i128,
     },
     BuiltinType(GenericLIRBuiltinType),
+    TargetCarrierType(crate::GenericLIRTargetCarrier),
     NominalStructType(crate::GenericLIRStructID),
     Universe(u32),
     ProtocolConstructor(crate::GenericLIRProtocolConstructorID),
@@ -1148,6 +1149,9 @@ impl<'program, 'substitutions> TermInstantiator<'program, 'substitutions> {
                 value: *value,
             },
             GenericLIRConcreteValue::BuiltinType(type_) => ConcreteShape::BuiltinType(*type_),
+            GenericLIRConcreteValue::TargetCarrierType(carrier) => {
+                ConcreteShape::TargetCarrierType(*carrier)
+            }
             GenericLIRConcreteValue::NominalStructType(structure) => {
                 ConcreteShape::NominalStructType(*structure)
             }

@@ -28,6 +28,7 @@ use crate::declarations::DeclRef;
 use crate::identity::{
     FunctionTypeID, ProtocolPropositionID, SemanticProgramID, StructID, TypeAddress, TypeID,
 };
+use crate::target_facilities::TargetCarrier;
 
 /// One compiler-known type in the bootstrap declaration graph.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -110,6 +111,11 @@ pub enum TypeData {
     /// store and later lowering stages rather than this type descriptor.
     ///
     Struct(StructID),
+    /// One target-owned carrier authenticated from a compiler environment module.
+    ///
+    /// This variant preserves semantic identity only. Its ABI layout remains a
+    /// fact of the checked program's resolved target description.
+    TargetCarrier(TargetCarrier),
     /// The type denoted by a rigid generic parameter.
     ///
     /// This case exists only after checking has proven that the parameter's
@@ -686,12 +692,12 @@ impl TypeStore {
     /// Returns whether this semantic type describes values that may be stored in a place.
     ///
     /// Data-ness is a property of the denoted type, not of place access. The
-    /// bootstrap scalar types and a rigid parameter proven to denote a type
-    /// are data types. Function values do not enter this storage-capable set
-    /// until the prototype has a first-class representation. Classifiers,
-    /// universes, and protocol propositions instead describe compile-time or
-    /// evidence terms and cannot become a local's stored type merely by
-    /// appearing in a binding initializer.
+    /// bootstrap scalar types, nominal structs, authenticated target carriers,
+    /// and a rigid parameter proven to denote a type are data types. Function
+    /// values do not enter this storage-capable set until the prototype has a
+    /// first-class representation. Classifiers, universes, and protocol
+    /// propositions instead describe compile-time or evidence terms and cannot
+    /// become a local's stored type merely by appearing in a binding initializer.
     ///
     pub fn is_data_type(&self, type_term: CheckedTypeTerm) -> bool {
         if type_term.contains_error() {
@@ -704,6 +710,7 @@ impl TypeStore {
                 TypeData::Builtin(
                     BuiltinType::Unit | BuiltinType::Bool | BuiltinType::Int | BuiltinType::Int32
                 ) | TypeData::Struct(_)
+                    | TypeData::TargetCarrier(_)
                     | TypeData::RigidParameterType(_)
             )
         )
@@ -746,6 +753,7 @@ impl TypeStore {
             TypeData::ProtocolProposition(_) => Ok(self.protocol_classifier()),
             TypeData::Function(_) => Ok(self.type_classifier()),
             TypeData::Struct(_) => Ok(self.type_classifier()),
+            TypeData::TargetCarrier(_) => Ok(self.type_classifier()),
             TypeData::RigidParameterType(_) => Ok(self.type_classifier()),
         }
     }
@@ -857,6 +865,12 @@ impl TypeStore {
     /// convenience accessors above.
     pub(crate) fn checked_builtin_type(&self, builtin: BuiltinType) -> CheckedTypeTerm {
         self.checked_type(self.type_id(TypeAddress::Builtin(builtin)))
+    }
+
+    /// Interns the canonical semantic type for one authenticated target carrier.
+    pub(crate) fn intern_target_carrier_type(&self, carrier: TargetCarrier) -> CheckedTypeTerm {
+        let type_id = self.intern(TypeData::TargetCarrier(carrier));
+        self.checked_type(type_id)
     }
 
     fn checked_type(&self, type_id: TypeID) -> CheckedTypeTerm {
@@ -1046,6 +1060,7 @@ impl DiagnosticDisplay for TypeDisplay<'_> {
                     .map(String::as_str)
                     .unwrap_or("<struct>"),
             ),
+            Some(TypeData::TargetCarrier(carrier)) => formatter.write_str(carrier.qualified_name()),
             Some(TypeData::RigidParameterType(declaration)) => formatter.write_str(
                 self.store
                     .rigid_parameter_names
@@ -1074,6 +1089,7 @@ impl fmt::Display for TypeDisplay<'_> {
                     .map(String::as_str)
                     .unwrap_or("<struct>"),
             ),
+            Some(TypeData::TargetCarrier(carrier)) => formatter.write_str(carrier.qualified_name()),
             Some(TypeData::RigidParameterType(declaration)) => formatter.write_str(
                 self.store
                     .rigid_parameter_names

@@ -6452,8 +6452,16 @@ mod tests {
             .iter()
             .copied()
             .map(|component| match component.role() {
-                EnvironmentModuleRole::C => component.with_test_source("import POSIX\n"),
-                EnvironmentModuleRole::POSIX => component.with_test_source("import C\n"),
+                EnvironmentModuleRole::C => component.with_test_source(
+                    "target(c_int) type Int;\n\
+                     target(c_size) type Size;\n\
+                     target(c_raw_pointer) type RawPtr;\n\
+                     import POSIX\n",
+                ),
+                EnvironmentModuleRole::POSIX => component.with_test_source(
+                    "target(posix_ssize) type SSize;\n\
+                     import C\n",
+                ),
                 EnvironmentModuleRole::TestCore => component,
             })
             .collect::<Vec<_>>();
@@ -6603,7 +6611,8 @@ mod tests {
             ),
             (
                 EnvironmentModuleRole::POSIX,
-                "kernel(int32_type) type Forged;\n",
+                "target(posix_ssize) type SSize;\n\
+                 kernel(int32_type) type Forged;\n",
                 "POSIX",
                 CompileFailureDomain::SemanticAnalysis,
                 "<lace-posix>",
@@ -6640,7 +6649,10 @@ mod tests {
             );
         }
 
-        let provider_source = "precedence Imported {}\n\
+        let provider_source = "target(c_int) type Int;\n\
+                               target(c_size) type Size;\n\
+                               target(c_raw_pointer) type RawPtr;\n\
+                               precedence Imported {}\n\
                                infix operator ^^ : Imported\n";
         let catalog = compiler_environment_component_catalog()
             .iter()

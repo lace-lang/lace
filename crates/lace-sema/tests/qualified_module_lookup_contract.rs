@@ -25,6 +25,11 @@ use lace_sema::{
 use lace_source::{BytePosition, SourceManager, Span};
 use lace_syntax::{parse_resolved_declaration_scrap_reference, DeclarationSyntax};
 
+const C_CARRIERS: &str = "target(c_int) type Int;\n\
+                          target(c_size) type Size;\n\
+                          target(c_raw_pointer) type RawPtr;\n";
+const POSIX_CARRIERS: &str = "target(posix_ssize) type SSize;\n";
+
 const C_SOURCE: &str = "struct Item { let c_value: Int32 }\n\
      alias ItemAlias = Item\n\
      func identify(value: Int32) -> Int32 { return value }\n\
@@ -482,7 +487,7 @@ fn a_module_scope_literate_import_enables_exact_qualified_lookup() {
     let c = parse_plain_module(
         &mut sources,
         "qualified-literate-c.lace",
-        "struct Item {}\n",
+        format!("{C_CARRIERS}struct Item {{}}\n"),
     )
     .expect("the C fixture should parse");
     let lexed = texts
@@ -588,10 +593,18 @@ fn check_fixture(
     let prelude_text = format!("{EMBEDDED_PRELUDE_SOURCE}\n{prelude_suffix}");
     let prelude = parse_plain_module(&mut sources, EMBEDDED_PRELUDE_SOURCE_NAME, prelude_text)
         .expect("the prelude fixture should parse");
-    let c = parse_plain_module(&mut sources, "qualified-c.lace", c_source)
-        .expect("the C fixture should parse");
-    let posix = parse_plain_module(&mut sources, "qualified-posix.lace", posix_source)
-        .expect("the POSIX fixture should parse");
+    let c = parse_plain_module(
+        &mut sources,
+        "qualified-c.lace",
+        format!("{C_CARRIERS}{c_source}"),
+    )
+    .expect("the C fixture should parse");
+    let posix = parse_plain_module(
+        &mut sources,
+        "qualified-posix.lace",
+        format!("{POSIX_CARRIERS}{posix_source}"),
+    )
+    .expect("the POSIX fixture should parse");
     let primary = parse_plain_module(&mut sources, "qualified-primary.lace", primary_source)
         .expect("the primary fixture should parse");
     let c_chunks = [ModuleSyntaxInput::new(3, c.module())];

@@ -1417,6 +1417,12 @@ fn seal_planned_callable(
     }
 }
 
+/// Seals one closed logical type into the monomorphic runtime vocabulary.
+///
+/// A generic template may validly use a symbolic runtime type. If planning
+/// closes that symbol to a target carrier, this is the first phase that can
+/// prove the runtime mismatch; it returns a focused capability diagnostic
+/// before a [`MonomorphicLIRProgram`] can be published.
 fn seal_type(
     draft: &TypeSpecializationDraft<'_>,
     struct_identities: &MonomorphicStructIdentityMap,
@@ -1437,6 +1443,16 @@ fn seal_type(
         CanonicalSpecializationTermKind::Concrete(CanonicalSpecializationValue::BuiltinType(
             GenericLIRBuiltinType::Unit,
         )) => Ok(MonomorphicLIRType::Unit),
+        CanonicalSpecializationTermKind::Concrete(
+            CanonicalSpecializationValue::TargetCarrierType(carrier),
+        ) => Err(readiness_error(
+            "monomorphic LIR cannot represent target-carrier runtime values yet",
+            format!(
+                "specialized runtime type `{}` requires target-carrier lowering",
+                carrier.qualified_name(),
+            ),
+            span,
+        )),
         CanonicalSpecializationTermKind::Concrete(
             CanonicalSpecializationValue::NominalStructType(source),
         ) => {

@@ -11,9 +11,11 @@ mod kernel_environment;
 use kernel_environment::parse_standard_kernel;
 use lace_frontend_test_support::parse_plain_module;
 use lace_sema::{
-    check_module, check_semantic_program, EnvironmentModuleRole, EnvironmentModuleSyntaxInput,
-    KernelSyntaxInput, KnownEnvironmentModule, LogicalModuleSyntaxInput, ModuleSyntaxInput,
-    ParsedScrapSyntaxInput, SemanticProgramCheckError, SemanticProgramInput,
+    check_module, check_modules_with_prelude_and_scraps, check_semantic_program,
+    EnvironmentModuleRole, EnvironmentModuleSyntaxInput, KernelSyntaxInput, KnownEnvironmentModule,
+    LogicalModuleSyntaxInput, ModuleSyntaxInput, ParsedScrapSyntaxInput, PreludeSyntaxInput,
+    SemanticProgramCheckError, SemanticProgramInput, EMBEDDED_PRELUDE_SOURCE,
+    EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 use lace_source::{SourceID, SourceManager};
 
@@ -111,6 +113,42 @@ fn compiler_distribution_under_a_non_target_module_role_grants_no_authority() {
     };
 
     assert_target_facility_authority_diagnostic(diagnostic, test_core_source_id, 0);
+}
+
+#[test]
+fn ordinary_prelude_source_cannot_copy_target_facility_authority() {
+    let copied_claim = "target(c_int) type Int;\n";
+    let prelude_source = format!("{EMBEDDED_PRELUDE_SOURCE}\n{copied_claim}");
+    let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
+    let prelude = parse_plain_module(
+        &mut sources,
+        EMBEDDED_PRELUDE_SOURCE_NAME,
+        prelude_source.as_str(),
+    )
+    .expect("the prelude plus copied target claim should parse structurally");
+    let prelude_source_id = prelude.source_id();
+    let primary = parse_plain_module(&mut sources, "primary.lace", "")
+        .expect("the empty primary module should parse");
+    let primary_chunks = [ModuleSyntaxInput::new(0, primary.module())];
+
+    let error = check_modules_with_prelude_and_scraps(
+        KernelSyntaxInput::new(kernel.module()),
+        PreludeSyntaxInput::new(prelude.module()),
+        &primary_chunks,
+        &[],
+        &[],
+    )
+    .expect_err("ordinary prelude source must not declare target facilities");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("the copied prelude claim should produce one authority diagnostic");
+    };
+
+    assert_target_facility_authority_diagnostic(
+        diagnostic,
+        prelude_source_id,
+        prelude_source.find(copied_claim).unwrap(),
+    );
 }
 
 fn assert_target_facility_authority_diagnostic(

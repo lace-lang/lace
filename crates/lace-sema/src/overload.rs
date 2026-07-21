@@ -1453,7 +1453,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::FunctionRequirement(_)
             | DeclContentKind::FunctionRequirementParameter(_)
             | DeclContentKind::Implementation(_)
-            | DeclContentKind::BuiltinType(_) => CandidateShape::NonCallable { declaration },
+            | DeclContentKind::BuiltinType(_)
+            | DeclContentKind::TargetCarrier(_) => CandidateShape::NonCallable { declaration },
         }
     }
 

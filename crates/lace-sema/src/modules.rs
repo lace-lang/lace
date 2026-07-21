@@ -365,7 +365,6 @@ impl<'syntax> SemanticProgramInput<'syntax> {
                 });
             }
         }
-
         let mut known_roles = HashSet::new();
         let mut known_names = HashMap::<&str, EnvironmentModuleRole>::new();
         for module in self.known_environment_modules {
@@ -415,6 +414,19 @@ impl<'syntax> SemanticProgramInput<'syntax> {
                     known_name: known.name().clone(),
                     activated_name: module.module().name().clone(),
                 });
+            }
+        }
+        for module in self.environment_modules {
+            if matches!(
+                module.role(),
+                EnvironmentModuleRole::C | EnvironmentModuleRole::POSIX
+            ) && module.module().chunks().is_empty()
+            {
+                return Err(
+                    SemanticProgramInputError::ActivatedTargetRoleHasNoSourceChunk {
+                        role: module.role(),
+                    },
+                );
             }
         }
 
@@ -603,6 +615,8 @@ mod target_capability_tests {
 pub enum SemanticProgramInputError {
     /// More than one syntax component claims the same activated role.
     DuplicateActivatedRole { role: EnvironmentModuleRole },
+    /// A target-bearing component has no parsed source coordinate to authenticate.
+    ActivatedTargetRoleHasNoSourceChunk { role: EnvironmentModuleRole },
     /// More than one known-catalog entry claims the same role.
     DuplicateKnownRole { role: EnvironmentModuleRole },
     /// One source-facing module name identifies two different known roles.
@@ -642,6 +656,11 @@ impl fmt::Display for SemanticProgramInputError {
             Self::DuplicateActivatedRole { role } => write!(
                 formatter,
                 "environment role `{}` is activated more than once",
+                role.stable_name(),
+            ),
+            Self::ActivatedTargetRoleHasNoSourceChunk { role } => write!(
+                formatter,
+                "activated target environment role `{}` has no parsed source chunk",
                 role.stable_name(),
             ),
             Self::DuplicateKnownRole { role } => write!(

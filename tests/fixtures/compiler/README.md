@@ -218,10 +218,11 @@ A fixture that emits or executes a host-native executable instead declares:
 This selects the audited compiler-driver executable provider and its host
 startup and system-library defaults. Both profiles automatically import the
 ordinary TestCore module and contribute no runtime contracts, runtime providers,
-or typed native inputs. `hosted-native-test` additionally makes the comment-only
-C and POSIX module shells available for explicit import. Those empty shells add
-no foreign declaration, native symbol, link input, libc dependency, or POSIX
-native/system-library dependency.
+or typed native inputs. `hosted-native-test` additionally makes the C and POSIX
+modules available for explicit import. Those modules declare authenticated
+target-carrier type identities but no foreign callable or platform operation;
+importing their metadata adds no native symbol, link input, libc dependency, or
+POSIX native/system-library dependency.
 
 Profiles do not replace fixture capabilities. `REQUIRES: target=host` still
 states that auxiliary native artifacts share the compiler target, and

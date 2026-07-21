@@ -19,6 +19,11 @@ use lace_sema::{
 };
 use lace_source::SourceManager;
 
+const C_CARRIERS: &str = "target(c_int) type Int;\n\
+                          target(c_size) type Size;\n\
+                          target(c_raw_pointer) type RawPtr;\n";
+const POSIX_CARRIERS: &str = "target(posix_ssize) type SSize;\n";
+
 #[test]
 fn transitive_imports_expand_all_provider_sensitive_semantics_together() {
     let mut sources = SourceManager::new();
@@ -26,18 +31,26 @@ fn transitive_imports_expand_all_provider_sensitive_semantics_together() {
     let prelude_source = format!("{EMBEDDED_PRELUDE_SOURCE}\ninterface ImportedMarker {{}}\n");
     let prelude = parse_plain_module(&mut sources, EMBEDDED_PRELUDE_SOURCE_NAME, prelude_source)
         .expect("the extended prelude should parse");
-    let c = parse_plain_module(&mut sources, "transitive-c.lace", "import POSIX\n")
-        .expect("the intermediate module should parse");
+    let c = parse_plain_module(
+        &mut sources,
+        "transitive-c.lace",
+        format!("{C_CARRIERS}import POSIX\n"),
+    )
+    .expect("the intermediate module should parse");
     let posix = parse_plain_module(
         &mut sources,
         "transitive-posix.lace",
-        "precedence ImportedPrecedence {}\n\
+        [
+            POSIX_CARRIERS,
+            "precedence ImportedPrecedence {}\n\
          infix operator %%% : ImportedPrecedence\n\
          infix func %%%(left: Bool, right: Bool) -> Bool { return left }\n\
          implement ImportedMarker for Bool {}\n\
          implement ImplicitlyConvertibleTo<Unit> for Bool {\n\
              func convert_implicitly(this) -> Unit {}\n\
          }\n",
+        ]
+        .concat(),
     )
     .expect("the deepest provider module should parse");
     let primary = parse_plain_module(
@@ -117,7 +130,10 @@ fn imported_provider_conflicts_do_not_depend_on_import_order() {
         forward,
         vec![(
             "duplicate infix operator metadata `%%%`".to_owned(),
-            vec!["infix operator ".len(), "infix operator ".len()],
+            vec![
+                POSIX_CARRIERS.len() + "infix operator ".len(),
+                C_CARRIERS.len() + "infix operator ".len(),
+            ],
         )],
     );
 }
@@ -131,13 +147,13 @@ fn imported_operator_conflict(primary_source: &str) -> Vec<(String, Vec<usize>)>
     let c = parse_plain_module(
         &mut sources,
         "conflict-c.lace",
-        "infix operator %%% : ImportedPrecedence\n",
+        format!("{C_CARRIERS}infix operator %%% : ImportedPrecedence\n"),
     )
     .expect("the C metadata should parse");
     let posix = parse_plain_module(
         &mut sources,
         "conflict-posix.lace",
-        "infix operator %%% : ImportedPrecedence\n",
+        format!("{POSIX_CARRIERS}infix operator %%% : ImportedPrecedence\n"),
     )
     .expect("the POSIX metadata should parse");
     let primary = parse_plain_module(&mut sources, "conflict-primary.lace", primary_source)

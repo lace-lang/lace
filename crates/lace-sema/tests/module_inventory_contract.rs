@@ -21,6 +21,10 @@ use lace_sema::{
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::{parse_resolved_declaration_scrap_reference, DeclarationSyntax, OperatorFixity};
 
+const C_CARRIERS: &str = "target(c_int) type Int;\n\
+                          target(c_size) type Size;\n\
+                          target(c_raw_pointer) type RawPtr;\n";
+
 #[test]
 fn syntax_chunks_aggregate_into_one_primary_module() {
     let mut sources = SourceManager::new();
@@ -105,8 +109,8 @@ fn provider_closures_are_owner_qualified_and_derive_exact_scope_contexts() {
         EMBEDDED_PRELUDE_SOURCE,
     )
     .expect("the embedded prelude should parse");
-    let environment = parse_plain_module(&mut sources, "provider-c.lace", "")
-        .expect("the empty environment module should parse");
+    let environment = parse_plain_module(&mut sources, "provider-c.lace", C_CARRIERS)
+        .expect("the complete environment module should parse");
     let primary = parse_plain_module(
         &mut sources,
         "provider-primary.lace",
@@ -263,12 +267,17 @@ fn environment_catalog_and_availability_are_retained_without_activation() {
 fn automatic_import_policy_creates_one_checked_primary_edge() {
     let mut sources = SourceManager::new();
     let kernel = parse_standard_kernel(&mut sources);
-    let empty_chunks = [];
+    let environment = parse_plain_module(&mut sources, "automatic-c.lace", C_CARRIERS)
+        .expect("the complete C component should parse");
+    let primary = parse_plain_module(&mut sources, "automatic-primary.lace", "")
+        .expect("the empty primary should parse");
+    let environment_chunks = [ModuleSyntaxInput::new(0, environment.module())];
+    let primary_chunks = [ModuleSyntaxInput::new(0, primary.module())];
     let catalog = [KnownEnvironmentModule::new(EnvironmentModuleRole::C, "C")];
     let available = [EnvironmentModuleRole::C];
     let environments = [EnvironmentModuleSyntaxInput::new(
         EnvironmentModuleRole::C,
-        LogicalModuleSyntaxInput::new("C", &empty_chunks),
+        LogicalModuleSyntaxInput::new("C", &environment_chunks),
     )];
 
     let checked = check_semantic_program(
@@ -276,7 +285,7 @@ fn automatic_import_policy_creates_one_checked_primary_edge() {
         SemanticProgramInput::new(
             None,
             &environments,
-            LogicalModuleSyntaxInput::new("application", &empty_chunks),
+            LogicalModuleSyntaxInput::new("application", &primary_chunks),
             ParsedScrapSyntaxInput::empty(),
         )
         .with_known_environment_modules(&catalog)
@@ -453,7 +462,11 @@ fn environment_and_primary_modules_are_siblings_beneath_the_prelude() {
     let environment = parse_plain_module(
         &mut sources,
         "environment-c.lace",
-        "func identity(value: Int32) -> Int32 { return value }\n",
+        [
+            C_CARRIERS,
+            "func identity(value: Int32) -> Int32 { return value }\n",
+        ]
+        .concat(),
     )
     .expect("the environment fixture should parse");
     let primary = parse_plain_module(
@@ -650,10 +663,20 @@ fn shared_syntax_keeps_primary_scrap_authority_owner_qualified() {
     // primary owner must still consume the supplied primary scrap inventory.
     // One diagnostic therefore proves that authority follows ModuleID rather
     // than either the CST object's address or its SourceID.
+    let carrier_component = parse_plain_module(
+        environment.sources_mut(),
+        "shared-module-carriers.lace",
+        C_CARRIERS,
+    )
+    .expect("the C carrier chunk should parse");
     let shared_chunks = [ModuleSyntaxInput::new(0, &module)];
+    let environment_chunks = [
+        ModuleSyntaxInput::new(0, &module),
+        ModuleSyntaxInput::new(1, carrier_component.module()),
+    ];
     let environment_modules = [EnvironmentModuleSyntaxInput::new(
         EnvironmentModuleRole::C,
-        LogicalModuleSyntaxInput::new("C", &shared_chunks),
+        LogicalModuleSyntaxInput::new("C", &environment_chunks),
     )];
     let catalog = [KnownEnvironmentModule::new(EnvironmentModuleRole::C, "C")];
     let available = [EnvironmentModuleRole::C];
@@ -731,7 +754,13 @@ fn sibling_modules_receive_independent_operator_base_closures() {
          infix func +(left: Int32, right: Int32) -> Int32 { return left }\n",
     )
     .expect("the shared operator fixture should parse");
-    let environment_chunks = [ModuleSyntaxInput::new(0, shared.module())];
+    let carrier_component =
+        parse_plain_module(&mut sources, "shared-operators-carriers.lace", C_CARRIERS)
+            .expect("the C carrier chunk should parse");
+    let environment_chunks = [
+        ModuleSyntaxInput::new(0, shared.module()),
+        ModuleSyntaxInput::new(1, carrier_component.module()),
+    ];
     let primary_chunks = [ModuleSyntaxInput::new(0, shared.module())];
     let environments = [EnvironmentModuleSyntaxInput::new(
         EnvironmentModuleRole::C,
@@ -775,7 +804,10 @@ fn sibling_modules_receive_independent_operator_base_closures() {
         .expect("the primary closure should resolve")
         .expect("the primary closure should contain plus");
     assert_ne!(c_operator, primary_operator);
-    assert_eq!(metadata.providers_for_module(c.id()).count(), 1);
+    // The environment has one shared metadata-bearing chunk plus the
+    // carrier-only chunk required by its C role. Both retain provider identity,
+    // but only the former contributes the operator resolved above.
+    assert_eq!(metadata.providers_for_module(c.id()).count(), 2);
     assert_eq!(
         metadata
             .providers_for_module(checked.primary_module().id())
@@ -790,8 +822,12 @@ fn check_c_environment(
 ) -> Result<lace_sema::CheckedProgram, lace_sema::SemanticError> {
     let mut sources = SourceManager::new();
     let kernel = parse_standard_kernel(&mut sources);
-    let environment = parse_plain_module(&mut sources, "environment-c.lace", environment_text)
-        .expect("the environment fixture should parse");
+    let environment = parse_plain_module(
+        &mut sources,
+        "environment-c.lace",
+        format!("{C_CARRIERS}{environment_text}"),
+    )
+    .expect("the environment fixture should parse");
     let primary = parse_plain_module(&mut sources, "primary.lace", primary_text)
         .expect("the primary fixture should parse");
     let environment_chunks = [ModuleSyntaxInput::new(0, environment.module())];

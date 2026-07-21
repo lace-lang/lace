@@ -1833,7 +1833,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::FunctionRequirement(_)
             | DeclContentKind::FunctionRequirementParameter(_)
             | DeclContentKind::Implementation(_)
-            | DeclContentKind::BuiltinType(_) => None,
+            | DeclContentKind::BuiltinType(_)
+            | DeclContentKind::TargetCarrier(_) => None,
         }
     }
 

@@ -17,6 +17,10 @@ use lace_sema::{
 };
 use lace_source::SourceManager;
 
+const C_CARRIERS: &str = "target(c_int) type Int;\n\
+                          target(c_size) type Size;\n\
+                          target(c_raw_pointer) type RawPtr;\n";
+
 #[test]
 fn environment_hir_is_a_hidden_dependency_with_typed_binding_origin() {
     let mut sources = SourceManager::new();
@@ -24,9 +28,13 @@ fn environment_hir_is_a_hidden_dependency_with_typed_binding_origin() {
     let environment = parse_plain_module(
         &mut sources,
         "environment-c.lace",
-        "struct Carrier { let value: Int32 }\n\
+        [
+            C_CARRIERS,
+            "struct Carrier { let value: Int32 }\n\
          func main() -> Int32 { return 1 }\n\
          func environment_helper(value: Int32) -> Int32 { return value }\n",
+        ]
+        .concat(),
     )
     .expect("the environment fixture should parse");
     let primary = parse_plain_module(

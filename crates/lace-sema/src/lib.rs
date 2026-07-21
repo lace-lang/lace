@@ -119,6 +119,7 @@ mod struct_checking;
 mod struct_construction;
 mod struct_visibility;
 mod structs;
+mod target_facilities;
 mod types;
 mod while_checking;
 
@@ -146,7 +147,7 @@ pub use declarations::{
     IndexedSyntaxKind, KernelIntrinsicDeclContent, LookupCandidate, NameLookup, NamedDeclName,
     OverloadSet, ProtocolDeclContent, ReservedInterfaceThisBinding, Scope, SourceSyntaxOrigin,
     StructDeclContent, SubstitutionEnvironment, SubstitutionEnvironmentError,
-    SynthesizedDeclOrigin, SynthesizedDeclRole,
+    SynthesizedDeclOrigin, SynthesizedDeclRole, TargetCarrierDeclContent,
 };
 pub use generic_constraints::{
     ConformanceEvidence, GenericConformanceRequirement, GenericConformanceRequirementRef,
@@ -213,6 +214,7 @@ pub use structs::{
     StructFieldSignature, StructFieldSource, StructRuntimeClosure, StructRuntimeGap,
     StructRuntimeReadiness, StructSignature, StructStore, StructStoreError,
 };
+pub use target_facilities::{CheckedTargetCarrier, CheckedTargetFacilityRegistry, TargetCarrier};
 pub use types::{
     BuiltinType, CallableEffects, CallableParameterSignature, ForeignTypeID, FunctionTypeData,
     TrueSubtypeRelation, TrueSubtypeWitness, TypeData, TypeIdentityWitness, TypeProjectionError,
@@ -564,6 +566,7 @@ pub struct CheckedProgram {
     semantic_database: SemanticDatabase,
     compile_time_terms: CompileTimeTermStore,
     kernel: CheckedKernel,
+    target_facilities: CheckedTargetFacilityRegistry,
     prelude: Option<CheckedPrelude>,
     module_inventory: CheckedModuleInventory,
 }
@@ -576,6 +579,11 @@ impl CheckedProgram {
     ///
     pub fn target_description(&self) -> TargetDescription {
         self.target_description
+    }
+
+    /// Returns complete authenticated carrier knowledge for activated target modules.
+    pub fn target_facilities(&self) -> &CheckedTargetFacilityRegistry {
+        &self.target_facilities
     }
 
     /// Returns the program-owned semantic type inventory and relation kernel.
@@ -906,16 +914,18 @@ impl<'syntax> ParsedScrapSyntaxInput<'syntax> {
 
 /// Checked presentation membership for one logical module.
 ///
-/// Nominal structs and executable declarations remain separate semantic kinds,
-/// so this module retains two stable, kind-local inventories without inventing
-/// a cross-kind source order. Struct membership records the module selected by
-/// indexing across all of its physical chunks, including literate declaration
-/// syntax defined in a separate scrap block.
+/// Nominal structs, authenticated target carriers, and executable declarations
+/// remain separate semantic kinds. This module therefore retains three stable,
+/// kind-local inventories without inventing a cross-kind source order. Struct
+/// membership records the module selected by indexing across all of its
+/// physical chunks, including literate declaration syntax defined in a separate
+/// scrap block.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRModule {
     module: ModuleID,
     nominal_structs: Vec<StructID>,
+    target_carriers: Vec<DeclRef>,
     declarations: Vec<HIRDeclaration>,
 }
 
@@ -936,6 +946,16 @@ impl HIRModule {
     ///
     pub fn nominal_structs(&self) -> &[StructID] {
         &self.nominal_structs
+    }
+
+    /// Returns authenticated carrier declarations in kind-local source order.
+    ///
+    /// Carriers are semantic type definitions rather than executable HIR, so
+    /// they remain separate from [`Self::declarations`] just as nominal structs
+    /// do. Every reference retains its exact module and syntax provenance in
+    /// the program-owned declaration index.
+    pub fn target_carriers(&self) -> &[DeclRef] {
+        &self.target_carriers
     }
 
     /// Returns checked declarations in source order.
@@ -3410,6 +3430,8 @@ struct SemanticChecker<'syntax> {
     compile_time_terms: CompileTimeTermStore,
     /// Complete source-backed kernel knowledge established before indexing.
     checked_kernel: Option<CheckedKernel>,
+    /// Complete carrier knowledge published only after component authentication.
+    target_facilities: CheckedTargetFacilityRegistry,
     /// Compiler-bound prelude identities available to source elaboration.
     ///
     /// Role validation precedes implementation and function checking. Keeping
@@ -3699,6 +3721,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             semantic_database: SemanticDatabase::new(),
             compile_time_terms: CompileTimeTermStore::new(),
             checked_kernel: None,
+            target_facilities: CheckedTargetFacilityRegistry::empty(),
             compiler_prelude_roles: None,
             implicit_conversion_graphs: HashMap::new(),
             diagnosed_implicit_conversion_cycles: HashSet::new(),
@@ -4143,6 +4166,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             hir_modules[module.index()] = Some(HIRModule {
                 module,
                 nominal_structs: Vec::new(),
+                target_carriers: Vec::new(),
                 declarations: Vec::new(),
             });
         };
@@ -4681,11 +4705,13 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     /// Checks all admitted logical modules under one atomic semantic owner.
     ///
-    /// The orchestration order is an invariant: allocate one HIR owner per
-    /// ordinary logical module; index every physical chunk into its owner-local
-    /// scope; seal namespace/operator metadata; demand declaration and body
-    /// facts; then assemble the checked inventory. A failed phase may leave
-    /// checker-local recovery state but can never publish a `CheckedProgram`.
+    /// The orchestration order is an invariant: authenticate complete target
+    /// inventories without publication; allocate one HIR owner per ordinary
+    /// logical module; bind the authenticated carriers into their exact owners;
+    /// index every physical chunk into its owner-local scope; seal namespace and
+    /// operator metadata; demand declaration and body facts; then assemble the
+    /// checked inventory. A failed phase may leave checker-local recovery state
+    /// but can never publish a `CheckedProgram`.
     fn check_modules(
         mut self,
         prelude: Option<PreludeSyntaxInput<'syntax>>,
@@ -4705,7 +4731,43 @@ impl<'syntax> SemanticChecker<'syntax> {
             self.module_layout.environment.len(),
             "checker construction and supplied environment inventory must agree",
         );
+        let validated_target_carriers = match target_facilities::authenticate_target_carriers(
+            environment_modules,
+            &self.module_layout,
+            self.target_description,
+        ) {
+            Ok(claims) => claims,
+            Err(diagnostics) => return Err(SemanticError { diagnostics }),
+        };
         let mut hir_modules = self.allocate_module_hir_owners(environment_modules);
+
+        // Authentication above is intentionally non-publishing. Only a complete
+        // set of valid component claims reaches this binding phase, so registry,
+        // lookup, and HIR inventories become visible atomically.
+        for claim in validated_target_carriers {
+            let carrier = claim.carrier();
+            let module = claim.module();
+            let checked_type = self.types.intern_target_carrier_type(carrier);
+            let declaration = self.declarations.bind_target_carrier(claim, checked_type);
+            self.target_facilities.insert(CheckedTargetCarrier::new(
+                carrier,
+                declaration,
+                checked_type,
+                module,
+            ));
+            hir_modules[module.index()]
+                .as_mut()
+                .expect("a carrier's environment module retains one HIR owner")
+                .target_carriers
+                .push(declaration);
+            let inserted = self
+                .claimed_declaration_spans
+                .insert((module, claim.declaration().span()));
+            assert!(inserted, "one authenticated carrier claim is bound once");
+        }
+        self.target_facilities.assert_complete_for_activated_roles(
+            environment_modules.iter().map(|module| module.role()),
+        );
 
         if let Some(prelude) = prelude {
             let metadata_provider = self.register_operator_metadata_provider(
@@ -5226,14 +5288,14 @@ impl<'syntax> SemanticChecker<'syntax> {
         ));
     }
 
-    /// Rejects a parsed target-facility claim before allocating semantic identity.
+    /// Rejects a target-facility claim that authentication did not consume.
     ///
     /// Parsing only proves that source has the internal `target(role)` shape.
-    /// Every source domain currently indexed here lacks the complete authority
-    /// tuple: exact compiler-contributed environment role, trusted provenance,
-    /// role-specific declaration contract, and matching resolved target facts.
-    /// Later target authentication may admit that tuple without weakening this
-    /// ordinary-source forgery boundary.
+    /// Before ordinary indexing starts, target-facility authentication claims
+    /// the exact declarations admitted from compiler-owned C and POSIX modules.
+    /// Any occurrence that reaches this fallback therefore lacks the complete
+    /// authority tuple: exact environment role and module identity, trusted
+    /// provenance, declaration contract, or matching resolved target support.
     fn reject_untrusted_target_facility_declaration(
         &mut self,
         context: DeclarationIndexingContext,
@@ -5980,6 +6042,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                 builtin_type.checked_type().as_compile_time_term()
             }
             DeclContentKind::Struct(structure) => structure.checked_type().as_compile_time_term(),
+            DeclContentKind::TargetCarrier(carrier) => {
+                carrier.checked_type().as_compile_time_term()
+            }
             DeclContentKind::Alias(_) => self.query_alias_value(Some(inference_root), declaration),
             DeclContentKind::Function(_)
             | DeclContentKind::KernelIntrinsic(_)
@@ -6776,6 +6841,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         {
             DeclContentKind::BuiltinType(_)
             | DeclContentKind::Struct(_)
+            | DeclContentKind::TargetCarrier(_)
             | DeclContentKind::Alias(_) => true,
             DeclContentKind::GenericParameter(_) => parameters.iter().any(|parameter| {
                 parameter.declaration().content() == declaration.content()
@@ -7635,6 +7701,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         match content_kind {
             DeclContentKind::BuiltinType(builtin_type) => Some(builtin_type.checked_type()),
             DeclContentKind::Struct(structure) => Some(structure.checked_type()),
+            DeclContentKind::TargetCarrier(carrier) => Some(carrier.checked_type()),
             DeclContentKind::Alias(_) => {
                 let value = self.query_alias_value(Some(inference_root), declaration);
                 self.types
@@ -8183,6 +8250,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 kernel: self
                     .checked_kernel
                     .expect("a successful semantic check requires a complete kernel"),
+                target_facilities: self.target_facilities,
                 prelude,
                 module_inventory,
             })
@@ -8223,6 +8291,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 Some(HIRModule {
                     module: self.module_layout.primary,
                     nominal_structs: Vec::new(),
+                    target_carriers: Vec::new(),
                     declarations: Vec::new(),
                 }),
             ),
@@ -9861,6 +9930,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::Alias(_)
             | DeclContentKind::BuiltinType(_)
             | DeclContentKind::Struct(_)
+            | DeclContentKind::TargetCarrier(_)
             | DeclContentKind::GenericParameter(_)
             | DeclContentKind::FunctionParameter(_)
             | DeclContentKind::Protocol(_)
@@ -9954,6 +10024,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::Alias(_)
             | DeclContentKind::BuiltinType(_)
             | DeclContentKind::Struct(_)
+            | DeclContentKind::TargetCarrier(_)
             | DeclContentKind::Function(_)
             | DeclContentKind::KernelIntrinsic(_)
             | DeclContentKind::Generic(_)
@@ -11331,6 +11402,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::Struct(structure) => Some(SpecializationArgument::CompileTime(
                 structure.checked_type().as_compile_time_term(),
             )),
+            DeclContentKind::TargetCarrier(carrier) => Some(SpecializationArgument::CompileTime(
+                carrier.checked_type().as_compile_time_term(),
+            )),
             DeclContentKind::Alias(_) => Some(SpecializationArgument::CompileTime(
                 self.query_alias_value(Some(inference_root), declaration),
             )),
@@ -11715,7 +11789,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::FunctionRequirementParameter(_)
             | DeclContentKind::Implementation(_)
             | DeclContentKind::BuiltinType(_)
-            | DeclContentKind::Struct(_) => {
+            | DeclContentKind::Struct(_)
+            | DeclContentKind::TargetCarrier(_) => {
                 self.emit_inference_diagnostic(
                     inference_root,
                     Diagnostic::new(

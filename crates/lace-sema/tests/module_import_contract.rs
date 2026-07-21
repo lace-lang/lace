@@ -18,6 +18,11 @@ use lace_sema::{
 };
 use lace_source::SourceManager;
 
+const C_CARRIERS: &str = "target(c_int) type Int;\n\
+                          target(c_size) type Size;\n\
+                          target(c_raw_pointer) type RawPtr;\n";
+const POSIX_CARRIERS: &str = "target(posix_ssize) type SSize;\n";
+
 #[test]
 fn duplicate_explicit_and_automatic_imports_seal_one_exact_edge() {
     let checked = check_activated_modules(
@@ -338,10 +343,18 @@ fn check_activated_modules(
 ) -> Result<CheckedProgram, SemanticProgramCheckError> {
     let mut sources = SourceManager::new();
     let kernel = parse_standard_kernel(&mut sources);
-    let c = parse_plain_module(&mut sources, "import-c.lace", c_source)
-        .expect("the C fixture should parse");
-    let posix = parse_plain_module(&mut sources, "import-posix.lace", posix_source)
-        .expect("the POSIX fixture should parse");
+    let c = parse_plain_module(
+        &mut sources,
+        "import-c.lace",
+        format!("{C_CARRIERS}{c_source}"),
+    )
+    .expect("the C fixture should parse");
+    let posix = parse_plain_module(
+        &mut sources,
+        "import-posix.lace",
+        format!("{POSIX_CARRIERS}{posix_source}"),
+    )
+    .expect("the POSIX fixture should parse");
     let primary = primary_sources
         .iter()
         .enumerate()
@@ -400,8 +413,8 @@ fn check_catalog_case(
     let kernel = parse_standard_kernel(&mut sources);
     let primary = parse_plain_module(&mut sources, "catalog-import-primary.lace", primary_source)
         .expect("the import fixture should parse");
-    let c = parse_plain_module(&mut sources, "catalog-import-c.lace", "")
-        .expect("the empty C component should parse");
+    let c = parse_plain_module(&mut sources, "catalog-import-c.lace", C_CARRIERS)
+        .expect("the complete C component should parse");
     let primary_chunks = [ModuleSyntaxInput::new(0, primary.module())];
     let c_chunks = [ModuleSyntaxInput::new(0, c.module())];
     let activated = [EnvironmentModuleSyntaxInput::new(

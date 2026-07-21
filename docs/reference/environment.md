@@ -169,14 +169,18 @@ It adds no runtime contract or provider, native input, foreign symbol, executabl
 The driver loads it because automatic-import policy places its role in the initial activation set, not merely because the compiler knows its catalog name or the profile makes it available.
 Primary source may consequently qualify `TestCore` declarations without writing an import, while the checked import graph still records the exact automatic edge.
 
-`C` is an ordinary foreign-module shell and `POSIX` is an ordinary platform-module shell.
+`C` is an ordinary foreign module and `POSIX` is an ordinary platform module.
 `hosted-native-test` makes each available for explicit import only when the independently selected target publishes the corresponding audited ABI capability, and imports neither automatically.
 The current prototype publishes both capabilities for its x86-64 GNU/Linux
 default-LP64 host configuration and publishes neither on other host
 configurations, including the distinct x32 ABI.
 A valid import activates the exact component; pure source activates neither, and importing one does not load the other unless an activated component explicitly imports it.
-The current comment-only shells declare no carrier type, ABI fact, foreign callable, platform operation, runtime requirement, native symbol, or link input.
-Populating those modules begins with the target-aware C ABI work in later implementation.
+The compiler-owned sources declare the authenticated carrier identities `C.Int`,
+`C.Size`, `C.RawPtr`, and `POSIX.SSize`. Their physical ABI facts remain solely
+in the resolved target description rather than being copied into source.
+The modules currently declare no foreign callable or platform operation, and
+merely importing their carrier metadata introduces no runtime requirement,
+native symbol, or link input.
 
 Environment provenance is selected from the physical compiler component
 catalog. Equal source bytes, a matching module spelling, or a virtual-looking

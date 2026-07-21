@@ -1,2 +1,6 @@
-// Compiler-distributed shell for the explicit-import POSIX platform module.
-// This shell intentionally declares no platform operations or native dependencies.
+// Compiler-owned declarations for the explicit-import POSIX platform module.
+//
+// The carrier's identity is authenticated here, while its width, alignment,
+// and signedness remain facts of the resolved target description. No platform
+// operation or native dependency is introduced merely by importing POSIX.
+target(posix_ssize) type SSize;

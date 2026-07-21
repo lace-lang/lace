@@ -19,10 +19,10 @@
 //!
 //! # Approach
 //!
-//! [`lower_checked_program`] first preflights every nominal struct against the
-//! semantic runtime-readiness closure. This check keeps valid but unsupported
-//! source constructs out of the implementation lowerer while preserving exact
-//! field-annotation provenance. Runtime-ready structs then enter a two-phase
+//! [`lower_checked_program`] first preflights function signatures and every
+//! nominal struct against the semantic runtime-readiness closure. This check
+//! keeps valid but unsupported source constructs out of the implementation
+//! lowerer while preserving exact source provenance. Runtime-ready structs then enter a two-phase
 //! translation: every nominal identity is reserved before any checked field
 //! type is lowered, and complete definitions are populated afterward.
 //!
@@ -58,7 +58,7 @@ use lace_sema::{
     ImplementationKind, KernelIntrinsic, NeutralCompileTimeTerm, NormalizationEnvironment,
     ProtocolConstructorID, ProtocolPropositionID, ProtocolSignature, SemanticFact, SemanticQuery,
     StoredFieldMutability, StructDefinition, StructID, StructRuntimeReadiness, StructSignature,
-    SubstitutionEnvironment, SubstitutionEnvironmentID, SynthesizedDeclRole,
+    SubstitutionEnvironment, SubstitutionEnvironmentID, SynthesizedDeclRole, TargetCarrier,
     TypeConvertibilityWitness, TypeData, TypeID,
 };
 use lace_source::Span;
@@ -98,17 +98,33 @@ pub fn lower_checked_program(
     Ok(Lowerer::new(program).lower())
 }
 
-/// Returns diagnostics for checked nominal types that generic LIR cannot preserve.
+/// Returns diagnostics for checked runtime types that generic LIR cannot preserve.
 ///
-/// Semantic runtime readiness is transitive: several enclosing structs may
-/// report the same unsupported terminal field. The terminal
-/// [`lace_sema::FieldID`] is the source fact that needs a remedy, so
-/// deduplicating that identity produces one diagnostic without discarding its
-/// exact annotation or checked type.
+/// Direct carrier signatures are checked across module-presented functions and
+/// the separate implementation-member inventory. Semantic struct readiness is
+/// transitive: several enclosing structs may report the same unsupported
+/// terminal field. The terminal [`lace_sema::FieldID`] is the source fact that
+/// needs a remedy, so deduplicating that identity produces one diagnostic
+/// without discarding its exact annotation or checked type.
 ///
 fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic> {
     let mut diagnosed_terminal_fields = HashSet::new();
     let mut diagnostics = Vec::new();
+
+    // Merely activating or importing a compiler environment publishes metadata,
+    // not runtime values. Module HIR covers module-, prelude-, and environment-
+    // owned executable signatures; the following dedicated pass covers members
+    // kept only in the implementation inventory. Carrier declarations themselves
+    // deliberately remain outside both walks.
+    for module in program.module_inventory().iter() {
+        let Some(hir) = module.hir() else {
+            continue;
+        };
+        for declaration in hir.declarations() {
+            diagnose_unsupported_signature_carriers(program, declaration, &mut diagnostics);
+        }
+    }
+    diagnose_unsupported_implementation_member_carriers(program, &mut diagnostics);
 
     for definition in program.structs().definitions() {
         let readiness = program
@@ -137,19 +153,35 @@ fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic
                     .expect("a runtime-readiness path must name a checked stored field");
                 let unsupported_type =
                     format_diagnostic_display(&program.types().display(gap.unsupported_type()));
-                diagnostics.push(Diagnostic::new(
-                    Severity::Error,
-                    "generic LIR cannot represent a struct field's runtime type",
-                    Label::new(
-                        field.annotation_span(),
-                        format!(
-                            "field type `{unsupported_type}` is outside the current generic-LIR runtime vocabulary"
+                if matches!(
+                    program.types().data(gap.unsupported_type().type_id()),
+                    Some(TypeData::TargetCarrier(_))
+                ) {
+                    diagnostics.push(Diagnostic::new(
+                        Severity::Error,
+                        "generic LIR cannot represent target-carrier runtime values yet",
+                        Label::new(
+                            field.annotation_span(),
+                            format!(
+                                "stored field type `{unsupported_type}` requires target-carrier lowering"
+                            ),
                         ),
-                    ),
-                )
-                .with_note(
-                    "semantic checking accepted this type; this is a compiler capability limitation",
-                ));
+                    ));
+                } else {
+                    diagnostics.push(Diagnostic::new(
+                        Severity::Error,
+                        "generic LIR cannot represent a struct field's runtime type",
+                        Label::new(
+                            field.annotation_span(),
+                            format!(
+                                "field type `{unsupported_type}` is outside the current generic-LIR runtime vocabulary"
+                            ),
+                        ),
+                    )
+                    .with_note(
+                        "semantic checking accepted this type; this is a compiler capability limitation",
+                    ));
+                }
             }
             StructRuntimeReadiness::Poisoned => {
                 unreachable!(
@@ -161,6 +193,135 @@ fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic
     }
 
     diagnostics
+}
+
+/// Checks executable members omitted from kind-local module HIR presentation.
+///
+/// Implementation members retain checked function bodies in the semantic
+/// database and enter generic LIR through the program-wide implementation
+/// inventory. They therefore require the same signature gate as functions
+/// presented directly by an [`lace_sema::HIRModule`].
+fn diagnose_unsupported_implementation_member_carriers(
+    program: &CheckedProgram,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for implementation_binding in program.declarations().implementation_bindings() {
+        let implementation_binding = program
+            .declarations()
+            .binding(*implementation_binding)
+            .expect("an implementation inventory entry retains its binding");
+        let implementation_content =
+            concrete_content_under_generic(program, implementation_binding.outermost_content());
+        let DeclContentKind::Implementation(implementation) = program
+            .declarations()
+            .content(implementation_content)
+            .expect("an implementation binding retains its concrete content")
+            .kind()
+        else {
+            unreachable!("the implementation inventory contains implementation bindings")
+        };
+
+        for member_binding in implementation.direct_members() {
+            let member_binding = program
+                .declarations()
+                .binding(*member_binding)
+                .expect("a direct implementation member retains its binding");
+            let member_content =
+                concrete_content_under_generic(program, member_binding.outermost_content());
+            if !matches!(
+                program
+                    .declarations()
+                    .content(member_content)
+                    .expect("a direct implementation member retains its content")
+                    .kind(),
+                DeclContentKind::Function(_)
+            ) {
+                continue;
+            }
+            let function = program
+                .function_definition(member_content)
+                .expect("a checked implementation function retains its body fact");
+            diagnose_unsupported_function_signature_carriers(program, function, diagnostics);
+        }
+    }
+}
+
+/// Removes the optional generic wrapper from one indexed declaration.
+fn concrete_content_under_generic(
+    program: &CheckedProgram,
+    content: DeclContentID,
+) -> DeclContentID {
+    match program
+        .declarations()
+        .content(content)
+        .expect("an indexed binding retains its outermost content")
+        .kind()
+    {
+        DeclContentKind::Generic(generic) => generic.inner_content(),
+        _ => content,
+    }
+}
+
+/// Diagnoses target carriers only where one executable signature needs a value.
+fn diagnose_unsupported_signature_carriers(
+    program: &CheckedProgram,
+    declaration: &HIRDeclaration,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let function = match declaration {
+        HIRDeclaration::Function(function) => function,
+        HIRDeclaration::Generic(generic) => {
+            return diagnose_unsupported_signature_carriers(
+                program,
+                generic.inner_declaration(),
+                diagnostics,
+            );
+        }
+    };
+
+    diagnose_unsupported_function_signature_carriers(program, function, diagnostics);
+}
+
+/// Diagnoses direct target-carrier values in one parametrically checked function.
+fn diagnose_unsupported_function_signature_carriers(
+    program: &CheckedProgram,
+    function: &HIRFunction,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for parameter in function.parameters() {
+        if matches!(
+            program.types().data(parameter.checked_type().type_id()),
+            Some(TypeData::TargetCarrier(_))
+        ) {
+            let type_name =
+                format_diagnostic_display(&program.types().display(parameter.checked_type()));
+            diagnostics.push(Diagnostic::new(
+                Severity::Error,
+                "generic LIR cannot represent target-carrier runtime values yet",
+                Label::new(
+                    parameter.span(),
+                    format!(
+                        "runtime parameter type `{type_name}` requires target-carrier lowering"
+                    ),
+                ),
+            ));
+        }
+    }
+
+    if matches!(
+        program.types().data(function.return_type().type_id()),
+        Some(TypeData::TargetCarrier(_))
+    ) {
+        let type_name = format_diagnostic_display(&program.types().display(function.return_type()));
+        diagnostics.push(Diagnostic::new(
+            Severity::Error,
+            "generic LIR cannot represent target-carrier runtime values yet",
+            Label::new(
+                function.name_span(),
+                format!("runtime result type `{type_name}` requires target-carrier lowering"),
+            ),
+        ));
+    }
 }
 
 type RequirementKey = (DeclContentID, usize);
@@ -491,6 +652,10 @@ impl<'program> Lowerer<'program> {
             DeclContentKind::Alias(_)
             | DeclContentKind::BuiltinType(_)
             | DeclContentKind::KernelIntrinsic(_) => {}
+            DeclContentKind::TargetCarrier(carrier) => panic!(
+                "target carrier {} entered executable generic-LIR reachability",
+                carrier.carrier().qualified_name(),
+            ),
             DeclContentKind::Struct(structure) => {
                 self.ensure_struct(structure.struct_id());
             }
@@ -850,6 +1015,9 @@ impl<'program> Lowerer<'program> {
                         .declaration_span_for_binding(key)
                         .expect("kernel binding retains its trusted declaration span"),
                 },
+                DeclOrigin::TargetFacility(_) => {
+                    unreachable!("target-carrier bindings never enter executable generic LIR")
+                }
             };
             self.bindings[index] = Some(GenericLIRBinding {
                 id: GenericLIRBindingID::new(self.owner, index),
@@ -911,6 +1079,9 @@ impl<'program> Lowerer<'program> {
                 ),
                 DeclContentKind::KernelIntrinsic(intrinsic) => {
                     GenericLIRDeclarationKind::KernelIntrinsic(lower_kernel(intrinsic.intrinsic()))
+                }
+                DeclContentKind::TargetCarrier(_) => {
+                    unreachable!("target-carrier declarations are checked-HIR metadata only")
                 }
             };
             self.declarations[index] = Some(GenericLIRDeclaration {
@@ -1465,6 +1636,17 @@ impl<'program> Lowerer<'program> {
                     descriptor,
                     GenericLIRCompileTimeTermKind::Concrete(
                         GenericLIRConcreteValue::NominalStructType(structure),
+                    ),
+                )
+            }
+            TypeData::TargetCarrier(carrier) => {
+                let descriptor = GenericLIRCompileTimeTermType::Known(GenericLIRType::new(
+                    self.builtin_term(GenericLIRBuiltinType::Type),
+                ));
+                self.intern_term(
+                    descriptor,
+                    GenericLIRCompileTimeTermKind::Concrete(
+                        GenericLIRConcreteValue::TargetCarrierType(lower_target_carrier(carrier)),
                     ),
                 )
             }
@@ -2113,6 +2295,16 @@ fn lower_builtin(builtin: BuiltinType) -> GenericLIRBuiltinType {
         BuiltinType::Protocol => GenericLIRBuiltinType::Protocol,
         BuiltinType::Type => GenericLIRBuiltinType::Type,
         BuiltinType::Unit => GenericLIRBuiltinType::Unit,
+    }
+}
+
+/// Rehomes target identity without copying target-description layout facts.
+fn lower_target_carrier(carrier: TargetCarrier) -> GenericLIRTargetCarrier {
+    match carrier {
+        TargetCarrier::CInt => GenericLIRTargetCarrier::CInt,
+        TargetCarrier::CSize => GenericLIRTargetCarrier::CSize,
+        TargetCarrier::CRawPointer => GenericLIRTargetCarrier::CRawPointer,
+        TargetCarrier::POSIXSSize => GenericLIRTargetCarrier::POSIXSSize,
     }
 }
 

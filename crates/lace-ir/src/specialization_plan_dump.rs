@@ -183,6 +183,9 @@ pub(crate) fn format_term(
         CanonicalSpecializationTermKind::Concrete(value) => match value {
             CanonicalSpecializationValue::SignedInteger { value, .. } => value.to_string(),
             CanonicalSpecializationValue::BuiltinType(type_) => format!("{type_:?}"),
+            CanonicalSpecializationValue::TargetCarrierType(carrier) => {
+                carrier.qualified_name().to_owned()
+            }
             CanonicalSpecializationValue::NominalStructType(structure) => program
                 .struct_definition(*structure)
                 .and_then(|definition| program.declaration(definition.declaration()))

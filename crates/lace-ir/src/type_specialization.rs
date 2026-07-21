@@ -1341,6 +1341,9 @@ impl LinkageEncoder<'_> {
                 CanonicalSpecializationValue::BuiltinType(type_) => {
                     fields("b", [builtin_type_code(*type_).to_owned()])
                 }
+                CanonicalSpecializationValue::TargetCarrierType(carrier) => {
+                    fields("t", [target_carrier_code(*carrier).to_owned()])
+                }
                 CanonicalSpecializationValue::NominalStructType(structure) => {
                     fields("n", [self.nominal_struct_identity(*structure)])
                 }
@@ -1733,6 +1736,15 @@ fn builtin_type_code(type_: crate::GenericLIRBuiltinType) -> &'static str {
         crate::GenericLIRBuiltinType::Protocol => "protocol",
         crate::GenericLIRBuiltinType::Type => "type",
         crate::GenericLIRBuiltinType::Unit => "unit",
+    }
+}
+
+fn target_carrier_code(carrier: crate::GenericLIRTargetCarrier) -> &'static str {
+    match carrier {
+        crate::GenericLIRTargetCarrier::CInt => "c-int",
+        crate::GenericLIRTargetCarrier::CSize => "c-size",
+        crate::GenericLIRTargetCarrier::CRawPointer => "c-raw-pointer",
+        crate::GenericLIRTargetCarrier::POSIXSSize => "posix-ssize",
     }
 }
 

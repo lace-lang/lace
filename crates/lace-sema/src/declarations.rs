@@ -36,6 +36,7 @@ use lace_syntax::{
 
 use crate::kernel::{CheckedKernelIntrinsicClaim, ValidatedKernelTypeClaim};
 use crate::modules::SemanticModuleLayout;
+use crate::target_facilities::{TargetCarrier, ValidatedTargetCarrierClaim};
 use crate::{
     CheckedKernelIntrinsicSignature, CheckedTypeTerm, CompileTimeNormalForm, ConformanceEvidence,
     DeclBindingID, DeclContentID, KernelIntrinsic, KernelPrimitiveTypeRole, ModuleID, ScopeID,
@@ -80,6 +81,8 @@ pub enum IndexedSyntaxKind {
     KernelTypeDeclaration,
     /// A trusted compiler-kernel intrinsic callable declaration occurrence.
     KernelFunctionDeclaration,
+    /// An authenticated target-owned carrier type declaration occurrence.
+    TargetCarrierDeclaration,
     /// An alias declaration occurrence.
     AliasDeclaration,
     /// A function declaration occurrence.
@@ -296,6 +299,8 @@ pub enum DeclOrigin {
     Synthesized(SynthesizedDeclOrigin),
     /// The declaration was bound from exact trusted compiler-kernel syntax.
     Kernel(SyntaxID),
+    /// The declaration was authenticated from a compiler-owned target component.
+    TargetFacility(SyntaxID),
 }
 
 /// One logical declaration, with optional lexical lookup participation.
@@ -393,6 +398,8 @@ pub enum DeclContentKind {
     BuiltinType(BuiltinTypeDeclContent),
     /// An irreducible callable supplied by the compiler's semantic kernel.
     KernelIntrinsic(KernelIntrinsicDeclContent),
+    /// A target-owned carrier authenticated from an exact environment component.
+    TargetCarrier(TargetCarrierDeclContent),
 }
 
 /// Concrete content for a transparent compile-time alias.
@@ -422,6 +429,28 @@ impl StructDeclContent {
 
     /// Returns the canonical checked type introduced by this declaration.
     ///
+    pub fn checked_type(self) -> CheckedTypeTerm {
+        self.checked_type
+    }
+}
+
+/// Type-denoting content for one authenticated target-owned carrier.
+///
+/// The carrier identity selects a target fact but does not copy its ABI layout.
+/// `checked_type` is the canonical type term published by qualified lookup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TargetCarrierDeclContent {
+    carrier: TargetCarrier,
+    checked_type: CheckedTypeTerm,
+}
+
+impl TargetCarrierDeclContent {
+    /// Returns the authenticated target-carrier identity.
+    pub fn carrier(self) -> TargetCarrier {
+        self.carrier
+    }
+
+    /// Returns the canonical checked type introduced by this declaration.
     pub fn checked_type(self) -> CheckedTypeTerm {
         self.checked_type
     }
@@ -1613,7 +1642,8 @@ impl DeclarationIndex {
         let syntax = match self.binding(binding)?.origin() {
             DeclOrigin::Source(syntax)
             | DeclOrigin::Prelude(syntax)
-            | DeclOrigin::Kernel(syntax) => syntax,
+            | DeclOrigin::Kernel(syntax)
+            | DeclOrigin::TargetFacility(syntax) => syntax,
             DeclOrigin::Synthesized(_) => return None,
         };
 
@@ -1632,7 +1662,10 @@ impl DeclarationIndex {
             DeclOrigin::Synthesized(origin) => origin
                 .diagnostic_anchor()
                 .or_else(|| self.diagnostic_span_for_binding(origin.parent())),
-            DeclOrigin::Source(_) | DeclOrigin::Prelude(_) | DeclOrigin::Kernel(_) => binding_data
+            DeclOrigin::Source(_)
+            | DeclOrigin::Prelude(_)
+            | DeclOrigin::Kernel(_)
+            | DeclOrigin::TargetFacility(_) => binding_data
                 .name()
                 .written_span()
                 .or_else(|| self.declaration_span_for_binding(binding)),
@@ -3385,6 +3418,61 @@ impl DeclarationIndex {
         )
     }
 
+    /// Binds one already-authenticated target-carrier claim into its exact module.
+    ///
+    /// Authentication is deliberately complete before this mutating operation
+    /// runs. Binding therefore cannot expose a partial C or POSIX inventory even
+    /// transiently through a successful checked program.
+    pub(crate) fn bind_target_carrier(
+        &mut self,
+        claim: ValidatedTargetCarrierClaim<'_>,
+        checked_type: CheckedTypeTerm,
+    ) -> DeclRef {
+        let carrier = claim.carrier();
+        let module = claim.module();
+        let declaration = claim.declaration();
+        let type_declaration = claim.type_declaration();
+        assert_eq!(
+            type_declaration.name().text(),
+            carrier.declaration_name(),
+            "target-carrier binding requires a validated declaration name",
+        );
+        let containing_scope = self
+            .module_scope_for(module)
+            .expect("an authenticated carrier module retains its root scope");
+        let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+        self.syntaxes.push(IndexedSyntax {
+            origin: SourceSyntaxOrigin {
+                code_block_index: claim.code_block_index(),
+                span: declaration.span(),
+            },
+            kind: IndexedSyntaxKind::TargetCarrierDeclaration,
+        });
+        let binding_id = DeclBindingID::new(self.program, self.bindings.len());
+        let content_id = DeclContentID::new(self.program, self.contents.len());
+
+        self.bindings.push(DeclBinding {
+            origin: DeclOrigin::TargetFacility(syntax_id),
+            module,
+            name: DeclName::named(
+                type_declaration.name().text(),
+                Some(type_declaration.name().span()),
+            ),
+            containing_scope,
+            outermost_content: content_id,
+        });
+        self.contents.push(DeclContent {
+            binding: binding_id,
+            outer_content: None,
+            kind: DeclContentKind::TargetCarrier(TargetCarrierDeclContent {
+                carrier,
+                checked_type,
+            }),
+        });
+        self.insert_binding_into_scope(binding_id);
+        self.reference_to_content(content_id)
+    }
+
     /// Binds one validated intrinsic claim and its checked source signature.
     ///
     /// The caller validates all five signatures before invoking this operation,
@@ -3530,7 +3618,10 @@ impl DeclarationIndex {
                         "a named binding requires a nonempty lookup spelling"
                     );
                     match binding.origin() {
-                        DeclOrigin::Source(_) | DeclOrigin::Prelude(_) | DeclOrigin::Kernel(_) => {
+                        DeclOrigin::Source(_)
+                        | DeclOrigin::Prelude(_)
+                        | DeclOrigin::Kernel(_)
+                        | DeclOrigin::TargetFacility(_) => {
                             assert!(
                                 name.written_span().is_some(),
                                 "a named source-backed binding requires a written name span"

@@ -16,6 +16,12 @@
 //! preserves their ordered, label-sensitive identity through specialization
 //! without claiming that executable function values, indirect calls, or a
 //! native function-value ABI are available.
+//! Target-carrier type identities follow the same metadata/runtime split:
+//! compile-time terms can preserve `C.Int` or `POSIX.SSize` as specialization
+//! arguments. Semantic-to-LIR preflight rejects directly carrier-typed function
+//! signatures and stored fields. A symbolic runtime type may remain valid in a
+//! generic template, but closing it to a carrier stops at the monomorphic seal
+//! with a focused capability diagnostic.
 //!
 //! Nominal structs follow the opposite identity rule: their arena identity, not
 //! their field shape, determines type equality. Complete ordered definitions
@@ -946,7 +952,9 @@ impl GenericLIRProgram {
                     self.struct_definition(*structure)
                         .expect("nominal struct types belong to their generic LIR program");
                 }
-                GenericLIRConcreteValue::BuiltinType(_) | GenericLIRConcreteValue::Universe(_) => {}
+                GenericLIRConcreteValue::BuiltinType(_)
+                | GenericLIRConcreteValue::TargetCarrierType(_)
+                | GenericLIRConcreteValue::Universe(_) => {}
             },
             GenericLIRCompileTimeTermKind::Binder(reference) => {
                 self.binder(reference.binder())
@@ -1770,6 +1778,12 @@ pub enum GenericLIRConcreteValue {
         value: i128,
     },
     BuiltinType(GenericLIRBuiltinType),
+    /// The compile-time type value for one target-owned carrier identity.
+    ///
+    /// This metadata does not assert that generic LIR can represent runtime
+    /// values of the type. Runtime signatures and storage are rejected by the
+    /// lowering preflight until target-aware physical lowering exists.
+    TargetCarrierType(GenericLIRTargetCarrier),
     /// The canonical compile-time value denoting one nominal runtime type.
     ///
     NominalStructType(GenericLIRStructID),
@@ -1788,6 +1802,30 @@ pub enum GenericLIRBuiltinType {
     Protocol,
     Type,
     Unit,
+}
+
+/// Target-carrier identities preserved without semantic-arena ownership.
+///
+/// ABI layout is intentionally absent. The selected target description remains
+/// the sole authority for physical facts when later lowering gains support.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum GenericLIRTargetCarrier {
+    CInt,
+    CSize,
+    CRawPointer,
+    POSIXSSize,
+}
+
+impl GenericLIRTargetCarrier {
+    /// Returns the unambiguous Lace spelling used by debug presentations.
+    pub const fn qualified_name(self) -> &'static str {
+        match self {
+            Self::CInt => "C.Int",
+            Self::CSize => "C.Size",
+            Self::CRawPointer => "C.RawPtr",
+            Self::POSIXSSize => "POSIX.SSize",
+        }
+    }
 }
 
 /// Compile-time operations the first generic LIR can preserve structurally.

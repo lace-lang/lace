@@ -380,6 +380,8 @@ pub enum CanonicalSpecializationValue {
         value: i128,
     },
     BuiltinType(GenericLIRBuiltinType),
+    /// One closed target-carrier type identity with no copied ABI layout.
+    TargetCarrierType(crate::GenericLIRTargetCarrier),
     /// A closed nominal type that preserves its source generic-LIR identity.
     ///
     NominalStructType(crate::GenericLIRStructID),
@@ -1495,6 +1497,9 @@ impl<'program> Planner<'program> {
                         },
                         GenericLIRConcreteValue::BuiltinType(type_) => {
                             CanonicalSpecializationValue::BuiltinType(*type_)
+                        }
+                        GenericLIRConcreteValue::TargetCarrierType(carrier) => {
+                            CanonicalSpecializationValue::TargetCarrierType(*carrier)
                         }
                         GenericLIRConcreteValue::NominalStructType(structure) => {
                             CanonicalSpecializationValue::NominalStructType(*structure)

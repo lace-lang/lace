@@ -1,9 +1,10 @@
-//! Public driver contracts for demand-loaded C and POSIX module shells.
+//! Public driver contracts for demand-loaded C and POSIX target facilities.
 //!
-//! The physical modules are deliberately empty ordinary Lace source. These
-//! tests therefore concentrate on the environment boundary itself: catalog
-//! knowledge, profile availability, activation, source and semantic identity,
-//! checked import provenance, and the absence of runtime or native effects.
+//! The physical modules declare authenticated carrier types but no executable
+//! operations. These tests therefore concentrate on the environment boundary:
+//! catalog knowledge, profile availability, activation, source and semantic
+//! identity, checked import provenance, and the absence of runtime or native
+//! effects when the metadata remains unused.
 
 use std::fs;
 use std::path::Path;
@@ -12,7 +13,7 @@ use lace_driver::{
     compile_source_files_with_options, CompileFailureClass, CompileFailureDomain, CompileOptions,
     EmitKind, EnvironmentModuleRole, EnvironmentProfile, NativeLinkInput,
 };
-use lace_sema::{CheckedModuleImportProvenance, CheckedModuleProvenance};
+use lace_sema::{CheckedModuleImportProvenance, CheckedModuleProvenance, TargetCarrier};
 use lace_source::Span;
 use lace_target::{resolve_target, Target};
 
@@ -55,6 +56,12 @@ fn hosted_activation_follows_only_explicit_first_demand() {
         &c,
         &[EnvironmentModuleRole::TestCore, EnvironmentModuleRole::C],
     );
+    let c_program = &c.checked_programs()[0];
+    assert_eq!(c_program.target_facilities().carriers().count(), 3);
+    assert!(c_program
+        .target_facilities()
+        .carrier(TargetCarrier::POSIXSSize)
+        .is_none());
 
     let posix = compile_hir(
         sandbox.path(),
@@ -69,6 +76,12 @@ fn hosted_activation_follows_only_explicit_first_demand() {
             EnvironmentModuleRole::POSIX,
         ],
     );
+    let posix_program = &posix.checked_programs()[0];
+    assert_eq!(posix_program.target_facilities().carriers().count(), 1);
+    assert!(posix_program
+        .target_facilities()
+        .carrier(TargetCarrier::CInt)
+        .is_none());
 
     let both = compile_hir(
         sandbox.path(),
@@ -103,8 +116,8 @@ fn hosted_activation_follows_only_explicit_first_demand() {
         "<lace-posix>",
     );
     assert_ne!(components[1].source_id(), components[2].source_id());
-    assert!(components[1].module().declarations().is_empty());
-    assert!(components[2].module().declarations().is_empty());
+    assert_eq!(components[1].module().declarations().len(), 3);
+    assert_eq!(components[2].module().declarations().len(), 1);
 
     let program = &both.checked_programs()[0];
     let c_module = program
@@ -126,6 +139,30 @@ fn hosted_activation_follows_only_explicit_first_demand() {
         c_module.declaration_scope(),
         posix_module.declaration_scope()
     );
+    assert_eq!(
+        c_module
+            .hir()
+            .expect("C should retain semantic presentation")
+            .target_carriers()
+            .len(),
+        3,
+    );
+    assert_eq!(
+        posix_module
+            .hir()
+            .expect("POSIX should retain semantic presentation")
+            .target_carriers()
+            .len(),
+        1,
+    );
+    assert!(program
+        .target_facilities()
+        .carrier(TargetCarrier::CInt)
+        .is_some());
+    assert!(program
+        .target_facilities()
+        .carrier(TargetCarrier::POSIXSSize)
+        .is_some());
 
     let primary = program.primary_module();
     for module in [c_module, posix_module] {
@@ -240,11 +277,11 @@ fn minimal_imports_distinguish_known_unavailable_modules_from_unknown_names() {
 }
 
 #[test]
-fn empty_shells_leave_llvm_and_native_dependency_axes_unchanged() {
+fn unused_carriers_leave_llvm_and_native_dependency_axes_unchanged() {
     if !host_provides_foreign_module_shells() {
         return;
     }
-    let sandbox = tempfile::tempdir().expect("empty-shell native sandbox");
+    let sandbox = tempfile::tempdir().expect("unused-carrier native sandbox");
     let pure_path = sandbox.path().join("pure.lace");
     let imported_path = sandbox.path().join("imported.lace");
     fs::write(&pure_path, MAIN).expect("write pure source");
@@ -256,7 +293,7 @@ fn empty_shells_leave_llvm_and_native_dependency_axes_unchanged() {
             [path],
             CompileOptions::new(Target::Host, profile, EmitKind::LLVMIR),
         )
-        .expect("empty environment shells should lower")
+        .expect("unused target-carrier metadata should lower")
     };
     let minimal_pure = llvm(&pure_path, EnvironmentProfile::MinimalHostTest);
     let hosted_pure = llvm(&pure_path, EnvironmentProfile::HostedNativeTest);

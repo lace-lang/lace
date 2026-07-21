@@ -1,2 +1,10 @@
-// Compiler-distributed shell for the explicit-import C interoperability module.
-// This shell intentionally declares no ABI carriers, foreign callables, or native dependencies.
+// Compiler-owned declarations for the explicit-import C interoperability module.
+//
+// These claims name target-dependent carrier identities. Their layout is not
+// encoded here: semantic authentication combines this exact component role
+// with the resolved target description, and later ABI lowering consumes that
+// retained target evidence. Importing the declarations alone adds no foreign
+// symbol or native-library dependency.
+target(c_int) type Int;
+target(c_size) type Size;
+target(c_raw_pointer) type RawPtr;
