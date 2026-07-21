@@ -931,6 +931,9 @@ impl LinkageEncoder<'_> {
                 CanonicalSpecializationValue::BuiltinType(type_) => {
                     fields("b", [builtin_type_code(*type_).to_owned()])
                 }
+                CanonicalSpecializationValue::NominalStructType(structure) => {
+                    fields("n", [self.nominal_struct_identity(*structure)])
+                }
                 CanonicalSpecializationValue::Universe(level) => fields("v", [level.to_string()]),
                 CanonicalSpecializationValue::ProtocolConstructor(constructor) => {
                     fields("c", [self.protocol_identity(*constructor)])
@@ -1125,6 +1128,9 @@ impl LinkageEncoder<'_> {
             .expect("a mangled declaration belongs to its generic LIR program");
         let identity = match declaration.kind() {
             crate::GenericLIRDeclarationKind::Alias => fields("alias", [self.binding_identity(id)]),
+            crate::GenericLIRDeclarationKind::Struct(structure) => {
+                fields("struct", [self.nominal_struct_identity(structure)])
+            }
             crate::GenericLIRDeclarationKind::Function(function) => {
                 self.function_identity(function)
             }
@@ -1200,6 +1206,43 @@ impl LinkageEncoder<'_> {
         fields("de", [identity])
     }
 
+    /// Names a nominal type by its lookup domain and source binding.
+    ///
+    /// User modules may deliberately shadow a prelude struct with the same
+    /// spelling. Generic-LIR publication proves each domain contains at most
+    /// one struct under a given name, so the domain discriminator plus binding
+    /// text is a stable, injective coordinate without process-owned arena IDs.
+    ///
+    fn nominal_struct_identity(&self, structure: crate::GenericLIRStructID) -> String {
+        let definition = self
+            .source
+            .struct_definition(structure)
+            .expect("a mangled nominal type belongs to its generic LIR program");
+        let declaration = self
+            .source
+            .declaration(definition.declaration())
+            .expect("a mangled nominal definition resolves its declaration");
+        let binding = self
+            .source
+            .binding(declaration.binding())
+            .expect("a mangled nominal declaration resolves its binding");
+        let domain = match binding.origin() {
+            crate::GenericLIRBindingOrigin::Source { .. } => "source",
+            crate::GenericLIRBindingOrigin::Prelude { .. } => "prelude",
+            crate::GenericLIRBindingOrigin::Synthesized { .. }
+            | crate::GenericLIRBindingOrigin::Kernel => {
+                unreachable!("published nominal structs originate in source or the prelude")
+            }
+        };
+        fields(
+            "nominal",
+            [
+                domain.to_owned(),
+                self.binding_identity(definition.declaration()),
+            ],
+        )
+    }
+
     fn binding_identity(&self, declaration: GenericLIRDeclarationID) -> String {
         let declaration = self
             .source
@@ -1272,7 +1315,11 @@ fn builtin_type_code(type_: crate::GenericLIRBuiltinType) -> &'static str {
 #[cfg(test)]
 mod tests {
     use lace_literate::TokenRange;
-    use lace_source::{BytePosition, SourceManager};
+    use lace_sema::{
+        check_modules_with_prelude_and_scraps, ModuleSyntaxInput, PreludeSyntaxInput,
+        EMBEDDED_PRELUDE_SOURCE,
+    };
+    use lace_source::{BytePosition, SourceID, SourceManager};
     use lace_syntax::ModuleSyntax;
 
     use super::*;
@@ -1543,6 +1590,98 @@ mod tests {
         );
     }
 
+    #[test]
+    fn shadowed_structs_preserve_distinct_canonical_and_stable_linkage_identities() {
+        let prelude = "struct Value { let fromPrelude: Int32 }\n\
+                       alias PreludeValue = Value\n";
+        let user = "struct Value { let fromUser: Bool }\n\
+                    func keepPrelude(value: PreludeValue) -> PreludeValue { return value }\n\
+                    func keepUser(value: Value) -> Value { return value }\n";
+        let first = lower_with_custom_prelude(prelude, user);
+        let repeated = lower_with_custom_prelude(prelude, user);
+        let first_plan = plan_monomorphic_specializations(&first)
+            .expect("the nominally typed user functions should plan");
+        let repeated_plan = plan_monomorphic_specializations(&repeated)
+            .expect("the independently lowered nominally typed functions should plan");
+        let first_encoder = LinkageEncoder {
+            source: &first,
+            plan: &first_plan,
+            active_witnesses: HashSet::new(),
+        };
+        let repeated_encoder = LinkageEncoder {
+            source: &repeated,
+            plan: &repeated_plan,
+            active_witnesses: HashSet::new(),
+        };
+        let [first_prelude, first_user] = struct_ids_named_by_domain(&first, "Value");
+        let [repeated_prelude, repeated_user] = struct_ids_named_by_domain(&repeated, "Value");
+        let canonical_nominals = first_plan
+            .instances()
+            .iter()
+            .flat_map(|instance| instance.closure().parameter_types.iter())
+            .filter_map(
+                |type_| match first_plan.term(*type_).map(|term| term.kind()) {
+                    Some(CanonicalSpecializationTermKind::Concrete(
+                        CanonicalSpecializationValue::NominalStructType(structure),
+                    )) => Some(*structure),
+                    _ => None,
+                },
+            )
+            .collect::<HashSet<_>>();
+
+        assert_eq!(
+            canonical_nominals,
+            HashSet::from([first_prelude, first_user]),
+            "planning must preserve both nominal identities after alias normalization"
+        );
+        assert_ne!(
+            first_encoder.nominal_struct_identity(first_prelude),
+            first_encoder.nominal_struct_identity(first_user),
+            "the lookup domain must disambiguate a shadowed nominal spelling"
+        );
+        assert_eq!(
+            first_encoder.nominal_struct_identity(first_prelude),
+            repeated_encoder.nominal_struct_identity(repeated_prelude)
+        );
+        assert_eq!(
+            first_encoder.nominal_struct_identity(first_user),
+            repeated_encoder.nominal_struct_identity(repeated_user)
+        );
+    }
+
+    /// Finds one same-named prelude/user pair in lookup-domain order.
+    ///
+    fn struct_ids_named_by_domain(
+        program: &GenericLIRProgram,
+        name: &str,
+    ) -> [crate::GenericLIRStructID; 2] {
+        let mut prelude = None;
+        let mut user = None;
+        for definition in program.struct_definitions() {
+            let declaration = program
+                .declaration(definition.declaration())
+                .expect("the nominal declaration should resolve");
+            let binding = program
+                .binding(declaration.binding())
+                .expect("the nominal binding should resolve");
+            if binding.name().text() != Some(name) {
+                continue;
+            }
+            match binding.origin() {
+                crate::GenericLIRBindingOrigin::Prelude { .. } => prelude = Some(definition.id()),
+                crate::GenericLIRBindingOrigin::Source { .. } => user = Some(definition.id()),
+                crate::GenericLIRBindingOrigin::Synthesized { .. }
+                | crate::GenericLIRBindingOrigin::Kernel => {
+                    panic!("the fixture should contain only source-authored structs")
+                }
+            }
+        }
+        [
+            prelude.expect("the prelude struct should remain present"),
+            user.expect("the user struct should remain present"),
+        ]
+    }
+
     fn function_named<'draft, 'input>(
         draft: &'draft TypeSpecializationDraft<'input>,
         name: &str,
@@ -1579,6 +1718,29 @@ mod tests {
     fn parse_module(text: &str) -> ModuleSyntax {
         let mut sources = SourceManager::new();
         let source_id = sources.add_source("type-specialization-unit.lace", text);
+        parse_source(&sources, source_id)
+    }
+
+    fn lower_with_custom_prelude(prelude_text: &str, user_text: &str) -> GenericLIRProgram {
+        let mut sources = SourceManager::new();
+        let complete_prelude = format!("{EMBEDDED_PRELUDE_SOURCE}\n{prelude_text}");
+        let prelude_id = sources.add_source("<type-specialization-prelude>", complete_prelude);
+        let user_id = sources.add_source("type-specialization-user.lace", user_text);
+        let prelude = parse_source(&sources, prelude_id);
+        let user = parse_source(&sources, user_id);
+        let checked = check_modules_with_prelude_and_scraps(
+            PreludeSyntaxInput::new(&prelude),
+            &[ModuleSyntaxInput::new(0, &user)],
+            &[],
+            &[],
+        )
+        .expect("same-named user and prelude structs should check in distinct lookup scopes");
+
+        crate::lower_checked_program(&checked)
+            .expect("runtime-ready user and prelude structs should lower together")
+    }
+
+    fn parse_source(sources: &SourceManager, source_id: SourceID) -> ModuleSyntax {
         let source = sources.source(source_id).expect("test source should exist");
         let whole_file_span = source
             .span(BytePosition::new(0), source.text().end_position())

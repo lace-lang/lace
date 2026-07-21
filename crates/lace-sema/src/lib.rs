@@ -603,10 +603,18 @@ impl<'syntax> ParsedScrapSyntaxInput<'syntax> {
     }
 }
 
-/// HIR for one parsed module after semantic checking.
+/// Checked presentation membership for one parsed source module.
+///
+/// Nominal structs and executable declarations remain separate semantic kinds,
+/// so this module retains two stable, kind-local inventories without inventing
+/// a cross-kind source order. Struct membership records the module selected by
+/// indexing even when literate declaration syntax is physically defined in a
+/// separate scrap block.
+///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRModule {
     span: Span,
+    nominal_structs: Vec<StructID>,
     declarations: Vec<HIRDeclaration>,
 }
 
@@ -614,6 +622,19 @@ impl HIRModule {
     /// Returns the source span covered by this module.
     pub fn span(&self) -> Span {
         self.span
+    }
+
+    /// Returns checked nominal structs owned by this module in kind-local order.
+    ///
+    /// Structs remain semantic definitions rather than executable HIR
+    /// declarations. Keeping their presentation membership beside executable
+    /// declarations preserves the exact module selected during indexing,
+    /// including when literate scrap syntax lives in another source block. The
+    /// two lists deliberately do not claim a fabricated cross-kind source
+    /// order.
+    ///
+    pub fn nominal_structs(&self) -> &[StructID] {
+        &self.nominal_structs
     }
 
     /// Returns checked declarations in source order.
@@ -1798,7 +1819,7 @@ struct IndexedStruct<'syntax> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum IndexedStructPlacement {
     Prelude,
-    Module,
+    Module(usize),
     Implementation,
 }
 
@@ -3198,12 +3219,14 @@ impl<'syntax> SemanticChecker<'syntax> {
     ) -> Result<CheckedProgram, SemanticError> {
         let mut prelude_hir = prelude.map(|prelude| HIRModule {
             span: prelude.module().span(),
+            nominal_structs: Vec::new(),
             declarations: Vec::new(),
         });
         let mut hir_modules = modules
             .iter()
             .map(|module| HIRModule {
                 span: module.module().span(),
+                nominal_structs: Vec::new(),
                 declarations: Vec::new(),
             })
             .collect::<Vec<_>>();
@@ -3311,6 +3334,20 @@ impl<'syntax> SemanticChecker<'syntax> {
 
             self.query_struct_signature(None, indexed.structure);
             self.struct_signature_roots.push(indexed.structure);
+            match indexed.placement {
+                IndexedStructPlacement::Prelude => prelude_hir
+                    .as_mut()
+                    .expect("prelude struct placement requires a prelude HIR owner")
+                    .nominal_structs
+                    .push(indexed.structure),
+                IndexedStructPlacement::Module(output_module_index) => hir_modules
+                    [output_module_index]
+                    .nominal_structs
+                    .push(indexed.structure),
+                IndexedStructPlacement::Implementation => {
+                    unreachable!("implementation structs stop at the capability boundary")
+                }
+            }
             has_checked_struct = true;
         }
 
@@ -3758,7 +3795,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                 Some(_) => IndexedStructPlacement::Implementation,
                 None => match context.top_level_placement {
                     IndexedTopLevelPlacement::Prelude => IndexedStructPlacement::Prelude,
-                    IndexedTopLevelPlacement::Module(_) => IndexedStructPlacement::Module,
+                    IndexedTopLevelPlacement::Module(output_module_index) => {
+                        IndexedStructPlacement::Module(output_module_index)
+                    }
                 },
             },
             syntax,

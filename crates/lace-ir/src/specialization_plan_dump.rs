@@ -183,6 +183,13 @@ pub(crate) fn format_term(
         CanonicalSpecializationTermKind::Concrete(value) => match value {
             CanonicalSpecializationValue::SignedInteger { value, .. } => value.to_string(),
             CanonicalSpecializationValue::BuiltinType(type_) => format!("{type_:?}"),
+            CanonicalSpecializationValue::NominalStructType(structure) => program
+                .struct_definition(*structure)
+                .and_then(|definition| program.declaration(definition.declaration()))
+                .and_then(|declaration| program.binding(declaration.binding()))
+                .and_then(|binding| binding.name().text())
+                .unwrap_or("<struct>")
+                .to_owned(),
             CanonicalSpecializationValue::Universe(level) => format!("Universe({level})"),
             CanonicalSpecializationValue::ProtocolConstructor(constructor) => program
                 .protocol_constructor(*constructor)

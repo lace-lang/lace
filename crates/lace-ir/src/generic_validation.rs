@@ -1,18 +1,20 @@
-//! Typed-SSA and control-flow validation at the generic-LIR publication boundary.
+//! Nominal-definition and typed-CFG validation at generic-LIR publication.
 //!
 //! Generic lowering constructs arena records incrementally, but every client of
-//! [`GenericLIRProgram`] receives a sealed, typed control-flow graph. Validation
-//! cannot infer execution from block presentation order: branches name stable
-//! function-owned block IDs, and SSA availability follows dominance. A violation
-//! is a compiler bug in lowering, never a source diagnostic.
+//! [`GenericLIRProgram`] receives a sealed graph. Two independent proof families
+//! meet at that boundary. Nominal validation checks complete struct definitions,
+//! exact declaration and field identities, supported logical carriers, and
+//! acyclic by-value containment. Function validation checks each typed SSA CFG.
+//! A violation in either family is a compiler bug in lowering, never a source
+//! diagnostic.
 //!
-//! The proof proceeds in dependency order. It first inventories every block and
-//! value definition so duplicates cannot make later ledgers ambiguous. It then
-//! resolves control-flow identities, checks entry and edge contracts, proves all
-//! blocks reachable, computes dominators to a fixed point, and finally validates
-//! operations and uses against the resulting graph facts. Keeping these phases
-//! explicit makes forward edges, diamonds, and backedges ordinary cases of one
-//! algorithm rather than presentation-order exceptions.
+//! CFG proof proceeds in dependency order. It first inventories every block and
+//! value definition so duplicates cannot make later ledgers ambiguous, then
+//! resolves identities and edge contracts, proves reachability, computes
+//! dominators, and validates operations and uses. Nominal proof is decomposed in
+//! its dedicated submodule because presentation ownership and logical layout do
+//! not depend on CFG facts.
+//!
 
 use std::collections::{HashMap, HashSet};
 
@@ -27,6 +29,10 @@ use crate::{
     GenericLIRSubstitutionEnvironmentKind, GenericLIRTerminatorKind, GenericLIRType,
     GenericLIRValueID, LIRKernelCallContract,
 };
+
+mod struct_definitions;
+
+pub(crate) use struct_definitions::assert_struct_definitions_are_well_formed;
 
 /// Proves that one function can be published as well-formed generic LIR.
 ///
@@ -780,6 +786,7 @@ enum ConcreteShape {
         value: i128,
     },
     BuiltinType(GenericLIRBuiltinType),
+    NominalStructType(crate::GenericLIRStructID),
     Universe(u32),
     ProtocolConstructor(crate::GenericLIRProtocolConstructorID),
     ProtocolProposition(crate::GenericLIRProtocolPropositionID),
@@ -972,6 +979,9 @@ impl<'program, 'substitutions> TermInstantiator<'program, 'substitutions> {
                 value: *value,
             },
             GenericLIRConcreteValue::BuiltinType(type_) => ConcreteShape::BuiltinType(*type_),
+            GenericLIRConcreteValue::NominalStructType(structure) => {
+                ConcreteShape::NominalStructType(*structure)
+            }
             GenericLIRConcreteValue::Universe(level) => ConcreteShape::Universe(*level),
             GenericLIRConcreteValue::ProtocolConstructor(constructor) => {
                 ConcreteShape::ProtocolConstructor(*constructor)

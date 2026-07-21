@@ -441,7 +441,7 @@ fn json_monomorphization_failure_remains_an_unsupported_failure() {
 #[test]
 fn json_generic_lir_lowering_failure_has_its_own_unsupported_domain() {
     let path = temporary_path("lace");
-    fs::write(&path, "struct Point { let x: Int32 }\n").unwrap();
+    fs::write(&path, "struct Payload { let value: Int }\n").unwrap();
 
     let output = lace()
         .args([
@@ -461,20 +461,20 @@ fn json_generic_lir_lowering_failure_has_its_own_unsupported_domain() {
     assert_eq!(
         failure["message"],
         format!(
-            "failed to lower checked program for {}: generic-LIR lowering failed: generic LIR does not yet represent nominal struct definitions",
+            "failed to lower checked program for {}: generic-LIR lowering failed: generic LIR cannot represent a struct field's runtime type",
             path.display()
         )
     );
     let [diagnostic] = failure["diagnostics"].as_array().unwrap().as_slice() else {
-        panic!("one runtime-ready struct should produce one lowering diagnostic");
+        panic!("one unsupported field should produce one lowering diagnostic");
     };
     assert_eq!(
         diagnostic["message"],
-        "generic LIR does not yet represent nominal struct definitions"
+        "generic LIR cannot represent a struct field's runtime type"
     );
     assert_eq!(
         diagnostic["primary"]["message"],
-        "struct `Point` is runtime-ready but cannot yet be lowered"
+        "field type `Int` is outside the current generic-LIR runtime vocabulary"
     );
     assert_eq!(
         diagnostic["primary"]["source"]["name"],

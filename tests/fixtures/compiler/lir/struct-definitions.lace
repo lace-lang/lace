@@ -1,0 +1,27 @@
+// RUN: %{lace} compile %s --emit lir | %{filecheck} %s
+
+alias Coordinate = Int32
+
+struct Empty {}
+
+struct Wrapper {
+    var active: Bool
+    let point: Point
+    let marker: Unit
+}
+
+struct Point {
+    let x: Coordinate
+    let y: Int32
+}
+
+// CHECK-LABEL: module
+// CHECK-NEXT: struct Empty
+// CHECK-NEXT: struct Wrapper
+// CHECK-NEXT: var active: Bool
+// CHECK-NEXT: let point: Point
+// CHECK-NEXT: let marker: Unit
+// CHECK-NEXT: struct Point
+// CHECK-NEXT: let x: Int32
+// CHECK-NEXT: let y: Int32
+// CHECK-NOT: unsupported

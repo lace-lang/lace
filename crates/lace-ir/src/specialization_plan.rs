@@ -276,6 +276,9 @@ pub enum CanonicalSpecializationValue {
         value: i128,
     },
     BuiltinType(GenericLIRBuiltinType),
+    /// A closed nominal type that preserves its source generic-LIR identity.
+    ///
+    NominalStructType(crate::GenericLIRStructID),
     Universe(u32),
     ProtocolConstructor(GenericLIRProtocolConstructorID),
     ProtocolProposition(CanonicalProtocolProposition),
@@ -1200,6 +1203,9 @@ impl<'program> Planner<'program> {
                         },
                         GenericLIRConcreteValue::BuiltinType(type_) => {
                             CanonicalSpecializationValue::BuiltinType(*type_)
+                        }
+                        GenericLIRConcreteValue::NominalStructType(structure) => {
+                            CanonicalSpecializationValue::NominalStructType(*structure)
                         }
                         GenericLIRConcreteValue::Universe(level) => {
                             CanonicalSpecializationValue::Universe(*level)

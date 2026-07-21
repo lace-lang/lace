@@ -3574,7 +3574,7 @@ mod tests {
         let mut source_manager = SourceManager::new();
         let source_id = source_manager.add_source(
             EMBEDDED_PRELUDE_SOURCE_NAME,
-            "struct CompilerValue { let payload: Int32 }\n",
+            "struct CompilerValue { let payload: Int }\n",
         );
         let source = source_manager.source(source_id).unwrap();
         let span = source
@@ -3591,7 +3591,7 @@ mod tests {
         .unwrap();
         let checked = lace_sema::check_module(&module).unwrap();
         let lowering_error = lace_ir::lower_checked_program(&checked)
-            .expect_err("generic LIR does not yet represent nominal definitions");
+            .expect_err("generic LIR does not yet represent an Int field runtime type");
         let error = CompileError::LowerGenericLIR {
             source_name: EMBEDDED_PRELUDE_SOURCE_NAME.to_owned(),
             source: lowering_error,
@@ -3720,33 +3720,21 @@ mod tests {
     }
 
     #[test]
-    fn compile_lir_reports_runtime_ready_structs_at_the_lowering_boundary() {
+    fn compile_lir_emits_runtime_ready_struct_definitions() {
         let path = temporary_path("lace");
         fs::write(&path, "struct Point { let x: Int32 }\n").unwrap();
 
-        let failure = compile_source_files(vec![path.clone()], EmitKind::LIR)
-            .expect_err("generic LIR cannot yet publish a nominal struct definition");
+        let compiled = compile_source_files(vec![path.clone()], EmitKind::LIR)
+            .expect("generic LIR should publish a runtime-ready nominal definition");
 
         fs::remove_file(&path).unwrap();
 
-        assert_eq!(failure.class(), CompileFailureClass::Unsupported);
-        assert_eq!(failure.domain(), CompileFailureDomain::GenericLIRLowering);
-        let CompileError::LowerGenericLIR {
-            source_name,
-            source,
-        } = failure.error()
-        else {
-            panic!("a runtime-ready struct should stop checked-to-LIR lowering");
-        };
-        assert_eq!(source_name, &path.display().to_string());
-        let [diagnostic] = source.diagnostics() else {
-            panic!("one ready struct should produce one focused diagnostic");
-        };
         assert_eq!(
-            diagnostic.message(),
-            "generic LIR does not yet represent nominal struct definitions"
+            compiled
+                .lir_dump()
+                .expect("LIR emit should retain the nominal definition"),
+            "module\n  struct Point\n    let x: Int32\n"
         );
-        assert!(std::ptr::eq(&failure.diagnostics()[0], diagnostic));
     }
 
     #[test]

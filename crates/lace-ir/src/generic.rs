@@ -17,6 +17,11 @@
 //! without claiming that executable function values, indirect calls, or a
 //! native function-value ABI are available.
 //!
+//! Nominal structs follow the opposite identity rule: their arena identity, not
+//! their field shape, determines type equality. Complete ordered definitions
+//! retain logical field types and mutability while deferring construction,
+//! projection, specialization, and physical layout to explicit later phases.
+//!
 //! Construction is crate-private. Consumers receive immutable handles and
 //! resolve them through [`GenericLIRProgram`], which makes ownership checks a
 //! routine part of every lookup. A separate unpublished CFG builder represents
@@ -28,6 +33,10 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lace_source::Span;
+
+use crate::{
+    GenericLIRFieldID, GenericLIRStoredField, GenericLIRStructDefinition, GenericLIRStructID,
+};
 
 static NEXT_GENERIC_LIR_PROGRAM_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -179,6 +188,7 @@ pub struct GenericLIRProgram {
     modules: Vec<GenericLIRModule>,
     bindings: Vec<GenericLIRBinding>,
     declarations: Vec<GenericLIRDeclaration>,
+    struct_definitions: Vec<GenericLIRStructDefinition>,
     functions: Vec<GenericLIRFunction>,
     generics: Vec<GenericLIRGeneric>,
     binders: Vec<GenericLIRBinder>,
@@ -199,6 +209,7 @@ pub(crate) struct GenericLIRProgramParts {
     pub(crate) modules: Vec<GenericLIRModule>,
     pub(crate) bindings: Vec<GenericLIRBinding>,
     pub(crate) declarations: Vec<GenericLIRDeclaration>,
+    pub(crate) struct_definitions: Vec<GenericLIRStructDefinition>,
     pub(crate) functions: Vec<GenericLIRFunction>,
     pub(crate) generics: Vec<GenericLIRGeneric>,
     pub(crate) binders: Vec<GenericLIRBinder>,
@@ -232,6 +243,7 @@ impl GenericLIRProgram {
             modules: parts.modules,
             bindings: parts.bindings,
             declarations: parts.declarations,
+            struct_definitions: parts.struct_definitions,
             functions: parts.functions,
             generics: parts.generics,
             binders: parts.binders,
@@ -287,6 +299,30 @@ impl GenericLIRProgram {
         self.assert_structural_invariants();
     }
 
+    /// Replaces one nominal definition without resealing it for validator tests.
+    ///
+    /// Malformed-definition contracts need to present deliberately inconsistent
+    /// owner, ordinal, type, and containment facts to the publication validator.
+    /// Production construction cannot bypass [`Self::from_parts`]; keeping this
+    /// unchecked hook test-only preserves that boundary.
+    ///
+    #[cfg(test)]
+    pub(crate) fn replace_test_struct_definition(
+        &mut self,
+        definition: GenericLIRStructDefinition,
+    ) {
+        let index = definition.id().index();
+        assert_eq!(
+            self.struct_definitions
+                .get(index)
+                .expect("a replacement struct belongs to this program")
+                .id(),
+            definition.id(),
+            "a replacement struct preserves its exact program-owned identity"
+        );
+        self.struct_definitions[index] = definition;
+    }
+
     /// Checks the cross-arena facts that make substitution and evidence
     /// consumption deterministic for every later phase.
     ///
@@ -318,7 +354,16 @@ impl GenericLIRProgram {
         ));
 
         let mut top_level_bindings = HashSet::new();
+        let mut presented_structs = HashSet::new();
         for module in &self.modules {
+            for structure in module.structs() {
+                self.struct_definition(*structure)
+                    .expect("module structs belong to their generic LIR program");
+                assert!(
+                    presented_structs.insert(*structure),
+                    "one struct appears at most once in module presentation membership"
+                );
+            }
             for binding in module.bindings() {
                 self.binding(*binding)
                     .expect("module bindings belong to their generic LIR program");
@@ -335,6 +380,7 @@ impl GenericLIRProgram {
         for declaration in &self.declarations {
             self.assert_declaration_invariants(declaration);
         }
+        crate::generic_validation::assert_struct_definitions_are_well_formed(self);
         for generic in &self.generics {
             self.assert_generic_invariants(generic);
         }
@@ -416,6 +462,11 @@ impl GenericLIRProgram {
         assert_arena_ids!(self.modules, GenericLIRModuleID, "module");
         assert_arena_ids!(self.bindings, GenericLIRBindingID, "binding");
         assert_arena_ids!(self.declarations, GenericLIRDeclarationID, "declaration");
+        assert_arena_ids!(
+            self.struct_definitions,
+            GenericLIRStructID,
+            "struct definition"
+        );
         assert_arena_ids!(self.functions, GenericLIRFunctionID, "function");
         assert_arena_ids!(self.generics, GenericLIRGenericID, "generic");
         assert_arena_ids!(self.binders, GenericLIRBinderID, "binder");
@@ -517,6 +568,12 @@ impl GenericLIRProgram {
             GenericLIRDeclarationKind::Alias
             | GenericLIRDeclarationKind::BuiltinType(_)
             | GenericLIRDeclarationKind::KernelIntrinsic(_) => {}
+            GenericLIRDeclarationKind::Struct(id) => {
+                let definition = self
+                    .struct_definition(id)
+                    .expect("struct content resolves its generic LIR definition");
+                assert_eq!(definition.declaration(), declaration.id());
+            }
             GenericLIRDeclarationKind::Function(id) => {
                 let function = self
                     .function(id)
@@ -822,6 +879,10 @@ impl GenericLIRProgram {
                         "concrete conformance witnesses belong to their generic LIR program",
                     );
                 }
+                GenericLIRConcreteValue::NominalStructType(structure) => {
+                    self.struct_definition(*structure)
+                        .expect("nominal struct types belong to their generic LIR program");
+                }
                 GenericLIRConcreteValue::BuiltinType(_) | GenericLIRConcreteValue::Universe(_) => {}
             },
             GenericLIRCompileTimeTermKind::Binder(reference) => {
@@ -1124,6 +1185,21 @@ impl GenericLIRProgram {
         self.resolve(id.owner, id.index, &self.declarations)
     }
 
+    /// Resolves a nominal struct definition owned by this program.
+    ///
+    pub fn struct_definition(&self, id: GenericLIRStructID) -> Option<&GenericLIRStructDefinition> {
+        self.resolve(id.owner, id.index(), &self.struct_definitions)
+    }
+
+    /// Resolves a stored field through its nominal owner and exact ordinal.
+    ///
+    pub fn stored_field(&self, id: GenericLIRFieldID) -> Option<&GenericLIRStoredField> {
+        self.struct_definition(id.structure())?
+            .fields()
+            .get(id.ordinal())
+            .filter(|field| field.id() == id)
+    }
+
     /// Resolves a generic function template owned by this program.
     pub fn function(&self, id: GenericLIRFunctionID) -> Option<&GenericLIRFunction> {
         self.resolve(id.owner, id.index, &self.functions)
@@ -1220,30 +1296,58 @@ impl GenericLIRProgram {
         &self.declarations
     }
 
+    /// Returns all nominal struct definitions in stable arena order.
+    ///
+    pub fn struct_definitions(&self) -> &[GenericLIRStructDefinition] {
+        &self.struct_definitions
+    }
+
     /// Returns all generic function templates in stable arena order.
     pub fn functions(&self) -> &[GenericLIRFunction] {
         &self.functions
     }
 }
 
-/// One source module and its top-level binding order.
+/// One source module with kind-local presentation membership.
 ///
-/// A module deliberately has no fabricated display name. Its binding names
-/// and source identity are sufficient for deterministic dumps and diagnostics.
+/// Nominal structs and executable HIR declarations have separate stable lists
+/// because semantic HIR does not retain a truthful cross-kind source order. A
+/// module deliberately has no fabricated display name; retained source and
+/// kind-specific declaration identities are sufficient for deterministic dumps
+/// and diagnostics.
+///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GenericLIRModule {
     pub(crate) id: GenericLIRModuleID,
     pub(crate) source_span: Option<Span>,
+    pub(crate) structs: Vec<GenericLIRStructID>,
     pub(crate) bindings: Vec<GenericLIRBindingID>,
 }
 
 impl GenericLIRModule {
+    /// Returns this module's owner-qualified identity.
+    ///
     pub fn id(&self) -> GenericLIRModuleID {
         self.id
     }
+
+    /// Returns the source range represented by this module when one exists.
+    ///
     pub fn source_span(&self) -> Option<Span> {
         self.source_span
     }
+
+    /// Returns nominal structs owned by this source module in kind-local order.
+    ///
+    /// This list is separate from executable declaration bindings because HIR
+    /// does not retain a truthful cross-kind source order.
+    ///
+    pub fn structs(&self) -> &[GenericLIRStructID] {
+        &self.structs
+    }
+
+    /// Returns executable declaration bindings in their retained HIR order.
+    ///
     pub fn bindings(&self) -> &[GenericLIRBindingID] {
         &self.bindings
     }
@@ -1327,6 +1431,9 @@ impl GenericLIRBinding {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum GenericLIRDeclarationKind {
     Alias,
+    /// A nominal product definition with its separate struct-owned identity.
+    ///
+    Struct(GenericLIRStructID),
     Function(GenericLIRFunctionID),
     FunctionParameter {
         function: GenericLIRDeclarationID,
@@ -1584,6 +1691,9 @@ pub enum GenericLIRConcreteValue {
         value: i128,
     },
     BuiltinType(GenericLIRBuiltinType),
+    /// The canonical compile-time value denoting one nominal runtime type.
+    ///
+    NominalStructType(GenericLIRStructID),
     Universe(u32),
     ProtocolConstructor(GenericLIRProtocolConstructorID),
     ProtocolProposition(GenericLIRProtocolPropositionID),

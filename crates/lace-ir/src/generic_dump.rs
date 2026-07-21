@@ -22,9 +22,10 @@ use crate::{
     GenericLIRGenericReference, GenericLIRImplementationKind, GenericLIRImplementationReference,
     GenericLIRInstruction, GenericLIRInstructionKind, GenericLIRKernelIntrinsic, GenericLIRModule,
     GenericLIRProgram, GenericLIRProtocolConstructor, GenericLIRProtocolPropositionID,
-    GenericLIRRequirementImplementationReference, GenericLIRSubstitutionEnvironmentID,
-    GenericLIRSubstitutionEnvironmentKind, GenericLIRSynthesizedBindingRole, GenericLIRTerminator,
-    GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID,
+    GenericLIRRequirementImplementationReference, GenericLIRStructDefinition,
+    GenericLIRSubstitutionEnvironmentID, GenericLIRSubstitutionEnvironmentKind,
+    GenericLIRSynthesizedBindingRole, GenericLIRTerminator, GenericLIRTerminatorKind,
+    GenericLIRType, GenericLIRValueID,
 };
 
 /// Formats one complete generic LIR program as a deterministic debug tree.
@@ -64,6 +65,13 @@ impl<'program> GenericLIRTreeDumper<'program> {
     fn dump_module(&mut self, module: &GenericLIRModule) {
         self.line("module");
         self.indented(|dumper| {
+            for structure in module.structs() {
+                let definition = dumper
+                    .program
+                    .struct_definition(*structure)
+                    .expect("module structs belong to their generic LIR program");
+                dumper.dump_struct_definition(definition);
+            }
             for binding in module.bindings() {
                 let binding = dumper
                     .program
@@ -83,6 +91,13 @@ impl<'program> GenericLIRTreeDumper<'program> {
         match declaration.kind() {
             GenericLIRDeclarationKind::Alias => {
                 self.line(format_args!("alias {}", self.declaration_name(id)));
+            }
+            GenericLIRDeclarationKind::Struct(structure) => {
+                let definition = self
+                    .program
+                    .struct_definition(structure)
+                    .expect("struct declaration content resolves its definition");
+                self.dump_struct_definition(definition);
             }
             GenericLIRDeclarationKind::Function(function) => {
                 let function = self
@@ -149,6 +164,25 @@ impl<'program> GenericLIRTreeDumper<'program> {
                 self.line(format_args!("binder {}", self.render_binder(binder)));
             }
         }
+    }
+
+    /// Writes one nominal definition and its logical fields in declaration order.
+    ///
+    fn dump_struct_definition(&mut self, definition: &GenericLIRStructDefinition) {
+        self.line(format_args!(
+            "struct {}",
+            self.declaration_name(definition.declaration())
+        ));
+        self.indented(|dumper| {
+            for field in definition.fields() {
+                dumper.line(format_args!(
+                    "{} {}: {}",
+                    field.mutability().introducer_spelling(),
+                    field.name(),
+                    dumper.render_type(field.declared_type())
+                ));
+            }
+        });
     }
 
     fn dump_generic(&mut self, generic: &GenericLIRGeneric) {
@@ -470,6 +504,11 @@ impl<'program> GenericLIRTreeDumper<'program> {
         match value {
             GenericLIRConcreteValue::SignedInteger { value, .. } => value.to_string(),
             GenericLIRConcreteValue::BuiltinType(type_) => builtin_type_name(*type_).to_owned(),
+            GenericLIRConcreteValue::NominalStructType(structure) => self
+                .program
+                .struct_definition(*structure)
+                .map(|definition| self.declaration_name(definition.declaration()))
+                .unwrap_or_else(|| format!("struct#{}", structure.index())),
             GenericLIRConcreteValue::Universe(level) => format!("Universe({level})"),
             GenericLIRConcreteValue::ProtocolConstructor(constructor) => self
                 .program

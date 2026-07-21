@@ -21,9 +21,10 @@
 //!
 //! [`lower_checked_program`] first preflights every nominal struct against the
 //! semantic runtime-readiness closure. This check keeps valid but unsupported
-//! source constructs out of the implementation lowerer: unsupported terminal
-//! field types retain their field-annotation provenance, while runtime-ready
-//! structs remain blocked until generic LIR can represent their definitions.
+//! source constructs out of the implementation lowerer while preserving exact
+//! field-annotation provenance. Runtime-ready structs then enter a two-phase
+//! translation: every nominal identity is reserved before any checked field
+//! type is lowered, and complete definitions are populated afterward.
 //!
 //! Once preflight succeeds, [`Lowerer::lower`] makes graph dependencies
 //! explicit as an atomic sequence:
@@ -55,9 +56,9 @@ use lace_sema::{
     GenericParameterSignature, HIRBlock, HIRDeclaration, HIRExpression, HIRFunction,
     HIRFunctionCompletion, HIRStatement, ImplementationKind, KernelIntrinsic,
     NeutralCompileTimeTerm, NormalizationEnvironment, ProtocolConstructorID, ProtocolPropositionID,
-    ProtocolSignature, SemanticFact, SemanticQuery, StructRuntimeReadiness,
-    SubstitutionEnvironment, SubstitutionEnvironmentID, SynthesizedDeclRole,
-    TypeConvertibilityWitness, TypeData, TypeID,
+    ProtocolSignature, SemanticFact, SemanticQuery, StoredFieldMutability, StructDefinition,
+    StructID, StructRuntimeReadiness, StructSignature, SubstitutionEnvironment,
+    SubstitutionEnvironmentID, SynthesizedDeclRole, TypeConvertibilityWitness, TypeData, TypeID,
 };
 use lace_source::Span;
 
@@ -105,22 +106,7 @@ fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic
             .expect("every checked struct must retain runtime-readiness evidence");
 
         match readiness {
-            StructRuntimeReadiness::Ready => {
-                diagnostics.push(Diagnostic::new(
-                    Severity::Error,
-                    "generic LIR does not yet represent nominal struct definitions",
-                    Label::new(
-                        definition.name_span(),
-                        format!(
-                            "struct `{}` is runtime-ready but cannot yet be lowered",
-                            definition.name()
-                        ),
-                    ),
-                )
-                .with_note(
-                    "this is a compiler capability limitation; the struct declaration is valid Lace",
-                ));
-            }
+            StructRuntimeReadiness::Ready => {}
             StructRuntimeReadiness::Unsupported(gap) => {
                 assert_eq!(
                     gap.root(),
@@ -214,6 +200,7 @@ struct Lowerer<'program> {
     modules: Vec<GenericLIRModule>,
     bindings: Vec<Option<GenericLIRBinding>>,
     declarations: Vec<Option<GenericLIRDeclaration>>,
+    struct_definitions: Vec<Option<GenericLIRStructDefinition>>,
     functions: Vec<Option<GenericLIRFunction>>,
     generics: Vec<Option<GenericLIRGeneric>>,
     binders: Vec<Option<GenericLIRBinder>>,
@@ -237,6 +224,8 @@ struct Lowerer<'program> {
     binding_keys: Vec<DeclBindingID>,
     declaration_ids: HashMap<DeclContentID, GenericLIRDeclarationID>,
     declaration_keys: Vec<DeclContentID>,
+    struct_ids: HashMap<StructID, GenericLIRStructID>,
+    struct_keys: Vec<StructID>,
     function_ids: HashMap<DeclContentID, GenericLIRFunctionID>,
     function_keys: Vec<DeclContentID>,
     generic_ids: HashMap<DeclContentID, GenericLIRGenericID>,
@@ -278,6 +267,7 @@ impl<'program> Lowerer<'program> {
             modules: Vec::new(),
             bindings: Vec::new(),
             declarations: Vec::new(),
+            struct_definitions: Vec::new(),
             functions: Vec::new(),
             generics: Vec::new(),
             binders: Vec::new(),
@@ -297,6 +287,8 @@ impl<'program> Lowerer<'program> {
             binding_keys: Vec::new(),
             declaration_ids: HashMap::new(),
             declaration_keys: Vec::new(),
+            struct_ids: HashMap::new(),
+            struct_keys: Vec::new(),
             function_ids: HashMap::new(),
             function_keys: Vec::new(),
             generic_ids: HashMap::new(),
@@ -338,6 +330,7 @@ impl<'program> Lowerer<'program> {
                 modules: self.modules,
                 bindings: complete(self.bindings, "binding"),
                 declarations: complete(self.declarations, "declaration"),
+                struct_definitions: complete(self.struct_definitions, "struct definition"),
                 functions: complete(self.functions, "function"),
                 generics: complete(self.generics, "generic"),
                 binders: complete(self.binders, "binder"),
@@ -353,11 +346,42 @@ impl<'program> Lowerer<'program> {
         )
     }
 
-    /// Source modules define presentation membership. Hidden and dependency
-    /// declarations enter the same arenas only when checked identities reach them.
+    /// Preindexes nominal and declaration identities with exact module membership.
+    ///
+    /// Hidden and dependency declarations enter the same arenas only when
+    /// checked identities reach them. Struct membership comes from semantic
+    /// placement rather than source spans so literate definition blocks cannot
+    /// steal ownership from their referencing module.
+    ///
     fn preindex(&mut self) {
+        // Nominal identities precede every declaration and type traversal.
+        // Forward field containment then resolves an already reserved target
+        // without recursively demanding the target's definition.
+        //
+        let struct_ids = self
+            .program
+            .structs()
+            .definitions()
+            .map(|definition| definition.id())
+            .collect::<Vec<_>>();
+        for structure in struct_ids {
+            self.ensure_struct(structure);
+        }
+
         for module in self.program.modules() {
             let id = GenericLIRModuleID::new(self.owner, self.modules.len());
+            let semantic_structs = module.nominal_structs().to_vec();
+            let mut structs = Vec::with_capacity(semantic_structs.len());
+            for structure in semantic_structs {
+                let lowered = self.ensure_struct(structure);
+                let declaration = self
+                    .program
+                    .struct_signature(structure)
+                    .expect("a presented struct retains its checked signature")
+                    .declaration();
+                self.ensure_reference(declaration);
+                structs.push(lowered);
+            }
             let mut bindings = Vec::new();
             for declaration in module.declarations() {
                 let reference = hir_reference(declaration);
@@ -378,10 +402,18 @@ impl<'program> Lowerer<'program> {
             self.modules.push(GenericLIRModule {
                 id,
                 source_span: Some(module.span()),
+                structs,
                 bindings,
             });
         }
         if let Some(prelude) = self.program.prelude() {
+            for structure in prelude.module().nominal_structs() {
+                let signature = self
+                    .program
+                    .struct_signature(*structure)
+                    .expect("a prelude struct retains its checked signature");
+                self.ensure_reference(signature.declaration());
+            }
             for declaration in prelude.module().declarations() {
                 self.ensure_hir(declaration);
             }
@@ -441,12 +473,8 @@ impl<'program> Lowerer<'program> {
             DeclContentKind::Alias(_)
             | DeclContentKind::BuiltinType(_)
             | DeclContentKind::KernelIntrinsic(_) => {}
-            DeclContentKind::Struct(_) => {
-                // Struct signature checking owns the transition from indexed
-                // source identity to checked IR. Until that transition exists,
-                // semantic analysis withholds every struct-bearing program.
-                //
-                unreachable!("unchecked struct declarations cannot enter generic LIR")
+            DeclContentKind::Struct(structure) => {
+                self.ensure_struct(structure.struct_id());
             }
             DeclContentKind::Function(function) => {
                 self.ensure_function(key);
@@ -495,6 +523,19 @@ impl<'program> Lowerer<'program> {
                 }
             }
         }
+        id
+    }
+
+    /// Reserves one nominal definition without demanding any field type.
+    ///
+    fn ensure_struct(&mut self, key: StructID) -> GenericLIRStructID {
+        if let Some(id) = self.struct_ids.get(&key).copied() {
+            return id;
+        }
+        let id = GenericLIRStructID::new(self.owner, self.struct_definitions.len());
+        self.struct_ids.insert(key, id);
+        self.struct_keys.push(key);
+        self.struct_definitions.push(None);
         id
     }
 
@@ -683,6 +724,7 @@ impl<'program> Lowerer<'program> {
         loop {
             self.populate_bindings();
             self.populate_declarations();
+            self.populate_struct_definitions();
             self.populate_generics();
             self.populate_binders();
             self.populate_requirements();
@@ -701,6 +743,7 @@ impl<'program> Lowerer<'program> {
         }
         missing(&self.bindings)
             + missing(&self.declarations)
+            + missing(&self.struct_definitions)
             + missing(&self.generics)
             + missing(&self.binders)
             + missing(&self.requirements)
@@ -761,6 +804,9 @@ impl<'program> Lowerer<'program> {
             let content = self.content(key).clone();
             let kind = match content.kind() {
                 DeclContentKind::Alias(_) => GenericLIRDeclarationKind::Alias,
+                DeclContentKind::Struct(structure) => {
+                    GenericLIRDeclarationKind::Struct(self.ensure_struct(structure.struct_id()))
+                }
                 DeclContentKind::Function(_) => {
                     GenericLIRDeclarationKind::Function(self.ensure_function(key))
                 }
@@ -802,9 +848,6 @@ impl<'program> Lowerer<'program> {
                 DeclContentKind::KernelIntrinsic(intrinsic) => {
                     GenericLIRDeclarationKind::KernelIntrinsic(lower_kernel(intrinsic.intrinsic()))
                 }
-                DeclContentKind::Struct(_) => {
-                    unreachable!("unchecked struct declarations cannot enter generic LIR")
-                }
             };
             self.declarations[index] = Some(GenericLIRDeclaration {
                 id: GenericLIRDeclarationID::new(self.owner, index),
@@ -815,6 +858,91 @@ impl<'program> Lowerer<'program> {
                 kind,
             });
         }
+    }
+
+    /// Populates complete ordered fields after all nominal identities exist.
+    ///
+    fn populate_struct_definitions(&mut self) {
+        for (index, key) in self.struct_keys.clone().into_iter().enumerate() {
+            if self.struct_definitions[index].is_some() {
+                continue;
+            }
+            let definition = self.lower_struct_definition(key);
+            self.struct_definitions[index] = Some(definition);
+        }
+    }
+
+    /// Joins one indexed definition with its independently checked type facts.
+    ///
+    /// The indexed layer is authoritative for identity, order, spelling,
+    /// mutability, and source provenance. The signature is authoritative for
+    /// normalized field types and the declaration reference. Requiring the two
+    /// sequences to agree before lowering prevents positional `zip` truncation
+    /// from silently publishing an incomplete product.
+    ///
+    fn lower_struct_definition(&mut self, key: StructID) -> GenericLIRStructDefinition {
+        let definition = self
+            .program
+            .structs()
+            .definition(key)
+            .expect("a reserved struct identity has a complete checked definition")
+            .clone();
+        let signature = self
+            .program
+            .struct_signature(key)
+            .expect("a reserved struct identity has a healthy checked signature")
+            .clone();
+        assert_eq!(
+            definition.fields().len(),
+            signature.fields().len(),
+            "generic LIR copies every checked stored field"
+        );
+
+        let normalization = self.normalization(signature.declaration().substitutions());
+        let structure = self.ensure_struct(key);
+        let fields = self.lower_struct_fields(&definition, &signature, structure, &normalization);
+        GenericLIRStructDefinition {
+            id: structure,
+            declaration: self.ensure_reference(signature.declaration()),
+            type_: self.lower_checked_type(signature.checked_type(), &normalization),
+            source_span: definition.span(),
+            name_span: definition.name_span(),
+            indexed_field_count: definition.fields().len(),
+            fields,
+        }
+    }
+
+    /// Lowers the exact owner-and-ordinal field sequence of one definition.
+    ///
+    fn lower_struct_fields(
+        &mut self,
+        definition: &StructDefinition,
+        signature: &StructSignature,
+        structure: GenericLIRStructID,
+        normalization: &NormalizationEnvironment,
+    ) -> Vec<GenericLIRStoredField> {
+        definition
+            .fields()
+            .iter()
+            .zip(signature.fields())
+            .enumerate()
+            .map(|(ordinal, (stored, checked))| {
+                assert_eq!(
+                    stored.id(),
+                    checked.field(),
+                    "generic LIR joins field source and type facts by exact identity"
+                );
+                GenericLIRStoredField {
+                    id: GenericLIRFieldID::new(structure, ordinal),
+                    name: stored.name().to_owned(),
+                    source_span: stored.span(),
+                    name_span: stored.name_span(),
+                    annotation_span: stored.annotation_span(),
+                    declared_type: self.lower_checked_type(checked.checked_type(), normalization),
+                    mutability: lower_stored_field_mutability(stored.mutability()),
+                }
+            })
+            .collect()
     }
 
     fn populate_generics(&mut self) {
@@ -1262,12 +1390,17 @@ impl<'program> Lowerer<'program> {
                 ));
                 self.intern_term(descriptor, GenericLIRCompileTimeTermKind::Binder(reference))
             }
-            TypeData::Struct(_) => {
-                // A nominal struct type is interned during declaration
-                // indexing, but cannot occur in successful checked output
-                // before its complete field signature has been validated.
-                //
-                unreachable!("unchecked nominal struct types cannot enter generic LIR")
+            TypeData::Struct(structure) => {
+                let structure = self.ensure_struct(structure);
+                let descriptor = GenericLIRCompileTimeTermType::Known(GenericLIRType::new(
+                    self.builtin_term(GenericLIRBuiltinType::Type),
+                ));
+                self.intern_term(
+                    descriptor,
+                    GenericLIRCompileTimeTermKind::Concrete(
+                        GenericLIRConcreteValue::NominalStructType(structure),
+                    ),
+                )
             }
         }
     }
@@ -1893,6 +2026,17 @@ fn lower_builtin(builtin: BuiltinType) -> GenericLIRBuiltinType {
         BuiltinType::Protocol => GenericLIRBuiltinType::Protocol,
         BuiltinType::Type => GenericLIRBuiltinType::Type,
         BuiltinType::Unit => GenericLIRBuiltinType::Unit,
+    }
+}
+
+/// Preserves stored-field replacement semantics across the IR boundary.
+///
+fn lower_stored_field_mutability(
+    mutability: StoredFieldMutability,
+) -> GenericLIRStoredFieldMutability {
+    match mutability {
+        StoredFieldMutability::Immutable => GenericLIRStoredFieldMutability::Immutable,
+        StoredFieldMutability::Mutable => GenericLIRStoredFieldMutability::Mutable,
     }
 }
 

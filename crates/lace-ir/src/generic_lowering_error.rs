@@ -2,12 +2,11 @@
 //!
 //! Semantic checking accepts Lace programs independently of the runtime
 //! representations implemented by later compiler stages. The checked-to-LIR
-//! boundary must therefore reject two distinct capability gaps without
-//! weakening the language: a checked field type whose runtime representation
-//! is not yet available, and a ready nominal struct whose definition has no
-//! generic-LIR representation yet. Both cases remain source-anchored so the
-//! driver can report an unsupported prototype boundary instead of mistaking
-//! valid Lace for an internal compiler defect.
+//! boundary must therefore reject checked field types whose runtime
+//! representation is not yet available without weakening the language.
+//! Runtime-ready nominal definitions are preserved; unsupported terminal field
+//! types remain source-anchored so the driver can report a prototype capability
+//! boundary instead of mistaking valid Lace for an internal compiler defect.
 //!
 //! Lowering stays atomic. [`GenericLIRLoweringError`] owns every diagnostic
 //! found by the preflight, while a successful result owns the complete LIR

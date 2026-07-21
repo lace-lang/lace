@@ -1,10 +1,10 @@
 //! Checked struct runtime readiness at the generic-LIR publication boundary.
 //!
 //! Semantic checking deliberately accepts more nominal runtime meaning than
-//! generic LIR can currently preserve. These contracts keep that division of
-//! responsibility observable: a runtime-ready struct and a valid struct whose
-//! terminal field type is not yet lowerable both return structured capability
-//! errors. Neither case panics or exposes a partial [`lace_ir::GenericLIRProgram`].
+//! generic LIR can preserve. Runtime-ready structs now publish complete nominal
+//! definitions, while a valid struct whose terminal field type is not yet
+//! lowerable returns a structured capability error. Neither path fabricates a
+//! source-language restriction or exposes a partial program.
 //!
 //! Runtime-readiness gaps are transitive through by-value fields. Several root
 //! structs can therefore lead to the same unsupported terminal field. The
@@ -12,14 +12,14 @@
 //! annotation and checked type instead of repeating one error per traversal.
 //!
 
-use lace_ir::lower_checked_program;
+use lace_ir::{lower_checked_program, GenericLIRDeclarationKind};
 use lace_literate::TokenRange;
 use lace_sema::{check_module, CheckedProgram};
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
 
 #[test]
-fn a_runtime_ready_struct_returns_a_structured_capability_error() {
+fn a_runtime_ready_struct_publishes_one_complete_nominal_definition() {
     let checked = checked_program(
         "struct Point {\n\
              let x: Int32\n\
@@ -27,24 +27,23 @@ fn a_runtime_ready_struct_returns_a_structured_capability_error() {
          }\n",
     );
 
-    let error = lower_checked_program(&checked)
-        .expect_err("a nominal definition must not be omitted from published generic LIR");
-
-    let [diagnostic] = error.diagnostics() else {
-        panic!("one ready struct should produce one focused lowering diagnostic");
+    let lir = lower_checked_program(&checked)
+        .expect("a runtime-ready nominal definition should enter generic LIR");
+    let [definition] = lir.struct_definitions() else {
+        panic!("one source struct should publish one nominal definition");
     };
+    let [x, y] = definition.fields() else {
+        panic!("the complete Point field sequence should be retained");
+    };
+    let declaration = lir
+        .declaration(definition.declaration())
+        .expect("the nominal declaration should resolve");
+
     assert_eq!(
-        diagnostic.message(),
-        "generic LIR does not yet represent nominal struct definitions"
+        declaration.kind(),
+        GenericLIRDeclarationKind::Struct(definition.id())
     );
-    assert_eq!(
-        diagnostic.primary().message(),
-        "struct `Point` is runtime-ready but cannot yet be lowered"
-    );
-    assert_eq!(
-        diagnostic.primary().span(),
-        struct_named(&checked, "Point").name_span()
-    );
+    assert_eq!([x.name(), y.name()], ["x", "y"]);
 }
 
 #[test]
@@ -52,6 +51,9 @@ fn transitive_unsupported_readiness_diagnoses_each_terminal_field_once() {
     let checked = checked_program(
         "struct Payload {\n\
              let value: Int\n\
+         }\n\
+         struct Ready {\n\
+             let value: Int32\n\
          }\n\
          struct First {\n\
              let payload: Payload\n\

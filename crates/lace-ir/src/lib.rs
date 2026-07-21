@@ -8,16 +8,18 @@
 //! [`GenericLIRProgram`] is the first backend-independent lowering boundary. It
 //! owns every identity that survives semantic checking and preserves generic
 //! wrappers, typed compile-time binders, specialization environments, protocol
-//! evidence, and executable function templates. Nothing in the representation
-//! borrows semantic arenas or asks a later phase to repeat name lookup,
-//! inference, overload resolution, or conformance selection.
+//! evidence, nominal struct definitions, and executable function templates.
+//! Nothing in the representation borrows semantic arenas or asks a later phase
+//! to repeat name lookup, inference, overload resolution, or conformance
+//! selection.
 //! Function templates carry typed control-flow graphs whose stable block IDs,
 //! block parameters, and branch arguments make SSA merging explicit without
 //! giving presentation order or display names semantic meaning.
 //! Before publishing that graph, lowering checks whether every semantic struct
-//! has runtime meaning the current LIR vocabulary can preserve. Valid but
-//! unsupported nominal types return [`GenericLIRLoweringError`] diagnostics;
-//! they never escape as a partial or silently incomplete LIR program.
+//! has runtime meaning the current LIR vocabulary can preserve. Ready structs
+//! retain nominal identities and complete logical fields. Valid but unsupported
+//! field types return [`GenericLIRLoweringError`] diagnostics; they never escape
+//! as a partial or silently incomplete LIR program.
 //!
 //! Lowering is intentionally distinct from monomorphization. A generic body is
 //! translated once under rigid binders; calls retain a template identity plus
@@ -36,6 +38,7 @@ mod generic_cfg_test_support;
 mod generic_dump;
 mod generic_lowering;
 mod generic_lowering_error;
+mod generic_structs;
 mod generic_validation;
 mod kernel_intrinsic;
 #[cfg(test)]
@@ -52,6 +55,7 @@ pub use generic::*;
 pub use generic_dump::dump_lir_program;
 pub use generic_lowering::lower_checked_program;
 pub use generic_lowering_error::GenericLIRLoweringError;
+pub use generic_structs::*;
 pub use kernel_intrinsic::*;
 pub use monomorphic::*;
 pub use monomorphic_dump::dump_monomorphic_lir;
