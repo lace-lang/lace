@@ -47,6 +47,7 @@ impl TypeSpecializationDraft<'_> {
                     let TypeSpecializedInstructionKind::Call {
                         callable: TypeSpecializedCallable::KernelIntrinsic(intrinsic),
                         arguments,
+                        ..
                     } = &instruction.kind
                     else {
                         continue;

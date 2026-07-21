@@ -335,6 +335,7 @@ impl PreparedGenericSpecialization {
                     )
                 })
                 .collect(),
+            effects: template.effects(),
             return_type: instantiate(template.return_type()),
             poisoned: template.contains_error(),
         };

@@ -218,6 +218,7 @@ pub(crate) fn format_term(
         ),
         CanonicalSpecializationTermKind::FunctionType {
             parameters,
+            effects,
             result_type,
         } => {
             let parameters = parameters
@@ -231,8 +232,13 @@ pub(crate) fn format_term(
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
+            let effect = if effects.requires_unsafe_authorization() {
+                " unsafe"
+            } else {
+                ""
+            };
             format!(
-                "Func ({parameters}) -> {}",
+                "Func ({parameters}){effect} -> {}",
                 format_term(program, plan, *result_type)
             )
         }

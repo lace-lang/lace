@@ -2,7 +2,7 @@
 //!
 //! The dump is an observation surface for compiler tests, not a serialization
 //! format. It deliberately resolves every name and structural term through the
-//! [`GenericLIRProgram`](crate::GenericLIRProgram) that owns it. Consequently
+//! [`GenericLIRProgram`] that owns it. Consequently
 //! the text contains source spellings and deterministic arena-local ordinals,
 //! never process-global owner identities or semantic handles.
 //!
@@ -306,10 +306,17 @@ impl<'program> GenericLIRTreeDumper<'program> {
             .join(", ");
         let name = self.declaration_name(function.declaration());
         let result = self.render_type(function.return_type());
-        if parameters.is_empty() {
-            self.line(format_args!("function {name} -> {result}"));
+        let effect = if function.effects().requires_unsafe_authorization() {
+            "unsafe "
         } else {
-            self.line(format_args!("function {name}({parameters}) -> {result}"));
+            ""
+        };
+        if parameters.is_empty() {
+            self.line(format_args!("{effect}function {name} -> {result}"));
+        } else {
+            self.line(format_args!(
+                "{effect}function {name}({parameters}) -> {result}"
+            ));
         }
         self.indented(|dumper| {
             for block in function.blocks() {
@@ -426,6 +433,7 @@ impl<'program> GenericLIRTreeDumper<'program> {
             GenericLIRInstructionKind::Call {
                 callable,
                 arguments,
+                authorization,
             } => {
                 let arguments = arguments
                     .iter()
@@ -436,8 +444,13 @@ impl<'program> GenericLIRTreeDumper<'program> {
                 let environment = environment
                     .map(|environment| format!(" [substitutions: {environment}]"))
                     .unwrap_or_default();
+                let authorization = if authorization.is_explicit() {
+                    "unsafe "
+                } else {
+                    ""
+                };
                 self.line(format_args!(
-                    "{result} = call {callable}({arguments}){environment} : {result_type}"
+                    "{result} = {authorization}call {callable}({arguments}){environment} : {result_type}"
                 ));
             }
         }
@@ -521,6 +534,7 @@ impl<'program> GenericLIRTreeDumper<'program> {
             }
             GenericLIRCompileTimeTermKind::FunctionType {
                 parameters,
+                effects,
                 result_type,
             } => {
                 let parameters = parameters
@@ -534,7 +548,15 @@ impl<'program> GenericLIRTreeDumper<'program> {
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
-                format!("Func ({parameters}) -> {}", self.render_type(*result_type))
+                let effect = if effects.requires_unsafe_authorization() {
+                    " unsafe"
+                } else {
+                    ""
+                };
+                format!(
+                    "Func ({parameters}){effect} -> {}",
+                    self.render_type(*result_type)
+                )
             }
             GenericLIRCompileTimeTermKind::Specialization {
                 declaration,

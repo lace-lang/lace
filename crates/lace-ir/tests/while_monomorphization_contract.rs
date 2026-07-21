@@ -85,6 +85,7 @@ fn generic_loop_state_retains_symbolic_types_and_abstract_call_evidence() {
     let GenericLIRInstructionKind::Call {
         callable: GenericLIRCallableReference::Function(target),
         arguments,
+        ..
     } = call.kind()
     else {
         panic!("the relay instruction should be a direct generic function call")
@@ -246,6 +247,7 @@ fn assert_monomorphic_cycle(program: &MonomorphicLIRProgram, value_type: Monomor
     let MonomorphicLIRInstructionKind::Call {
         callable: MonomorphicLIRCallable::Function(target),
         arguments,
+        ..
     } = call.kind()
     else {
         panic!("the specialized relay should remain a direct function call")

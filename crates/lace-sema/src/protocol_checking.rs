@@ -915,6 +915,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     )
                 })
                 .collect(),
+            effects: source.signature().effects(),
             return_type: instantiate_type(source.signature().return_type()),
             poisoned: source.signature().contains_error(),
         };
@@ -970,7 +971,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let result_type = self.rebind_local_rigid_type(function_type.result_type(), replacements);
 
         self.types
-            .intern_function_type(parameters, result_type)
+            .intern_function_type(parameters, function_type.effects(), result_type)
             .expect("rebound requirement types retain the active semantic owner")
     }
 

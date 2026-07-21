@@ -83,6 +83,7 @@ fn bool_locals_calls_and_identity_specialization_share_ordinary_value_flow() {
     let GenericLIRInstructionKind::Call {
         callable: GenericLIRCallableReference::Function(keep),
         arguments: keep_arguments,
+        ..
     } = keep_call.kind()
     else {
         panic!("keep(inferred) should retain one direct function call");
@@ -93,6 +94,7 @@ fn bool_locals_calls_and_identity_specialization_share_ordinary_value_flow() {
     let GenericLIRInstructionKind::Call {
         callable: GenericLIRCallableReference::Function(identity),
         arguments: identity_arguments,
+        ..
     } = identity_call.kind()
     else {
         panic!("identity<Bool>(ascribed) should retain one generic call");

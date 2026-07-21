@@ -65,7 +65,12 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
             .join(", ");
         writeln!(
             output,
-            "function {name} [linkage: {}]({parameters}) -> {}",
+            "{}function {name} [linkage: {}]({parameters}) -> {}",
+            if function.effects.requires_unsafe_authorization() {
+                "unsafe "
+            } else {
+                ""
+            },
             function.linkage_name,
             format_term(draft.source, draft.plan, function.return_type.term())
         )
@@ -202,6 +207,7 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                     TypeSpecializedInstructionKind::Call {
                         callable,
                         arguments,
+                        authorization,
                     } => {
                         let callable = match callable {
                             TypeSpecializedCallable::Function(target) => {
@@ -221,7 +227,12 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                             .join(", ");
                         writeln!(
                             output,
-                            "    %{result} = call {callable}({arguments}) : {type_}"
+                            "    %{result} = {}call {callable}({arguments}) : {type_}",
+                            if authorization.is_explicit() {
+                                "unsafe "
+                            } else {
+                                ""
+                            }
                         )
                         .expect("writing to a string cannot fail");
                     }

@@ -578,6 +578,7 @@ fn function_call(
     let GenericLIRInstructionKind::Call {
         callable: GenericLIRCallableReference::Function(target),
         arguments,
+        ..
     } = instruction.kind()
     else {
         panic!("the source call should retain its exact function reference");

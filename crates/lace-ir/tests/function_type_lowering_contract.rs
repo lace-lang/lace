@@ -32,6 +32,7 @@ fn compile_time_function_type_arguments_survive_generic_lir_and_monomorphization
     let GenericLIRCompileTimeTermKind::FunctionType {
         parameters,
         result_type,
+        ..
     } = term.kind()
     else {
         panic!("the function type should remain structural generic-LIR data");

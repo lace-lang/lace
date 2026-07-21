@@ -548,6 +548,10 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             MonomorphicLIRInstructionKind::Call {
                 callable,
                 arguments,
+                // Monomorphic publication already validated this compile-time
+                // evidence against the target callable. It is deliberately not
+                // an LLVM operand or calling-convention concern.
+                authorization: _,
             } => match callable {
                 MonomorphicLIRCallable::Function(target) => {
                     self.lower_function_call(instruction, *target, arguments, values_by_id)

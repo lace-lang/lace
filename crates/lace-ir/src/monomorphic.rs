@@ -43,7 +43,8 @@ use crate::type_specialization::{
 use crate::{
     plan_monomorphic_specializations, CanonicalSpecializationTermKind,
     CanonicalSpecializationValue, GenericLIRBuiltinType, GenericLIRProgram,
-    GenericLIRStoredFieldMutability, MonomorphizationError, PlannedCallable, PlannedFunctionOrigin,
+    GenericLIRStoredFieldMutability, LIRCallAuthorization, LIRCallableEffects,
+    MonomorphizationError, PlannedCallable, PlannedFunctionOrigin,
 };
 
 mod kernel_runtime_readiness;
@@ -400,6 +401,7 @@ pub struct MonomorphicLIRFunction {
     linkage_name: String,
     origin: MonomorphicLIRFunctionOrigin,
     source_span: Option<Span>,
+    effects: LIRCallableEffects,
     evidence: Vec<MonomorphicLIRConformance>,
     parameters: Vec<MonomorphicLIRParameter>,
     return_type: MonomorphicLIRType,
@@ -427,6 +429,10 @@ impl MonomorphicLIRFunction {
     /// Returns the function declaration's source location.
     pub const fn source_span(&self) -> Option<Span> {
         self.source_span
+    }
+    /// Returns the source callable effects retained for backend-boundary audit.
+    pub const fn effects(&self) -> LIRCallableEffects {
+        self.effects
     }
     /// Returns closed conformance tables in enclosing-to-inner frame order.
     pub fn evidence(&self) -> &[MonomorphicLIRConformance] {
@@ -663,6 +669,8 @@ pub enum MonomorphicLIRInstructionKind {
         callable: MonomorphicLIRCallable,
         /// Function-local SSA operands in parameter order.
         arguments: Vec<MonomorphicLIRValueID>,
+        /// Checked source authorization retained outside the runtime operands.
+        authorization: LIRCallAuthorization,
     },
 }
 
@@ -999,6 +1007,7 @@ fn seal_function(
         linkage_name: function.linkage_name.clone(),
         origin: seal_origin(planned.origin(), function_ids),
         source_span: function.source_span,
+        effects: function.effects,
         evidence,
         parameters,
         return_type,
@@ -1115,12 +1124,14 @@ fn seal_instruction(
         TypeSpecializedInstructionKind::Call {
             callable,
             arguments,
+            authorization,
         } => MonomorphicLIRInstructionKind::Call {
             callable: seal_specialized_callable(draft, *callable, function_ids),
             arguments: arguments
                 .iter()
                 .map(|argument| identities.get_value(*argument))
                 .collect(),
+            authorization: *authorization,
         },
     };
 

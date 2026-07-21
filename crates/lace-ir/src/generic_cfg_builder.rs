@@ -18,7 +18,7 @@ use crate::{
     GenericLIRBlock, GenericLIRBlockID, GenericLIRBlockParameter, GenericLIRDeclarationID,
     GenericLIRFunction, GenericLIRFunctionID, GenericLIRInstruction, GenericLIRInstructionKind,
     GenericLIRParameter, GenericLIRTerminator, GenericLIRTerminatorKind, GenericLIRType,
-    GenericLIRValueID,
+    GenericLIRValueID, LIRCallableEffects,
 };
 
 /// Reports why one generic-LIR CFG construction operation cannot be completed.
@@ -42,6 +42,7 @@ pub(crate) struct GenericLIRFunctionBuilder {
     declaration: GenericLIRDeclarationID,
     source_span: Option<Span>,
     linkage_stem: String,
+    effects: LIRCallableEffects,
     parameters: Vec<GenericLIRParameter>,
     return_type: GenericLIRType,
     entry_block: Option<GenericLIRBlockID>,
@@ -57,6 +58,7 @@ impl GenericLIRFunctionBuilder {
         declaration: GenericLIRDeclarationID,
         source_span: Option<Span>,
         linkage_stem: String,
+        effects: LIRCallableEffects,
         return_type: GenericLIRType,
     ) -> Self {
         Self {
@@ -64,6 +66,7 @@ impl GenericLIRFunctionBuilder {
             declaration,
             source_span,
             linkage_stem,
+            effects,
             parameters: Vec::new(),
             return_type,
             entry_block: None,
@@ -81,6 +84,7 @@ impl GenericLIRFunctionBuilder {
             function.declaration,
             function.source_span,
             function.linkage_stem.clone(),
+            function.effects,
             function.return_type,
         );
         builder.parameters = function.parameters.clone();
@@ -250,6 +254,7 @@ impl GenericLIRFunctionBuilder {
             declaration: self.declaration,
             source_span: self.source_span,
             linkage_stem: self.linkage_stem,
+            effects: self.effects,
             parameters: self.parameters,
             return_type: self.return_type,
             entry_block_id: entry_block,

@@ -891,6 +891,7 @@ fn only_returned_call(
     let GenericLIRInstructionKind::Call {
         callable,
         arguments,
+        ..
     } = instruction.kind()
     else {
         panic!("the function's only instruction should be a call");

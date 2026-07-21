@@ -54,7 +54,12 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
             .join(", ");
         writeln!(
             output,
-            "function {} [linkage: {}]({parameters}) -> {}",
+            "{}function {} [linkage: {}]({parameters}) -> {}",
+            if function.effects().requires_unsafe_authorization() {
+                "unsafe "
+            } else {
+                ""
+            },
             function.display_name(),
             function.linkage_name(),
             format_type(program, function.return_type())
@@ -187,6 +192,7 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
                     MonomorphicLIRInstructionKind::Call {
                         callable,
                         arguments,
+                        authorization,
                     } => {
                         let arguments = arguments
                             .iter()
@@ -195,7 +201,12 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
                             .join(", ");
                         writeln!(
                             output,
-                            "    %{result} = call {}({arguments}) : {type_}",
+                            "    %{result} = {}call {}({arguments}) : {type_}",
+                            if authorization.is_explicit() {
+                                "unsafe "
+                            } else {
+                                ""
+                            },
                             format_callable(program, *callable)
                         )
                         .expect("writing to a string cannot fail");

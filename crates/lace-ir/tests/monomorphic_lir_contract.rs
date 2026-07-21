@@ -73,6 +73,7 @@ fn sealed_program_exposes_only_runtime_operations_after_type_value_and_evidence_
                     MonomorphicLIRInstructionKind::Call {
                         callable,
                         arguments,
+                        ..
                     } => {
                         assert_callable_is_closed(&program, *callable);
                         assert!(arguments
@@ -178,6 +179,7 @@ fn direct_calls_and_specialization_origins_use_only_monomorphic_function_ids() {
     let MonomorphicLIRInstructionKind::Call {
         callable: MonomorphicLIRCallable::Function(target),
         arguments,
+        ..
     } = call.kind()
     else {
         panic!("the sealed call should name a monomorphic function")
@@ -460,6 +462,7 @@ fn assert_direct_call(
     let MonomorphicLIRInstructionKind::Call {
         callable: MonomorphicLIRCallable::Function(target),
         arguments,
+        ..
     } = kind
     else {
         panic!("the source call should name an exact monomorphic function")

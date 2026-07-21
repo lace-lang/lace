@@ -1077,6 +1077,7 @@ impl PrecedenceAssociativitySyntax {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FunctionSignatureSyntax {
     span: Span,
+    unsafe_token: Option<SyntaxToken>,
     fixity_modifier: Option<SyntaxToken>,
     func_token: SyntaxToken,
     name: SyntaxToken,
@@ -1090,6 +1091,11 @@ impl FunctionSignatureSyntax {
     /// Returns the source span covered by the callable signature.
     pub fn span(&self) -> Span {
         self.span
+    }
+
+    /// Returns the contextual `unsafe` effect modifier, if one was written.
+    pub fn unsafe_token(&self) -> Option<&SyntaxToken> {
+        self.unsafe_token.as_ref()
     }
 
     /// Returns the written symbolic-function fixity modifier, if any.
@@ -2474,6 +2480,8 @@ pub enum ExpressionSyntax {
     Identifier(IdentifierExpressionSyntax),
     /// A function-call expression.
     Call(Box<CallExpressionSyntax>),
+    /// An exact call authorized by a trivia-separated contextual `unsafe` prefix.
+    UnsafeCall(Box<UnsafeCallExpressionSyntax>),
     /// A source-level function type introduced by trivia-separated `Func`.
     ///
     FunctionType(Box<FunctionTypeExpressionSyntax>),
@@ -2503,6 +2511,7 @@ impl ExpressionSyntax {
             ExpressionSyntax::BooleanLiteral(expression) => expression.span(),
             ExpressionSyntax::Identifier(expression) => expression.span(),
             ExpressionSyntax::Call(expression) => expression.span(),
+            ExpressionSyntax::UnsafeCall(expression) => expression.span(),
             ExpressionSyntax::FunctionType(expression) => expression.span(),
             ExpressionSyntax::GenericApplication(expression) => expression.span(),
             ExpressionSyntax::MemberAccess(expression) => expression.span(),
@@ -2540,6 +2549,7 @@ pub struct FunctionTypeExpressionSyntax {
     span: Span,
     func_token: SyntaxToken,
     parameters: FunctionTypeParameterListSyntax,
+    unsafe_token: Option<SyntaxToken>,
     arrow: SyntaxToken,
     result_type: ExpressionSyntax,
 }
@@ -2561,6 +2571,11 @@ impl FunctionTypeExpressionSyntax {
     ///
     pub fn parameters(&self) -> &FunctionTypeParameterListSyntax {
         &self.parameters
+    }
+
+    /// Returns the contextual `unsafe` effect token, if one was written.
+    pub fn unsafe_token(&self) -> Option<&SyntaxToken> {
+        self.unsafe_token.as_ref()
     }
 
     /// Returns the arrow separating parameters from the result type.
@@ -3068,6 +3083,36 @@ pub struct CallExpressionSyntax {
     arguments: Vec<CallArgumentSyntax>,
     comma_tokens: Vec<SyntaxToken>,
     right_parenthesis: SyntaxToken,
+}
+
+/// Concrete syntax for one exact call authorized by `unsafe`.
+///
+/// The contextual prefix is distinct from the call it authorizes so semantic
+/// checking can retain both the programmer's acknowledgment and the ordinary
+/// call structure. Requiring a [`CallExpressionSyntax`] here prevents the
+/// marker from becoming a broad region around an arbitrary expression.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnsafeCallExpressionSyntax {
+    span: Span,
+    unsafe_token: SyntaxToken,
+    call: Box<CallExpressionSyntax>,
+}
+
+impl UnsafeCallExpressionSyntax {
+    /// Returns the complete source span from `unsafe` through the call.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the contextual `unsafe` authorization token.
+    pub fn unsafe_token(&self) -> &SyntaxToken {
+        &self.unsafe_token
+    }
+
+    /// Returns the one exact call authorized by this expression.
+    pub fn call(&self) -> &CallExpressionSyntax {
+        &self.call
+    }
 }
 
 impl CallExpressionSyntax {
@@ -3932,6 +3977,24 @@ impl<'code> Parser<'code> {
             return self.parse_fixity_modified_declaration();
         }
 
+        // `unsafe` remains contextual: declaration grammar claims it only as
+        // the modifier of the shared function-signature form. Once source has
+        // placed it at a declaration boundary, a different successor is a
+        // malformed modifier rather than an unrelated declaration spelling.
+        if self.current_token_is_contextual_identifier("unsafe") {
+            if self.next_token_is_contextual_identifier("func") {
+                return self
+                    .parse_function_declaration()
+                    .map(Box::new)
+                    .map(DeclarationSyntax::Function);
+            }
+            self.consume_current_token()?;
+            return Err(self.error_at_current(
+                "expected `func` after `unsafe`",
+                "this unsafe declaration has no `func` introducer",
+            ));
+        }
+
         let Some(construct) = self.construct_for_lookahead(SyntaxCategory::Declaration) else {
             return Err(self.error_at_current(
                 "expected a declaration",
@@ -4398,6 +4461,11 @@ impl<'code> Parser<'code> {
     }
 
     fn parse_function_signature(&mut self) -> Result<FunctionSignatureSyntax, ParseError> {
+        let unsafe_token = if self.current_token_is_contextual_identifier("unsafe") {
+            Some(self.consume_current_token()?)
+        } else {
+            None
+        };
         let fixity_modifier = if self.current_token_is_contextual_identifier("infix") {
             Some(self.consume_current_token()?)
         } else {
@@ -4429,13 +4497,19 @@ impl<'code> Parser<'code> {
             },
             WhereClauseSyntax::span,
         );
-        let start_span = fixity_modifier
-            .as_ref()
-            .map_or_else(|| func_token.span(), SyntaxToken::span);
+        let start_span = unsafe_token.as_ref().map_or_else(
+            || {
+                fixity_modifier
+                    .as_ref()
+                    .map_or_else(|| func_token.span(), SyntaxToken::span)
+            },
+            SyntaxToken::span,
+        );
         let span = span_between(start_span, end_span);
 
         Ok(FunctionSignatureSyntax {
             span,
+            unsafe_token,
             fixity_modifier,
             func_token,
             name,
@@ -4549,10 +4623,19 @@ impl<'code> Parser<'code> {
             let begins_plain_function = self.current_token_is_contextual_identifier("func");
             let begins_infix_function = self.current_token_is_contextual_identifier("infix")
                 && self.next_token_is_contextual_identifier("func");
-            if !begins_plain_function && !begins_infix_function {
+            let begins_unsafe_function = self.current_token_is_contextual_identifier("unsafe")
+                && self.next_token_is_contextual_identifier("func");
+            if self.current_token_is_contextual_identifier("unsafe") && !begins_unsafe_function {
+                self.consume_current_token()?;
+                return Err(self.error_at_current(
+                    "expected `func` after `unsafe`",
+                    "this unsafe requirement has no `func` introducer",
+                ));
+            }
+            if !begins_plain_function && !begins_infix_function && !begins_unsafe_function {
                 return Err(self.error_at_current(
                     "expected an interface requirement",
-                    "expected a bodyless `func` or `infix func` requirement",
+                    "expected a bodyless `func`, `unsafe func`, or `infix func` requirement",
                 ));
             }
 
@@ -5972,6 +6055,12 @@ impl<'code> Parser<'code> {
         &mut self,
         boundary: ExpressionBoundary,
     ) -> Result<ExpressionSyntax, ParseError> {
+        if self.current_tokens_begin_unsafe_call() {
+            return self
+                .parse_unsafe_call_expression(boundary)
+                .map(Box::new)
+                .map(ExpressionSyntax::UnsafeCall);
+        }
         if self.current_tokens_begin_function_type() {
             return self
                 .parse_function_type_expression(boundary)
@@ -6169,6 +6258,35 @@ impl<'code> Parser<'code> {
         })
     }
 
+    /// Parses a contextual marker and the one postfix call it authorizes.
+    ///
+    /// The operand parser may construct a named, qualified, generic, or future
+    /// indirect call, but the completed operand must itself be a call. This
+    /// keeps `unsafe f()` local to `f()` without giving arbitrary expressions
+    /// or enclosing argument lists a broad unsafe region.
+    fn parse_unsafe_call_expression(
+        &mut self,
+        boundary: ExpressionBoundary,
+    ) -> Result<UnsafeCallExpressionSyntax, ParseError> {
+        debug_assert!(self.current_tokens_begin_unsafe_call());
+        let unsafe_token = self.expect_contextual_identifier("unsafe", "`unsafe`")?;
+        let expression = self.parse_postfix_expression(boundary)?;
+        let ExpressionSyntax::Call(call) = expression else {
+            return Err(self.error_at_span(
+                expression.span(),
+                "expected a call after `unsafe`",
+                "this expression is not a call",
+            ));
+        };
+        let span = span_between(unsafe_token.span(), call.span());
+
+        Ok(UnsafeCallExpressionSyntax {
+            span,
+            unsafe_token,
+            call,
+        })
+    }
+
     /// Parses one source argument after call grammar has selected label position.
     ///
     fn parse_call_argument(&mut self) -> Result<CallArgumentSyntax, ParseError> {
@@ -6210,6 +6328,18 @@ impl<'code> Parser<'code> {
         debug_assert!(self.current_tokens_begin_function_type());
         let func_token = self.expect_contextual_identifier("Func", "`Func`")?;
         let parameters = self.parse_function_type_parameter_list()?;
+        let unsafe_token = if self.current_token_is_contextual_identifier("unsafe") {
+            let unsafe_token = self.consume_current_token()?;
+            if self.current_token_is_contextual_identifier("unsafe") {
+                return Err(self.error_at_current(
+                    "duplicate `unsafe` effect in function type",
+                    "the unsafe effect was already written before this token",
+                ));
+            }
+            Some(unsafe_token)
+        } else {
+            None
+        };
         let arrow = self.expect_token_kind(TokenKind::Arrow, "`->` in function type")?;
         if !self.current_token_can_start_primary_expression() {
             return Err(self.error_at_current(
@@ -6228,6 +6358,7 @@ impl<'code> Parser<'code> {
             span,
             func_token,
             parameters,
+            unsafe_token,
             arrow,
             result_type,
         })
@@ -6836,6 +6967,36 @@ impl<'code> Parser<'code> {
         })
     }
 
+    /// Reports whether `unsafe` begins the exact-call prefix form.
+    ///
+    /// Like trivia-separated `Func (`, the gap distinguishes special syntax
+    /// from a call through a same-named value: `unsafe()` remains ordinary
+    /// postfix syntax. Unlike a function type, the prefix may otherwise be
+    /// confused with a complete bare-identifier statement, so its operand must
+    /// begin on the same line. The exact parser then requires the completed
+    /// postfix operand to be a call and owns the focused malformed-form
+    /// diagnostic.
+    fn current_tokens_begin_unsafe_call(&self) -> bool {
+        if self.pending_token_fragment.is_some()
+            || !self.current_token_is_contextual_identifier("unsafe")
+            || self.next_token_starts_line()
+            || !self.current_and_next_tokens_have_trivia_gap()
+        {
+            return false;
+        }
+
+        matches!(
+            self.next_token_kind(),
+            Some(
+                TokenKind::Identifier
+                    | TokenKind::IntegerLiteral
+                    | TokenKind::StringLiteral
+                    | TokenKind::LeftParenthesis
+                    | TokenKind::LeftBracket
+            )
+        )
+    }
+
     /// Reports whether `Func` and `(` select the function-type special form.
     ///
     /// The required trivia gap keeps `Func(...)` available as an ordinary call
@@ -6852,6 +7013,18 @@ impl<'code> Parser<'code> {
             return false;
         }
 
+        self.current_and_next_tokens_have_trivia_gap()
+    }
+
+    /// Reports whether source trivia separates the current and next raw tokens.
+    ///
+    /// This comparison deliberately does not inspect which neighboring token
+    /// owns the trivia. Spaces and comments select contextual prefix syntax
+    /// solely by occupying source text between the two token spans.
+    fn current_and_next_tokens_have_trivia_gap(&self) -> bool {
+        if self.pending_token_fragment.is_some() || self.cursor + 1 >= self.range.end() {
+            return false;
+        }
         let current = self.lexed_code_block.tokens()[self.cursor]
             .raw_token()
             .span();

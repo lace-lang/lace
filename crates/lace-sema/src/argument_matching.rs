@@ -164,7 +164,7 @@ impl ValidatedWrittenArguments {
 
 /// How one call supplies or may omit a canonical parameter.
 ///
-/// Provision deliberately stays outside [`CallableParameterSignature`],
+/// Provision deliberately stays outside [`crate::CallableParameterSignature`],
 /// because defaults and receiver notation do not affect callable identity.
 ///
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

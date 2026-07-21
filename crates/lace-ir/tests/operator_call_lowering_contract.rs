@@ -204,6 +204,7 @@ fn ordinary_function_call(
     let GenericLIRInstructionKind::Call {
         callable,
         arguments,
+        ..
     } = instruction.kind()
     else {
         panic!("an infix application should lower through the generic call instruction")

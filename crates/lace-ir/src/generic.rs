@@ -45,6 +45,64 @@ use crate::{
 
 static NEXT_GENERIC_LIR_PROGRAM_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Compile-time effects that constrain how a callable may be invoked.
+///
+/// Effects remain part of callable and function-type identity below checked
+/// HIR, but they never become an SSA value or native ABI operand. Keeping this
+/// small value independent of semantic arenas lets validation and
+/// specialization audit the contract without reaching back into type checking.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct LIRCallableEffects {
+    requires_unsafe_authorization: bool,
+}
+
+impl LIRCallableEffects {
+    /// Effects for an ordinary call that requires no explicit authorization.
+    pub const SAFE: Self = Self {
+        requires_unsafe_authorization: false,
+    };
+
+    /// Effects for a call that requires an exact source-level `unsafe` marker.
+    pub const UNSAFE: Self = Self {
+        requires_unsafe_authorization: true,
+    };
+
+    /// Reports whether an exact call must carry explicit unsafe authorization.
+    pub const fn requires_unsafe_authorization(self) -> bool {
+        self.requires_unsafe_authorization
+    }
+}
+
+/// Source authorization retained for one already-resolved direct call.
+///
+/// The marker span is validation and diagnostic evidence. It is not an
+/// executable operand and must not affect calling convention or runtime type.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LIRCallAuthorization {
+    /// The call was written without an unsafe marker.
+    Unmarked,
+    /// The call was authorized by one exact source-level `unsafe` marker.
+    ExplicitUnsafe {
+        /// Source extent of the contextual marker.
+        marker_span: Span,
+    },
+}
+
+impl LIRCallAuthorization {
+    /// Returns the explicit marker span, if source authorized this call.
+    pub const fn marker_span(self) -> Option<Span> {
+        match self {
+            Self::Unmarked => None,
+            Self::ExplicitUnsafe { marker_span } => Some(marker_span),
+        }
+    }
+
+    /// Reports whether source explicitly authorized an unsafe call.
+    pub const fn is_explicit(self) -> bool {
+        matches!(self, Self::ExplicitUnsafe { .. })
+    }
+}
+
 /// Identifies the arena that owns every handle in one generic LIR program.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct GenericLIRProgramID(u64);
@@ -906,6 +964,7 @@ impl GenericLIRProgram {
             GenericLIRCompileTimeTermKind::FunctionType {
                 parameters,
                 result_type,
+                ..
             } => {
                 for parameter in parameters {
                     self.term(parameter.type_().term())
@@ -967,6 +1026,7 @@ impl GenericLIRProgram {
             GenericLIRCompileTimeTermKind::FunctionType {
                 parameters,
                 result_type,
+                ..
             } => {
                 for parameter in parameters {
                     self.assert_term_is_acyclic(parameter.type_().term(), states);
@@ -1689,6 +1749,8 @@ pub enum GenericLIRCompileTimeTermKind {
         /// Ordered parameter types with their exact optional external labels.
         ///
         parameters: Vec<GenericLIRFunctionTypeParameter>,
+        /// Callable effects that participate in structural type identity.
+        effects: LIRCallableEffects,
         /// The structural compile-time term denoting the function result type.
         ///
         result_type: GenericLIRType,
@@ -2183,6 +2245,7 @@ pub struct GenericLIRFunction {
     pub(crate) declaration: GenericLIRDeclarationID,
     pub(crate) source_span: Option<Span>,
     pub(crate) linkage_stem: String,
+    pub(crate) effects: LIRCallableEffects,
     pub(crate) parameters: Vec<GenericLIRParameter>,
     pub(crate) return_type: GenericLIRType,
     pub(crate) entry_block_id: GenericLIRBlockID,
@@ -2207,6 +2270,10 @@ impl GenericLIRFunction {
     /// Source-facing diagnostics obtain the declaration spelling separately.
     pub fn linkage_stem(&self) -> &str {
         &self.linkage_stem
+    }
+    /// Returns the source callable effects retained for validation.
+    pub const fn effects(&self) -> LIRCallableEffects {
+        self.effects
     }
     pub fn parameters(&self) -> &[GenericLIRParameter] {
         &self.parameters
@@ -2379,6 +2446,8 @@ pub enum GenericLIRInstructionKind {
     Call {
         callable: GenericLIRCallableReference,
         arguments: Vec<GenericLIRValueID>,
+        /// Checked source authorization retained outside the runtime operands.
+        authorization: LIRCallAuthorization,
     },
     /// Crosses explicitly from compile-time representation into runtime data.
     MaterializeCompileTimeTerm { term: GenericLIRCompileTimeTermID },

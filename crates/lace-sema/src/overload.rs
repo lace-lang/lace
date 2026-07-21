@@ -7,10 +7,17 @@
 //! or arity never receive candidate-local inference state, and their mismatch
 //! explanations disappear once any callable signature matches.
 //!
-//! Every matching declaration then receives an isolated child world, and only
-//! a selected child's delta may reach the enclosing statement root. The
-//! selector ranks a vector of argument conversions and, when known, a result
-//! conversion.
+//! Matching declarations partition by the exact authorization written at the
+//! call: unmarked calls admit safe candidates, while marked calls admit unsafe
+//! candidates. The admitted class receives isolated child worlds first. Only
+//! when every admitted candidate is definitively refuted does the opposite
+//! class receive child worlds, and a fully viable member of that class justifies
+//! a missing- or redundant-marker diagnostic. No opposite-class transaction is
+//! committed merely to explain that diagnostic.
+//!
+//! Within the admitted class, only a selected child's delta may reach the
+//! enclosing statement root. The selector ranks a vector of argument
+//! conversions and, when known, a result conversion.
 //! Conversion quality is deliberately only a partial order: a candidate wins
 //! when it is no worse at every site and strictly better at least one site, and
 //! selection requires that candidate to dominate every viable alternative.
@@ -60,12 +67,12 @@ use super::{
         GenericSpecializationError, PreparedCallableSpecialization, PreparedGenericArgumentPrefix,
         SpecializationArgument,
     },
-    CallableParameterSignature, CallableSignature, CheckedTypeTerm, ConformanceEvidence,
-    ConformanceResolutionError, DeclContent, DeclContentKind, DeclOrigin, DeclRef,
-    GenericConformanceRequirement, GenericSignature, HIRCallExpression, HIRCallSite,
-    HIRErrorExpression, HIRExpression, OperatorCallableRole, OperatorDeclarationID,
-    ProtocolConstructorID, ProviderVisibilityContext, SemanticChecker, SynthesizedDeclRole,
-    TypeConvertibilityWitness,
+    CallableEffects, CallableParameterSignature, CallableSignature, CheckedTypeTerm,
+    ConformanceEvidence, ConformanceResolutionError, DeclContent, DeclContentKind, DeclOrigin,
+    DeclRef, GenericConformanceRequirement, GenericSignature, HIRCallAuthorization,
+    HIRCallExpression, HIRCallSite, HIRErrorExpression, HIRExpression, OperatorCallableRole,
+    OperatorDeclarationID, ProtocolConstructorID, ProviderVisibilityContext, SemanticChecker,
+    SynthesizedDeclRole, TypeConvertibilityWitness,
 };
 
 /// A reader-facing callable inventory preserved until contextual selection.
@@ -206,7 +213,7 @@ impl<'context> OperatorCallEnvironment<'context> {
 /// retaining labels without expressions, or expressions without the exact
 /// label and span evidence used during candidate matching.
 ///
-struct PrecheckedCallArguments {
+pub(super) struct PrecheckedCallArguments {
     written: ValidatedWrittenArguments,
     expressions: Box<[PrecheckedExpression]>,
 }
@@ -214,7 +221,7 @@ struct PrecheckedCallArguments {
 impl PrecheckedCallArguments {
     /// Joins validated source evidence to its prechecked expressions.
     ///
-    fn new(
+    pub(super) fn new(
         written: ValidatedWrittenArguments,
         expressions: impl Into<Box<[PrecheckedExpression]>>,
     ) -> Self {
@@ -265,29 +272,49 @@ impl PrecheckedCallArguments {
 
 /// A direct call preserved until contextual candidate selection can finish.
 ///
-/// The inventory, source notation, generic clause, argument boundary, and
-/// lexical conformance environment together contain every durable input. Solver
-/// worlds and coercion plans are intentionally absent until resolution.
+/// The inventory, source notation, exact authorization, generic clause,
+/// argument boundary, and lexical conformance environment together contain
+/// every durable input. Solver worlds and coercion plans are intentionally
+/// absent until resolution.
 ///
 pub(super) struct DeferredCall {
     span: Span,
     callee: DeferredOverloadSet,
     call_site: DeferredCallSite,
+    authorization: HIRCallAuthorization,
     explicit_generic_arguments: Option<DeferredExplicitGenericArguments>,
     arguments: PrecheckedCallArguments,
     visibility: ProviderVisibilityContext,
     available_requirements: Box<[GenericConformanceRequirement]>,
 }
 
+/// Source identity retained when a deferred call becomes checked HIR.
+///
+/// Candidate preparation owns inferred types, conversions, and solver state;
+/// these fields instead describe the one call occurrence shared by every
+/// candidate. Passing them as one record keeps materialization coupled to that
+/// source occurrence without growing an argument list as syntax gains evidence.
+struct SelectedCallSource {
+    span: Span,
+    callee: DeferredOverloadSet,
+    call_site: DeferredCallSite,
+    authorization: HIRCallAuthorization,
+}
+
 impl DeferredCall {
     /// Preserves one named call for contextual candidate selection.
+    ///
+    /// `authorization` retains whether source marked this exact call and, when
+    /// marked, the token span used by HIR and diagnostics. Construction does not
+    /// decide which effect class the marker admits; resolution applies that
+    /// policy after candidate-independent argument matching.
     ///
     pub(super) fn new(
         span: Span,
         callee: DeferredOverloadSet,
+        authorization: HIRCallAuthorization,
         explicit_generic_arguments: Option<DeferredExplicitGenericArguments>,
-        arguments: impl Into<Box<[PrecheckedExpression]>>,
-        written_arguments: ValidatedWrittenArguments,
+        arguments: PrecheckedCallArguments,
         visibility: ProviderVisibilityContext,
         available_requirements: impl Into<Box<[GenericConformanceRequirement]>>,
     ) -> Self {
@@ -295,14 +322,18 @@ impl DeferredCall {
             span,
             callee,
             call_site: DeferredCallSite::Named,
+            authorization,
             explicit_generic_arguments,
-            arguments: PrecheckedCallArguments::new(written_arguments, arguments),
+            arguments,
             visibility,
             available_requirements: available_requirements.into(),
         }
     }
 
     /// Creates a two-operand call whose labels are implicit in operator position.
+    ///
+    /// The initial unsafe expression wraps named call syntax rather than infix
+    /// notation, so an internally deferred operator occurrence is unmarked.
     ///
     pub(super) fn infix_operator(
         span: Span,
@@ -316,6 +347,7 @@ impl DeferredCall {
             span,
             callee,
             call_site: DeferredCallSite::InfixOperator(operator),
+            authorization: HIRCallAuthorization::Unmarked,
             explicit_generic_arguments: None,
             arguments: PrecheckedCallArguments::implicit_positional(arguments),
             visibility,
@@ -431,6 +463,20 @@ impl CandidateShape {
             | Self::Poisoned { declaration } => *declaration,
         }
     }
+
+    /// Returns the canonical effects that gate this callable candidate.
+    ///
+    /// Structural and poisoned shapes never reach call-boundary matching, so
+    /// they deliberately have no effects classification here.
+    fn callable_effects(&self) -> Option<CallableEffects> {
+        match self {
+            Self::Ordinary { signature, .. } => Some(signature.effects()),
+            Self::Generic {
+                callable_signature, ..
+            } => Some(callable_signature.effects()),
+            Self::NonCallable { .. } | Self::Poisoned { .. } => None,
+        }
+    }
 }
 
 /// A callable declaration paired with its complete source-to-parameter map.
@@ -457,6 +503,48 @@ enum CandidateDisposition {
     Refuted(Box<CandidateRejection>),
     Indeterminate,
     Poisoned,
+}
+
+/// Aggregate result of preparing one effects class in isolated solver worlds.
+///
+/// Keeping this bookkeeping explicit lets resolution inspect authorized
+/// candidates before it spends any inference state on the opposite class. A
+/// viable opposite-class candidate can therefore justify one authorization
+/// diagnostic without any of its speculative state reaching the caller.
+#[derive(Default)]
+struct PreparedCandidateSet {
+    viable: Vec<PreparedCandidate>,
+    rejected: Vec<CandidateRejection>,
+    has_indeterminate: bool,
+    poisoned: bool,
+}
+
+impl PreparedCandidateSet {
+    /// Records one candidate-local result without publishing its transaction.
+    fn push(&mut self, disposition: CandidateDisposition) {
+        match disposition {
+            CandidateDisposition::Viable(candidate) => self.viable.push(*candidate),
+            CandidateDisposition::Refuted(rejection) => self.rejected.push(*rejection),
+            CandidateDisposition::Indeterminate => self.has_indeterminate = true,
+            CandidateDisposition::Poisoned => self.poisoned = true,
+        }
+    }
+}
+
+/// Tests whether written authorization admits one declaration's effect class.
+///
+/// Authorization is an exact source contract: an unmarked call may select only
+/// safe declarations, while an explicit marker may select only unsafe ones.
+/// The opposite class remains available for a later diagnostic probe, but it
+/// never participates in ranking against the admitted class.
+pub(super) fn authorization_admits_effects(
+    authorization: &HIRCallAuthorization,
+    effects: CallableEffects,
+) -> bool {
+    match authorization {
+        HIRCallAuthorization::Unmarked => !effects.requires_unsafe_authorization(),
+        HIRCallAuthorization::ExplicitUnsafe { .. } => effects.requires_unsafe_authorization(),
+    }
 }
 
 /// One source-visible position whose conversion can distinguish candidates.
@@ -915,6 +1003,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                             spelling: source.spelling.to_owned(),
                             operator_span: source.operator_span,
                         },
+                        authorization: HIRCallAuthorization::Unmarked,
                         callee: declaration,
                         arguments,
                         evidence_arguments: Vec::new(),
@@ -1006,6 +1095,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             span,
             callee,
             call_site,
+            authorization,
             explicit_generic_arguments,
             arguments,
             visibility,
@@ -1023,7 +1113,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             .iter()
             .map(|candidate| self.overload_candidate_shape(inference_root, *candidate))
             .collect::<Vec<_>>();
-        let mut matched_shapes = Vec::new();
+        let mut authorized_shapes = Vec::new();
+        let mut opposite_effect_shapes = Vec::new();
         let mut argument_mismatches = Vec::new();
         let mut structural_rejections = Vec::new();
         let mut poisoned = false;
@@ -1035,7 +1126,17 @@ impl<'syntax> SemanticChecker<'syntax> {
                         arguments.written(),
                         call_site.argument_notation(),
                     ) {
-                        Ok(matched) => matched_shapes.push(matched),
+                        Ok(matched) => {
+                            let effects = matched
+                                .shape
+                                .callable_effects()
+                                .expect("argument matching accepts only callable shapes");
+                            if authorization_admits_effects(&authorization, effects) {
+                                authorized_shapes.push(matched);
+                            } else {
+                                opposite_effect_shapes.push(matched);
+                            }
+                        }
                         Err(mismatch) => argument_mismatches.push(mismatch),
                     }
                 }
@@ -1052,7 +1153,10 @@ impl<'syntax> SemanticChecker<'syntax> {
             self.recover_deferred_argument_questions(inference_root, arguments.expressions());
             return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
         }
-        if matched_shapes.is_empty() && !argument_mismatches.is_empty() {
+        if authorized_shapes.is_empty()
+            && opposite_effect_shapes.is_empty()
+            && !argument_mismatches.is_empty()
+        {
             self.diagnose_candidate_argument_mismatches(
                 inference_root,
                 span,
@@ -1063,7 +1167,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             self.recover_deferred_argument_questions(inference_root, arguments.expressions());
             return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
         }
-        if matched_shapes.is_empty() {
+        if authorized_shapes.is_empty() && opposite_effect_shapes.is_empty() {
             self.diagnose_no_applicable_overload(
                 inference_root,
                 span,
@@ -1074,7 +1178,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             self.recover_deferred_argument_questions(inference_root, arguments.expressions());
             return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
         }
-        let matched_candidate_count = matched_shapes.len();
+        let matched_candidate_count = authorized_shapes.len() + opposite_effect_shapes.len();
 
         // Conversion applicability varies with each matched candidate's ground
         // endpoint types, but its visible provider inventory depends only on
@@ -1102,35 +1206,62 @@ impl<'syntax> SemanticChecker<'syntax> {
             visibility,
             available_requirements: &available_requirements,
         };
-        let dispositions = matched_shapes
-            .into_iter()
-            .map(|matched| self.prepare_overload_candidate(matched, candidate_context))
-            .collect::<Vec<_>>();
-
-        let mut viable = Vec::new();
-        let mut rejected = Vec::new();
-        let mut has_indeterminate = false;
-        let mut poisoned = false;
-        for disposition in dispositions {
-            match disposition {
-                CandidateDisposition::Viable(candidate) => viable.push(candidate),
-                CandidateDisposition::Refuted(rejection) => rejected.push(*rejection),
-                CandidateDisposition::Indeterminate => {
-                    has_indeterminate = true;
-                }
-                CandidateDisposition::Poisoned => poisoned = true,
-            }
+        // Effects are an admission gate rather than a ranking criterion. Probe
+        // the source-authorized class first, and do not even create candidate
+        // solver worlds for the opposite class while an authorized candidate
+        // remains viable. This makes otherwise-identical safe and unsafe
+        // overloads deterministic and prevents rejected authorization probes
+        // from influencing ordinary selection.
+        let mut prepared = PreparedCandidateSet::default();
+        for matched in authorized_shapes {
+            prepared.push(self.prepare_overload_candidate(matched, candidate_context));
         }
 
-        if poisoned {
+        if prepared.poisoned {
             self.recover_deferred_argument_questions(inference_root, arguments.expressions());
             return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
         }
-        if has_indeterminate {
+        if prepared.has_indeterminate {
             self.diagnose_indeterminate_overload(inference_root, &callee);
             self.recover_deferred_argument_questions(inference_root, arguments.expressions());
             return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
         }
+
+        // Only a definitively empty authorized set permits an opposite-effects
+        // probe. The probe runs through the complete generic, argument, result,
+        // and conversion pipeline. Consequently an authorization diagnostic is
+        // emitted only when removing or adding the marker would make at least
+        // one declaration genuinely applicable; bad labels and bad types keep
+        // their ordinary diagnostics.
+        if prepared.viable.is_empty() {
+            let mut opposite = PreparedCandidateSet::default();
+            for matched in opposite_effect_shapes {
+                opposite.push(self.prepare_overload_candidate(matched, candidate_context));
+            }
+            if opposite.poisoned {
+                self.recover_deferred_argument_questions(inference_root, arguments.expressions());
+                return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
+            }
+            if opposite.has_indeterminate {
+                self.diagnose_indeterminate_overload(inference_root, &callee);
+                self.recover_deferred_argument_questions(inference_root, arguments.expressions());
+                return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
+            }
+            if !opposite.viable.is_empty() {
+                self.diagnose_call_authorization_mismatch(
+                    inference_root,
+                    &callee,
+                    &authorization,
+                    &opposite.viable,
+                );
+                self.recover_deferred_argument_questions(inference_root, arguments.expressions());
+                return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
+            }
+            prepared.rejected.extend(opposite.rejected);
+        }
+
+        let mut viable = prepared.viable;
+        let rejected = prepared.rejected;
 
         let selected = match viable.len() {
             1 => viable
@@ -1255,11 +1386,14 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         self.materialize_selected_candidate(
             inference_root,
-            span,
-            callee,
-            call_site,
+            SelectedCallSource {
+                span,
+                callee,
+                call_site,
+                authorization,
+            },
             arguments.into_expressions(),
-            *selected,
+            selected,
         )
     }
 
@@ -2344,12 +2478,16 @@ impl<'syntax> SemanticChecker<'syntax> {
     fn materialize_selected_candidate(
         &mut self,
         inference_root: &ActiveInferenceRoot,
-        span: Span,
-        callee: DeferredOverloadSet,
-        call_site: DeferredCallSite,
+        source: SelectedCallSource,
         arguments: Box<[PrecheckedExpression]>,
         mut selected: PreparedCandidate,
     ) -> HIRExpression {
+        let SelectedCallSource {
+            span,
+            callee,
+            call_site,
+            authorization,
+        } = source;
         self.solver
             .commit_candidate_world(&self.types, inference_root, &mut selected.transaction)
             .expect("the selected candidate still targets the unchanged statement root");
@@ -2444,6 +2582,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let call = HIRExpression::Call(Box::new(HIRCallExpression {
             span,
             call_site: call_site.materialize(&callee),
+            authorization,
             callee: selected_declaration,
             arguments,
             evidence_arguments,
@@ -2890,12 +3029,61 @@ impl<'syntax> SemanticChecker<'syntax> {
         self.emit_inference_diagnostic(inference_root, diagnostic);
     }
 
+    /// Diagnoses an exact mismatch between source authorization and effects.
+    ///
+    /// The supplied candidates have already survived the complete transactional
+    /// applicability pipeline, including generic inference and the expected
+    /// result conversion. This routine therefore cannot hide a label or type
+    /// error: it is reached only when the opposite effects class contains a
+    /// call that would otherwise be valid.
+    fn diagnose_call_authorization_mismatch(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        callee: &DeferredOverloadSet,
+        authorization: &HIRCallAuthorization,
+        viable: &[PreparedCandidate],
+    ) {
+        let (mut diagnostic, candidate_description) = match authorization {
+            HIRCallAuthorization::Unmarked => (
+                Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "call to unsafe function `{}` requires an `unsafe` marker",
+                        callee.name()
+                    ),
+                    Label::new(callee.span(), "only unsafe declarations are applicable"),
+                )
+                .with_note("write `unsafe` immediately before the callee"),
+                "applicable unsafe candidate declared here",
+            ),
+            HIRCallAuthorization::ExplicitUnsafe { marker_span } => (
+                Diagnostic::new(
+                    Severity::Error,
+                    format!("redundant `unsafe` marker on call to `{}`", callee.name()),
+                    Label::new(
+                        *marker_span,
+                        "this marker does not authorize an unsafe operation",
+                    ),
+                ),
+                "applicable safe candidate declared here",
+            ),
+        };
+        for candidate in viable {
+            if let Some(declaration_span) = self.declaration_name_span(candidate.source_declaration)
+            {
+                diagnostic = diagnostic
+                    .with_secondary_label(Label::new(declaration_span, candidate_description));
+            }
+        }
+        self.emit_inference_diagnostic(inference_root, diagnostic);
+    }
+
     fn diagnose_ambiguous_overload(
         &mut self,
         inference_root: &ActiveInferenceRoot,
         span: Span,
         callee: &DeferredOverloadSet,
-        viable: &[Box<PreparedCandidate>],
+        viable: &[PreparedCandidate],
     ) {
         let mut diagnostic = Diagnostic::new(
             Severity::Error,

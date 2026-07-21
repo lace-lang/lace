@@ -15,7 +15,7 @@ use crate::GenericLIRBlock;
 use crate::{
     GenericLIRBranchDestination, GenericLIRCallableReference, GenericLIRFunction,
     GenericLIRInstructionKind, GenericLIRKernelIntrinsic, GenericLIRProgram,
-    GenericLIRTerminatorKind, LIRKernelRuntimeReadiness, LIRKernelValueType,
+    GenericLIRTerminatorKind, LIRCallAuthorization, LIRKernelRuntimeReadiness, LIRKernelValueType,
 };
 
 /// Controls presentation without changing any allocated block identity.
@@ -203,6 +203,7 @@ pub(crate) fn checked_add_int32_backedge_program(
                     GenericLIRKernelIntrinsic::CheckedAddInt32,
                 ),
                 arguments: vec![carried, step.value()],
+                authorization: LIRCallAuthorization::Unmarked,
             },
         )
         .unwrap();
@@ -335,6 +336,7 @@ pub(crate) fn executable_binary_int32_kernel_program(
             GenericLIRInstructionKind::Call {
                 callable: GenericLIRCallableReference::KernelIntrinsic(intrinsic),
                 arguments: vec![left.value(), right.value()],
+                authorization: LIRCallAuthorization::Unmarked,
             },
         )
         .unwrap();
@@ -399,6 +401,7 @@ pub(crate) fn signed_less_than_int32_constant_program(left: i32, right: i32) -> 
                     GenericLIRKernelIntrinsic::SignedLessThanInt32,
                 ),
                 arguments: vec![left, right],
+                authorization: LIRCallAuthorization::Unmarked,
             },
         )
         .unwrap();
@@ -542,6 +545,7 @@ mod tests {
                         GenericLIRKernelIntrinsic::SignedLessThanInt32,
                     ),
                     arguments: vec![left.result(), right.result()],
+                    authorization: LIRCallAuthorization::Unmarked,
                 }
             );
         }

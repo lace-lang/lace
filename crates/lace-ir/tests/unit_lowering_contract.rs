@@ -117,6 +117,7 @@ fn identity_unit_instantiates_both_the_call_signature_and_result() {
     let GenericLIRInstructionKind::Call {
         callable: GenericLIRCallableReference::Function(call),
         arguments,
+        ..
     } = instruction.kind()
     else {
         panic!("identity<Unit> should lower to a Lace function call")
@@ -191,6 +192,7 @@ fn assert_function_call(
     let GenericLIRInstructionKind::Call {
         callable: GenericLIRCallableReference::Function(call),
         arguments,
+        ..
     } = instruction.kind()
     else {
         panic!("the source call should lower to a Lace function call")

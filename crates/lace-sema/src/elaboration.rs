@@ -48,11 +48,11 @@ use super::{
         InferenceDraftOwner, InferenceOrigin, InferenceTerm, RelationEnforcement,
         SolutionPreference, SolvedInferenceRoot, SolverError, TypeConvertibilityEvidence,
     },
-    BuiltinType, CheckedTypeTerm, DeclRef, FunctionBodyEnvironment, HIRBooleanLiteralExpression,
-    HIRCoercionExpression, HIRErrorExpression, HIRExpression, HIRIntegerLiteralExpression,
-    HIRPlace, HIRPlaceReadExpression, HIRUnitExpression, ProviderVisibilityContext,
-    SemanticChecker, TypeConvertibilityClassification, TypeConvertibilityWitness,
-    UserDefinedTypeConversionWitness,
+    BuiltinType, CheckedTypeTerm, DeclRef, DirectCallSyntax, FunctionBodyEnvironment,
+    HIRBooleanLiteralExpression, HIRCallAuthorization, HIRCoercionExpression, HIRErrorExpression,
+    HIRExpression, HIRIntegerLiteralExpression, HIRPlace, HIRPlaceReadExpression,
+    HIRUnitExpression, ProviderVisibilityContext, SemanticChecker,
+    TypeConvertibilityClassification, TypeConvertibilityWitness, UserDefinedTypeConversionWitness,
 };
 
 /// Checked expression meaning retained until its inference island is solved.
@@ -392,9 +392,26 @@ impl<'syntax> SemanticChecker<'syntax> {
             ExpressionSyntax::Identifier(expression) => {
                 self.precheck_identifier_expression(inference_root, expression, environment)
             }
-            ExpressionSyntax::Call(expression) => {
-                self.precheck_call_expression(inference_root, expression, environment)
-            }
+            ExpressionSyntax::Call(expression) => self.precheck_call_expression(
+                inference_root,
+                DirectCallSyntax::new(
+                    expression,
+                    expression.span(),
+                    HIRCallAuthorization::Unmarked,
+                ),
+                environment,
+            ),
+            ExpressionSyntax::UnsafeCall(expression) => self.precheck_call_expression(
+                inference_root,
+                DirectCallSyntax::new(
+                    expression.call(),
+                    expression.span(),
+                    HIRCallAuthorization::ExplicitUnsafe {
+                        marker_span: expression.unsafe_token().span(),
+                    },
+                ),
+                environment,
+            ),
             ExpressionSyntax::MemberAccess(expression) => {
                 self.precheck_stored_field_projection(inference_root, expression, environment)
             }

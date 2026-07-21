@@ -57,11 +57,11 @@ use std::collections::{HashMap, HashSet};
 
 use lace_sema::{
     CheckedTypeTerm, DeclContentKind, DeclRef, HIRAssignmentStatement, HIRBindingPattern,
-    HIRBindingStatement, HIRBlock, HIRBooleanLiteralExpression, HIRCoercionExpression,
-    HIRConditionalStatement, HIRControlTransferTargetID, HIRExpression, HIRFunctionCompletion,
-    HIRIntegerLiteralExpression, HIRLocalBinding, HIRParameterReferenceExpression, HIRPlace,
-    HIRPlaceReadExpression, HIRStatement, HIRUnitExpression, LocalBindingID,
-    NormalizationEnvironment, TypeConvertibilityWitness,
+    HIRBindingStatement, HIRBlock, HIRBooleanLiteralExpression, HIRCallAuthorization,
+    HIRCoercionExpression, HIRConditionalStatement, HIRControlTransferTargetID, HIRExpression,
+    HIRFunctionCompletion, HIRIntegerLiteralExpression, HIRLocalBinding,
+    HIRParameterReferenceExpression, HIRPlace, HIRPlaceReadExpression, HIRStatement,
+    HIRUnitExpression, LocalBindingID, NormalizationEnvironment, TypeConvertibilityWitness,
 };
 use lace_source::Span;
 
@@ -70,6 +70,7 @@ use crate::{
     GenericLIRBlockID, GenericLIRBranchDestination, GenericLIRCallableReference,
     GenericLIRFunction, GenericLIRFunctionID, GenericLIRInstructionKind,
     GenericLIRStructFieldInitializer, GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID,
+    LIRCallAuthorization,
 };
 
 use super::Lowerer;
@@ -862,6 +863,7 @@ impl CheckedFunctionCFGLowerer {
                 self.emit_call(
                     lowerer.lower_callable(call.callee()),
                     arguments,
+                    lower_call_authorization(call.authorization()),
                     call.checked_type(),
                     call.span(),
                     lowerer,
@@ -1096,6 +1098,7 @@ impl CheckedFunctionCFGLowerer {
                 self.emit_call(
                     lowerer.lower_callable(witness.requirement_implementation().implementation()),
                     vec![operand],
+                    LIRCallAuthorization::Unmarked,
                     witness.destination_type(),
                     coercion.span(),
                     lowerer,
@@ -1114,6 +1117,7 @@ impl CheckedFunctionCFGLowerer {
         &mut self,
         callable: GenericLIRCallableReference,
         arguments: Vec<GenericLIRValueID>,
+        authorization: LIRCallAuthorization,
         checked_type: CheckedTypeTerm,
         span: Span,
         lowerer: &mut Lowerer<'_>,
@@ -1125,6 +1129,7 @@ impl CheckedFunctionCFGLowerer {
             GenericLIRInstructionKind::Call {
                 callable,
                 arguments,
+                authorization,
             },
         )
     }
@@ -1187,6 +1192,16 @@ impl CheckedFunctionCFGLowerer {
             Err(error) => {
                 panic!("checked function must produce a complete generic LIR CFG: {error:?}")
             }
+        }
+    }
+}
+
+/// Rehomes exact source authorization without retaining HIR ownership.
+fn lower_call_authorization(authorization: HIRCallAuthorization) -> LIRCallAuthorization {
+    match authorization {
+        HIRCallAuthorization::Unmarked => LIRCallAuthorization::Unmarked,
+        HIRCallAuthorization::ExplicitUnsafe { marker_span } => {
+            LIRCallAuthorization::ExplicitUnsafe { marker_span }
         }
     }
 }

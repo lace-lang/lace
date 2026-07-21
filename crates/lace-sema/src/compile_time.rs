@@ -801,7 +801,7 @@ impl<'a> CompileTimeNormalizer<'a> {
 
             return self
                 .types
-                .intern_function_type(parameters, result_type)
+                .intern_function_type(parameters, function_type.effects(), result_type)
                 .map_err(|source| CheckedTypeNormalizationError::TypeConstruction { source });
         }
 

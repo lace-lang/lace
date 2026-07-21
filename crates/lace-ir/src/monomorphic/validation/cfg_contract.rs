@@ -364,6 +364,26 @@ fn integer_constants_require_the_int32_type() {
 }
 
 #[test]
+#[should_panic(expected = "a sealed direct-call authorization matches its target function effects")]
+fn sealed_calls_reject_authorization_that_disagrees_with_the_target_effects() {
+    let mut program = monomorphize_source(
+        "unsafe func inspect(value: Int32) -> Int32 { return value }\n\
+         func caller(value: Int32) -> Int32 { return unsafe inspect(value) }\n",
+    );
+    let call = call_mut(function_mut(
+        &mut program,
+        "caller",
+        MonomorphicLIRType::Int32,
+    ));
+    let MonomorphicLIRInstructionKind::Call { authorization, .. } = &mut call.kind else {
+        panic!("the fixture should retain one monomorphic call")
+    };
+    *authorization = crate::LIRCallAuthorization::Unmarked;
+
+    program.assert_structural_invariants();
+}
+
+#[test]
 #[should_panic(expected = "a sealed kernel call has an executable native-runtime contract")]
 fn unrepresentable_kernel_calls_cannot_enter_sealed_runtime_code() {
     let mut program = unit_call_program();
@@ -377,6 +397,7 @@ fn unrepresentable_kernel_calls_cannot_enter_sealed_runtime_code() {
             MonomorphicLIRKernelIntrinsic::WidenInt32ToInt,
         ),
         arguments: Vec::new(),
+        authorization: crate::LIRCallAuthorization::Unmarked,
     };
     program.assert_structural_invariants();
 }

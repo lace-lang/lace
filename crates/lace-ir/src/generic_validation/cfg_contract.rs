@@ -639,6 +639,7 @@ fn validation_rejects_same_block_use_before_definition() {
             GenericLIRInstructionKind::Call {
                 callable: *callable,
                 arguments: vec![future],
+                authorization: LIRCallAuthorization::Unmarked,
             },
         )
         .unwrap();

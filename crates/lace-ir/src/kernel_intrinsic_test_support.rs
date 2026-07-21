@@ -43,6 +43,7 @@ pub(crate) fn with_test_widening_draft(test: impl FnOnce(&mut TypeSpecialization
             GenericLIRKernelIntrinsic::WidenInt32ToInt,
         ),
         arguments: vec![argument],
+        authorization: crate::LIRCallAuthorization::Unmarked,
     };
     program.replace_test_function(caller);
 

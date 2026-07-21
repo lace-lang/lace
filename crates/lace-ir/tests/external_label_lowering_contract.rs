@@ -321,6 +321,7 @@ fn generic_function_call(
     let GenericLIRInstructionKind::Call {
         callable: GenericLIRCallableReference::Function(function),
         arguments,
+        ..
     } = instruction.kind()
     else {
         return None;
@@ -412,6 +413,7 @@ fn monomorphic_function_call(
     let MonomorphicLIRInstructionKind::Call {
         callable: MonomorphicLIRCallable::Function(function),
         arguments,
+        ..
     } = instruction.kind()
     else {
         return None;

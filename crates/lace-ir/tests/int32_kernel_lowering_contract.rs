@@ -152,6 +152,7 @@ fn assert_generic_ordinary_call(user: &GenericLIRFunction, wrapper: &GenericLIRF
     let GenericLIRInstructionKind::Call {
         callable: GenericLIRCallableReference::Function(actual_wrapper),
         arguments,
+        ..
     } = instruction.kind()
     else {
         panic!("ordinary operator source must call its prelude declaration")
@@ -174,6 +175,7 @@ fn assert_generic_kernel_wrapper(
     let GenericLIRInstructionKind::Call {
         callable: GenericLIRCallableReference::KernelIntrinsic(actual),
         arguments,
+        ..
     } = instruction.kind()
     else {
         panic!("the standard wrapper must retain its hidden kernel identity")

@@ -106,6 +106,7 @@ fn wildcard_binding_evaluates_a_call_once_without_publishing_an_alias() {
     let lace_ir::GenericLIRInstructionKind::Call {
         callable: lace_ir::GenericLIRCallableReference::Function(target),
         arguments,
+        ..
     } = call.kind()
     else {
         panic!("the wildcard initializer should remain one direct call")

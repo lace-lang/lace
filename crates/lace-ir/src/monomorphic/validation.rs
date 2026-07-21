@@ -495,11 +495,17 @@ impl<'program> FunctionValidator<'program> {
             MonomorphicLIRInstructionKind::Call {
                 callable: MonomorphicLIRCallable::Function(target),
                 arguments,
+                authorization,
             } => {
                 let target = self
                     .program
                     .function(*target)
                     .expect("a monomorphic call targets its sealed program");
+                assert_eq!(
+                    authorization.is_explicit(),
+                    target.effects.requires_unsafe_authorization(),
+                    "a sealed direct-call authorization matches its target function effects"
+                );
                 assert_eq!(
                     arguments.len(),
                     target.parameters.len(),
@@ -520,7 +526,13 @@ impl<'program> FunctionValidator<'program> {
             MonomorphicLIRInstructionKind::Call {
                 callable: MonomorphicLIRCallable::KernelIntrinsic(intrinsic),
                 arguments,
+                authorization,
             } => {
+                assert_eq!(
+                    *authorization,
+                    crate::LIRCallAuthorization::Unmarked,
+                    "a safe sealed kernel call has no redundant unsafe authorization"
+                );
                 let contract = intrinsic.call_contract();
                 assert_eq!(
                     intrinsic.runtime_readiness(),

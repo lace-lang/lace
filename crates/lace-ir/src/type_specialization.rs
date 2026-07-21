@@ -37,9 +37,10 @@ use crate::{
     GenericLIRDeclarationID, GenericLIRFieldID, GenericLIRFunction, GenericLIRFunctionID,
     GenericLIRInstruction, GenericLIRInstructionKind, GenericLIRKernelIntrinsic, GenericLIRProgram,
     GenericLIRStoredFieldMutability, GenericLIRStructID, GenericLIRTerminatorKind,
-    GenericLIRValueID, MonomorphizationPlan, PlannedAggregateOperation, PlannedBlockClosure,
-    PlannedCallable, PlannedFunctionInstance, PlannedFunctionInstanceID, PlannedFunctionOrigin,
-    PlannedInstructionClosure, PlannedRuntimeMaterialization, PlannedStructInstanceID,
+    GenericLIRValueID, LIRCallAuthorization, LIRCallableEffects, MonomorphizationPlan,
+    PlannedAggregateOperation, PlannedBlockClosure, PlannedCallable, PlannedFunctionInstance,
+    PlannedFunctionInstanceID, PlannedFunctionOrigin, PlannedInstructionClosure,
+    PlannedRuntimeMaterialization, PlannedStructInstanceID,
 };
 
 mod kernel_call_validation;
@@ -260,6 +261,7 @@ pub(crate) struct TypeSpecializedFunction {
     pub(crate) origin: PlannedFunctionOrigin,
     pub(crate) source_span: Option<Span>,
     pub(crate) linkage_name: String,
+    pub(crate) effects: LIRCallableEffects,
     /// Closed conformance facts supplied by the instance's generic frames.
     pub(crate) evidence: Vec<CanonicalSpecializationWitnessID>,
     pub(crate) parameters: Vec<TypeSpecializedParameter>,
@@ -339,6 +341,7 @@ pub(crate) enum TypeSpecializedInstructionKind {
     Call {
         callable: TypeSpecializedCallable,
         arguments: Vec<TypeSpecializedValueID>,
+        authorization: LIRCallAuthorization,
     },
 }
 
@@ -542,6 +545,7 @@ fn materialize_function_instance(
         origin: instance.origin(),
         source_span: function.source_span(),
         linkage_name,
+        effects: function.effects(),
         evidence: environment_evidence(plan, instance.key().environment()),
         parameters,
         return_type: TypeSpecializedType(closure.return_type),
@@ -708,6 +712,7 @@ fn materialize_instruction(
         GenericLIRInstructionKind::Call {
             callable,
             arguments,
+            authorization,
         } => {
             assert!(closed.materialization.is_none());
             assert!(closed.aggregate.is_none());
@@ -733,6 +738,7 @@ fn materialize_instruction(
                     .iter()
                     .map(|argument| identities.get_value(*argument))
                     .collect(),
+                authorization: *authorization,
             }
         }
     };
@@ -1179,6 +1185,7 @@ impl TypeSpecializationDraft<'_> {
                         TypeSpecializedInstructionKind::Call {
                             callable: TypeSpecializedCallable::Function(target),
                             arguments,
+                            ..
                         } => {
                             self.function(*target)
                                 .expect("a draft call target belongs to the same draft");
@@ -1366,6 +1373,7 @@ impl LinkageEncoder<'_> {
             ),
             CanonicalSpecializationTermKind::FunctionType {
                 parameters,
+                effects,
                 result_type,
             } => {
                 let parameters = sequence(parameters.iter().map(|parameter| {
@@ -1375,7 +1383,15 @@ impl LinkageEncoder<'_> {
                     );
                     fields("parameter", [label, self.term(parameter.type_())])
                 }));
-                fields("function_type", [parameters, self.term(*result_type)])
+                let effects = if effects.requires_unsafe_authorization() {
+                    "unsafe"
+                } else {
+                    "safe"
+                };
+                fields(
+                    "function_type",
+                    [effects.to_owned(), parameters, self.term(*result_type)],
+                )
             }
             CanonicalSpecializationTermKind::Specialization {
                 declaration,
@@ -1927,6 +1943,7 @@ mod tests {
         let TypeSpecializedInstructionKind::Call {
             callable: TypeSpecializedCallable::Function(target),
             arguments,
+            ..
         } = &instruction.kind
         else {
             panic!("caller's instruction should target a materialized function")

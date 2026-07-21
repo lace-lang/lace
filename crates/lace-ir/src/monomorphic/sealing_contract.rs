@@ -223,6 +223,7 @@ fn binary_kernel_arguments_mut<'draft, 'input>(
     let TypeSpecializedInstructionKind::Call {
         callable: TypeSpecializedCallable::KernelIntrinsic(_),
         arguments,
+        ..
     } = &mut instruction.kind
     else {
         panic!("the executable binary fixture should contain one kernel call")

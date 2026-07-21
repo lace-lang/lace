@@ -2,7 +2,7 @@
 //!
 //! A semantic type handle is meaningful only within the checked program that
 //! created it. [`TypeStore`] supplies that owner boundary and gives canonical
-//! meaning to each [`TypeID`](crate::TypeID). Builtin types and universes use
+//! meaning to each [`TypeID`]. Builtin types and universes use
 //! structural addresses because their identity is already determined by a
 //! small value. Interned indexes give nominal structs, symbolic
 //! generic-parameter types, and recursively structural function types
@@ -85,7 +85,7 @@ impl UniverseLevel {
     }
 }
 
-/// Canonical semantic data addressed by a [`TypeID`](crate::TypeID).
+/// Canonical semantic data addressed by a [`TypeID`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum TypeData {
     /// Poisoned type knowledge retained after a source diagnostic.
@@ -160,28 +160,61 @@ impl CallableParameterSignature {
     }
 }
 
+/// Canonical effects that govern where and how a callable may be invoked.
+///
+/// Effects participate in callable and structural function-type identity. The
+/// representation is deliberately a value rather than a source token: syntax
+/// records where an effect was written, while semantic consumers compare this
+/// canonical contract. Keeping construction behind named constants also leaves
+/// room for the effect vocabulary to grow without exposing representation bits
+/// as a public language model.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct CallableEffects {
+    requires_unsafe_authorization: bool,
+}
+
+impl CallableEffects {
+    /// The ordinary effect contract, which requires no explicit authorization.
+    pub const SAFE: Self = Self {
+        requires_unsafe_authorization: false,
+    };
+
+    /// A callable contract that requires an explicit `unsafe` call marker.
+    pub const UNSAFE: Self = Self {
+        requires_unsafe_authorization: true,
+    };
+
+    /// Reports whether calls require an explicit `unsafe` authorization marker.
+    pub const fn requires_unsafe_authorization(self) -> bool {
+        self.requires_unsafe_authorization
+    }
+}
+
 /// Identity-bearing structure of one canonical function type.
 ///
 /// Parameter order, optional external labels, parameter types, and the result
-/// type all participate in structural identity. Internal binding names and
-/// source locations belong to declarations rather than function types and are
-/// therefore absent. The contained checked types may themselves denote
-/// function types, which makes this descriptor the recursive semantic form for
-/// `Func (...) -> Result`.
+/// type all participate in structural identity, as do the effects governing
+/// invocation. Internal binding names and source locations belong to
+/// declarations rather than function types and are therefore absent. The
+/// contained checked types may themselves denote function types, which makes
+/// this descriptor the recursive semantic form for `Func (...) -> Result`.
 ///
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct FunctionTypeData {
     parameters: Box<[CallableParameterSignature]>,
+    effects: CallableEffects,
     result_type: CheckedTypeTerm,
 }
 
 impl FunctionTypeData {
     fn new(
         parameters: impl Into<Box<[CallableParameterSignature]>>,
+        effects: CallableEffects,
         result_type: CheckedTypeTerm,
     ) -> Self {
         Self {
             parameters: parameters.into(),
+            effects,
             result_type,
         }
     }
@@ -190,6 +223,11 @@ impl FunctionTypeData {
     ///
     pub fn parameters(&self) -> &[CallableParameterSignature] {
         &self.parameters
+    }
+
+    /// Returns the canonical invocation effects carried by this function type.
+    pub fn effects(&self) -> CallableEffects {
+        self.effects
     }
 
     /// Returns the function's result type.
@@ -519,15 +557,17 @@ impl TypeStore {
     /// Every contained type must belong to this store. Poisoned children
     /// collapse to the store's ordinary error type instead of creating a
     /// composite identity that would preserve already-invalid structure.
-    /// Repeating the same ordered labels and checked types returns the same
-    /// `TypeID`, including when the request arises during normalization.
+    /// Repeating the same ordered labels, checked types, effects, and result
+    /// returns the same `TypeID`, including when the request arises during
+    /// normalization.
     ///
     pub(crate) fn intern_function_type(
         &self,
         parameters: impl Into<Box<[CallableParameterSignature]>>,
+        effects: CallableEffects,
         result_type: CheckedTypeTerm,
     ) -> Result<CheckedTypeTerm, TypeStoreError> {
-        let data = FunctionTypeData::new(parameters, result_type);
+        let data = FunctionTypeData::new(parameters, effects, result_type);
         for parameter in data.parameters() {
             self.validate_checked_type(parameter.checked_type())?;
         }
@@ -945,7 +985,11 @@ impl TypeDisplay<'_> {
                 .display(parameter.checked_type())
                 .fmt_diagnostic(formatter)?;
         }
-        formatter.write_str(") -> ")?;
+        formatter.write_str(")")?;
+        if data.effects().requires_unsafe_authorization() {
+            formatter.write_str(" unsafe")?;
+        }
+        formatter.write_str(" -> ")?;
         self.store
             .display(data.result_type())
             .fmt_diagnostic(formatter)
@@ -972,7 +1016,11 @@ impl TypeDisplay<'_> {
                 self.store.display(parameter.checked_type())
             )?;
         }
-        formatter.write_str(") -> ")?;
+        formatter.write_str(")")?;
+        if data.effects().requires_unsafe_authorization() {
+            formatter.write_str(" unsafe")?;
+        }
+        formatter.write_str(" -> ")?;
         write!(formatter, "{}", self.store.display(data.result_type()))
     }
 }
@@ -1044,8 +1092,8 @@ mod tests {
     use crate::identity::{DeclContentID, SemanticProgramID, StructID, SubstitutionEnvironmentID};
 
     use super::{
-        BuiltinType, CallableParameterSignature, CompileTimeTerm, TypeData, TypeProjectionError,
-        TypeStore, TypeStoreError,
+        BuiltinType, CallableEffects, CallableParameterSignature, CompileTimeTerm, TypeData,
+        TypeProjectionError, TypeStore, TypeStoreError,
     };
 
     #[test]
@@ -1161,6 +1209,7 @@ mod tests {
         let foreign = TypeStore::new(SemanticProgramID::fresh());
         let result = local.intern_function_type(
             [CallableParameterSignature::unlabeled(foreign.int32())],
+            CallableEffects::SAFE,
             local.unit(),
         );
 
@@ -1176,6 +1225,7 @@ mod tests {
                     Some("in".to_owned()),
                     store.int32(),
                 )],
+                CallableEffects::SAFE,
                 store.unit(),
             )
             .expect("all component types belong to this store");

@@ -27,7 +27,8 @@ use crate::{
     GenericLIRFunction, GenericLIRFunctionReference, GenericLIRGenericID, GenericLIRInstruction,
     GenericLIRInstructionKind, GenericLIRProgram, GenericLIRStructFieldInitializer,
     GenericLIRStructID, GenericLIRSubstitutionEnvironmentID, GenericLIRSubstitutionEnvironmentKind,
-    GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID, LIRKernelCallContract,
+    GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID, LIRCallAuthorization,
+    LIRCallableEffects, LIRKernelCallContract,
 };
 
 mod struct_definitions;
@@ -374,10 +375,12 @@ impl<'program> FunctionValidator<'program> {
             GenericLIRInstructionKind::Call {
                 callable,
                 arguments,
+                authorization,
             } => self.validate_call(
                 instruction.result_type(),
                 *callable,
                 arguments,
+                *authorization,
                 use_location,
             ),
         }
@@ -512,18 +515,30 @@ impl<'program> FunctionValidator<'program> {
         result_type: GenericLIRType,
         callable: GenericLIRCallableReference,
         arguments: &[GenericLIRValueID],
+        authorization: LIRCallAuthorization,
         use_location: ValueUseLocation,
     ) {
         match callable {
-            GenericLIRCallableReference::Function(reference) => {
-                self.validate_function_call(result_type, reference, arguments, use_location)
-            }
-            GenericLIRCallableReference::KernelIntrinsic(intrinsic) => self.validate_kernel_call(
+            GenericLIRCallableReference::Function(reference) => self.validate_function_call(
                 result_type,
-                intrinsic.call_contract(),
+                reference,
                 arguments,
+                authorization,
                 use_location,
             ),
+            GenericLIRCallableReference::KernelIntrinsic(intrinsic) => {
+                assert_eq!(
+                    authorization,
+                    LIRCallAuthorization::Unmarked,
+                    "a safe generic LIR kernel call has no redundant unsafe authorization"
+                );
+                self.validate_kernel_call(
+                    result_type,
+                    intrinsic.call_contract(),
+                    arguments,
+                    use_location,
+                )
+            }
         }
     }
 
@@ -533,9 +548,15 @@ impl<'program> FunctionValidator<'program> {
         result_type: GenericLIRType,
         reference: GenericLIRFunctionReference,
         arguments: &[GenericLIRValueID],
+        authorization: LIRCallAuthorization,
         use_location: ValueUseLocation,
     ) {
         let signature = self.function_signature(reference);
+        assert_eq!(
+            authorization.is_explicit(),
+            signature.effects.requires_unsafe_authorization(),
+            "a generic LIR call authorization matches its selected callable effects"
+        );
         assert_eq!(
             arguments.len(),
             signature.parameter_types.len(),
@@ -615,6 +636,7 @@ impl<'program> FunctionValidator<'program> {
         CallableSignature {
             parameter_types,
             result_type,
+            effects: function.effects(),
         }
     }
 
@@ -856,6 +878,7 @@ fn get_branch_destinations(
 struct CallableSignature {
     parameter_types: Vec<RuntimeType>,
     result_type: RuntimeType,
+    effects: LIRCallableEffects,
 }
 
 /// A structural runtime type after applying an exact substitution environment.
@@ -891,6 +914,7 @@ enum TermShape {
     },
     FunctionType {
         parameters: Vec<FunctionTypeParameterShape>,
+        effects: LIRCallableEffects,
         result_type: Box<TermShape>,
     },
     Specialization {
@@ -1041,6 +1065,7 @@ impl<'program, 'substitutions> TermInstantiator<'program, 'substitutions> {
             },
             GenericLIRCompileTimeTermKind::FunctionType {
                 parameters,
+                effects,
                 result_type,
             } => TermShape::FunctionType {
                 parameters: parameters
@@ -1050,6 +1075,7 @@ impl<'program, 'substitutions> TermInstantiator<'program, 'substitutions> {
                         type_: self.instantiate(parameter.type_().term()),
                     })
                     .collect(),
+                effects: *effects,
                 result_type: Box::new(self.instantiate(result_type.term())),
             },
             GenericLIRCompileTimeTermKind::Specialization {
@@ -1150,6 +1176,49 @@ mod tests {
     use super::*;
     use crate::generic_cfg_test_support::executable_binary_int32_kernel_program;
     use crate::GenericLIRKernelIntrinsic;
+
+    #[test]
+    #[should_panic(
+        expected = "a generic LIR call authorization matches its selected callable effects"
+    )]
+    fn unsafe_function_calls_require_retained_authorization() {
+        let mut program = lower(
+            "unsafe func inspect(value: Int32) -> Int32 { return value }\n\
+             func caller(value: Int32) -> Int32 { return unsafe inspect(value) }\n",
+        );
+        let mut caller = function_named(&program, "caller").clone();
+        let GenericLIRInstructionKind::Call { authorization, .. } =
+            &mut caller.blocks[0].instructions[0].kind
+        else {
+            panic!("the fixture should retain one direct call")
+        };
+        *authorization = LIRCallAuthorization::Unmarked;
+
+        program.replace_test_function(caller);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a generic LIR call authorization matches its selected callable effects"
+    )]
+    fn safe_function_calls_reject_redundant_authorization() {
+        let mut program = lower(
+            "func inspect(value: Int32) -> Int32 { return value }\n\
+             func caller(value: Int32) -> Int32 { return inspect(value) }\n",
+        );
+        let mut caller = function_named(&program, "caller").clone();
+        let marker_span = caller.blocks[0].instructions[0]
+            .source_span
+            .expect("the source call should retain a span");
+        let GenericLIRInstructionKind::Call { authorization, .. } =
+            &mut caller.blocks[0].instructions[0].kind
+        else {
+            panic!("the fixture should retain one direct call")
+        };
+        *authorization = LIRCallAuthorization::ExplicitUnsafe { marker_span };
+
+        program.replace_test_function(caller);
+    }
 
     #[test]
     #[should_panic(expected = "a Unit constant has the canonical Unit type")]
@@ -1558,6 +1627,7 @@ mod tests {
             let GenericLIRInstructionKind::Call {
                 callable,
                 arguments,
+                ..
             } = &function.blocks[0].instructions[0].kind
             else {
                 panic!("the fixture should contain an executable binary kernel call")
@@ -1865,6 +1935,7 @@ mod tests {
         let GenericLIRInstructionKind::Call {
             callable: GenericLIRCallableReference::KernelIntrinsic(_),
             arguments,
+            ..
         } = &mut function.blocks[0].instructions[0].kind
         else {
             panic!("the binary Int32 fixture should contain one kernel call")
@@ -1905,6 +1976,7 @@ mod tests {
                 crate::GenericLIRKernelIntrinsic::WidenInt32ToInt,
             ),
             arguments: vec![argument],
+            authorization: LIRCallAuthorization::Unmarked,
         };
     }
 

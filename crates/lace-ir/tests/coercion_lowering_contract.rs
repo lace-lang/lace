@@ -118,6 +118,7 @@ fn assignment_lowering_discovers_and_preserves_its_selected_conversion_call() {
     let lace_ir::GenericLIRInstructionKind::Call {
         callable: lace_ir::GenericLIRCallableReference::Function(conversion_reference),
         arguments,
+        ..
     } = conversion.kind()
     else {
         panic!("the assignment conversion should lower to its exact implementation call");
@@ -163,6 +164,7 @@ fn assert_user_defined_conversion_lowering(text: &str, conversion_extent: &str) 
     let lace_ir::GenericLIRInstructionKind::Call {
         callable: lace_ir::GenericLIRCallableReference::Function(conversion_reference),
         arguments,
+        ..
     } = conversion.kind()
     else {
         panic!("the selected user conversion should lower to an exact function call")
@@ -204,6 +206,7 @@ fn assert_user_defined_conversion_lowering(text: &str, conversion_extent: &str) 
                 lace_ir::GenericLIRKernelIntrinsic::WidenInt32ToInt,
             ),
         arguments,
+        ..
     } = kernel_call.kind()
     else {
         panic!("the prelude conversion should name the selected kernel intrinsic")

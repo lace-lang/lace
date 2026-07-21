@@ -42,7 +42,7 @@
 //! `populate_*` routines later fill the corresponding slot. Compile-time terms
 //! and evidence use structural interning instead because their equality, rather
 //! than source order, defines specialization identity. The validation performed
-//! by [`GenericLIRProgram`](crate::GenericLIRProgram) is the final construction
+//! by [`GenericLIRProgram`] is the final construction
 //! boundary: an incomplete or internally inconsistent graph never escapes.
 //!
 
@@ -50,15 +50,16 @@ use std::collections::{HashMap, HashSet};
 
 use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_sema::{
-    BuiltinType, CheckedModuleProvenance, CheckedProgram, CheckedTypeTerm, CompileTimeIntrinsic,
-    CompileTimeNormalForm, ConcreteValue, ConformanceEvidence, ConformanceWitnessID, DeclBindingID,
-    DeclContentID, DeclContentKind, DeclName, DeclOrigin, DeclRef, FieldID,
-    GenericConformanceRequirement, GenericParameterSignature, HIRBlock, HIRDeclaration,
-    HIRExpression, HIRFunction, HIRFunctionCompletion, HIRPlace, HIRStatement, ImplementationKind,
-    KernelIntrinsic, NeutralCompileTimeTerm, NormalizationEnvironment, ProtocolConstructorID,
-    ProtocolPropositionID, ProtocolSignature, SemanticFact, SemanticQuery, StoredFieldMutability,
-    StructDefinition, StructID, StructRuntimeReadiness, StructSignature, SubstitutionEnvironment,
-    SubstitutionEnvironmentID, SynthesizedDeclRole, TypeConvertibilityWitness, TypeData, TypeID,
+    BuiltinType, CallableEffects, CheckedModuleProvenance, CheckedProgram, CheckedTypeTerm,
+    CompileTimeIntrinsic, CompileTimeNormalForm, ConcreteValue, ConformanceEvidence,
+    ConformanceWitnessID, DeclBindingID, DeclContentID, DeclContentKind, DeclName, DeclOrigin,
+    DeclRef, FieldID, GenericConformanceRequirement, GenericParameterSignature, HIRBlock,
+    HIRDeclaration, HIRExpression, HIRFunction, HIRFunctionCompletion, HIRPlace, HIRStatement,
+    ImplementationKind, KernelIntrinsic, NeutralCompileTimeTerm, NormalizationEnvironment,
+    ProtocolConstructorID, ProtocolPropositionID, ProtocolSignature, SemanticFact, SemanticQuery,
+    StoredFieldMutability, StructDefinition, StructID, StructRuntimeReadiness, StructSignature,
+    SubstitutionEnvironment, SubstitutionEnvironmentID, SynthesizedDeclRole,
+    TypeConvertibilityWitness, TypeData, TypeID,
 };
 use lace_source::Span;
 
@@ -68,6 +69,15 @@ use crate::*;
 mod function_cfg;
 
 use function_cfg::CheckedFunctionCFGLowerer;
+
+/// Rehomes semantic effect evidence without retaining semantic-store identity.
+fn lower_callable_effects(effects: CallableEffects) -> LIRCallableEffects {
+    if effects.requires_unsafe_authorization() {
+        LIRCallableEffects::UNSAFE
+    } else {
+        LIRCallableEffects::SAFE
+    }
+}
 
 /// Preserves a complete checked program without choosing concrete instances.
 ///
@@ -1245,6 +1255,7 @@ impl<'program> Lowerer<'program> {
             declaration,
             Some(function.span()),
             linkage_stem.to_owned(),
+            lower_callable_effects(function.effects()),
             return_type,
         );
         let mut parameter_values = HashMap::new();
@@ -1433,6 +1444,7 @@ impl<'program> Lowerer<'program> {
                     descriptor,
                     GenericLIRCompileTimeTermKind::FunctionType {
                         parameters,
+                        effects: lower_callable_effects(function_type.effects()),
                         result_type,
                     },
                 )

@@ -399,6 +399,7 @@ fn function_call<'instruction>(
     let GenericLIRInstructionKind::Call {
         callable,
         arguments,
+        ..
     } = instruction.kind()
     else {
         panic!("expected a direct generic-LIR call instruction")

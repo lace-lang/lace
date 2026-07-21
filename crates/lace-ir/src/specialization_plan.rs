@@ -39,7 +39,7 @@ use crate::{
     GenericLIRProgram, GenericLIRProtocolConstructorID,
     GenericLIRRequirementImplementationReference, GenericLIRStructID,
     GenericLIRSubstitutionEnvironmentID, GenericLIRSubstitutionEnvironmentKind, GenericLIRValueID,
-    MonomorphizationPlanningError,
+    LIRCallableEffects, MonomorphizationPlanningError,
 };
 
 static NEXT_MONOMORPHIZATION_PLAN_ID: AtomicU64 = AtomicU64::new(1);
@@ -447,6 +447,8 @@ pub enum CanonicalSpecializationTermKind {
         /// Ordered parameter types with their exact optional external labels.
         ///
         parameters: Vec<CanonicalFunctionTypeParameter>,
+        /// Closed callable effects participating in specialization identity.
+        effects: LIRCallableEffects,
         /// The closed term denoting the function result type.
         ///
         result_type: CanonicalSpecializationTermID,
@@ -1534,6 +1536,7 @@ impl<'program> Planner<'program> {
                 }
                 GenericLIRCompileTimeTermKind::FunctionType {
                     parameters,
+                    effects,
                     result_type,
                 } => CanonicalSpecializationTermKind::FunctionType {
                     parameters: parameters
@@ -1545,6 +1548,7 @@ impl<'program> Planner<'program> {
                             })
                         })
                         .collect::<Result<Vec<_>, MonomorphizationPlanningError>>()?,
+                    effects: *effects,
                     result_type: self.close_term(result_type.term(), context, span)?,
                 },
                 GenericLIRCompileTimeTermKind::Specialization {

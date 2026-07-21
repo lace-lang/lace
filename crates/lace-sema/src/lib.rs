@@ -212,9 +212,9 @@ pub use structs::{
     StructRuntimeReadiness, StructSignature, StructStore, StructStoreError,
 };
 pub use types::{
-    BuiltinType, CallableParameterSignature, ForeignTypeID, FunctionTypeData, TrueSubtypeRelation,
-    TrueSubtypeWitness, TypeData, TypeIdentityWitness, TypeProjectionError, TypeStore,
-    TypeStoreError, UniverseLevel, UniverseLevelOverflow,
+    BuiltinType, CallableEffects, CallableParameterSignature, ForeignTypeID, FunctionTypeData,
+    TrueSubtypeRelation, TrueSubtypeWitness, TypeData, TypeIdentityWitness, TypeProjectionError,
+    TypeStore, TypeStoreError, UniverseLevel, UniverseLevelOverflow,
 };
 
 use argument_matching::{
@@ -235,7 +235,9 @@ use local_scope::{
 };
 use modules::SemanticModuleLayout;
 use operator_metadata::{OperatorCallableSource, OperatorMetadataIndexer};
-use overload::{DeferredCall, DeferredExplicitGenericArguments, DeferredOverloadSet};
+use overload::{
+    DeferredCall, DeferredExplicitGenericArguments, DeferredOverloadSet, PrecheckedCallArguments,
+};
 use solver::{
     ActiveInferenceRoot, InferenceRootBoundary, InferenceRootClosureReason, SolvedInferenceRoot,
 };
@@ -1101,8 +1103,9 @@ pub struct HIRFunction {
     name: String,
     name_span: Span,
     parameters: Vec<HIRParameter>,
+    effects: CallableEffects,
     return_type: CheckedTypeTerm,
-    body: HIRBlock,
+    body: Box<HIRBlock>,
     exit_target: HIRControlTransferTargetID,
     completion: HIRFunctionCompletion,
 }
@@ -1139,6 +1142,11 @@ impl HIRFunction {
     ///
     pub fn parameters(&self) -> &[HIRParameter] {
         &self.parameters
+    }
+
+    /// Returns the invocation effects declared by this function.
+    pub fn effects(&self) -> CallableEffects {
+        self.effects
     }
 
     /// Returns the checked function result type.
@@ -1920,6 +1928,35 @@ pub enum HIRCallSite {
     },
 }
 
+/// Source authorization retained for one checked call.
+///
+/// Authorization is use-site evidence rather than part of callee identity. An
+/// unmarked call records the absence of special source notation, while an
+/// explicit marker retains its exact span for diagnostics and source-aware
+/// inspection. Semantic checking compares this evidence with the selected
+/// callable's [`CallableEffects`]. Later lowering preserves and cross-checks
+/// that evidence without rerunning overload selection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HIRCallAuthorization {
+    /// The call was written without a contextual `unsafe` marker.
+    Unmarked,
+    /// The call was explicitly authorized by one exact source marker.
+    ExplicitUnsafe {
+        /// Source extent of the written contextual `unsafe` token.
+        marker_span: Span,
+    },
+}
+
+impl HIRCallAuthorization {
+    /// Returns the explicit authorization marker span, when one was written.
+    pub fn marker_span(self) -> Option<Span> {
+        match self {
+            Self::Unmarked => None,
+            Self::ExplicitUnsafe { marker_span } => Some(marker_span),
+        }
+    }
+}
+
 impl HIRCallSite {
     /// Returns the reader-facing source spelling of the callee.
     pub fn spelling(&self) -> &str {
@@ -1956,6 +1993,7 @@ impl HIRCallSite {
 pub struct HIRCallExpression {
     span: Span,
     call_site: HIRCallSite,
+    authorization: HIRCallAuthorization,
     callee: DeclRef,
     arguments: Vec<HIRExpression>,
     evidence_arguments: Vec<ConformanceEvidence>,
@@ -1971,6 +2009,11 @@ impl HIRCallExpression {
     /// Returns the complete source notation retained for this call.
     pub fn call_site(&self) -> &HIRCallSite {
         &self.call_site
+    }
+
+    /// Returns the source authorization supplied for this exact call.
+    pub fn authorization(&self) -> HIRCallAuthorization {
+        self.authorization
     }
 
     /// Returns the callee spelling retained for diagnostics and debug output.
@@ -2341,12 +2384,14 @@ enum GenericParameterAnnotationClassification {
 ///
 /// Each parameter retains exactly the source contract that contributes to
 /// callable identity: its optional external label and checked type. Internal
-/// names are deliberately absent. Result information is present because Lace
-/// permits the expected result type to distinguish overloads.
+/// names are deliberately absent. Effects and result information are present
+/// because both participate in callable identity, and Lace permits the expected
+/// result type to distinguish overloads.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CallableSignature {
     parameters: Vec<CallableParameterSignature>,
+    effects: CallableEffects,
     return_type: CheckedTypeTerm,
     poisoned: bool,
 }
@@ -2926,6 +2971,7 @@ fn generic_callable_signatures_are_alpha_equivalent(
         || right_generic.contains_error()
         || left_callable.contains_error()
         || right_callable.contains_error()
+        || left_callable.effects != right_callable.effects
         || left_generic.parameters.len() != right_generic.parameters.len()
         || left_generic.requirements.len() != right_generic.requirements.len()
         || left_callable.parameters.len() != right_callable.parameters.len()
@@ -3084,7 +3130,8 @@ fn generic_type_terms_are_alpha_equivalent(
         types.function_type_data(left_type),
         types.function_type_data(right_type),
     ) {
-        return left_function.parameters().len() == right_function.parameters().len()
+        return left_function.effects() == right_function.effects()
+            && left_function.parameters().len() == right_function.parameters().len()
             && left_function
                 .parameters()
                 .iter()
@@ -3137,6 +3184,11 @@ impl CallableSignature {
         &self.parameters
     }
 
+    /// Returns the canonical invocation effects in this callable contract.
+    pub fn effects(&self) -> CallableEffects {
+        self.effects
+    }
+
     /// Returns the canonical result type.
     ///
     pub fn return_type(&self) -> CheckedTypeTerm {
@@ -3175,6 +3227,49 @@ struct DeferredDirectCallSource<'candidate> {
     spelling: &'candidate str,
     source_span: Span,
     candidates: &'candidate [LookupCandidate],
+}
+
+/// One parsed call paired with the complete expression extent and authorization.
+///
+/// An `unsafe` call wraps an ordinary [`CallExpressionSyntax`], whose own span
+/// begins at the callee. Keeping the wrapper's span beside the inner call
+/// prevents checked HIR and downstream instruction provenance from silently
+/// dropping the authorization marker.
+#[derive(Clone, Copy)]
+struct DirectCallSyntax<'syntax> {
+    expression: &'syntax CallExpressionSyntax,
+    span: Span,
+    authorization: HIRCallAuthorization,
+}
+
+impl<'syntax> DirectCallSyntax<'syntax> {
+    fn new(
+        expression: &'syntax CallExpressionSyntax,
+        span: Span,
+        authorization: HIRCallAuthorization,
+    ) -> Self {
+        debug_assert_eq!(span.source_id(), expression.span().source_id());
+        debug_assert!(span.start() <= expression.span().start());
+        debug_assert!(span.end() >= expression.span().end());
+        Self {
+            expression,
+            span,
+            authorization,
+        }
+    }
+}
+
+/// Candidate and source evidence for one explicit generic direct call.
+///
+/// The call node itself owns the runtime arguments. This companion keeps the
+/// generic application, lookup result, and already-validated argument labels
+/// together while prechecking crosses into candidate-specific telescope
+/// inference. Complete call extent and authorization remain in the adjacent
+/// [`DirectCallSyntax`] record.
+struct ExplicitGenericCallSource<'syntax, 'candidate> {
+    application: &'syntax GenericApplicationExpressionSyntax,
+    candidates: &'candidate [LookupCandidate],
+    written_arguments: &'syntax ValidatedWrittenArguments,
 }
 
 /// Builds the focused diagnostic shared by every unique callable path.
@@ -6768,6 +6863,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                         }
                     })
                     .collect(),
+                effects: CallableEffects::SAFE,
                 return_type: signature.return_type(),
                 poisoned: false,
             };
@@ -6937,6 +7033,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         CallableSignature {
             parameters,
+            effects: template_callable.effects(),
             return_type,
             poisoned: template_callable.contains_error(),
         }
@@ -7092,9 +7189,15 @@ impl<'syntax> SemanticChecker<'syntax> {
         // `GenericSignature`; callable checking therefore has no independent
         // constraint payload to elaborate here.
         let poisoned = !parameters_are_unique;
+        let effects = if signature.unsafe_token().is_some() {
+            CallableEffects::UNSAFE
+        } else {
+            CallableEffects::SAFE
+        };
 
         CallableSignature {
             parameters,
+            effects,
             return_type,
             poisoned,
         }
@@ -7513,8 +7616,13 @@ impl<'syntax> SemanticChecker<'syntax> {
             return self.types.error();
         }
 
+        let effects = if function_type.unsafe_token().is_some() {
+            CallableEffects::UNSAFE
+        } else {
+            CallableEffects::SAFE
+        };
         self.types
-            .intern_function_type(parameters, result_type)
+            .intern_function_type(parameters, effects, result_type)
             .expect("resolved function-type children belong to the active semantic program")
     }
 
@@ -7760,6 +7868,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         CallableSignature {
             parameters: Vec::new(),
+            effects: CallableEffects::SAFE,
             return_type: self.types.error(),
             poisoned: true,
         }
@@ -8325,8 +8434,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             name: function.name().text().to_owned(),
             name_span: function.name().span(),
             parameters,
+            effects: signature.effects(),
             return_type: signature.return_type,
-            body,
+            body: Box::new(body),
             exit_target,
             completion,
         })
@@ -8483,7 +8593,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 "expected a type, found a string literal",
                 "this concrete value does not denote a type",
             ),
-            ExpressionSyntax::Call(_) => (
+            ExpressionSyntax::Call(_) | ExpressionSyntax::UnsafeCall(_) => (
                 "compile-time calls in type annotations are not implemented yet",
                 "the syntax is valid, but the prototype cannot evaluate this type expression",
             ),
@@ -9842,9 +9952,14 @@ impl<'syntax> SemanticChecker<'syntax> {
     fn precheck_call_expression(
         &mut self,
         inference_root: &ActiveInferenceRoot,
-        expression: &CallExpressionSyntax,
+        source: DirectCallSyntax<'_>,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
+        let DirectCallSyntax {
+            expression,
+            authorization,
+            ..
+        } = source;
         // Duplicate labels belong to the written call, not to any candidate or
         // invocation capability. Preserve and validate that evidence before
         // lookup so every callee form observes the same call-boundary rule.
@@ -9961,7 +10076,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     };
                     return self.precheck_deferred_direct_call(
                         inference_root,
-                        expression,
+                        source,
                         DeferredDirectCallSource {
                             spelling: callee_syntax.name().text(),
                             source_span: callee_syntax.span(),
@@ -10009,6 +10124,30 @@ impl<'syntax> SemanticChecker<'syntax> {
                         _ => None,
                     };
                     if let Some(structure) = constructed_structure {
+                        if let HIRCallAuthorization::ExplicitUnsafe { marker_span } = authorization
+                        {
+                            self.emit_inference_diagnostic(
+                                inference_root,
+                                Diagnostic::new(
+                                    Severity::Error,
+                                    format!(
+                                        "redundant `unsafe` marker on construction of `{}`",
+                                        callee_syntax.name().text()
+                                    ),
+                                    Label::new(
+                                        marker_span,
+                                        "this marker does not authorize an unsafe operation",
+                                    ),
+                                )
+                                .with_secondary_label(Label::new(
+                                    callee_syntax.span(),
+                                    "memberwise struct construction is safe",
+                                )),
+                            );
+                            return PrecheckedExpression::Checked(HIRExpression::Error(
+                                HIRErrorExpression::new(expression.span(), self.types.error()),
+                            ));
+                        }
                         return self.precheck_memberwise_struct_construction(
                             inference_root,
                             expression,
@@ -10022,7 +10161,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     if self.declaration_is_generic_function(candidate.declaration()) {
                         return self.precheck_deferred_direct_call(
                             inference_root,
-                            expression,
+                            source,
                             DeferredDirectCallSource {
                                 spelling: callee_syntax.name().text(),
                                 source_span: callee_syntax.span(),
@@ -10103,10 +10242,12 @@ impl<'syntax> SemanticChecker<'syntax> {
                             };
                             return self.precheck_explicit_generic_call(
                                 inference_root,
-                                expression,
-                                application,
-                                &candidates,
-                                &written_arguments,
+                                source,
+                                ExplicitGenericCallSource {
+                                    application,
+                                    candidates: &candidates,
+                                    written_arguments: &written_arguments,
+                                },
                                 environment,
                             );
                         }
@@ -10126,10 +10267,12 @@ impl<'syntax> SemanticChecker<'syntax> {
                             if is_generic_function {
                                 return self.precheck_explicit_generic_call(
                                     inference_root,
-                                    expression,
-                                    application,
-                                    &[candidate],
-                                    &written_arguments,
+                                    source,
+                                    ExplicitGenericCallSource {
+                                        application,
+                                        candidates: &[candidate],
+                                        written_arguments: &written_arguments,
+                                    },
                                     environment,
                                 );
                             }
@@ -10152,7 +10295,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             ExpressionSyntax::MemberAccess(member) => {
                 return self.precheck_qualified_module_call(
                     inference_root,
-                    expression,
+                    source,
                     member,
                     &written_arguments,
                     environment,
@@ -10165,7 +10308,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         self.precheck_unique_direct_call(
             inference_root,
-            expression,
+            source,
             &written_arguments,
             resolved_callee,
             environment,
@@ -10182,11 +10325,12 @@ impl<'syntax> SemanticChecker<'syntax> {
     fn precheck_qualified_module_call(
         &mut self,
         inference_root: &ActiveInferenceRoot,
-        expression: &CallExpressionSyntax,
+        source: DirectCallSyntax<'_>,
         member: &MemberAccessExpressionSyntax,
         written_arguments: &ValidatedWrittenArguments,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
+        let DirectCallSyntax { expression, .. } = source;
         let ExpressionSyntax::Identifier(base) = member.base().unparenthesized() else {
             return self.diagnose_unsupported_call_form(inference_root, expression);
         };
@@ -10239,7 +10383,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 };
                 return self.precheck_deferred_direct_call(
                     inference_root,
-                    expression,
+                    source,
                     DeferredDirectCallSource {
                         spelling: &spelling,
                         source_span: member.span(),
@@ -10256,7 +10400,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         if self.declaration_is_generic_function(declaration) {
             return self.precheck_deferred_direct_call(
                 inference_root,
-                expression,
+                source,
                 DeferredDirectCallSource {
                     spelling: &spelling,
                     source_span: member.span(),
@@ -10308,7 +10452,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
         self.precheck_unique_direct_call(
             inference_root,
-            expression,
+            source,
             written_arguments,
             ResolvedDirectCallee {
                 spelling,
@@ -10324,11 +10468,16 @@ impl<'syntax> SemanticChecker<'syntax> {
     fn precheck_deferred_direct_call(
         &mut self,
         inference_root: &ActiveInferenceRoot,
-        expression: &CallExpressionSyntax,
+        source_syntax: DirectCallSyntax<'_>,
         source: DeferredDirectCallSource<'_>,
         written_arguments: &ValidatedWrittenArguments,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
+        let DirectCallSyntax {
+            expression,
+            span,
+            authorization,
+        } = source_syntax;
         debug_assert!(!source.candidates.is_empty());
         let arguments = expression
             .arguments()
@@ -10347,11 +10496,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .collect::<Vec<_>>(),
         );
         PrecheckedExpression::Deferred(DeferredExpression::Call(Box::new(DeferredCall::new(
-            expression.span(),
+            span,
             callee,
+            authorization,
             None,
-            arguments,
-            written_arguments.clone(),
+            PrecheckedCallArguments::new(written_arguments.clone(), arguments),
             self.provider_visibility_context(environment.body_scope),
             environment.generic_requirements.to_vec(),
         ))))
@@ -10404,11 +10553,16 @@ impl<'syntax> SemanticChecker<'syntax> {
     fn precheck_unique_direct_call(
         &mut self,
         inference_root: &ActiveInferenceRoot,
-        expression: &CallExpressionSyntax,
+        source: DirectCallSyntax<'_>,
         written_arguments: &ValidatedWrittenArguments,
         resolved_callee: ResolvedDirectCallee,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
+        let DirectCallSyntax {
+            expression,
+            span,
+            authorization,
+        } = source;
         let ResolvedDirectCallee {
             spelling,
             source_span,
@@ -10452,6 +10606,35 @@ impl<'syntax> SemanticChecker<'syntax> {
             "the implemented unique direct-call subset has no defaulted parameters",
         );
 
+        // The unique nongeneric fast path may commit HIR only when source
+        // authorization already agrees with the selected callable's effects.
+        // A mismatch must enter the ordinary candidate transaction so argument
+        // typing, result context, and the authorization diagnostic retain the
+        // same ordering and recovery behavior as every deferred call. Written
+        // labels were deliberately validated above because their call-boundary
+        // diagnostic takes precedence over candidate applicability.
+        if !overload::authorization_admits_effects(&authorization, signature.effects()) {
+            let arguments = expression
+                .arguments()
+                .iter()
+                .map(|argument| {
+                    self.precheck_expression(inference_root, argument.expression(), environment)
+                })
+                .collect::<Vec<_>>();
+            let callee = DeferredOverloadSet::new(&spelling, source_span, [declaration]);
+            return PrecheckedExpression::Deferred(DeferredExpression::Call(Box::new(
+                DeferredCall::new(
+                    span,
+                    callee,
+                    authorization,
+                    None,
+                    PrecheckedCallArguments::new(written_arguments.clone(), arguments),
+                    self.provider_visibility_context(environment.body_scope),
+                    environment.generic_requirements.to_vec(),
+                ),
+            )));
+        }
+
         let mut positional_arguments = (0..signature.parameters().len())
             .map(|_| None)
             .collect::<Vec<Option<HIRExpression>>>();
@@ -10484,11 +10667,12 @@ impl<'syntax> SemanticChecker<'syntax> {
             .collect();
 
         PrecheckedExpression::Checked(HIRExpression::Call(Box::new(HIRCallExpression {
-            span: expression.span(),
+            span,
             call_site: HIRCallSite::Named {
                 spelling,
                 callee_span: source_span,
             },
+            authorization,
             callee: declaration,
             arguments,
             evidence_arguments: Vec::new(),
@@ -10620,12 +10804,20 @@ impl<'syntax> SemanticChecker<'syntax> {
     fn precheck_explicit_generic_call(
         &mut self,
         inference_root: &ActiveInferenceRoot,
-        call: &CallExpressionSyntax,
-        application: &GenericApplicationExpressionSyntax,
-        candidates: &[LookupCandidate],
-        written_arguments: &ValidatedWrittenArguments,
+        source_syntax: DirectCallSyntax<'_>,
+        source: ExplicitGenericCallSource<'_, '_>,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
+        let DirectCallSyntax {
+            expression: call,
+            span,
+            authorization,
+        } = source_syntax;
+        let ExplicitGenericCallSource {
+            application,
+            candidates,
+            written_arguments,
+        } = source;
         let ExpressionSyntax::Identifier(base) = application.base().unparenthesized() else {
             unreachable!("explicit generic call preparation receives an identifier base")
         };
@@ -10679,11 +10871,11 @@ impl<'syntax> SemanticChecker<'syntax> {
         );
 
         PrecheckedExpression::Deferred(DeferredExpression::Call(Box::new(DeferredCall::new(
-            call.span(),
+            span,
             callee,
+            authorization,
             Some(explicit_generic_arguments),
-            arguments,
-            written_arguments.clone(),
+            PrecheckedCallArguments::new(written_arguments.clone(), arguments),
             self.provider_visibility_context(environment.body_scope),
             environment.generic_requirements.to_vec(),
         ))))
@@ -10945,6 +11137,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | ExpressionSyntax::Tuple(_)
             | ExpressionSyntax::EmptyArrayLiteral(_)
             | ExpressionSyntax::Call(_)
+            | ExpressionSyntax::UnsafeCall(_)
             | ExpressionSyntax::GenericApplication(_)
             | ExpressionSyntax::Some(_)
             | ExpressionSyntax::Any(_)
@@ -11604,9 +11797,14 @@ impl<'program> HIRTreeDumper<'program> {
     }
 
     fn dump_function(&mut self, function: &HIRFunction) {
+        let introducer = if function.effects().requires_unsafe_authorization() {
+            "unsafe function"
+        } else {
+            "function"
+        };
         if function.parameters().is_empty() {
             self.line(format_args!(
-                "function {} -> {}",
+                "{introducer} {} -> {}",
                 function.name(),
                 format_diagnostic_display(&self.types.display(function.return_type()))
             ));
@@ -11629,7 +11827,7 @@ impl<'program> HIRTreeDumper<'program> {
                 .join(", ");
 
             self.line(format_args!(
-                "function {}({parameters}) -> {}",
+                "{introducer} {}({parameters}) -> {}",
                 function.name(),
                 format_diagnostic_display(&self.types.display(function.return_type()))
             ));
@@ -11793,8 +11991,12 @@ impl<'program> HIRTreeDumper<'program> {
             HIRExpression::Call(expression) => {
                 let callee = self.format_call_callee(expression);
                 let evidence = self.format_call_evidence(expression.evidence_arguments());
+                let introducer = match expression.authorization() {
+                    HIRCallAuthorization::Unmarked => "call",
+                    HIRCallAuthorization::ExplicitUnsafe { .. } => "unsafe call",
+                };
                 self.line(format_args!(
-                    "call {callee}{evidence} : {}",
+                    "{introducer} {callee}{evidence} : {}",
                     format_diagnostic_display(&self.types.display(expression.checked_type()))
                 ));
                 self.indented(|dumper| {
@@ -12502,6 +12704,7 @@ mod tests {
                 spelling: indexed.syntax.name().text().to_owned(),
                 callee_span: indexed.syntax.name().span(),
             },
+            authorization: HIRCallAuthorization::Unmarked,
             callee,
             arguments: Vec::new(),
             evidence_arguments: Vec::new(),

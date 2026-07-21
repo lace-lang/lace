@@ -211,6 +211,7 @@ fn assert_direct_call(
     let GenericLIRInstructionKind::Call {
         callable: GenericLIRCallableReference::Function(target),
         arguments,
+        ..
     } = instruction.kind()
     else {
         panic!("the source call should lower to an exact Lace function reference")
