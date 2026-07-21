@@ -1,0 +1,13 @@
+// PROFILE: minimal-host-test
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
+
+import C
+
+func main() -> Int32
+{
+    return 0
+}
+
+// CHECK: error: module `C` is unavailable in the selected environment
+// CHECK: the environment knows this module, but the selected profile does not provide it
+// CHECK-NOT: unknown module

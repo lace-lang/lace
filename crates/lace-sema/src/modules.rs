@@ -54,7 +54,7 @@ use std::error::Error;
 use std::fmt;
 
 use lace_source::Span;
-use lace_syntax::ModuleSyntax;
+use lace_syntax::{DeclarationSyntax, ImportDeclarationSyntax, ModuleSyntax};
 
 use crate::{
     DeclarationIndex, HIRModule, ModuleID, ModuleProviderClosureID, ParsedScrapSyntaxInput,
@@ -115,6 +115,70 @@ impl<'syntax> LogicalModuleSyntaxInput<'syntax> {
     /// Returns physical contributions in supplied presentation order.
     pub fn chunks(&self) -> &'syntax [ModuleSyntaxInput<'syntax>] {
         self.chunks
+    }
+}
+
+/// Discovers parsed import declarations effective at one logical module root.
+///
+/// This operation deliberately stops before environment resolution: it does
+/// not classify a spelling as known, available, or activated, and it does not
+/// allocate a checked edge. The driver uses the returned syntax occurrences as
+/// component-loading demands, while semantic analysis later repeats the full
+/// catalog and placement judgment when constructing the import graph.
+///
+/// Direct declarations and declaration scraps expanded at module scope are
+/// effective. An implementation body is a nested declaration scope, so neither
+/// its direct contents nor scraps expanded there can create a module demand.
+/// Reusing [`ParsedScrapSyntaxInput::declaration_reference`] keeps discovery on
+/// the same exact reference coordinates as semantic indexing.
+pub fn discover_effective_module_imports<'syntax>(
+    module: &LogicalModuleSyntaxInput<'syntax>,
+    scraps: ParsedScrapSyntaxInput<'syntax>,
+) -> Vec<&'syntax ImportDeclarationSyntax> {
+    let mut imports = Vec::new();
+    for chunk in module.chunks() {
+        collect_effective_module_imports(
+            chunk.code_block_index(),
+            chunk.module().declarations(),
+            scraps,
+            &mut imports,
+        );
+    }
+    imports
+}
+
+/// Expands only declaration scraps whose reference is already at module scope.
+fn collect_effective_module_imports<'syntax>(
+    code_block_index: usize,
+    declarations: &'syntax [DeclarationSyntax],
+    scraps: ParsedScrapSyntaxInput<'syntax>,
+    imports: &mut Vec<&'syntax ImportDeclarationSyntax>,
+) {
+    for declaration in declarations {
+        match declaration {
+            DeclarationSyntax::Import(import) => imports.push(import),
+            DeclarationSyntax::ScrapReference(reference) => {
+                let Some(parsed) = scraps.declaration_reference(code_block_index, reference) else {
+                    continue;
+                };
+                for definition in parsed.definition_modules() {
+                    collect_effective_module_imports(
+                        definition.code_block_index(),
+                        definition.body().declarations(),
+                        scraps,
+                        imports,
+                    );
+                }
+            }
+            DeclarationSyntax::Alias(_)
+            | DeclarationSyntax::Function(_)
+            | DeclarationSyntax::Interface(_)
+            | DeclarationSyntax::Implementation(_)
+            | DeclarationSyntax::Operator(_)
+            | DeclarationSyntax::PrecedenceGroup(_)
+            | DeclarationSyntax::Struct(_)
+            | DeclarationSyntax::Kernel(_) => {}
+        }
     }
 }
 
@@ -960,16 +1024,16 @@ impl ModuleName {
 
 /// Compiler-selected role of an environment module.
 ///
-/// `TestCore` is exercised by the compiler's test profiles. The C and POSIX
-/// identities remain reserved for structured inputs; no profile installs their
-/// source components yet.
+/// `TestCore` is exercised by both compiler test profiles. C and POSIX identify
+/// explicit-import component shells made available by the hosted test profile;
+/// their exact source inputs remain ordinary and unprivileged.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum EnvironmentModuleRole {
     /// Exact role of the compiler-distributed automatic test core component.
     TestCore,
-    /// Reserved identity for a future C interoperability module.
+    /// Exact role of the compiler-distributed C interoperability module.
     C,
-    /// Reserved identity for a future POSIX interoperability module.
+    /// Exact role of the compiler-distributed POSIX platform module.
     POSIX,
 }
 

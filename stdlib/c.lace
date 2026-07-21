@@ -1,0 +1,2 @@
+// Compiler-distributed shell for the explicit-import C interoperability module.
+// This shell intentionally declares no ABI carriers, foreign callables, or native dependencies.

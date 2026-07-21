@@ -1,0 +1,14 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: exit 0 -- %{artifact}
+
+// These imports demand compiler-distributed ordinary modules without adding a
+// runtime provider, native input, or foreign call. Their current shells are
+// intentionally empty until target-aware ABI declarations land.
+import C
+import POSIX
+
+func main() -> Int32
+{
+    return 0
+}

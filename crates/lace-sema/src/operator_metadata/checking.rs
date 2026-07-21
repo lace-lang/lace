@@ -279,15 +279,25 @@ impl<'syntax> OperatorMetadataIndexer<'syntax> {
     ///
     /// Invalid metadata returns all independent root diagnostics. No partially
     /// sealed store is published, although validation continues internally to
-    /// find unrelated declaration errors in the same source.
+    /// find unrelated declaration errors in the same source. `primary_module`
+    /// controls only duplicate-label presentation: when source conflicts with
+    /// an imported provider, the source occurrence owns the primary label.
     pub(crate) fn seal(
         self,
         module_closures: &ModuleProviderClosureStore,
+        primary_module: ModuleID,
     ) -> Result<OperatorMetadataStore, Vec<Diagnostic>> {
+        assert!(
+            primary_module.belongs_to(self.program),
+            "operator metadata diagnostic policy requires this program's primary module",
+        );
         let mut diagnostics = Vec::new();
         let provider_projections = self.project_operator_providers(module_closures);
-        let group_resolution =
-            self.classify_precedence_group_names(&provider_projections, &mut diagnostics);
+        let group_resolution = self.classify_precedence_group_names(
+            &provider_projections,
+            primary_module,
+            &mut diagnostics,
+        );
         let precedence = self.validate_precedence(
             module_closures,
             &provider_projections,
@@ -295,7 +305,7 @@ impl<'syntax> OperatorMetadataIndexer<'syntax> {
             &mut diagnostics,
         );
         let operator_resolution =
-            self.classify_operator_keys(&provider_projections, &mut diagnostics);
+            self.classify_operator_keys(&provider_projections, primary_module, &mut diagnostics);
         let operator_validation = self.validate_operator_declarations(
             module_closures,
             &group_resolution,
@@ -890,6 +900,7 @@ impl<'syntax> OperatorMetadataIndexer<'syntax> {
     fn classify_precedence_group_names(
         &self,
         provider_projections: &[OperatorProviderProjection],
+        primary_module: ModuleID,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> ClosureResolutions<String, PrecedenceGroupID> {
         let mut diagnosed_pairs = HashSet::new();
@@ -915,7 +926,12 @@ impl<'syntax> OperatorMetadataIndexer<'syntax> {
             let mut closure_resolutions = HashMap::new();
             for (name, mut indexes) in buckets {
                 indexes.sort_by_key(|index| {
-                    span_key(self.precedence_groups[*index].syntax.name().span())
+                    let shell = &self.precedence_groups[*index];
+                    duplicate_diagnostic_key(
+                        shell.module,
+                        shell.syntax.name().span(),
+                        primary_module,
+                    )
                 });
                 if indexes.len() == 1 {
                     closure_resolutions.insert(
@@ -953,6 +969,7 @@ impl<'syntax> OperatorMetadataIndexer<'syntax> {
     fn classify_operator_keys(
         &self,
         provider_projections: &[OperatorProviderProjection],
+        primary_module: ModuleID,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> ClosureResolutions<OperatorKey, OperatorDeclarationID> {
         let mut diagnosed_pairs = HashSet::new();
@@ -979,8 +996,14 @@ impl<'syntax> OperatorMetadataIndexer<'syntax> {
             });
             let mut closure_resolutions = HashMap::new();
             for (key, mut indexes) in buckets {
-                indexes
-                    .sort_by_key(|index| span_key(self.operators[*index].syntax.symbol().span()));
+                indexes.sort_by_key(|index| {
+                    let shell = &self.operators[*index];
+                    duplicate_diagnostic_key(
+                        shell.module,
+                        shell.syntax.symbol().span(),
+                        primary_module,
+                    )
+                });
                 if indexes.len() == 1 {
                     closure_resolutions
                         .insert(key, Resolution::Unique(self.operators[indexes[0]].id));
@@ -1096,4 +1119,18 @@ fn span_key(span: Span) -> (usize, usize, usize) {
         span.start().offset(),
         span.end().offset(),
     )
+}
+
+/// Orders duplicate labels without making provider order semantic.
+///
+/// A primary-source declaration is diagnosed as the conflicting declaration
+/// when an imported dependency already supplies the same metadata. Physical
+/// source order is only a deterministic presentation tie-breaker within the
+/// dependency or primary partition; every multi-entry bucket remains poisoned.
+fn duplicate_diagnostic_key(
+    module: ModuleID,
+    span: Span,
+    primary_module: ModuleID,
+) -> (bool, (usize, usize, usize)) {
+    (module == primary_module, span_key(span))
 }

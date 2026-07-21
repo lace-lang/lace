@@ -36,11 +36,11 @@ use lace_literate::{
 };
 use lace_markdown::MarkdownParseError;
 use lace_sema::{
-    CheckedProgram, EnvironmentModuleSyntaxInput, HIRDeclaration, HIRFunction, HIRModule,
-    KernelSyntaxInput, LogicalModuleSyntaxInput, ModuleName, ModuleSyntaxInput, PreludeSyntaxInput,
-    SemanticError, SemanticProgramCheckError, SemanticProgramInput, SemanticProgramInputError,
-    EMBEDDED_KERNEL_SOURCE, EMBEDDED_KERNEL_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE,
-    EMBEDDED_PRELUDE_SOURCE_NAME,
+    discover_effective_module_imports, CheckedProgram, EnvironmentModuleSyntaxInput,
+    HIRDeclaration, HIRFunction, HIRModule, KernelSyntaxInput, LogicalModuleSyntaxInput,
+    ModuleName, ModuleSyntaxInput, PreludeSyntaxInput, SemanticError, SemanticProgramCheckError,
+    SemanticProgramInput, SemanticProgramInputError, EMBEDDED_KERNEL_SOURCE,
+    EMBEDDED_KERNEL_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 use lace_source::{BytePosition, SourceID, SourceManager, Span};
 use lace_syntax::{
@@ -51,7 +51,7 @@ use lace_syntax::{
 use lace_target::Target;
 
 use crate::environment_components::{
-    components_for_activation_roles, CompilerEnvironmentModuleSource,
+    compiler_environment_component_catalog, component_for_role, CompilerEnvironmentModuleSource,
 };
 
 pub use environment::{
@@ -1718,6 +1718,28 @@ where
     I: IntoIterator<Item = P>,
     P: AsRef<Path>,
 {
+    compile_source_files_with_component_catalog(
+        input_paths,
+        options,
+        compiler_environment_component_catalog(),
+    )
+}
+
+/// Runs one request against an exact physical component catalog.
+///
+/// Production always supplies the compiler-distributed static catalog. Keeping
+/// the catalog explicit at this private orchestration boundary lets tests
+/// substitute component bytes without exposing an injection API or weakening
+/// compiler-selected provenance.
+fn compile_source_files_with_component_catalog<I, P>(
+    input_paths: I,
+    options: CompileOptions,
+    component_catalog: &[CompilerEnvironmentModuleSource],
+) -> Result<CompileResult, CompileFailure>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
     let target = options.target();
     let environment_profile = options.environment_profile();
     let input_paths = input_paths
@@ -1774,46 +1796,45 @@ where
         ));
     }
 
-    // Automatic policy supplies the initial activation roots. Component
-    // selection cannot see the known or available inventories, so neither axis
-    // can accidentally cause eager source loading.
-    let activated_environment_components =
-        components_for_activation_roles(resolved_environment.automatically_imported_module_roles());
-    // Compiler components enter the request's one source-identity domain in
-    // layer order. Exact IDs, rather than virtual display names, classify any
-    // compiler-distributed source failure.
-    let compiler_sources = register_compiler_sources(
-        &mut source_manager,
-        &resolved_environment,
-        &activated_environment_components,
-    );
-    let compiler_owned_source_ids = compiler_sources.all().collect();
+    // Bootstrap sources exist for every validated request. Optional component
+    // sources join the same identity domain only when activation later demands
+    // them; the registry therefore remains mutable through the compile attempt.
+    let mut compiler_sources =
+        register_bootstrap_sources(&mut source_manager, &resolved_environment);
     let compile_attempt = compile_validated_source_files(
         input_paths,
         options,
         resolved_environment,
         &mut source_manager,
-        &compiler_sources,
+        &mut compiler_sources,
+        component_catalog,
     );
 
     match compile_attempt {
         Ok(result) => Ok(result),
-        Err(error) => Err(CompileFailure::new(
-            target,
-            environment_profile,
-            source_manager,
-            compiler_owned_source_ids,
-            error,
-        )),
+        Err(error) => {
+            // Dynamic components register before their own front-end work.
+            // Taking the ownership snapshot only after failure ensures an
+            // activated component diagnostic is classified as internal.
+            let compiler_owned_source_ids = compiler_sources.all().collect();
+            Err(CompileFailure::new(
+                target,
+                environment_profile,
+                source_manager,
+                compiler_owned_source_ids,
+                error,
+            ))
+        }
     }
 }
 
 /// Manager-local source identities assigned to the compiler environment.
 ///
-/// The numeric order is stable within one validated request: kernel, prelude,
-/// activated environment modules in activation order, then explicit inputs.
-/// Environment entries retain their physical descriptors so preparation and
-/// semantic construction consume the same exact role/name/source decision.
+/// Kernel and prelude are registered first. Automatic components normally
+/// follow them, while explicitly demanded components may join after primary
+/// inputs have been parsed. Environment entries retain their physical
+/// descriptors so preparation and semantic construction consume the same exact
+/// role/name/source decision without treating numeric source order as policy.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct RegisteredCompilerSources {
@@ -1829,18 +1850,17 @@ struct RegisteredEnvironmentModuleSource {
     source_id: SourceID,
 }
 
-/// Registers the compiler-owned source components selected by the environment.
+/// Registers the compiler-owned bootstrap sources selected by the environment.
 ///
 /// Environment resolution chooses component identities but grants no semantic
-/// authority. Registration assigns exact source provenance for front-end work,
-/// retained products, and failure classification. Later typed semantic inputs
-/// independently distinguish authenticated kernel syntax from the ordinary
-/// prelude and environment modules.
+/// authority. Optional environment components register later at first demand.
+/// Every exact source identity still supplies front-end provenance, retained
+/// products, and failure classification, while typed semantic inputs
+/// independently distinguish the authenticated kernel from ordinary modules.
 ///
-fn register_compiler_sources(
+fn register_bootstrap_sources(
     source_manager: &mut SourceManager,
     resolved_environment: &ResolvedEnvironment,
-    activated_environment_components: &[CompilerEnvironmentModuleSource],
 ) -> RegisteredCompilerSources {
     let kernel = match resolved_environment.kernel_component() {
         KernelEnvironmentComponent::LaceKernel => {
@@ -1853,24 +1873,45 @@ fn register_compiler_sources(
         }
     };
 
-    let environment = activated_environment_components
-        .iter()
-        .copied()
-        .map(|descriptor| RegisteredEnvironmentModuleSource {
-            descriptor,
-            source_id: source_manager
-                .add_source(descriptor.virtual_source_name(), descriptor.source()),
-        })
-        .collect();
-
     RegisteredCompilerSources {
         kernel,
         prelude,
-        environment,
+        environment: Vec::new(),
     }
 }
 
 impl RegisteredCompilerSources {
+    /// Registers one component at first demand or reuses a substituted test source.
+    ///
+    /// Production reaches this operation once per role. Reusing a pre-existing
+    /// exact role supports private failure tests that replace source bytes while
+    /// preserving the compiler-selected descriptor and provenance.
+    fn register_environment_component(
+        &mut self,
+        source_manager: &mut SourceManager,
+        descriptor: CompilerEnvironmentModuleSource,
+    ) -> SourceID {
+        if let Some(registered) = self
+            .environment
+            .iter()
+            .find(|registered| registered.descriptor.role() == descriptor.role())
+        {
+            assert_eq!(
+                registered.descriptor, descriptor,
+                "one activated role must retain one physical component descriptor",
+            );
+            return registered.source_id;
+        }
+
+        let source_id =
+            source_manager.add_source(descriptor.virtual_source_name(), descriptor.source());
+        self.environment.push(RegisteredEnvironmentModuleSource {
+            descriptor,
+            source_id,
+        });
+        source_id
+    }
+
     /// Enumerates every compiler-owned source identity in registration order.
     fn all(&self) -> impl Iterator<Item = SourceID> + '_ {
         [self.kernel, self.prelude]
@@ -1895,7 +1936,8 @@ fn compile_validated_source_files(
     options: CompileOptions,
     resolved_environment: ResolvedEnvironment,
     source_manager: &mut SourceManager,
-    compiler_sources: &RegisteredCompilerSources,
+    compiler_sources: &mut RegisteredCompilerSources,
+    component_catalog: &[CompilerEnvironmentModuleSource],
 ) -> Result<CompileResult, CompileError> {
     // Target identity is request context, not a backend default. The resolved
     // environment repeats the accepted value as evidence, so disagreement here
@@ -1913,17 +1955,19 @@ fn compile_validated_source_files(
     let embedded_prelude = EmbeddedPrelude {
         component: prepare_embedded_compiler_module(source_manager, compiler_sources.prelude)?,
     };
-    let embedded_environment_modules = compiler_sources
-        .environment
-        .iter()
-        .map(|registered| {
-            Ok(EmbeddedEnvironmentModule {
-                role: registered.descriptor.role(),
-                name: ModuleName::new(registered.descriptor.module_name()),
-                component: prepare_embedded_compiler_module(source_manager, registered.source_id)?,
-            })
-        })
-        .collect::<Result<Vec<_>, CompileError>>()?;
+    let mut embedded_environment_modules = Vec::new();
+
+    // Automatic policy supplies the first activation roots. Catalog lookup has
+    // no access to known or available inventories, so only this exact policy
+    // can load a component before explicit source is parsed.
+    activate_environment_component_closure(
+        resolved_environment.automatically_imported_module_roles(),
+        component_catalog,
+        &resolved_environment,
+        source_manager,
+        compiler_sources,
+        &mut embedded_environment_modules,
+    )?;
     let mut inputs = Vec::with_capacity(input_paths.len());
 
     for path in input_paths {
@@ -1949,6 +1993,24 @@ fn compile_validated_source_files(
         &lexed_code_blocks,
         &resolved_scrap_graphs,
         &parsed_module_chunks,
+    )?;
+
+    // Only successfully parsed imports effective at a module root can demand
+    // optional source. Unknown and unavailable names remain absent here so the
+    // semantic import resolver can diagnose their precise catalog boundary.
+    let explicit_activation_roots = discover_explicit_environment_activation_roots(
+        &resolved_environment,
+        &inputs,
+        &parsed_module_chunks,
+        &parsed_scrap_references,
+    );
+    activate_environment_component_closure(
+        &explicit_activation_roots,
+        component_catalog,
+        &resolved_environment,
+        source_manager,
+        compiler_sources,
+        &mut embedded_environment_modules,
     )?;
     let prepared_compiler_modules = PreparedCompilerModules {
         kernel: &embedded_kernel,
@@ -2020,13 +2082,121 @@ fn compile_validated_source_files(
     Ok(compile_result)
 }
 
+/// Finds profile-authorized activation roots in effective primary syntax order.
+///
+/// Parsing and literate resolution have already succeeded. The semantic helper
+/// expands only declaration scraps referenced at module scope, so an import in
+/// a nested implementation cannot load a component merely because its tokens
+/// survived the broad declaration-scrap grammar.
+fn discover_explicit_environment_activation_roots(
+    resolved_environment: &ResolvedEnvironment,
+    inputs: &[CompileInput],
+    parsed_module_chunks: &[ParsedModuleChunk],
+    parsed_scrap_references: &ParsedScrapReferenceGroups,
+) -> Vec<EnvironmentModuleRole> {
+    debug_assert_eq!(inputs.len(), parsed_scrap_references.declarations.len());
+
+    let mut roots = Vec::new();
+    let mut code_block_start = 0usize;
+    for (input_index, input) in inputs.iter().enumerate() {
+        let code_block_end = code_block_start + compile_input_code_block_count(input);
+        let module_chunks = parsed_module_chunks
+            .iter()
+            .filter(|chunk| (code_block_start..code_block_end).contains(&chunk.code_block_index()))
+            .map(|chunk| {
+                ModuleSyntaxInput::new(chunk.code_block_index() - code_block_start, chunk.module())
+            })
+            .collect::<Vec<_>>();
+        let scraps = lace_sema::ParsedScrapSyntaxInput::new(
+            parsed_scrap_references.declarations[input_index].references(),
+            parsed_scrap_references.struct_bodies[input_index].references(),
+            parsed_scrap_references.statements[input_index].references(),
+        );
+        let primary = LogicalModuleSyntaxInput::new("<activation-discovery>", &module_chunks);
+        roots.extend(
+            discover_effective_module_imports(&primary, scraps)
+                .into_iter()
+                .filter_map(|import| {
+                    resolved_environment.available_module_role_named(import.module_name().text())
+                }),
+        );
+        code_block_start = code_block_end;
+    }
+    roots
+}
+
+/// Loads the deterministic first-demand closure of ordinary environment source.
+///
+/// Exact roots have already passed profile policy. Each newly parsed component
+/// may append available roles named by its direct module imports. Checking the
+/// retained activated-role inventory before lookup suppresses duplicates and
+/// makes cycles terminate without conflating import visibility with loading.
+fn activate_environment_component_closure(
+    roots: &[EnvironmentModuleRole],
+    component_catalog: &[CompilerEnvironmentModuleSource],
+    resolved_environment: &ResolvedEnvironment,
+    source_manager: &mut SourceManager,
+    compiler_sources: &mut RegisteredCompilerSources,
+    embedded_environment_modules: &mut Vec<EmbeddedEnvironmentModule>,
+) -> Result<(), CompileError> {
+    let mut pending = roots.to_vec();
+    let mut next = 0usize;
+    while let Some(role) = pending.get(next).copied() {
+        next += 1;
+        if embedded_environment_modules
+            .iter()
+            .any(|component| component.role() == role)
+        {
+            continue;
+        }
+        assert!(
+            resolved_environment
+                .available_module_roles()
+                .contains(&role),
+            "activation roots must be authorized by profile availability",
+        );
+
+        let descriptor = component_for_role(component_catalog, role);
+        let source_id = compiler_sources.register_environment_component(source_manager, descriptor);
+        let component = prepare_embedded_compiler_module(source_manager, source_id)?;
+        let transitive_roles = component
+            .module
+            .declarations()
+            .iter()
+            .filter_map(|declaration| match declaration {
+                DeclarationSyntax::Import(import) => {
+                    resolved_environment.available_module_role_named(import.module_name().text())
+                }
+                DeclarationSyntax::Alias(_)
+                | DeclarationSyntax::Function(_)
+                | DeclarationSyntax::Interface(_)
+                | DeclarationSyntax::Implementation(_)
+                | DeclarationSyntax::Operator(_)
+                | DeclarationSyntax::PrecedenceGroup(_)
+                | DeclarationSyntax::Struct(_)
+                | DeclarationSyntax::Kernel(_)
+                | DeclarationSyntax::ScrapReference(_) => None,
+            })
+            .collect::<Vec<_>>();
+
+        embedded_environment_modules.push(EmbeddedEnvironmentModule {
+            role,
+            name: ModuleName::new(descriptor.module_name()),
+            component,
+        });
+        pending.extend(transitive_roles);
+    }
+
+    Ok(())
+}
+
 /// Prepares one registered compiler component through ordinary front-end operations.
 ///
-/// The caller registers both virtual sources before user inputs so their exact
-/// identities remain stable on success and failure. A compiler component is a
-/// complete plain module: an empty or comment-only component parses as an empty
-/// module so semantic bootstrap can diagnose missing roles, while a literate
-/// scrap definition is rejected instead of silently abandoning its body.
+/// The caller registers this exact source before preparation, whether the
+/// component is a bootstrap layer, automatic root, or later explicit demand.
+/// A compiler component is a complete plain module: an empty or comment-only
+/// component parses as an empty module, while a literate scrap definition is
+/// rejected instead of silently abandoning its body.
 fn prepare_embedded_compiler_module(
     source_manager: &SourceManager,
     source_id: SourceID,
@@ -3645,7 +3815,7 @@ mod tests {
     }
 
     #[test]
-    fn compile_hir_retains_compiler_components_before_explicit_inputs() {
+    fn compile_hir_retains_bootstrap_and_automatic_components_before_explicit_inputs() {
         let path = temporary_path("lace");
         fs::write(&path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
 
@@ -3672,9 +3842,9 @@ mod tests {
             .source(embedded_environment.source_id())
             .expect("the source manager should retain the activated environment module");
 
-        // Registration order is part of the shared provenance contract. The
-        // component wrappers and explicit-input arrays keep their semantic
-        // roles separate even though all spans use this one manager.
+        // Bootstrap and automatic-root order is stable. Explicitly demanded
+        // components may register after user parsing, so numeric source order
+        // is not a general module-precedence or visibility policy.
         assert_eq!(kernel_source.name(), EMBEDDED_KERNEL_SOURCE_NAME);
         assert_eq!(kernel_source.text().as_str(), EMBEDDED_KERNEL_SOURCE);
         assert_eq!(embedded_kernel.source_id().index(), 0);
@@ -6267,6 +6437,272 @@ mod tests {
         assert_eq!(expected_document, package_root.join("src/app/app.lace.md"));
     }
 
+    #[test]
+    fn demand_activation_closes_transitive_component_cycles_once() {
+        let catalog = compiler_environment_component_catalog()
+            .iter()
+            .copied()
+            .map(|component| match component.role() {
+                EnvironmentModuleRole::C => component.with_test_source("import POSIX\n"),
+                EnvironmentModuleRole::POSIX => component.with_test_source("import C\n"),
+                EnvironmentModuleRole::TestCore => component,
+            })
+            .collect::<Vec<_>>();
+        let compiled = compile_hir_with_component_catalog(
+            "import C\nfunc main() -> Int32 { return 0 }\n",
+            &catalog,
+        )
+        .expect("a cyclic component graph should reach a finite activation closure");
+
+        assert_eq!(
+            compiled
+                .embedded_environment_modules()
+                .iter()
+                .map(EmbeddedEnvironmentModule::role)
+                .collect::<Vec<_>>(),
+            [
+                EnvironmentModuleRole::TestCore,
+                EnvironmentModuleRole::C,
+                EnvironmentModuleRole::POSIX,
+            ],
+        );
+        let program = &compiled.checked_programs()[0];
+        let c = program
+            .environment_module(EnvironmentModuleRole::C)
+            .expect("C should be activated by primary source");
+        let posix = program
+            .environment_module(EnvironmentModuleRole::POSIX)
+            .expect("POSIX should be activated by the C component");
+        let imports = program.module_inventory().module_imports();
+        assert!(imports.edge(c.id(), posix.id()).is_some());
+        assert!(imports.edge(posix.id(), c.id()).is_some());
+        let closure = program
+            .module_inventory()
+            .provider_closures()
+            .closure_for_module(program.primary_module().id())
+            .expect("the primary should own one provider closure");
+        assert_eq!(
+            closure.provider_modules(),
+            [
+                program.prelude_module().expect("prelude").id(),
+                program
+                    .environment_module(EnvironmentModuleRole::TestCore)
+                    .expect("automatic core")
+                    .id(),
+                c.id(),
+                posix.id(),
+                program.primary_module().id(),
+            ],
+        );
+    }
+
+    #[test]
+    fn only_valid_module_scope_demand_touches_a_malformed_component() {
+        let catalog = compiler_environment_component_catalog()
+            .iter()
+            .copied()
+            .map(|component| {
+                if component.role() == EnvironmentModuleRole::C {
+                    component.with_test_source("\"")
+                } else {
+                    component
+                }
+            })
+            .collect::<Vec<_>>();
+
+        compile_hir_with_component_catalog("func main() -> Int32 { return 0 }\n", &catalog)
+            .expect("an unimported malformed component must remain untouched");
+
+        let unavailable = compile_hir_with_profile_and_component_catalog(
+            "import C\nfunc main() -> Int32 { return 0 }\n",
+            EnvironmentProfile::MinimalHostTest,
+            &catalog,
+        )
+        .expect_err("an unavailable component must not be prepared before diagnosis");
+        assert_eq!(unavailable.class(), CompileFailureClass::Source);
+        assert_eq!(unavailable.domain(), CompileFailureDomain::SemanticAnalysis);
+        assert_eq!(
+            unavailable.diagnostics()[0].message(),
+            "module `C` is unavailable in the selected environment",
+        );
+
+        for source in [
+            "import C\nfunc main() -> Int32 { return 0 }\n",
+            "<<dependencies>>\n\
+             func main() -> Int32 { return 0 }\n\
+             <<dependencies>>=\n\
+             import C\n",
+        ] {
+            let failure = compile_hir_with_component_catalog(source, &catalog)
+                .expect_err("valid module demand should activate malformed C");
+            assert_eq!(failure.class(), CompileFailureClass::Internal);
+            assert_eq!(failure.domain(), CompileFailureDomain::Lexing);
+            let [diagnostic] = failure.diagnostics() else {
+                panic!("the malformed component should retain one lex diagnostic");
+            };
+            assert_eq!(
+                failure
+                    .source_manager()
+                    .source(diagnostic.primary().span().source_id())
+                    .expect("component source should be retained")
+                    .name(),
+                "<lace-c>",
+            );
+        }
+
+        let nested = compile_hir_with_component_catalog(
+            "implement Unit { <<members>> }\n\
+             <<members>>=\n\
+             import C\n",
+            &catalog,
+        )
+        .expect_err("a nested scrap import should fail placement without activating C");
+        assert_eq!(nested.class(), CompileFailureClass::Source);
+        assert_eq!(nested.domain(), CompileFailureDomain::SemanticAnalysis);
+        assert_eq!(
+            nested.diagnostics()[0].message(),
+            "`import` declarations are only allowed at module scope",
+        );
+
+        let direct_nested =
+            compile_hir_with_component_catalog("func nested() -> Unit { import C }\n", &catalog)
+                .expect_err("invalid nested import syntax must not activate C");
+        assert_eq!(direct_nested.class(), CompileFailureClass::Source);
+        assert_eq!(direct_nested.domain(), CompileFailureDomain::Parsing);
+        let [diagnostic] = direct_nested.diagnostics() else {
+            panic!("the invalid nested import should retain one parse diagnostic");
+        };
+        assert_ne!(
+            direct_nested
+                .source_manager()
+                .source(diagnostic.primary().span().source_id())
+                .expect("the diagnosed primary source should be retained")
+                .name(),
+            "<lace-c>",
+        );
+    }
+
+    #[test]
+    fn dynamically_activated_failures_retain_exact_domains_and_primary_ownership() {
+        for (role, source, written_import, expected_domain, expected_name) in [
+            (
+                EnvironmentModuleRole::C,
+                "return 0\n",
+                "C",
+                CompileFailureDomain::Parsing,
+                "<lace-c>",
+            ),
+            (
+                EnvironmentModuleRole::POSIX,
+                "kernel(int32_type) type Forged;\n",
+                "POSIX",
+                CompileFailureDomain::SemanticAnalysis,
+                "<lace-posix>",
+            ),
+        ] {
+            let catalog = compiler_environment_component_catalog()
+                .iter()
+                .copied()
+                .map(|component| {
+                    if component.role() == role {
+                        component.with_test_source(source)
+                    } else {
+                        component
+                    }
+                })
+                .collect::<Vec<_>>();
+            let failure = compile_hir_with_component_catalog(
+                &format!("import {written_import}\nfunc main() -> Int32 {{ return 0 }}\n"),
+                &catalog,
+            )
+            .expect_err("the activated substituted component should fail");
+            assert_eq!(failure.class(), CompileFailureClass::Internal);
+            assert_eq!(failure.domain(), expected_domain);
+            let [diagnostic] = failure.diagnostics() else {
+                panic!("the substituted component should have one root diagnostic");
+            };
+            assert_eq!(
+                failure
+                    .source_manager()
+                    .source(diagnostic.primary().span().source_id())
+                    .expect("component source should be retained")
+                    .name(),
+                expected_name,
+            );
+        }
+
+        let provider_source = "precedence Imported {}\n\
+                               infix operator ^^ : Imported\n";
+        let catalog = compiler_environment_component_catalog()
+            .iter()
+            .copied()
+            .map(|component| {
+                if component.role() == EnvironmentModuleRole::C {
+                    component.with_test_source(provider_source)
+                } else {
+                    component
+                }
+            })
+            .collect::<Vec<_>>();
+        let failure = compile_hir_with_component_catalog(
+            "import C\n\
+             precedence Local {}\n\
+             infix operator ^^ : Local\n",
+            &catalog,
+        )
+        .expect_err("the primary duplicate should retain a source-owned diagnostic");
+        assert_eq!(failure.class(), CompileFailureClass::Source);
+        assert_eq!(failure.domain(), CompileFailureDomain::SemanticAnalysis);
+        let duplicate = failure
+            .diagnostics()
+            .iter()
+            .find(|diagnostic| diagnostic.message() == "duplicate infix operator metadata `^^`")
+            .expect("the provider collision should retain its duplicate diagnostic");
+        assert_ne!(
+            failure
+                .source_manager()
+                .source(duplicate.primary().span().source_id())
+                .expect("primary source should be retained")
+                .name(),
+            "<lace-c>",
+        );
+        assert!(duplicate.secondary_labels().iter().any(|label| {
+            failure
+                .source_manager()
+                .source(label.span().source_id())
+                .is_some_and(|source| source.name() == "<lace-c>")
+        }));
+    }
+
+    /// Runs the complete public pipeline against private substituted components.
+    fn compile_hir_with_component_catalog(
+        source: &str,
+        catalog: &[CompilerEnvironmentModuleSource],
+    ) -> Result<CompileResult, CompileFailure> {
+        compile_hir_with_profile_and_component_catalog(
+            source,
+            EnvironmentProfile::HostedNativeTest,
+            catalog,
+        )
+    }
+
+    /// Runs the complete pipeline under one profile and substituted catalog.
+    fn compile_hir_with_profile_and_component_catalog(
+        source: &str,
+        profile: EnvironmentProfile,
+        catalog: &[CompilerEnvironmentModuleSource],
+    ) -> Result<CompileResult, CompileFailure> {
+        let path = temporary_path("lace");
+        fs::write(&path, source).expect("write component activation fixture");
+        let result = compile_source_files_with_component_catalog(
+            [&path],
+            CompileOptions::new(Target::Host, profile, EmitKind::HIR),
+            catalog,
+        );
+        fs::remove_file(path).expect("remove component activation fixture");
+        result
+    }
+
     /// Runs the validated compiler pipeline with deliberately substituted components.
     ///
     /// Tests retain the exact registered identities so they can distinguish
@@ -6276,9 +6712,10 @@ mod tests {
         prelude_source: String,
         user_source: &str,
     ) -> (CompileFailure, RegisteredCompilerSources) {
-        let [test_core] = components_for_activation_roles(&[EnvironmentModuleRole::TestCore])
-            .try_into()
-            .expect("the test profile should activate exactly one core component");
+        let test_core = component_for_role(
+            compiler_environment_component_catalog(),
+            EnvironmentModuleRole::TestCore,
+        );
         compile_hir_with_environment_source(
             kernel_source,
             prelude_source,
@@ -6298,10 +6735,11 @@ mod tests {
         fs::write(&path, user_source).unwrap();
 
         let mut source_manager = SourceManager::new();
-        let [test_core] = components_for_activation_roles(&[EnvironmentModuleRole::TestCore])
-            .try_into()
-            .expect("the test profile should activate exactly one core component");
-        let compiler_sources = RegisteredCompilerSources {
+        let test_core = component_for_role(
+            compiler_environment_component_catalog(),
+            EnvironmentModuleRole::TestCore,
+        );
+        let mut compiler_sources = RegisteredCompilerSources {
             kernel: source_manager.add_source(EMBEDDED_KERNEL_SOURCE_NAME, kernel_source),
             prelude: source_manager.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, prelude_source),
             environment: vec![RegisteredEnvironmentModuleSource {
@@ -6321,7 +6759,8 @@ mod tests {
                 .resolve_for_target(Target::Host)
                 .expect("the hosted test environment should admit the host target"),
             &mut source_manager,
-            &compiler_sources,
+            &mut compiler_sources,
+            compiler_environment_component_catalog(),
         );
 
         fs::remove_file(path).unwrap();

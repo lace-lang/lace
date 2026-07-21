@@ -6,9 +6,10 @@
 //! loader accepts only activation roles; it cannot accidentally register every
 //! component merely because a profile knows its name or makes it available.
 //!
-//! The current initial activation set consists only of automatic-import roots.
-//! Explicit source imports and transitive component imports do not yet add
-//! roots; their eventual discovery can feed the same role-keyed seam.
+//! Automatic policy and valid explicit imports supply activation roots. Imports
+//! in each newly activated component may extend that demand to a deterministic
+//! fixed point. The orchestration remains outside this physical catalog so
+//! component lookup cannot observe availability or manufacture visibility.
 
 use lace_sema::{EnvironmentModuleRole, KnownEnvironmentModule};
 
@@ -51,6 +52,12 @@ impl CompilerEnvironmentModuleSource {
     pub(crate) fn known_module(self) -> KnownEnvironmentModule {
         KnownEnvironmentModule::new(self.role, self.module_name)
     }
+
+    /// Replaces only source bytes for private activation/failure contracts.
+    #[cfg(test)]
+    pub(crate) const fn with_test_source(self, source: &'static str) -> Self {
+        Self { source, ..self }
+    }
 }
 
 const TEST_CORE: CompilerEnvironmentModuleSource = CompilerEnvironmentModuleSource {
@@ -60,7 +67,27 @@ const TEST_CORE: CompilerEnvironmentModuleSource = CompilerEnvironmentModuleSour
     source: include_str!("../../../stdlib/test-core.lace"),
 };
 
-const COMPONENT_CATALOG: &[CompilerEnvironmentModuleSource] = &[TEST_CORE];
+const C: CompilerEnvironmentModuleSource = CompilerEnvironmentModuleSource {
+    role: EnvironmentModuleRole::C,
+    module_name: "C",
+    virtual_source_name: "<lace-c>",
+    source: include_str!("../../../stdlib/c.lace"),
+};
+
+const POSIX: CompilerEnvironmentModuleSource = CompilerEnvironmentModuleSource {
+    role: EnvironmentModuleRole::POSIX,
+    module_name: "POSIX",
+    virtual_source_name: "<lace-posix>",
+    source: include_str!("../../../stdlib/posix.lace"),
+};
+
+const COMPONENT_CATALOG: &[CompilerEnvironmentModuleSource] = &[TEST_CORE, C, POSIX];
+
+/// Returns the physical component catalog in stable role order.
+pub(crate) const fn compiler_environment_component_catalog(
+) -> &'static [CompilerEnvironmentModuleSource] {
+    COMPONENT_CATALOG
+}
 
 /// Returns the complete source-facing catalog backed by compiler components.
 pub(crate) fn known_environment_modules() -> Vec<KnownEnvironmentModule> {
@@ -71,35 +98,25 @@ pub(crate) fn known_environment_modules() -> Vec<KnownEnvironmentModule> {
         .collect()
 }
 
-/// Resolves exact activation roots to physical sources in first-demand order.
+/// Resolves one exact activation role to its physical source descriptor.
 ///
-/// Repeated roots identify one activated component. A demanded role without a
-/// physical descriptor is an internal integration error, even if the semantic
-/// catalog recognizes that role's name. Reserved roles such as C or POSIX
-/// therefore cannot become activation roots until their sources enter this
-/// catalog. Availability is intentionally absent from this API and cannot
-/// cause eager loading.
-pub(crate) fn components_for_activation_roles(
-    roles: &[EnvironmentModuleRole],
-) -> Vec<CompilerEnvironmentModuleSource> {
-    let mut components: Vec<CompilerEnvironmentModuleSource> = Vec::with_capacity(roles.len());
-    for role in roles {
-        if components.iter().any(|component| component.role == *role) {
-            continue;
-        }
-        let component = COMPONENT_CATALOG
-            .iter()
-            .copied()
-            .find(|component| component.role == *role)
-            .unwrap_or_else(|| {
-                panic!(
-                    "activated environment role `{}` has no compiler-distributed source",
-                    role.stable_name()
-                )
-            });
-        components.push(component);
-    }
-    components
+/// A demanded role without a descriptor is an internal integration error.
+/// Availability is intentionally absent from this API and cannot cause eager
+/// loading; the resolved environment must authorize the demand first.
+pub(crate) fn component_for_role(
+    catalog: &[CompilerEnvironmentModuleSource],
+    role: EnvironmentModuleRole,
+) -> CompilerEnvironmentModuleSource {
+    catalog
+        .iter()
+        .copied()
+        .find(|component| component.role == role)
+        .unwrap_or_else(|| {
+            panic!(
+                "activated environment role `{}` has no compiler-distributed source",
+                role.stable_name()
+            )
+        })
 }
 
 #[cfg(test)]
@@ -109,7 +126,7 @@ mod tests {
     use lace_target::Target;
 
     #[test]
-    fn only_exact_activation_roots_select_physical_components() {
+    fn catalog_lookup_is_exact_and_independent_of_profile_availability() {
         let resolved = EnvironmentProfile::MinimalHostTest
             .resolve_for_target(Target::Host)
             .expect("the minimal test profile should admit the host target");
@@ -118,15 +135,23 @@ mod tests {
             &[EnvironmentModuleRole::TestCore],
             "the component is independently available before activation demand",
         );
-        assert!(
-            components_for_activation_roles(&[]).is_empty(),
-            "availability alone must not select physical source",
+        assert_eq!(
+            component_for_role(COMPONENT_CATALOG, EnvironmentModuleRole::TestCore),
+            TEST_CORE,
         );
-
-        let selected = components_for_activation_roles(&[
-            EnvironmentModuleRole::TestCore,
-            EnvironmentModuleRole::TestCore,
-        ]);
-        assert_eq!(selected, [TEST_CORE]);
+        assert_eq!(
+            component_for_role(COMPONENT_CATALOG, EnvironmentModuleRole::C),
+            C,
+        );
+        assert_eq!(
+            component_for_role(COMPONENT_CATALOG, EnvironmentModuleRole::POSIX),
+            POSIX,
+        );
+        assert!(
+            !resolved
+                .available_module_roles()
+                .contains(&EnvironmentModuleRole::C),
+            "physical catalog membership must not imply minimal-profile availability",
+        );
     }
 }

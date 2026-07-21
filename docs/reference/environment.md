@@ -70,8 +70,13 @@ Independent Dependency Axes
 Each environment component has independent answers to the following
 questions:
 
+* **Catalog knowledge** --- does the compiler recognize the component's exact
+  source-facing module name, even when the selected profile does not provide
+  it?
 * **Availability** --- is the component present in the selected language
   environment?
+* **Activation and loading** --- has this request demanded and prepared the
+  component's source and semantic identity?
 * **Visibility** --- can this source module name its declarations through the
   ordinary module and import rules?
 * **Automatic import** --- does the environment make those declarations
@@ -83,17 +88,29 @@ questions:
 * **Native-link necessity** --- does this artifact refer to native symbols or
   require startup and linker inputs supplied outside Lace?
 
-No axis implies another. In particular, an automatically imported core module
-need not be part of the compiler bootstrap, and a compiler-known C calling
-convention does not link a C library. Conversely, a hosted executable can use
-native startup objects even when its Lace source contains no foreign call.
+These are independently represented policy and dependency axes; one must not
+be inferred merely from another. Their explicit validity relationships still
+apply: an automatic import requires an available, activated target, and a
+checked import edge requires an exact loaded module identity. Beyond those
+relationships, an automatically imported core module need not be part of the
+compiler bootstrap, and a compiler-known C calling convention does not link a C
+library. Conversely, a hosted executable can use native startup objects even
+when its Lace source contains no foreign call.
+
+For an explicit import, successfully parsed module-scope syntax first names a
+catalog entry. Profile availability then permits the environment component to
+be activated, and activation closes transitively over imports written in each
+newly loaded compiler component. First-demand order is deterministic; repeated
+demands load a component once, and component-import cycles terminate. Unknown,
+unavailable, malformed, and nested import syntax creates no activation demand.
 
 An explicit or automatic import becomes an ordinary checked module edge only
 after the target is known, available, and loaded with an exact semantic
-identity. Automatic policy does not make a module part of the kernel or prelude,
-and availability alone contributes neither a namespace nor provider semantics.
-The current one-primary-source prototype applies profile automatic imports to
-that primary source; compiler-distributed modules declare their own imports.
+identity. Automatic policy does not make a module part of the kernel or
+prelude, and availability or activation alone contributes neither a namespace
+nor provider semantics. The current one-primary-source prototype applies
+profile automatic imports to that primary source; compiler-distributed modules
+declare their own imports.
 
 Environment Profiles
 --------------------
@@ -125,6 +142,16 @@ Both admit only the compiler-neutral `host` target, supply the compiler-owned La
 `TestCore` is ordinary Lace source used to exercise the environment boundary; its automatic visibility is a checked module edge and grants neither kernel authority nor prelude membership.
 Both profiles leave their runtime-contract, runtime-provider, profile-prefix-native-input, and profile-suffix-native-input inventories empty.
 
+| Axis | `minimal-host-test` | `hosted-native-test` |
+|---|---|---|
+| Known module catalog | `TestCore`, `C`, `POSIX` | `TestCore`, `C`, `POSIX` |
+| Available modules | `TestCore` | `TestCore`, `C`, `POSIX` |
+| Automatic imports | `TestCore` | `TestCore` |
+| Initial activation without written imports | `TestCore` | `TestCore` |
+| Runtime contracts and providers | none | none |
+| Profile native inputs | none | none |
+| Executable-link provider | none | hosted compiler driver |
+
 The prototype compiler command requires `--environment-profile PROFILE` for every compilation.
 It accepts the two names below without supplying a default or deriving one from the requested artifact kind.
 Compilation target selection remains a separate request decision even though the current CLI exposes only the host target.
@@ -142,8 +169,23 @@ It adds no runtime contract or provider, native input, foreign symbol, executabl
 The driver loads it because automatic-import policy places its role in the initial activation set, not merely because the compiler knows its catalog name or the profile makes it available.
 Primary source may consequently qualify `TestCore` declarations without writing an import, while the checked import graph still records the exact automatic edge.
 
-`C` and `POSIX` are not yet members of either resolved module inventory.
-Environment-module integration owns contributing their real identities and compiler-distributed source components to `hosted-native-test`; merely naming that intended work does not make either module available now.
+`C` is an ordinary foreign-module shell and `POSIX` is an ordinary platform-
+module shell. `hosted-native-test` makes both available for explicit import but
+imports neither automatically. A valid import activates the exact component;
+pure source activates neither, and importing one does not load the other unless
+an activated component explicitly imports it. The current comment-only shells
+declare no carrier type, ABI fact, foreign callable, platform operation,
+runtime requirement, native symbol, or link input. Populating those modules
+begins with the target-aware C ABI work in later implementation.
+
+Environment provenance is selected from the physical compiler component
+catalog. Equal source bytes, a matching module spelling, or a virtual-looking
+filename cannot forge it, and environment provenance does not grant kernel
+privilege. Unactivated component bytes cannot fail a compilation. Once a
+component is activated, its lexing, parsing, or semantic failure is an internal
+compiler failure with exact virtual-source spans. A user-primary diagnostic
+remains a source failure when only a secondary label points into compiler-
+distributed source.
 
 The prototype's `hosted-native-test` profile is an implementation and test
 profile, not the definition of Lace execution. Its currently audited host

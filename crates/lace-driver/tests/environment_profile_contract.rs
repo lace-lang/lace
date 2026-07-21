@@ -53,15 +53,29 @@ fn profiles_resolve_independent_environment_axes_for_the_host_target() {
             resolved.prelude_component(),
             PreludeEnvironmentComponent::OrdinaryLacePrelude
         );
-        let [known] = resolved.known_environment_modules() else {
-            panic!("each test profile should know exactly the test core module");
-        };
-        assert_eq!(known.role(), EnvironmentModuleRole::TestCore);
-        assert_eq!(known.kind(), EnvironmentModuleKind::Core);
-        assert_eq!(known.name().as_str(), "TestCore");
         assert_eq!(
-            resolved.available_module_roles(),
-            &[EnvironmentModuleRole::TestCore]
+            resolved
+                .known_environment_modules()
+                .iter()
+                .map(|module| (module.role(), module.kind(), module.name().as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    EnvironmentModuleRole::TestCore,
+                    EnvironmentModuleKind::Core,
+                    "TestCore",
+                ),
+                (
+                    EnvironmentModuleRole::C,
+                    EnvironmentModuleKind::Foreign,
+                    "C",
+                ),
+                (
+                    EnvironmentModuleRole::POSIX,
+                    EnvironmentModuleKind::Platform,
+                    "POSIX",
+                ),
+            ],
         );
         assert_eq!(
             resolved.automatically_imported_module_roles(),
@@ -72,6 +86,19 @@ fn profiles_resolve_independent_environment_axes_for_the_host_target() {
         assert!(resolved.profile_prefix_native_inputs().is_empty());
         assert!(resolved.profile_suffix_native_inputs().is_empty());
     }
+
+    assert_eq!(
+        minimal.available_module_roles(),
+        &[EnvironmentModuleRole::TestCore],
+    );
+    assert_eq!(
+        hosted.available_module_roles(),
+        &[
+            EnvironmentModuleRole::TestCore,
+            EnvironmentModuleRole::C,
+            EnvironmentModuleRole::POSIX,
+        ],
+    );
 
     assert_eq!(minimal.profile(), EnvironmentProfile::MinimalHostTest);
     assert!(minimal.executable_link_provider_selection().is_none());

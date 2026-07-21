@@ -14,9 +14,11 @@
 //! Kernel bootstrap, ordinary prelude loading, module availability, automatic
 //! imports, runtime contracts, provider selections, executable linking, and
 //! profile native inputs do not imply one another. Both test profiles know,
-//! make available, and automatically import one ordinary `TestCore` module;
-//! they leave runtime-contract, runtime-provider, and native-input inventories
-//! empty. The hosted link provider remains the profiles' only difference.
+//! make available, and automatically import one ordinary `TestCore` module.
+//! The hosted profile additionally makes the C and POSIX source shells
+//! available and selects an executable-link provider; neither difference makes
+//! those optional modules automatic. Both profiles leave runtime-contract,
+//! runtime-provider, and native-input inventories empty.
 
 use std::env;
 use std::error::Error;
@@ -115,13 +117,22 @@ impl EnvironmentProfile {
             )),
         };
 
+        let available_module_roles = match self {
+            Self::MinimalHostTest => vec![EnvironmentModuleRole::TestCore],
+            Self::HostedNativeTest => vec![
+                EnvironmentModuleRole::TestCore,
+                EnvironmentModuleRole::C,
+                EnvironmentModuleRole::POSIX,
+            ],
+        };
+
         ResolvedEnvironment {
             profile: self,
             target,
             kernel_component: KernelEnvironmentComponent::LaceKernel,
             prelude_component: PreludeEnvironmentComponent::OrdinaryLacePrelude,
             known_environment_modules: known_environment_modules(),
-            available_module_roles: vec![EnvironmentModuleRole::TestCore],
+            available_module_roles,
             automatically_imported_module_roles: vec![EnvironmentModuleRole::TestCore],
             required_runtime_contracts: Vec::new(),
             runtime_provider_selections: Vec::new(),
@@ -298,6 +309,24 @@ impl ResolvedEnvironment {
     /// activation and semantic module identity remain separate later steps.
     pub fn available_module_roles(&self) -> &[EnvironmentModuleRole] {
         &self.available_module_roles
+    }
+
+    /// Resolves one source spelling only when this profile makes it available.
+    ///
+    /// This is activation eligibility, not import validation. Unknown and
+    /// known-but-unavailable names both return `None` so semantic checking can
+    /// later issue the precise source diagnostic while constructing edges.
+    pub(crate) fn available_module_role_named(
+        &self,
+        module_name: &str,
+    ) -> Option<EnvironmentModuleRole> {
+        let known = self
+            .known_environment_modules
+            .iter()
+            .find(|known| known.name().as_str() == module_name)?;
+        self.available_module_roles
+            .contains(&known.role())
+            .then_some(known.role())
     }
 
     /// Returns module roles made visible without a source import declaration.

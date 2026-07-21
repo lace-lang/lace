@@ -167,12 +167,13 @@ pub use locals::{
     HIRStoredFieldPlaceProjection, LocalBindingID, LocalBindingMutability,
 };
 pub use modules::{
-    CheckedModule, CheckedModuleImportEdge, CheckedModuleImportGraph,
-    CheckedModuleImportProvenance, CheckedModuleInventory, CheckedModuleProvenance,
-    EnvironmentModuleKind, EnvironmentModuleRole, EnvironmentModuleSyntaxInput,
-    KnownEnvironmentModule, LogicalModuleSyntaxInput, ModuleName, ModuleProviderClosure,
-    ModuleProviderClosureStore, ModuleSourceChunk, ModuleSyntaxInput, ProviderVisibilityContext,
-    SemanticProgramCheckError, SemanticProgramInput, SemanticProgramInputError,
+    discover_effective_module_imports, CheckedModule, CheckedModuleImportEdge,
+    CheckedModuleImportGraph, CheckedModuleImportProvenance, CheckedModuleInventory,
+    CheckedModuleProvenance, EnvironmentModuleKind, EnvironmentModuleRole,
+    EnvironmentModuleSyntaxInput, KnownEnvironmentModule, LogicalModuleSyntaxInput, ModuleName,
+    ModuleProviderClosure, ModuleProviderClosureStore, ModuleSourceChunk, ModuleSyntaxInput,
+    ProviderVisibilityContext, SemanticProgramCheckError, SemanticProgramInput,
+    SemanticProgramInputError,
 };
 pub use operator_metadata::{
     OperatorCallable, OperatorCallableRole, OperatorDeclaration, OperatorKey,
@@ -843,6 +844,25 @@ impl<'syntax> ParsedScrapSyntaxInput<'syntax> {
     ///
     pub fn declaration_references(self) -> &'syntax [ParsedDeclarationScrapReference] {
         self.declaration_references
+    }
+
+    /// Finds the parsed definition set for one exact declaration reference.
+    ///
+    /// A token index is only local to its code block, while equal indexes may
+    /// also occur in distinct source files. Matching the document-local block,
+    /// token index, and source identity preserves the same occurrence rule for
+    /// syntax-demand discovery and semantic expansion.
+    pub fn declaration_reference(
+        self,
+        code_block_index: usize,
+        reference: &ScrapReferenceSyntax,
+    ) -> Option<&'syntax ParsedDeclarationScrapReference> {
+        self.declaration_references.iter().find(|parsed| {
+            parsed.reference_code_block_index() == code_block_index
+                && parsed.reference().token().token_index() == reference.token().token_index()
+                && parsed.reference().token().span().source_id()
+                    == reference.token().span().source_id()
+        })
     }
 
     /// Returns references whose definitions use struct-body grammar.
@@ -4258,7 +4278,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .operator_metadata_indexer
             .take()
             .expect("operator metadata seals exactly once after indexing");
-        match metadata_indexer.seal(&self.module_provider_closures) {
+        match metadata_indexer.seal(&self.module_provider_closures, self.module_layout.primary) {
             Ok(store) => self.operator_metadata = Some(store),
             Err(diagnostics) => self.diagnostics.extend(diagnostics),
         }
@@ -9455,15 +9475,12 @@ impl<'syntax> SemanticChecker<'syntax> {
         if module != self.module_layout.primary {
             return None;
         }
-        self.declaration_scrap_references
-            .iter()
-            .find(|parsed_reference| {
-                parsed_reference.reference_code_block_index() == code_block_index
-                    && parsed_reference.reference().token().token_index()
-                        == reference.token().token_index()
-                    && parsed_reference.reference().token().span().source_id()
-                        == reference.token().span().source_id()
-            })
+        ParsedScrapSyntaxInput::new(
+            self.declaration_scrap_references,
+            self.struct_body_scrap_references,
+            self.statement_scrap_references,
+        )
+        .declaration_reference(code_block_index, reference)
     }
 
     fn parsed_statement_scrap_reference(
@@ -12002,7 +12019,10 @@ mod tests {
                 .operator_metadata_indexer
                 .take()
                 .expect("the focused checker should retain its unsealed metadata index")
-                .seal(&checker.module_provider_closures)
+                .seal(
+                    &checker.module_provider_closures,
+                    checker.module_layout.primary,
+                )
                 .expect("an empty provider closure should seal"),
         );
         let module_inventory = checker.empty_test_module_inventory();
