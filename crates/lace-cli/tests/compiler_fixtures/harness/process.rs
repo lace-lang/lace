@@ -11,7 +11,8 @@
 //! program alive after the fixture sandbox has been removed. This module opens
 //! the request's files, launches and monitors the group, classifies termination,
 //! and returns the captured bytes; fixture syntax and assertions stay in the
-//! parent harness module.
+//! parent harness module. A request may also install explicit environment
+//! overrides in its child without mutating the harness process's environment.
 
 use command_group::{CommandGroup, GroupChild};
 use std::{
@@ -42,11 +43,35 @@ pub(super) enum StandardInputSource {
     File(PathBuf),
 }
 
+/// One name/value binding installed in a spawned child's environment.
+///
+/// The child otherwise inherits the harness process's environment. An override
+/// with an inherited name replaces that value only for this child process.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ChildEnvironmentOverride {
+    name: OsString,
+    value: OsString,
+}
+
+impl ChildEnvironmentOverride {
+    /// Creates one child-local environment override without changing global state.
+    pub(super) fn new(name: impl Into<OsString>, value: impl Into<OsString>) -> Self {
+        Self {
+            name: name.into(),
+            value: value.into(),
+        }
+    }
+}
+
 /// A fully substituted operating-system process request.
+///
+/// `environment_overrides` contains only child-local name/value bindings. All
+/// other environment entries remain inherited when [`run`] spawns the producer.
 pub(super) struct ProcessRequest {
     pub(super) program: OsString,
     pub(super) arguments: Vec<OsString>,
     pub(super) working_directory: PathBuf,
+    pub(super) environment_overrides: Vec<ChildEnvironmentOverride>,
     pub(super) standard_input: StandardInputSource,
     pub(super) capture: CaptureMode,
     pub(super) capture_stem: PathBuf,
@@ -111,6 +136,12 @@ pub(super) fn run(request: ProcessRequest) -> Result<ProcessObservation, Process
     command
         .args(&request.arguments)
         .current_dir(&request.working_directory)
+        .envs(
+            request
+                .environment_overrides
+                .iter()
+                .map(|environment| (&environment.name, &environment.value)),
+        )
         .stdout(Stdio::from(clone_capture(&stdout, &stdout_path)?));
 
     match standard_input {
@@ -374,6 +405,46 @@ mod tests {
     }
 
     #[test]
+    fn child_environment_override_is_observed_without_mutating_the_parent() {
+        const NAME: &str = "LACE_PROCESS_TEST_CHILD_OVERRIDE";
+        const PRIMARY_CHILD_VALUE: &str = "child-only-value";
+        const ALTERNATE_CHILD_VALUE: &str = "alternate-child-only-value";
+
+        let parent_value = std::env::var_os(NAME);
+        let child_value =
+            if parent_value.as_deref() == Some(std::ffi::OsStr::new(PRIMARY_CHILD_VALUE)) {
+                ALTERNATE_CHILD_VALUE
+            } else {
+                PRIMARY_CHILD_VALUE
+            };
+        let sandbox = TempDir::new().expect("environment sandbox");
+        let output = run(ProcessRequest {
+            program: OsString::from("sh"),
+            arguments: vec![
+                OsString::from("-c"),
+                OsString::from(format!("printf '%s' \"${NAME}\"")),
+            ],
+            working_directory: sandbox.path().to_path_buf(),
+            environment_overrides: vec![ChildEnvironmentOverride::new(NAME, child_value)],
+            standard_input: StandardInputSource::EndOfFile,
+            capture: CaptureMode::Separate,
+            capture_stem: sandbox.path().join("environment-capture"),
+            timeout: Duration::from_secs(2),
+        })
+        .expect("child should observe its explicit environment override");
+
+        assert_eq!(output.termination, ObservedTermination::ExitCode(0));
+        assert_eq!(
+            output.output,
+            CapturedOutput::Separate {
+                stdout: child_value.as_bytes().to_vec(),
+                stderr: Vec::new(),
+            }
+        );
+        assert_eq!(std::env::var_os(NAME), parent_value);
+    }
+
+    #[test]
     fn file_backed_input_preserves_exact_bytes_and_default_input_is_closed() {
         let sandbox = TempDir::new().expect("input sandbox");
         let input_path = sandbox.path().join("input");
@@ -384,6 +455,7 @@ mod tests {
             program: OsString::from("cat"),
             arguments: Vec::new(),
             working_directory: sandbox.path().to_path_buf(),
+            environment_overrides: Vec::new(),
             standard_input: StandardInputSource::File(input_path),
             capture: CaptureMode::Separate,
             capture_stem: sandbox.path().join("supplied-input"),
@@ -403,6 +475,7 @@ mod tests {
             program: OsString::from("cat"),
             arguments: Vec::new(),
             working_directory: sandbox.path().to_path_buf(),
+            environment_overrides: Vec::new(),
             standard_input: StandardInputSource::EndOfFile,
             capture: CaptureMode::Separate,
             capture_stem: sandbox.path().join("closed-input"),
@@ -429,6 +502,7 @@ mod tests {
                 OsString::from("printf out; printf err >&2"),
             ],
             working_directory: sandbox.path().to_path_buf(),
+            environment_overrides: Vec::new(),
             standard_input: StandardInputSource::EndOfFile,
             capture: CaptureMode::MergeStderrIntoStdout,
             capture_stem: sandbox.path().join("merged-capture"),
@@ -455,6 +529,7 @@ mod tests {
                 OsString::from("printf out; printf err >&2"),
             ],
             working_directory: sandbox.path().to_path_buf(),
+            environment_overrides: Vec::new(),
             standard_input: StandardInputSource::EndOfFile,
             capture: CaptureMode::Separate,
             capture_stem: sandbox.path().join("separate-capture"),
@@ -479,6 +554,7 @@ mod tests {
             program: OsString::from("/path/that/cannot/exist/lace-fixture-producer"),
             arguments: Vec::new(),
             working_directory: sandbox.path().to_path_buf(),
+            environment_overrides: Vec::new(),
             standard_input: StandardInputSource::EndOfFile,
             capture: CaptureMode::Separate,
             capture_stem: sandbox.path().join("spawn-failure-capture"),
@@ -517,6 +593,7 @@ mod tests {
                 pid_path.as_os_str().to_owned(),
             ],
             working_directory: sandbox.path().to_path_buf(),
+            environment_overrides: Vec::new(),
             standard_input: StandardInputSource::EndOfFile,
             capture: CaptureMode::Separate,
             capture_stem: sandbox.path().join("descendant-capture"),
@@ -568,6 +645,7 @@ mod tests {
             program: OsString::from("sh"),
             arguments: vec![OsString::from("-c"), OsString::from(script)],
             working_directory: sandbox.path().to_path_buf(),
+            environment_overrides: Vec::new(),
             standard_input: StandardInputSource::EndOfFile,
             capture: CaptureMode::Separate,
             capture_stem: sandbox.path().join(format!("capture-{index}")),

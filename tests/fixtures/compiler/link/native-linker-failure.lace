@@ -1,0 +1,25 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: compiler-failure -- %{lace} compile %s --emit executable -o %{artifact} --native-input %{aux-object-input} --diagnostic-format json | %{filecheck-json-stderr} %s
+
+// CHECK: "failure_class":"environment"
+// CHECK: "domain":"link"
+// CHECK: "diagnostics":[]
+// CHECK: "reason":"linker-exit"
+// CHECK: "target":"host"
+// CHECK: "native_inputs":[{"index":0,"layer":"artifact","kind":"object-file"
+// CHECK: {"index":1,"layer":"artifact","kind":"object-file"
+// CHECK: "status":{"kind":"exit-code"
+// CHECK: "stdout":
+// CHECK: "stderr":
+// CHECK: "reachable_foreign_symbols":[]
+
+func main() -> Int32
+{
+    return 0
+}

@@ -7,6 +7,10 @@
 
 use super::*;
 
+fn no_fixture_resources() -> FixtureResources {
+    FixtureResources::without_native_resources()
+}
+
 #[test]
 fn executes_file_backed_input_and_exact_output_through_every_layer() {
     let source = r#"
@@ -20,6 +24,7 @@ fn executes_file_backed_input_and_exact_output_through_every_layer() {
     let sandbox = FixtureSandbox::create(fixture_path).expect("stream sandbox");
     let result = execute_contract(
         &contract,
+        &no_fixture_resources(),
         Path::new("."),
         fixture_path,
         source,
@@ -43,6 +48,7 @@ fn filecheck_failure_retains_run_origin_command_and_stderr_evidence() {
     let sandbox = FixtureSandbox::create(fixture_path).expect("FileCheck sandbox");
     let error = execute_contract(
         &contract,
+        &no_fixture_resources(),
         Path::new("."),
         fixture_path,
         source,
@@ -55,8 +61,24 @@ fn filecheck_failure_retains_run_origin_command_and_stderr_evidence() {
     assert!(error.contains("directive: printf actual | %{filecheck} %s"));
     assert!(error.contains("command: \"printf\" \"actual\""));
     assert!(error.contains("FileCheck failed"));
+    assert!(error.contains("filecheck-context.lace.stdout"));
     assert!(error.contains("stderr:\n"));
     sandbox.finish(Ok(())).expect("FileCheck cleanup");
+}
+
+#[test]
+fn json_filecheck_failure_names_standard_error_as_its_checked_input() {
+    let source = "// CHECK: expected\n";
+    let error = verify_filecheck_output(
+        Path::new("json-diagnostic.lace"),
+        source,
+        contract::FileCheckInput::JsonStandardError,
+        b"{\"actual\":true}\n",
+    )
+    .expect_err("mismatched JSON diagnostic should fail FileCheck");
+
+    assert!(error.contains("json-diagnostic.lace.stderr"));
+    assert!(!error.contains("json-diagnostic.lace.stdout"));
 }
 
 #[test]
@@ -71,6 +93,7 @@ fn exact_output_failure_retains_run_origin_command_and_both_values() {
     let sandbox = FixtureSandbox::create(fixture_path).expect("exact output sandbox");
     let error = execute_contract(
         &contract,
+        &no_fixture_resources(),
         Path::new("."),
         fixture_path,
         source,
@@ -96,6 +119,7 @@ fn process_failure_retains_run_origin_and_materialized_command() {
     let sandbox = FixtureSandbox::create(fixture_path).expect("process failure sandbox");
     let error = execute_contract(
         &contract,
+        &no_fixture_resources(),
         Path::new("."),
         fixture_path,
         source,
@@ -117,7 +141,12 @@ fn materialization_interprets_typed_substitutions_without_reparsing_strings() {
     let contract = FixtureContract::parse(source).expect("substitution contract should parse");
     let fixture_path = Path::new("typed-substitutions.lace");
     let sandbox = FixtureSandbox::create(fixture_path).expect("substitution sandbox");
-    let command = materialize_command(&contract.runs()[0], fixture_path, &sandbox);
+    let command = materialize_command(
+        &contract.runs()[0],
+        &no_fixture_resources(),
+        fixture_path,
+        &sandbox,
+    );
 
     assert_eq!(command.program, OsString::from("tool"));
     assert_eq!(command.arguments[0], fixture_path.as_os_str());
@@ -134,6 +163,125 @@ fn materialization_interprets_typed_substitutions_without_reparsing_strings() {
         )
     );
     sandbox.finish(Ok(())).expect("substitution cleanup");
+}
+
+#[test]
+fn native_materialization_preserves_programs_paths_and_input_order() {
+    let repository = tempfile::tempdir().expect("native repository sandbox");
+    let fixture_path = repository.path().join("native-inputs.lace");
+    let c_source = repository.path().join("native-inputs.c");
+    fs::write(&c_source, "int marker(void) { return 0; }\n").expect("write C sidecar");
+    let source = r#"
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// RUN: %{c-compiler} %{c-source} %{aux-object} %{aux-object-input} %{missing-aux-object-input}
+"#;
+    let contract = FixtureContract::parse(source).expect("native contract should parse");
+    let resources = FixtureResources::with_c_sidecar("selected-c-compiler", c_source.clone());
+    let sandbox = FixtureSandbox::create(&fixture_path).expect("native substitution sandbox");
+
+    let command = materialize_command(&contract.runs()[0], &resources, &fixture_path, &sandbox);
+
+    let mut auxiliary_input = OsString::from("object-file=");
+    auxiliary_input.push(sandbox.auxiliary_object_path());
+    let mut missing_input = OsString::from("object-file=");
+    missing_input.push(sandbox.missing_auxiliary_object_path());
+    assert_eq!(command.program, OsString::from("selected-c-compiler"));
+    assert_eq!(
+        command.arguments,
+        [
+            c_source.into_os_string(),
+            sandbox.auxiliary_object_path().into_os_string(),
+            auxiliary_input,
+            missing_input,
+        ]
+    );
+    assert!(!sandbox.missing_auxiliary_object_path().exists());
+    sandbox.finish(Ok(())).expect("native substitution cleanup");
+}
+
+#[test]
+fn sidecar_validation_precedes_command_execution() {
+    let repository = tempfile::tempdir().expect("missing-sidecar repository sandbox");
+    let fixture_path = repository.path().join("missing-sidecar.lace");
+    let source = r#"// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// RUN: %{c-compiler} -c %{c-source}
+"#;
+    fs::write(&fixture_path, source).expect("write fixture without C sidecar");
+
+    let error = run_fixture(repository.path(), &fixture_path)
+        .expect_err("the missing sidecar must fail before a producer is spawned");
+
+    assert!(error.contains("failed to inspect required C sidecar"));
+    assert!(error.contains("missing-sidecar.c"));
+    assert!(!error.contains("RUN at source line"));
+}
+
+#[test]
+fn unavailable_selected_c_compiler_is_a_contextual_harness_failure() {
+    let repository = tempfile::tempdir().expect("missing-tool repository sandbox");
+    let fixture_path = repository.path().join("missing-tool.lace");
+    let c_source = repository.path().join("missing-tool.c");
+    fs::write(&c_source, "int marker(void) { return 0; }\n").expect("write C sidecar");
+    let source = r#"// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// RUN: %{c-compiler} -c %{c-source} -o %{aux-object}
+"#;
+    let contract = FixtureContract::parse(source).expect("missing-tool contract should parse");
+    let missing_program = repository.path().join("unavailable-c-compiler");
+    let resources = FixtureResources::with_c_sidecar(&missing_program, c_source);
+    let sandbox = FixtureSandbox::create(&fixture_path).expect("missing-tool fixture sandbox");
+
+    let error = execute_contract(
+        &contract,
+        &resources,
+        repository.path(),
+        &fixture_path,
+        source,
+        &sandbox,
+        Duration::from_secs(2),
+    )
+    .expect_err("an unavailable required tool must fail rather than skip");
+
+    assert!(error.contains("RUN at source line 3 failed"));
+    assert!(error.contains("could not run command: failed to spawn producer"));
+    assert!(error.contains("unavailable-c-compiler"));
+    sandbox.finish(Ok(())).expect("missing-tool cleanup");
+}
+
+#[test]
+fn linker_selection_mutates_only_lace_executable_link_requests() {
+    let source = r#"// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} --version
+// RUN: %{lace} --version
+// RUN: %{lace} compile %s --emit executable
+"#;
+    let contract = FixtureContract::parse(source).expect("linker contract should parse");
+    let resources = FixtureResources::with_host_c_compiler("selected-c-compiler");
+    let sandbox =
+        FixtureSandbox::create(Path::new("linker-scope.lace")).expect("linker-selection sandbox");
+
+    assert!(
+        child_environment_overrides(&contract, &contract.runs()[0], &resources, &sandbox,)
+            .is_empty()
+    );
+    assert!(
+        child_environment_overrides(&contract, &contract.runs()[1], &resources, &sandbox,)
+            .is_empty()
+    );
+    assert_eq!(
+        child_environment_overrides(&contract, &contract.runs()[2], &resources, &sandbox,),
+        [ChildEnvironmentOverride::new(
+            "LACE_LINKER",
+            "selected-c-compiler"
+        )]
+    );
+    sandbox.finish(Ok(())).expect("linker-selection cleanup");
 }
 
 #[test]

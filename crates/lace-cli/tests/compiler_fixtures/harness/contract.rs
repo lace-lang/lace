@@ -3,9 +3,9 @@
 //! Fixture comments form a deliberately small declarative language. Parsing
 //! must reject ambiguous combinations before orchestration starts; otherwise a
 //! typo can silently weaken the evidence supplied by an end-to-end test. This
-//! module therefore owns directive grammar, source provenance, profile
-//! authorization, and the explicit input/output/termination expectations for
-//! every command.
+//! module therefore owns directive grammar, source provenance, profile and
+//! capability requirements, explicit linker selection, and every command's
+//! input, output, and outcome expectations.
 //!
 //! The published [`FixtureContract`] contains only validated states. A private
 //! builder accepts the order-dependent stream directives and converts them into
@@ -20,6 +20,8 @@ const HOSTED_NATIVE_PROFILE: &str = "hosted-native-test";
 #[derive(Debug)]
 pub(super) struct FixtureContract {
     profile: Option<FixtureProfile>,
+    requirements: Vec<FixtureRequirement>,
+    linker_selection: Option<FixtureLinker>,
     runs: Vec<RunContract>,
 }
 
@@ -27,6 +29,8 @@ impl FixtureContract {
     /// Parses the fixture language and rejects every incomplete combination.
     pub(super) fn parse(source: &str) -> Result<Self, String> {
         let mut profile = None;
+        let mut requirements = Vec::new();
+        let mut linker_selection = None;
         let mut pending_runs = Vec::new();
 
         for (line_index, line) in source.lines().enumerate() {
@@ -40,6 +44,22 @@ impl FixtureContract {
                     ));
                 }
                 profile = Some(FixtureProfile::parse(line_number, value.trim())?);
+            } else if let Some(value) = comment.strip_prefix("// REQUIRES:") {
+                let requirement = FixtureRequirement::parse(line_number, value.trim())?;
+                if requirements.contains(&requirement) {
+                    return Err(format!(
+                        "line {line_number}: fixture declares requirement `{}` more than once",
+                        requirement.name()
+                    ));
+                }
+                requirements.push(requirement);
+            } else if let Some(value) = comment.strip_prefix("// LINKER:") {
+                if linker_selection.is_some() {
+                    return Err(format!(
+                        "line {line_number}: fixture declares more than one LINKER"
+                    ));
+                }
+                linker_selection = Some(FixtureLinker::parse(line_number, value.trim())?);
             } else if let Some(value) = comment.strip_prefix("// RUN:") {
                 pending_runs.push(RunContractBuilder::parse(line_number, value.trim())?);
             } else if let Some(value) = comment.strip_prefix("// STDIN:") {
@@ -74,9 +94,34 @@ impl FixtureContract {
             .into_iter()
             .map(RunContractBuilder::finish)
             .collect::<Result<Vec<_>, _>>()?;
-        let contract = Self { profile, runs };
+        let contract = Self {
+            profile,
+            requirements,
+            linker_selection,
+            runs,
+        };
         contract.validate_profile()?;
+        contract.validate_requirements()?;
         Ok(contract)
+    }
+
+    /// Returns hard capabilities this fixture requires from its execution host.
+    ///
+    /// Requirements are retained in declaration order. The orchestration layer
+    /// must fail an unavailable requirement; it must never silently skip the
+    /// fixture and thereby discard its proof obligation.
+    pub(super) fn requirements(&self) -> &[FixtureRequirement] {
+        &self.requirements
+    }
+
+    /// Returns the fixture's explicit linker override, when one was declared.
+    pub(super) fn linker_selection(&self) -> Option<FixtureLinker> {
+        self.linker_selection
+    }
+
+    /// Returns whether any command consumes the repository-owned C sidecar.
+    pub(super) fn uses_c_sidecar(&self) -> bool {
+        self.uses_substitution(Substitution::CSource)
     }
 
     /// Returns commands in their source-declared execution order.
@@ -99,6 +144,156 @@ impl FixtureContract {
 
         Ok(())
     }
+
+    /// Checks cross-directive capability contracts after every command is known.
+    fn validate_requirements(&self) -> Result<(), String> {
+        if let Some(linker) = self.linker_selection {
+            self.require(
+                FixtureRequirement::Target(FixtureTarget::Host),
+                &format!("LINKER `{}`", linker.name()),
+            )?;
+            if linker == FixtureLinker::HostCCompiler {
+                self.require(
+                    FixtureRequirement::Tool(FixtureTool::CCompiler),
+                    &format!("LINKER `{}`", linker.name()),
+                )?;
+            }
+            if !self
+                .runs
+                .iter()
+                .any(RunContract::requests_lace_executable_link)
+            {
+                return Err(format!(
+                    "LINKER `{}` requires a Lace executable-link RUN",
+                    linker.name()
+                ));
+            }
+        }
+
+        for substitution in [
+            Substitution::CCompiler,
+            Substitution::CSource,
+            Substitution::AuxiliaryObject,
+            Substitution::AuxiliaryObjectInput,
+            Substitution::MissingAuxiliaryObjectInput,
+        ] {
+            if !self.uses_substitution(substitution) {
+                continue;
+            }
+            self.require(
+                FixtureRequirement::Target(FixtureTarget::Host),
+                &format!("substitution `{}`", substitution.spelling()),
+            )?;
+            if matches!(
+                substitution,
+                Substitution::CCompiler | Substitution::CSource
+            ) {
+                self.require(
+                    FixtureRequirement::Tool(FixtureTool::CCompiler),
+                    &format!("substitution `{}`", substitution.spelling()),
+                )?;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn require(&self, requirement: FixtureRequirement, owner: &str) -> Result<(), String> {
+        if self.requirements.contains(&requirement) {
+            return Ok(());
+        }
+        Err(format!(
+            "{owner} requires `// REQUIRES: {}`",
+            requirement.name()
+        ))
+    }
+
+    fn uses_substitution(&self, substitution: Substitution) -> bool {
+        self.runs.iter().any(|run| {
+            run.command
+                .words()
+                .any(|word| word.substitution() == Some(substitution))
+        })
+    }
+}
+
+/// One hard capability named by a fixture contract.
+///
+/// Requirements describe whether a proof can be executed; they do not describe
+/// expected output and are never interpreted as permission to skip a fixture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FixtureRequirement {
+    /// The artifact and every auxiliary native input use one selected target.
+    Target(FixtureTarget),
+    /// A host tool must be available for an explicit fixture command.
+    Tool(FixtureTool),
+}
+
+impl FixtureRequirement {
+    fn parse(line_number: usize, value: &str) -> Result<Self, String> {
+        match value {
+            "target=host" => Ok(Self::Target(FixtureTarget::Host)),
+            "tool=c-compiler" => Ok(Self::Tool(FixtureTool::CCompiler)),
+            "" => Err(format!("line {line_number}: REQUIRES has no value")),
+            _ => Err(format!(
+                "line {line_number}: unsupported fixture requirement `{value}`"
+            )),
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Target(FixtureTarget::Host) => "target=host",
+            Self::Tool(FixtureTool::CCompiler) => "tool=c-compiler",
+        }
+    }
+}
+
+/// Target capability currently understood by executable fixtures.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FixtureTarget {
+    /// The same host target selected by the prototype compiler invocation.
+    Host,
+}
+
+/// External tool capability currently understood by executable fixtures.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FixtureTool {
+    /// A C compiler that can produce an object for [`FixtureTarget::Host`].
+    CCompiler,
+}
+
+/// Explicit compiler-driver selection for Lace executable-link commands.
+///
+/// Absence leaves the command's ordinary environment unchanged. Both explicit
+/// choices are fixture mechanisms: `Unavailable` requests a deterministic
+/// missing-tool path rather than claiming that a real host capability exists.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FixtureLinker {
+    /// Use the same configured host C compiler that builds the sidecar object.
+    HostCCompiler,
+    /// Select the sandbox's deliberately nonexistent linker path.
+    Unavailable,
+}
+
+impl FixtureLinker {
+    fn parse(line_number: usize, value: &str) -> Result<Self, String> {
+        match value {
+            "host-c-compiler" => Ok(Self::HostCCompiler),
+            "unavailable" => Ok(Self::Unavailable),
+            "" => Err(format!("line {line_number}: LINKER has no value")),
+            _ => Err(format!(
+                "line {line_number}: unsupported fixture linker `{value}`"
+            )),
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::HostCCompiler => "host-c-compiler",
+            Self::Unavailable => "unavailable",
+        }
+    }
 }
 
 /// One validated source-level process assertion before path substitution.
@@ -106,7 +301,7 @@ impl FixtureContract {
 pub(super) struct RunContract {
     origin: RunOrigin,
     command: CommandTemplate,
-    expected_termination: ExpectedTermination,
+    expected_outcome: ExpectedOutcome,
     io: CommandIO,
 }
 
@@ -119,8 +314,9 @@ impl RunContract {
         &self.command
     }
 
-    pub(super) fn expected_termination(&self) -> ExpectedTermination {
-        self.expected_termination
+    /// Returns the semantic outcome this command must produce.
+    pub(super) fn expected_outcome(&self) -> ExpectedOutcome {
+        self.expected_outcome
     }
 
     /// Returns the command's complete validated standard-stream contract.
@@ -128,19 +324,41 @@ impl RunContract {
         &self.io
     }
 
+    /// Returns the physical stream consumed by FileCheck, when requested.
+    pub(super) fn filecheck_input(&self) -> Option<FileCheckInput> {
+        self.io.output().filecheck_input()
+    }
+
+    /// Returns whether this template syntactically requests a Lace executable link.
+    ///
+    /// This is a contract predicate, not an observed pipeline result: later
+    /// compiler validation can still reject the invocation before linking.
+    pub(super) fn requests_lace_executable_link(&self) -> bool {
+        self.command.program == CommandWord::Substitution(Substitution::LaceExecutable)
+            && self
+                .command
+                .arguments
+                .first()
+                .and_then(CommandWord::literal)
+                == Some("compile")
+            && (self
+                .command
+                .arguments
+                .iter()
+                .any(|word| word.literal() == Some("--emit=executable"))
+                || self
+                    .command
+                    .arguments
+                    .iter()
+                    .zip(self.command.arguments.iter().skip(1))
+                    .any(|(left, right)| {
+                        left.literal() == Some("--emit") && right.literal() == Some("executable")
+                    }))
+    }
+
     fn requires_hosted_native_profile(&self) -> bool {
         self.command.program == CommandWord::Substitution(Substitution::Artifact)
-            || self
-                .command
-                .words()
-                .any(|word| word.literal() == Some("--emit=executable"))
-            || self
-                .command
-                .words()
-                .zip(self.command.words().skip(1))
-                .any(|(left, right)| {
-                    left.literal() == Some("--emit") && right.literal() == Some("executable")
-                })
+            || self.requests_lace_executable_link()
     }
 }
 
@@ -196,6 +414,13 @@ impl CommandWord {
             Self::Substitution(_) => None,
         }
     }
+
+    fn substitution(&self) -> Option<Substitution> {
+        match self {
+            Self::Substitution(substitution) => Some(*substitution),
+            Self::Literal(_) => None,
+        }
+    }
 }
 
 /// Typed substitutions accepted by the fixture contract language.
@@ -205,6 +430,32 @@ pub(super) enum Substitution {
     FixtureSource,
     TemporaryDirectory,
     Artifact,
+    /// The host C compiler selected by fixture orchestration.
+    CCompiler,
+    /// The repository-owned C source adjacent to the Lace fixture.
+    CSource,
+    /// The sandbox path produced by compiling the C sidecar.
+    AuxiliaryObject,
+    /// A complete `object-file=PATH` CLI value for [`Self::AuxiliaryObject`].
+    AuxiliaryObjectInput,
+    /// A complete `object-file=PATH` CLI value whose sandbox path stays absent.
+    MissingAuxiliaryObjectInput,
+}
+
+impl Substitution {
+    const fn spelling(self) -> &'static str {
+        match self {
+            Self::LaceExecutable => "%{lace}",
+            Self::FixtureSource => "%s",
+            Self::TemporaryDirectory => "%{tmp}",
+            Self::Artifact => "%{artifact}",
+            Self::CCompiler => "%{c-compiler}",
+            Self::CSource => "%{c-source}",
+            Self::AuxiliaryObject => "%{aux-object}",
+            Self::AuxiliaryObjectInput => "%{aux-object-input}",
+            Self::MissingAuxiliaryObjectInput => "%{missing-aux-object-input}",
+        }
+    }
 }
 
 /// All standard-stream behavior for one command.
@@ -252,8 +503,8 @@ impl StandardInput {
 pub(super) enum OutputExpectation {
     /// Capture output only as failure evidence.
     Unchecked { routing: OutputRouting },
-    /// Apply structural FileCheck declarations to the routed output capture.
-    FileCheck { routing: OutputRouting },
+    /// Apply structural FileCheck declarations to one explicit physical input.
+    FileCheck { input: FileCheckInput },
     /// Compare both separated streams byte for byte.
     Exact(ExactSeparatedOutput),
 }
@@ -261,7 +512,8 @@ pub(super) enum OutputExpectation {
 impl OutputExpectation {
     pub(super) fn routing(&self) -> OutputRouting {
         match self {
-            Self::Unchecked { routing } | Self::FileCheck { routing } => *routing,
+            Self::Unchecked { routing } => *routing,
+            Self::FileCheck { input } => input.output_routing(),
             Self::Exact(_) => OutputRouting::Separate,
         }
     }
@@ -275,6 +527,47 @@ impl OutputExpectation {
 
     pub(super) fn uses_filecheck(&self) -> bool {
         matches!(self, Self::FileCheck { .. })
+    }
+
+    /// Returns the selected FileCheck input without deriving it from routing.
+    pub(super) fn filecheck_input(&self) -> Option<FileCheckInput> {
+        match self {
+            Self::FileCheck { input } => Some(*input),
+            Self::Unchecked { .. } | Self::Exact(_) => None,
+        }
+    }
+}
+
+/// Physical capture that supplies bytes to a fixture's FileCheck assertions.
+///
+/// Keeping the JSON-stderr case distinct prevents the orchestration layer from
+/// selecting stdout merely because stderr was not merged. It also leaves the
+/// established stdout and merged-stream checker contracts unchanged.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FileCheckInput {
+    /// Independently captured standard output.
+    StandardOutput,
+    /// One physical capture containing standard output and standard error.
+    MergedStandardOutputAndError,
+    /// Independently captured standard error containing one JSON diagnostic.
+    JsonStandardError,
+}
+
+impl FileCheckInput {
+    const fn output_routing(self) -> OutputRouting {
+        match self {
+            Self::StandardOutput | Self::JsonStandardError => OutputRouting::Separate,
+            Self::MergedStandardOutputAndError => OutputRouting::MergeStderrIntoStdout,
+        }
+    }
+
+    /// Returns a physical-stream label for FileCheck input diagnostics.
+    pub(super) const fn file_name_suffix(self) -> &'static str {
+        match self {
+            Self::StandardOutput => "stdout",
+            Self::MergedStandardOutputAndError => "stdout-and-stderr",
+            Self::JsonStandardError => "stderr",
+        }
     }
 }
 
@@ -307,11 +600,20 @@ pub(super) enum OutputRouting {
     MergeStderrIntoStdout,
 }
 
-/// Exact outcome classes keep source rejection, runtime traps, and exits disjoint.
+/// Semantic command outcomes kept distinct even when two share an exit status.
+///
+/// Source rejection and another compiler failure both require a normal status
+/// of one, but fixtures name them separately so their intent is not inferred
+/// from process termination alone. The verification layer combines this value
+/// with an observed termination after the command has run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ExpectedTermination {
-    ExitCode(u8),
+pub(super) enum ExpectedOutcome {
+    /// An ordinary process result with one exact unsigned status.
+    NormalExit(u8),
+    /// The Lace compiler rejected invalid or unsupported source.
     SourceRejection,
+    /// The Lace compiler failed outside source rejection, such as while linking.
+    CompilerFailure,
     /// A generated program stopped through a host-observed trap mechanism.
     ///
     /// The exact signal is target-specific and therefore is not part of the
@@ -343,7 +645,7 @@ struct RunContractBuilder {
     source_line: usize,
     original: String,
     command: CommandTemplate,
-    expected_termination: ExpectedTermination,
+    expected_outcome: ExpectedOutcome,
     base_output: OutputExpectation,
     standard_input: Option<Vec<u8>>,
     standard_output: Option<Vec<u8>>,
@@ -356,8 +658,8 @@ impl RunContractBuilder {
             return Err(format!("line {source_line}: RUN has no command"));
         }
 
-        let (producer, uses_filecheck) = split_filecheck_suffix(source_line, text)?;
-        let (producer, expected_termination) = parse_expectation(source_line, producer)?;
+        let (producer, checker) = split_filecheck_suffix(source_line, text)?;
+        let (producer, expected_outcome) = parse_expected_outcome(source_line, producer)?;
         let (producer, routing) = parse_output_routing(producer);
         let words = shell_words::split(producer)
             .map_err(|error| format!("line {source_line}: RUN arguments are malformed: {error}"))?;
@@ -367,19 +669,31 @@ impl RunContractBuilder {
         }
         let command = parse_command(source_line, words)?;
 
-        if expected_termination == ExpectedTermination::SourceRejection
+        if expected_outcome == ExpectedOutcome::SourceRejection
             && command.program != CommandWord::Substitution(Substitution::LaceExecutable)
         {
             return Err(format!(
                 "line {source_line}: `not` is reserved for expected Lace source rejection"
             ));
         }
-        if expected_termination == ExpectedTermination::SourceRejection && !uses_filecheck {
+        if expected_outcome == ExpectedOutcome::SourceRejection && checker.is_none() {
             return Err(format!(
                 "line {source_line}: expected source rejection must check its diagnostic"
             ));
         }
-        if expected_termination == ExpectedTermination::RuntimeTrap
+        if expected_outcome == ExpectedOutcome::CompilerFailure
+            && command.program != CommandWord::Substitution(Substitution::LaceExecutable)
+        {
+            return Err(format!(
+                "line {source_line}: `compiler-failure` is reserved for a Lace compiler invocation"
+            ));
+        }
+        if expected_outcome == ExpectedOutcome::CompilerFailure && checker.is_none() {
+            return Err(format!(
+                "line {source_line}: expected compiler failure must check its diagnostic"
+            ));
+        }
+        if expected_outcome == ExpectedOutcome::RuntimeTrap
             && command.program != CommandWord::Substitution(Substitution::Artifact)
         {
             return Err(format!(
@@ -387,16 +701,32 @@ impl RunContractBuilder {
             ));
         }
 
-        let base_output = if uses_filecheck {
-            OutputExpectation::FileCheck { routing }
-        } else {
-            OutputExpectation::Unchecked { routing }
+        let base_output = match checker {
+            Some(FileCheckSuffix::Standard) => OutputExpectation::FileCheck {
+                input: match routing {
+                    OutputRouting::Separate => FileCheckInput::StandardOutput,
+                    OutputRouting::MergeStderrIntoStdout => {
+                        FileCheckInput::MergedStandardOutputAndError
+                    }
+                },
+            },
+            Some(FileCheckSuffix::JsonStandardError) => {
+                if routing != OutputRouting::Separate {
+                    return Err(format!(
+                        "line {source_line}: `%{{filecheck-json-stderr}}` requires separate stdout and stderr"
+                    ));
+                }
+                OutputExpectation::FileCheck {
+                    input: FileCheckInput::JsonStandardError,
+                }
+            }
+            None => OutputExpectation::Unchecked { routing },
         };
         Ok(Self {
             source_line,
             original: text.to_string(),
             command,
-            expected_termination,
+            expected_outcome,
             base_output,
             standard_input: None,
             standard_output: None,
@@ -468,7 +798,7 @@ impl RunContractBuilder {
                 original: self.original,
             },
             command: self.command,
-            expected_termination: self.expected_termination,
+            expected_outcome: self.expected_outcome,
             io: CommandIO { input, output },
         })
     }
@@ -525,10 +855,20 @@ fn parse_stream_text(source_line: usize, kind: StreamKind, text: &str) -> Result
     Ok(value.into_bytes())
 }
 
-fn split_filecheck_suffix(source_line: usize, text: &str) -> Result<(&str, bool), String> {
+/// Checker spelling before output routing determines its physical capture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FileCheckSuffix {
+    Standard,
+    JsonStandardError,
+}
+
+fn split_filecheck_suffix(
+    source_line: usize,
+    text: &str,
+) -> Result<(&str, Option<FileCheckSuffix>), String> {
     let pipe_count = text.bytes().filter(|byte| *byte == b'|').count();
     if pipe_count == 0 {
-        return Ok((text.trim(), false));
+        return Ok((text.trim(), None));
     }
     if pipe_count > 1 {
         return Err(format!(
@@ -540,25 +880,49 @@ fn split_filecheck_suffix(source_line: usize, text: &str) -> Result<(&str, bool)
         .rsplit_once('|')
         .expect("one pipe was counted in RUN directive");
     let checker = checker.trim();
-    if checker != "%{filecheck} %s" {
-        return Err(format!(
-            "line {source_line}: unsupported fixture checker `{checker}`; expected \
-             `%{{filecheck}} %s`"
-        ));
-    }
+    let checker = match checker {
+        "%{filecheck} %s" => FileCheckSuffix::Standard,
+        "%{filecheck-json-stderr} %s" => FileCheckSuffix::JsonStandardError,
+        _ => {
+            return Err(format!(
+                "line {source_line}: unsupported fixture checker `{checker}`; expected \
+             `%{{filecheck}} %s` or `%{{filecheck-json-stderr}} %s`"
+            ))
+        }
+    };
 
-    Ok((producer.trim(), true))
+    Ok((producer.trim(), Some(checker)))
 }
 
-fn parse_expectation(
+fn parse_expected_outcome(
     source_line: usize,
     producer: &str,
-) -> Result<(&str, ExpectedTermination), String> {
+) -> Result<(&str, ExpectedOutcome), String> {
     if let Some(command) = producer.strip_prefix("not ") {
         if command.trim().is_empty() {
             return Err(format!("line {source_line}: `not` has no command"));
         }
-        return Ok((command.trim(), ExpectedTermination::SourceRejection));
+        return Ok((command.trim(), ExpectedOutcome::SourceRejection));
+    }
+
+    if producer == "compiler-failure" || producer.starts_with("compiler-failure ") {
+        let Some(command) = producer.strip_prefix("compiler-failure -- ") else {
+            if producer == "compiler-failure --" {
+                return Err(format!(
+                    "line {source_line}: compiler-failure expectation has no command"
+                ));
+            }
+            return Err(format!(
+                "line {source_line}: compiler-failure expectation must be \
+                 `compiler-failure -- <command>`"
+            ));
+        };
+        if command.trim().is_empty() {
+            return Err(format!(
+                "line {source_line}: compiler-failure expectation has no command"
+            ));
+        }
+        return Ok((command.trim(), ExpectedOutcome::CompilerFailure));
     }
 
     if let Some(expectation) = producer.strip_prefix("exit ") {
@@ -575,7 +939,7 @@ fn parse_expectation(
                 "line {source_line}: exit expectation has no command"
             ));
         }
-        return Ok((command.trim(), ExpectedTermination::ExitCode(status)));
+        return Ok((command.trim(), ExpectedOutcome::NormalExit(status)));
     }
 
     if let Some(expectation) = producer.strip_prefix("trap ") {
@@ -594,10 +958,10 @@ fn parse_expectation(
                 "line {source_line}: trap expectation has no command"
             ));
         }
-        return Ok((command.trim(), ExpectedTermination::RuntimeTrap));
+        return Ok((command.trim(), ExpectedOutcome::RuntimeTrap));
     }
 
-    Ok((producer.trim(), ExpectedTermination::ExitCode(0)))
+    Ok((producer.trim(), ExpectedOutcome::NormalExit(0)))
 }
 
 fn parse_output_routing(producer: &str) -> (&str, OutputRouting) {
@@ -626,6 +990,11 @@ fn parse_command_word(source_line: usize, word: String) -> Result<CommandWord, S
         "%s" => Some(Substitution::FixtureSource),
         "%{tmp}" => Some(Substitution::TemporaryDirectory),
         "%{artifact}" => Some(Substitution::Artifact),
+        "%{c-compiler}" => Some(Substitution::CCompiler),
+        "%{c-source}" => Some(Substitution::CSource),
+        "%{aux-object}" => Some(Substitution::AuxiliaryObject),
+        "%{aux-object-input}" => Some(Substitution::AuxiliaryObjectInput),
+        "%{missing-aux-object-input}" => Some(Substitution::MissingAuxiliaryObjectInput),
         _ => None,
     };
     if let Some(substitution) = substitution {

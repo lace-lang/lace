@@ -90,3 +90,22 @@ fn is_lace_fixture(path: &Path) -> bool {
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_keeps_native_sidecars_out_of_the_fixture_sequence() {
+        let sandbox = tempfile::tempdir().expect("fixture-discovery sandbox");
+        let fixture = sandbox.path().join("explicit-link.lace");
+        let sidecar = sandbox.path().join("explicit-link.c");
+        fs::write(&fixture, "// RUN: true\n").expect("write Lace fixture");
+        fs::write(&sidecar, "int marker(void) { return 0; }\n").expect("write C sidecar");
+
+        let discovered = discover_fixture_files(sandbox.path(), None);
+
+        assert_eq!(discovered, [fixture]);
+        assert!(sidecar.is_file(), "the ignored sidecar should still exist");
+    }
+}

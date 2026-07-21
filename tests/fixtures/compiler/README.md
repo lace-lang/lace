@@ -8,11 +8,12 @@ fixture that fails.
 
 ## Run Directives
 
-A `RUN:` directive has one of four status contracts:
+A `RUN:` directive has one of five status contracts:
 
 ```text
 // RUN: <command>
 // RUN: not <lace-compiler-command>
+// RUN: compiler-failure -- <lace-compiler-command>
 // RUN: exit <N> -- <command>
 // RUN: trap -- %{artifact}
 ```
@@ -23,6 +24,11 @@ A `RUN:` directive has one of four status contracts:
   timeout, spawn failure, or any other exit status does not satisfy `not`.
   Every `not` directive must end in a FileCheck assertion for the intended
   diagnostic, so an unrelated status `1` cannot satisfy the fixture silently.
+- `compiler-failure --` is reserved for a Lace compiler invocation that reaches
+  a non-source boundary and terminates normally with status `1`. It requires a
+  FileCheck suffix so an unrelated failure cannot satisfy the fixture. Source
+  rejection continues to use `not`; keeping the forms distinct preserves the
+  meaning of both contracts.
 - `exit N --` requires exactly the unsigned status `N` in the range `0..=255`.
   Use it for an executable whose intended result is nonzero; `exit 1 --` is an
   ordinary program result and is not treated as compiler rejection.
@@ -47,7 +53,7 @@ redirection, `&&`, and general pipelines are not supported. Quoting may group
 literal argument text according to shell-word rules, but substitutions must be
 complete arguments rather than fragments such as `--output=%{artifact}`.
 
-The harness recognizes these complete-argument substitutions:
+The harness always recognizes these complete-argument substitutions:
 
 - `%{lace}` is the just-built `lace` executable.
 - `%s` is the fixture source path.
@@ -55,6 +61,20 @@ The harness recognizes these complete-argument substitutions:
   fixture.
 - `%{artifact}` is the fixture's conventional primary artifact path inside
   `%{tmp}`.
+
+Fixtures with the explicit host-C requirements described below may also use:
+
+- `%{c-compiler}` for the selected GNU-compatible host C compiler program.
+- `%{c-source}` for the repository-owned `.c` sidecar beside the fixture.
+- `%{aux-object}` for the conventional auxiliary object path in `%{tmp}`.
+- `%{aux-object-input}` for the complete `object-file=<path>` argument accepted
+  by `lace compile --native-input`.
+- `%{missing-aux-object-input}` for the same typed argument with a distinct
+  sandbox path that the harness guarantees it did not create.
+
+The last two substitutions construct one operating-system string directly;
+they do not convert the sandbox path through Unicode or reparse a generated
+command-line string.
 
 Each fixture receives a different temporary directory. The harness explicitly
 cleans it after both success and failure, with drop-time cleanup as a panic
@@ -84,6 +104,19 @@ optional FileCheck suffix merges stderr into the checked stream:
 `CHECK:`, `CHECK-LABEL:`, `CHECK-NEXT:`, and `CHECK-NOT:` directives in the
 fixture constrain that selected stream.
 
+Compiler failures with structured JSON use a second bounded suffix:
+
+```text
+// RUN: compiler-failure -- %{lace} compile %s --emit executable --diagnostic-format json | %{filecheck-json-stderr} %s
+```
+
+This checker preserves separated capture, requires stdout to be empty, and
+requires stderr to contain exactly one newline-terminated JSON object before
+applying the fixture's FileCheck directives to that JSON text. It cannot be
+combined with `2>&1` or exact `STDOUT`/`STDERR` directives. The framing check
+keeps portable structured fields authoritative while nested compiler-driver
+stream bytes remain opaque unless a fixture deliberately checks their shape.
+
 ### Exact Standard Streams
 
 A `RUN` may instead declare exact UTF-8 input and separated output with
@@ -111,8 +144,43 @@ compiler output or diagnostics. Input is materialized in the fixture sandbox
 and opened as a regular file, so the harness never needs a pipe-writing thread
 that could deadlock a stalled child.
 
-Target predicates, auxiliary native inputs, and deterministic explicit-link
-fixtures remain owned by the later increments of the external tracker.
+## Host C Sidecars And Link Requirements
+
+Native-link fixtures state hard requirements rather than skip predicates:
+
+```text
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+```
+
+`target=host` records that the C sidecar and Lace artifact use the same host
+target. `tool=c-compiler` selects one GNU-compatible compiler executable from
+`LACE_FIXTURE_C_COMPILER`, the existing `LACE_LINKER` selection, or finally the
+single program name `cc`, in that order. The value is never shell-split and
+implicit `CC`, `CFLAGS`, or `LDFLAGS` values are not interpreted. If the
+selected program is unavailable, its `RUN` fails with contextual spawn
+evidence; the fixture is never silently skipped.
+
+`%{c-source}` is available to plain `.lace` fixtures and resolves by replacing
+that extension with `.c`. The harness requires the sibling to be a
+repository-owned regular file before executing the scenario. `%{aux-object}`
+and both native-input substitutions refer only to reserved paths below the
+fixture sandbox. A fixture compiles the sidecar without a shell and can pass the
+resulting object through the public ordered native-input CLI:
+
+```text
+// RUN: %{c-compiler} -c %{c-source} -o %{aux-object}
+// RUN: %{lace} compile %s --emit executable -o %{artifact} --native-input %{aux-object-input}
+```
+
+`LINKER: host-c-compiler` gives Lace the same selected program through its
+documented linker environment contract. `LINKER: unavailable` instead supplies
+a known-absent sandbox path, allowing a fixture to prove portable spawn-failure
+evidence without relying on a host-specific executable name. The directive is
+bounded to Lace executable-link commands; the fixture language does not expose
+arbitrary child environment assignment.
 
 ## Native Artifact Profile
 
@@ -162,8 +230,8 @@ lands. Keep the source and its public command-line contract in one fixture:
    language contract intentionally requires abnormal runtime termination, such
    as a checked arithmetic overflow.
 4. Keep fixtures self-contained. Use exact stream directives for controlled
-   application I/O. If a proof needs target selection or auxiliary
-   objects/libraries, leave that extension to the remaining later implementation increments
+   application I/O. Native-link proofs use explicit hard requirements,
+   repository sidecars, sandbox outputs, and typed whole-argument substitutions
    instead of embedding shell behavior in `RUN:`.
 
 Run the complete corpus with:

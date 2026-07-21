@@ -7,6 +7,12 @@
 //! explicit I/O contracts to process requests, and checks observations without
 //! losing the originating `RUN` line or text.
 //!
+//! Native fixture contracts add one more bounded adaptation here: the harness
+//! selects declared host tools, validates repository-owned sidecars before any
+//! command runs, and installs an explicit linker choice only on Lace executable
+//! link requests. Those resources stay typed until direct process launch; the
+//! fixture language never gains arbitrary environment assignment or a shell.
+//!
 //! That dependency direction keeps syntax independent from execution and keeps
 //! process management independent from fixture grammar. All generated files
 //! remain in one sandbox so a command can build `%{artifact}` and a later
@@ -20,14 +26,16 @@ mod process;
 mod verification;
 
 use contract::{
-    CommandWord, FixtureContract, OutputRouting as ContractOutputRouting, RunContract, RunOrigin,
-    Substitution,
+    CommandWord, FixtureContract, FixtureLinker, FixtureRequirement, FixtureTool,
+    OutputRouting as ContractOutputRouting, RunContract, RunOrigin, Substitution,
 };
 use litcheck_filecheck::{
     litcheck::diagnostics::{FileName, SourceLanguage},
     Config, Test,
 };
-use process::{CaptureMode, ProcessFailure, ProcessRequest, StandardInputSource};
+use process::{
+    CaptureMode, ChildEnvironmentOverride, ProcessFailure, ProcessRequest, StandardInputSource,
+};
 use std::{
     ffi::OsString,
     fmt, fs,
@@ -35,7 +43,9 @@ use std::{
     time::Duration,
 };
 use tempfile::TempDir;
-use verification::{verify_exact_output, verify_termination, ExpectationMismatch};
+use verification::{
+    select_filecheck_input, verify_exact_output, verify_outcome, ExpectationMismatch,
+};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -48,9 +58,11 @@ pub(super) fn run_fixture(workspace_root: &Path, fixture_path: &Path) -> Result<
     let fixture_source = fs::read_to_string(fixture_path)
         .map_err(|error| format!("failed to read fixture: {error}"))?;
     let contract = FixtureContract::parse(&fixture_source)?;
+    let resources = FixtureResources::resolve(&contract, fixture_path)?;
     let sandbox = FixtureSandbox::create(fixture_path)?;
     let result = execute_contract(
         &contract,
+        &resources,
         workspace_root,
         fixture_path,
         &fixture_source,
@@ -64,6 +76,7 @@ pub(super) fn run_fixture(workspace_root: &Path, fixture_path: &Path) -> Result<
 /// Executes a previously validated contract in source order.
 fn execute_contract(
     contract: &FixtureContract,
+    resources: &FixtureResources,
     workspace_root: &Path,
     fixture_path: &Path,
     fixture_source: &str,
@@ -71,7 +84,7 @@ fn execute_contract(
     timeout: Duration,
 ) -> Result<(), String> {
     for (command_index, run) in contract.runs().iter().enumerate() {
-        let command = materialize_command(run, fixture_path, sandbox);
+        let command = materialize_command(run, resources, fixture_path, sandbox);
         let standard_input = match run.command_io().input().exact_bytes() {
             Some(bytes) => StandardInputSource::File(
                 sandbox
@@ -86,6 +99,7 @@ fn execute_contract(
             program: command.program,
             arguments: command.arguments,
             working_directory: workspace_root.to_path_buf(),
+            environment_overrides: child_environment_overrides(contract, run, resources, sandbox),
             standard_input,
             capture: capture_mode(run.command_io().output().routing()),
             capture_stem: sandbox.capture_stem(command_index),
@@ -94,7 +108,7 @@ fn execute_contract(
         let observation = process::run(request)
             .map_err(|error| run_failure(run, &command.display, RunFailureKind::Process(error)))?;
 
-        verify_termination(run.expected_termination(), &observation).map_err(|error| {
+        verify_outcome(run.expected_outcome(), &observation).map_err(|error| {
             run_failure(run, &command.display, RunFailureKind::Expectation(error))
         })?;
         if let Some(expected) = run.command_io().output().exact_output() {
@@ -102,32 +116,31 @@ fn execute_contract(
                 run_failure(run, &command.display, RunFailureKind::Expectation(error))
             })?;
         }
-        if run.command_io().output().uses_filecheck() {
-            let (checked_output, stderr_evidence) = filecheck_captures(&observation.output);
-            verify_filecheck_output(fixture_path, fixture_source, checked_output).map_err(
-                |error| {
-                    run_failure(
-                        run,
-                        &command.display,
-                        RunFailureKind::FileCheck {
-                            error,
-                            stderr: stderr_evidence.to_vec(),
-                        },
-                    )
-                },
-            )?;
+        if let Some(filecheck_input) = run.filecheck_input() {
+            let (checked_output, stderr_evidence) =
+                select_filecheck_input(filecheck_input, &observation.output).map_err(|error| {
+                    run_failure(run, &command.display, RunFailureKind::Expectation(error))
+                })?;
+            verify_filecheck_output(
+                fixture_path,
+                fixture_source,
+                filecheck_input,
+                checked_output,
+            )
+            .map_err(|error| {
+                run_failure(
+                    run,
+                    &command.display,
+                    RunFailureKind::FileCheck {
+                        error,
+                        stderr: stderr_evidence.to_vec(),
+                    },
+                )
+            })?;
         }
     }
 
     Ok(())
-}
-
-/// Selects FileCheck input and independent stderr evidence from physical captures.
-fn filecheck_captures(output: &process::CapturedOutput) -> (&[u8], &[u8]) {
-    match output {
-        process::CapturedOutput::Separate { stdout, stderr } => (stdout, stderr),
-        process::CapturedOutput::Merged { stdout_and_stderr } => (stdout_and_stderr, &[]),
-    }
 }
 
 fn capture_mode(routing: ContractOutputRouting) -> CaptureMode {
@@ -144,18 +157,19 @@ struct MaterializedCommand {
     display: String,
 }
 
-/// Applies only the four whole-argument substitutions accepted by the grammar.
+/// Applies only the typed whole-argument substitutions accepted by the grammar.
 fn materialize_command(
     run: &RunContract,
+    resources: &FixtureResources,
     fixture_path: &Path,
     sandbox: &FixtureSandbox,
 ) -> MaterializedCommand {
-    let program = materialize_word(run.command().program(), fixture_path, sandbox);
+    let program = materialize_word(run.command().program(), resources, fixture_path, sandbox);
     let arguments = run
         .command()
         .arguments()
         .iter()
-        .map(|argument| materialize_word(argument, fixture_path, sandbox))
+        .map(|argument| materialize_word(argument, resources, fixture_path, sandbox))
         .collect::<Vec<_>>();
     let display = std::iter::once(&program)
         .chain(arguments.iter())
@@ -168,6 +182,126 @@ fn materialize_command(
         arguments,
         display,
     }
+}
+
+/// External resources resolved and validated before a fixture scenario runs.
+///
+/// Tool selection preserves operating-system strings and never interprets
+/// shell words. An unavailable selection remains a real program name so the
+/// first command that requires it produces ordinary contextual spawn evidence.
+/// Repository sidecars are retained only after their file contract succeeds.
+struct FixtureResources {
+    host_c_compiler: Option<OsString>,
+    c_source: Option<PathBuf>,
+}
+
+impl FixtureResources {
+    /// Resolves only resources named by the validated fixture contract.
+    fn resolve(contract: &FixtureContract, fixture_path: &Path) -> Result<Self, String> {
+        let host_c_compiler = contract
+            .requirements()
+            .contains(&FixtureRequirement::Tool(FixtureTool::CCompiler))
+            .then(|| {
+                std::env::var_os("LACE_FIXTURE_C_COMPILER")
+                    .or_else(|| std::env::var_os("LACE_LINKER"))
+                    .unwrap_or_else(|| OsString::from("cc"))
+            });
+        let c_source = contract
+            .uses_c_sidecar()
+            .then(|| resolve_c_sidecar(fixture_path))
+            .transpose()?;
+        Ok(Self {
+            host_c_compiler,
+            c_source,
+        })
+    }
+
+    #[cfg(test)]
+    fn without_native_resources() -> Self {
+        Self {
+            host_c_compiler: None,
+            c_source: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_host_c_compiler(program: impl Into<OsString>) -> Self {
+        Self {
+            host_c_compiler: Some(program.into()),
+            c_source: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_c_sidecar(program: impl Into<OsString>, c_source: PathBuf) -> Self {
+        Self {
+            host_c_compiler: Some(program.into()),
+            c_source: Some(c_source),
+        }
+    }
+
+    fn host_c_compiler(&self) -> &std::ffi::OsStr {
+        self.host_c_compiler
+            .as_deref()
+            .expect("validated native contracts require a selected C compiler")
+    }
+
+    fn c_source(&self) -> &Path {
+        self.c_source
+            .as_deref()
+            .expect("validated contracts resolve C sidecars before materialization")
+    }
+}
+
+/// Resolves the conventional C sibling without following a sidecar symlink.
+fn resolve_c_sidecar(fixture_path: &Path) -> Result<PathBuf, String> {
+    if fixture_path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        != Some("lace")
+    {
+        return Err(format!(
+            "C sidecars require a plain .lace fixture, but got {}",
+            fixture_path.display()
+        ));
+    }
+
+    let c_source = fixture_path.with_extension("c");
+    let metadata = fs::symlink_metadata(&c_source).map_err(|error| {
+        format!(
+            "failed to inspect required C sidecar {}: {error}",
+            c_source.display()
+        )
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        return Err(format!(
+            "required C sidecar {} is not a regular, non-symlink file",
+            c_source.display()
+        ));
+    }
+
+    Ok(c_source)
+}
+
+/// Constructs the only child environment mutation exposed by fixture syntax.
+fn child_environment_overrides(
+    contract: &FixtureContract,
+    run: &RunContract,
+    resources: &FixtureResources,
+    sandbox: &FixtureSandbox,
+) -> Vec<ChildEnvironmentOverride> {
+    if !run.requests_lace_executable_link() {
+        return Vec::new();
+    }
+
+    let Some(linker) = contract.linker_selection() else {
+        return Vec::new();
+    };
+    let program = match linker {
+        FixtureLinker::HostCCompiler => resources.host_c_compiler().to_owned(),
+        FixtureLinker::Unavailable => sandbox.unavailable_linker_path().into_os_string(),
+    };
+    vec![ChildEnvironmentOverride::new("LACE_LINKER", program)]
 }
 
 /// Complete contextual failure for one materialized `RUN` contract.
@@ -247,6 +381,18 @@ impl FixtureSandbox {
         self.path().join("artifact")
     }
 
+    fn auxiliary_object_path(&self) -> PathBuf {
+        self.path().join("auxiliary-native-input")
+    }
+
+    fn missing_auxiliary_object_path(&self) -> PathBuf {
+        self.path().join("missing-auxiliary-native-input")
+    }
+
+    fn unavailable_linker_path(&self) -> PathBuf {
+        self.path().join("unavailable-linker")
+    }
+
     fn capture_stem(&self, command_index: usize) -> PathBuf {
         self.path().join(format!("command-{command_index}"))
     }
@@ -275,7 +421,12 @@ impl FixtureSandbox {
     }
 }
 
-fn materialize_word(word: &CommandWord, fixture_path: &Path, sandbox: &FixtureSandbox) -> OsString {
+fn materialize_word(
+    word: &CommandWord,
+    resources: &FixtureResources,
+    fixture_path: &Path,
+    sandbox: &FixtureSandbox,
+) -> OsString {
     match word {
         CommandWord::Literal(text) => OsString::from(text),
         CommandWord::Substitution(Substitution::LaceExecutable) => {
@@ -290,12 +441,35 @@ fn materialize_word(word: &CommandWord, fixture_path: &Path, sandbox: &FixtureSa
         CommandWord::Substitution(Substitution::Artifact) => {
             sandbox.artifact_path().into_os_string()
         }
+        CommandWord::Substitution(Substitution::CCompiler) => {
+            resources.host_c_compiler().to_owned()
+        }
+        CommandWord::Substitution(Substitution::CSource) => {
+            resources.c_source().as_os_str().to_owned()
+        }
+        CommandWord::Substitution(Substitution::AuxiliaryObject) => {
+            sandbox.auxiliary_object_path().into_os_string()
+        }
+        CommandWord::Substitution(Substitution::AuxiliaryObjectInput) => {
+            native_object_input(sandbox.auxiliary_object_path())
+        }
+        CommandWord::Substitution(Substitution::MissingAuxiliaryObjectInput) => {
+            native_object_input(sandbox.missing_auxiliary_object_path())
+        }
     }
+}
+
+/// Builds the public CLI's tagged path without Unicode conversion or reparsing.
+fn native_object_input(path: PathBuf) -> OsString {
+    let mut argument = OsString::from("object-file=");
+    argument.push(path);
+    argument
 }
 
 fn verify_filecheck_output(
     fixture_path: &Path,
     fixture_source: &str,
+    input: contract::FileCheckInput,
     producer_output: &[u8],
 ) -> Result<(), String> {
     let producer_output = String::from_utf8(producer_output.to_vec())
@@ -308,14 +482,22 @@ fn verify_filecheck_output(
     );
     let input_file = config.source_manager().load(
         SourceLanguage::Unknown,
-        FileName::from(format!("{}.stdout", fixture_path.display())),
+        FileName::from(format!(
+            "{}.{}",
+            fixture_path.display(),
+            input.file_name_suffix()
+        )),
         producer_output.clone(),
     );
     let mut test = Test::new(match_file, &config);
 
-    test.verify(input_file)
-        .map(|_| ())
-        .map_err(|error| format!("FileCheck failed: {error:?}\nchecked output:\n{producer_output}"))
+    test.verify(input_file).map(|_| ()).map_err(|error| {
+        format!(
+            "FileCheck failed while checking {}.{}: {error:?}\nchecked output:\n{producer_output}",
+            fixture_path.display(),
+            input.file_name_suffix()
+        )
+    })
 }
 
 #[cfg(test)]
