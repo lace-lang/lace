@@ -28,8 +28,10 @@
 //! lowered, when differing outer-local versions become typed join parameters in
 //! stable local-identity order. Equal versions continue directly, terminating
 //! paths contribute nothing, and branch-local versions escape to neither
-//! siblings nor the continuation. Straight-line assignment replaces one entry
-//! only after its right-hand side has read the old environment.
+//! siblings nor the continuation. Straight-line assignment captures the old
+//! root aggregate, lets its right-hand side read the unchanged environment,
+//! and rebuilds any projected path from the leaf upward before replacing only
+//! that root entry.
 //!
 //! A loop allocates a distinct header, body, and exit before lowering nested
 //! content. Assignments in its complete checked body identify which outer
@@ -611,16 +613,17 @@ impl CheckedFunctionCFGLowerer {
     /// Evaluates a replacement against the old local map and then publishes it.
     ///
     /// This ordering is the observable meaning of `current = next(current)`:
-    /// every local read in the right-hand side resolves before the destination
-    /// entry changes. Checked HIR guarantees that the destination is a writable
-    /// local and that the converted value has its exact stored type; lowering
-    /// restates the cross-phase invariants at the representation boundary.
+    /// every local read in the right-hand side resolves before the root entry
+    /// changes. A projected destination first captures its containing
+    /// aggregates from the current root, then uses pure `UpdateField`
+    /// operations in reverse path order. Checked HIR supplies the exact
+    /// writable field path and converted terminal value; lowering never repeats
+    /// member lookup or turns source mutation into address-backed storage.
     fn lower_assignment(&mut self, statement: &HIRAssignmentStatement, lowerer: &mut Lowerer<'_>) {
-        let destination = statement.destination().as_local().expect(
-            "Generic lowering only receives assignment destinations it can replace directly",
-        );
+        let destination = statement.destination();
+        let root = destination.root_local();
         assert_eq!(
-            destination.binding().owner(),
+            root.binding().owner(),
             self.semantic_function,
             "a checked assignment destination belongs to its enclosing function"
         );
@@ -635,14 +638,25 @@ impl CheckedFunctionCFGLowerer {
         );
         let previous = self
             .local_values
-            .get(destination.binding())
+            .get(root.binding())
             .expect("a checked assignment follows its local introduction on this CFG path");
         assert_eq!(
             previous.stored_type,
-            destination.stored_type(),
-            "an assignment destination preserves its introduced storage type"
+            root.stored_type(),
+            "an assignment root preserves its introduced storage type"
         );
 
+        // A local-rooted field path has no effectful address computation. Its
+        // only runtime preparation is retaining each old containing aggregate
+        // needed by reverse rebuilding. Emit those pure projections before the
+        // RHS so later updates use one destination snapshot even if the RHS
+        // reads the same local again.
+        let captured_aggregates = match destination {
+            HIRPlace::Local(_) => Vec::new(),
+            HIRPlace::StoredField(place) => {
+                self.capture_stored_field_aggregates(previous.value, place.projections(), lowerer)
+            }
+        };
         let value = self.lower_expression(statement.value(), lowerer);
         assert!(
             self.active_block.is_some(),
@@ -651,13 +665,28 @@ impl CheckedFunctionCFGLowerer {
         assert_eq!(
             value.function(),
             self.function,
-            "an assignment replacement is owned by its lowered function"
+            "an assignment terminal value is owned by its lowered function"
+        );
+
+        let replacement = match destination {
+            HIRPlace::Local(_) => value,
+            HIRPlace::StoredField(place) => self.rebuild_stored_field_aggregates(
+                captured_aggregates,
+                place.projections(),
+                value,
+                lowerer,
+            ),
+        };
+        assert_eq!(
+            replacement.function(),
+            self.function,
+            "an assignment root replacement is owned by its lowered function"
         );
         let replaced = self.local_values.insert(
-            destination.binding(),
+            root.binding(),
             LoweredLocalValue {
-                value,
-                stored_type: destination.stored_type(),
+                value: replacement,
+                stored_type: root.stored_type(),
             },
         );
         assert_eq!(
@@ -665,6 +694,71 @@ impl CheckedFunctionCFGLowerer {
             Some(previous),
             "assignment replaces exactly the previously validated local version"
         );
+    }
+
+    /// Captures every old aggregate needed to rebuild one projected place.
+    ///
+    /// A path with `N` field edges needs exactly `N` aggregate bases: the root
+    /// for the first edge and one projection result for every nonterminal edge.
+    /// The terminal field's old value is deliberately not read because
+    /// assignment replaces it wholesale.
+    fn capture_stored_field_aggregates(
+        &mut self,
+        root: GenericLIRValueID,
+        projections: &[lace_sema::HIRStoredFieldPlaceProjection],
+        lowerer: &mut Lowerer<'_>,
+    ) -> Vec<GenericLIRValueID> {
+        assert!(
+            !projections.is_empty(),
+            "a stored-field assignment retains a nonempty projection path"
+        );
+        let mut aggregates = Vec::with_capacity(projections.len());
+        aggregates.push(root);
+        for projection in projections.iter().take(projections.len() - 1) {
+            let base = *aggregates
+                .last()
+                .expect("the root begins every stored-field aggregate path");
+            let nested = self.emit_stored_field_projection(
+                base,
+                projection.field(),
+                projection.stored_type(),
+                projection.span(),
+                lowerer,
+            );
+            aggregates.push(nested);
+        }
+        aggregates
+    }
+
+    /// Rebuilds captured aggregates from the terminal field to the root.
+    ///
+    /// Each inner result has exactly the type expected by its next outer field,
+    /// so the same `UpdateField` contract handles one-edge and arbitrarily
+    /// nested paths. The final result is the complete new root SSA value.
+    fn rebuild_stored_field_aggregates(
+        &mut self,
+        captured_aggregates: Vec<GenericLIRValueID>,
+        projections: &[lace_sema::HIRStoredFieldPlaceProjection],
+        terminal_value: GenericLIRValueID,
+        lowerer: &mut Lowerer<'_>,
+    ) -> GenericLIRValueID {
+        assert_eq!(
+            captured_aggregates.len(),
+            projections.len(),
+            "one captured aggregate corresponds to every stored-field edge"
+        );
+        let mut replacement = terminal_value;
+        for (base, projection) in captured_aggregates.into_iter().zip(projections).rev() {
+            replacement = self.emit_stored_field_update(
+                base,
+                projection.field(),
+                replacement,
+                projection.base_type(),
+                projection.span(),
+                lowerer,
+            );
+        }
+        replacement
     }
 
     /// Publishes an initializer as a local's first SSA version.
@@ -873,6 +967,25 @@ impl CheckedFunctionCFGLowerer {
             result_type,
             Some(span),
             GenericLIRInstructionKind::ProjectField { base, field },
+        )
+    }
+
+    /// Emits one pure nominal aggregate result with an exact field replaced.
+    fn emit_stored_field_update(
+        &mut self,
+        base: GenericLIRValueID,
+        field: lace_sema::FieldID,
+        value: GenericLIRValueID,
+        checked_type: CheckedTypeTerm,
+        span: Span,
+        lowerer: &mut Lowerer<'_>,
+    ) -> GenericLIRValueID {
+        let field = lowerer.lower_struct_field(field);
+        let result_type = lowerer.lower_checked_type(checked_type, &self.normalization);
+        self.emit_instruction(
+            result_type,
+            Some(span),
+            GenericLIRInstructionKind::UpdateField { base, field, value },
         )
     }
 

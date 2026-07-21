@@ -401,6 +401,22 @@ impl<'program> GenericLIRTreeDumper<'program> {
                     value_name(*base),
                 ));
             }
+            GenericLIRInstructionKind::UpdateField { base, field, value } => {
+                let definition = self
+                    .program
+                    .struct_definition(field.structure())
+                    .expect("an update's nominal owner belongs to its LIR program");
+                let stored = definition
+                    .field(*field)
+                    .expect("a validated update retains exact field identity");
+                self.line(format_args!(
+                    "{result} = update {}.{} in {} with {} : {result_type}",
+                    self.declaration_name(definition.declaration()),
+                    stored.name(),
+                    value_name(*base),
+                    value_name(*value),
+                ));
+            }
             GenericLIRInstructionKind::MaterializeCompileTimeTerm { term } => {
                 let term = self.render_term(*term);
                 self.line(format_args!(

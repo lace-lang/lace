@@ -7336,7 +7336,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             ),
             StatementSyntax::Assignment(statement) => {
                 let environment = environment.with_local_bindings(&sequence.local_bindings);
-                self.check_local_assignment_statement(statement_root, statement, &environment)
+                self.check_assignment_statement(statement_root, statement, &environment)
                     .map(CheckedStatementDraft::Assignment)
             }
             StatementSyntax::If(conditional) => self.check_conditional_statement(

@@ -1,0 +1,20 @@
+// RUN: %{lace} compile %s --emit lir | %{filecheck} %s
+
+struct Counter
+{
+    var value: Int32
+}
+
+func replace(input: Int32, replacement: Int32) -> Int32
+{
+    var counter = Counter(value: input)
+    counter.value = replacement
+    return counter.value
+}
+
+// CHECK-LABEL: function replace(input: Int32, replacement: Int32) -> Int32
+// CHECK-NEXT: block block<0>() [entry] [display: entry]
+// CHECK-NEXT: %2 = construct Counter(value: %0) : Counter
+// CHECK-NEXT: %3 = update Counter.value in %2 with %1 : Counter
+// CHECK-NEXT: %4 = project Counter.value from %3 : Int32
+// CHECK-NEXT: return %4

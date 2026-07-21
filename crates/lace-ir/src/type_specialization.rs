@@ -444,6 +444,11 @@ fn materialize_instruction(
                 "specialization planning rejects stored-field projection before type-specialized LIR"
             )
         }
+        GenericLIRInstructionKind::UpdateField { .. } => {
+            unreachable!(
+                "specialization planning rejects stored-field update before type-specialized LIR"
+            )
+        }
         GenericLIRInstructionKind::MaterializeCompileTimeTerm { .. } => {
             let Some(PlannedRuntimeMaterialization::Int32 { value, .. }) = closed.materialization
             else {

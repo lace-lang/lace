@@ -4,8 +4,6 @@
 //! Checked HIR preserves that exact place identity and the fully converted
 //! replacement expression. It does not model a second read of the destination
 //! or synthesize storage operations; SSA versioning belongs to later lowering.
-//! Until conditional joins can merge versions, writes may target only locals
-//! introduced in the current conditional body.
 
 use lace_literate::TokenRange;
 use lace_sema::{
@@ -198,7 +196,7 @@ fn assignment_rejects_read_only_and_non_place_destinations_by_category() {
     assert_diagnostic(
         "func invalid(value: Int32) -> Int32 { value = 1\nreturn value }\n",
         "cannot assign to parameter `value` yet",
-        "the current assignment subset accepts only local `var` places",
+        "the current assignment subset accepts only places rooted at a local `var` binding",
         "value = 1",
         "value".len(),
     );
@@ -218,10 +216,10 @@ fn assignment_rejects_read_only_and_non_place_destinations_by_category() {
     );
     assert_diagnostic(
         "func invalid(value: Int32) -> Int32 { value.field = 2\nreturn value }\n",
-        "stored-field assignment is not implemented yet",
-        "member chains cannot designate places in the current compiler",
+        "member access on non-struct values is not implemented yet",
+        "this base has type `Int32`; only stored-field lookup on nominal structs is currently supported",
         "value.field = 2",
-        "value.field".len(),
+        "value".len(),
     );
 }
 

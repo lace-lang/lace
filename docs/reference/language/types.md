@@ -1252,7 +1252,7 @@ Within a function body, a parameter declared as `borrow T` or `inout T` carries
 the corresponding borrow information when used as an expression. The exact
 unification of parameter access with places---including how an `inout`
 parameter becomes an assignment destination---is part of the borrowing model
-and is not established by the simple-local assignment rules.
+and is not established by the local-and-stored-field assignment rules.
 
 ### Memory Reference Types
 

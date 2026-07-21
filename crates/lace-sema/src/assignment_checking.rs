@@ -1,4 +1,4 @@
-//! Checking local assignment as one atomic place update.
+//! Checking assignment as one atomic update of a local-rooted place.
 //!
 //! Assignment has two semantic phases with a strict order. The left-hand side
 //! must resolve to an existing writable place without reading or evaluating
@@ -8,22 +8,24 @@
 //! value while the old local version remains visible and replace that version
 //! only after evaluation continues normally.
 //!
-//! The broader HIR place vocabulary includes local-rooted stored-field paths
-//! for reads. This checker still admits only an unprojected local assignment
-//! destination; writing through those retained field paths is a separate
-//! lowering capability. Calls and other values receive category diagnostics,
-//! while parameter places remain part of the future borrowing model.
+//! The admitted destinations are an unprojected local or a stored-field chain
+//! rooted at one local. Member elaboration retains exact nominal field edges
+//! instead of reading the place, and this checker verifies the root and every
+//! edge before supplying the terminal stored type to the right-hand side.
+//! Parameters, calls, constructions, and other values never acquire place
+//! meaning merely because a field can be projected from their result.
+//!
 
 use lace_diagnostics::{Diagnostic, Label, Severity};
 use lace_source::Span;
 use lace_syntax::{AssignmentStatementSyntax, ExpressionSyntax};
 
 use super::{
-    elaboration::CheckedExpressionDraft,
+    elaboration::{CheckedExpressionDraft, PrecheckedExpression},
     local_scope::ActiveLocalAssignmentResolution,
     solver::{ActiveInferenceRoot, InferenceDraftOwner, SolvedInferenceRoot, SolverError},
     DeclContentKind, FunctionBodyEnvironment, HIRAssignmentStatement, HIRPlace, NameLookup,
-    SemanticChecker,
+    SemanticChecker, StoredFieldMutability,
 };
 
 /// One assignment withheld from durable HIR until its value has zonked.
@@ -54,8 +56,9 @@ impl CheckedAssignmentStatementDraft {
 }
 
 impl<'syntax> SemanticChecker<'syntax> {
-    /// Checks one assignment without reading or replacing its destination.
-    pub(super) fn check_local_assignment_statement(
+    /// Checks one assignment in destination-before-replacement order.
+    ///
+    pub(super) fn check_assignment_statement(
         &mut self,
         statement_root: &ActiveInferenceRoot,
         statement: &AssignmentStatementSyntax,
@@ -85,7 +88,13 @@ impl<'syntax> SemanticChecker<'syntax> {
         })
     }
 
-    /// Requires one existing writable local place from destination syntax.
+    /// Resolves and requires one writable local-rooted place.
+    ///
+    /// Destination failure returns before the caller even prechecks the
+    /// replacement expression. Member lookup, path mutability, and category
+    /// errors therefore retain diagnostic ownership over an invalid left-hand
+    /// side without producing a right-hand-side cascade.
+    ///
     fn check_assignment_destination(
         &mut self,
         inference_root: &ActiveInferenceRoot,
@@ -99,23 +108,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                     environment.resolve_active_local_assignment(name, destination.span())
                 {
                     return match local {
-                        ActiveLocalAssignmentResolution::Place(place) => {
-                            if !place.capabilities().is_writable() {
-                                self.emit_inference_diagnostic(
-                                    inference_root,
-                                    Diagnostic::new(
-                                        Severity::Error,
-                                        format!("cannot assign to immutable local `{name}`"),
-                                        Label::new(
-                                            destination.span(),
-                                            "this place was introduced by `let` and is read-only",
-                                        ),
-                                    ),
-                                );
-                                return None;
-                            }
-                            Some(place)
-                        }
+                        ActiveLocalAssignmentResolution::Place(place) => self
+                            .require_writable_assignment_place(inference_root, destination, place),
                         ActiveLocalAssignmentResolution::Poisoned => {
                             // The failed introduction already owns the useful
                             // diagnostic. Its durable meaning blocks fallback
@@ -149,7 +143,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                                 format!("cannot assign to parameter `{name}` yet"),
                                 Label::new(
                                     destination.span(),
-                                    "the current assignment subset accepts only local `var` places",
+                                    "the current assignment subset accepts only places rooted at a local `var` binding",
                                 ),
                             ),
                         );
@@ -165,19 +159,29 @@ impl<'syntax> SemanticChecker<'syntax> {
                     }
                 }
             }
-            ExpressionSyntax::MemberAccess(_) => {
-                self.emit_inference_diagnostic(
-                    inference_root,
-                    Diagnostic::new(
-                        Severity::Error,
-                        "stored-field assignment is not implemented yet",
-                        Label::new(
-                            destination.span(),
-                            "member chains cannot designate places in the current compiler",
-                        ),
+            ExpressionSyntax::MemberAccess(expression) => {
+                let prechecked =
+                    self.precheck_stored_field_projection(inference_root, expression, environment);
+                if prechecked.contains_error() {
+                    return None;
+                }
+
+                match prechecked {
+                    PrecheckedExpression::Place(place) => {
+                        self.require_writable_assignment_place(inference_root, destination, place)
+                    }
+                    PrecheckedExpression::Checked(_) => {
+                        self.diagnose_non_place_assignment_destination(
+                            inference_root,
+                            destination,
+                            "this stored-field chain starts from a value rather than a place",
+                        );
+                        None
+                    }
+                    PrecheckedExpression::Deferred(_) => unreachable!(
+                        "member elaboration resolves to a place, checked value, or checked error"
                     ),
-                );
-                None
+                }
             }
             ExpressionSyntax::Call(_) => {
                 self.diagnose_non_place_assignment_destination(
@@ -196,6 +200,105 @@ impl<'syntax> SemanticChecker<'syntax> {
                 None
             }
         }
+    }
+
+    /// Verifies complete-path writability and diagnoses its first barrier.
+    ///
+    /// The root precedes every projection edge in semantic order. Reporting
+    /// the first read-only component explains why no suffix of the same path
+    /// could make the destination writable, while retaining one focused error
+    /// for the complete assignment.
+    ///
+    fn require_writable_assignment_place(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        destination_syntax: &ExpressionSyntax,
+        place: HIRPlace,
+    ) -> Option<HIRPlace> {
+        if place.capabilities().is_writable() {
+            return Some(place);
+        }
+
+        match &place {
+            HIRPlace::Local(local) => {
+                let ExpressionSyntax::Identifier(identifier) = destination_syntax.unparenthesized()
+                else {
+                    unreachable!("an unprojected local assignment retains identifier syntax")
+                };
+                let name = identifier.name().text();
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!("cannot assign to immutable local `{name}`"),
+                        Label::new(
+                            local.span(),
+                            "this place was introduced by `let` and is read-only",
+                        ),
+                    ),
+                );
+            }
+            HIRPlace::StoredField(field_place) => {
+                if !field_place.root_local().capabilities().is_writable() {
+                    let root_name = Self::assignment_root_local_name(destination_syntax);
+                    self.emit_inference_diagnostic(
+                        inference_root,
+                        Diagnostic::new(
+                            Severity::Error,
+                            format!("cannot assign through immutable local `{root_name}`"),
+                            Label::new(
+                                field_place.root_local().span(),
+                                "this `let` local is the first read-only component of the destination",
+                            ),
+                        ),
+                    );
+                    return None;
+                }
+
+                let projection = field_place
+                    .projections()
+                    .iter()
+                    .find(|projection| projection.mutability() == StoredFieldMutability::Immutable)
+                    .expect("a non-writable path with a writable root contains a `let` field");
+                let field = self
+                    .structs
+                    .field(projection.field())
+                    .expect("a checked projection retains its exact nominal field");
+
+                // Only visibility-approved fields can enter a checked path.
+                // Declaration evidence is therefore useful here without
+                // disclosing a similarly named inaccessible field.
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!("cannot assign through immutable field `{}`", field.name()),
+                        Label::new(
+                            projection.member_span(),
+                            "this `let` field is the first read-only component of the destination",
+                        ),
+                    )
+                    .with_secondary_label(Label::new(
+                        field.name_span(),
+                        "field declared read-only here",
+                    )),
+                );
+            }
+        }
+        None
+    }
+
+    /// Returns the written name of a local-rooted member chain.
+    ///
+    fn assignment_root_local_name(destination: &ExpressionSyntax) -> &str {
+        let mut expression = destination.unparenthesized();
+        while let ExpressionSyntax::MemberAccess(member) = expression {
+            expression = member.base().unparenthesized();
+        }
+        let ExpressionSyntax::Identifier(identifier) = expression else {
+            unreachable!("a stored-field place has a written local root")
+        };
+        identifier.name().text()
     }
 
     /// Emits the shared category error for value-shaped destinations.

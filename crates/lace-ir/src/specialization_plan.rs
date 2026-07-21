@@ -799,6 +799,13 @@ impl<'program> Planner<'program> {
                             "this stored-field read is currently preserved only through Generic LIR",
                         ));
                     }
+                    GenericLIRInstructionKind::UpdateField { .. } => {
+                        return Err(self.diagnostic(
+                            "type specialization does not support stored-field update yet",
+                            instruction.source_span().or(declaration_span),
+                            "this stored-field write is currently preserved only through Generic LIR",
+                        ));
+                    }
                     GenericLIRInstructionKind::Call { callable, .. } => {
                         let target = match callable {
                             GenericLIRCallableReference::KernelIntrinsic(intrinsic) => {

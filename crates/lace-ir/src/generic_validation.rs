@@ -355,6 +355,14 @@ impl<'program> FunctionValidator<'program> {
             ),
             GenericLIRInstructionKind::ProjectField { base, field } => self
                 .validate_field_projection(instruction.result_type(), *base, *field, use_location),
+            GenericLIRInstructionKind::UpdateField { base, field, value } => self
+                .validate_field_update(
+                    instruction.result_type(),
+                    *base,
+                    *field,
+                    *value,
+                    use_location,
+                ),
             GenericLIRInstructionKind::MaterializeCompileTimeTerm { term } => {
                 let materialized_type = self.materialized_term_runtime_type(*term);
                 self.assert_same_type(
@@ -450,6 +458,52 @@ impl<'program> FunctionValidator<'program> {
             result_type,
             stored.declared_type(),
             "a field projection result has its stored field's declared type",
+        );
+    }
+
+    /// Proves one functional aggregate replacement against its nominal field.
+    ///
+    /// Generic LIR does not encode a path-level write or mutate its base. Each
+    /// update instead produces one complete aggregate value, so nested source
+    /// assignment becomes a chain whose inner result is the replacement value
+    /// of the next outer update. Exact result and operand types make every link
+    /// in that bottom-up chain independently checkable.
+    fn validate_field_update(
+        &self,
+        result_type: GenericLIRType,
+        base: GenericLIRValueID,
+        field: crate::GenericLIRFieldID,
+        value: GenericLIRValueID,
+        use_location: ValueUseLocation,
+    ) {
+        let definition = self
+            .program
+            .struct_definition(field.structure())
+            .expect("an updated field's nominal owner belongs to its generic LIR program");
+        let stored = definition
+            .field(field)
+            .expect("an update retains exact field identity and a valid owner-local ordinal");
+        assert!(
+            stored.mutability().permits_replacement(),
+            "a field update replaces only a field declared with `var`"
+        );
+
+        let base_type = self.require_available_value(base, use_location);
+        self.assert_same_type(
+            base_type,
+            definition.type_(),
+            "a field update base has its field owner's exact nominal type",
+        );
+        let replacement_type = self.require_available_value(value, use_location);
+        self.assert_same_type(
+            replacement_type,
+            stored.declared_type(),
+            "a field update replacement has the field's declared type",
+        );
+        self.assert_same_type(
+            result_type,
+            definition.type_(),
+            "a field update result has its field owner's exact nominal type",
         );
     }
 
@@ -1345,6 +1399,111 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(
+        expected = "an updated field's nominal owner belongs to its generic LIR program"
+    )]
+    fn field_update_rejects_a_foreign_field_identity() {
+        let program = lower(field_update_fixture());
+        let foreign = lower(field_update_fixture());
+        let foreign_field = struct_named(&foreign, "Pair").fields()[0].id();
+        let mut replace = function_named(&program, "replace").clone();
+        *update_kind_mut(&mut replace).1 = foreign_field;
+
+        assert_function_is_well_formed(&program, &replace);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "an update retains exact field identity and a valid owner-local ordinal"
+    )]
+    fn field_update_rejects_an_out_of_range_field_ordinal() {
+        let program = lower(field_update_fixture());
+        let pair = struct_named(&program, "Pair");
+        let mut replace = function_named(&program, "replace").clone();
+        *update_kind_mut(&mut replace).1 =
+            crate::GenericLIRFieldID::new(pair.id(), pair.fields().len());
+
+        assert_function_is_well_formed(&program, &replace);
+    }
+
+    #[test]
+    #[should_panic(expected = "a field update replaces only a field declared with `var`")]
+    fn field_update_rejects_an_immutable_field() {
+        let program = lower(field_update_fixture());
+        let immutable = struct_named(&program, "Pair").fields()[1].id();
+        let mut replace = function_named(&program, "replace").clone();
+        *update_kind_mut(&mut replace).1 = immutable;
+
+        assert_function_is_well_formed(&program, &replace);
+    }
+
+    #[test]
+    #[should_panic(expected = "a field update base has its field owner's exact nominal type")]
+    fn field_update_rejects_an_equal_shaped_foreign_owner() {
+        let program = lower(field_update_fixture());
+        let other_field = struct_named(&program, "Other").fields()[0].id();
+        let mut replace = function_named(&program, "replace").clone();
+        *update_kind_mut(&mut replace).1 = other_field;
+
+        assert_function_is_well_formed(&program, &replace);
+    }
+
+    #[test]
+    #[should_panic(expected = "a field update base has its field owner's exact nominal type")]
+    fn field_update_rejects_a_non_struct_base_operand() {
+        let program = lower(field_update_fixture());
+        let mut replace = function_named(&program, "replace").clone();
+        let replacement = replace.parameters[1].value;
+        *update_kind_mut(&mut replace).0 = replacement;
+
+        assert_function_is_well_formed(&program, &replace);
+    }
+
+    #[test]
+    #[should_panic(expected = "a field update replacement has the field's declared type")]
+    fn field_update_rejects_a_replacement_with_the_wrong_type() {
+        let program = lower(field_update_fixture());
+        let mut replace = function_named(&program, "replace").clone();
+        let aggregate = replace.parameters[0].value;
+        *update_kind_mut(&mut replace).2 = aggregate;
+
+        assert_function_is_well_formed(&program, &replace);
+    }
+
+    #[test]
+    #[should_panic(expected = "a field update result has its field owner's exact nominal type")]
+    fn field_update_rejects_the_wrong_nominal_result_type() {
+        let program = lower(field_update_fixture());
+        let wrong_type = struct_named(&program, "Other").type_();
+        let mut replace = function_named(&program, "replace").clone();
+        replace.blocks[0].instructions[0].result_type = wrong_type;
+
+        assert_function_is_well_formed(&program, &replace);
+    }
+
+    #[test]
+    #[should_panic(expected = "an instruction result precedes every use in its block")]
+    fn field_update_rejects_its_own_not_yet_available_result_as_base() {
+        let program = lower(field_update_fixture());
+        let mut replace = function_named(&program, "replace").clone();
+        let result = replace.blocks[0].instructions[0].result;
+        *update_kind_mut(&mut replace).0 = result;
+
+        assert_function_is_well_formed(&program, &replace);
+    }
+
+    #[test]
+    #[should_panic(expected = "an instruction result precedes every use in its block")]
+    fn field_update_rejects_its_own_not_yet_available_result_as_replacement() {
+        let program = lower(field_update_fixture());
+        let mut replace = function_named(&program, "replace").clone();
+        let result = replace.blocks[0].instructions[0].result;
+        *update_kind_mut(&mut replace).2 = result;
+
+        assert_function_is_well_formed(&program, &replace);
+    }
+
+    #[test]
     fn kernel_call_contract_accepts_the_exact_widening_signature_at_publication() {
         let mut program = lower(kernel_call_fixture());
         let mut caller = function_named(&program, "caller").clone();
@@ -1634,6 +1793,21 @@ mod tests {
         (base, field)
     }
 
+    fn update_kind_mut(
+        function: &mut GenericLIRFunction,
+    ) -> (
+        &mut GenericLIRValueID,
+        &mut crate::GenericLIRFieldID,
+        &mut GenericLIRValueID,
+    ) {
+        let GenericLIRInstructionKind::UpdateField { base, field, value } =
+            &mut function.blocks[0].instructions[0].kind
+        else {
+            panic!("the update fixture should contain one field-rebuilding instruction")
+        };
+        (base, field, value)
+    }
+
     fn struct_construction_fixture() -> &'static str {
         "struct Pair { let value: Int32\n let marker: Unit }\n\
          struct Other { let value: Int32\n let marker: Unit }\n\
@@ -1647,6 +1821,16 @@ mod tests {
          struct Other { let value: Int32\n let marker: Unit }\n\
          func read(pair: Pair, marker: Unit) -> Int32 {\n\
              return pair.value\n\
+         }\n"
+    }
+
+    fn field_update_fixture() -> &'static str {
+        "struct Pair { var value: Int32\n let fixed: Int32 }\n\
+         struct Other { var value: Int32\n let fixed: Int32 }\n\
+         func replace(pair: Pair, replacement: Int32) -> Pair {\n\
+             var result = pair\n\
+             result.value = replacement\n\
+             return result\n\
          }\n"
     }
 

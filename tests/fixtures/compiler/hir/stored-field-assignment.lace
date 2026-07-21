@@ -1,0 +1,27 @@
+// RUN: %{lace} compile %s --emit hir | %{filecheck} %s
+
+struct Leaf
+{
+    var value: Int32
+    var marker: Unit
+}
+
+struct Outer
+{
+    var leaf: Leaf
+}
+
+func update(input: Outer, replacement: Int32) -> Unit
+{
+    var local: Outer = input
+    local.leaf.value = replacement
+    local.leaf.marker = ()
+    return
+}
+
+// CHECK-LABEL: function update(input: Outer, replacement: Int32) -> Unit
+// CHECK: var local local#0 : Outer
+// CHECK: assign local#0.leaf.value : Int32
+// CHECK: parameter replacement : Int32
+// CHECK: assign local#0.leaf.marker : Unit
+// CHECK: unit : Unit

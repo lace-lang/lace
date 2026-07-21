@@ -1,0 +1,63 @@
+// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+
+struct Leaf
+{
+    var value: Int32
+}
+
+struct MutableOuter
+{
+    var leaf: Leaf
+}
+
+struct FixedOuter
+{
+    let leaf: Leaf
+}
+
+func immutableRoot(input: MutableOuter) -> Unit
+{
+    let local = input
+    local.leaf.value = missing_rhs
+    return
+}
+
+func immutableIntermediate(input: FixedOuter) -> Unit
+{
+    var local = input
+    local.leaf.value = missing_rhs
+    return
+}
+
+func valueBase(input: MutableOuter) -> Unit
+{
+    input.leaf.value = missing_rhs
+    return
+}
+
+func unknownField(input: MutableOuter) -> Unit
+{
+    var local = input
+    local.missing = missing_rhs
+    return
+}
+
+// CHECK-NOT: unknown name `missing_rhs`
+// CHECK: error: cannot assign through immutable local `local`
+// CHECK-NOT: unknown name `missing_rhs`
+// CHECK: this `let` local is the first read-only component of the destination
+// CHECK-NOT: unknown name `missing_rhs`
+// CHECK: error: cannot assign through immutable field `leaf`
+// CHECK-NOT: unknown name `missing_rhs`
+// CHECK: this `let` field is the first read-only component of the destination
+// CHECK-NOT: unknown name `missing_rhs`
+// CHECK: field declared read-only here
+// CHECK-NOT: unknown name `missing_rhs`
+// CHECK: error: assignment destination must be a writable place
+// CHECK-NOT: unknown name `missing_rhs`
+// CHECK: this stored-field chain starts from a value rather than a place
+// CHECK-NOT: unknown name `missing_rhs`
+// CHECK: error: `MutableOuter` has no visible stored field `missing`
+// CHECK-NOT: unknown name `missing_rhs`
+// CHECK: no visible field with this name belongs to the nominal base type
+// CHECK-NOT: unknown name `missing_rhs`

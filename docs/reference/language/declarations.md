@@ -1174,8 +1174,8 @@ With the mutable form, `my_collection[i] = new_value` and `modify(inout my_colle
 
 These examples describe the intended behavior once borrowed subscript results
 can form places. The exact writable-place formation and assignment rules for
-subscripts are deferred; the initial assignment contract covers only mutable
-local identifiers.
+subscripts are deferred; the initial assignment contract covers only writable
+local places and stored-field projection chains rooted at such locals.
 
 By-reference getters are limited to returning borrows of storage that outlives the call frame---they cannot return references to temporaries or locally computed values.
 The lifetime of the returned borrow is tied to the lifetime of the `this` argument at the call site: as long as the borrow of the element is live, the borrow of the collection is extended to cover it.
@@ -1319,8 +1319,8 @@ With this declaration, `user.name = "Alice"` compiles and modifies `stored_name`
 
 This is intended behavior once borrowed property results can form places. The
 exact writable-place formation and assignment rules for properties are
-deferred; the initial assignment contract covers only mutable local
-identifiers.
+deferred; the initial assignment contract covers only writable local places
+and stored-field projection chains rooted at such locals.
 
 **Read-only accessor coroutine.**
 A `property accessor func` may yield an immutable borrow, performing setup or conversion before yielding:

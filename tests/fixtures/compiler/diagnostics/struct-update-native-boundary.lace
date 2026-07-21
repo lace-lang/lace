@@ -1,0 +1,17 @@
+// RUN: not %{lace} compile %s --emit llvm-ir 2>&1 | %{filecheck} %s
+
+struct Counter
+{
+    var value: Int32
+}
+
+func replace(input: Counter, replacement: Int32) -> Counter
+{
+    var current = input
+    current.value = replacement
+    return current
+}
+
+// CHECK: error: type specialization does not support stored-field update yet
+// CHECK: this stored-field write is currently preserved only through Generic LIR
+// CHECK-NOT: panicked

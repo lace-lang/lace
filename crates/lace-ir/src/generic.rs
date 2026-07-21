@@ -20,8 +20,9 @@
 //! Nominal structs follow the opposite identity rule: their arena identity, not
 //! their field shape, determines type equality. Complete ordered definitions
 //! retain logical field types and mutability. Generic LIR represents nominal
-//! construction and field projection explicitly while leaving specialization
-//! and physical layout to later phases.
+//! construction, field projection, and functional field update explicitly.
+//! Updates produce rebuilt aggregate SSA values rather than implying mutable
+//! storage; specialization and physical layout remain later-phase decisions.
 //!
 //! Program assembly is crate-private. Consumers receive immutable handles and
 //! resolve them through [`GenericLIRProgram`], which makes ownership checks a
@@ -2343,6 +2344,20 @@ pub enum GenericLIRInstructionKind {
         base: GenericLIRValueID,
         /// The owner-qualified nominal field selected from `base`.
         field: GenericLIRFieldID,
+    },
+    /// Produces a new aggregate value with one logical stored field replaced.
+    ///
+    /// This operation is functional: `base` remains unchanged, and the result
+    /// has the exact nominal type owned by `field`. Source assignment lowers to
+    /// one or more updates only after checking a writable place; the operation
+    /// itself never implies address-backed storage or in-place mutation.
+    UpdateField {
+        /// The old aggregate whose unchanged fields are preserved in the result.
+        base: GenericLIRValueID,
+        /// The exact mutable nominal field replaced in the result.
+        field: GenericLIRFieldID,
+        /// The new logical value stored for `field`.
+        value: GenericLIRValueID,
     },
     Call {
         callable: GenericLIRCallableReference,
