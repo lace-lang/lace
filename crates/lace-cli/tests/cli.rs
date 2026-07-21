@@ -10,6 +10,8 @@ use assert_cmd::Command;
 use predicates::prelude::*;
 use serde_json::{json, Value};
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Output;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -54,6 +56,7 @@ fn compile_help_lists_initial_options() {
             predicate::str::contains("Compile one or more Lace source files")
                 .and(predicate::str::contains("--emit <KIND>"))
                 .and(predicate::str::contains("--output <PATH>"))
+                .and(predicate::str::contains("--native-input <KIND=VALUE>"))
                 .and(predicate::str::contains("--diagnostic-format <FORMAT>")),
         );
 }
@@ -106,6 +109,57 @@ fn invalid_diagnostic_format_is_rejected() {
                 .and(predicate::str::contains("json"))
                 .and(predicate::str::contains("\"schema_version\"").not()),
         );
+}
+
+#[test]
+fn native_inputs_require_executable_emission_at_the_cli_boundary() {
+    let output = lace()
+        .args([
+            "compile",
+            "source-need-not-exist.lace",
+            "--emit",
+            "hir",
+            "--native-input",
+            "dynamic-library=runtime",
+            "--diagnostic-format",
+            "json",
+        ])
+        .output()
+        .expect("run Lace CLI");
+
+    assert_diagnostics_only_failure(&output);
+    let failure = parse_json_failure(&output);
+    assert_json_failure_identity(&failure, "invocation", "invocation");
+    assert_eq!(
+        failure["message"],
+        "native inputs require emit kind `executable`, but emit kind `hir` was requested"
+    );
+    assert_eq!(failure["diagnostics"], json!([]));
+}
+
+#[test]
+fn incomplete_native_input_preserves_the_following_diagnostic_option() {
+    let output = lace()
+        .args([
+            "compile",
+            "source-need-not-exist.lace",
+            "--emit",
+            "executable",
+            "-o",
+            "program",
+            "--native-input",
+            "object-file",
+            "--diagnostic-format",
+            "json",
+        ])
+        .output()
+        .expect("run Lace CLI");
+
+    assert_diagnostics_only_failure(&output);
+    let failure = parse_json_failure(&output);
+    assert_json_failure_identity(&failure, "invocation", "invocation");
+    assert_eq!(failure["message"], "native input must use `KIND=VALUE`");
+    assert_eq!(failure["diagnostics"], json!([]));
 }
 
 #[test]
@@ -842,6 +896,90 @@ fn compile_executable_writes_runnable_binary() {
 
     assert!(status.success());
     assert_eq!(status.code(), Some(0));
+}
+
+#[cfg(unix)]
+#[test]
+fn compile_executable_preserves_cli_native_input_order_and_path_base() {
+    let sandbox = tempfile::tempdir().expect("native-input CLI sandbox");
+    let source_path = sandbox.path().join("main.lace");
+    let driver_path = sandbox.path().join("fake-cc");
+    let mut argument_log = driver_path.as_os_str().to_os_string();
+    argument_log.push(".arguments");
+    let argument_log = PathBuf::from(argument_log);
+    fs::write(&source_path, "func main() -> Int32\n{\n    return 0\n}\n")
+        .expect("write Lace input");
+    fs::write(
+        &driver_path,
+        r#"#!/bin/sh
+set -eu
+argument_log="${0}.arguments"
+: > "$argument_log"
+for argument do
+  printf '%s\n' "$argument" >> "$argument_log"
+done
+"#,
+    )
+    .expect("write fake compiler driver");
+    let mut permissions = fs::metadata(&driver_path)
+        .expect("fake driver metadata")
+        .permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&driver_path, permissions).expect("make fake driver executable");
+
+    lace()
+        .current_dir(sandbox.path())
+        .env("LACE_LINKER", &driver_path)
+        .args([
+            "compile",
+            "main.lace",
+            "--emit",
+            "executable",
+            "-o",
+            "program",
+            "--native-input",
+            "object-file=-first.o",
+            "--native-input",
+            "static-library-file=-support.a",
+            "--native-input",
+            "dynamic-library=-runtime",
+            "--native-input",
+            "library-search-path=-libs",
+            "--native-input",
+            "object-file=tail.o",
+        ])
+        .assert()
+        .success()
+        .stdout("")
+        .stderr("");
+
+    let arguments = fs::read_to_string(argument_log).expect("read fake-driver arguments");
+    let arguments = arguments.lines().collect::<Vec<_>>();
+    assert_eq!(arguments.len(), 10);
+    let generated_object = PathBuf::from(arguments[0]);
+    assert!(generated_object.is_absolute());
+    assert_eq!(
+        generated_object.file_name().and_then(|name| name.to_str()),
+        Some("input.o")
+    );
+    let remaining_arguments = arguments[1..]
+        .iter()
+        .map(|argument| (*argument).to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        remaining_arguments,
+        [
+            sandbox.path().join("-first.o").display().to_string(),
+            sandbox.path().join("-support.a").display().to_string(),
+            "-l".to_owned(),
+            "-runtime".to_owned(),
+            "-L".to_owned(),
+            sandbox.path().join("-libs").display().to_string(),
+            sandbox.path().join("tail.o").display().to_string(),
+            "-o".to_owned(),
+            "program".to_owned(),
+        ]
+    );
 }
 
 #[test]

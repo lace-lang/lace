@@ -188,14 +188,6 @@ impl LinkExecutableRequest {
         self
     }
 
-    /// Adds one object path relative to `.` for the existing driver integration.
-    ///
-    /// New callers that have a meaningful source/build directory should use
-    /// [`Self::with_native_input`] and supply that explicit resolution base.
-    pub fn with_object_path(self, object_path: impl Into<PathBuf>) -> Self {
-        self.with_native_input(NativeLinkInput::object_file(object_path, "."))
-    }
-
     /// Returns the compiler-driver executable path.
     pub fn linker_path(&self) -> &Path {
         &self.linker_path

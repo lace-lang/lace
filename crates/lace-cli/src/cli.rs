@@ -6,7 +6,7 @@
 //! the selected diagnostic renderer. That separation keeps command policy here
 //! without flattening compiler diagnostics into presentation strings.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
@@ -98,6 +98,14 @@ struct CompileCommand {
     /// Diagnostic output format.
     #[arg(long, value_enum, default_value = "human", value_name = "FORMAT")]
     diagnostic_format: DiagnosticFormat,
+
+    /// Add one ordered native input to an executable artifact.
+    ///
+    /// KIND is `object-file`, `static-library-file`, `dynamic-library`, or
+    /// `library-search-path`. Repetition order is link order. Path-bearing
+    /// values are resolved relative to the invocation directory.
+    #[arg(long, action = clap::ArgAction::Append, value_name = "KIND=VALUE")]
+    native_input: Vec<OsString>,
 }
 
 impl CompileCommand {
@@ -107,6 +115,7 @@ impl CompileCommand {
             emit,
             output,
             diagnostic_format,
+            native_input,
         } = self;
         if emit == EmitKind::Object && output.is_none() {
             report_unlocated_failure(
@@ -118,6 +127,42 @@ impl CompileCommand {
             return ExitCode::FAILURE;
         }
 
+        let native_input_resolution_base = if native_input.is_empty() {
+            None
+        } else {
+            match std::env::current_dir() {
+                Ok(path) => Some(path),
+                Err(error) => {
+                    report_unlocated_failure(
+                        diagnostic_format,
+                        CompileFailureClass::Environment,
+                        CompileFailureDomain::Invocation,
+                        format!(
+                            "failed to capture the invocation directory for native inputs: {error}"
+                        ),
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+        };
+        let native_inputs = match parse_native_input_arguments(
+            &native_input,
+            native_input_resolution_base
+                .as_deref()
+                .unwrap_or(Path::new(".")),
+        ) {
+            Ok(inputs) => inputs,
+            Err(message) => {
+                report_unlocated_failure(
+                    diagnostic_format,
+                    CompileFailureClass::Invocation,
+                    CompileFailureDomain::Invocation,
+                    &message,
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+
         let driver_options = match emit {
             EmitKind::Executable => match output.as_ref() {
                 Some(output_path) => lace_driver::CompileOptions::new(emit.into())
@@ -128,6 +173,10 @@ impl CompileCommand {
                 lace_driver::CompileOptions::new(emit.into())
             }
         };
+        let driver_options = native_inputs.into_iter().fold(
+            driver_options,
+            lace_driver::CompileOptions::with_artifact_native_input,
+        );
 
         match lace_driver::compile_source_files_with_options(inputs, driver_options) {
             Ok(result) => {
@@ -174,6 +223,75 @@ impl CompileCommand {
             }
         }
     }
+}
+
+/// Translates repeated `--native-input KIND=VALUE` arguments without regrouping them.
+///
+/// The ASCII tag is interpreted as CLI vocabulary while the payload remains an
+/// exact [`OsString`]. Keeping this translation separate makes kind validation
+/// and the single path-resolution base testable without mutating the process
+/// working directory.
+fn parse_native_input_arguments(
+    arguments: &[OsString],
+    resolution_base: &Path,
+) -> Result<Vec<lace_driver::NativeLinkInput>, String> {
+    arguments
+        .iter()
+        .map(|argument| {
+            let (kind, value) = split_native_input_argument(argument)?;
+            if value.is_empty() {
+                return Err(format!("native input `{kind}` requires a non-empty VALUE"));
+            }
+
+            match kind {
+                "object-file" => Ok(lace_driver::NativeLinkInput::object_file(
+                    PathBuf::from(&value),
+                    resolution_base,
+                )),
+                "static-library-file" => Ok(lace_driver::NativeLinkInput::static_library_file(
+                    PathBuf::from(&value),
+                    resolution_base,
+                )),
+                "dynamic-library" => Ok(lace_driver::NativeLinkInput::dynamic_library_name(value)),
+                "library-search-path" => Ok(lace_driver::NativeLinkInput::library_search_path(
+                    PathBuf::from(&value),
+                    resolution_base,
+                )),
+                _ => Err(format!(
+                    "unknown native input kind `{kind}`; expected `object-file`, \
+                     `static-library-file`, `dynamic-library`, or `library-search-path`"
+                )),
+            }
+        })
+        .collect()
+}
+
+/// Splits one tagged native input while preserving the raw operating-system payload.
+fn split_native_input_argument(argument: &OsStr) -> Result<(&str, OsString), String> {
+    let encoded = argument.as_encoded_bytes();
+    let Some(separator) = encoded.iter().position(|byte| *byte == b'=') else {
+        return Err("native input must use `KIND=VALUE`".to_owned());
+    };
+    let kind = std::str::from_utf8(&encoded[..separator]).map_err(|_| {
+        "native input KIND must be valid ASCII before `=`: expected `object-file`, \
+         `static-library-file`, `dynamic-library`, or `library-search-path`"
+            .to_owned()
+    })?;
+    if !kind.is_ascii() {
+        return Err(
+            "native input KIND must be valid ASCII before `=`: expected `object-file`, \
+             `static-library-file`, `dynamic-library`, or `library-search-path`"
+                .to_owned(),
+        );
+    }
+    let value_bytes = &encoded[separator + 1..];
+    // SAFETY: both slices come from this exact `OsStr` on this target, and an
+    // ASCII `=` byte is a valid boundary in Rust's self-synchronizing platform
+    // encoding. Reconstructing only the suffix therefore preserves the payload
+    // without mixing encodings or cutting through an encoded code point.
+    let value = unsafe { OsStr::from_encoded_bytes_unchecked(value_bytes) }.to_os_string();
+
+    Ok((kind, value))
 }
 
 fn write_text_output(output_path: Option<&Path>, text: &str) -> io::Result<()> {
@@ -254,6 +372,7 @@ mod tests {
         assert_eq!(command.emit, EmitKind::HIR);
         assert_eq!(command.output, None);
         assert_eq!(command.diagnostic_format, DiagnosticFormat::Human);
+        assert!(command.native_input.is_empty());
     }
 
     #[test]
@@ -276,6 +395,126 @@ mod tests {
         assert_eq!(command.emit, EmitKind::LLVMIR);
         assert_eq!(command.output, Some(PathBuf::from("hello.ll")));
         assert_eq!(command.diagnostic_format, DiagnosticFormat::JSON);
+    }
+
+    #[test]
+    fn compile_preserves_repeated_native_input_order_and_one_path_base() {
+        let command = LaceCommand::try_parse_from([
+            "lace",
+            "compile",
+            "input.lace",
+            "--emit",
+            "executable",
+            "-o",
+            "program",
+            "--native-input",
+            "object-file=first.o",
+            "--native-input",
+            "dynamic-library=runtime",
+            "--native-input",
+            "library-search-path=-sdk",
+            "--native-input",
+            "static-library-file=last.a",
+        ])
+        .expect("ordered native input pairs should parse");
+        let LaceSubcommand::Compile(command) = command.command;
+
+        assert_eq!(
+            command.native_input,
+            [
+                "object-file=first.o",
+                "dynamic-library=runtime",
+                "library-search-path=-sdk",
+                "static-library-file=last.a",
+            ]
+            .map(OsString::from)
+        );
+        assert_eq!(
+            parse_native_input_arguments(&command.native_input, Path::new("/invocation"))
+                .expect("known input kinds should translate"),
+            [
+                lace_driver::NativeLinkInput::object_file("first.o", "/invocation"),
+                lace_driver::NativeLinkInput::dynamic_library_name("runtime"),
+                lace_driver::NativeLinkInput::library_search_path("-sdk", "/invocation"),
+                lace_driver::NativeLinkInput::static_library_file("last.a", "/invocation"),
+            ]
+        );
+    }
+
+    #[test]
+    fn native_input_translation_rejects_unknown_empty_and_incomplete_pairs() {
+        let unknown = parse_native_input_arguments(
+            &[OsString::from("framework=AppKit")],
+            Path::new("/invocation"),
+        )
+        .expect_err("unmodeled target-specific kinds should remain outside this option");
+        assert_eq!(
+            unknown,
+            "unknown native input kind `framework`; expected `object-file`, \
+             `static-library-file`, `dynamic-library`, or `library-search-path`"
+        );
+
+        let empty = parse_native_input_arguments(
+            &[OsString::from("object-file=")],
+            Path::new("/invocation"),
+        )
+        .expect_err("an empty path should not become the resolution base itself");
+        assert_eq!(
+            empty,
+            "native input `object-file` requires a non-empty VALUE"
+        );
+
+        let incomplete = parse_native_input_arguments(
+            &[OsString::from("object-file")],
+            Path::new("/invocation"),
+        )
+        .expect_err("a kind without its delimiter and value should not translate");
+        assert_eq!(incomplete, "native input must use `KIND=VALUE`");
+    }
+
+    #[test]
+    fn incomplete_native_input_does_not_consume_the_following_option() {
+        let command = LaceCommand::try_parse_from([
+            "lace",
+            "compile",
+            "input.lace",
+            "--emit",
+            "executable",
+            "-o",
+            "program",
+            "--native-input",
+            "object-file",
+            "--diagnostic-format",
+            "json",
+        ])
+        .expect("the following option should remain an independent option");
+        let LaceSubcommand::Compile(command) = command.command;
+
+        assert_eq!(command.native_input, [OsString::from("object-file")]);
+        assert_eq!(command.diagnostic_format, DiagnosticFormat::JSON);
+        assert_eq!(
+            parse_native_input_arguments(&command.native_input, Path::new("/invocation"))
+                .expect_err("the incomplete value should fail during typed translation"),
+            "native input must use `KIND=VALUE`"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_input_translation_preserves_non_utf8_payload_bytes() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let mut encoded = b"object-file=raw-".to_vec();
+        encoded.extend([0xff, b'.', b'o']);
+        let input = OsString::from_vec(encoded);
+        let native_inputs = parse_native_input_arguments(&[input], Path::new("/invocation"))
+            .expect("a raw OS path payload should not require Unicode");
+        let [lace_driver::NativeLinkInput::ObjectFile(path)] = native_inputs.as_slice() else {
+            panic!("the tagged value should remain an object-file input");
+        };
+
+        assert_eq!(path.spelling().as_os_str().as_bytes(), b"raw-\xff.o");
+        assert_eq!(path.resolution_base(), Path::new("/invocation"));
     }
 
     #[test]

@@ -35,6 +35,9 @@ use lace_syntax::{
     StructBodyElementSyntax,
 };
 
+/// Typed native input values accepted by the compiler build request.
+pub use lace_link::{NativeInputPath, NativeLinkInput};
+
 /// Compiler output stage requested by `lace compile`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[allow(
@@ -246,6 +249,7 @@ impl EmbeddedPrelude {
 pub struct CompileOptions {
     emit: EmitKind,
     output_path: Option<PathBuf>,
+    artifact_native_inputs: Vec<NativeLinkInput>,
 }
 
 impl CompileOptions {
@@ -254,6 +258,7 @@ impl CompileOptions {
         Self {
             emit,
             output_path: None,
+            artifact_native_inputs: Vec::new(),
         }
     }
 
@@ -267,6 +272,18 @@ impl CompileOptions {
         self
     }
 
+    /// Appends one artifact-provided native input in link order.
+    ///
+    /// The generated Lace object precedes this sequence. A nonempty sequence is
+    /// valid only with [`EmitKind::Executable`]; every other emit kind produces
+    /// [`CompileError::NativeInputsRequireExecutable`] during request validation.
+    /// Profile-owned inputs belong to separate environment layers and are not
+    /// accepted through this client-facing method.
+    pub fn with_artifact_native_input(mut self, native_input: NativeLinkInput) -> Self {
+        self.artifact_native_inputs.push(native_input);
+        self
+    }
+
     /// Returns the requested compiler output stage.
     pub fn emit(&self) -> EmitKind {
         self.emit
@@ -275,6 +292,11 @@ impl CompileOptions {
     /// Returns the requested output path, if one was supplied.
     pub fn output_path(&self) -> Option<&Path> {
         self.output_path.as_deref()
+    }
+
+    /// Returns artifact-provided native inputs in exact link order.
+    pub fn artifact_native_inputs(&self) -> &[NativeLinkInput] {
+        &self.artifact_native_inputs
     }
 }
 
@@ -788,7 +810,9 @@ impl CompileFailure {
         use CompileError::*;
 
         match self.error.as_ref() {
-            NoInputs | MissingOutput { .. } => CompileFailureClass::Invocation,
+            NoInputs | MissingOutput { .. } | NativeInputsRequireExecutable { .. } => {
+                CompileFailureClass::Invocation
+            }
             UnsupportedMultipleInputs { .. } => CompileFailureClass::Unsupported,
             MissingExecutableEntryPoint => CompileFailureClass::Source,
             LoadSource { source } => match source {
@@ -833,6 +857,7 @@ impl CompileFailure {
         match self.error.as_ref() {
             CompileError::NoInputs
             | CompileError::MissingOutput { .. }
+            | CompileError::NativeInputsRequireExecutable { .. }
             | CompileError::UnsupportedMultipleInputs { .. } => CompileFailureDomain::Invocation,
             CompileError::LoadSource {
                 source: LoadSourceError::ParseMarkdown { .. },
@@ -871,6 +896,7 @@ impl CompileFailure {
             CompileError::LexSource { .. } => &self.materialized_diagnostics,
             CompileError::NoInputs
             | CompileError::MissingOutput { .. }
+            | CompileError::NativeInputsRequireExecutable { .. }
             | CompileError::UnsupportedMultipleInputs { .. }
             | CompileError::MissingExecutableEntryPoint
             | CompileError::LoadSource { .. }
@@ -927,6 +953,8 @@ pub enum CompileError {
     NoInputs,
     /// The requested emit stage requires an output path owned by the driver.
     MissingOutput { emit: EmitKind },
+    /// Native linker inputs were supplied for an output that is not linked.
+    NativeInputsRequireExecutable { emit: EmitKind },
     /// The requested emit stage only supports one source-file input for now.
     UnsupportedMultipleInputs { emit: EmitKind, input_count: usize },
     /// Executable linking requires a supported entry point function.
@@ -985,6 +1013,13 @@ impl fmt::Display for CompileError {
                 write!(
                     formatter,
                     "emit kind `{}` requires an output path",
+                    emit.name()
+                )
+            }
+            CompileError::NativeInputsRequireExecutable { emit } => {
+                write!(
+                    formatter,
+                    "native inputs require emit kind `executable`, but emit kind `{}` was requested",
                     emit.name()
                 )
             }
@@ -1092,6 +1127,7 @@ impl Error for CompileError {
             CompileError::LinkExecutable { source } => Some(source),
             CompileError::NoInputs
             | CompileError::MissingOutput { .. }
+            | CompileError::NativeInputsRequireExecutable { .. }
             | CompileError::UnsupportedMultipleInputs { .. }
             | CompileError::MissingExecutableEntryPoint => None,
         }
@@ -1116,6 +1152,7 @@ impl CompileError {
             }),
             CompileError::NoInputs
             | CompileError::MissingOutput { .. }
+            | CompileError::NativeInputsRequireExecutable { .. }
             | CompileError::UnsupportedMultipleInputs { .. }
             | CompileError::MissingExecutableEntryPoint
             | CompileError::LoadSource { .. }
@@ -1290,7 +1327,12 @@ fn compile_validated_source_files(
         emit,
         monomorphic_programs.as_deref(),
     )?;
-    let executable_path = link_executable(emit, object.as_deref(), options.output_path())?;
+    let executable_path = link_executable(
+        emit,
+        object.as_deref(),
+        options.output_path(),
+        options.artifact_native_inputs(),
+    )?;
     let object = if emit == EmitKind::Object {
         object
     } else {
@@ -1359,6 +1401,10 @@ fn prepare_embedded_prelude(
 
 fn validate_emit_request(input_count: usize, options: &CompileOptions) -> Result<(), CompileError> {
     let emit = options.emit();
+
+    if emit != EmitKind::Executable && !options.artifact_native_inputs().is_empty() {
+        return Err(CompileError::NativeInputsRequireExecutable { emit });
+    }
 
     match emit {
         EmitKind::HIR | EmitKind::LIR => Ok(()),
@@ -2218,6 +2264,7 @@ fn link_executable(
     emit: EmitKind,
     object: Option<&[u8]>,
     output_path: Option<&Path>,
+    artifact_native_inputs: &[NativeLinkInput],
 ) -> Result<Option<PathBuf>, CompileError> {
     if emit != EmitKind::Executable {
         return Ok(None);
@@ -2227,19 +2274,57 @@ fn link_executable(
     let output_path = output_path.expect("executable emit should require an output path");
     let temporary_directory = tempfile::tempdir()
         .map_err(|source| CompileError::CreateTemporaryObjectDirectory { source })?;
-    let object_path = temporary_directory.path().join("input.o");
+    let generated_object_path = NativeInputPath::new("input.o", temporary_directory.path());
+    let object_path = generated_object_path.resolved_path();
 
     fs::write(&object_path, object).map_err(|source| CompileError::WriteTemporaryObject {
         path: object_path.clone(),
         source,
     })?;
 
-    let request = lace_link::LinkExecutableRequest::new(output_path).with_object_path(&object_path);
+    // The current hosted-native-test profile contributes no explicit typed
+    // inputs; the compiler driver still owns its implicit startup and default
+    // library policy. Retaining both empty profile layers distinguishes that
+    // policy from artifact inputs and makes prefix/artifact/suffix order exact.
+    let native_input_layers = NativeLinkInputLayers {
+        profile_prefix: Vec::new(),
+        artifact: std::iter::once(NativeLinkInput::ObjectFile(generated_object_path))
+            .chain(artifact_native_inputs.iter().cloned())
+            .collect(),
+        profile_suffix: Vec::new(),
+    };
+    let request = native_input_layers.into_ordered_inputs().fold(
+        lace_link::LinkExecutableRequest::new(output_path),
+        lace_link::LinkExecutableRequest::with_native_input,
+    );
 
     lace_link::link_executable(&request)
         .map_err(|source| CompileError::LinkExecutable { source })?;
 
     Ok(Some(output_path.to_path_buf()))
+}
+
+/// Native inputs retained in their environment and artifact composition layers.
+///
+/// Profiles may need prefix inputs such as startup objects and suffix inputs
+/// such as runtime libraries. Artifact inputs remain a distinct middle layer;
+/// its generated Lace object is followed by the client-supplied native inputs.
+/// Keeping this composition seam in the driver prevents either concern from
+/// being represented as unordered per-kind collections.
+struct NativeLinkInputLayers {
+    profile_prefix: Vec<NativeLinkInput>,
+    artifact: Vec<NativeLinkInput>,
+    profile_suffix: Vec<NativeLinkInput>,
+}
+
+impl NativeLinkInputLayers {
+    /// Consumes the retained layers in prefix, artifact, then suffix order.
+    fn into_ordered_inputs(self) -> impl Iterator<Item = NativeLinkInput> {
+        self.profile_prefix
+            .into_iter()
+            .chain(self.artifact)
+            .chain(self.profile_suffix)
+    }
 }
 
 fn semantic_compile_error(
@@ -3244,6 +3329,37 @@ mod tests {
                 emit: EmitKind::Executable
             }
         ));
+    }
+
+    #[test]
+    fn native_link_layers_preserve_prefix_artifact_and_suffix_order() {
+        let profile_prefix = vec![NativeLinkInput::object_file("crt-start.o", "/profile")];
+        let artifact = vec![
+            NativeLinkInput::object_file("input.o", "/temporary"),
+            NativeLinkInput::static_library_file("support.a", "/artifact"),
+            NativeLinkInput::dynamic_library_name("artifact-runtime"),
+        ];
+        let profile_suffix = vec![
+            NativeLinkInput::library_search_path("lib", "/profile"),
+            NativeLinkInput::dynamic_library_name("profile-runtime"),
+        ];
+        let expected = [
+            profile_prefix.as_slice(),
+            artifact.as_slice(),
+            profile_suffix.as_slice(),
+        ]
+        .concat();
+
+        assert_eq!(
+            NativeLinkInputLayers {
+                profile_prefix,
+                artifact,
+                profile_suffix,
+            }
+            .into_ordered_inputs()
+            .collect::<Vec<_>>(),
+            expected
+        );
     }
 
     #[test]
