@@ -21,6 +21,12 @@
 //! producing LLVM SSA values. That value-level convention does not decide how
 //! future addressable Unit storage or pointers to Unit are represented.
 //!
+//! Nominal struct values are currently stopped by the crate-level LIR readiness
+//! preflight. Consequently every `Struct` type or aggregate instruction below
+//! is an unreachable internal state, not an alternate user-facing error path.
+//! Keeping those cases explicit makes this lowerer's admitted vocabulary
+//! auditable until aggregate representation is implemented.
+//!
 //! Bool carries one bit of runtime information and maps to LLVM `i1` throughout
 //! this generated module. That backend representation is not a promise about a
 //! stable Lace ABI, C `_Bool`, argument extension attributes, or storage layout.
@@ -403,6 +409,9 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             MonomorphicLIRType::Unit => None,
             MonomorphicLIRType::Bool => Some(self.context.bool_type().into()),
             MonomorphicLIRType::Int32 => Some(self.context.i32_type().into()),
+            MonomorphicLIRType::Struct(_) => {
+                unreachable!("LLVM LIR readiness rejects nominal struct types before lowering")
+            }
         }
     }
 
@@ -438,6 +447,9 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                         .expect("every materialized parameter was predeclared");
                     llvm_parameter.set_name(parameter.name());
                     LoweredRuntimeValue::Materialized(llvm_parameter)
+                }
+                MonomorphicLIRType::Struct(_) => {
+                    unreachable!("LLVM LIR readiness rejects struct parameters before lowering")
                 }
             };
             assert!(
@@ -512,6 +524,11 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                         .as_basic_value_enum(),
                 )
             }
+            MonomorphicLIRInstructionKind::ConstructStruct { .. }
+            | MonomorphicLIRInstructionKind::ProjectField { .. }
+            | MonomorphicLIRInstructionKind::UpdateField { .. } => {
+                unreachable!("LLVM LIR readiness rejects aggregate operations before lowering")
+            }
             MonomorphicLIRInstructionKind::Call {
                 callable,
                 arguments,
@@ -566,6 +583,9 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             MonomorphicLIRType::Bool | MonomorphicLIRType::Int32 => {
                 format!("lace.value.{}", instruction.result().index())
             }
+            MonomorphicLIRType::Struct(_) => {
+                unreachable!("LLVM LIR readiness rejects struct call results before lowering")
+            }
         };
         let call = expect_llvm_builder_result(
             "direct call",
@@ -585,6 +605,9 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     call.try_as_basic_value()
                         .expect_basic("a materialized LIR call returns an LLVM value"),
                 )
+            }
+            MonomorphicLIRType::Struct(_) => {
+                unreachable!("LLVM LIR readiness rejects struct call results before lowering")
             }
         }
     }
@@ -770,6 +793,11 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                             .get(&parameter.value())
                             .expect("every materialized block parameter owns an LLVM phi");
                         phi.add_incoming(&[(&incoming, edge.predecessor)]);
+                    }
+                    (MonomorphicLIRType::Struct(_), _, _) => {
+                        unreachable!(
+                            "LLVM LIR readiness rejects struct block parameters before lowering"
+                        )
                     }
                     _ => panic!(
                         "sealed edge typing and LLVM Unit erasure must classify both sides alike"

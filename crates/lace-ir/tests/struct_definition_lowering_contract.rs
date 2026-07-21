@@ -129,12 +129,19 @@ fn ready_definitions_preserve_forward_nominal_fields_and_logical_order() {
         )
     );
 
-    let native_error = lace_ir::monomorphize_lir(&lir).expect_err(
-        "nominal runtime values remain owned by the aggregate-materialization boundary",
+    let monomorphic = lace_ir::monomorphize_lir(&lir)
+        .expect("the reachable Point signature should carry its nominal definition");
+    let [definition] = monomorphic.struct_definitions() else {
+        panic!("only Point is reachable from a native function root")
+    };
+    assert_eq!(definition.display_name(), "Point");
+    assert_eq!(
+        monomorphic.functions()[0].parameters()[0].type_(),
+        lace_ir::MonomorphicLIRType::Struct(definition.id())
     );
     assert_eq!(
-        native_error.diagnostics()[0].message(),
-        "monomorphic LIR currently supports only Bool, Int32, and Unit runtime values"
+        monomorphic.functions()[0].return_type(),
+        lace_ir::MonomorphicLIRType::Struct(definition.id())
     );
 }
 

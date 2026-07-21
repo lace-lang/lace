@@ -21,18 +21,71 @@ use super::{
     MonomorphicLIRBlock, MonomorphicLIRBlockID, MonomorphicLIRBranchDestination,
     MonomorphicLIRCallable, MonomorphicLIRFunction, MonomorphicLIRFunctionID,
     MonomorphicLIRInstruction, MonomorphicLIRInstructionKind, MonomorphicLIRProgram,
-    MonomorphicLIRTerminatorKind, MonomorphicLIRType, MonomorphicLIRValueID,
+    MonomorphicLIRStructID, MonomorphicLIRTerminatorKind, MonomorphicLIRType,
+    MonomorphicLIRValueID,
 };
 
 impl MonomorphicLIRProgram {
     /// Proves every invariant promised to native backend clients.
     pub(super) fn assert_structural_invariants(&self) {
+        // The complete nominal arena must be authoritative before a field or
+        // function type resolves through it. Validation therefore inventories
+        // definitions by their program-owned positions first, then checks the
+        // complete transitive field graph independently of declaration order.
+        for (index, definition) in self.struct_definitions.iter().enumerate() {
+            assert_eq!(
+                definition.id,
+                MonomorphicLIRStructID::new(self.id, index),
+                "a sealed struct occupies its program-owned arena position"
+            );
+        }
+        for definition in &self.struct_definitions {
+            assert!(
+                !definition.display_name.is_empty(),
+                "a sealed struct has nonempty diagnostic spelling"
+            );
+            assert_eq!(
+                self.struct_definition_for_constructor(definition.constructor())
+                    .map(|resolved| resolved.id),
+                Some(definition.id),
+                "a sealed constructor resolves one-to-one to its nominal definition"
+            );
+            assert_eq!(
+                definition.fields.len(),
+                definition.indexed_field_count,
+                "a sealed nominal definition retains every indexed stored field"
+            );
+            let mut names = HashSet::new();
+            for (ordinal, field) in definition.fields.iter().enumerate() {
+                assert_eq!(
+                    field.id.structure(),
+                    definition.id,
+                    "a sealed stored field belongs to its enclosing nominal definition"
+                );
+                assert_eq!(
+                    field.id.ordinal(),
+                    ordinal,
+                    "a sealed stored field identity preserves declaration order"
+                );
+                assert!(
+                    names.insert(field.name.as_str()),
+                    "a sealed nominal definition has unique field names"
+                );
+                self.assert_type_belongs(field.type_);
+            }
+        }
+        self.assert_acyclic_nominal_containment();
+
         for (index, function) in self.functions.iter().enumerate() {
             assert_eq!(
                 function.id,
                 MonomorphicLIRFunctionID::new(self.id, index),
                 "a sealed function occupies its program-owned arena position"
             );
+            for parameter in &function.parameters {
+                self.assert_type_belongs(parameter.type_);
+            }
+            self.assert_type_belongs(function.return_type);
             FunctionValidator::new(self, function).validate();
         }
 
@@ -41,6 +94,58 @@ impl MonomorphicLIRProgram {
                 .expect("a monomorphic root belongs to its sealed program");
         }
     }
+
+    /// Proves that any nominal type resolves in this exact sealed program.
+    fn assert_type_belongs(&self, type_: MonomorphicLIRType) {
+        if let MonomorphicLIRType::Struct(structure) = type_ {
+            self.struct_definition(structure)
+                .expect("a sealed nominal type belongs to its monomorphic program");
+        }
+    }
+
+    /// Recomputes the by-value containment proof at the publication boundary.
+    ///
+    /// Generic LIR already rejects recursive layouts, but a private draft is
+    /// not backend evidence. Repeating the graph proof here ensures sealed
+    /// definitions always admit a finite physical layout once a backend
+    /// chooses concrete field representations.
+    fn assert_acyclic_nominal_containment(&self) {
+        let mut states = vec![NominalTraversalState::Unvisited; self.struct_definitions.len()];
+        for definition in &self.struct_definitions {
+            visit_nominal_definition(self, definition.id, &mut states);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum NominalTraversalState {
+    Unvisited,
+    Visiting,
+    Visited,
+}
+
+fn visit_nominal_definition(
+    program: &MonomorphicLIRProgram,
+    structure: MonomorphicLIRStructID,
+    states: &mut [NominalTraversalState],
+) {
+    let definition = program
+        .struct_definition(structure)
+        .expect("nominal containment visits only program-owned definitions");
+    match states[structure.index()] {
+        NominalTraversalState::Visited => return,
+        NominalTraversalState::Visiting => {
+            panic!("sealed nominal by-value containment is acyclic")
+        }
+        NominalTraversalState::Unvisited => {}
+    }
+    states[structure.index()] = NominalTraversalState::Visiting;
+    for field in &definition.fields {
+        if let MonomorphicLIRType::Struct(contained) = field.type_ {
+            visit_nominal_definition(program, contained, states);
+        }
+    }
+    states[structure.index()] = NominalTraversalState::Visited;
 }
 
 /// Accumulates the graph and definition facts for one sealed function.
@@ -317,6 +422,76 @@ impl<'program> FunctionValidator<'program> {
                 MonomorphicLIRType::Int32,
                 "a sealed integer constant has the Int32 result type"
             ),
+            MonomorphicLIRInstructionKind::ConstructStruct {
+                constructor,
+                initializers,
+            } => {
+                let definition = self
+                    .program
+                    .struct_definition_for_constructor(*constructor)
+                    .expect("a sealed construction names a constructor in its program");
+                assert_eq!(
+                    instruction.result_type,
+                    MonomorphicLIRType::Struct(definition.id),
+                    "a sealed construction result has its constructor's exact nominal type"
+                );
+                assert_eq!(
+                    initializers.len(),
+                    definition.fields.len(),
+                    "a sealed construction supplies every logical stored field exactly once"
+                );
+                for (initializer, field) in initializers.iter().zip(&definition.fields) {
+                    assert_eq!(
+                        initializer.field, field.id,
+                        "a sealed construction initializes fields in exact declaration order"
+                    );
+                    assert_eq!(
+                        self.require_available_value(initializer.value, use_location),
+                        field.type_,
+                        "a sealed construction operand has its exact field type"
+                    );
+                }
+            }
+            MonomorphicLIRInstructionKind::ProjectField { base, field } => {
+                let stored = self
+                    .program
+                    .stored_field(*field)
+                    .expect("a sealed projection names an exact field in its program");
+                assert_eq!(
+                    self.require_available_value(*base, use_location),
+                    MonomorphicLIRType::Struct(field.structure()),
+                    "a sealed projection base has its field owner's exact nominal type"
+                );
+                assert_eq!(
+                    instruction.result_type, stored.type_,
+                    "a sealed projection result has its exact field type"
+                );
+            }
+            MonomorphicLIRInstructionKind::UpdateField { base, field, value } => {
+                let stored = self
+                    .program
+                    .stored_field(*field)
+                    .expect("a sealed update names an exact field in its program");
+                assert!(
+                    stored.mutability.permits_replacement(),
+                    "a sealed update replaces only a mutable stored field"
+                );
+                let owner_type = MonomorphicLIRType::Struct(field.structure());
+                assert_eq!(
+                    self.require_available_value(*base, use_location),
+                    owner_type,
+                    "a sealed update base has its field owner's exact nominal type"
+                );
+                assert_eq!(
+                    self.require_available_value(*value, use_location),
+                    stored.type_,
+                    "a sealed update replacement has its exact field type"
+                );
+                assert_eq!(
+                    instruction.result_type, owner_type,
+                    "a sealed update result preserves its base's exact nominal type"
+                );
+            }
             MonomorphicLIRInstructionKind::Call {
                 callable: MonomorphicLIRCallable::Function(target),
                 arguments,
@@ -417,6 +592,7 @@ impl<'program> FunctionValidator<'program> {
         type_: MonomorphicLIRType,
         location: ValueDefinitionLocation,
     ) {
+        self.program.assert_type_belongs(type_);
         assert_eq!(
             value.function(),
             self.function.id,
@@ -545,3 +721,5 @@ fn branch_destinations(
 
 #[cfg(test)]
 mod cfg_contract;
+#[cfg(test)]
+mod struct_contract;

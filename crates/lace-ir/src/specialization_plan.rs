@@ -7,11 +7,18 @@
 //!
 //! Planning does not clone executable bodies. It discovers reachable
 //! template/environment pairs, normalizes the compile-time facts that make up
-//! their keys, and records exact call edges. It also closes the type of every
-//! runtime definition, including block parameters, while retaining the source
-//! block and value identities that align those facts with generic LIR. The
-//! resulting graph lets materialization copy control flow mechanically without
-//! depending on presentation order or repeating substitution closure.
+//! their keys, and records exact call edges. Closing runtime types also reserves
+//! exact nominal instances. A separate worklist closes their ordered stored
+//! fields and transitively discovers every contained nominal type, without
+//! copying unused generic-LIR definitions. Nominal keys contain the canonical
+//! closed type as well as the source definition so later generic stored types
+//! can produce several instances without replacing the downstream model.
+//!
+//! The plan closes the type of every runtime definition, including block
+//! parameters, while retaining the source block and value identities that
+//! align those facts with generic LIR. The resulting graph lets materialization
+//! copy nominal definitions and control flow mechanically without depending on
+//! presentation order or repeating substitution closure.
 //! Branch arguments need no redundant type record: each argument names a
 //! definition whose closed type is already recorded in the same function
 //! closure, while the destination parameter records the required closed type.
@@ -27,9 +34,10 @@ use crate::{
     GenericLIRCompileTimeIntrinsic, GenericLIRCompileTimeTermID, GenericLIRCompileTimeTermKind,
     GenericLIRCompileTimeTermType, GenericLIRConcreteValue, GenericLIRConformanceRequirementID,
     GenericLIRConformanceWitnessID, GenericLIRDeclarationID, GenericLIRDeclarationKind,
-    GenericLIREvidence, GenericLIRFunctionID, GenericLIRGenericID, GenericLIRImplementationID,
-    GenericLIRInstructionKind, GenericLIRKernelIntrinsic, GenericLIRProgram,
-    GenericLIRProtocolConstructorID, GenericLIRRequirementImplementationReference,
+    GenericLIREvidence, GenericLIRFieldID, GenericLIRFunctionID, GenericLIRGenericID,
+    GenericLIRImplementationID, GenericLIRInstructionKind, GenericLIRKernelIntrinsic,
+    GenericLIRProgram, GenericLIRProtocolConstructorID,
+    GenericLIRRequirementImplementationReference, GenericLIRStructID,
     GenericLIRSubstitutionEnvironmentID, GenericLIRSubstitutionEnvironmentKind, GenericLIRValueID,
     MonomorphizationPlanningError,
 };
@@ -65,6 +73,10 @@ macro_rules! define_plan_id {
 define_plan_id!(
     /// Identifies one reachable concrete function instance.
     PlannedFunctionInstanceID
+);
+define_plan_id!(
+    /// Identifies one closed nominal struct instance required by native code.
+    PlannedStructInstanceID
 );
 define_plan_id!(
     /// Identifies one closed and structurally interned compile-time term.
@@ -245,6 +257,98 @@ pub(crate) struct PlannedInstructionClosure {
     pub(crate) source_result: GenericLIRValueID,
     pub(crate) result_type: CanonicalSpecializationTermID,
     pub(crate) materialization: Option<PlannedRuntimeMaterialization>,
+    pub(crate) aggregate: Option<PlannedAggregateOperation>,
+}
+
+/// Exact nominal meaning retained for one reachable aggregate instruction.
+///
+/// The source field identities remain owner-qualified here. Materialization
+/// translates them through the planned struct instance rather than treating a
+/// field ordinal as a globally meaningful identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum PlannedAggregateOperation {
+    Construct {
+        structure: PlannedStructInstanceID,
+        fields: Vec<GenericLIRFieldID>,
+    },
+    Project {
+        structure: PlannedStructInstanceID,
+        field: GenericLIRFieldID,
+    },
+    Update {
+        structure: PlannedStructInstanceID,
+        field: GenericLIRFieldID,
+    },
+}
+
+/// A canonical runtime type paired with the source nominal definition it closes.
+///
+/// The closed type term, rather than the source definition alone, is the
+/// specialization key. The current source subset produces one term per struct.
+/// A future generic struct can therefore produce several instances without
+/// replacing this plan representation.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct PlannedStructSpecializationKey {
+    source: GenericLIRStructID,
+    type_: CanonicalSpecializationTermID,
+}
+
+impl PlannedStructSpecializationKey {
+    /// Returns the generic-LIR definition being specialized.
+    pub const fn source(self) -> GenericLIRStructID {
+        self.source
+    }
+
+    /// Returns the canonical closed term denoting this exact nominal instance.
+    pub const fn type_(self) -> CanonicalSpecializationTermID {
+        self.type_
+    }
+}
+
+/// The closed type of one exact source stored field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlannedStructFieldClosure {
+    source: GenericLIRFieldID,
+    type_: CanonicalSpecializationTermID,
+}
+
+impl PlannedStructFieldClosure {
+    /// Returns the owner-qualified source field identity.
+    pub const fn source(self) -> GenericLIRFieldID {
+        self.source
+    }
+
+    /// Returns the field type closed under its owning struct instance.
+    pub const fn type_(self) -> CanonicalSpecializationTermID {
+        self.type_
+    }
+}
+
+/// One reachable nominal instance and all of its closed logical fields.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlannedStructInstance {
+    id: PlannedStructInstanceID,
+    key: PlannedStructSpecializationKey,
+    fields: Option<Vec<PlannedStructFieldClosure>>,
+}
+
+impl PlannedStructInstance {
+    /// Returns this instance's identity in the owning plan.
+    pub const fn id(&self) -> PlannedStructInstanceID {
+        self.id
+    }
+
+    /// Returns the source definition and canonical closed specialization key.
+    pub const fn key(&self) -> PlannedStructSpecializationKey {
+        self.key
+    }
+
+    /// Returns fields in the source definition's logical declaration order.
+    pub fn fields(&self) -> &[PlannedStructFieldClosure] {
+        self.fields
+            .as_deref()
+            .expect("every published nominal instance has closed fields")
+    }
 }
 
 /// A closed compile-time value proven representable by the current runtime IR.
@@ -506,6 +610,7 @@ pub struct MonomorphizationPlan {
     empty_environment: CanonicalSpecializationEnvironmentID,
     roots: Vec<PlannedFunctionInstanceID>,
     instances: Vec<PlannedFunctionInstance>,
+    structs: Vec<PlannedStructInstance>,
     terms: Vec<CanonicalSpecializationTerm>,
     environments: Vec<CanonicalSpecializationEnvironment>,
     witnesses: Vec<CanonicalSpecializationWitness>,
@@ -526,6 +631,32 @@ impl MonomorphizationPlan {
         (id.owner == self.id)
             .then(|| self.instances.get(id.index))
             .flatten()
+    }
+
+    /// Returns reachable nominal instances in stable reservation order.
+    ///
+    /// This is the transitive closure of types used by reachable functions and
+    /// their stored fields, not an inventory of every unused generic-LIR struct.
+    pub fn struct_instances(&self) -> &[PlannedStructInstance] {
+        &self.structs
+    }
+
+    /// Resolves an instance only when its identity belongs to this exact plan.
+    pub fn struct_instance(&self, id: PlannedStructInstanceID) -> Option<&PlannedStructInstance> {
+        (id.owner == self.id)
+            .then(|| self.structs.get(id.index))
+            .flatten()
+    }
+
+    /// Resolves the nominal instance denoted by one plan-owned closed type.
+    pub fn struct_instance_for_type(
+        &self,
+        type_: CanonicalSpecializationTermID,
+    ) -> Option<&PlannedStructInstance> {
+        self.term(type_)?;
+        self.structs
+            .iter()
+            .find(|instance| instance.key.type_ == type_)
     }
 
     pub fn term(&self, id: CanonicalSpecializationTermID) -> Option<&CanonicalSpecializationTerm> {
@@ -557,7 +688,7 @@ impl MonomorphizationPlan {
     }
 }
 
-/// Discovers the finite, closed set of native function specializations.
+/// Discovers the finite, closed graph of native function and nominal instances.
 ///
 /// The request is atomic: a residual binder, abstract witness, recursively
 /// expanding key, or unsupported reachable runtime operation returns
@@ -582,6 +713,8 @@ struct Planner<'program> {
     instances: Vec<PlannedFunctionInstance>,
     edges: Vec<Vec<PlanningEdge>>,
     keys: HashMap<MonomorphicSpecializationKey, PlannedFunctionInstanceID>,
+    structs: Vec<PlannedStructInstance>,
+    struct_keys: HashMap<PlannedStructSpecializationKey, PlannedStructInstanceID>,
     terms: Vec<CanonicalSpecializationTerm>,
     term_interning: HashMap<
         (
@@ -621,6 +754,8 @@ impl<'program> Planner<'program> {
             instances: Vec::new(),
             edges: Vec::new(),
             keys: HashMap::new(),
+            structs: Vec::new(),
+            struct_keys: HashMap::new(),
             terms: Vec::new(),
             term_interning: HashMap::new(),
             environments: vec![CanonicalSpecializationEnvironment {
@@ -642,11 +777,21 @@ impl<'program> Planner<'program> {
             next += 1;
         }
 
+        // Nominal closure is a second worklist because closing one field type
+        // can discover another struct. Function traversal reserves the roots;
+        // this loop computes their complete transitive field-type closure.
+        let mut next_struct = 0;
+        while next_struct < self.structs.len() {
+            self.close_struct_instance(PlannedStructInstanceID::new(self.id, next_struct))?;
+            next_struct += 1;
+        }
+
         let plan = MonomorphizationPlan {
             id: self.id,
             empty_environment: self.empty_environment,
             roots: self.roots,
             instances: self.instances,
+            structs: self.structs,
             terms: self.terms,
             environments: self.environments,
             witnesses: self.witnesses,
@@ -719,6 +864,111 @@ impl<'program> Planner<'program> {
         id
     }
 
+    /// Closes a term used as a runtime type and records any nominal instance.
+    ///
+    /// `close_term` also serves purely compile-time facts. Reserving nominal
+    /// definitions only here keeps the native set equal to reachable runtime
+    /// types plus the transitive stored-field types closed below.
+    fn close_runtime_type(
+        &mut self,
+        source: GenericLIRCompileTimeTermID,
+        context: &ClosingContext,
+        span: Option<Span>,
+    ) -> Result<CanonicalSpecializationTermID, MonomorphizationPlanningError> {
+        let closed = self.close_term(source, context, span)?;
+        let structure = match &self.terms[closed.index].kind {
+            CanonicalSpecializationTermKind::Concrete(
+                CanonicalSpecializationValue::NominalStructType(structure),
+            ) => Some(*structure),
+            _ => None,
+        };
+        if let Some(structure) = structure {
+            self.reserve_struct_instance(structure, closed);
+        }
+        Ok(closed)
+    }
+
+    fn reserve_struct_instance(
+        &mut self,
+        source: GenericLIRStructID,
+        type_: CanonicalSpecializationTermID,
+    ) -> PlannedStructInstanceID {
+        let key = PlannedStructSpecializationKey { source, type_ };
+        if let Some(existing) = self.struct_keys.get(&key) {
+            return *existing;
+        }
+
+        let id = PlannedStructInstanceID::new(self.id, self.structs.len());
+        self.structs.push(PlannedStructInstance {
+            id,
+            key,
+            fields: None,
+        });
+        self.struct_keys.insert(key, id);
+        id
+    }
+
+    /// Closes a reserved definition under its nominal instance's context.
+    ///
+    /// Non-generic source structs currently have an empty context. The key is
+    /// nevertheless the complete canonical type term, and this method is the
+    /// single seam where a future specialized nominal term can reconstruct its
+    /// binder and evidence context before field types are closed.
+    fn close_struct_instance(
+        &mut self,
+        id: PlannedStructInstanceID,
+    ) -> Result<(), MonomorphizationPlanningError> {
+        let key = self.structs[id.index].key;
+        let definition = self
+            .program
+            .struct_definition(key.source)
+            .expect("a planned nominal instance retains its source definition");
+        assert!(matches!(
+            &self.terms[key.type_.index].kind,
+            CanonicalSpecializationTermKind::Concrete(
+                CanonicalSpecializationValue::NominalStructType(source)
+            ) if *source == key.source
+        ));
+        let fields = definition
+            .fields()
+            .iter()
+            .map(|field| {
+                (
+                    field.id(),
+                    field.declared_type().term(),
+                    Some(field.annotation_span()),
+                )
+            })
+            .collect::<Vec<_>>();
+        let context = ClosingContext::default();
+        let fields = fields
+            .into_iter()
+            .map(|(source, type_, span)| {
+                Ok(PlannedStructFieldClosure {
+                    source,
+                    type_: self.close_runtime_type(type_, &context, span)?,
+                })
+            })
+            .collect::<Result<Vec<_>, MonomorphizationPlanningError>>()?;
+        assert!(self.structs[id.index].fields.replace(fields).is_none());
+        Ok(())
+    }
+
+    /// Resolves the planned closed instance named by an aggregate operation.
+    fn close_aggregate_structure(
+        &mut self,
+        source: GenericLIRStructID,
+        context: &ClosingContext,
+        span: Option<Span>,
+    ) -> Result<PlannedStructInstanceID, MonomorphizationPlanningError> {
+        let definition = self
+            .program
+            .struct_definition(source)
+            .expect("an aggregate operation names a published generic-LIR struct");
+        let type_ = self.close_runtime_type(definition.type_().term(), context, span)?;
+        Ok(self.reserve_struct_instance(source, type_))
+    }
+
     fn traverse_instance(
         &mut self,
         instance_id: PlannedFunctionInstanceID,
@@ -745,10 +995,12 @@ impl<'program> Planner<'program> {
         let parameter_types = function
             .parameters()
             .iter()
-            .map(|parameter| self.close_term(parameter.type_().term(), &context, declaration_span))
+            .map(|parameter| {
+                self.close_runtime_type(parameter.type_().term(), &context, declaration_span)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let return_type =
-            self.close_term(function.return_type().term(), &context, declaration_span)?;
+            self.close_runtime_type(function.return_type().term(), &context, declaration_span)?;
 
         // Body closure records every runtime definition's type alongside its
         // exact source identity. Blocks retain presentation for deterministic
@@ -762,7 +1014,7 @@ impl<'program> Planner<'program> {
                 .parameters()
                 .iter()
                 .map(|parameter| {
-                    let type_ = self.close_term(
+                    let type_ = self.close_runtime_type(
                         parameter.type_().term(),
                         &context,
                         parameter.source_span().or(declaration_span),
@@ -775,36 +1027,52 @@ impl<'program> Planner<'program> {
                 .collect::<Result<Vec<_>, MonomorphizationPlanningError>>()?;
             let mut closed_instructions = Vec::with_capacity(block.instructions().len());
             for instruction in block.instructions() {
-                let result_type = self.close_term(
+                let result_type = self.close_runtime_type(
                     instruction.result_type().term(),
                     &context,
                     instruction.source_span().or(declaration_span),
                 )?;
                 let mut materialization = None;
+                let mut aggregate = None;
                 match instruction.kind() {
                     GenericLIRInstructionKind::UnitConstant
                     | GenericLIRInstructionKind::BooleanConstant(_)
                     | GenericLIRInstructionKind::IntegerConstant(_) => {}
-                    GenericLIRInstructionKind::ConstructStruct { .. } => {
-                        return Err(self.diagnostic(
-                            "type specialization does not support struct construction yet",
-                            instruction.source_span().or(declaration_span),
-                            "this memberwise construction is currently preserved only through Generic LIR",
-                        ));
+                    GenericLIRInstructionKind::ConstructStruct {
+                        structure,
+                        initializers,
+                    } => {
+                        aggregate = Some(PlannedAggregateOperation::Construct {
+                            structure: self.close_aggregate_structure(
+                                *structure,
+                                &context,
+                                instruction.source_span().or(declaration_span),
+                            )?,
+                            fields: initializers
+                                .iter()
+                                .map(|initializer| initializer.field())
+                                .collect(),
+                        });
                     }
-                    GenericLIRInstructionKind::ProjectField { .. } => {
-                        return Err(self.diagnostic(
-                            "type specialization does not support stored-field projection yet",
-                            instruction.source_span().or(declaration_span),
-                            "this stored-field read is currently preserved only through Generic LIR",
-                        ));
+                    GenericLIRInstructionKind::ProjectField { field, .. } => {
+                        aggregate = Some(PlannedAggregateOperation::Project {
+                            structure: self.close_aggregate_structure(
+                                field.structure(),
+                                &context,
+                                instruction.source_span().or(declaration_span),
+                            )?,
+                            field: *field,
+                        });
                     }
-                    GenericLIRInstructionKind::UpdateField { .. } => {
-                        return Err(self.diagnostic(
-                            "type specialization does not support stored-field update yet",
-                            instruction.source_span().or(declaration_span),
-                            "this stored-field write is currently preserved only through Generic LIR",
-                        ));
+                    GenericLIRInstructionKind::UpdateField { field, .. } => {
+                        aggregate = Some(PlannedAggregateOperation::Update {
+                            structure: self.close_aggregate_structure(
+                                field.structure(),
+                                &context,
+                                instruction.source_span().or(declaration_span),
+                            )?,
+                            field: *field,
+                        });
                     }
                     GenericLIRInstructionKind::Call { callable, .. } => {
                         let target = match callable {
@@ -863,6 +1131,7 @@ impl<'program> Planner<'program> {
                     source_result: instruction.result(),
                     result_type,
                     materialization,
+                    aggregate,
                 });
             }
             closed_blocks.push(PlannedBlockClosure {
@@ -1651,6 +1920,70 @@ impl MonomorphizationPlan {
                     assert_eq!(closed.source_result, source.result());
                     self.term(closed.result_type)
                         .expect("a closed result type belongs to its plan");
+                    match (source.kind(), &closed.aggregate) {
+                        (
+                            GenericLIRInstructionKind::ConstructStruct {
+                                structure,
+                                initializers,
+                            },
+                            Some(PlannedAggregateOperation::Construct {
+                                structure: planned,
+                                fields,
+                            }),
+                        ) => {
+                            let instance = self
+                                .struct_instance(*planned)
+                                .expect("a planned construction names a planned nominal instance");
+                            assert_eq!(instance.key().source(), *structure);
+                            assert_eq!(instance.key().type_(), closed.result_type);
+                            assert_eq!(fields.len(), initializers.len());
+                            assert!(fields
+                                .iter()
+                                .zip(initializers)
+                                .all(|(field, initializer)| *field == initializer.field()));
+                        }
+                        (
+                            GenericLIRInstructionKind::ProjectField { field, .. },
+                            Some(PlannedAggregateOperation::Project {
+                                structure,
+                                field: planned_field,
+                            }),
+                        )
+                        | (
+                            GenericLIRInstructionKind::UpdateField { field, .. },
+                            Some(PlannedAggregateOperation::Update {
+                                structure,
+                                field: planned_field,
+                            }),
+                        ) => {
+                            let instance = self
+                                .struct_instance(*structure)
+                                .expect("a planned field operation names a nominal instance");
+                            assert_eq!(instance.key().source(), field.structure());
+                            assert_eq!(*planned_field, *field);
+                            match source.kind() {
+                                GenericLIRInstructionKind::ProjectField { .. } => {
+                                    let closed_field = &instance.fields()[field.ordinal()];
+                                    assert_eq!(closed_field.source(), *field);
+                                    assert_eq!(closed_field.type_(), closed.result_type);
+                                }
+                                GenericLIRInstructionKind::UpdateField { .. } => {
+                                    assert_eq!(instance.key().type_(), closed.result_type);
+                                }
+                                _ => unreachable!("the combined arm accepts field operations"),
+                            }
+                        }
+                        (
+                            GenericLIRInstructionKind::ConstructStruct { .. }
+                            | GenericLIRInstructionKind::ProjectField { .. }
+                            | GenericLIRInstructionKind::UpdateField { .. },
+                            None,
+                        ) => panic!("every aggregate instruction has one planned nominal closure"),
+                        (_, Some(_)) => {
+                            panic!("only aggregate instructions carry a planned nominal closure")
+                        }
+                        (_, None) => {}
+                    }
                     if let Some(PlannedRuntimeMaterialization::Int32 { source_term, .. }) =
                         closed.materialization
                     {
@@ -1658,6 +1991,35 @@ impl MonomorphizationPlan {
                             .expect("a planned runtime value retains a plan-owned source term");
                     }
                 }
+            }
+        }
+        for (index, structure) in self.structs.iter().enumerate() {
+            assert_eq!(
+                structure.id,
+                PlannedStructInstanceID::new(self.id, index),
+                "planned nominal identity matches its arena slot"
+            );
+            let source = program
+                .struct_definition(structure.key.source)
+                .expect("a planned nominal key names a generic-LIR definition");
+            let term = self
+                .term(structure.key.type_)
+                .expect("a planned nominal key retains a plan-owned type term");
+            assert!(matches!(
+                term.kind(),
+                CanonicalSpecializationTermKind::Concrete(
+                    CanonicalSpecializationValue::NominalStructType(id)
+                ) if *id == source.id()
+            ));
+            let fields = structure
+                .fields
+                .as_ref()
+                .expect("every planned nominal instance was closed before publication");
+            assert_eq!(fields.len(), source.fields().len());
+            for (closed, source_field) in fields.iter().zip(source.fields()) {
+                assert_eq!(closed.source, source_field.id());
+                self.term(closed.type_)
+                    .expect("a planned stored-field type belongs to the same plan");
             }
         }
         for root in &self.roots {

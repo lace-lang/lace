@@ -10,6 +10,5 @@ func make() -> Point
     return Point(x: 1)
 }
 
-// CHECK: error: type specialization does not support struct construction yet
-// CHECK: this memberwise construction is currently preserved only through Generic LIR
+// CHECK: lace: failed to generate LLVM target artifact for {{.*}}struct-construction-native-boundary.lace: LLVM code generation does not support nominal structs or aggregate operations yet
 // CHECK-NOT: panicked

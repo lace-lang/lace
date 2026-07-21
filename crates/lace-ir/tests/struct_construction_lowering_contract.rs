@@ -116,24 +116,39 @@ fn equal_shaped_constructions_keep_distinct_nominal_and_field_identities() {
 }
 
 #[test]
-fn reachable_construction_stops_at_a_focused_specialization_boundary() {
+fn reachable_construction_preserves_its_nominal_constructor_through_monomorphization() {
     let lir = lower(
         "struct Point { let value: Int32 }\n\
          func make() -> Point { return Point(value: 1) }\n",
     );
-    let error =
-        monomorphize_lir(&lir).expect_err("later implementation preserves construction only through generic LIR");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("one reachable aggregate operation should produce one capability diagnostic");
+    let monomorphic = monomorphize_lir(&lir)
+        .expect("reachable struct construction should enter sealed monomorphic LIR");
+    let [definition] = monomorphic.struct_definitions() else {
+        panic!("Point should be the one reachable nominal definition")
+    };
+    let instruction = monomorphic.functions()[0].blocks()[0]
+        .instructions()
+        .iter()
+        .find(|instruction| {
+            matches!(
+                instruction.kind(),
+                lace_ir::MonomorphicLIRInstructionKind::ConstructStruct { .. }
+            )
+        })
+        .expect("make should retain one sealed construction");
+    let lace_ir::MonomorphicLIRInstructionKind::ConstructStruct {
+        constructor,
+        initializers,
+    } = instruction.kind()
+    else {
+        unreachable!("the preceding search found construction")
     };
 
+    assert_eq!(*constructor, definition.constructor());
+    assert_eq!(initializers[0].field(), definition.fields()[0].id());
     assert_eq!(
-        diagnostic.message(),
-        "type specialization does not support struct construction yet"
-    );
-    assert_eq!(
-        diagnostic.primary().message(),
-        "this memberwise construction is currently preserved only through Generic LIR"
+        instruction.result_type(),
+        lace_ir::MonomorphicLIRType::Struct(definition.id())
     );
 }
 

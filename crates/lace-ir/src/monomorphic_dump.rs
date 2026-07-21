@@ -1,10 +1,12 @@
 //! Deterministic rendering of sealed monomorphic control-flow graphs.
 //!
-//! A dump must expose the identities that control-flow consumers actually use
-//! without making incidental program-owner numbers or vector positions part of
-//! its text. Blocks therefore render by their stable function-local indices.
-//! Entry status and optional display names appear separately, making it visible
-//! that neither piece of metadata identifies a branch target.
+//! A dump must expose the identities that backend consumers actually use
+//! without leaking process-global program-owner numbers. Nominal definitions
+//! and references therefore pair their source-facing names with stable
+//! program-local `struct<N>` identities. Blocks similarly render by stable
+//! function-local indices rather than presentation position. Entry status and
+//! optional display names appear separately because neither identifies a
+//! branch target.
 
 use std::fmt::Write;
 
@@ -17,6 +19,25 @@ use crate::{
 /// Renders only facts owned by a sealed monomorphic program.
 pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
     let mut output = String::new();
+    for definition in program.struct_definitions() {
+        writeln!(
+            output,
+            "struct {} [constructor: {}]",
+            format_struct_reference(definition),
+            format_constructor(definition.constructor())
+        )
+        .expect("writing to a string cannot fail");
+        for field in definition.fields() {
+            writeln!(
+                output,
+                "  {} {}: {}",
+                field.mutability().introducer_spelling(),
+                field.name(),
+                format_type(program, field.type_())
+            )
+            .expect("writing to a string cannot fail");
+        }
+    }
     for function in program.functions() {
         let parameters = function
             .parameters()
@@ -26,7 +47,7 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
                     "%{} {}: {}",
                     parameter.value().index(),
                     parameter.name(),
-                    format_type(parameter.type_())
+                    format_type(program, parameter.type_())
                 )
             })
             .collect::<Vec<_>>()
@@ -36,7 +57,7 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
             "function {} [linkage: {}]({parameters}) -> {}",
             function.display_name(),
             function.linkage_name(),
-            format_type(function.return_type())
+            format_type(program, function.return_type())
         )
         .expect("writing to a string cannot fail");
         match function.origin() {
@@ -80,7 +101,7 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
                     format!(
                         "%{}: {}",
                         parameter.value().index(),
-                        format_type(parameter.type_())
+                        format_type(program, parameter.type_())
                     )
                 })
                 .collect::<Vec<_>>()
@@ -102,7 +123,7 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
             .expect("writing to a string cannot fail");
             for instruction in block.instructions() {
                 let result = instruction.result().index();
-                let type_ = format_type(instruction.result_type());
+                let type_ = format_type(program, instruction.result_type());
                 match instruction.kind() {
                     MonomorphicLIRInstructionKind::UnitConstant => {
                         writeln!(output, "    %{result} = unit : {type_}")
@@ -115,6 +136,53 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
                     MonomorphicLIRInstructionKind::IntegerConstant(value) => {
                         writeln!(output, "    %{result} = integer {value} : {type_}")
                             .expect("writing to a string cannot fail");
+                    }
+                    MonomorphicLIRInstructionKind::ConstructStruct {
+                        constructor,
+                        initializers,
+                    } => {
+                        let definition = program
+                            .struct_definition_for_constructor(*constructor)
+                            .expect("a sealed constructor belongs to its monomorphic program");
+                        let fields = initializers
+                            .iter()
+                            .map(|initializer| {
+                                let field = definition
+                                    .field(initializer.field())
+                                    .expect("a sealed initializer retains exact field identity");
+                                format!("{}: %{}", field.name(), initializer.value().index())
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        writeln!(
+                            output,
+                            "    %{result} = construct {}({fields}) : {type_}",
+                            format_struct_reference(definition)
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
+                    MonomorphicLIRInstructionKind::ProjectField { base, field } => {
+                        let (definition, stored) = resolve_field(program, *field);
+                        writeln!(
+                            output,
+                            "    %{result} = project {}.{} from %{} : {type_}",
+                            format_struct_reference(definition),
+                            stored.name(),
+                            base.index()
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
+                    MonomorphicLIRInstructionKind::UpdateField { base, field, value } => {
+                        let (definition, stored) = resolve_field(program, *field);
+                        writeln!(
+                            output,
+                            "    %{result} = update {}.{} in %{} with %{} : {type_}",
+                            format_struct_reference(definition),
+                            stored.name(),
+                            base.index(),
+                            value.index()
+                        )
+                        .expect("writing to a string cannot fail");
                     }
                     MonomorphicLIRInstructionKind::Call {
                         callable,
@@ -177,12 +245,46 @@ fn format_destination(destination: &MonomorphicLIRBranchDestination) -> String {
     format!("{}({arguments})", format_block_id(destination.target()))
 }
 
-fn format_type(type_: MonomorphicLIRType) -> &'static str {
+fn format_type(program: &MonomorphicLIRProgram, type_: MonomorphicLIRType) -> String {
     match type_ {
-        MonomorphicLIRType::Bool => "Bool",
-        MonomorphicLIRType::Unit => "Unit",
-        MonomorphicLIRType::Int32 => "Int32",
+        MonomorphicLIRType::Bool => "Bool".to_owned(),
+        MonomorphicLIRType::Unit => "Unit".to_owned(),
+        MonomorphicLIRType::Int32 => "Int32".to_owned(),
+        MonomorphicLIRType::Struct(structure) => {
+            let definition = program
+                .struct_definition(structure)
+                .expect("a rendered nominal type belongs to its monomorphic program");
+            format_struct_reference(definition)
+        }
     }
+}
+
+fn format_struct_reference(definition: &crate::MonomorphicLIRStructDefinition) -> String {
+    format!(
+        "{}@struct<{}>",
+        definition.display_name(),
+        definition.id().index()
+    )
+}
+
+fn format_constructor(constructor: crate::MonomorphicLIRStructConstructorID) -> String {
+    format!("constructor<struct<{}>>", constructor.structure().index())
+}
+
+fn resolve_field(
+    program: &MonomorphicLIRProgram,
+    field: crate::MonomorphicLIRFieldID,
+) -> (
+    &crate::MonomorphicLIRStructDefinition,
+    &crate::MonomorphicLIRStoredField,
+) {
+    let definition = program
+        .struct_definition(field.structure())
+        .expect("a rendered field owner belongs to its monomorphic program");
+    let stored = definition
+        .field(field)
+        .expect("a rendered aggregate operation retains exact field identity");
+    (definition, stored)
 }
 
 fn format_callable(program: &MonomorphicLIRProgram, callable: MonomorphicLIRCallable) -> String {

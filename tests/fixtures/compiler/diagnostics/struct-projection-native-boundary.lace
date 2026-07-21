@@ -10,6 +10,5 @@ func read(input: Point) -> Int32
     return input.value
 }
 
-// CHECK: error: type specialization does not support stored-field projection yet
-// CHECK: this stored-field read is currently preserved only through Generic LIR
+// CHECK: lace: failed to generate LLVM target artifact for {{.*}}struct-projection-native-boundary.lace: LLVM code generation does not support nominal structs or aggregate operations yet
 // CHECK-NOT: panicked

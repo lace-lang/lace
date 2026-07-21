@@ -1,18 +1,22 @@
-//! Private function materialization after specialization planning.
+//! Private runtime-graph materialization after specialization planning.
 //!
 //! Planning answers which template instances exist and closes every type under
 //! each instance's substitutions. Materialization performs the deliberately
-//! mechanical next step: it gives every planned function, basic block, and
-//! runtime value a fresh output-owned identity, retains the concrete evidence
-//! supplied by its closed frames, copies the source body once, and replaces
-//! each source callable reference with the exact edge chosen by the plan.
+//! mechanical next step: it gives every planned nominal definition, function,
+//! basic block, and runtime value a fresh output-owned identity, retains the
+//! concrete evidence supplied by closed frames, copies source bodies once, and
+//! replaces each source identity with the exact edge chosen by the plan.
 //!
 //! This representation remains private until the monomorphic boundary is
 //! sealed. Reachability planning has already proven runtime materializations
 //! representable, so this phase emits ordinary constants and never carries a
 //! symbolic compile-time operation into the executable instruction vocabulary.
 //!
-//! Control-flow translation cannot define identities as it encounters blocks:
+//! Nominal translation cannot define identities as it encounters fields: a
+//! field type can name a definition that appears later. Materialization first
+//! predeclares every planned struct identity, then fills their ordered fields.
+//! The same rule applies recursively inside functions. Control-flow
+//! translation cannot define identities as it encounters blocks:
 //! a forward edge names a block that appears later, while a backedge may carry
 //! a value defined in a later-presented block. Materialization therefore
 //! predeclares the complete block and value identity map for each function
@@ -30,11 +34,12 @@ use crate::{
     CanonicalSpecializationTermKind, CanonicalSpecializationTermType, CanonicalSpecializationValue,
     CanonicalSpecializationWitnessID, GenericLIRBlock, GenericLIRBlockID,
     GenericLIRBranchDestination, GenericLIRCallableReference, GenericLIRCompileTimeIntrinsic,
-    GenericLIRDeclarationID, GenericLIRFunction, GenericLIRFunctionID, GenericLIRInstruction,
-    GenericLIRInstructionKind, GenericLIRKernelIntrinsic, GenericLIRProgram,
-    GenericLIRTerminatorKind, GenericLIRValueID, MonomorphizationPlan, PlannedBlockClosure,
+    GenericLIRDeclarationID, GenericLIRFieldID, GenericLIRFunction, GenericLIRFunctionID,
+    GenericLIRInstruction, GenericLIRInstructionKind, GenericLIRKernelIntrinsic, GenericLIRProgram,
+    GenericLIRStoredFieldMutability, GenericLIRStructID, GenericLIRTerminatorKind,
+    GenericLIRValueID, MonomorphizationPlan, PlannedAggregateOperation, PlannedBlockClosure,
     PlannedCallable, PlannedFunctionInstance, PlannedFunctionInstanceID, PlannedFunctionOrigin,
-    PlannedInstructionClosure, PlannedRuntimeMaterialization,
+    PlannedInstructionClosure, PlannedRuntimeMaterialization, PlannedStructInstanceID,
 };
 
 mod kernel_call_validation;
@@ -54,6 +59,57 @@ pub(crate) struct TypeSpecializedFunctionID {
 impl TypeSpecializedFunctionID {
     const fn new(owner: TypeSpecializationDraftID, index: usize) -> Self {
         Self { owner, index }
+    }
+}
+
+/// Identifies one closed nominal definition in a specialization draft.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct TypeSpecializedStructID {
+    owner: TypeSpecializationDraftID,
+    index: usize,
+}
+
+impl TypeSpecializedStructID {
+    const fn new(owner: TypeSpecializationDraftID, index: usize) -> Self {
+        Self { owner, index }
+    }
+}
+
+/// The canonical memberwise constructor derived from one nominal definition.
+///
+/// The current language subset has exactly one such constructor per struct, so
+/// a typed wrapper preserves constructor meaning without a redundant arena.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct TypeSpecializedStructConstructorID(TypeSpecializedStructID);
+
+impl TypeSpecializedStructConstructorID {
+    const fn new(structure: TypeSpecializedStructID) -> Self {
+        Self(structure)
+    }
+
+    pub(crate) const fn structure(self) -> TypeSpecializedStructID {
+        self.0
+    }
+}
+
+/// An owner-qualified stored-field identity in the specialization draft.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct TypeSpecializedFieldID {
+    structure: TypeSpecializedStructID,
+    ordinal: usize,
+}
+
+impl TypeSpecializedFieldID {
+    const fn new(structure: TypeSpecializedStructID, ordinal: usize) -> Self {
+        Self { structure, ordinal }
+    }
+
+    pub(crate) const fn structure(self) -> TypeSpecializedStructID {
+        self.structure
+    }
+
+    pub(crate) const fn ordinal(self) -> usize {
+        self.ordinal
     }
 }
 
@@ -123,6 +179,7 @@ pub(crate) struct TypeSpecializationDraft<'input> {
     pub(crate) source: &'input GenericLIRProgram,
     pub(crate) plan: &'input MonomorphizationPlan,
     pub(crate) roots: Vec<TypeSpecializedFunctionID>,
+    pub(crate) structs: Vec<TypeSpecializedStructDefinition>,
     pub(crate) functions: Vec<TypeSpecializedFunction>,
 }
 
@@ -136,6 +193,60 @@ impl TypeSpecializationDraft<'_> {
             .then(|| self.functions.get(id.index))
             .flatten()
     }
+
+    /// Resolves a nominal identity only within this exact draft.
+    pub(crate) fn struct_definition(
+        &self,
+        id: TypeSpecializedStructID,
+    ) -> Option<&TypeSpecializedStructDefinition> {
+        (id.owner == self.id)
+            .then(|| self.structs.get(id.index))
+            .flatten()
+    }
+
+    /// Resolves the materialized nominal definition for one closed type.
+    pub(crate) fn struct_definition_for_type(
+        &self,
+        type_: TypeSpecializedType,
+    ) -> Option<&TypeSpecializedStructDefinition> {
+        let planned = self.plan.struct_instance_for_type(type_.term())?;
+        self.structs.get(planned.id().index())
+    }
+
+    /// Resolves an owner-qualified field through its exact nominal definition.
+    pub(crate) fn stored_field(
+        &self,
+        id: TypeSpecializedFieldID,
+    ) -> Option<&TypeSpecializedStoredField> {
+        self.struct_definition(id.structure())?.field(id)
+    }
+}
+
+/// One reachable, closed nominal product definition.
+pub(crate) struct TypeSpecializedStructDefinition {
+    pub(crate) id: TypeSpecializedStructID,
+    pub(crate) planned_instance: PlannedStructInstanceID,
+    pub(crate) source: GenericLIRStructID,
+    pub(crate) type_: TypeSpecializedType,
+    pub(crate) fields: Vec<TypeSpecializedStoredField>,
+}
+
+impl TypeSpecializedStructDefinition {
+    fn field(&self, id: TypeSpecializedFieldID) -> Option<&TypeSpecializedStoredField> {
+        (id.structure() == self.id)
+            .then(|| self.fields.get(id.ordinal()))
+            .flatten()
+            .filter(|field| field.id == id)
+    }
+}
+
+/// One logical stored field closed under its owning nominal instance.
+pub(crate) struct TypeSpecializedStoredField {
+    pub(crate) id: TypeSpecializedFieldID,
+    pub(crate) source: GenericLIRFieldID,
+    pub(crate) name: String,
+    pub(crate) declared_type: TypeSpecializedType,
+    pub(crate) mutability: GenericLIRStoredFieldMutability,
 }
 
 /// One reachable function whose types, calls, values, and CFG are concrete.
@@ -208,11 +319,34 @@ pub(crate) enum TypeSpecializedInstructionKind {
     BooleanConstant(bool),
     /// Materializes a closed signed integer value.
     IntegerConstant(i128),
+    /// Creates a value with one operand for every logical stored field.
+    ConstructStruct {
+        constructor: TypeSpecializedStructConstructorID,
+        initializers: Vec<TypeSpecializedStructFieldInitializer>,
+    },
+    /// Reads one exact owner-qualified field from an aggregate value.
+    ProjectField {
+        base: TypeSpecializedValueID,
+        field: TypeSpecializedFieldID,
+    },
+    /// Functionally replaces one exact stored field in an aggregate value.
+    UpdateField {
+        base: TypeSpecializedValueID,
+        field: TypeSpecializedFieldID,
+        value: TypeSpecializedValueID,
+    },
     /// Invokes the exact target selected by specialization planning.
     Call {
         callable: TypeSpecializedCallable,
         arguments: Vec<TypeSpecializedValueID>,
     },
+}
+
+/// One exact field/value pair supplied to a memberwise constructor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TypeSpecializedStructFieldInitializer {
+    pub(crate) field: TypeSpecializedFieldID,
+    pub(crate) value: TypeSpecializedValueID,
 }
 
 /// An exact concrete function or hidden kernel operation selected for a call.
@@ -251,7 +385,7 @@ pub(crate) struct TypeSpecializedBranchDestination {
     pub(crate) arguments: Vec<TypeSpecializedValueID>,
 }
 
-/// Copies all planned templates under their already-closed type facts.
+/// Copies all planned nominal definitions and function templates under closed types.
 pub(crate) fn materialize_type_specializations<'input>(
     source: &'input GenericLIRProgram,
     plan: &'input MonomorphizationPlan,
@@ -262,6 +396,17 @@ pub(crate) fn materialize_type_specializations<'input>(
         })
         .expect("type-specialization draft identity space exhausted");
     let id = TypeSpecializationDraftID(raw);
+    let struct_ids = plan
+        .struct_instances()
+        .iter()
+        .enumerate()
+        .map(|(index, _)| TypeSpecializedStructID::new(id, index))
+        .collect::<Vec<_>>();
+    let structs = plan
+        .struct_instances()
+        .iter()
+        .map(|instance| materialize_struct_definition(source, instance, &struct_ids))
+        .collect();
     let function_ids = plan
         .instances()
         .iter()
@@ -278,7 +423,14 @@ pub(crate) fn materialize_type_specializations<'input>(
         .instances()
         .iter()
         .map(|instance| {
-            materialize_function_instance(source, plan, instance, &function_ids, &mut linkage_names)
+            materialize_function_instance(
+                source,
+                plan,
+                instance,
+                &struct_ids,
+                &function_ids,
+                &mut linkage_names,
+            )
         })
         .collect();
     let draft = TypeSpecializationDraft {
@@ -286,11 +438,47 @@ pub(crate) fn materialize_type_specializations<'input>(
         source,
         plan,
         roots,
+        structs,
         functions,
     };
     draft.assert_structural_invariants();
     draft.assert_kernel_call_contracts();
     draft
+}
+
+/// Fills one definition after the complete draft-owned nominal ID set exists.
+fn materialize_struct_definition(
+    source: &GenericLIRProgram,
+    instance: &crate::PlannedStructInstance,
+    struct_ids: &[TypeSpecializedStructID],
+) -> TypeSpecializedStructDefinition {
+    let id = struct_ids[instance.id().index()];
+    let source_definition = source
+        .struct_definition(instance.key().source())
+        .expect("a planned nominal instance retains its generic-LIR definition");
+    assert_eq!(source_definition.fields().len(), instance.fields().len());
+    let fields = source_definition
+        .fields()
+        .iter()
+        .zip(instance.fields())
+        .map(|(field, closed)| {
+            assert_eq!(closed.source(), field.id());
+            TypeSpecializedStoredField {
+                id: TypeSpecializedFieldID::new(id, field.id().ordinal()),
+                source: field.id(),
+                name: field.name().to_owned(),
+                declared_type: TypeSpecializedType(closed.type_()),
+                mutability: field.mutability(),
+            }
+        })
+        .collect();
+    TypeSpecializedStructDefinition {
+        id,
+        planned_instance: instance.id(),
+        source: source_definition.id(),
+        type_: TypeSpecializedType(instance.key().type_()),
+        fields,
+    }
 }
 
 /// Materializes one planned function without deriving meaning from body order.
@@ -302,6 +490,7 @@ fn materialize_function_instance(
     source: &GenericLIRProgram,
     plan: &MonomorphizationPlan,
     instance: &PlannedFunctionInstance,
+    struct_ids: &[TypeSpecializedStructID],
     function_ids: &[TypeSpecializedFunctionID],
     linkage_names: &mut HashSet<String>,
 ) -> TypeSpecializedFunction {
@@ -334,6 +523,7 @@ fn materialize_function_instance(
                 block,
                 closed_block,
                 &identities,
+                struct_ids,
                 function_ids,
                 &planned_calls,
             )
@@ -365,6 +555,7 @@ fn materialize_block(
     block: &GenericLIRBlock,
     closed_block: &PlannedBlockClosure,
     identities: &InstanceIdentityMap,
+    struct_ids: &[TypeSpecializedStructID],
     function_ids: &[TypeSpecializedFunctionID],
     planned_calls: &HashMap<GenericLIRValueID, PlannedCallable>,
 ) -> TypeSpecializedBlock {
@@ -390,7 +581,14 @@ fn materialize_block(
         .iter()
         .zip(&closed_block.instructions)
         .map(|(instruction, closed)| {
-            materialize_instruction(instruction, closed, identities, function_ids, planned_calls)
+            materialize_instruction(
+                instruction,
+                closed,
+                identities,
+                struct_ids,
+                function_ids,
+                planned_calls,
+            )
         })
         .collect();
     let terminator = TypeSpecializedTerminator {
@@ -417,6 +615,7 @@ fn materialize_instruction(
     instruction: &GenericLIRInstruction,
     closed: &PlannedInstructionClosure,
     identities: &InstanceIdentityMap,
+    struct_ids: &[TypeSpecializedStructID],
     function_ids: &[TypeSpecializedFunctionID],
     planned_calls: &HashMap<GenericLIRValueID, PlannedCallable>,
 ) -> TypeSpecializedInstruction {
@@ -424,32 +623,82 @@ fn materialize_instruction(
     let kind = match instruction.kind() {
         GenericLIRInstructionKind::UnitConstant => {
             assert!(closed.materialization.is_none());
+            assert!(closed.aggregate.is_none());
             TypeSpecializedInstructionKind::UnitConstant
         }
         GenericLIRInstructionKind::BooleanConstant(value) => {
             assert!(closed.materialization.is_none());
+            assert!(closed.aggregate.is_none());
             TypeSpecializedInstructionKind::BooleanConstant(*value)
         }
         GenericLIRInstructionKind::IntegerConstant(value) => {
             assert!(closed.materialization.is_none());
+            assert!(closed.aggregate.is_none());
             TypeSpecializedInstructionKind::IntegerConstant(*value)
         }
-        GenericLIRInstructionKind::ConstructStruct { .. } => {
-            unreachable!(
-                "specialization planning rejects struct construction before type-specialized LIR"
-            )
+        GenericLIRInstructionKind::ConstructStruct { initializers, .. } => {
+            assert!(closed.materialization.is_none());
+            let Some(PlannedAggregateOperation::Construct { structure, fields }) =
+                &closed.aggregate
+            else {
+                panic!("planned construction retains its exact nominal closure")
+            };
+            assert_eq!(fields.len(), initializers.len());
+            let structure = struct_ids[structure.index()];
+            TypeSpecializedInstructionKind::ConstructStruct {
+                constructor: TypeSpecializedStructConstructorID::new(structure),
+                initializers: initializers
+                    .iter()
+                    .zip(fields)
+                    .map(|(initializer, planned_field)| {
+                        assert_eq!(initializer.field(), *planned_field);
+                        TypeSpecializedStructFieldInitializer {
+                            field: TypeSpecializedFieldID::new(structure, planned_field.ordinal()),
+                            value: identities.get_value(initializer.value()),
+                        }
+                    })
+                    .collect(),
+            }
         }
-        GenericLIRInstructionKind::ProjectField { .. } => {
-            unreachable!(
-                "specialization planning rejects stored-field projection before type-specialized LIR"
-            )
+        GenericLIRInstructionKind::ProjectField { base, field } => {
+            assert!(closed.materialization.is_none());
+            let Some(PlannedAggregateOperation::Project {
+                structure,
+                field: planned_field,
+            }) = closed.aggregate
+            else {
+                panic!("planned projection retains its exact nominal closure")
+            };
+            assert_eq!(*field, planned_field);
+            TypeSpecializedInstructionKind::ProjectField {
+                base: identities.get_value(*base),
+                field: TypeSpecializedFieldID::new(
+                    struct_ids[structure.index()],
+                    planned_field.ordinal(),
+                ),
+            }
         }
-        GenericLIRInstructionKind::UpdateField { .. } => {
-            unreachable!(
-                "specialization planning rejects stored-field update before type-specialized LIR"
-            )
+        GenericLIRInstructionKind::UpdateField { base, field, value } => {
+            assert!(closed.materialization.is_none());
+            let Some(PlannedAggregateOperation::Update {
+                structure,
+                field: planned_field,
+            }) = closed.aggregate
+            else {
+                panic!("planned update retains its exact nominal closure")
+            };
+            assert_eq!(*field, planned_field);
+            TypeSpecializedInstructionKind::UpdateField {
+                base: identities.get_value(*base),
+                field: TypeSpecializedFieldID::new(
+                    struct_ids[structure.index()],
+                    planned_field.ordinal(),
+                ),
+                value: identities.get_value(*value),
+            }
         }
         GenericLIRInstructionKind::MaterializeCompileTimeTerm { .. } => {
+            assert!(closed.aggregate.is_none());
             let Some(PlannedRuntimeMaterialization::Int32 { value, .. }) = closed.materialization
             else {
                 panic!("readiness proves every materialization representable")
@@ -461,6 +710,7 @@ fn materialize_instruction(
             arguments,
         } => {
             assert!(closed.materialization.is_none());
+            assert!(closed.aggregate.is_none());
             let planned = *planned_calls
                 .get(&instruction.result())
                 .expect("every source call has one exact planned edge");
@@ -656,6 +906,53 @@ impl InstanceIdentityMap {
 impl TypeSpecializationDraft<'_> {
     fn assert_structural_invariants(&self) {
         assert_eq!(self.plan.instances().len(), self.functions.len());
+        assert_eq!(self.plan.struct_instances().len(), self.structs.len());
+
+        // Nominal definitions are complete before any function body can name
+        // them. Every field preserves both its source owner/ordinal and its
+        // type closed under this exact planned nominal instance.
+        for (index, structure) in self.structs.iter().enumerate() {
+            assert_eq!(structure.id, TypeSpecializedStructID::new(self.id, index));
+            assert_eq!(structure.planned_instance.index(), index);
+            let planned = self
+                .plan
+                .struct_instance(structure.planned_instance)
+                .expect("a draft nominal definition retains its planned instance");
+            let source = self
+                .source
+                .struct_definition(structure.source)
+                .expect("a draft nominal definition retains its generic-LIR source");
+            assert_eq!(planned.key().source(), source.id());
+            assert_eq!(structure.type_.term(), planned.key().type_());
+            assert_eq!(
+                self.struct_definition_for_type(structure.type_)
+                    .map(|definition| definition.id),
+                Some(structure.id)
+            );
+            assert_eq!(structure.fields.len(), source.fields().len());
+            assert_eq!(structure.fields.len(), planned.fields().len());
+            for ((field, source_field), closed_field) in structure
+                .fields
+                .iter()
+                .zip(source.fields())
+                .zip(planned.fields())
+            {
+                assert_eq!(field.id.structure(), structure.id);
+                assert_eq!(field.id.ordinal(), source_field.id().ordinal());
+                assert_eq!(field.source, source_field.id());
+                assert_eq!(field.source, closed_field.source());
+                assert_eq!(field.name, source_field.name());
+                assert_eq!(field.declared_type.term(), closed_field.type_());
+                assert_eq!(field.mutability, source_field.mutability());
+                assert_eq!(
+                    self.stored_field(field.id).map(|field| field.id),
+                    Some(field.id)
+                );
+                self.plan
+                    .term(field.declared_type.term())
+                    .expect("a closed nominal field type belongs to the plan");
+            }
+        }
 
         // Each function must remain aligned with both sources of truth that
         // materialization consumes: its planned closed facts and its exact
@@ -788,6 +1085,97 @@ impl TypeSpecializationDraft<'_> {
                         .term(instruction.result_type.term())
                         .expect("a draft result type belongs to its specialization plan");
                     match &instruction.kind {
+                        TypeSpecializedInstructionKind::ConstructStruct {
+                            constructor,
+                            initializers,
+                        } => {
+                            let GenericLIRInstructionKind::ConstructStruct {
+                                initializers: source_initializers,
+                                ..
+                            } = source_instruction.kind()
+                            else {
+                                panic!("a specialized construction retains its source operation")
+                            };
+                            let Some(PlannedAggregateOperation::Construct { structure, fields }) =
+                                &closed_instruction.aggregate
+                            else {
+                                panic!("a specialized construction retains its planned closure")
+                            };
+                            let planned_structure = self
+                                .structs
+                                .get(structure.index())
+                                .expect("a construction's planned structure was materialized");
+                            assert_eq!(constructor.structure(), planned_structure.id);
+                            assert_eq!(instruction.result_type, planned_structure.type_);
+                            assert_eq!(initializers.len(), source_initializers.len());
+                            assert_eq!(initializers.len(), fields.len());
+                            for ((initializer, source_initializer), source_field) in
+                                initializers.iter().zip(source_initializers).zip(fields)
+                            {
+                                assert_eq!(source_initializer.field(), *source_field);
+                                assert_eq!(initializer.field.structure(), planned_structure.id);
+                                assert_eq!(initializer.field.ordinal(), source_field.ordinal());
+                                assert_eq!(
+                                    initializer.value,
+                                    identities.get_value(source_initializer.value())
+                                );
+                            }
+                        }
+                        TypeSpecializedInstructionKind::ProjectField { base, field } => {
+                            let GenericLIRInstructionKind::ProjectField {
+                                base: source_base,
+                                field: source_field,
+                            } = source_instruction.kind()
+                            else {
+                                panic!("a specialized projection retains its source operation")
+                            };
+                            let Some(PlannedAggregateOperation::Project {
+                                structure,
+                                field: planned_field,
+                            }) = closed_instruction.aggregate
+                            else {
+                                panic!("a specialized projection retains its planned closure")
+                            };
+                            assert_eq!(*base, identities.get_value(*source_base));
+                            assert_eq!(*source_field, planned_field);
+                            assert_eq!(field.structure(), self.structs[structure.index()].id);
+                            assert_eq!(field.ordinal(), planned_field.ordinal());
+                            let stored = self
+                                .stored_field(*field)
+                                .expect("a specialized projection field resolves exactly");
+                            assert_eq!(stored.source, planned_field);
+                            assert_eq!(instruction.result_type, stored.declared_type);
+                        }
+                        TypeSpecializedInstructionKind::UpdateField { base, field, value } => {
+                            let GenericLIRInstructionKind::UpdateField {
+                                base: source_base,
+                                field: source_field,
+                                value: source_value,
+                            } = source_instruction.kind()
+                            else {
+                                panic!("a specialized update retains its source operation")
+                            };
+                            let Some(PlannedAggregateOperation::Update {
+                                structure,
+                                field: planned_field,
+                            }) = closed_instruction.aggregate
+                            else {
+                                panic!("a specialized update retains its planned closure")
+                            };
+                            assert_eq!(*base, identities.get_value(*source_base));
+                            assert_eq!(*value, identities.get_value(*source_value));
+                            assert_eq!(*source_field, planned_field);
+                            assert_eq!(field.structure(), self.structs[structure.index()].id);
+                            assert_eq!(field.ordinal(), planned_field.ordinal());
+                            let stored = self
+                                .stored_field(*field)
+                                .expect("a specialized update field resolves exactly");
+                            assert_eq!(stored.source, planned_field);
+                            assert_eq!(
+                                instruction.result_type,
+                                self.structs[structure.index()].type_
+                            );
+                        }
                         TypeSpecializedInstructionKind::Call {
                             callable: TypeSpecializedCallable::Function(target),
                             arguments,
@@ -1662,6 +2050,46 @@ mod tests {
             first_encoder.nominal_struct_identity(first_user),
             repeated_encoder.nominal_struct_identity(repeated_user)
         );
+    }
+
+    #[test]
+    fn monomorphic_dump_disambiguates_same_named_nominal_definitions_and_references() {
+        let prelude = "struct Value { let fromPrelude: Int32 }\n\
+                       alias PreludeValue = Value\n";
+        let user = "struct Value { let fromUser: Bool }\n\
+                    func keepPrelude(value: PreludeValue) -> PreludeValue { return value }\n\
+                    func keepUser(value: Value) -> Value { return value }\n";
+        let first = lower_with_custom_prelude(prelude, user);
+        let repeated = lower_with_custom_prelude(prelude, user);
+        let first =
+            crate::monomorphize_lir(&first).expect("both shadowed nominal signatures should seal");
+        let repeated = crate::monomorphize_lir(&repeated)
+            .expect("the repeated shadowed nominal signatures should seal");
+        let dump = crate::dump_monomorphic_lir(&first);
+
+        assert_eq!(dump, crate::dump_monomorphic_lir(&repeated));
+        assert_eq!(
+            dump.matches("struct Value@struct<").count(),
+            2,
+            "each same-named nominal definition needs one unambiguous dump heading:\n{dump}"
+        );
+        for (function_name, field_name) in
+            [("keepPrelude", "fromPrelude"), ("keepUser", "fromUser")]
+        {
+            let definition = first
+                .struct_definitions()
+                .iter()
+                .find(|definition| definition.fields()[0].name() == field_name)
+                .expect("each lookup domain should retain its exact Value definition");
+            let function_heading = dump
+                .lines()
+                .find(|line| line.starts_with(&format!("function {function_name} ")))
+                .expect("each nominal passthrough should appear in the dump");
+            assert!(
+                function_heading.contains(&format!("Value@struct<{}>", definition.id().index())),
+                "the function signature should name its exact nominal identity: {function_heading}"
+            );
+        }
     }
 
     /// Finds one same-named prelude/user pair in lookup-domain order.

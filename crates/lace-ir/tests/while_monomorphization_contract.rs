@@ -208,7 +208,9 @@ fn assert_monomorphic_cycle(program: &MonomorphicLIRProgram, value_type: Monomor
     let expected_evidence = match value_type {
         MonomorphicLIRType::Int32 => "Marker<Int32> via <anonymous implementation> {}",
         MonomorphicLIRType::Unit => "Marker<Unit> via <anonymous implementation> {}",
-        MonomorphicLIRType::Bool => unreachable!("the contract requests only Int32 and Unit"),
+        MonomorphicLIRType::Bool | MonomorphicLIRType::Struct(_) => {
+            unreachable!("the contract requests only Int32 and Unit")
+        }
     };
     assert_eq!(cycle_evidence.description(), expected_evidence);
     assert_eq!(old.type_(), value_type);

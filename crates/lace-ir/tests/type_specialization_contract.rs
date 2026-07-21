@@ -19,6 +19,88 @@ use lace_source::{BytePosition, SourceID, SourceManager};
 use lace_syntax::ModuleSyntax;
 
 #[test]
+fn nominal_planning_follows_transitive_fields_without_copying_unused_definitions() {
+    let program = lower(
+        "struct Unused { let ignored: Bool }\n\
+         struct Outer { let inner: Inner }\n\
+         struct Inner { let value: Int32 }\n\
+         func preserve(value: Outer) -> Outer { return value }\n",
+    );
+    let [unused, outer, inner] = program.struct_definitions() else {
+        panic!("the fixture should publish three generic-LIR definitions")
+    };
+    let plan = plan_monomorphic_specializations(&program)
+        .expect("the nominal field graph should have a finite concrete closure");
+
+    assert!(plan
+        .struct_instances()
+        .iter()
+        .all(|instance| instance.key().source() != unused.id()));
+    let outer_instance = plan
+        .struct_instances()
+        .iter()
+        .find(|instance| instance.key().source() == outer.id())
+        .expect("the function signature should reserve Outer");
+    let inner_instance = plan
+        .struct_instances()
+        .iter()
+        .find(|instance| instance.key().source() == inner.id())
+        .expect("Outer's field closure should transitively reserve Inner");
+    let [closed_inner] = outer_instance.fields() else {
+        panic!("Outer should retain its one exact closed field")
+    };
+    assert_eq!(closed_inner.source(), outer.fields()[0].id());
+    assert_eq!(closed_inner.type_(), inner_instance.key().type_());
+}
+
+#[test]
+fn nominal_definitions_and_aggregate_operations_specialize_as_one_exact_graph() {
+    let source = "struct Unused { let ignored: Bool }\n\
+                  struct Outer { var inner: Inner\n let marker: Unit }\n\
+                  struct Inner { var value: Int32 }\n\
+                  func make(value: Int32) -> Outer {\n\
+                      return Outer(inner: Inner(value: value), marker: ())\n\
+                  }\n\
+                  func replace(input: Outer, replacement: Int32) -> Int32 {\n\
+                      var current = input\n\
+                      current.inner.value = replacement\n\
+                      return current.inner.value\n\
+                  }\n";
+    let first = specialized_dump(source);
+    let second = specialized_dump(source);
+
+    assert_eq!(
+        first, second,
+        "nominal reservation and forward field references must be deterministic"
+    );
+    assert!(
+        !first.contains("struct Unused"),
+        "unused generic-LIR definitions must not enter the native reachability graph"
+    );
+    assert!(first.contains(
+        "struct Outer [type: Outer]\n  var inner: Inner\n  let marker: Unit\n\
+         struct Inner [type: Inner]\n  var value: Int32\n"
+    ));
+
+    let functions = parse_functions(&first);
+    let make = only_function_named(&functions, "make");
+    assert_body_line(make, "%1 = construct Inner(value: %0) : Inner");
+    assert_body_line(make, "%2 = unit : Unit");
+    assert_body_line(make, "%3 = construct Outer(inner: %1, marker: %2) : Outer");
+
+    let replace = only_function_named(&functions, "replace");
+    for operation in [
+        "%2 = project Outer.inner from %0 : Inner",
+        "%3 = update Inner.value in %2 with %1 : Inner",
+        "%4 = update Outer.inner in %0 with %3 : Outer",
+        "%5 = project Outer.inner from %4 : Inner",
+        "%6 = project Inner.value from %5 : Int32",
+    ] {
+        assert_body_line(replace, operation);
+    }
+}
+
+#[test]
 fn a_direct_type_application_specializes_signatures_values_and_call_results() {
     let dump = specialized_dump(
         "func identity<T>(value: T) -> T { return value }\n\
@@ -356,9 +438,11 @@ struct DumpFunction {
 fn parse_functions(dump: &str) -> Vec<DumpFunction> {
     let mut functions = Vec::new();
     let mut current = None;
+    let mut in_struct_definition = false;
 
     for line in dump.lines() {
         if let Some(header) = line.strip_prefix("function ") {
+            in_struct_definition = false;
             if let Some(function) = current.take() {
                 functions.push(function);
             }
@@ -374,6 +458,15 @@ fn parse_functions(dump: &str) -> Vec<DumpFunction> {
                 signature: signature.trim().trim_end_matches(" {").to_owned(),
                 body: Vec::new(),
             });
+        } else if line.starts_with("struct ") {
+            assert!(
+                current.is_none(),
+                "nominal definitions precede every specialized function"
+            );
+            in_struct_definition = true;
+        } else if in_struct_definition && (line.starts_with("  let ") || line.starts_with("  var "))
+        {
+            continue;
         } else if let Some(function) = current.as_mut() {
             let line = line.trim();
             if !line.is_empty() && line != "}" {

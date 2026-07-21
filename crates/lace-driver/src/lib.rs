@@ -811,6 +811,7 @@ impl CompileFailure {
             LowerGenericLIR { .. } => self.source_failure_class(CompileFailureClass::Unsupported),
             MonomorphizeLIR { .. } => self.source_failure_class(CompileFailureClass::Unsupported),
             GenerateLLVMTargetArtifact { source, .. } => match source.kind() {
+                LLVMCodeGenerationErrorKind::UnsupportedLIR => CompileFailureClass::Unsupported,
                 LLVMCodeGenerationErrorKind::TargetUnavailable => CompileFailureClass::Environment,
                 LLVMCodeGenerationErrorKind::LLVMFailure => CompileFailureClass::Internal,
             },
@@ -3118,11 +3119,43 @@ mod tests {
         };
         assert_eq!(
             diagnostic.message(),
-            "monomorphic LIR currently supports only Bool, Int32, and Unit runtime values"
+            "monomorphic LIR currently supports only Bool, Int32, Unit, and closed nominal struct values"
         );
         assert_eq!(
             diagnostic.primary().message(),
-            "this runtime type is outside the sealed subset of Bool, Int32, and Unit"
+            "this runtime type is outside the sealed logical runtime subset"
+        );
+    }
+
+    #[test]
+    fn compile_llvm_ir_classifies_unlowered_aggregate_lir_as_unsupported_codegen() {
+        let path = temporary_path("lace");
+        fs::write(
+            &path,
+            "struct Point { let x: Int32 }\n\
+             func make() -> Point { return Point(x: 1) }\n",
+        )
+        .unwrap();
+
+        let error = compile_source_files(vec![path.clone()], EmitKind::LLVMIR).unwrap_err();
+
+        fs::remove_file(&path).unwrap();
+
+        assert_eq!(error.class(), CompileFailureClass::Unsupported);
+        assert_eq!(error.domain(), CompileFailureDomain::LLVMCodeGeneration);
+        assert!(error.diagnostics().is_empty());
+        let CompileError::GenerateLLVMTargetArtifact {
+            source_name,
+            source,
+        } = error.error()
+        else {
+            panic!("sealed aggregate LIR should stop at LLVM backend readiness")
+        };
+        assert_eq!(source_name, &path.display().to_string());
+        assert_eq!(source.kind(), LLVMCodeGenerationErrorKind::UnsupportedLIR);
+        assert_eq!(
+            source.to_string(),
+            "LLVM code generation does not support nominal structs or aggregate operations yet"
         );
     }
 

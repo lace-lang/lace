@@ -12,6 +12,5 @@ func replace(input: Counter, replacement: Int32) -> Counter
     return current
 }
 
-// CHECK: error: type specialization does not support stored-field update yet
-// CHECK: this stored-field write is currently preserved only through Generic LIR
+// CHECK: lace: failed to generate LLVM target artifact for {{.*}}struct-update-native-boundary.lace: LLVM code generation does not support nominal structs or aggregate operations yet
 // CHECK-NOT: panicked

@@ -8,6 +8,15 @@
 //! substitution frames, unresolved evidence, or compile-time materialization
 //! because none of those concepts occur in the public monomorphic vocabulary.
 //!
+//! Reachable nominal products cross this boundary as program-owned definitions
+//! rather than anonymous field sequences. A struct, its memberwise constructor,
+//! and each stored field have distinct typed identities, while the constructor
+//! remains a one-to-one view of the struct instead of allocating a redundant
+//! arena. Sealing predeclares every struct identity before closing any field or
+//! function type, so forward and nested/transitive nominal references never
+//! depend on definition order. Logical fields include `Unit`; physical layout
+//! and zero-sized erasure remain backend-lowering decisions.
+//!
 //! A function's control flow is identified independently from how its blocks
 //! happen to be ordered for presentation. Each block identity combines the
 //! exact monomorphic function with the stable index of its specialized source
@@ -26,14 +35,15 @@ use crate::specialization_plan_dump::format_witness;
 use crate::type_specialization::{
     materialize_type_specializations, TypeSpecializationDraft, TypeSpecializedBlock,
     TypeSpecializedBlockID, TypeSpecializedBranchDestination, TypeSpecializedCallable,
-    TypeSpecializedFunction, TypeSpecializedFunctionID, TypeSpecializedInstruction,
-    TypeSpecializedInstructionKind, TypeSpecializedTerminator, TypeSpecializedTerminatorKind,
-    TypeSpecializedType, TypeSpecializedValueID,
+    TypeSpecializedFieldID, TypeSpecializedFunction, TypeSpecializedFunctionID,
+    TypeSpecializedInstruction, TypeSpecializedInstructionKind, TypeSpecializedStructConstructorID,
+    TypeSpecializedStructDefinition, TypeSpecializedStructID, TypeSpecializedTerminator,
+    TypeSpecializedTerminatorKind, TypeSpecializedType, TypeSpecializedValueID,
 };
 use crate::{
     plan_monomorphic_specializations, CanonicalSpecializationTermKind,
-    CanonicalSpecializationValue, GenericLIRBuiltinType, GenericLIRProgram, MonomorphizationError,
-    PlannedCallable, PlannedFunctionOrigin,
+    CanonicalSpecializationValue, GenericLIRBuiltinType, GenericLIRProgram,
+    GenericLIRStoredFieldMutability, MonomorphizationError, PlannedCallable, PlannedFunctionOrigin,
 };
 
 mod kernel_runtime_readiness;
@@ -58,6 +68,71 @@ pub struct MonomorphicLIRFunctionID {
 impl MonomorphicLIRFunctionID {
     const fn new(owner: MonomorphicLIRProgramID, index: usize) -> Self {
         Self { owner, index }
+    }
+}
+
+/// Identifies one reachable nominal struct instance in a sealed program.
+///
+/// The index is stable only inside the exact program owner. Equal-shaped
+/// definitions deliberately receive different identities.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct MonomorphicLIRStructID {
+    owner: MonomorphicLIRProgramID,
+    index: usize,
+}
+
+impl MonomorphicLIRStructID {
+    const fn new(owner: MonomorphicLIRProgramID, index: usize) -> Self {
+        Self { owner, index }
+    }
+
+    /// Returns the stable arena position within the owning program.
+    pub const fn index(self) -> usize {
+        self.index
+    }
+}
+
+/// The memberwise constructor associated with one exact nominal struct.
+///
+/// Constructors form a typed identity namespace because construction and type
+/// identity are different semantic roles. The identity is nevertheless
+/// derived one-to-one from its struct: no second arena can drift out of sync.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct MonomorphicLIRStructConstructorID {
+    structure: MonomorphicLIRStructID,
+}
+
+impl MonomorphicLIRStructConstructorID {
+    const fn new(structure: MonomorphicLIRStructID) -> Self {
+        Self { structure }
+    }
+
+    /// Returns the nominal result type constructed by this identity.
+    pub const fn structure(self) -> MonomorphicLIRStructID {
+        self.structure
+    }
+}
+
+/// Identifies one stored field by nominal owner and declaration ordinal.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct MonomorphicLIRFieldID {
+    structure: MonomorphicLIRStructID,
+    ordinal: usize,
+}
+
+impl MonomorphicLIRFieldID {
+    const fn new(structure: MonomorphicLIRStructID, ordinal: usize) -> Self {
+        Self { structure, ordinal }
+    }
+
+    /// Returns the exact nominal definition that owns this field.
+    pub const fn structure(self) -> MonomorphicLIRStructID {
+        self.structure
+    }
+
+    /// Returns the field's declaration position within its owner.
+    pub const fn ordinal(self) -> usize {
+        self.ordinal
     }
 }
 
@@ -116,6 +191,7 @@ impl MonomorphicLIRBlockID {
 pub struct MonomorphicLIRProgram {
     id: MonomorphicLIRProgramID,
     roots: Vec<MonomorphicLIRFunctionID>,
+    struct_definitions: Vec<MonomorphicLIRStructDefinition>,
     functions: Vec<MonomorphicLIRFunction>,
 }
 
@@ -123,6 +199,36 @@ impl MonomorphicLIRProgram {
     /// Returns the concrete entry roots selected by the generic-LIR root policy.
     pub fn roots(&self) -> &[MonomorphicLIRFunctionID] {
         &self.roots
+    }
+
+    /// Returns reachable nominal definitions in deterministic plan order.
+    pub fn struct_definitions(&self) -> &[MonomorphicLIRStructDefinition] {
+        &self.struct_definitions
+    }
+
+    /// Resolves a nominal identity only when it belongs to this exact program.
+    pub fn struct_definition(
+        &self,
+        id: MonomorphicLIRStructID,
+    ) -> Option<&MonomorphicLIRStructDefinition> {
+        (id.owner == self.id)
+            .then(|| self.struct_definitions.get(id.index))
+            .flatten()
+            .filter(|definition| definition.id == id)
+    }
+
+    /// Resolves the definition denoted by an exact memberwise constructor.
+    pub fn struct_definition_for_constructor(
+        &self,
+        constructor: MonomorphicLIRStructConstructorID,
+    ) -> Option<&MonomorphicLIRStructDefinition> {
+        self.struct_definition(constructor.structure())
+            .filter(|definition| definition.constructor() == constructor)
+    }
+
+    /// Resolves an owner-qualified stored-field identity exactly.
+    pub fn stored_field(&self, id: MonomorphicLIRFieldID) -> Option<&MonomorphicLIRStoredField> {
+        self.struct_definition(id.structure())?.field(id)
     }
 
     /// Returns every reachable function in deterministic discovery order.
@@ -135,6 +241,126 @@ impl MonomorphicLIRProgram {
         (id.owner == self.id)
             .then(|| self.functions.get(id.index))
             .flatten()
+    }
+}
+
+/// Whether source semantics permit replacing one logical stored field.
+///
+/// This remains a logical operation contract. It neither chooses physical
+/// storage nor implies that [`MonomorphicLIRInstructionKind::UpdateField`]
+/// mutates an address in place.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum MonomorphicLIRStoredFieldMutability {
+    /// The field may be supplied during construction but not later replaced.
+    Immutable,
+    /// A functional aggregate update may replace the field's logical value.
+    Mutable,
+}
+
+impl MonomorphicLIRStoredFieldMutability {
+    /// Returns the source introducer represented by this semantic property.
+    pub const fn introducer_spelling(self) -> &'static str {
+        match self {
+            Self::Immutable => "let",
+            Self::Mutable => "var",
+        }
+    }
+
+    /// Reports whether aggregate update is valid for this field.
+    pub const fn permits_replacement(self) -> bool {
+        matches!(self, Self::Mutable)
+    }
+}
+
+/// One logical stored field in a sealed nominal definition.
+#[derive(Debug)]
+pub struct MonomorphicLIRStoredField {
+    id: MonomorphicLIRFieldID,
+    name: String,
+    source_span: Span,
+    type_: MonomorphicLIRType,
+    mutability: MonomorphicLIRStoredFieldMutability,
+}
+
+impl MonomorphicLIRStoredField {
+    /// Returns the field's exact owner-qualified identity.
+    pub const fn id(&self) -> MonomorphicLIRFieldID {
+        self.id
+    }
+
+    /// Returns the source-facing owner-local field name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns the complete source extent of the field declaration.
+    pub const fn source_span(&self) -> Span {
+        self.source_span
+    }
+
+    /// Returns the field's closed logical value type.
+    pub const fn type_(&self) -> MonomorphicLIRType {
+        self.type_
+    }
+
+    /// Returns whether the field has `let` or `var` replacement semantics.
+    pub const fn mutability(&self) -> MonomorphicLIRStoredFieldMutability {
+        self.mutability
+    }
+}
+
+/// One reachable nominal product with all transitive field types closed.
+#[derive(Debug)]
+pub struct MonomorphicLIRStructDefinition {
+    id: MonomorphicLIRStructID,
+    display_name: String,
+    source_span: Span,
+    /// Field count copied before sealing the definition's field sequence.
+    ///
+    /// Exact owner and ordinal checks cannot detect a missing suffix by
+    /// themselves. This private checksum lets publication validation prove the
+    /// sequence is complete without exposing redundant state to clients.
+    indexed_field_count: usize,
+    fields: Vec<MonomorphicLIRStoredField>,
+}
+
+impl MonomorphicLIRStructDefinition {
+    /// Returns this definition's program-owned nominal identity.
+    pub const fn id(&self) -> MonomorphicLIRStructID {
+        self.id
+    }
+
+    /// Returns the canonical closed value type denoted by this definition.
+    pub const fn type_(&self) -> MonomorphicLIRType {
+        MonomorphicLIRType::Struct(self.id)
+    }
+
+    /// Returns the one memberwise constructor associated with this definition.
+    pub const fn constructor(&self) -> MonomorphicLIRStructConstructorID {
+        MonomorphicLIRStructConstructorID::new(self.id)
+    }
+
+    /// Returns the source-facing name, which is diagnostic rather than identity.
+    pub fn display_name(&self) -> &str {
+        &self.display_name
+    }
+
+    /// Returns the complete source extent of the nominal declaration.
+    pub const fn source_span(&self) -> Span {
+        self.source_span
+    }
+
+    /// Returns complete logical fields in declaration order.
+    pub fn fields(&self) -> &[MonomorphicLIRStoredField] {
+        &self.fields
+    }
+
+    /// Resolves a field only when owner, ordinal, and stored identity agree.
+    pub fn field(&self, id: MonomorphicLIRFieldID) -> Option<&MonomorphicLIRStoredField> {
+        (id.structure() == self.id)
+            .then(|| self.fields.get(id.ordinal()))
+            .flatten()
+            .filter(|field| field.id == id)
     }
 }
 
@@ -272,8 +498,12 @@ impl MonomorphicLIRParameter {
     }
 }
 
-/// Runtime types currently admitted by native monomorphization.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Closed logical runtime types admitted by monomorphic LIR.
+///
+/// This vocabulary deliberately precedes physical representation. In
+/// particular, `Unit` and `Struct` values still describe ordinary typed SSA
+/// relationships even when a later backend can erase their storage payload.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum MonomorphicLIRType {
     /// One of the two values of the built-in Bool type.
     Bool,
@@ -281,6 +511,8 @@ pub enum MonomorphicLIRType {
     Unit,
     /// A signed, two's-complement 32-bit integer.
     Int32,
+    /// One exact program-owned nominal product instance.
+    Struct(MonomorphicLIRStructID),
 }
 
 /// One basic block with an explicit terminator.
@@ -393,6 +625,32 @@ pub enum MonomorphicLIRInstructionKind {
     BooleanConstant(bool),
     /// Materializes one signed Int32 constant.
     IntegerConstant(i32),
+    /// Produces one complete nominal product through its typed constructor.
+    ConstructStruct {
+        /// The exact memberwise constructor selected by checked source.
+        constructor: MonomorphicLIRStructConstructorID,
+        /// One owner-qualified operand for every logical field, in order.
+        initializers: Vec<MonomorphicLIRStructFieldInitializer>,
+    },
+    /// Reads one exact logical field from an aggregate SSA value.
+    ProjectField {
+        /// The already-evaluated aggregate value being projected.
+        base: MonomorphicLIRValueID,
+        /// The owner-qualified field selected from `base`.
+        field: MonomorphicLIRFieldID,
+    },
+    /// Produces a copy of an aggregate with one mutable field replaced.
+    ///
+    /// The operation has value semantics: it leaves `base` unchanged and does
+    /// not assert that any address-backed storage exists.
+    UpdateField {
+        /// The aggregate whose other logical fields are preserved.
+        base: MonomorphicLIRValueID,
+        /// The exact mutable field whose value is replaced.
+        field: MonomorphicLIRFieldID,
+        /// The new logical field value.
+        value: MonomorphicLIRValueID,
+    },
     /// Invokes an exact monomorphic function or representable kernel operation.
     ///
     /// Kernel identities whose complete contracts use representable runtime
@@ -406,6 +664,25 @@ pub enum MonomorphicLIRInstructionKind {
         /// Function-local SSA operands in parameter order.
         arguments: Vec<MonomorphicLIRValueID>,
     },
+}
+
+/// One owner-qualified operand of a complete nominal construction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MonomorphicLIRStructFieldInitializer {
+    field: MonomorphicLIRFieldID,
+    value: MonomorphicLIRValueID,
+}
+
+impl MonomorphicLIRStructFieldInitializer {
+    /// Returns the exact logical field initialized by this operand.
+    pub const fn field(self) -> MonomorphicLIRFieldID {
+        self.field
+    }
+
+    /// Returns the typed SSA value assigned to the field.
+    pub const fn value(self) -> MonomorphicLIRValueID {
+        self.value
+    }
 }
 
 /// A resolved callable identity with no overload or generic selection left.
@@ -513,9 +790,10 @@ fn seal_monomorphic_lir(
     draft.assert_kernel_call_contracts();
     validate_kernel_runtime_readiness(draft)?;
 
-    // Publication changes the owner of every surviving identity. Function IDs
-    // are the outermost identity layer, so the complete set must exist before
-    // roots, calls, evidence targets, or function bodies can be translated.
+    // Publication changes the owner of every surviving identity. Nominal and
+    // function IDs are the outermost identity layers, so both complete sets
+    // must exist before definitions, roots, calls, evidence targets, or
+    // function bodies can be translated.
     //
     let raw = NEXT_MONOMORPHIC_PROGRAM_ID
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
@@ -523,6 +801,7 @@ fn seal_monomorphic_lir(
         })
         .expect("monomorphic LIR program identity space exhausted");
     let program_id = MonomorphicLIRProgramID(raw);
+    let struct_identities = MonomorphicStructIdentityMap::predeclare(draft, program_id);
     let function_ids = draft
         .functions
         .iter()
@@ -530,6 +809,11 @@ fn seal_monomorphic_lir(
         .map(|(index, _)| MonomorphicLIRFunctionID::new(program_id, index))
         .collect::<Vec<_>>();
 
+    let struct_definitions = draft
+        .structs
+        .iter()
+        .map(|definition| seal_struct_definition(draft, definition, &struct_identities))
+        .collect::<Result<Vec<_>, MonomorphizationError>>()?;
     let roots = draft
         .roots
         .iter()
@@ -543,16 +827,84 @@ fn seal_monomorphic_lir(
     let functions = draft
         .functions
         .iter()
-        .map(|function| seal_function(draft, function, &function_ids))
+        .map(|function| seal_function(draft, function, &struct_identities, &function_ids))
         .collect::<Result<Vec<_>, MonomorphizationError>>()?;
 
     let program = MonomorphicLIRProgram {
         id: program_id,
         roots,
+        struct_definitions,
         functions,
     };
     program.assert_structural_invariants();
     Ok(program)
+}
+
+/// Seals one complete nominal definition after every nominal ID is available.
+fn seal_struct_definition(
+    draft: &TypeSpecializationDraft<'_>,
+    definition: &TypeSpecializedStructDefinition,
+    identities: &MonomorphicStructIdentityMap,
+) -> Result<MonomorphicLIRStructDefinition, MonomorphizationError> {
+    let source = draft
+        .source
+        .struct_definition(definition.source)
+        .expect("a specialized nominal definition retains its generic-LIR source");
+    assert_eq!(
+        draft
+            .struct_definition_for_type(definition.type_)
+            .map(|resolved| resolved.id),
+        Some(definition.id),
+        "a specialized nominal definition owns its exact closed type"
+    );
+    assert_eq!(
+        definition.fields.len(),
+        source.fields().len(),
+        "a specialized nominal definition retains every generic-LIR field"
+    );
+    let id = identities.get_struct(definition.id);
+    let fields = definition
+        .fields
+        .iter()
+        .zip(source.fields())
+        .map(|(field, source_field)| {
+            assert_eq!(
+                field.source,
+                source_field.id(),
+                "a specialized stored field retains its exact generic-LIR source"
+            );
+            assert_eq!(source_field.name(), field.name);
+            Ok(MonomorphicLIRStoredField {
+                id: identities.get_field(draft, field.id),
+                name: field.name.clone(),
+                source_span: source_field.source_span(),
+                type_: seal_type(
+                    draft,
+                    identities,
+                    field.declared_type,
+                    Some(source_field.annotation_span()),
+                )?,
+                mutability: match field.mutability {
+                    GenericLIRStoredFieldMutability::Immutable => {
+                        MonomorphicLIRStoredFieldMutability::Immutable
+                    }
+                    GenericLIRStoredFieldMutability::Mutable => {
+                        MonomorphicLIRStoredFieldMutability::Mutable
+                    }
+                },
+            })
+        })
+        .collect::<Result<Vec<_>, MonomorphizationError>>()?;
+
+    Ok(MonomorphicLIRStructDefinition {
+        id,
+        display_name: declaration_name(draft.source, source.declaration())
+            .unwrap_or("<anonymous>")
+            .to_owned(),
+        source_span: source.source_span(),
+        indexed_field_count: source.fields().len(),
+        fields,
+    })
 }
 
 /// Seals one type-specialized function under a fresh monomorphic identity.
@@ -563,6 +915,7 @@ fn seal_monomorphic_lir(
 fn seal_function(
     draft: &TypeSpecializationDraft<'_>,
     function: &TypeSpecializedFunction,
+    struct_identities: &MonomorphicStructIdentityMap,
     function_ids: &[MonomorphicLIRFunctionID],
 ) -> Result<MonomorphicLIRFunction, MonomorphizationError> {
     // The planned-instance index aligns the independently predeclared function
@@ -602,11 +955,16 @@ fn seal_function(
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("argument{ordinal}")),
                 value: identities.get_value(parameter.value),
-                type_: seal_type(draft, parameter.type_, function_span)?,
+                type_: seal_type(draft, struct_identities, parameter.type_, function_span)?,
             })
         })
         .collect::<Result<Vec<_>, MonomorphizationError>>()?;
-    let return_type = seal_type(draft, function.return_type, function_span)?;
+    let return_type = seal_type(
+        draft,
+        struct_identities,
+        function.return_type,
+        function_span,
+    )?;
     let evidence = planned
         .evidence()
         .iter()
@@ -623,7 +981,16 @@ fn seal_function(
     let blocks = function
         .blocks
         .iter()
-        .map(|block| seal_block(draft, block, function_ids, &identities, function_span))
+        .map(|block| {
+            seal_block(
+                draft,
+                block,
+                struct_identities,
+                function_ids,
+                &identities,
+                function_span,
+            )
+        })
         .collect::<Result<Vec<_>, MonomorphizationError>>()?;
 
     Ok(MonomorphicLIRFunction {
@@ -644,6 +1011,7 @@ fn seal_function(
 fn seal_block(
     draft: &TypeSpecializationDraft<'_>,
     block: &TypeSpecializedBlock,
+    struct_identities: &MonomorphicStructIdentityMap,
     function_ids: &[MonomorphicLIRFunctionID],
     identities: &MonomorphicFunctionIdentityMap,
     function_span: Option<Span>,
@@ -662,7 +1030,7 @@ fn seal_block(
                 .or(function_span);
             Ok(MonomorphicLIRBlockParameter {
                 value: identities.get_value(parameter.value),
-                type_: seal_type(draft, parameter.type_, span)?,
+                type_: seal_type(draft, struct_identities, parameter.type_, span)?,
                 source_span: parameter.source_span,
             })
         })
@@ -675,6 +1043,7 @@ fn seal_block(
             seal_instruction(
                 draft,
                 instruction,
+                struct_identities,
                 function_ids,
                 identities,
                 block.source_span.or(function_span),
@@ -696,6 +1065,7 @@ fn seal_block(
 fn seal_instruction(
     draft: &TypeSpecializationDraft<'_>,
     instruction: &TypeSpecializedInstruction,
+    struct_identities: &MonomorphicStructIdentityMap,
     function_ids: &[MonomorphicLIRFunctionID],
     identities: &MonomorphicFunctionIdentityMap,
     enclosing_span: Option<Span>,
@@ -716,6 +1086,32 @@ fn seal_instruction(
             })?;
             MonomorphicLIRInstructionKind::IntegerConstant(value)
         }
+        TypeSpecializedInstructionKind::ConstructStruct {
+            constructor,
+            initializers,
+        } => MonomorphicLIRInstructionKind::ConstructStruct {
+            constructor: struct_identities.get_constructor(draft, *constructor),
+            initializers: initializers
+                .iter()
+                .map(|initializer| MonomorphicLIRStructFieldInitializer {
+                    field: struct_identities.get_field(draft, initializer.field),
+                    value: identities.get_value(initializer.value),
+                })
+                .collect(),
+        },
+        TypeSpecializedInstructionKind::ProjectField { base, field } => {
+            MonomorphicLIRInstructionKind::ProjectField {
+                base: identities.get_value(*base),
+                field: struct_identities.get_field(draft, *field),
+            }
+        }
+        TypeSpecializedInstructionKind::UpdateField { base, field, value } => {
+            MonomorphicLIRInstructionKind::UpdateField {
+                base: identities.get_value(*base),
+                field: struct_identities.get_field(draft, *field),
+                value: identities.get_value(*value),
+            }
+        }
         TypeSpecializedInstructionKind::Call {
             callable,
             arguments,
@@ -730,7 +1126,7 @@ fn seal_instruction(
 
     Ok(MonomorphicLIRInstruction {
         result: identities.get_value(instruction.result),
-        result_type: seal_type(draft, instruction.result_type, span)?,
+        result_type: seal_type(draft, struct_identities, instruction.result_type, span)?,
         source_span: instruction.source_span,
         kind,
     })
@@ -783,6 +1179,70 @@ fn seal_terminator(
     MonomorphicLIRTerminator {
         source_span: terminator.source_span,
         kind,
+    }
+}
+
+// Nominal identities must exist as one complete program-owned layer before a
+// definition closes its fields or a function closes its signature. This map
+// sealing then resolves a closed type through the draft's plan-backed nominal
+// index before translating that exact identity. It never scans definitions or
+// treats an equal-looking field sequence as identity.
+struct MonomorphicStructIdentityMap {
+    structs: HashMap<TypeSpecializedStructID, MonomorphicLIRStructID>,
+}
+
+impl MonomorphicStructIdentityMap {
+    /// Predeclares the complete reachable nominal arena under the new owner.
+    fn predeclare(
+        draft: &TypeSpecializationDraft<'_>,
+        output_program: MonomorphicLIRProgramID,
+    ) -> Self {
+        let mut structs = HashMap::new();
+        for (index, definition) in draft.structs.iter().enumerate() {
+            assert_eq!(
+                definition.planned_instance.index(),
+                index,
+                "type-specialized nominal presentation follows planned arena order"
+            );
+            let output = MonomorphicLIRStructID::new(output_program, index);
+            assert!(
+                structs.insert(definition.id, output).is_none(),
+                "a type-specialized nominal identity is declared once"
+            );
+        }
+        Self { structs }
+    }
+
+    /// Resolves one predeclared specialized nominal identity exactly.
+    fn get_struct(&self, source: TypeSpecializedStructID) -> MonomorphicLIRStructID {
+        *self
+            .structs
+            .get(&source)
+            .expect("every specialized nominal reference names a declared struct")
+    }
+
+    /// Resolves a constructor only after proving its source definition exists.
+    fn get_constructor(
+        &self,
+        draft: &TypeSpecializationDraft<'_>,
+        source: TypeSpecializedStructConstructorID,
+    ) -> MonomorphicLIRStructConstructorID {
+        draft
+            .struct_definition(source.structure())
+            .expect("a specialized constructor names its draft-owned definition");
+        MonomorphicLIRStructConstructorID::new(self.get_struct(source.structure()))
+    }
+
+    /// Translates a field after checking its exact source owner and ordinal.
+    fn get_field(
+        &self,
+        draft: &TypeSpecializationDraft<'_>,
+        source: TypeSpecializedFieldID,
+    ) -> MonomorphicLIRFieldID {
+        draft
+            .stored_field(source)
+            .expect("a specialized field reference names one exact stored field");
+        MonomorphicLIRFieldID::new(self.get_struct(source.structure()), source.ordinal())
     }
 }
 
@@ -948,6 +1408,7 @@ fn seal_planned_callable(
 
 fn seal_type(
     draft: &TypeSpecializationDraft<'_>,
+    struct_identities: &MonomorphicStructIdentityMap,
     type_: TypeSpecializedType,
     span: Option<Span>,
 ) -> Result<MonomorphicLIRType, MonomorphizationError> {
@@ -965,14 +1426,27 @@ fn seal_type(
         CanonicalSpecializationTermKind::Concrete(CanonicalSpecializationValue::BuiltinType(
             GenericLIRBuiltinType::Unit,
         )) => Ok(MonomorphicLIRType::Unit),
+        CanonicalSpecializationTermKind::Concrete(
+            CanonicalSpecializationValue::NominalStructType(source),
+        ) => {
+            let specialized = draft
+                .struct_definition_for_type(type_)
+                .expect("a sealed nominal type retains its specialized definition");
+            let structure = struct_identities.get_struct(specialized.id);
+            assert_eq!(
+                specialized.source, *source,
+                "a closed nominal type retains its exact generic-LIR origin"
+            );
+            Ok(MonomorphicLIRType::Struct(structure))
+        }
         CanonicalSpecializationTermKind::FunctionType { .. } => Err(readiness_error(
             "monomorphic LIR does not support first-class function values yet",
             "this runtime use of a function type requires function-value representation and ABI lowering",
             span,
         )),
         _ => Err(readiness_error(
-            "monomorphic LIR currently supports only Bool, Int32, and Unit runtime values",
-            "this runtime type is outside the sealed subset of Bool, Int32, and Unit",
+            "monomorphic LIR currently supports only Bool, Int32, Unit, and closed nominal struct values",
+            "this runtime type is outside the sealed logical runtime subset",
             span,
         )),
     }

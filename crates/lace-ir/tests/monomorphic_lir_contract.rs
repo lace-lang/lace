@@ -53,6 +53,18 @@ fn sealed_program_exposes_only_runtime_operations_after_type_value_and_evidence_
                     MonomorphicLIRInstructionKind::BooleanConstant(_) => {}
                     MonomorphicLIRInstructionKind::UnitConstant => {}
                     MonomorphicLIRInstructionKind::IntegerConstant(_) => {}
+                    MonomorphicLIRInstructionKind::ConstructStruct { initializers, .. } => {
+                        assert!(initializers
+                            .iter()
+                            .all(|initializer| initializer.value().function() == function.id()));
+                    }
+                    MonomorphicLIRInstructionKind::ProjectField { base, .. } => {
+                        assert_eq!(base.function(), function.id());
+                    }
+                    MonomorphicLIRInstructionKind::UpdateField { base, value, .. } => {
+                        assert_eq!(base.function(), function.id());
+                        assert_eq!(value.function(), function.id());
+                    }
                     MonomorphicLIRInstructionKind::Call {
                         callable,
                         arguments,
@@ -312,11 +324,11 @@ fn unsupported_concrete_runtime_types_fail_before_a_program_is_published() {
 
     assert_eq!(
         diagnostic.message(),
-        "monomorphic LIR currently supports only Bool, Int32, and Unit runtime values"
+        "monomorphic LIR currently supports only Bool, Int32, Unit, and closed nominal struct values"
     );
     assert_eq!(
         diagnostic.primary().message(),
-        "this runtime type is outside the sealed subset of Bool, Int32, and Unit"
+        "this runtime type is outside the sealed logical runtime subset"
     );
     assert_eq!(diagnostic.primary().span().start().offset(), 0);
     assert_eq!(
@@ -464,6 +476,7 @@ fn assert_runtime_type(type_: MonomorphicLIRType) {
         MonomorphicLIRType::Bool => {}
         MonomorphicLIRType::Unit => {}
         MonomorphicLIRType::Int32 => {}
+        MonomorphicLIRType::Struct(_) => {}
     }
 }
 

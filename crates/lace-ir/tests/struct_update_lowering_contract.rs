@@ -311,7 +311,7 @@ fn updating_one_local_does_not_change_an_independently_bound_copy() {
 }
 
 #[test]
-fn reachable_update_stops_at_a_focused_specialization_boundary() {
+fn reachable_update_preserves_its_mutable_field_through_monomorphization() {
     let lir = lower(
         "struct Counter { var value: Int32 }\n\
          func replace(input: Counter, value: Int32) -> Counter {\n\
@@ -320,19 +320,30 @@ fn reachable_update_stops_at_a_focused_specialization_boundary() {
              return current\n\
          }\n",
     );
-    let error = monomorphize_lir(&lir)
-        .expect_err("stored-field update has not yet reached type-specialized LIR");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("one reachable update should produce one capability diagnostic");
+    let monomorphic = monomorphize_lir(&lir)
+        .expect("reachable stored-field update should enter sealed monomorphic LIR");
+    let [definition] = monomorphic.struct_definitions() else {
+        panic!("Counter should be the one reachable nominal definition")
+    };
+    let update = monomorphic.functions()[0].blocks()[0]
+        .instructions()
+        .iter()
+        .find(|instruction| {
+            matches!(
+                instruction.kind(),
+                lace_ir::MonomorphicLIRInstructionKind::UpdateField { .. }
+            )
+        })
+        .expect("replace should retain one sealed update");
+    let lace_ir::MonomorphicLIRInstructionKind::UpdateField { field, .. } = update.kind() else {
+        unreachable!("the preceding search found update")
     };
 
+    assert_eq!(*field, definition.fields()[0].id());
+    assert!(definition.fields()[0].mutability().permits_replacement());
     assert_eq!(
-        diagnostic.message(),
-        "type specialization does not support stored-field update yet"
-    );
-    assert_eq!(
-        diagnostic.primary().message(),
-        "this stored-field write is currently preserved only through Generic LIR"
+        update.result_type(),
+        lace_ir::MonomorphicLIRType::Struct(definition.id())
     );
 }
 

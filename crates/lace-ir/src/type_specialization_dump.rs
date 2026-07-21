@@ -1,5 +1,7 @@
 //! Deterministic observation surface for the private type-specialized draft.
 //!
+//! Reachable nominal definitions render before executable bodies so forward
+//! field references can be inspected independently from reservation order.
 //! Stable block identity is printed independently from presentation order,
 //! entry role, and optional display metadata. Branches name only that identity
 //! and carry their ordered block arguments explicitly, matching the semantics
@@ -28,6 +30,25 @@ pub fn dump_type_specialized_lir(
 
 fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
     let mut output = String::new();
+    for structure in &draft.structs {
+        writeln!(
+            output,
+            "struct {} [type: {}]",
+            struct_name(draft, structure.source),
+            format_term(draft.source, draft.plan, structure.type_.term())
+        )
+        .expect("writing to a string cannot fail");
+        for field in &structure.fields {
+            writeln!(
+                output,
+                "  {} {}: {}",
+                field.mutability.introducer_spelling(),
+                field.name,
+                format_term(draft.source, draft.plan, field.declared_type.term())
+            )
+            .expect("writing to a string cannot fail");
+        }
+    }
     for function in &draft.functions {
         let name = function_name(draft, function.template);
         let parameters = function
@@ -121,6 +142,63 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                         writeln!(output, "    %{result} = integer {value} : {type_}")
                             .expect("writing to a string cannot fail");
                     }
+                    TypeSpecializedInstructionKind::ConstructStruct {
+                        constructor,
+                        initializers,
+                    } => {
+                        let definition = draft
+                            .struct_definition(constructor.structure())
+                            .expect("a rendered constructor belongs to its draft");
+                        let initializers = initializers
+                            .iter()
+                            .map(|initializer| {
+                                let field = draft
+                                    .stored_field(initializer.field)
+                                    .expect("a rendered initializer field belongs to its draft");
+                                format!("{}: %{}", field.name, initializer.value.index())
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        writeln!(
+                            output,
+                            "    %{result} = construct {}({initializers}) : {type_}",
+                            struct_name(draft, definition.source)
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
+                    TypeSpecializedInstructionKind::ProjectField { base, field } => {
+                        let definition = draft
+                            .struct_definition(field.structure())
+                            .expect("a rendered projection owner belongs to its draft");
+                        let field = draft
+                            .stored_field(*field)
+                            .expect("a rendered projection field belongs to its draft");
+                        writeln!(
+                            output,
+                            "    %{result} = project {}.{} from %{} : {type_}",
+                            struct_name(draft, definition.source),
+                            field.name,
+                            base.index()
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
+                    TypeSpecializedInstructionKind::UpdateField { base, field, value } => {
+                        let definition = draft
+                            .struct_definition(field.structure())
+                            .expect("a rendered update owner belongs to its draft");
+                        let field = draft
+                            .stored_field(*field)
+                            .expect("a rendered update field belongs to its draft");
+                        writeln!(
+                            output,
+                            "    %{result} = update {}.{} in %{} with %{} : {type_}",
+                            struct_name(draft, definition.source),
+                            field.name,
+                            base.index(),
+                            value.index()
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
                     TypeSpecializedInstructionKind::Call {
                         callable,
                         arguments,
@@ -176,6 +254,27 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
         }
     }
     output
+}
+
+fn struct_name<'source>(
+    draft: &TypeSpecializationDraft<'source>,
+    id: crate::GenericLIRStructID,
+) -> &'source str {
+    let definition = draft
+        .source
+        .struct_definition(id)
+        .expect("a draft nominal identity retains its source definition");
+    let declaration = draft
+        .source
+        .declaration(definition.declaration())
+        .expect("a source nominal definition retains its declaration");
+    draft
+        .source
+        .binding(declaration.binding())
+        .expect("a source nominal declaration retains its binding")
+        .name()
+        .text()
+        .unwrap_or("<anonymous>")
 }
 
 fn format_block_id(index: usize) -> String {

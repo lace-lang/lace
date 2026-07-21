@@ -4,20 +4,38 @@
 // Each source fixture passes through checking, generic LIR, and explicit
 // monomorphization before LLVM can observe it. These tests therefore state the
 // backend's contract in Lace terms while acknowledging a narrower LLVM value
-// model: Bool and Int32 stay first-class, but Unit-producing and Unit-consuming
-// positions are erased consistently from function signatures, calls, and
-// returns. Either artifact format must materialize the resulting program.
+// model: Bool and Int32 stay first-class, Unit-producing and Unit-consuming
+// positions are erased consistently, and the newer nominal-aggregate vocabulary
+// stops at an explicit unsupported-capability boundary. Every program admitted
+// by that boundary must materialize in either artifact format.
 
 use std::collections::HashSet;
 
 use lace_codegen_llvm::{
-    generate_target_artifact_with_llvm, LLVMCodeGenerationError, Target, TargetArtifact,
-    TargetArtifactFormat,
+    generate_target_artifact_with_llvm, LLVMCodeGenerationError, LLVMCodeGenerationErrorKind,
+    Target, TargetArtifact, TargetArtifactFormat,
 };
 use lace_ir::{
     MonomorphicLIRCallable, MonomorphicLIRFunction, MonomorphicLIRInstructionKind,
     MonomorphicLIRKernelIntrinsic, MonomorphicLIRProgram,
 };
+
+#[test]
+fn nominal_structs_stop_at_a_deliberate_backend_capability_boundary() {
+    let program = monomorphic_program(
+        "struct Point { let x: Int32 }\n\
+         func make() -> Point { return Point(x: 1) }\n",
+    );
+
+    let error = generate_llvm_ir(&program)
+        .expect_err("aggregate LLVM lowering remains owned by the following increment");
+
+    assert_eq!(error.kind(), LLVMCodeGenerationErrorKind::UnsupportedLIR);
+    assert_eq!(
+        error.to_string(),
+        "LLVM code generation does not support nominal structs or aggregate operations yet"
+    );
+}
 
 #[test]
 fn generates_textual_llvm_ir_and_host_object_for_a_linkable_main() {
@@ -704,7 +722,7 @@ fn monomorphize_checked_program(checked: &lace_sema::CheckedProgram) -> Monomorp
     use lace_ir::{lower_checked_program, monomorphize_lir};
 
     let generic = lower_checked_program(checked)
-        .expect("the struct-free code-generation fixture should lower to generic LIR");
+        .expect("the code-generation contract source should lower to generic LIR");
     monomorphize_lir(&generic).unwrap_or_else(|error| {
         panic!(
             "test source should seal as monomorphic LIR: {:?}",
@@ -751,6 +769,9 @@ fn only_called_function<'program>(
             MonomorphicLIRInstructionKind::BooleanConstant(_)
             | MonomorphicLIRInstructionKind::IntegerConstant(_)
             | MonomorphicLIRInstructionKind::UnitConstant
+            | MonomorphicLIRInstructionKind::ConstructStruct { .. }
+            | MonomorphicLIRInstructionKind::ProjectField { .. }
+            | MonomorphicLIRInstructionKind::UpdateField { .. }
             | MonomorphicLIRInstructionKind::Call {
                 callable: MonomorphicLIRCallable::KernelIntrinsic(_),
                 ..

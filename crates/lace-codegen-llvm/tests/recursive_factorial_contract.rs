@@ -228,7 +228,10 @@ fn monomorphic_function_calls(function: &MonomorphicLIRFunction) -> Vec<Monomorp
             } => Some(*target),
             MonomorphicLIRInstructionKind::UnitConstant
             | MonomorphicLIRInstructionKind::BooleanConstant(_)
-            | MonomorphicLIRInstructionKind::IntegerConstant(_) => None,
+            | MonomorphicLIRInstructionKind::IntegerConstant(_)
+            | MonomorphicLIRInstructionKind::ConstructStruct { .. }
+            | MonomorphicLIRInstructionKind::ProjectField { .. }
+            | MonomorphicLIRInstructionKind::UpdateField { .. } => None,
             MonomorphicLIRInstructionKind::Call {
                 callable: MonomorphicLIRCallable::KernelIntrinsic(intrinsic),
                 ..

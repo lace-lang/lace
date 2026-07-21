@@ -162,25 +162,33 @@ fn equal_shaped_owners_keep_distinct_projection_identities() {
 }
 
 #[test]
-fn reachable_projection_stops_at_a_focused_specialization_boundary() {
+fn reachable_projection_preserves_its_owner_qualified_field_through_monomorphization() {
     let lir = lower(
         "struct Point { let value: Int32 }\n\
          func read(input: Point) -> Int32 { return input.value }\n",
     );
-    let error = monomorphize_lir(&lir)
-        .expect_err("stored-field projection has not yet reached type-specialized LIR");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("one reachable projection should produce one capability diagnostic");
+    let monomorphic = monomorphize_lir(&lir)
+        .expect("reachable stored-field projection should enter sealed monomorphic LIR");
+    let [definition] = monomorphic.struct_definitions() else {
+        panic!("Point should be the one reachable nominal definition")
+    };
+    let projection = monomorphic.functions()[0].blocks()[0]
+        .instructions()
+        .iter()
+        .find(|instruction| {
+            matches!(
+                instruction.kind(),
+                lace_ir::MonomorphicLIRInstructionKind::ProjectField { .. }
+            )
+        })
+        .expect("read should retain one sealed projection");
+    let lace_ir::MonomorphicLIRInstructionKind::ProjectField { field, .. } = projection.kind()
+    else {
+        unreachable!("the preceding search found projection")
     };
 
-    assert_eq!(
-        diagnostic.message(),
-        "type specialization does not support stored-field projection yet"
-    );
-    assert_eq!(
-        diagnostic.primary().message(),
-        "this stored-field read is currently preserved only through Generic LIR"
-    );
+    assert_eq!(*field, definition.fields()[0].id());
+    assert_eq!(projection.result_type(), lace_ir::MonomorphicLIRType::Int32);
 }
 
 fn assert_projection(
