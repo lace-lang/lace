@@ -437,6 +437,27 @@ The logical operators `and` and `or` are built-in syntax with hardcoded short-ci
 > Function declarations may eventually carry a *differentiability annotation* indicating that the function is suitable for automatic differentiation.
 > The syntax and semantics for this are still being designed; see [Automatic Differentiation](./autodiff.md).
 
+Foreign Function Declarations
+-----------------------------
+
+A foreign function declaration is a distinct bodyless form that names an
+implementation outside Lace:
+
+```
+import C
+
+foreign("C", symbol: "inspect") unsafe func inspect(
+    in value: C.Int
+) -> Unit;
+```
+
+The linkage clause, required unsafe contract, explicit terminator, admitted
+signature types, and exact symbol identity are specified under [Foreign
+Interoperation](./foreign-interoperation.md#foreign-function-declarations).
+Foreign functions keep ordinary Lace declaration and callable identities, but
+they are neither ordinary functions with omitted bodies nor compiler
+intrinsics.
+
 Struct Declarations
 -------------------
 

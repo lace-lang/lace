@@ -1127,6 +1127,23 @@ case .West: "West"
 
 Each arm must produce a value, and the `match` must be exhaustive.
 
+Unsafe Expressions
+------------------
+
+An `unsafe` expression authorizes one call whose function type carries the
+unsafe effect:
+
+```
+let result = unsafe foreign_operation(argument)
+```
+
+The marker applies to that exact call and does not disable other language or
+ABI checks. The initial surface has no unsafe block, and a marker on a safe call
+is diagnosed as misleading. Argument evaluation otherwise follows the ordinary
+left-to-right call rules. See [Unsafe Callable Contracts And
+Calls](./foreign-interoperation.md#unsafe-callable-contracts-and-calls) for the
+complete initial contract.
+
 Try Expressions
 ----------------
 

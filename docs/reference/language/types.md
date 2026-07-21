@@ -176,6 +176,13 @@ In addition, two pairs of platform-dependent integer types are provided:
 | `Size` | `USize` | A pointer-sized integer type |
 
 `Int`, `UInt`, `Size`, and `USize` are distinct types, not platform-dependent aliases for a fixed-width type.
+Their platform dependence does not give them a C ABI. Ordinary Lace integer
+and Boolean types have no implied foreign layout, even when a particular
+target happens to represent one with the same number of bits as a C type. Use
+the target-owned types specified under [Foreign
+Interoperation](./foreign-interoperation.md#target-owned-c-and-posix-types) in
+a foreign signature.
+
 The following containment relationships are guaranteed:
 
 * `Int` can hold all values of `Int32`.
@@ -403,6 +410,15 @@ An implementation may use any internal representation, but the representation ca
 `Unit` is the implicit result type of ordinary functions that do not declare a result type.
 A function whose result type is definitionally equal to `Unit` may fall through to its closing brace, which implicitly returns `()`.
 See [Function Completion](./statements.md#function-completion) for the return and reachability rules.
+
+Direct native lowering may erase the unique Unit payload without erasing the
+language value: Unit results lower to `void`, and direct Unit parameters and
+operands occupy no machine-value slot. Stored Unit instead requires a legal
+non-`void`, zero-sized representation. A pointer or reference to a Unit place
+remains semantically meaningful even when a load or store performs no payload
+work; its physical representation and zero-sized-place address identity remain
+memory-model questions. The C boundary applies the more specific [Unit and C
+`void`](./foreign-interoperation.md#unit-and-c-void) rules.
 
 ```
 func empty_tuple_fallthrough() -> Tuple<>
@@ -705,14 +721,20 @@ Between the parameter list and `->`, a function type may include zero or more *e
 | `raises X` | The function may raise errors of type `X`. A function type with `raises Never` is equivalent to one without a `raises` clause. |
 | `async` | The function may suspend execution (i.e., it may `await` internally). |
 | `accessor` | The function is a coroutine that `yield`s exactly once, as used by `property` and `subscript` accessors. |
+| `unsafe` | Calling the function requires an explicit `unsafe` expression that accepts its documented safety obligations. |
 
 ```
 Func (String) raises IOError -> Data
 Func (URL) async raises NetworkError -> Response
 Func () async -> Unit
+Func (C.RawPtr) unsafe -> Unit
 ```
 
-A function type without any effect clauses describes a function that is synchronous and cannot raise.
+A function type without any effect clauses describes a function that is
+synchronous, cannot raise, and does not require unsafe authorization merely to
+call it. See [Unsafe Callable Contracts And
+Calls](./foreign-interoperation.md#unsafe-callable-contracts-and-calls) for the
+initial unsafe effect.
 
 > **TODO:**
 >
@@ -1282,7 +1304,14 @@ For most Lace code, borrow types are the appropriate mechanism for passing value
 
 > Note:
 >
-> If and when Lace introduces an unsafe pointer type, it is expected to take the form `Ptr<T>` where the type argument `T` may include access-mode (and eventually address-space) qualifiers, e.g., `Ptr<readonly Int>`.
+> General unsafe Lace pointers remain future work. The initial foreign
+> interface instead supplies opaque `C.Ptr<T>` and `C.RawPtr` carrier types.
+> `C.Ptr<T>` accepts an ordinary foreign object type as `T`; it does not place
+> `readonly T`, `ref T`, or another reference type in a generic argument.
+> Future const, access, or address-space behavior must use pointer-specific
+> capabilities or types rather than contradicting the rule that reference
+> types are not generic arguments. See [Target-Owned C And POSIX
+> Types](./foreign-interoperation.md#target-owned-c-and-posix-types).
 
 ### Parameter-Passing Modes
 

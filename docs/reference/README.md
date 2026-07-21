@@ -52,6 +52,10 @@ environment profiles, and explicit native inputs.
 
 * [Types and Values](./language/types.md) --- What constitutes a value in Lace, the taxonomy of types, generics, optional types, and the key properties of the type system.
 
+* [Foreign Interoperation](./language/foreign-interoperation.md) --- Explicit
+  unsafe foreign declarations, target-owned C and POSIX types, Unit/`void`
+  normalization, and native-link dependency boundaries.
+
 * [Naming Conventions](./language/naming-conventions.md) --- The standard naming conventions for types, functions, variables, constants, and other declarations in Lace code.
 
 * [Automatic Differentiation](./language/autodiff.md) --- Planned support for first-class automatic differentiation: key language touchpoints and design direction.

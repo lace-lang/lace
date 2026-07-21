@@ -60,6 +60,36 @@ profiles and naming additional native inputs remains to be specified, but a
 build tool must not infer those dependencies merely from the presence of a
 foreign declaration or a calling convention the compiler understands.
 
+### Native Inputs
+
+An artifact build request may name native inputs explicitly. The initial typed
+inventory distinguishes object-file paths, static-library paths, dynamic-
+library names, and library-search paths. Paths originating in package metadata
+are resolved relative to the package directory; command-line and programmatic
+requests must state their own path base. All entries occupy one ordered typed
+sequence rather than parallel per-kind collections, preserving relative object,
+archive, library, and search-path placement wherever the selected linker gives
+it meaning.
+
+Native inputs supplied by an environment profile are recorded separately from
+inputs supplied by the artifact or command. A profile may provide an ordered
+startup prefix and support-library suffix; the final link sequence is that
+prefix, followed by the artifact's ordered inputs, followed by the profile
+suffix. This merge rule retains provenance while making archive placement
+deterministic. A foreign declaration never adds a native input by itself, and
+the C calling convention never implies libc. A reachable unresolved symbol may
+remain in an object artifact; an executable request that cannot resolve it
+produces a structured link failure containing the selected linker, target,
+typed inputs, captured diagnostics, and reachable foreign-symbol inventory. It
+names a particular unresolved symbol when the linker or a portable inspection
+step identifies one. See [Environment And Link
+Dependencies](../language/foreign-interoperation.md#environment-and-link-dependencies).
+
+The structured-metadata spelling for these typed entries remains to be
+specified alongside package build implementation. This is not permission for
+an implementation to replace the typed inventory with one unstructured shell
+command or an implicit host search.
+
 ### Artifact Type
 
 The type of a build artifact is declared via the **Type** setting in the [structured metadata](./structured-metadata.md) of its primary document.
