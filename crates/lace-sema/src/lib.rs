@@ -167,11 +167,12 @@ pub use locals::{
     HIRStoredFieldPlaceProjection, LocalBindingID, LocalBindingMutability,
 };
 pub use modules::{
-    CheckedModule, CheckedModuleInventory, CheckedModuleProvenance, EnvironmentModuleKind,
-    EnvironmentModuleRole, EnvironmentModuleSyntaxInput, KnownEnvironmentModule,
-    LogicalModuleSyntaxInput, ModuleName, ModuleProviderClosure, ModuleProviderClosureStore,
-    ModuleSourceChunk, ModuleSyntaxInput, ProviderVisibilityContext, SemanticProgramCheckError,
-    SemanticProgramInput, SemanticProgramInputError,
+    CheckedModule, CheckedModuleImportEdge, CheckedModuleImportGraph,
+    CheckedModuleImportProvenance, CheckedModuleInventory, CheckedModuleProvenance,
+    EnvironmentModuleKind, EnvironmentModuleRole, EnvironmentModuleSyntaxInput,
+    KnownEnvironmentModule, LogicalModuleSyntaxInput, ModuleName, ModuleProviderClosure,
+    ModuleProviderClosureStore, ModuleSourceChunk, ModuleSyntaxInput, ProviderVisibilityContext,
+    SemanticProgramCheckError, SemanticProgramInput, SemanticProgramInputError,
 };
 pub use operator_metadata::{
     OperatorCallable, OperatorCallableRole, OperatorDeclaration, OperatorKey,
@@ -251,12 +252,12 @@ use lace_syntax::{
     GenericApplicationExpressionSyntax, GenericParameterSyntax, IdentifierExpressionSyntax,
     IfStatementSyntax, ImplementationDeclarationSyntax, ImportDeclarationSyntax,
     InfixOperatorSequenceExpressionSyntax, InterfaceDeclarationSyntax, InterfaceRequirementSyntax,
-    KernelDeclarationSyntax, ModuleSyntax, ParameterSyntax, ParsedDeclarationScrapReference,
-    ParsedStatementScrapReference, ParsedStructBodyScrapReference, ReturnStatementSyntax,
-    ScrapReferenceStatementSyntax, ScrapReferenceSyntax, SimpleBindingPatternAtomSyntax,
-    SomeExpressionSyntax, StatementSequenceSyntax, StatementSyntax, StoredFieldDeclarationSyntax,
-    StoredFieldIntroducerSyntax, StructBodyElementSyntax, StructDeclarationSyntax,
-    WhereClauseSyntax, WhereConstraintSyntax,
+    KernelDeclarationSyntax, MemberAccessExpressionSyntax, ModuleSyntax, ParameterSyntax,
+    ParsedDeclarationScrapReference, ParsedStatementScrapReference, ParsedStructBodyScrapReference,
+    ReturnStatementSyntax, ScrapReferenceStatementSyntax, ScrapReferenceSyntax,
+    SimpleBindingPatternAtomSyntax, SomeExpressionSyntax, StatementSequenceSyntax, StatementSyntax,
+    StoredFieldDeclarationSyntax, StoredFieldIntroducerSyntax, StructBodyElementSyntax,
+    StructDeclarationSyntax, WhereClauseSyntax, WhereConstraintSyntax,
 };
 
 /// Checks one parsed module against the compiler kernel only.
@@ -479,11 +480,11 @@ pub fn check_modules_with_prelude_and_scrap_input(
 /// Checks one structured inventory of semantic program components atomically.
 ///
 /// Environment components are ordinary Lace syntax selected by a trusted
-/// driver role; their presence does not create an import edge. Known catalog
-/// and availability policy survive into successful output. Automatic-import
-/// policy is structurally validated but rejected as an unsupported capability
-/// until import resolution can construct its promised visibility edges. Invalid
-/// relationships among these trusted inventories return
+/// driver role; activation alone does not create an import edge. Known catalog
+/// and availability policy survive into successful output. Explicit source and
+/// primary automatic imports resolve to exact activated module identities before
+/// any provider-sensitive subsystem seals. Invalid relationships among these
+/// trusted inventories return
 /// [`SemanticProgramCheckError::InvalidInput`]; they are integration failures,
 /// not malformed Lace source and therefore do not manufacture diagnostics.
 pub fn check_semantic_program(
@@ -493,9 +494,6 @@ pub fn check_semantic_program(
     input
         .validate()
         .map_err(SemanticProgramCheckError::InvalidInput)?;
-    if let Some(role) = input.automatic_environment_imports().first() {
-        return Err(SemanticProgramCheckError::UnsupportedAutomaticImport { role: *role });
-    }
     let validated_kernel = kernel::ValidatedKernelSyntax::validate(kernel)
         .map_err(SemanticProgramCheckError::Semantic)?;
     let roles = input
@@ -2270,10 +2268,9 @@ struct IndexedImplementation<'syntax> {
 
 /// Module-owned shell retained for import resolution after syntax indexing.
 ///
-/// Import declarations still emit the explicit unsupported-feature diagnostic
-/// before a checked program can be published. Keeping the exact owner and
-/// source coordinate here lets later resolution consume indexed syntax instead
-/// of rediscovering imports from CST.
+/// Keeping the exact owner and source coordinate lets the dedicated graph phase
+/// resolve catalog spelling, profile availability, activation, and provenance
+/// without rediscovering imports from CST.
 #[derive(Clone, Copy)]
 struct IndexedImport<'syntax> {
     module: ModuleID,
@@ -2636,6 +2633,15 @@ enum TypeExpressionResolutionEnvironment<'signature> {
         generic_parameters: &'signature [GenericParameterSignature],
     },
     Telescope(GenericTelescopeTypeEnvironment<'signature>),
+}
+
+impl TypeExpressionResolutionEnvironment<'_> {
+    fn starting_scope(self) -> ScopeID {
+        match self {
+            Self::Scoped { starting_scope, .. } => starting_scope,
+            Self::Telescope(environment) => environment.annotation_scope,
+        }
+    }
 }
 
 /// Source and ambient knowledge consumed by one generic-telescope judgment.
@@ -3213,6 +3219,8 @@ struct SemanticChecker<'syntax> {
     module_layout: SemanticModuleLayout,
     /// Shared module-level visibility selected from every lexical scope owner.
     module_provider_closures: ModuleProviderClosureStore,
+    /// Canonical direct imports resolved before provider closures are sealed.
+    module_imports: CheckedModuleImportGraph,
     types: TypeStore,
     solver: solver::Solver,
     declarations: DeclarationIndex,
@@ -3491,6 +3499,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let module_layout =
             SemanticModuleLayout::new(program, has_prelude, environment_roles.iter().copied());
         let module_provider_closures = ModuleProviderClosureStore::from_layout(&module_layout);
+        let module_imports = CheckedModuleImportGraph::empty(program);
         let types = TypeStore::new(program);
         let solver = solver::Solver::new(&types);
         let declarations = DeclarationIndex::new_with_module_layout(program, &module_layout);
@@ -3500,6 +3509,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             program,
             module_layout,
             module_provider_closures,
+            module_imports,
             types,
             solver,
             declarations,
@@ -3846,6 +3856,74 @@ impl<'syntax> SemanticChecker<'syntax> {
             .visibility_context(&self.declarations, lexical_scope)
     }
 
+    /// Resolves one direct module namespace after same-module lexical shadows.
+    ///
+    /// Function parameters and other nested declarations belong to the same
+    /// logical module and therefore shadow its imported namespace. A namespace
+    /// at the module root, however, precedes inherited prelude declarations.
+    /// Active sequential locals are checked by expression callers before this
+    /// declaration-index boundary.
+    pub(crate) fn visible_module_namespace(
+        &self,
+        starting_scope: ScopeID,
+        name: &str,
+    ) -> Option<ModuleID> {
+        let owner = self.declarations.scope(starting_scope)?.owning_module();
+        let imported = self.module_imports.visible_module(owner, name)?;
+        let contributing_scope = match self.declarations.lookup(starting_scope, name) {
+            NameLookup::NotFound => None,
+            NameLookup::Unique(candidate) => Some(candidate.contributing_scope()),
+            NameLookup::Overloaded(overloads) => overloads
+                .candidates()
+                .first()
+                .map(|candidate| candidate.contributing_scope()),
+        };
+        let shadowed_within_owner = contributing_scope.is_some_and(|scope| {
+            self.declarations
+                .scope(scope)
+                .is_some_and(|scope| scope.owning_module() == owner)
+        });
+        (!shadowed_within_owner).then_some(imported)
+    }
+
+    fn diagnose_bare_module_namespace(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        identifier: &IdentifierExpressionSyntax,
+        position: &str,
+    ) {
+        let name = identifier.name().text();
+        self.emit_inference_diagnostic(
+            inference_root,
+            Diagnostic::new(
+                Severity::Error,
+                format!("module namespace `{name}` is not {position}"),
+                Label::new(
+                    identifier.span(),
+                    "qualify a declaration inside this module namespace",
+                ),
+            ),
+        );
+    }
+
+    pub(crate) fn diagnose_qualified_module_lookup(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        expression: &MemberAccessExpressionSyntax,
+    ) {
+        self.emit_inference_diagnostic(
+            inference_root,
+            Diagnostic::new(
+                Severity::Error,
+                "qualified module member lookup is not implemented yet",
+                Label::new(
+                    expression.member().span(),
+                    "the module namespace is resolved, but exact member elaboration is not available yet",
+                ),
+            ),
+        );
+    }
+
     /// Allocates one empty HIR presentation owner for every ordinary module.
     ///
     /// The vector is indexed by dense [`ModuleID`] ordinal. Kernel declarations
@@ -3910,6 +3988,204 @@ impl<'syntax> SemanticChecker<'syntax> {
                 chunk.code_block_index(),
                 chunk.module().declarations(),
             );
+        }
+    }
+
+    /// Resolves indexed import syntax and automatic policy into exact edges.
+    ///
+    /// Catalog membership, availability, and activation are tested in that
+    /// order so each failed source request identifies the precise environment
+    /// boundary. Only activated modules have `ModuleID`s and may contribute a
+    /// successful edge. The resulting graph is sealed before any provider-
+    /// sensitive subsystem, then used once to rebuild all transitive closures.
+    fn resolve_module_imports(
+        &mut self,
+        known_environment_modules: &[KnownEnvironmentModule],
+        available_environment_modules: &[EnvironmentModuleRole],
+        automatic_environment_imports: &[EnvironmentModuleRole],
+    ) {
+        let available = available_environment_modules
+            .iter()
+            .copied()
+            .collect::<HashSet<_>>();
+        let mut contributions = Vec::new();
+        let mut diagnosed_conflicts = HashSet::<(ModuleID, String)>::new();
+
+        for indexed in self.indexed_imports.clone() {
+            if Some(indexed.module) == self.module_layout.prelude {
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    "the compiler prelude cannot import environment modules",
+                    Label::new(
+                        indexed.syntax.import_token().span(),
+                        "prelude dependencies must remain below optional environment layers",
+                    ),
+                ));
+                continue;
+            }
+
+            let written_name = indexed.syntax.module_name().text();
+            let Some(known) = known_environment_modules
+                .iter()
+                .find(|known| known.name().as_str() == written_name)
+            else {
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    format!("unknown module `{written_name}`"),
+                    Label::new(
+                        indexed.syntax.module_name().span(),
+                        "no module with this name exists in the selected language environment",
+                    ),
+                ));
+                continue;
+            };
+            if !available.contains(&known.role()) {
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "module `{}` is unavailable in the selected environment",
+                        known.name().as_str()
+                    ),
+                    Label::new(
+                        indexed.syntax.module_name().span(),
+                        "the environment knows this module, but the selected profile does not provide it",
+                    ),
+                ));
+                continue;
+            }
+            let Some(imported) = self.module_layout.environment_id(known.role()) else {
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "module `{}` is available but its source component is not active",
+                        known.name().as_str()
+                    ),
+                    Label::new(
+                        indexed.syntax.module_name().span(),
+                        "the compiler environment must load this component before semantic checking",
+                    ),
+                ));
+                continue;
+            };
+            self.import_namespace_conflicts_with_declaration(
+                indexed.module,
+                known.name(),
+                Some(indexed.syntax.module_name().span()),
+                &mut diagnosed_conflicts,
+            );
+
+            contributions.push(modules::ResolvedModuleImportContribution {
+                importer: indexed.module,
+                imported,
+                module_name: known.name().clone(),
+                provenance: CheckedModuleImportProvenance::Explicit {
+                    origin: SourceSyntaxOrigin::new(
+                        indexed.code_block_index,
+                        indexed.syntax.span(),
+                    ),
+                    module_name_span: indexed.syntax.module_name().span(),
+                },
+            });
+        }
+
+        // The current compilation model has one primary source module. Profile
+        // auto-import policy therefore contributes direct edges only there;
+        // compiler-distributed modules state their dependencies explicitly.
+        for role in automatic_environment_imports {
+            let imported = self
+                .module_layout
+                .environment_id(*role)
+                .expect("validated automatic-import policy targets an activated module");
+            let known = known_environment_modules
+                .iter()
+                .find(|known| known.role() == *role)
+                .expect("an activated automatic-import role belongs to the known catalog");
+            self.import_namespace_conflicts_with_declaration(
+                self.module_layout.primary,
+                known.name(),
+                None,
+                &mut diagnosed_conflicts,
+            );
+            contributions.push(modules::ResolvedModuleImportContribution {
+                importer: self.module_layout.primary,
+                imported,
+                module_name: known.name().clone(),
+                provenance: CheckedModuleImportProvenance::Automatic { role: *role },
+            });
+        }
+
+        self.module_imports =
+            CheckedModuleImportGraph::from_contributions(self.program, contributions);
+        self.module_provider_closures =
+            ModuleProviderClosureStore::from_imports(&self.module_layout, &self.module_imports);
+    }
+
+    /// Diagnoses one same-root declaration competing with a module namespace.
+    ///
+    /// Repeated imports of the same exact target are provenance, not a second
+    /// namespace declaration. The `(owner, name)` set therefore emits one root
+    /// conflict while retaining the resolved edge as recovery knowledge.
+    fn import_namespace_conflicts_with_declaration(
+        &mut self,
+        importer: ModuleID,
+        module_name: &ModuleName,
+        written_name_span: Option<Span>,
+        diagnosed: &mut HashSet<(ModuleID, String)>,
+    ) {
+        let scope = self
+            .declarations
+            .module_scope_for(importer)
+            .expect("every ordinary import owner has one module root scope");
+        let candidate = match self.declarations.lookup_direct(scope, module_name.as_str()) {
+            NameLookup::NotFound => return,
+            NameLookup::Unique(candidate) => candidate,
+            NameLookup::Overloaded(overloads) => overloads.candidates()[0],
+        };
+        let key = (importer, module_name.as_str().to_owned());
+        if diagnosed.insert(key) {
+            let declaration = self
+                .declarations
+                .binding_for_reference(candidate.declaration())
+                .expect("a namespace collision candidate remains indexed");
+            let declaration_id = self
+                .declarations
+                .content(candidate.declaration().content())
+                .expect("a namespace collision candidate retains content")
+                .binding();
+            let declaration_span = declaration
+                .name()
+                .written_span()
+                .or_else(|| {
+                    self.declarations
+                        .diagnostic_span_for_binding(declaration_id)
+                })
+                .expect("a source declaration collision retains an anchor");
+            let message = format!(
+                "module namespace `{}` conflicts with a declaration of the same name",
+                module_name.as_str()
+            );
+            let diagnostic = if let Some(import_span) = written_name_span {
+                Diagnostic::new(
+                    Severity::Error,
+                    message,
+                    Label::new(import_span, "this import introduces the module namespace"),
+                )
+                .with_secondary_label(Label::new(
+                    declaration_span,
+                    "same-root declaration is here",
+                ))
+            } else {
+                Diagnostic::new(
+                    Severity::Error,
+                    message,
+                    Label::new(
+                        declaration_span,
+                        "this declaration conflicts with an automatically imported module",
+                    ),
+                )
+                .with_note("the selected environment automatically imports this module into primary source")
+            };
+            self.emit_diagnostic(diagnostic);
         }
     }
 
@@ -4246,6 +4522,11 @@ impl<'syntax> SemanticChecker<'syntax> {
         let primary_scope = self.declarations.module_scope();
         self.index_logical_module_chunks(self.module_layout.primary, primary);
 
+        self.resolve_module_imports(
+            known_environment_modules,
+            available_environment_modules,
+            automatic_environment_imports,
+        );
         self.seal_operator_metadata();
         let redeclaration_validations =
             self.validate_declaration_namespaces(prelude.is_some(), primary_scope);
@@ -4381,6 +4662,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             self.module_layout.prelude,
             environment_ids,
             primary_id,
+            self.module_imports.clone(),
             self.module_provider_closures.clone(),
             known_environment_modules.to_vec().into_boxed_slice(),
             available_environment_modules.to_vec().into_boxed_slice(),
@@ -4620,7 +4902,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         self.claimed_declaration_spans.insert((module, span))
     }
 
-    /// Retains a module-owned import shell before enforcing the staging gate.
+    /// Retains a module-owned import shell for the graph-resolution phase.
     fn index_import_declaration(
         &mut self,
         context: DeclarationIndexingContext,
@@ -4644,32 +4926,6 @@ impl<'syntax> SemanticChecker<'syntax> {
             code_block_index: context.code_block_index,
             syntax,
         });
-        let indexed = self
-            .indexed_imports
-            .last()
-            .expect("the just-indexed import shell should be present");
-        debug_assert_eq!(indexed.module, module);
-        debug_assert_eq!(indexed.code_block_index, context.code_block_index);
-        debug_assert_eq!(indexed.syntax.span(), syntax.span());
-        self.diagnose_unresolved_import_declaration(syntax);
-    }
-
-    /// Rejects a module-position import until environment resolution consumes it.
-    ///
-    /// Parsing imports before module identities exist is useful only if later
-    /// compiler phases refuse to pretend that the declaration had no effect.
-    /// Placement has already admitted this declaration at module scope; this
-    /// diagnostic keeps it explicit and unsuccessful until semantic resolution
-    /// can validate environment availability and bind an exact module identity.
-    fn diagnose_unresolved_import_declaration(&mut self, syntax: &ImportDeclarationSyntax) {
-        self.emit_diagnostic(Diagnostic::new(
-            Severity::Error,
-            "module import resolution is not implemented yet",
-            Label::new(
-                syntax.import_token().span(),
-                "this import has no resolved module identity",
-            ),
-        ));
     }
 
     /// Rejects an import contributed to a nested declaration scope by a scrap.
@@ -6868,6 +7124,18 @@ impl<'syntax> SemanticChecker<'syntax> {
             ExpressionSyntax::FunctionType(function_type) => {
                 self.resolve_function_type_expression(inference_root, function_type, environment)
             }
+            ExpressionSyntax::MemberAccess(member) => {
+                if let ExpressionSyntax::Identifier(base) = member.base().unparenthesized() {
+                    if self
+                        .visible_module_namespace(environment.starting_scope(), base.name().text())
+                        .is_some()
+                    {
+                        self.diagnose_qualified_module_lookup(inference_root, member);
+                        return self.types.error();
+                    }
+                }
+                self.diagnose_unsupported_type_expression(inference_root, expression)
+            }
             _ => self.diagnose_unsupported_type_expression(inference_root, expression),
         }
     }
@@ -7437,6 +7705,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             None,
             HashMap::new(),
             self.module_layout.primary,
+            CheckedModuleImportGraph::empty(self.program),
             self.module_provider_closures.clone(),
             Box::new([]),
             Box::new([]),
@@ -7764,6 +8033,14 @@ impl<'syntax> SemanticChecker<'syntax> {
         generic_parameters: &[GenericParameterSignature],
     ) -> CheckedTypeTerm {
         let type_name = identifier.name().text();
+
+        if self
+            .visible_module_namespace(starting_scope, type_name)
+            .is_some()
+        {
+            self.diagnose_bare_module_namespace(inference_root, identifier, "a type");
+            return self.types.error();
+        }
 
         let declaration = match self.declarations.lookup(starting_scope, type_name) {
             NameLookup::Unique(candidate) => candidate.declaration(),
@@ -9023,6 +9300,16 @@ impl<'syntax> SemanticChecker<'syntax> {
                 ),
             };
         }
+        if self
+            .visible_module_namespace(environment.body_scope, name)
+            .is_some()
+        {
+            self.diagnose_bare_module_namespace(inference_root, expression, "a runtime value");
+            return PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
+                expression.span(),
+                self.types.error(),
+            )));
+        }
         let lookup = self.declarations.lookup(environment.body_scope, name);
         let declaration = match lookup {
             NameLookup::Unique(candidate) => candidate.declaration(),
@@ -9347,6 +9634,19 @@ impl<'syntax> SemanticChecker<'syntax> {
                         }
                     };
                 }
+                if self
+                    .visible_module_namespace(environment.body_scope, callee_syntax.name().text())
+                    .is_some()
+                {
+                    self.diagnose_bare_module_namespace(
+                        inference_root,
+                        callee_syntax,
+                        "a callable value",
+                    );
+                    return PrecheckedExpression::Checked(HIRExpression::Error(
+                        HIRErrorExpression::new(expression.span(), self.types.error()),
+                    ));
+                }
                 if matches!(
                     self.declarations
                         .lookup(environment.body_scope, callee_syntax.name().text()),
@@ -9520,6 +9820,19 @@ impl<'syntax> SemanticChecker<'syntax> {
                             }
                         };
                     }
+                    if self
+                        .visible_module_namespace(environment.body_scope, base.name().text())
+                        .is_some()
+                    {
+                        self.diagnose_bare_module_namespace(
+                            inference_root,
+                            base,
+                            "a callable value",
+                        );
+                        return PrecheckedExpression::Checked(HIRExpression::Error(
+                            HIRErrorExpression::new(expression.span(), self.types.error()),
+                        ));
+                    }
                     if matches!(
                         self.declarations
                             .lookup(environment.body_scope, base.name().text()),
@@ -9589,6 +9902,36 @@ impl<'syntax> SemanticChecker<'syntax> {
                 };
 
                 resolved
+            }
+            ExpressionSyntax::MemberAccess(member) => {
+                let resolved_module = match member.base().unparenthesized() {
+                    ExpressionSyntax::Identifier(base)
+                        if environment
+                            .resolve_active_local(base.name().text(), base.span())
+                            .is_none() =>
+                    {
+                        self.visible_module_namespace(environment.body_scope, base.name().text())
+                    }
+                    _ => None,
+                };
+                if resolved_module.is_some() {
+                    self.diagnose_qualified_module_lookup(inference_root, member);
+                } else {
+                    self.emit_inference_diagnostic(
+                        inference_root,
+                        Diagnostic::new(
+                            Severity::Error,
+                            "this function-call form is not implemented yet",
+                            Label::new(
+                                expression.callee().span(),
+                                "the prototype currently requires a direct identifier callee",
+                            ),
+                        ),
+                    );
+                }
+                return PrecheckedExpression::Checked(HIRExpression::Error(
+                    HIRErrorExpression::new(expression.span(), self.types.error()),
+                ));
             }
             _ => {
                 self.emit_inference_diagnostic(
@@ -10126,6 +10469,35 @@ impl<'syntax> SemanticChecker<'syntax> {
             ExpressionSyntax::InfixOperatorSequence(sequence) => {
                 self.pre_check_compile_time_infix_sequence(inference_root, sequence, environment)
             }
+            ExpressionSyntax::MemberAccess(member) => {
+                let resolved_module = match member.base().unparenthesized() {
+                    ExpressionSyntax::Identifier(base)
+                        if environment
+                            .resolve_active_local(base.name().text(), base.span())
+                            .is_none() =>
+                    {
+                        self.visible_module_namespace(environment.body_scope, base.name().text())
+                    }
+                    _ => None,
+                };
+                if resolved_module.is_some() {
+                    self.diagnose_qualified_module_lookup(inference_root, member);
+                } else {
+                    self.emit_inference_diagnostic(
+                        inference_root,
+                        Diagnostic::new(
+                            Severity::Error,
+                            "this expression is not available as a compile-time generic argument",
+                            Label::new(
+                                expression.span(),
+                                "the prototype cannot evaluate this expression during compilation",
+                            ),
+                        ),
+                    );
+                }
+
+                None
+            }
             ExpressionSyntax::Parenthesized(_) => {
                 unreachable!("compile-time argument checking removes grouping before dispatch")
             }
@@ -10135,7 +10507,6 @@ impl<'syntax> SemanticChecker<'syntax> {
             | ExpressionSyntax::EmptyArrayLiteral(_)
             | ExpressionSyntax::Call(_)
             | ExpressionSyntax::GenericApplication(_)
-            | ExpressionSyntax::MemberAccess(_)
             | ExpressionSyntax::Some(_)
             | ExpressionSyntax::Any(_)
             | ExpressionSyntax::TypeAscription(_) => {
@@ -10174,6 +10545,13 @@ impl<'syntax> SemanticChecker<'syntax> {
                     })
                 }
             };
+        }
+        if self
+            .visible_module_namespace(environment.body_scope, name)
+            .is_some()
+        {
+            self.diagnose_bare_module_namespace(inference_root, identifier, "a compile-time value");
+            return None;
         }
         let declaration = match self.declarations.lookup(environment.body_scope, name) {
             NameLookup::NotFound => {

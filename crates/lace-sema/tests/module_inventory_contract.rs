@@ -260,18 +260,22 @@ fn environment_catalog_and_availability_are_retained_without_activation() {
 }
 
 #[test]
-fn automatic_import_policy_is_rejected_until_visibility_edges_are_supported() {
+fn automatic_import_policy_creates_one_checked_primary_edge() {
     let mut sources = SourceManager::new();
     let kernel = parse_standard_kernel(&mut sources);
     let empty_chunks = [];
     let catalog = [KnownEnvironmentModule::new(EnvironmentModuleRole::C, "C")];
     let available = [EnvironmentModuleRole::C];
+    let environments = [EnvironmentModuleSyntaxInput::new(
+        EnvironmentModuleRole::C,
+        LogicalModuleSyntaxInput::new("C", &empty_chunks),
+    )];
 
-    let error = check_semantic_program(
+    let checked = check_semantic_program(
         KernelSyntaxInput::new(kernel.module()),
         SemanticProgramInput::new(
             None,
-            &[],
+            &environments,
             LogicalModuleSyntaxInput::new("application", &empty_chunks),
             ParsedScrapSyntaxInput::empty(),
         )
@@ -279,14 +283,22 @@ fn automatic_import_policy_is_rejected_until_visibility_edges_are_supported() {
         .with_available_environment_modules(&available)
         .with_automatic_environment_imports(&available),
     )
-    .expect_err("automatic visibility must not be accepted as an inert policy");
+    .expect("automatic policy should resolve to the activated exact module");
 
-    assert!(matches!(
-        error,
-        SemanticProgramCheckError::UnsupportedAutomaticImport {
-            role: EnvironmentModuleRole::C,
-        }
-    ));
+    let c = checked
+        .environment_module(EnvironmentModuleRole::C)
+        .expect("the automatic target should remain active");
+    assert_eq!(
+        checked
+            .module_inventory()
+            .module_imports()
+            .visible_module(checked.primary_module().id(), "C"),
+        Some(c.id()),
+    );
+    assert_eq!(
+        checked.module_inventory().automatic_environment_imports(),
+        available,
+    );
 }
 
 #[test]
@@ -806,9 +818,6 @@ fn check_c_environment(
         SemanticProgramCheckError::Semantic(error) => error,
         SemanticProgramCheckError::InvalidInput(error) => {
             panic!("the test constructed invalid component inventory: {error}")
-        }
-        SemanticProgramCheckError::UnsupportedAutomaticImport { .. } => {
-            panic!("the test did not request automatic imports")
         }
     })
 }

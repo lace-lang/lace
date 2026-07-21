@@ -1035,9 +1035,9 @@ impl CompileFailure {
                 LoadSourceError::ReadFailed { .. } => CompileFailureClass::Environment,
                 LoadSourceError::ParseMarkdown { .. } => CompileFailureClass::Internal,
             },
-            InvalidCompilerComponent { .. }
-            | InvalidSemanticProgramInput { .. }
-            | UnsupportedAutomaticEnvironmentImport { .. } => CompileFailureClass::Internal,
+            InvalidCompilerComponent { .. } | InvalidSemanticProgramInput { .. } => {
+                CompileFailureClass::Internal
+            }
             LexSource { source, .. } => match source {
                 LexError::SpanSourceMismatch { .. }
                 | LexError::SpanOutOfBounds { .. }
@@ -1086,7 +1086,6 @@ impl CompileFailure {
             CompileError::ParseSource { .. } => CompileFailureDomain::Parsing,
             CompileError::CheckSource { .. }
             | CompileError::InvalidSemanticProgramInput { .. }
-            | CompileError::UnsupportedAutomaticEnvironmentImport { .. }
             | CompileError::MissingExecutableEntryPoint => CompileFailureDomain::SemanticAnalysis,
             CompileError::LowerGenericLIR { .. } => CompileFailureDomain::GenericLIRLowering,
             CompileError::MonomorphizeLIR { .. } => CompileFailureDomain::Monomorphization,
@@ -1123,7 +1122,6 @@ impl CompileFailure {
             | CompileError::ResolveEnvironment { .. }
             | CompileError::MissingEnvironmentCapability { .. }
             | CompileError::InvalidSemanticProgramInput { .. }
-            | CompileError::UnsupportedAutomaticEnvironmentImport { .. }
             | CompileError::MissingExecutableEntryPoint
             | CompileError::LoadSource { .. }
             | CompileError::GenerateLLVMTargetArtifact { .. }
@@ -1339,10 +1337,6 @@ pub enum CompileError {
     },
     /// Compiler-selected semantic components violate their structural contract.
     InvalidSemanticProgramInput { source: SemanticProgramInputError },
-    /// Valid environment policy requests automatic visibility not yet implemented.
-    UnsupportedAutomaticEnvironmentImport {
-        role: lace_sema::EnvironmentModuleRole,
-    },
     /// A loaded code chunk could not be lexed.
     LexSource {
         source_name: String,
@@ -1440,11 +1434,6 @@ impl fmt::Display for CompileError {
             CompileError::InvalidSemanticProgramInput { source } => {
                 write!(formatter, "invalid compiler semantic input: {source}")
             }
-            CompileError::UnsupportedAutomaticEnvironmentImport { role } => write!(
-                formatter,
-                "automatic import of environment role `{}` is not implemented",
-                role.stable_name(),
-            ),
             CompileError::LexSource {
                 source_name,
                 source,
@@ -1525,7 +1514,6 @@ impl Error for CompileError {
             CompileError::LoadSource { source } => Some(source),
             CompileError::ResolveEnvironment { source } => Some(source),
             CompileError::InvalidSemanticProgramInput { source } => Some(source),
-            CompileError::UnsupportedAutomaticEnvironmentImport { .. } => None,
             CompileError::LexSource { source, .. } => Some(source),
             CompileError::ResolveScraps { source, .. } => Some(source),
             CompileError::ParseSource { source, .. } => Some(source),
@@ -1573,7 +1561,6 @@ impl CompileError {
             | CompileError::LoadSource { .. }
             | CompileError::InvalidCompilerComponent { .. }
             | CompileError::InvalidSemanticProgramInput { .. }
-            | CompileError::UnsupportedAutomaticEnvironmentImport { .. }
             | CompileError::ResolveScraps { .. }
             | CompileError::ParseSource { .. }
             | CompileError::CheckSource { .. }
@@ -2687,9 +2674,6 @@ fn check_parsed_modules(
             SemanticProgramCheckError::InvalidInput(source) => {
                 CompileError::InvalidSemanticProgramInput { source }
             }
-            SemanticProgramCheckError::UnsupportedAutomaticImport { role } => {
-                CompileError::UnsupportedAutomaticEnvironmentImport { role }
-            }
             SemanticProgramCheckError::Semantic(source) => {
                 semantic_compile_error(source_manager, input, source)
             }
@@ -3300,27 +3284,6 @@ mod tests {
         assert_eq!(failure.class(), CompileFailureClass::Internal);
         assert_eq!(failure.domain(), CompileFailureDomain::SemanticAnalysis);
         assert!(failure.diagnostics().is_empty());
-    }
-
-    #[test]
-    fn unsupported_automatic_import_is_an_internal_semantic_failure() {
-        let failure = CompileFailure::new(
-            Target::Host,
-            EnvironmentProfile::MinimalHostTest,
-            SourceManager::new(),
-            Vec::new(),
-            CompileError::UnsupportedAutomaticEnvironmentImport {
-                role: EnvironmentModuleRole::POSIX,
-            },
-        );
-
-        assert_eq!(failure.class(), CompileFailureClass::Internal);
-        assert_eq!(failure.domain(), CompileFailureDomain::SemanticAnalysis);
-        assert!(failure.diagnostics().is_empty());
-        assert_eq!(
-            failure.error().to_string(),
-            "automatic import of environment role `posix` is not implemented",
-        );
     }
 
     #[test]

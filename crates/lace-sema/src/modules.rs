@@ -11,9 +11,10 @@
 //! Environment selection adds four related but non-interchangeable axes. The
 //! known catalog maps exact compiler roles to source-facing names. Availability
 //! selects the known roles admitted by one profile. Activation supplies syntax
-//! for an available role. Automatic import requests visibility for an available
-//! role; until import edges are implemented, non-empty policy is rejected rather
-//! than silently published as effective. No axis is a [`ModuleID`].
+//! for an available role. Automatic import requests primary-source visibility
+//! for an available, activated role. No policy axis is itself a [`ModuleID`];
+//! semantic resolution turns successful source and automatic requests into
+//! exact checked edges.
 //!
 //! Provider-sensitive semantics form a second, explicit relation over those
 //! modules. Each ordinary module owns one [`ModuleProviderClosure`] that names
@@ -28,8 +29,10 @@
 //! integration structure before source checking. A checker then allocates one
 //! dense, owner-qualified [`ModuleID`] per admitted logical module, creates its
 //! root declaration scope, and aggregates every chunk into module-owned HIR.
-//! The layout also builds the import-free provider closure for each ordinary
-//! owner from its prelude and owner module. Constructing a visibility context
+//! Indexed imports resolve through catalog, availability, and activation before
+//! [`CheckedModuleImportGraph`] canonicalizes exact endpoints and provenance.
+//! The layout and graph then build each ordinary owner's transitive provider
+//! closure. Constructing a visibility context
 //! deliberately consults both [`DeclarationIndex`] and the closure store: the
 //! former authenticates the lexical scope's module owner, while the latter
 //! supplies that owner's checked closure. This dependency prevents clients
@@ -55,7 +58,7 @@ use lace_syntax::ModuleSyntax;
 
 use crate::{
     DeclarationIndex, HIRModule, ModuleID, ModuleProviderClosureID, ParsedScrapSyntaxInput,
-    PreludeSyntaxInput, ScopeID, SemanticError, SemanticProgramID,
+    PreludeSyntaxInput, ScopeID, SemanticError, SemanticProgramID, SourceSyntaxOrigin,
 };
 
 /// A parsed source chunk with its document-local code-block index.
@@ -148,9 +151,9 @@ impl<'syntax> EnvironmentModuleSyntaxInput<'syntax> {
 ///
 /// Activated environment modules carry source syntax. Known, available, and
 /// automatically imported roles are explicit profile axes with validated subset
-/// relationships: activated and automatic roles must be available, and every
-/// available role must be known. [`Self::validate`] checks those integration
-/// invariants without inspecting Lace source.
+/// relationships: activated roles must be available, automatic roles must also
+/// be activated, and every available role must be known. [`Self::validate`]
+/// checks those integration invariants without inspecting Lace source.
 #[derive(Clone, Debug)]
 pub struct SemanticProgramInput<'syntax> {
     prelude: Option<PreludeSyntaxInput<'syntax>>,
@@ -199,11 +202,7 @@ impl<'syntax> SemanticProgramInput<'syntax> {
         self
     }
 
-    /// Requests environment auto-import policy for validation.
-    ///
-    /// The policy remains a distinct input axis, but a non-empty request is
-    /// rejected until semantic checking can construct the promised visibility
-    /// edges. It is never accepted and then silently ignored.
+    /// Requests primary-source auto-import policy for checked edge resolution.
     pub fn with_automatic_environment_imports(
         mut self,
         roles: &'syntax [EnvironmentModuleRole],
@@ -234,10 +233,8 @@ impl<'syntax> SemanticProgramInput<'syntax> {
 
     /// Returns automatic-import policy requested by the environment.
     ///
-    /// Structural validation can inspect this request, but semantic checking
-    /// rejects every non-empty policy until checked visibility edges exist.
-    /// Consequently, the corresponding accessor on a successfully published
-    /// [`CheckedModuleInventory`] currently returns an empty slice.
+    /// Every role must be known, available, and activated so semantic checking
+    /// can bind the policy to one exact module identity.
     pub fn automatic_environment_imports(&self) -> &[EnvironmentModuleRole] {
         self.automatic_environment_imports
     }
@@ -323,6 +320,13 @@ impl<'syntax> SemanticProgramInput<'syntax> {
                 });
             }
         }
+        for role in self.automatic_environment_imports {
+            if !activated.contains(role) {
+                return Err(SemanticProgramInputError::AutomaticImportRoleNotActivated {
+                    role: *role,
+                });
+            }
+        }
         Ok(())
     }
 }
@@ -353,6 +357,8 @@ pub enum SemanticProgramInputError {
     ActivatedRoleUnavailable { role: EnvironmentModuleRole },
     /// Automatic-import policy names a role unavailable under the selected profile.
     AutomaticImportRoleUnavailable { role: EnvironmentModuleRole },
+    /// Automatic-import policy has no activated module identity to target.
+    AutomaticImportRoleNotActivated { role: EnvironmentModuleRole },
     /// Activated syntax uses a spelling different from its known catalog entry.
     ActivatedNameMismatch {
         role: EnvironmentModuleRole,
@@ -403,6 +409,11 @@ impl fmt::Display for SemanticProgramInputError {
                 "automatically imported environment role `{}` is not available",
                 role.stable_name(),
             ),
+            Self::AutomaticImportRoleNotActivated { role } => write!(
+                formatter,
+                "automatically imported environment role `{}` is not activated",
+                role.stable_name(),
+            ),
             Self::ActivatedNameMismatch {
                 role,
                 known_name,
@@ -425,8 +436,6 @@ impl Error for SemanticProgramInputError {}
 pub enum SemanticProgramCheckError {
     /// Trusted integration input violated its typed inventory contract.
     InvalidInput(SemanticProgramInputError),
-    /// Valid automatic-import policy requires unsupported visibility edges.
-    UnsupportedAutomaticImport { role: EnvironmentModuleRole },
     /// Kernel, prelude, environment, or primary Lace source was invalid.
     Semantic(SemanticError),
 }
@@ -437,11 +446,6 @@ impl fmt::Display for SemanticProgramCheckError {
             Self::InvalidInput(error) => {
                 write!(formatter, "invalid semantic program input: {error}")
             }
-            Self::UnsupportedAutomaticImport { role } => write!(
-                formatter,
-                "automatic import of environment role `{}` is not implemented",
-                role.stable_name(),
-            ),
             Self::Semantic(error) => error.fmt(formatter),
         }
     }
@@ -451,7 +455,6 @@ impl Error for SemanticProgramCheckError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::InvalidInput(error) => Some(error),
-            Self::UnsupportedAutomaticImport { .. } => None,
             Self::Semantic(error) => Some(error),
         }
     }
@@ -513,14 +516,193 @@ impl SemanticModuleLayout {
     }
 }
 
+/// One source or environment-policy contribution to a checked import edge.
+///
+/// Provenance explains why an edge exists without becoming its identity. Two
+/// written declarations and automatic policy may all contribute to the same
+/// exact importer/target pair.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CheckedModuleImportProvenance {
+    /// A source import retained with both declaration and name coordinates.
+    Explicit {
+        origin: SourceSyntaxOrigin,
+        module_name_span: Span,
+    },
+    /// Primary-source visibility requested by one compiler environment role.
+    Automatic { role: EnvironmentModuleRole },
+}
+
+/// One canonical direct module-namespace edge.
+///
+/// The target name is presentation and direct-namespace lookup data. Exact
+/// `ModuleID` endpoints remain the semantic identity; provider reachability may
+/// cross this edge transitively without turning the target's own imports into
+/// namespace reexports.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckedModuleImportEdge {
+    importer: ModuleID,
+    imported: ModuleID,
+    module_name: ModuleName,
+    provenances: Vec<CheckedModuleImportProvenance>,
+}
+
+impl CheckedModuleImportEdge {
+    /// Returns the logical module whose namespace contains this import.
+    pub fn importer(&self) -> ModuleID {
+        self.importer
+    }
+
+    /// Returns the exact imported logical module.
+    pub fn imported(&self) -> ModuleID {
+        self.imported
+    }
+
+    /// Returns the canonical source-facing target name.
+    pub fn module_name(&self) -> &ModuleName {
+        &self.module_name
+    }
+
+    /// Returns every distinct reason this canonical edge exists.
+    pub fn provenances(&self) -> &[CheckedModuleImportProvenance] {
+        &self.provenances
+    }
+}
+
+/// One already-resolved contribution used to assemble the public graph.
+pub(crate) struct ResolvedModuleImportContribution {
+    pub(crate) importer: ModuleID,
+    pub(crate) imported: ModuleID,
+    pub(crate) module_name: ModuleName,
+    pub(crate) provenance: CheckedModuleImportProvenance,
+}
+
+/// Program-owned direct module imports, canonicalized by exact endpoints.
+///
+/// This graph owns module namespace visibility. It deliberately does not add
+/// imported declarations to lexical scopes and does not expose transitive
+/// targets through [`Self::visible_module`]. The adjacent provider-closure
+/// store is the only consumer that computes a transitive relation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckedModuleImportGraph {
+    program: SemanticProgramID,
+    edges: Vec<CheckedModuleImportEdge>,
+    edge_by_endpoints: HashMap<(ModuleID, ModuleID), usize>,
+    edges_by_importer: HashMap<ModuleID, Vec<usize>>,
+    visible_by_name: HashMap<ModuleID, HashMap<String, ModuleID>>,
+}
+
+impl CheckedModuleImportGraph {
+    pub(crate) fn from_contributions(
+        program: SemanticProgramID,
+        contributions: impl IntoIterator<Item = ResolvedModuleImportContribution>,
+    ) -> Self {
+        let mut graph = Self::empty(program);
+
+        for contribution in contributions {
+            assert!(
+                contribution.importer.belongs_to(program)
+                    && contribution.imported.belongs_to(program),
+                "checked import endpoints must share the graph owner",
+            );
+            let endpoints = (contribution.importer, contribution.imported);
+            if let Some(index) = graph.edge_by_endpoints.get(&endpoints).copied() {
+                let edge = &mut graph.edges[index];
+                assert_eq!(
+                    edge.module_name, contribution.module_name,
+                    "one imported identity must retain one canonical module name",
+                );
+                if !edge.provenances.contains(&contribution.provenance) {
+                    edge.provenances.push(contribution.provenance);
+                }
+                continue;
+            }
+
+            let index = graph.edges.len();
+            assert!(
+                graph
+                    .visible_by_name
+                    .entry(contribution.importer)
+                    .or_default()
+                    .insert(
+                        contribution.module_name.as_str().to_owned(),
+                        contribution.imported,
+                    )
+                    .is_none(),
+                "one module namespace name must select at most one exact target",
+            );
+            graph.edge_by_endpoints.insert(endpoints, index);
+            graph
+                .edges_by_importer
+                .entry(contribution.importer)
+                .or_default()
+                .push(index);
+            graph.edges.push(CheckedModuleImportEdge {
+                importer: contribution.importer,
+                imported: contribution.imported,
+                module_name: contribution.module_name,
+                provenances: vec![contribution.provenance],
+            });
+        }
+
+        graph
+    }
+
+    pub(crate) fn empty(program: SemanticProgramID) -> Self {
+        Self {
+            program,
+            edges: Vec::new(),
+            edge_by_endpoints: HashMap::new(),
+            edges_by_importer: HashMap::new(),
+            visible_by_name: HashMap::new(),
+        }
+    }
+
+    /// Returns one canonical edge by exact endpoints.
+    pub fn edge(&self, importer: ModuleID, imported: ModuleID) -> Option<&CheckedModuleImportEdge> {
+        (importer.belongs_to(self.program) && imported.belongs_to(self.program))
+            .then(|| self.edge_by_endpoints.get(&(importer, imported)))
+            .flatten()
+            .map(|index| &self.edges[*index])
+    }
+
+    /// Iterates direct imports of one exact owner in contribution order.
+    pub fn direct_imports(
+        &self,
+        importer: ModuleID,
+    ) -> impl Iterator<Item = &CheckedModuleImportEdge> {
+        self.edges_by_importer
+            .get(&importer)
+            .into_iter()
+            .flatten()
+            .map(|index| &self.edges[*index])
+    }
+
+    /// Resolves one direct module namespace without following reexport paths.
+    pub fn visible_module(&self, importer: ModuleID, name: &str) -> Option<ModuleID> {
+        importer
+            .belongs_to(self.program)
+            .then(|| {
+                self.visible_by_name
+                    .get(&importer)
+                    .and_then(|visible| visible.get(name))
+                    .copied()
+            })
+            .flatten()
+    }
+
+    /// Iterates every canonical direct edge in deterministic contribution order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &CheckedModuleImportEdge> {
+        self.edges.iter()
+    }
+}
+
 /// Modules allowed to contribute provider-sensitive semantics to one owner.
 ///
 /// A closure is distinct from both lexical scope ancestry and physical source
 /// providers. Its modules contribute non-lexical facilities such as operator
 /// metadata, operator callables, conformances, and implicit conversions. The
-/// current base closure contains only the optional prelude and the owner; the
-/// follow-on import increment may extend this same representation with checked
-/// transitive import edges.
+/// import-free base contains only the optional prelude and owner. Checked direct
+/// import edges extend it transitively without changing ordinary lexical lookup.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModuleProviderClosure {
     id: ModuleProviderClosureID,
@@ -539,7 +721,7 @@ impl ModuleProviderClosure {
         self.owner
     }
 
-    /// Returns visible provider modules in deterministic dependency order.
+    /// Returns visible provider modules in deterministic presentation order.
     ///
     /// Order is presentation data only. It cannot rank candidates, resolve a
     /// duplicate, or imply lexical shadowing.
@@ -552,8 +734,8 @@ impl ModuleProviderClosure {
 ///
 /// The store is the single owner of module-level provider visibility. Operator,
 /// conformance, and conversion subsystems may project their own indexed facts
-/// through these closures, but none may reconstruct prelude-plus-owner policy
-/// independently.
+/// through these closures, but none may independently reconstruct base or
+/// transitive import policy.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModuleProviderClosureStore {
     program: SemanticProgramID,
@@ -562,8 +744,24 @@ pub struct ModuleProviderClosureStore {
 }
 
 impl ModuleProviderClosureStore {
-    /// Builds the import-free base closures admitted by one module layout.
+    /// Builds import-free closures before indexed source can resolve edges.
     pub(crate) fn from_layout(layout: &SemanticModuleLayout) -> Self {
+        Self::from_imports(layout, &CheckedModuleImportGraph::empty(layout.program))
+    }
+
+    /// Builds every transitive provider closure from checked direct imports.
+    ///
+    /// Dense module identity determines presentation order only. Candidate
+    /// ranking remains forbidden, while a visited set makes cycles and diamonds
+    /// contribute each reachable provider exactly once.
+    pub(crate) fn from_imports(
+        layout: &SemanticModuleLayout,
+        imports: &CheckedModuleImportGraph,
+    ) -> Self {
+        assert_eq!(
+            imports.program, layout.program,
+            "provider closures and checked imports must share one owner",
+        );
         let mut closures = Vec::new();
         let mut closure_by_owner = HashMap::new();
         let owners = layout
@@ -573,10 +771,21 @@ impl ModuleProviderClosureStore {
             .chain(std::iter::once(layout.primary));
 
         for owner in owners {
-            let mut provider_modules = Vec::with_capacity(2);
+            let mut reachable = HashSet::new();
+            collect_transitive_imports(imports, owner, &mut reachable);
+            reachable.remove(&layout.kernel);
+            reachable.remove(&owner);
+            if let Some(prelude) = layout.prelude {
+                reachable.remove(&prelude);
+            }
+            let mut imported = reachable.into_iter().collect::<Vec<_>>();
+            imported.sort_unstable_by_key(|module| module.index());
+
+            let mut provider_modules = Vec::with_capacity(imported.len() + 2);
             if let Some(prelude) = layout.prelude {
                 provider_modules.push(prelude);
             }
+            provider_modules.extend(imported);
             if Some(owner) != layout.prelude {
                 provider_modules.push(owner);
             }
@@ -597,7 +806,7 @@ impl ModuleProviderClosureStore {
             closures,
             closure_by_owner,
         };
-        store.assert_base_invariants(layout);
+        store.assert_invariants(layout, imports);
         store
     }
 
@@ -640,7 +849,7 @@ impl ModuleProviderClosureStore {
         })
     }
 
-    fn assert_base_invariants(&self, layout: &SemanticModuleLayout) {
+    fn assert_invariants(&self, layout: &SemanticModuleLayout, imports: &CheckedModuleImportGraph) {
         assert!(
             self.closures.iter().enumerate().all(|(index, closure)| {
                 closure.id.belongs_to(self.program)
@@ -673,18 +882,34 @@ impl ModuleProviderClosureStore {
         );
         assert!(
             self.closures.iter().all(|closure| {
-                let has_expected_providers = match layout.prelude {
-                    Some(prelude) if prelude == closure.owner => {
-                        closure.provider_modules.as_ref() == [prelude]
-                    }
-                    Some(prelude) => closure.provider_modules.as_ref() == [prelude, closure.owner],
-                    None => closure.provider_modules.as_ref() == [closure.owner],
-                };
+                let mut expected = HashSet::new();
+                collect_transitive_imports(imports, closure.owner, &mut expected);
+                expected.remove(&layout.kernel);
+                expected.insert(closure.owner);
+                if let Some(prelude) = layout.prelude {
+                    expected.insert(prelude);
+                }
                 self.closure_by_owner.get(&closure.owner) == Some(&closure.id)
-                    && has_expected_providers
+                    && expected.len() == closure.provider_modules.len()
+                    && closure
+                        .provider_modules
+                        .iter()
+                        .all(|module| expected.contains(module))
             }),
-            "base provider closures must contain exactly prelude plus owner",
+            "provider closures must contain exactly prelude, transitive imports, and owner",
         );
+    }
+}
+
+fn collect_transitive_imports(
+    imports: &CheckedModuleImportGraph,
+    module: ModuleID,
+    reachable: &mut HashSet<ModuleID>,
+) {
+    for edge in imports.direct_imports(module) {
+        if reachable.insert(edge.imported()) {
+            collect_transitive_imports(imports, edge.imported(), reachable);
+        }
     }
 }
 
@@ -784,9 +1009,9 @@ pub enum EnvironmentModuleKind {
 
 /// Typed catalog entry for a known environment module not necessarily selected.
 ///
-/// Import resolution is intentionally deferred. Retaining this catalog lets
-/// that later phase distinguish a known-but-unavailable component from an
-/// unknown module spelling without pretending the component is present.
+/// Import resolution consumes this catalog to distinguish a known-but-
+/// unavailable component from an unknown spelling without pretending either
+/// one has an activated semantic identity.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KnownEnvironmentModule {
     role: EnvironmentModuleRole,
@@ -930,6 +1155,7 @@ pub struct CheckedModuleInventory {
     prelude: Option<ModuleID>,
     environment: HashMap<EnvironmentModuleRole, ModuleID>,
     primary: ModuleID,
+    module_imports: CheckedModuleImportGraph,
     provider_closures: ModuleProviderClosureStore,
     known_environment_modules: Box<[KnownEnvironmentModule]>,
     available_environment_modules: Box<[EnvironmentModuleRole]>,
@@ -948,6 +1174,7 @@ impl CheckedModuleInventory {
         prelude: Option<ModuleID>,
         environment: HashMap<EnvironmentModuleRole, ModuleID>,
         primary: ModuleID,
+        module_imports: CheckedModuleImportGraph,
         provider_closures: ModuleProviderClosureStore,
         known_environment_modules: Box<[KnownEnvironmentModule]>,
         available_environment_modules: Box<[EnvironmentModuleRole]>,
@@ -1058,6 +1285,29 @@ impl CheckedModuleInventory {
             }
         }
         assert_eq!(
+            module_imports.program, program,
+            "the checked import graph must share the inventory owner",
+        );
+        assert!(module_imports.iter().all(|edge| {
+            edge.importer != kernel
+                && edge.imported != kernel
+                && edge.importer.index() < modules.len()
+                && edge.imported.index() < modules.len()
+                && modules[edge.imported.index()].name == edge.module_name
+        }), "checked imports must join ordinary inventory members under the target's canonical name");
+        assert!(
+            automatic_environment_imports.iter().all(|role| {
+                let target = environment
+                    .get(role)
+                    .expect("every automatic-import role has an activated module");
+                module_imports.edge(primary, *target).is_some_and(|edge| {
+                    edge.provenances()
+                        .contains(&CheckedModuleImportProvenance::Automatic { role: *role })
+                })
+            }),
+            "every retained automatic-import policy must have one effective primary edge",
+        );
+        assert_eq!(
             provider_closures.program, program,
             "the provider-closure store must share the checked inventory owner",
         );
@@ -1085,6 +1335,7 @@ impl CheckedModuleInventory {
             prelude,
             environment,
             primary,
+            module_imports,
             provider_closures,
             known_environment_modules,
             available_environment_modules,
@@ -1125,6 +1376,11 @@ impl CheckedModuleInventory {
         &self.provider_closures
     }
 
+    /// Returns canonical direct module imports and their complete provenance.
+    pub fn module_imports(&self) -> &CheckedModuleImportGraph {
+        &self.module_imports
+    }
+
     /// Returns known environment components, including unavailable ones.
     pub fn known_environment_modules(&self) -> &[KnownEnvironmentModule] {
         &self.known_environment_modules
@@ -1140,8 +1396,8 @@ impl CheckedModuleInventory {
 
     /// Returns auto-import roles admitted to this successful inventory.
     ///
-    /// This is currently always empty because semantic checking rejects every
-    /// non-empty request until it can construct the promised visibility edges.
+    /// Policy applies to the primary source module in this one-primary-module
+    /// prototype. Compiler-distributed modules state their own dependencies.
     pub fn automatic_environment_imports(&self) -> &[EnvironmentModuleRole] {
         &self.automatic_environment_imports
     }

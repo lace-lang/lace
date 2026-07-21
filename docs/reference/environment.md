@@ -88,6 +88,13 @@ need not be part of the compiler bootstrap, and a compiler-known C calling
 convention does not link a C library. Conversely, a hosted executable can use
 native startup objects even when its Lace source contains no foreign call.
 
+An explicit or automatic import becomes an ordinary checked module edge only
+after the target is known, available, and loaded with an exact semantic
+identity. Automatic policy does not make a module part of the kernel or prelude,
+and availability alone contributes neither a namespace nor provider semantics.
+The current one-primary-source prototype applies profile automatic imports to
+that primary source; compiler-distributed modules declare their own imports.
+
 Environment Profiles
 --------------------
 

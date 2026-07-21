@@ -55,6 +55,13 @@ pub struct SourceSyntaxOrigin {
 }
 
 impl SourceSyntaxOrigin {
+    pub(crate) fn new(code_block_index: usize, span: Span) -> Self {
+        Self {
+            code_block_index,
+            span,
+        }
+    }
+
     /// Returns the document-local code-block index containing the occurrence.
     pub fn code_block_index(self) -> usize {
         self.code_block_index

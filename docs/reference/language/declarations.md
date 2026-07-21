@@ -1156,6 +1156,14 @@ The imported module remains a distinct namespace. Its declarations are reached
 through qualified names such as `collections.SortedMap`; a whole-module import
 does not copy those declarations into unqualified lookup.
 
+Each successful import binds one exact available module in the importing
+module's root namespace. Repeating the same whole-module import is idempotent;
+the compiler may retain every source and automatic-import origin for tools and
+diagnostics, but they denote one edge. A same-root value, function, or type
+declaration cannot use the imported namespace name. Nested declarations and
+local values may shadow a module namespace, while a root namespace may shadow
+an inherited prelude declaration.
+
 The initial import form consists of the contextual word `import` followed by
 one ordinary user-defined identifier naming a top-level module. Contextual
 declaration and statement words may serve as that name, just as they may in
@@ -1183,6 +1191,14 @@ automatic import are separate from ordinary module visibility: an available
 module may still require a written import, while an automatically imported
 core module remains an ordinary source dependency rather than part of the
 compiler kernel.
+
+Module namespaces are direct. If `application` imports `collections`, and
+`collections` imports `ordering`, `application` does not thereby acquire an
+`ordering` namespace. This initial form has no reexports. Provider-level
+operators, conformances, and implicit conversions do follow the checked import
+graph transitively, because those facilities are explicitly non-lexical and
+must agree on one complete visibility closure. Imported ordinary functions and
+types still require qualified lookup.
 
 Child or dotted module paths, package-loading and package-discovery rules,
 selective forms such as `from collections import SortedMap`, import aliases,
@@ -1500,13 +1516,12 @@ provider closure, but it cannot create implementation-local metadata. This
 restriction keeps metadata visibility independent of the lexical scope in
 which a particular overload is found.
 
-> The current prototype gives each ordinary logical module an independent base
-> provider closure containing the embedded prelude and that module. Physical
-> chunks contribute declarations to their owning module; they are not separate
-> closure members. The kernel is excluded. Explicit and automatic imports
-> remain staging failures until import resolution can expand this same closure
-> atomically for operator metadata, matching callables, conformances, and
-> implicit conversions.
+> The current prototype gives each ordinary logical module a provider closure
+> containing the embedded prelude, every transitively imported provider module,
+> and that module itself. Physical chunks are not separate closure members. The
+> kernel is excluded. One checked import graph expands operator metadata and
+> matching callables, conformances, and implicit conversions atomically; import
+> or source order never ranks competing providers.
 
 For example, the second declaration here is an error rather than a harmless
 redeclaration or a new overload:

@@ -119,6 +119,18 @@ impl<'syntax> SemanticChecker<'syntax> {
                     };
                 }
 
+                if self
+                    .visible_module_namespace(environment.body_scope, name)
+                    .is_some()
+                {
+                    self.diagnose_bare_module_namespace(
+                        inference_root,
+                        identifier,
+                        "an assignment destination",
+                    );
+                    return None;
+                }
+
                 // Active-local lookup has failed, so declaration and future
                 // lookup can classify the spelling without repeating the
                 // destination lookup or materializing a value expression.

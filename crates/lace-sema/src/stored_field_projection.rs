@@ -14,7 +14,7 @@
 
 use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_source::Span;
-use lace_syntax::MemberAccessExpressionSyntax;
+use lace_syntax::{ExpressionSyntax, MemberAccessExpressionSyntax};
 
 use super::{
     elaboration::PrecheckedExpression, solver::ActiveInferenceRoot,
@@ -158,6 +158,19 @@ impl<'syntax> SemanticChecker<'syntax> {
         expression: &MemberAccessExpressionSyntax,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
+        if let ExpressionSyntax::Identifier(base) = expression.base().unparenthesized() {
+            let local_shadows = environment
+                .resolve_active_local(base.name().text(), base.span())
+                .is_some();
+            if !local_shadows
+                && self
+                    .visible_module_namespace(environment.body_scope, base.name().text())
+                    .is_some()
+            {
+                self.diagnose_qualified_module_lookup(inference_root, expression);
+                return self.error_stored_field_projection(expression.span());
+            }
+        }
         let base = self.precheck_expression(inference_root, expression.base(), environment);
         if base.contains_error() {
             return self.error_stored_field_projection(expression.span());

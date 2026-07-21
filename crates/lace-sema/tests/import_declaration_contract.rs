@@ -1,9 +1,8 @@
-//! Semantic staging contract for parsed import declarations.
+//! Placement and failure contracts for parsed import declarations.
 //!
-//! Syntax can preserve an import before the environment/module work that gives
-//! its name semantic identity. The semantic checker must fail explicitly in
-//! that interval: silently dropping the declaration would let unavailable
-//! modules and missing namespace bindings masquerade as successful programs.
+//! Import syntax enters semantic analysis only at module scope. Resolution then
+//! distinguishes missing environment catalog entries from unavailable or
+//! inactive components; silently dropping a declaration is never recovery.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
@@ -17,25 +16,25 @@ use lace_source::BytePosition;
 use lace_syntax::{parse_resolved_declaration_scrap_reference, DeclarationSyntax};
 
 #[test]
-fn a_parsed_import_is_rejected_until_module_resolution_can_validate_it() {
+fn an_import_absent_from_the_environment_catalog_is_unknown() {
     let module =
         StandardKernelModule::parse(file!(), "import C\nfunc ordinary() -> Unit { return }\n");
     let error = check_module(module.kernel_input(), module.module())
-        .expect_err("semantic checking must not silently discard an unresolved import");
+        .expect_err("semantic checking must reject an unknown module import");
     let [diagnostic] = error.diagnostics() else {
         panic!("one unresolved import should produce one focused diagnostic");
     };
 
-    assert_eq!(
-        diagnostic.message(),
-        "module import resolution is not implemented yet"
-    );
+    assert_eq!(diagnostic.message(), "unknown module `C`");
     assert_eq!(
         diagnostic.primary().message(),
-        "this import has no resolved module identity"
+        "no module with this name exists in the selected language environment"
     );
-    assert_eq!(diagnostic.primary().span().start().offset(), 0);
-    assert_eq!(diagnostic.primary().span().end().offset(), "import".len());
+    assert_eq!(
+        diagnostic.primary().span().start().offset(),
+        "import ".len()
+    );
+    assert_eq!(diagnostic.primary().span().end().offset(), "import C".len());
 }
 
 #[test]

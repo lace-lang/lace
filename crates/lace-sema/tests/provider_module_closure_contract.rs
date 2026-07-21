@@ -537,9 +537,6 @@ fn semantic_error(error: SemanticProgramCheckError) -> SemanticError {
         SemanticProgramCheckError::InvalidInput(error) => {
             panic!("the fixture constructed an invalid component inventory: {error}")
         }
-        SemanticProgramCheckError::UnsupportedAutomaticImport { .. } => {
-            panic!("the fixture did not request automatic imports")
-        }
     }
 }
 
