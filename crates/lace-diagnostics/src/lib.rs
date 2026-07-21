@@ -1,3 +1,56 @@
+//! Presentation-neutral diagnostics for Lace compiler phases.
+//!
+//! # Problem and boundary
+//!
+//! Compiler phases need to report failures without coupling their language or
+//! pipeline rules to terminal formatting. This crate supplies the shared
+//! structured vocabulary—[`Diagnostic`], [`Severity`], source [`Label`]s, and
+//! [`DiagnosticNote`]s—and a small [`HumanRenderer`] for presenting that
+//! structure with locations from `lace-source`.
+//!
+//! The phase that detects a problem owns its semantic interpretation. It chooses
+//! whether to diagnose, selects the severity and stable code, identifies the
+//! primary and secondary spans, and writes the explanatory messages and notes.
+//! This crate preserves that decision; it does not classify parser or semantic
+//! errors, recover from them, aggregate phase results, or decide whether
+//! compilation may continue. Conversely, producers should not embed terminal
+//! layout or source-manager lookup into their diagnostic contracts. Rendering is
+//! presentation, not semantic authority.
+//!
+//! # Ownership and construction
+//!
+//! A [`Diagnostic`] owns its message, labels, notes, and optional code. Each
+//! [`Label`] carries a [`Span`] whose source identity remains owned by the
+//! `lace-source` manager that created it. Construct diagnostics at
+//! the rule or query that has the complete explanation, add secondary evidence
+//! and notes there, and pass the finished value outward. The data model performs
+//! no hidden source lookup and remains usable before a renderer or user interface
+//! has been selected.
+//!
+//! [`DiagnosticDisplay`] is the narrow formatting contract for embedding a
+//! domain value in diagnostic prose. It gives the domain owner control over a
+//! stable reader-facing spelling without making ordinary Rust `Display` output,
+//! debug text, or a renderer responsible for language meaning.
+//!
+//! # Clients and dependency direction
+//!
+//! Lexing, parsing, semantic checking, and Lace-IR lowering produce these
+//! values; driver orchestration transports them. Backend and native-link stages
+//! currently return their own domain-specific error evidence instead. The crate
+//! depends only on `lace-source`; it must not depend back on any
+//! diagnostic-producing compiler phase. Drivers and frontends are the
+//! legitimate production clients of [`HumanRenderer`]. Other presentations may
+//! consume the structured fields directly without changing producer-owned
+//! meaning.
+//!
+//! # Reading order
+//!
+//! Read [`Severity`], [`Label`], [`DiagnosticNote`], and [`Diagnostic`] first to
+//! understand the transport contract. Read [`DiagnosticDisplay`] and
+//! [`DiagnosticFormatter`] next for domain-value prose. Read [`HumanRenderer`]
+//! last: it is one deliberately simple presentation of an already complete
+//! diagnostic.
+
 use std::fmt::{self, Write};
 
 use lace_source::{SourceManager, Span};

@@ -1,3 +1,57 @@
+//! Source-faithful concrete syntax and parsing for Lace code chunks.
+//!
+//! Lace syntax must preserve exact tokens and spans for diagnostics while
+//! deferring semantic questions such as name meaning, operator association, and
+//! whether an expression denotes a type. This crate owns the concrete syntax
+//! tree (CST) and the parser that constructs it from a [`LexedCodeBlock`]. Words
+//! remain lexer-level identifiers; parser context selects declaration,
+//! statement, literal, and other language-specific meanings.
+//!
+//! # Ownership and invariants
+//!
+//! Syntax-node fields are private and have no public builders. The private
+//! parser is therefore the invariant owner for delimiter pairing, child order,
+//! list punctuation, node spans, and shape-specific guarantees. [`SyntaxToken`]
+//! copies the lexical kind, spelling, and source span needed after parsing.
+//! [`SyntaxTokenOrigin`] additionally identifies an exact fragment when
+//! contextual angle syntax splits a maximal-munch operator token.
+//!
+//! Every [`TokenRange`] accepted by a parse entry point is local to the supplied
+//! lexed block. Resolved-scrap entry points require a graph and lexed-block slice
+//! that share the same document-local block ordering. These relationships are
+//! documented constructor disciplines rather than identities encoded in the
+//! handle types; the driver currently establishes them when assembling each
+//! input. Parser entry points validate range bounds but cannot prove cross-value
+//! provenance.
+//!
+//! # Construction and dependency direction
+//!
+//! `parse_module_chunk`, `parse_statement_sequence`, and
+//! `parse_struct_body_element_sequence` select a grammar for one token range.
+//! The resolved-scrap entry points use the same parsers for definition ranges,
+//! preserving the reference and definition provenance rather than expanding
+//! tokens. `SyntaxRegistry` selects contextual declaration and statement heads;
+//! the recursive-descent parser then constructs postfix expressions, preserves
+//! symbolic infix sequences for semantic association, and performs bounded
+//! probing where generic angle delimiters overlap operator syntax.
+//!
+//! This crate depends only on earlier source, lexical, literate, and diagnostic
+//! layers. The driver is the construction client and `lace-sema` is the primary
+//! production consumer of CST. Re-exporting [`OperatorFixity`] lets semantic
+//! clients share the exact lexical classification vocabulary without depending
+//! directly on the lexer. Co-locating CST definitions and their sole constructor
+//! protects the private representation; the file's size alone does not justify
+//! a crate split.
+//!
+//! # Reading order
+//!
+//! Begin with [`SyntaxToken`] and the root [`ModuleSyntax`],
+//! [`DeclarationSyntax`], [`StatementSyntax`], and [`ExpressionSyntax`] enums.
+//! Sample their concrete child records before moving to [`ParseError`] and the
+//! public parse entry points. Then read `SyntaxRegistry`, `Parser` and its root
+//! declaration/statement methods, the expression-precedence methods, generic
+//! probing, and finally the token-cursor and diagnostic helpers.
+
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;

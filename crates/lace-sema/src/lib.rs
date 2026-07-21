@@ -3,6 +3,78 @@
     reason = "HIR and ID are repository-wide spellings for compiler acronyms."
 )]
 
+//! Checked semantic meaning for Lace programs.
+//!
+//! # Problem and boundary
+//!
+//! Concrete syntax records what a source file wrote. This crate determines what
+//! that syntax means: it builds declaration identity and lexical scope, checks
+//! types and generic constraints, resolves overloads and protocol evidence,
+//! validates control flow, and produces typed high-level IR (HIR). Its successful
+//! output is [`CheckedProgram`], the semantic authority from which
+//! backend-independent lowering begins.
+//!
+//! The crate consumes `lace-syntax` trees whose locations come from
+//! `lace-source`, and reports failures as structured `lace-diagnostics` values.
+//! It has no dependency on Lace LIR, LLVM, linking, the command-line interface,
+//! or driver policy. The production driver is responsible for parsing and for
+//! supplying the prelude and document-local literate scrap inventories. The LIR
+//! lowerer is the principal production consumer of a successful checked program;
+//! semantic tests and inspection tools also use the focused kernel-only entry
+//! points and [`dump_hir_program`].
+//!
+//! # Ownership and invariants
+//!
+//! One [`CheckedProgram`] owns every semantic identity that gives its HIR
+//! meaning. [`TypeID`], [`DeclBindingID`], [`DeclContentID`], [`StructID`],
+//! protocol identities, substitution environments, and related handles are
+//! valid only with the stores from that exact program. Spelling and arena index
+//! alone are never semantic identity. Public accessors resolve or inspect those
+//! handles; clients do not construct HIR nodes or combine stores from independent
+//! checks.
+//!
+//! HIR is checked semantic evidence, not a second syntax tree and not a stable
+//! interchange format. It retains the selected declaration reference, normalized
+//! checked types, explicit conversions and evidence, and structural control-flow
+//! facts needed by later lowering. It does not ask a backend to repeat name
+//! lookup, overload ranking, inference, or conformance search. Source-facing
+//! spelling and spans remain where they are useful for diagnostics and dumps, but
+//! they do not replace exact semantic identities.
+//!
+//! # Construction
+//!
+//! Semantic checking is one atomic request:
+//!
+//! 1. A checker allocates a fresh program owner and its type, declaration,
+//!    struct, protocol, query, and compile-time-term stores. The declaration
+//!    index installs the compiler kernel before source lookup can begin.
+//! 2. All supplied declaration chunks and literate declaration definitions are
+//!    indexed before bodies are checked, making forward references independent
+//!    of source order.
+//! 3. Whole-scope metadata and redeclarations are sealed, then memoized semantic
+//!    queries compute signatures, generic and protocol facts, struct closures,
+//!    and function bodies. The inference solver may create checker-local drafts;
+//!    only solved, owner-consistent facts become HIR.
+//! 4. The checker publishes [`CheckedProgram`] only after inference is quiescent,
+//!    required definitions are complete, and no diagnostic was emitted. Failure
+//!    returns [`SemanticError`] and never exposes a partially checked program.
+//!
+//! A diagnostic's semantic cause, severity, labels, and supporting notes belong
+//! to the checker or query that detects the failed rule. `lace-diagnostics` owns
+//! the presentation-neutral data model and rendering machinery; a renderer must
+//! not infer new language meaning or decide which semantic failure occurred.
+//!
+//! # Reading order
+//!
+//! Start with the checking entry points and [`CheckedProgram`] below, then read
+//! the HIR definitions beginning at [`HIRModule`]. For the identities behind
+//! those nodes, continue with [`DeclarationIndex`], [`TypeStore`],
+//! [`SemanticDatabase`], [`StructStore`], and [`ProtocolStore`] in their focused
+//! modules. Read the checker implementation and its elaboration, solver,
+//! overload, protocol, and control-flow helpers last: those are construction
+//! algorithms for the public checked representation, not alternate semantic
+//! models.
+
 mod argument_matching;
 mod assignment_checking;
 mod binding_checking;
@@ -329,6 +401,14 @@ pub fn check_modules_with_prelude_and_scrap_input(
 /// pipeline boundary, not a claim that a future Lace module must occupy one
 /// file: this owner already accepts multiple module chunks sharing one
 /// unordered declaration scope.
+///
+/// This value is the sole published authority for one semantic check. Every HIR
+/// node and every identity-bearing store below was constructed under the same
+/// fresh [`SemanticProgramID`]; taking a similarly shaped handle from another
+/// checked program does not make it meaningful here. Construction is atomic:
+/// semantic recovery may build poisoned checker-local drafts, but a
+/// `CheckedProgram` is returned only when checking produced no diagnostics and
+/// all required semantic facts are complete.
 #[derive(Debug, Eq, PartialEq)]
 pub struct CheckedProgram {
     types: TypeStore,

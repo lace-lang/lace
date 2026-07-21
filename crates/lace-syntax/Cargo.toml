@@ -3,6 +3,8 @@ name = "lace-syntax"
 version.workspace = true
 edition.workspace = true
 repository.workspace = true
+description = "Source-faithful concrete syntax and parsing for Lace code chunks."
+publish = false
 
 [dependencies]
 lace-diagnostics = { path = "../lace-diagnostics" }

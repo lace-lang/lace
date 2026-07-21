@@ -1,3 +1,42 @@
+//! Markdown ingestion for source-backed literate Lace documents.
+//!
+//! The compiler needs Lace code embedded in Markdown to retain original-source
+//! coordinates, while documentation tools may need an owned Markdown model
+//! after `pulldown-cmark`'s borrowed event stream is gone. [`MarkdownDocument`]
+//! therefore owns three related projections: the parsed node forest, a derived
+//! heading-section hierarchy, and the Lace [`MarkdownCodeBlock`] inventory used
+//! by the compiler pipeline.
+//!
+//! # Ownership and construction
+//!
+//! [`parse_markdown_document`] is the representation constructor. It folds
+//! parser events with an open-element stack, records source spans through
+//! `lace-source`, extracts unmarked or `lace` code blocks, and then derives the
+//! section hierarchy from the completed nodes. Private fields keep nodes,
+//! sections, and extracted blocks tied to the document's [`SourceID`]. The AST
+//! and section hierarchy intentionally contain owned data; the code-block body
+//! span remains the authoritative coordinate for subsequent lexing.
+//!
+//! A `SourceID` is local to its `SourceManager`, even though that manager is not
+//! carried by this representation. Callers must keep a document paired with the
+//! manager and [`SourceFile`] supplied to the parser. The constructor maintains
+//! that pairing; public accessors do not attempt to revalidate it.
+//!
+//! # Dependency direction and clients
+//!
+//! This crate depends only on `lace-source` and the Markdown parser. It neither
+//! lexes Lace code nor knows about literate scraps. The driver is the production
+//! compiler client: it turns extracted body spans into code chunks and passes
+//! them down to `lace-lex`. The richer node and section projections are public
+//! for documentation-oriented clients and are not prerequisites for lexing.
+//!
+//! # Reading order
+//!
+//! Start with [`MarkdownDocument`] and [`MarkdownCodeBlock`] to understand the
+//! public projections. Then read [`MarkdownNode`] and [`MarkdownElementKind`],
+//! followed by [`parse_markdown_document`], `OpenCodeBlock::finish`, and
+//! `build_section_hierarchy` for the three construction passes.
+
 use std::error::Error;
 use std::fmt;
 use std::ops::Range;

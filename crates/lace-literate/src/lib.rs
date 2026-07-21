@@ -1,3 +1,48 @@
+//! Token-level chunking and literate-scrap resolution for Lace.
+//!
+//! Markdown ingestion identifies code-block source spans, and lexing turns each
+//! span into tokens. This crate performs the document-level work between lexing
+//! and parsing: it separates ordinary module tokens from named scrap
+//! definitions, inventories references across all code blocks in one document,
+//! and resolves each reference to its ordered definitions.
+//!
+//! # Ownership and invariants
+//!
+//! [`CodeBlockChunks`] belongs to the exact [`LexedCodeBlock`] passed to
+//! [`chunk_code_block`]. Its [`TokenRange`] values are indexes in that block's
+//! token array, not portable source coordinates. [`DocumentCodeBlock`] pairs the
+//! two values for resolution, but its type cannot prove that a caller supplied
+//! matching values. That owner-local pairing is currently a constructor
+//! discipline maintained by the driver and tests.
+//!
+//! A [`ResolvedScrapGraph`] is similarly local to the ordered code-block input
+//! passed to [`resolve_scraps_in_document`]. Every stored code-block index refers
+//! to that input order. The graph owns names, spans, ranges, and definition
+//! order, while the lexed blocks continue to own token text and trivia. The
+//! current normalizer deliberately preserves exact scrap-name spelling.
+//!
+//! # Construction and dependency direction
+//!
+//! [`chunk_code_block`] scans one attached token stream for line-start scrap
+//! definition introducers and partitions it into a leading module range plus
+//! definition bodies. [`resolve_scraps_in_document`] then collects references
+//! and definitions across a document, diagnoses duplicate, missing, and
+//! unreferenced sites, and builds the resolved graph.
+//!
+//! This crate depends downward on `lace-lex`, `lace-source`, and structured
+//! diagnostics. The driver owns document ordering and invokes both passes;
+//! `lace-syntax` legitimately consumes ranges and resolved graphs to parse each
+//! definition under the grammar selected by its reference position. Keeping the
+//! representation beside these constructors protects private invariants and is
+//! not, by itself, a reason to split the crate.
+//!
+//! # Reading order
+//!
+//! Read [`TokenRange`], [`CodeBlockChunks`], and [`ScrapDefinitionChunk`] first;
+//! then [`chunk_code_block`]. Continue with [`DocumentCodeBlock`], the reference
+//! and definition site types, [`ResolvedScrapGraph`], and finally
+//! [`resolve_scraps_in_document`].
+
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;

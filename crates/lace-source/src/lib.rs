@@ -3,6 +3,39 @@
     reason = "ID is the repository-wide spelling for identifier handles."
 )]
 
+//! Source identity, text storage, and source-coordinate conversion for Lace.
+//!
+//! Compiler phases need to retain exact source provenance without owning copies
+//! of every input. [`SourceManager`] is the owner of that provenance: it stores
+//! immutable [`SourceFile`] values and assigns each one a stable [`SourceID`]. A
+//! [`SourceText`] owns the UTF-8 text and the line-start index used to translate
+//! byte positions for diagnostics and editor protocols. [`Span`] and
+//! [`BytePosition`] are small, copyable coordinates into that storage.
+//!
+//! # Ownership and invariants
+//!
+//! A `SourceID` is an index local to the `SourceManager` that issued it. The type
+//! does not carry manager identity, so clients must keep IDs, files, and spans
+//! paired with their originating manager. Likewise, [`Span::new`] establishes
+//! only the structural `start <= end` invariant. [`SourceFile::span`] and
+//! [`SourceManager::span`] additionally prove that the range fits the selected
+//! source. Code that will slice UTF-8 text must separately require character
+//! boundaries; the lexer performs that stronger validation at its boundary.
+//!
+//! # Dependency direction and clients
+//!
+//! This crate is the bottom of the source-facing compiler pipeline and depends
+//! on no other Lace crate. Diagnostics, Markdown ingestion, lexing, the driver,
+//! semantic analysis, and lowered representations legitimately retain its IDs
+//! and spans. Those clients may interpret provenance, but must not synthesize a
+//! new meaning for a manager-local numeric index.
+//!
+//! # Reading order
+//!
+//! Read [`SourceID`], [`BytePosition`], and [`Span`] first for the coordinate
+//! model; then [`SourceText`] for line indexing, [`SourceFile`] for bounded span
+//! construction, and [`SourceManager`] for storage and identity assignment.
+
 use std::error::Error;
 use std::fmt;
 
