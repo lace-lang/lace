@@ -9,12 +9,13 @@
 //! Typed Unit joins remain visible in monomorphic LIR but erase here.
 
 use lace_codegen_llvm::{
-    generate_target_artifact_with_llvm, LLVMCodeGenerationError, Target, TargetArtifact,
+    generate_target_artifact_with_llvm, LLVMCodeGenerationError, TargetArtifact,
     TargetArtifactFormat,
 };
 use lace_ir::{MonomorphicLIRFunction, MonomorphicLIRProgram, MonomorphicLIRType};
 use lace_literate::TokenRange;
 use lace_source::{BytePosition, SourceManager};
+use lace_target::Target;
 
 #[test]
 fn generic_choose_emits_a_deterministic_verified_llvm_branch() {

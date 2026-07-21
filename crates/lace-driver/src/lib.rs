@@ -5,6 +5,10 @@
 //! publishes a result only after the full request succeeds. On failure it keeps
 //! the concrete stage error together with the exact source manager that gives
 //! diagnostic spans meaning, leaving human and machine presentation to clients.
+//! Every request selects a compiler-neutral target before source loading; the
+//! driver preserves that identity in successful results and passes it unchanged
+//! to target artifact generation and executable-link failure evidence.
+//!
 
 use std::error::Error;
 use std::fmt;
@@ -14,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use lace_codegen_llvm::{
     generate_target_artifact_with_llvm, LLVMCodeGenerationError, LLVMCodeGenerationErrorKind,
-    Target, TargetArtifact, TargetArtifactFormat,
+    TargetArtifact, TargetArtifactFormat,
 };
 use lace_diagnostics::Diagnostic;
 use lace_ir::{
@@ -33,6 +37,7 @@ use lace_syntax::{
     ParsedStatementScrapReference, ParsedStructBodyScrapReference, StatementSyntax,
     StructBodyElementSyntax,
 };
+use lace_target::Target;
 
 /// Typed native request and failure evidence exposed at the compiler boundary.
 pub use lace_link::{
@@ -54,15 +59,20 @@ pub enum EmitKind {
     LIR,
     /// Emit textual LLVM IR.
     LLVMIR,
-    /// Emit host-target object code.
+    /// Emit object code for the selected target.
     Object,
     /// Emit a linked executable.
     Executable,
 }
 
-/// Source state and higher-level input records accepted by the requested stage.
+/// Products and source context retained after one compile request succeeds.
+///
+/// A result retains the target selected by its request even when compilation
+/// stops before native code generation.
+///
 #[derive(Debug)]
 pub struct CompileResult {
+    target: Target,
     source_manager: SourceManager,
     embedded_prelude: EmbeddedPrelude,
     inputs: Vec<CompileInput>,
@@ -82,6 +92,12 @@ pub struct CompileResult {
 }
 
 impl CompileResult {
+    /// Returns the compilation target selected by the successful request.
+    ///
+    pub fn target(&self) -> Target {
+        self.target
+    }
+
     /// Returns the source manager that owns all loaded source text.
     pub fn source_manager(&self) -> &SourceManager {
         &self.source_manager
@@ -247,9 +263,16 @@ impl EmbeddedPrelude {
     }
 }
 
-/// Options that shape one `lace compile` driver invocation.
+/// Client-selected options for one complete compile-driver request.
+///
+/// Construction requires both the compiler-neutral target and the output stage
+/// so neither can be inferred from the process environment inside the driver.
+/// Builder methods add optional output and linking details without changing
+/// those two request-wide choices.
+///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CompileOptions {
+    target: Target,
     emit: EmitKind,
     output_path: Option<PathBuf>,
     artifact_native_inputs: Vec<NativeLinkInput>,
@@ -296,9 +319,11 @@ impl NativeSymbolName {
 }
 
 impl CompileOptions {
-    /// Creates compile options for the requested output stage.
-    pub fn new(emit: EmitKind) -> Self {
+    /// Creates options for compiling the selected target through the requested stage.
+    ///
+    pub fn new(target: Target, emit: EmitKind) -> Self {
         Self {
+            target,
             emit,
             output_path: None,
             artifact_native_inputs: Vec::new(),
@@ -325,6 +350,12 @@ impl CompileOptions {
     pub fn with_artifact_native_input(mut self, native_input: NativeLinkInput) -> Self {
         self.artifact_native_inputs.push(native_input);
         self
+    }
+
+    /// Returns the compilation target selected for this request.
+    ///
+    pub fn target(&self) -> Target {
+        self.target
     }
 
     /// Returns the requested compiler output stage.
@@ -1351,21 +1382,25 @@ pub fn load_plain_source_file(
     })
 }
 
-/// Compiles explicit source-file inputs through the requested compiler stage.
+/// Compiles explicit source-file inputs for a target through the requested stage.
 ///
 /// A failed request returns its concrete driver error together with every
 /// source loaded before that error, so clients can render structured diagnostic
 /// spans through [`CompileFailure::source_manager`].
 ///
+/// The caller must select the target explicitly; the driver does not derive it
+/// from the compiler process or requested output stage.
+///
 pub fn compile_source_files<I, P>(
     input_paths: I,
+    target: Target,
     emit: EmitKind,
 ) -> Result<CompileResult, CompileFailure>
 where
     I: IntoIterator<Item = P>,
     P: AsRef<Path>,
 {
-    compile_source_files_with_options(input_paths, CompileOptions::new(emit))
+    compile_source_files_with_options(input_paths, CompileOptions::new(target, emit))
 }
 
 /// Compiles explicit source-file inputs with the given driver options.
@@ -1425,15 +1460,23 @@ where
 /// This routine borrows the source manager throughout the fallible pipeline. It
 /// transfers that manager into [`CompileResult`] only after every requested
 /// stage succeeds, so any early return leaves the complete source context
-/// available for [`CompileFailure`].
+/// available for [`CompileFailure`]. It reads the one target identity carried by
+/// `options` before preparing compiler-owned or user source, then carries that
+/// value unchanged into native emission, link orchestration, and the successful
+/// result.
+///
 fn compile_validated_source_files(
     input_paths: Vec<PathBuf>,
     options: CompileOptions,
     source_manager: &mut SourceManager,
     embedded_prelude_source_id: SourceID,
 ) -> Result<CompileResult, CompileError> {
+    // Target identity is request context, not a backend default. Reading it
+    // from the still-complete options here leaves one authority for every later
+    // stage and every successful result.
+    //
+    let target = options.target();
     let emit = options.emit();
-    let target = Target::Host;
     let embedded_prelude = prepare_embedded_prelude(source_manager, embedded_prelude_source_id)?;
     let mut inputs = Vec::with_capacity(input_paths.len());
 
@@ -1500,6 +1543,7 @@ fn compile_validated_source_files(
         None
     };
     let compile_result = CompileResult {
+        target,
         source_manager: std::mem::take(source_manager),
         embedded_prelude,
         inputs,
@@ -2831,9 +2875,12 @@ mod tests {
         fs::write(&first_path, "func first() -> Int32\n{\n    return 0\n}\n").unwrap();
         fs::write(&second_path, "func second() -> Int32\n{\n    return 0\n}\n").unwrap();
 
-        let compiled =
-            compile_source_files(vec![first_path.clone(), second_path.clone()], EmitKind::HIR)
-                .unwrap();
+        let compiled = compile_source_files(
+            vec![first_path.clone(), second_path.clone()],
+            Target::Host,
+            EmitKind::HIR,
+        )
+        .unwrap();
 
         fs::remove_file(&first_path).unwrap();
         fs::remove_file(&second_path).unwrap();
@@ -2984,7 +3031,8 @@ mod tests {
         let path = temporary_path("lace");
         fs::write(&path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
 
-        let compiled = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap();
+        let compiled =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -3043,9 +3091,12 @@ mod tests {
         fs::write(&first_path, "func first() -> Int32\n{\n    return 0\n}\n").unwrap();
         fs::write(&second_path, "func second() -> Int32\n{\n    return 0\n}\n").unwrap();
 
-        let compiled =
-            compile_source_files(vec![first_path.clone(), second_path.clone()], EmitKind::HIR)
-                .unwrap();
+        let compiled = compile_source_files(
+            vec![first_path.clone(), second_path.clone()],
+            Target::Host,
+            EmitKind::HIR,
+        )
+        .unwrap();
 
         fs::remove_file(&first_path).unwrap();
         fs::remove_file(&second_path).unwrap();
@@ -3080,9 +3131,12 @@ mod tests {
         fs::write(&first_path, "func first() -> Int32\n{\n    return 0\n}\n").unwrap();
         fs::write(&second_path, "func second() -> Int32\n{\n    return 0\n}\n").unwrap();
 
-        let compiled =
-            compile_source_files(vec![first_path.clone(), second_path.clone()], EmitKind::HIR)
-                .unwrap();
+        let compiled = compile_source_files(
+            vec![first_path.clone(), second_path.clone()],
+            Target::Host,
+            EmitKind::HIR,
+        )
+        .unwrap();
 
         fs::remove_file(&first_path).unwrap();
         fs::remove_file(&second_path).unwrap();
@@ -3101,9 +3155,12 @@ mod tests {
         fs::write(&first_path, "func first() -> Int32\n{\n    return 0\n}\n").unwrap();
         fs::write(&second_path, "func second() -> Int32\n{\n    return 0\n}\n").unwrap();
 
-        let compiled =
-            compile_source_files(vec![first_path.clone(), second_path.clone()], EmitKind::LIR)
-                .unwrap();
+        let compiled = compile_source_files(
+            vec![first_path.clone(), second_path.clone()],
+            Target::Host,
+            EmitKind::LIR,
+        )
+        .unwrap();
 
         fs::remove_file(&first_path).unwrap();
         fs::remove_file(&second_path).unwrap();
@@ -3173,7 +3230,8 @@ mod tests {
         let path = temporary_path("lace");
         fs::write(&path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
 
-        let compiled = compile_source_files(vec![path.clone()], EmitKind::LLVMIR).unwrap();
+        let compiled =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::LLVMIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -3197,7 +3255,8 @@ mod tests {
         )
         .unwrap();
 
-        let compiled = compile_source_files(vec![path.clone()], EmitKind::LLVMIR).unwrap();
+        let compiled =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::LLVMIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -3220,7 +3279,8 @@ mod tests {
         )
         .unwrap();
 
-        let compiled = compile_source_files(vec![path.clone()], EmitKind::LLVMIR).unwrap();
+        let compiled =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::LLVMIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -3240,8 +3300,11 @@ mod tests {
         fs::write(&first_path, "func first() -> Int32 { return 1 }\n").unwrap();
         fs::write(&second_path, "func second() -> Int32 { return 2 }\n").unwrap();
 
-        let first = compile_source_files(vec![first_path.clone()], EmitKind::LLVMIR).unwrap();
-        let second = compile_source_files(vec![second_path.clone()], EmitKind::LLVMIR).unwrap();
+        let first =
+            compile_source_files(vec![first_path.clone()], Target::Host, EmitKind::LLVMIR).unwrap();
+        let second =
+            compile_source_files(vec![second_path.clone()], Target::Host, EmitKind::LLVMIR)
+                .unwrap();
 
         fs::remove_file(&first_path).unwrap();
         fs::remove_file(&second_path).unwrap();
@@ -3277,7 +3340,8 @@ mod tests {
             "examples/generic-specialization/src/generic-specialization/generic-specialization.lace.md",
         );
 
-        let compiled = compile_source_files(vec![source_path], EmitKind::LLVMIR).unwrap();
+        let compiled =
+            compile_source_files(vec![source_path], Target::Host, EmitKind::LLVMIR).unwrap();
         let generic_dump = compiled
             .lir_dump()
             .expect("native emission should retain generic LIR");
@@ -3387,7 +3451,8 @@ mod tests {
         let path = temporary_path("lace");
         fs::write(&path, "func keep(value: Int) -> Int { return value }\n").unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::LLVMIR).unwrap_err();
+        let error =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::LLVMIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -3425,7 +3490,8 @@ mod tests {
         )
         .unwrap();
 
-        let compiled = compile_source_files(vec![path.clone()], EmitKind::LLVMIR).unwrap();
+        let compiled =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::LLVMIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -3445,6 +3511,7 @@ mod tests {
 
         let error = compile_source_files(
             vec![first_path.clone(), second_path.clone()],
+            Target::Host,
             EmitKind::LLVMIR,
         )
         .unwrap_err();
@@ -3471,7 +3538,8 @@ mod tests {
         let path = temporary_path("lace");
         fs::write(&path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
 
-        let compiled = compile_source_files(vec![path.clone()], EmitKind::Object).unwrap();
+        let compiled =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::Object).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -3493,6 +3561,7 @@ mod tests {
 
         let error = compile_source_files(
             vec![first_path.clone(), second_path.clone()],
+            Target::Host,
             EmitKind::Object,
         )
         .unwrap_err();
@@ -3518,7 +3587,8 @@ mod tests {
         let path = temporary_path("lace");
         fs::write(&path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::Executable).unwrap_err();
+        let error = compile_source_files(vec![path.clone()], Target::Host, EmitKind::Executable)
+            .unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -3586,7 +3656,8 @@ mod tests {
 
         let error = compile_source_files_with_options(
             vec![first_path.clone(), second_path.clone()],
-            CompileOptions::new(EmitKind::Executable).with_output_path(output_path.clone()),
+            CompileOptions::new(Target::Host, EmitKind::Executable)
+                .with_output_path(output_path.clone()),
         )
         .unwrap_err();
 
@@ -3615,7 +3686,8 @@ mod tests {
 
         let error = compile_source_files_with_options(
             vec![path.clone()],
-            CompileOptions::new(EmitKind::Executable).with_output_path(output_path.clone()),
+            CompileOptions::new(Target::Host, EmitKind::Executable)
+                .with_output_path(output_path.clone()),
         )
         .unwrap_err();
 
@@ -3644,7 +3716,8 @@ mod tests {
 
         let error = compile_source_files_with_options(
             vec![path.clone()],
-            CompileOptions::new(EmitKind::Executable).with_output_path(output_path.clone()),
+            CompileOptions::new(Target::Host, EmitKind::Executable)
+                .with_output_path(output_path.clone()),
         )
         .unwrap_err();
 
@@ -3668,7 +3741,8 @@ mod tests {
 
         let compiled = compile_source_files_with_options(
             vec![source_path],
-            CompileOptions::new(EmitKind::Executable).with_output_path(output_path.clone()),
+            CompileOptions::new(Target::Host, EmitKind::Executable)
+                .with_output_path(output_path.clone()),
         )
         .unwrap();
 
@@ -3691,7 +3765,8 @@ mod tests {
 
         let compiled = compile_source_files_with_options(
             vec![source_path],
-            CompileOptions::new(EmitKind::Executable).with_output_path(output_path.clone()),
+            CompileOptions::new(Target::Host, EmitKind::Executable)
+                .with_output_path(output_path.clone()),
         )
         .unwrap();
 
@@ -3717,7 +3792,8 @@ mod tests {
         )
         .unwrap();
 
-        let compiled = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap();
+        let compiled =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -3787,7 +3863,8 @@ mod tests {
         let path = temporary_path(".lace.md");
         fs::write(&path, "# Notes\n\nThis document has no Lace code.\n").unwrap();
 
-        let compiled = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap();
+        let compiled =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -3817,7 +3894,8 @@ mod tests {
 
     #[test]
     fn compile_requires_at_least_one_source_file() {
-        let error = compile_source_files(Vec::<PathBuf>::new(), EmitKind::HIR).unwrap_err();
+        let error =
+            compile_source_files(Vec::<PathBuf>::new(), Target::Host, EmitKind::HIR).unwrap_err();
 
         assert!(matches!(error.error(), CompileError::NoInputs));
         assert_eq!(error.class(), CompileFailureClass::Invocation);
@@ -3829,7 +3907,7 @@ mod tests {
     fn compile_failure_classifies_unreadable_source_as_environmental() {
         let path = temporary_path("missing.lace");
 
-        let error = compile_source_files(vec![path], EmitKind::HIR).unwrap_err();
+        let error = compile_source_files(vec![path], Target::Host, EmitKind::HIR).unwrap_err();
 
         assert!(matches!(
             error.error(),
@@ -3851,7 +3929,8 @@ mod tests {
         )
         .unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
+        let error =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -3960,7 +4039,8 @@ mod tests {
         let path = temporary_path("lace");
         fs::write(&path, "return 0\n").unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
+        let error =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -3985,7 +4065,8 @@ mod tests {
         let path = temporary_path("lace");
         fs::write(&path, "<<missing>>\n").unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
+        let error =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -4010,7 +4091,8 @@ mod tests {
         let path = temporary_path("lace");
         fs::write(&path, "func main() -> Number\n{\n    return 0\n}\n").unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
+        let error =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -4049,7 +4131,8 @@ mod tests {
         let path = temporary_path("lace");
         fs::write(&path, "func main() -> Int32\n{\n}\n").unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
+        let error =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -4076,7 +4159,7 @@ mod tests {
         let path = temporary_path("lace");
         fs::write(&path, "struct Point { let x: Int32 }\n").unwrap();
 
-        let compiled = compile_source_files(vec![path.clone()], EmitKind::LIR)
+        let compiled = compile_source_files(vec![path.clone()], Target::Host, EmitKind::LIR)
             .expect("generic LIR should publish a runtime-ready nominal definition");
 
         fs::remove_file(&path).unwrap();
@@ -4094,7 +4177,7 @@ mod tests {
         let path = temporary_path("lace");
         fs::write(&path, "struct Payload { let value: Int }\n").unwrap();
 
-        let failure = compile_source_files(vec![path.clone()], EmitKind::LIR)
+        let failure = compile_source_files(vec![path.clone()], Target::Host, EmitKind::LIR)
             .expect_err("an unsupported field runtime type must not publish generic LIR");
 
         fs::remove_file(&path).unwrap();
@@ -4122,7 +4205,8 @@ mod tests {
         let path = temporary_path("lace");
         fs::write(&path, "func main() -> Unit\n{\n}\n").unwrap();
 
-        let compiled = compile_source_files(vec![path.clone()], EmitKind::LIR).unwrap();
+        let compiled =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::LIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -4139,7 +4223,8 @@ mod tests {
         let path = temporary_path("lace");
         fs::write(&path, "func main() -> Unit\n{\n}\n").unwrap();
 
-        let compiled = compile_source_files(vec![path.clone()], EmitKind::LLVMIR).unwrap();
+        let compiled =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::LLVMIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -4172,7 +4257,8 @@ mod tests {
         )
         .unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
+        let error =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -4208,7 +4294,8 @@ mod tests {
             let text = format!("# Collision\n\n```lace\n{first}\n```\n\n```lace\n{second}\n```\n");
             fs::write(&path, &text).unwrap();
 
-            let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
+            let error =
+                compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap_err();
 
             fs::remove_file(&path).unwrap();
 
@@ -4255,7 +4342,8 @@ mod tests {
         )
         .unwrap();
 
-        let compiled = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap();
+        let compiled =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -4286,7 +4374,8 @@ mod tests {
         )
         .unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
+        let error =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -4327,7 +4416,8 @@ mod tests {
         )
         .unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
+        let error =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -4364,7 +4454,8 @@ mod tests {
         )
         .unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
+        let error =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -4397,7 +4488,7 @@ mod tests {
         )
         .unwrap();
 
-        let compiled = compile_source_files(vec![path.clone()], EmitKind::HIR)
+        let compiled = compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR)
             .expect("valid nested field scraps should reach checked semantic output");
 
         fs::remove_file(&path).unwrap();
@@ -4449,7 +4540,8 @@ mod tests {
         )
         .unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
+        let error =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -4485,7 +4577,8 @@ mod tests {
         )
         .unwrap();
 
-        let compiled = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap();
+        let compiled =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -4537,7 +4630,8 @@ mod tests {
         )
         .unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
+        let error =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -4573,7 +4667,8 @@ mod tests {
         )
         .unwrap();
 
-        let compiled = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap();
+        let compiled =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -4636,7 +4731,8 @@ mod tests {
         )
         .unwrap();
 
-        let compiled = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap();
+        let compiled =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -4789,7 +4885,8 @@ mod tests {
         )
         .unwrap();
 
-        let compiled = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap();
+        let compiled =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -4832,7 +4929,8 @@ mod tests {
         )
         .unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
+        let error =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -4869,7 +4967,8 @@ mod tests {
         )
         .unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::HIR).unwrap_err();
+        let error =
+            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -4895,6 +4994,7 @@ mod tests {
 
         let error = compile_source_files(
             vec![defining_path.clone(), missing_path.clone()],
+            Target::Host,
             EmitKind::HIR,
         )
         .unwrap_err();
@@ -4922,7 +5022,8 @@ mod tests {
     fn compile_hir_lexes_examples_hello_fixture_scraps() {
         let source_path = workspace_path("examples/hello/src/hello/hello.lace.md");
 
-        let compiled = compile_source_files(vec![source_path], EmitKind::HIR).unwrap();
+        let compiled =
+            compile_source_files(vec![source_path], Target::Host, EmitKind::HIR).unwrap();
 
         assert_eq!(compiled.inputs().len(), 1);
         assert_eq!(compiled.lexed_code_blocks().len(), 2);

@@ -7,8 +7,9 @@
 // CPU name, feature string, and code-generation policy.
 //
 // This file is the boundary between those two notions of a target.
-// It accepts a Lace `Target` from the backend API and produces the LLVM
-// `TargetMachine` required by artifact materialization.
+// It accepts a compiler-neutral Lace `Target` and produces the LLVM
+// `TargetMachine` required by artifact materialization. Target identity remains
+// owned by `lace-target`; this adapter owns only the LLVM mapping.
 //
 // The current backend deliberately supports only the **host target**: the
 // machine and ABI environment running this compiler process.
@@ -28,37 +29,16 @@ use inkwell::targets::{
     CodeModel, InitializationConfig, RelocMode, Target as LLVMTarget, TargetMachine, TargetTriple,
 };
 use inkwell::OptimizationLevel;
+use lace_target::Target;
 
 use crate::LLVMCodeGenerationError;
 
-// ## Lace Targets
+// ## Compiler-Neutral Target Identity
 //
-// Lace keeps target selection at the level the compiler can currently honor.
-// Because `Target` has no fields today, callers cannot specify target triples,
-// CPU names, feature strings, or tuning controls.
-// Those controls belong in this API only when the compiler can validate and
-// propagate them deliberately.
-
-/// Machine and ABI environment for generated Lace code.
-///
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Target {
-    /// The machine and ABI environment running this compiler process.
-    ///
-    Host,
-}
-
-impl Target {
-    /// Returns the stable Lace-level name of this compilation target.
-    ///
-    /// This name describes the selected target contract rather than LLVM's
-    /// concrete host triple, CPU, or feature set.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Host => "host",
-        }
-    }
-}
+// `Target` selects the compiler contract that this adapter must honor. It does
+// not carry LLVM triples, CPU names, feature strings, or tuning controls. Those
+// are resolved below from LLVM for the host identity; they must not migrate into
+// the leaf identity merely because this backend needs them.
 
 // ## Creating LLVM Target Machines
 //
@@ -159,4 +139,22 @@ fn create_target_machine_for_host(
                 "failed to create LLVM target machine for host target",
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_identity_maps_to_llvm_default_host_triple() {
+        let target_machine = create_llvm_target_machine(Target::Host)
+            .expect("the LLVM build used by backend tests should support its host");
+        let mapped_triple = target_machine.get_triple();
+        let default_host_triple = TargetMachine::get_default_triple();
+
+        assert_eq!(
+            mapped_triple.as_str().to_bytes(),
+            default_host_triple.as_str().to_bytes()
+        );
+    }
 }

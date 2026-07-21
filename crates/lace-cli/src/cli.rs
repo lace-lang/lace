@@ -15,6 +15,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use lace_driver::{CompileFailureClass, CompileFailureDomain};
+use lace_target::Target;
 
 use crate::diagnostics::{report_compile_failure, report_unlocated_failure, DiagnosticFormat};
 
@@ -163,14 +164,17 @@ impl CompileCommand {
             }
         };
 
+        // The prototype exposes no target-selection syntax yet, but the CLI
+        // still makes this boundary decision instead of asking a later
+        // compiler stage to infer the host target.
         let driver_options = match emit {
             EmitKind::Executable => match output.as_ref() {
-                Some(output_path) => lace_driver::CompileOptions::new(emit.into())
+                Some(output_path) => lace_driver::CompileOptions::new(Target::Host, emit.into())
                     .with_output_path(output_path.clone()),
-                None => lace_driver::CompileOptions::new(emit.into()),
+                None => lace_driver::CompileOptions::new(Target::Host, emit.into()),
             },
             EmitKind::HIR | EmitKind::LIR | EmitKind::LLVMIR | EmitKind::Object => {
-                lace_driver::CompileOptions::new(emit.into())
+                lace_driver::CompileOptions::new(Target::Host, emit.into())
             }
         };
         let driver_options = native_inputs.into_iter().fold(

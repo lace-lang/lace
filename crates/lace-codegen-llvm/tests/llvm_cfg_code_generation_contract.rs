@@ -27,7 +27,7 @@
 use std::collections::BTreeMap;
 
 use lace_codegen_llvm::{
-    generate_target_artifact_with_llvm, LLVMCodeGenerationError, Target, TargetArtifact,
+    generate_target_artifact_with_llvm, LLVMCodeGenerationError, TargetArtifact,
     TargetArtifactFormat,
 };
 use lace_ir::cfg_test_support::{
@@ -36,6 +36,7 @@ use lace_ir::cfg_test_support::{
     generic_diamond_in_reversed_presentation,
 };
 use lace_ir::{MonomorphicLIRFunction, MonomorphicLIRProgram, MonomorphicLIRType};
+use lace_target::Target;
 
 #[test]
 fn reversed_forward_graph_emits_a_dominating_definition_before_its_successor_use() {

@@ -8,9 +8,7 @@
 //! selected by monomorphization. The companion compiler fixture compiles and
 //! links this same source, then observes process status `120`.
 
-use lace_codegen_llvm::{
-    generate_target_artifact_with_llvm, Target, TargetArtifact, TargetArtifactFormat,
-};
+use lace_codegen_llvm::{generate_target_artifact_with_llvm, TargetArtifact, TargetArtifactFormat};
 use lace_ir::{
     dump_type_specialized_lir, lower_checked_program, monomorphize_lir,
     plan_monomorphic_specializations, GenericLIRCallableReference, GenericLIRFunction,
@@ -27,6 +25,7 @@ use lace_sema::{
 };
 use lace_source::{BytePosition, SourceID, SourceManager};
 use lace_syntax::ModuleSyntax;
+use lace_target::Target;
 
 const FACTORIAL_SOURCE: &str =
     include_str!("../../../tests/fixtures/compiler/executable/recursive-factorial.lace");

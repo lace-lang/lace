@@ -8,12 +8,11 @@
 //! generated linkage names.
 //!
 
-use lace_codegen_llvm::{
-    generate_target_artifact_with_llvm, Target, TargetArtifact, TargetArtifactFormat,
-};
+use lace_codegen_llvm::{generate_target_artifact_with_llvm, TargetArtifact, TargetArtifactFormat};
 use lace_ir::{lower_checked_program, monomorphize_lir, MonomorphicLIRFunction};
 use lace_literate::TokenRange;
 use lace_source::{BytePosition, SourceManager};
+use lace_target::Target;
 
 const SOURCE: &str =
     include_str!("../../../tests/fixtures/compiler/executable/label-distinguished-overload.lace");

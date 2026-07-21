@@ -40,5 +40,6 @@ pub enum TargetArtifactFormat {
 mod materialize_target_artifact;
 mod target;
 
+use lace_target::Target;
+
 pub(super) use materialize_target_artifact::materialize_target_artifact;
-pub use target::Target;

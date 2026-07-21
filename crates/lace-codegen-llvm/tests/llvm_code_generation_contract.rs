@@ -12,13 +12,14 @@
 use std::collections::HashSet;
 
 use lace_codegen_llvm::{
-    generate_target_artifact_with_llvm, LLVMCodeGenerationError, Target, TargetArtifact,
+    generate_target_artifact_with_llvm, LLVMCodeGenerationError, TargetArtifact,
     TargetArtifactFormat,
 };
 use lace_ir::{
     MonomorphicLIRCallable, MonomorphicLIRFunction, MonomorphicLIRInstructionKind,
     MonomorphicLIRKernelIntrinsic, MonomorphicLIRProgram,
 };
+use lace_target::Target;
 
 #[test]
 fn nominal_structs_generate_identified_aggregate_values() {

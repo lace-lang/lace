@@ -1,7 +1,8 @@
 // # Materializing Target Artifacts (`materialize_target_artifact.rs`)
 
-// This module receives an LLVM module that has already been lowered from LIR and
-// materializes the bytes of a target artifact, as requested by the caller:
+// This module receives an LLVM module that has already been lowered from LIR,
+// configures it for the selected target, and materializes the requested textual
+// or binary artifact representation:
 
 /// Materialize a target artifact from an LLVM module.
 ///
@@ -10,6 +11,13 @@ pub(crate) fn materialize_target_artifact(
     target: Target,
     format: TargetArtifactFormat,
 ) -> Result<TargetArtifact, LLVMCodeGenerationError> {
+    // Resolve the selected Lace target exactly once for this artifact request.
+    // Both textual IR and object code must describe the same LLVM target
+    // machine, even though only object emission asks that machine to produce
+    // native bytes.
+    let llvm_target_machine = create_llvm_target_machine(target)?;
+    configure_module_for_target_machine(llvm_module, &llvm_target_machine);
+
     // As a sanity check, we verify the LLVM module before proceeding
     // with materialization.
     //
@@ -25,7 +33,8 @@ pub(crate) fn materialize_target_artifact(
             Ok(TargetArtifact::TextualLLVMIR(llvm_ir))
         }
         TargetArtifactFormat::ObjectCode => {
-            materialize_object_code(llvm_module, target).map(TargetArtifact::ObjectCode)
+            materialize_object_code_for_target_machine(llvm_module, &llvm_target_machine)
+                .map(TargetArtifact::ObjectCode)
         }
     }
 }
@@ -44,9 +53,9 @@ fn verify_llvm_module(module: &Module<'_>) {
     }
 }
 
-// The materialization operation depends on an LLVM module as input, LLVM target
-// services for object code, and the crate's code-generation error type for
-// failures that are not compiler invariants.
+// Every materialization operation depends on an LLVM module, LLVM target
+// services for resolving and installing the selected target, and the crate's
+// code-generation error type for failures that are not compiler invariants.
 
 use inkwell::module::Module;
 use inkwell::targets::{FileType, TargetMachine};
@@ -70,38 +79,14 @@ fn materialize_textual_llvm_ir(llvm_module: &Module<'_>) -> String {
 
 // ## Object Code
 //
-// Object code is inherently target-specific, so the operation
-// for materializing object code requires the desired target as input,
-// in addition to the LLVM module:
-
-/// Materialize object code for the given `module` and `target`.
-fn materialize_object_code(
-    module: &Module<'_>,
-    target: Target,
-) -> Result<Vec<u8>, LLVMCodeGenerationError> {
-    // To materialize code for a given Lace-level `target`,
-    // we map it to a corresponding LLVM target machine, and then
-    // materialize object code for that target machine:
-    //
-    let llvm_target_machine = create_llvm_target_machine(target)?;
-    materialize_object_code_for_target_machine(module, &llvm_target_machine)
-}
-
-// Materializing code for a Lace-level `Target` reduces to materializing
-// code for an LLVM `TargetMachine`:
+// Object code is inherently target-specific. Target identity has already been
+// resolved and installed on the module before format dispatch, so this path
+// consumes the same LLVM target machine as textual materialization.
 
 fn materialize_object_code_for_target_machine(
     module: &Module<'_>,
     target_machine: &TargetMachine,
 ) -> Result<Vec<u8>, LLVMCodeGenerationError> {
-    // We start by configuring the LLVM module for the chosen target
-    // machine. Note that this step manipulates the LLVM module in-place,
-    // despite the fact that it is being passed into this function by
-    // a non-mutable reference. This hidden side-effect is undesirable,
-    // and is a good candidate for refactoring:
-    //
-    configure_module_for_target_machine(module, target_machine);
-
     // Materialization of object code is then just a matter of using
     // the LLVM target machine to write the module to a memory buffer,
     // in the format of an object code file.
@@ -135,4 +120,55 @@ fn configure_module_for_target_machine(module: &Module<'_>, target_machine: &Tar
 
     module.set_triple(&target_machine.get_triple());
     module.set_data_layout(&target_machine.get_target_data().get_data_layout());
+}
+
+#[cfg(test)]
+mod tests {
+    use inkwell::context::Context;
+
+    use super::*;
+
+    #[test]
+    fn host_identity_configures_textual_and_object_artifacts_through_the_same_adapter_contract() {
+        let context = Context::create();
+        let textual_module = context.create_module("textual-target-contract");
+        let textual = materialize_target_artifact(
+            &textual_module,
+            Target::Host,
+            TargetArtifactFormat::TextualLLVMIR,
+        )
+        .expect("the LLVM build used by backend tests should support its host");
+        let TargetArtifact::TextualLLVMIR(textual) = textual else {
+            panic!("the textual request should return textual LLVM IR");
+        };
+        let expected_triple = TargetMachine::get_default_triple();
+        let expected_triple = expected_triple.as_str().to_string_lossy();
+
+        // Only target metadata is contractual here. The complete debug IR dump
+        // remains free to change with LLVM and backend implementation details.
+        assert!(
+            textual.contains(&format!("target triple = \"{expected_triple}\"")),
+            "textual LLVM IR should record the selected host target"
+        );
+        assert!(
+            textual
+                .lines()
+                .any(|line| line.starts_with("target datalayout = \"")
+                    && line != "target datalayout = \"\""),
+            "textual LLVM IR should record the selected host data layout"
+        );
+
+        let object_module = context.create_module("object-target-contract");
+        let object = materialize_target_artifact(
+            &object_module,
+            Target::Host,
+            TargetArtifactFormat::ObjectCode,
+        )
+        .expect("the same host adapter should support object materialization");
+        let TargetArtifact::ObjectCode(object) = object else {
+            panic!("the object request should return object bytes");
+        };
+
+        assert!(!object.is_empty());
+    }
 }

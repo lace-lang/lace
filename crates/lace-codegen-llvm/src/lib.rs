@@ -14,6 +14,10 @@
 //! introduce explicit unsupported-capability failures rather than being
 //! mistaken for malformed LIR.
 //!
+//! Compiler-neutral target identity comes from `lace-target`. The adapter in
+//! this crate owns the LLVM-specific mapping from that identity to a target
+//! triple, CPU and feature strings, data layout, and target machine.
+//!
 
 // # Generating Target Artifacts With LLVM
 //
@@ -61,13 +65,14 @@ pub fn generate_target_artifact_with_llvm(
 
 mod lower_lir_to_llvm;
 mod target_artifact;
-pub use target_artifact::{Target, TargetArtifact, TargetArtifactFormat};
+pub use target_artifact::{TargetArtifact, TargetArtifactFormat};
 
 // The `generate_target_artifact_with_llvm` depends on the LIR representation in its signature,
 // and relies on an Inkwell code-generation context in its implementation:
 
 use inkwell::context::Context;
 use lace_ir::MonomorphicLIRProgram;
+use lace_target::Target;
 
 // ## Error Handling
 //

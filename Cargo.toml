@@ -12,6 +12,7 @@ members = [
     "crates/lace-sema",
     "crates/lace-source",
     "crates/lace-syntax",
+    "crates/lace-target",
 ]
 resolver = "2"
 

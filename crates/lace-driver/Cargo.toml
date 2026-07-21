@@ -17,4 +17,5 @@ lace-markdown = { path = "../lace-markdown" }
 lace-sema = { path = "../lace-sema" }
 lace-source = { path = "../lace-source" }
 lace-syntax = { path = "../lace-syntax" }
+lace-target = { path = "../lace-target" }
 tempfile = "3.10"

@@ -6,9 +6,7 @@
 //! existing values, without silently selecting addressable storage or memory
 //! traffic.
 
-use lace_codegen_llvm::{
-    generate_target_artifact_with_llvm, Target, TargetArtifact, TargetArtifactFormat,
-};
+use lace_codegen_llvm::{generate_target_artifact_with_llvm, TargetArtifact, TargetArtifactFormat};
 use lace_ir::{
     lower_checked_program, monomorphize_lir, GenericLIRFunction, GenericLIRProgram,
     GenericLIRTerminatorKind, MonomorphicLIRProgram, MonomorphicLIRTerminatorKind,
@@ -20,6 +18,7 @@ use lace_sema::{
 };
 use lace_source::{BytePosition, SourceID, SourceManager};
 use lace_syntax::ModuleSyntax;
+use lace_target::Target;
 
 const MUTABLE_LOCAL_SOURCE: &str =
     include_str!("../../../tests/fixtures/compiler/executable/mutable-local-binding.lace");

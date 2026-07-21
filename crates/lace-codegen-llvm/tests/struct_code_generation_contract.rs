@@ -7,9 +7,7 @@
 //! zero-sized storage position rather than becoming an illegal `void` field or
 //! disappearing and shifting later ordinals.
 
-use lace_codegen_llvm::{
-    generate_target_artifact_with_llvm, Target, TargetArtifact, TargetArtifactFormat,
-};
+use lace_codegen_llvm::{generate_target_artifact_with_llvm, TargetArtifact, TargetArtifactFormat};
 use lace_ir::{
     lower_checked_program, monomorphize_lir, MonomorphicLIRFunction, MonomorphicLIRProgram,
 };
@@ -20,6 +18,7 @@ use lace_sema::{
 };
 use lace_source::{BytePosition, SourceID, SourceManager};
 use lace_syntax::ModuleSyntax;
+use lace_target::Target;
 
 const HOSTED_VALUE_COPY_FIXTURE: &str =
     include_str!("../../../tests/fixtures/compiler/executable/struct-value-copy.lace");

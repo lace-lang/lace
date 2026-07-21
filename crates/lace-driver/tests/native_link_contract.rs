@@ -12,10 +12,11 @@ use lace_driver::{
     compile_source_files_with_options, CompileError, CompileFailureClass, CompileFailureDomain,
     CompileOptions, EmitKind, NativeInputPath, NativeLinkInput,
 };
+use lace_target::Target;
 
 #[test]
 fn compile_options_retain_one_ordered_native_input_sequence() {
-    let options = CompileOptions::new(EmitKind::Executable)
+    let options = CompileOptions::new(Target::Host, EmitKind::Executable)
         .with_output_path("program")
         .with_artifact_native_input(NativeLinkInput::object_file("first.o", "/artifact"))
         .with_artifact_native_input(NativeLinkInput::static_library_file(
@@ -52,7 +53,7 @@ fn native_inputs_are_an_invocation_error_without_an_executable_link_stage() {
     ] {
         let failure = compile_source_files_with_options(
             ["source-need-not-exist.lace"],
-            CompileOptions::new(emit)
+            CompileOptions::new(Target::Host, emit)
                 .with_artifact_native_input(NativeLinkInput::dynamic_library_name("runtime")),
         )
         .expect_err("an output without a link stage must reject native inputs first");
@@ -84,7 +85,7 @@ fn unavailable_artifact_input_retains_target_layers_request_and_cleanup_safe_evi
 
     let failure = compile_source_files_with_options(
         [&source_path],
-        CompileOptions::new(EmitKind::Executable)
+        CompileOptions::new(Target::Host, EmitKind::Executable)
             .with_output_path(&output_path)
             .with_artifact_native_input(NativeLinkInput::object_file(
                 "missing-support.o",

@@ -512,6 +512,7 @@ dependencies = [
  "lace-diagnostics",
  "lace-driver",
  "lace-source",
+ "lace-target",
  "litcheck-filecheck",
  "predicates",
  "serde",
@@ -531,6 +532,7 @@ dependencies = [
  "lace-sema",
  "lace-source",
  "lace-syntax",
+ "lace-target",
 ]
 
 [[package]]
@@ -554,6 +556,7 @@ dependencies = [
  "lace-sema",
  "lace-source",
  "lace-syntax",
+ "lace-target",
  "tempfile",
 ]
 
@@ -625,6 +628,10 @@ dependencies = [
  "lace-literate",
  "lace-source",
 ]
+
+[[package]]
+name = "lace-target"
+version = "0.1.0"
 
 [[package]]
 name = "lalrpop"
