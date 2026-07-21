@@ -21,7 +21,6 @@ use lace_ir::{
     GenericLIRLoweringError, GenericLIRProgram, MonomorphicLIRProgram, MonomorphizationError,
 };
 use lace_lex::{LexError, LexedCodeBlock};
-use lace_link::LinkError;
 use lace_literate::{CodeBlockChunks, DocumentCodeBlock, ResolvedScrapGraph, ScrapResolutionError};
 use lace_markdown::MarkdownParseError;
 use lace_sema::{
@@ -35,8 +34,12 @@ use lace_syntax::{
     StructBodyElementSyntax,
 };
 
-/// Typed native input values accepted by the compiler build request.
-pub use lace_link::{NativeInputPath, NativeLinkInput};
+/// Typed native request and failure evidence exposed at the compiler boundary.
+pub use lace_link::{
+    CompilerDriverFlavor, LinkError, LinkErrorKind, LinkExecutableRequest, LinkerProcessFailure,
+    NativeInputPath, NativeInputPathKind, NativeInputPreflightFailure,
+    NativeInputPreflightFailureReason, NativeLinkInput, NativeLinkInputKind,
+};
 
 /// Compiler output stage requested by `lace compile`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -250,6 +253,46 @@ pub struct CompileOptions {
     emit: EmitKind,
     output_path: Option<PathBuf>,
     artifact_native_inputs: Vec<NativeLinkInput>,
+}
+
+/// Provenance layer for one entry in an executable's ordered native inputs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativeLinkInputLayer {
+    /// Inputs supplied before the artifact by its selected environment profile.
+    ProfilePrefix,
+    /// The generated Lace object and artifact-requested native inputs.
+    Artifact,
+    /// Inputs supplied after the artifact by its selected environment profile.
+    ProfileSuffix,
+}
+
+impl NativeLinkInputLayer {
+    /// Returns the stable kebab-case name used by diagnostic projections.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ProfilePrefix => "profile-prefix",
+            Self::Artifact => "artifact",
+            Self::ProfileSuffix => "profile-suffix",
+        }
+    }
+}
+
+/// Exact bytes of one native symbol name in a link unit.
+///
+/// Native symbol identity is byte-oriented and does not require Unicode. The
+/// current compiler publishes an empty reachable-symbol inventory; foreign
+/// lowering will construct these values when it begins emitting external
+/// references.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct NativeSymbolName {
+    bytes: Box<[u8]>,
+}
+
+impl NativeSymbolName {
+    /// Returns the exact emitted symbol bytes.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 impl CompileOptions {
@@ -804,6 +847,14 @@ impl CompileFailure {
         self.error.as_ref()
     }
 
+    /// Returns complete executable-link evidence when linking stopped compilation.
+    pub fn executable_link_failure(&self) -> Option<&ExecutableLinkFailure> {
+        match self.error.as_ref() {
+            CompileError::LinkExecutable { source } => Some(source),
+            _ => None,
+        }
+    }
+
     /// Returns the client-facing category of this failure.
     ///
     pub fn class(&self) -> CompileFailureClass {
@@ -842,12 +893,7 @@ impl CompileFailure {
             CreateTemporaryObjectDirectory { .. } | WriteTemporaryObject { .. } => {
                 CompileFailureClass::Environment
             }
-            LinkExecutable { source } => match source {
-                LinkError::NoObjectFiles { .. } => CompileFailureClass::Internal,
-                LinkError::InvokeFailed { .. } | LinkError::LinkerFailed { .. } => {
-                    CompileFailureClass::Environment
-                }
-            },
+            LinkExecutable { source } => link_failure_class(source.link_error().kind()),
         }
     }
 
@@ -934,6 +980,16 @@ impl CompileFailure {
     }
 }
 
+/// Classifies a typed link cause without inspecting linker prose.
+fn link_failure_class(kind: &LinkErrorKind) -> CompileFailureClass {
+    match kind {
+        LinkErrorKind::NoObjectFiles => CompileFailureClass::Internal,
+        LinkErrorKind::NativeInputUnavailable { .. }
+        | LinkErrorKind::InvokeFailed { .. }
+        | LinkErrorKind::LinkerFailed { .. } => CompileFailureClass::Environment,
+    }
+}
+
 impl fmt::Display for CompileFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.error.fmt(formatter)
@@ -943,6 +999,107 @@ impl fmt::Display for CompileFailure {
 impl Error for CompileFailure {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(self.error.as_ref())
+    }
+}
+
+/// Driver context retained around one failed executable link request.
+///
+/// The low-level link error owns the immutable typed request and process or
+/// preflight cause. This wrapper adds the selected Lace target, ordered input
+/// layer boundaries, and exact native-symbol inventories known to the compiler.
+/// It deliberately does not retain the temporary object directory: all public
+/// evidence is self-contained and must remain reportable after physical build
+/// intermediates have been cleaned up.
+#[derive(Debug)]
+pub struct ExecutableLinkFailure {
+    target: Target,
+    native_input_layers: NativeLinkInputLayerLayout,
+    reachable_foreign_symbols: Vec<NativeSymbolName>,
+    identified_unresolved_symbol: Option<NativeSymbolName>,
+    source: LinkError,
+}
+
+impl ExecutableLinkFailure {
+    fn new(
+        target: Target,
+        native_input_layers: NativeLinkInputLayerLayout,
+        source: LinkError,
+    ) -> Self {
+        debug_assert_eq!(
+            source.request().native_inputs().len(),
+            native_input_layers.total_input_count,
+            "link request and provenance layout must describe the same ordered inputs"
+        );
+        Self {
+            target,
+            native_input_layers,
+            reachable_foreign_symbols: Vec::new(),
+            identified_unresolved_symbol: None,
+            source,
+        }
+    }
+
+    /// Returns the stable Lace-level name of the selected target.
+    pub fn target_name(&self) -> &'static str {
+        self.target.name()
+    }
+
+    /// Returns the complete immutable request that reached link orchestration.
+    pub fn link_request(&self) -> &LinkExecutableRequest {
+        self.source.request()
+    }
+
+    /// Returns the low-level typed link failure.
+    pub fn link_error(&self) -> &LinkError {
+        &self.source
+    }
+
+    /// Returns the provenance layer of one zero-based native-input index.
+    pub fn native_input_layer(&self, input_index: usize) -> Option<NativeLinkInputLayer> {
+        self.native_input_layers.layer(input_index)
+    }
+
+    /// Returns profile-owned inputs that precede the artifact layer.
+    pub fn profile_prefix_native_inputs(&self) -> &[NativeLinkInput] {
+        &self.link_request().native_inputs()[..self.native_input_layers.profile_prefix_end]
+    }
+
+    /// Returns the generated object and artifact-requested native inputs.
+    pub fn artifact_native_inputs(&self) -> &[NativeLinkInput] {
+        &self.link_request().native_inputs()
+            [self.native_input_layers.profile_prefix_end..self.native_input_layers.artifact_end]
+    }
+
+    /// Returns profile-owned inputs that follow the artifact layer.
+    pub fn profile_suffix_native_inputs(&self) -> &[NativeLinkInput] {
+        &self.link_request().native_inputs()[self.native_input_layers.artifact_end..]
+    }
+
+    /// Returns exact symbols referenced by reachable foreign calls.
+    ///
+    /// This inventory is empty until foreign-call lowering begins publishing
+    /// external symbol references; emptiness is still explicit evidence.
+    pub fn reachable_foreign_symbols(&self) -> &[NativeSymbolName] {
+        &self.reachable_foreign_symbols
+    }
+
+    /// Returns an unresolved symbol only when a portable inspection supplied it.
+    ///
+    /// Compiler-driver prose is never parsed to guess this value.
+    pub fn identified_unresolved_symbol(&self) -> Option<&NativeSymbolName> {
+        self.identified_unresolved_symbol.as_ref()
+    }
+}
+
+impl fmt::Display for ExecutableLinkFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.source.fmt(formatter)
+    }
+}
+
+impl Error for ExecutableLinkFailure {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.source)
     }
 }
 
@@ -1002,7 +1159,7 @@ pub enum CompileError {
     /// The temporary object file used for linking could not be written.
     WriteTemporaryObject { path: PathBuf, source: io::Error },
     /// The host linker driver failed to produce an executable.
-    LinkExecutable { source: LinkError },
+    LinkExecutable { source: ExecutableLinkFailure },
 }
 
 impl fmt::Display for CompileError {
@@ -1276,6 +1433,7 @@ fn compile_validated_source_files(
     embedded_prelude_source_id: SourceID,
 ) -> Result<CompileResult, CompileError> {
     let emit = options.emit();
+    let target = Target::Host;
     let embedded_prelude = prepare_embedded_prelude(source_manager, embedded_prelude_source_id)?;
     let mut inputs = Vec::with_capacity(input_paths.len());
 
@@ -1319,16 +1477,19 @@ fn compile_validated_source_files(
         source_manager,
         &inputs,
         emit,
+        target,
         monomorphic_programs.as_deref(),
     )?;
     let object = emit_object_code(
         source_manager,
         &inputs,
         emit,
+        target,
         monomorphic_programs.as_deref(),
     )?;
     let executable_path = link_executable(
         emit,
+        target,
         object.as_deref(),
         options.output_path(),
         options.artifact_native_inputs(),
@@ -2131,6 +2292,7 @@ fn emit_llvm_ir(
     source_manager: &SourceManager,
     inputs: &[CompileInput],
     emit: EmitKind,
+    target: Target,
     monomorphic_programs: Option<&[MonomorphicLIRProgram]>,
 ) -> Result<Option<String>, CompileError> {
     if emit != EmitKind::LLVMIR {
@@ -2144,7 +2306,7 @@ fn emit_llvm_ir(
     };
     let artifact = generate_target_artifact_with_llvm(
         monomorphic_program,
-        Target::Host,
+        target,
         TargetArtifactFormat::TextualLLVMIR,
     )
     .map_err(|source| llvm_code_generation_compile_error(source_manager, inputs, source))?;
@@ -2160,6 +2322,7 @@ fn emit_object_code(
     source_manager: &SourceManager,
     inputs: &[CompileInput],
     emit: EmitKind,
+    target: Target,
     monomorphic_programs: Option<&[MonomorphicLIRProgram]>,
 ) -> Result<Option<Vec<u8>>, CompileError> {
     if !matches!(emit, EmitKind::Object | EmitKind::Executable) {
@@ -2173,7 +2336,7 @@ fn emit_object_code(
     };
     let artifact = generate_target_artifact_with_llvm(
         monomorphic_program,
-        Target::Host,
+        target,
         TargetArtifactFormat::ObjectCode,
     )
     .map_err(|source| llvm_code_generation_compile_error(source_manager, inputs, source))?;
@@ -2262,6 +2425,7 @@ fn direct_hir_functions(module: &HIRModule) -> impl Iterator<Item = &HIRFunction
 
 fn link_executable(
     emit: EmitKind,
+    target: Target,
     object: Option<&[u8]>,
     output_path: Option<&Path>,
     artifact_native_inputs: &[NativeLinkInput],
@@ -2293,13 +2457,15 @@ fn link_executable(
             .collect(),
         profile_suffix: Vec::new(),
     };
+    let native_input_layer_layout = native_input_layers.layout();
     let request = native_input_layers.into_ordered_inputs().fold(
-        lace_link::LinkExecutableRequest::new(output_path),
-        lace_link::LinkExecutableRequest::with_native_input,
+        LinkExecutableRequest::new(output_path),
+        LinkExecutableRequest::with_native_input,
     );
 
-    lace_link::link_executable(&request)
-        .map_err(|source| CompileError::LinkExecutable { source })?;
+    lace_link::link_executable(&request).map_err(|source| CompileError::LinkExecutable {
+        source: ExecutableLinkFailure::new(target, native_input_layer_layout, source),
+    })?;
 
     Ok(Some(output_path.to_path_buf()))
 }
@@ -2318,12 +2484,49 @@ struct NativeLinkInputLayers {
 }
 
 impl NativeLinkInputLayers {
+    /// Records the contiguous layer boundaries before inputs are consumed.
+    fn layout(&self) -> NativeLinkInputLayerLayout {
+        NativeLinkInputLayerLayout {
+            profile_prefix_end: self.profile_prefix.len(),
+            artifact_end: self.profile_prefix.len() + self.artifact.len(),
+            total_input_count: self.profile_prefix.len()
+                + self.artifact.len()
+                + self.profile_suffix.len(),
+        }
+    }
+
     /// Consumes the retained layers in prefix, artifact, then suffix order.
     fn into_ordered_inputs(self) -> impl Iterator<Item = NativeLinkInput> {
         self.profile_prefix
             .into_iter()
             .chain(self.artifact)
             .chain(self.profile_suffix)
+    }
+}
+
+/// Contiguous layer boundaries for one ordered native-input request.
+///
+/// Keeping two boundaries and the total count avoids a parallel provenance
+/// vector that could drift from the request retained by a link failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct NativeLinkInputLayerLayout {
+    profile_prefix_end: usize,
+    artifact_end: usize,
+    total_input_count: usize,
+}
+
+impl NativeLinkInputLayerLayout {
+    /// Returns the provenance layer for one zero-based request input index.
+    fn layer(&self, input_index: usize) -> Option<NativeLinkInputLayer> {
+        if input_index < self.profile_prefix_end {
+            Some(NativeLinkInputLayer::ProfilePrefix)
+        } else if input_index < self.artifact_end {
+            Some(NativeLinkInputLayer::Artifact)
+        } else if input_index < self.total_input_count {
+            Some(NativeLinkInputLayer::ProfileSuffix)
+        } else {
+            None
+        }
     }
 }
 
@@ -3349,16 +3552,27 @@ mod tests {
             profile_suffix.as_slice(),
         ]
         .concat();
+        let layers = NativeLinkInputLayers {
+            profile_prefix,
+            artifact,
+            profile_suffix,
+        };
+        let layout = layers.layout();
 
+        assert_eq!(layers.into_ordered_inputs().collect::<Vec<_>>(), expected);
+        assert_eq!(layout.layer(0), Some(NativeLinkInputLayer::ProfilePrefix));
+        assert_eq!(layout.layer(1), Some(NativeLinkInputLayer::Artifact));
+        assert_eq!(layout.layer(3), Some(NativeLinkInputLayer::Artifact));
+        assert_eq!(layout.layer(4), Some(NativeLinkInputLayer::ProfileSuffix));
+        assert_eq!(layout.layer(5), Some(NativeLinkInputLayer::ProfileSuffix));
+        assert_eq!(layout.layer(6), None);
+    }
+
+    #[test]
+    fn malformed_link_plans_are_internal_failures() {
         assert_eq!(
-            NativeLinkInputLayers {
-                profile_prefix,
-                artifact,
-                profile_suffix,
-            }
-            .into_ordered_inputs()
-            .collect::<Vec<_>>(),
-            expected
+            link_failure_class(&LinkErrorKind::NoObjectFiles),
+            CompileFailureClass::Internal
         );
     }
 

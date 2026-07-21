@@ -48,6 +48,18 @@ pub enum Target {
     Host,
 }
 
+impl Target {
+    /// Returns the stable Lace-level name of this compilation target.
+    ///
+    /// This name describes the selected target contract rather than LLVM's
+    /// concrete host triple, CPU, or feature set.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+        }
+    }
+}
+
 // ## Creating LLVM Target Machines
 //
 // Artifact materialization asks this module to turn the Lace target request into

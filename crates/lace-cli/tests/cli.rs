@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -572,9 +572,253 @@ fn json_missing_linker_failure_is_an_environment_failure() {
         .unwrap()
         .contains(&missing_linker.display().to_string()));
     assert_eq!(failure["diagnostics"], json!([]));
+    assert_eq!(failure["link"]["reason"], "spawn-failed");
+    assert_eq!(failure["link"]["target"], "host");
+    assert_eq!(
+        failure["link"]["linker"],
+        json!({ "utf8": missing_linker.display().to_string() })
+    );
+    assert_eq!(failure["link"]["driver_flavor"], "gnu-compatible");
+    assert_eq!(
+        failure["link"]["output"],
+        json!({ "utf8": output_path.display().to_string() })
+    );
+    let [generated_object] = failure["link"]["native_inputs"]
+        .as_array()
+        .expect("link inputs should be an array")
+        .as_slice()
+    else {
+        panic!("pure Lace linking should retain exactly its generated object");
+    };
+    assert_eq!(generated_object["index"], 0);
+    assert_eq!(generated_object["layer"], "artifact");
+    assert_eq!(generated_object["kind"], "object-file");
+    assert_eq!(
+        generated_object["path"]["spelling"],
+        json!({ "utf8": "input.o" })
+    );
+    assert_eq!(failure["link"]["spawn_error"]["kind"], "not-found");
+    assert!(failure["link"].get("status").is_none());
+    assert!(failure["link"].get("stdout").is_none());
+    assert!(failure["link"].get("stderr").is_none());
+    assert_eq!(failure["link"]["reachable_foreign_symbols"], json!([]));
+    assert!(failure["link"]
+        .get("identified_unresolved_symbol")
+        .is_none());
     assert!(!output_path.exists());
 
     fs::remove_file(input_path).unwrap();
+}
+
+#[test]
+fn missing_native_input_has_portable_json_and_human_link_evidence() {
+    let sandbox = tempfile::tempdir().expect("missing-native-input sandbox");
+    let source_path = sandbox.path().join("main.lace");
+    let output_path = sandbox.path().join("program");
+    fs::write(&source_path, "func main() -> Int32\n{\n    return 0\n}\n")
+        .expect("write Lace source");
+
+    let output = lace()
+        .current_dir(sandbox.path())
+        .args([
+            "compile",
+            "main.lace",
+            "--emit",
+            "executable",
+            "-o",
+            "program",
+            "--native-input",
+            "object-file=missing-support.o",
+            "--diagnostic-format",
+            "json",
+        ])
+        .output()
+        .expect("run Lace CLI");
+
+    assert_diagnostics_only_failure(&output);
+    let failure = parse_json_failure(&output);
+    assert_json_failure_identity(&failure, "environment", "link");
+    assert_eq!(failure["diagnostics"], json!([]));
+    assert_eq!(failure["link"]["reason"], "native-input-unavailable");
+    assert_eq!(failure["link"]["target"], "host");
+    assert_eq!(failure["link"]["driver_flavor"], "gnu-compatible");
+    assert_eq!(failure["link"]["native_inputs"][0]["index"], 0);
+    assert_eq!(failure["link"]["native_inputs"][0]["layer"], "artifact");
+    assert_eq!(failure["link"]["native_inputs"][1]["index"], 1);
+    assert_eq!(failure["link"]["native_inputs"][1]["layer"], "artifact");
+    assert_eq!(failure["link"]["native_inputs"][1]["kind"], "object-file");
+    assert_eq!(
+        failure["link"]["native_inputs"][1]["path"],
+        json!({
+            "spelling": { "utf8": "missing-support.o" },
+            "resolution_base": { "utf8": sandbox.path().display().to_string() },
+            "resolved": {
+                "utf8": sandbox.path().join("missing-support.o").display().to_string()
+            }
+        })
+    );
+    assert_eq!(
+        failure["link"]["native_inputs"][1]["availability_error"]["reason"],
+        "inspect-failed"
+    );
+    assert_eq!(
+        failure["link"]["native_inputs"][1]["availability_error"]["io_error"]["kind"],
+        "not-found"
+    );
+    assert!(failure["link"].get("status").is_none());
+    assert!(failure["link"].get("stdout").is_none());
+    assert!(failure["link"].get("stderr").is_none());
+    assert_eq!(failure["link"]["reachable_foreign_symbols"], json!([]));
+
+    lace()
+        .current_dir(sandbox.path())
+        .args([
+            "compile",
+            "main.lace",
+            "--emit",
+            "executable",
+            "-o",
+            "program",
+            "--native-input",
+            "object-file=missing-support.o",
+        ])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(
+            predicate::str::contains("link evidence:")
+                .and(predicate::str::contains("reason: native-input-unavailable"))
+                .and(predicate::str::contains("target: host"))
+                .and(predicate::str::contains("[1] artifact object-file"))
+                .and(predicate::str::contains(
+                    "availability: inspect-failed (NotFound:",
+                ))
+                .and(predicate::str::contains("reachable foreign symbols: []")),
+        );
+    assert!(!output_path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn nonzero_linker_retains_exact_status_and_non_utf8_streams() {
+    let sandbox = tempfile::tempdir().expect("failing-linker sandbox");
+    let source_path = sandbox.path().join("main.lace");
+    let driver_path = sandbox.path().join("failing-cc");
+    fs::write(&source_path, "func main() -> Int32\n{\n    return 0\n}\n")
+        .expect("write Lace source");
+    write_executable_shell_driver(
+        &driver_path,
+        "#!/bin/sh\nprintf 'out\\377'\nprintf 'err\\376' >&2\nexit 23\n",
+    );
+
+    let output = lace()
+        .current_dir(sandbox.path())
+        .env("LACE_LINKER", &driver_path)
+        .args([
+            "compile",
+            "main.lace",
+            "--emit",
+            "executable",
+            "-o",
+            "program",
+            "--diagnostic-format",
+            "json",
+        ])
+        .output()
+        .expect("run Lace CLI");
+
+    assert_diagnostics_only_failure(&output);
+    let failure = parse_json_failure(&output);
+    assert_json_failure_identity(&failure, "environment", "link");
+    assert_eq!(failure["link"]["reason"], "linker-exit");
+    assert_eq!(
+        failure["link"]["status"],
+        json!({
+            "kind": "exit-code",
+            "exit_code": 23,
+            "description": "exit status: 23"
+        })
+    );
+    assert_eq!(
+        failure["link"]["stdout"],
+        json!({ "bytes": [111, 117, 116, 255] })
+    );
+    assert_eq!(
+        failure["link"]["stderr"],
+        json!({ "bytes": [101, 114, 114, 254] })
+    );
+    assert!(failure["link"].get("spawn_error").is_none());
+    let message = failure["message"]
+        .as_str()
+        .expect("failure message should be text");
+    assert!(!message.contains("; stdout:"));
+    assert!(!message.contains("; stderr:"));
+}
+
+#[cfg(unix)]
+#[test]
+fn nonzero_linker_retains_captured_empty_streams() {
+    let sandbox = tempfile::tempdir().expect("silent-linker sandbox");
+    let source_path = sandbox.path().join("main.lace");
+    let driver_path = sandbox.path().join("silent-failing-cc");
+    fs::write(&source_path, "func main() -> Int32\n{\n    return 0\n}\n")
+        .expect("write Lace source");
+    write_executable_shell_driver(&driver_path, "#!/bin/sh\nexit 24\n");
+
+    let output = lace()
+        .current_dir(sandbox.path())
+        .env("LACE_LINKER", &driver_path)
+        .args([
+            "compile",
+            "main.lace",
+            "--emit",
+            "executable",
+            "-o",
+            "program",
+            "--diagnostic-format",
+            "json",
+        ])
+        .output()
+        .expect("run Lace CLI with JSON diagnostics");
+
+    assert_diagnostics_only_failure(&output);
+    let failure = parse_json_failure(&output);
+    assert_json_failure_identity(&failure, "environment", "link");
+    assert_eq!(failure["link"]["reason"], "linker-exit");
+    assert_eq!(failure["link"]["status"]["exit_code"], 24);
+    assert_eq!(failure["link"]["stdout"], json!({ "utf8": "" }));
+    assert_eq!(failure["link"]["stderr"], json!({ "utf8": "" }));
+
+    let human_output = lace()
+        .current_dir(sandbox.path())
+        .env("LACE_LINKER", &driver_path)
+        .args([
+            "compile",
+            "main.lace",
+            "--emit",
+            "executable",
+            "-o",
+            "program",
+        ])
+        .output()
+        .expect("run Lace CLI with human diagnostics");
+
+    assert_diagnostics_only_failure(&human_output);
+    let human_stderr =
+        String::from_utf8(human_output.stderr).expect("human diagnostic should be UTF-8");
+    assert!(human_stderr.contains("status: exit status: 24"));
+    assert!(human_stderr.contains("stderr: b\"\""));
+    assert!(human_stderr.contains("stdout: b\"\""));
+}
+
+#[cfg(unix)]
+fn write_executable_shell_driver(path: &Path, source: &str) {
+    fs::write(path, source).expect("write fake compiler driver");
+    let mut permissions = fs::metadata(path)
+        .expect("fake driver metadata")
+        .permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(path, permissions).expect("make fake compiler driver executable");
 }
 
 #[test]
@@ -926,6 +1170,10 @@ done
         .permissions();
     permissions.set_mode(0o755);
     fs::set_permissions(&driver_path, permissions).expect("make fake driver executable");
+    fs::write(sandbox.path().join("-first.o"), []).expect("write first native object");
+    fs::write(sandbox.path().join("-support.a"), []).expect("write native archive");
+    fs::create_dir(sandbox.path().join("-libs")).expect("create native search path");
+    fs::write(sandbox.path().join("tail.o"), []).expect("write trailing native object");
 
     lace()
         .current_dir(sandbox.path())

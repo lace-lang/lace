@@ -5,6 +5,8 @@
 //! process. This test uses a deterministic fake driver with a capture path
 //! derived from its own executable name, avoiding global environment mutation
 //! and preserving interleaved cross-kind order through `Command` invocation.
+//! Every path-bearing input is created in the sandbox first, so the process
+//! boundary is exercised only after the public preflight contract succeeds.
 
 #![cfg(unix)]
 
@@ -35,29 +37,38 @@ done
     permissions.set_mode(0o755);
     fs::set_permissions(&driver_path, permissions).expect("make fake driver executable");
 
+    fs::write(sandbox.path().join("-main.o"), []).expect("write leading-dash object");
+    fs::write(sandbox.path().join("-support.a"), []).expect("write leading-dash archive");
+    fs::create_dir(sandbox.path().join("-libs")).expect("create leading-dash search path");
+    fs::write(sandbox.path().join("tail.o"), []).expect("write trailing object");
+
     let request = LinkExecutableRequest::new("-program-output")
         .with_linker_path(&driver_path)
-        .with_native_input(NativeLinkInput::object_file("-main.o", ""))
-        .with_native_input(NativeLinkInput::static_library_file("-support.a", ""))
+        .with_native_input(NativeLinkInput::object_file("-main.o", sandbox.path()))
+        .with_native_input(NativeLinkInput::static_library_file(
+            "-support.a",
+            sandbox.path(),
+        ))
         .with_native_input(NativeLinkInput::dynamic_library_name("-runtime"))
-        .with_native_input(NativeLinkInput::library_search_path("-libs", ""))
-        .with_native_input(NativeLinkInput::object_file("tail.o", ""));
+        .with_native_input(NativeLinkInput::library_search_path(
+            "-libs",
+            sandbox.path(),
+        ))
+        .with_native_input(NativeLinkInput::object_file("tail.o", sandbox.path()));
 
     link_executable(&request).expect("fake driver should accept request");
 
     let arguments = fs::read_to_string(&argument_log).expect("read fake-driver arguments");
-    assert_eq!(
-        arguments.lines().collect::<Vec<_>>(),
-        [
-            "./-main.o",
-            "./-support.a",
-            "-l",
-            "-runtime",
-            "-L",
-            "./-libs",
-            "./tail.o",
-            "-o",
-            "-program-output",
-        ]
-    );
+    let expected = vec![
+        sandbox.path().join("-main.o").display().to_string(),
+        sandbox.path().join("-support.a").display().to_string(),
+        "-l".to_owned(),
+        "-runtime".to_owned(),
+        "-L".to_owned(),
+        sandbox.path().join("-libs").display().to_string(),
+        sandbox.path().join("tail.o").display().to_string(),
+        "-o".to_owned(),
+        "-program-output".to_owned(),
+    ];
+    assert_eq!(arguments.lines().collect::<Vec<_>>(), expected);
 }
