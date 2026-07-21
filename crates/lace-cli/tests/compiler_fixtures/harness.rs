@@ -71,11 +71,29 @@ impl Fixture {
                 profile = Some(FixtureProfile::parse(line_number, value.trim())?);
             } else if let Some(value) = comment.strip_prefix("// RUN:") {
                 directives.push(RunDirective::parse(line_number, value.trim())?);
+            } else if let Some(value) = comment.strip_prefix("// STDIN:") {
+                let directive = directives.last_mut().ok_or_else(|| {
+                    format!("line {line_number}: STDIN must follow a RUN directive")
+                })?;
+                directive.set_stream_contract(line_number, StreamKind::Input, value.trim())?;
+            } else if let Some(value) = comment.strip_prefix("// STDOUT:") {
+                let directive = directives.last_mut().ok_or_else(|| {
+                    format!("line {line_number}: STDOUT must follow a RUN directive")
+                })?;
+                directive.set_stream_contract(line_number, StreamKind::Output, value.trim())?;
+            } else if let Some(value) = comment.strip_prefix("// STDERR:") {
+                let directive = directives.last_mut().ok_or_else(|| {
+                    format!("line {line_number}: STDERR must follow a RUN directive")
+                })?;
+                directive.set_stream_contract(line_number, StreamKind::Error, value.trim())?;
             }
         }
 
         if directives.is_empty() {
             return Err("fixture has no RUN directives".to_string());
+        }
+        for directive in &directives {
+            directive.validate_stream_contracts()?;
         }
 
         let fixture = Self {
@@ -112,11 +130,18 @@ impl Fixture {
     ) -> Result<(), String> {
         for (command_index, directive) in self.directives.iter().enumerate() {
             let command = directive.materialize(fixture_path, sandbox);
+            let standard_input = directive
+                .streams
+                .standard_input
+                .as_deref()
+                .map(|bytes| sandbox.write_standard_input(command_index, bytes))
+                .transpose()?;
             let capture_stem = sandbox.capture_stem(command_index);
             let request = ProcessRequest {
                 program: command.program,
                 arguments: command.arguments,
                 working_directory: workspace_root.to_path_buf(),
+                standard_input,
                 output_routing: directive.output_routing,
                 capture_stem,
                 timeout,
@@ -127,6 +152,7 @@ impl Fixture {
             })?;
 
             directive.verify_termination(&command.display, &output)?;
+            directive.verify_exact_streams(&command.display, &output)?;
             if directive.check_output {
                 verify_filecheck_output(fixture_path, fixture_source, &output.stdout).map_err(
                     |error| {
@@ -173,6 +199,7 @@ struct RunDirective {
     expected: ExpectedTermination,
     output_routing: OutputRouting,
     check_output: bool,
+    streams: StreamContracts,
 }
 
 impl RunDirective {
@@ -215,7 +242,45 @@ impl RunDirective {
             expected,
             output_routing,
             check_output,
+            streams: StreamContracts::default(),
         })
+    }
+
+    /// Attaches one exact stream contract to this command.
+    ///
+    /// The fixture grammar keeps these declarations adjacent to their `RUN`
+    /// rather than simulating shell redirection. Output contracts require
+    /// separate captures and cannot compete with the structural FileCheck
+    /// checker for authority over the same bytes.
+    fn set_stream_contract(
+        &mut self,
+        source_line: usize,
+        kind: StreamKind,
+        text: &str,
+    ) -> Result<(), String> {
+        if kind != StreamKind::Input && self.output_routing != OutputRouting::Separate {
+            return Err(format!(
+                "line {source_line}: {} cannot inspect a RUN whose stderr is merged with stdout",
+                kind.directive_name()
+            ));
+        }
+        if kind != StreamKind::Input && self.check_output {
+            return Err(format!(
+                "line {source_line}: {} cannot be combined with the RUN FileCheck suffix",
+                kind.directive_name()
+            ));
+        }
+
+        let bytes = parse_stream_text(source_line, kind, text)?;
+        let slot = self.streams.slot_mut(kind);
+        if slot.is_some() {
+            return Err(format!(
+                "line {source_line}: RUN has more than one {} directive",
+                kind.directive_name()
+            ));
+        }
+        *slot = Some(bytes);
+        Ok(())
     }
 
     fn requires_hosted_native_profile(&self) -> bool {
@@ -225,6 +290,25 @@ impl RunDirective {
                 .words
                 .windows(2)
                 .any(|words| words == ["--emit", "executable"])
+    }
+
+    /// Requires exact output assertions to cover both separated streams.
+    ///
+    /// A lone stdout assertion can accidentally ignore an error, while a lone
+    /// stderr assertion can ignore an unexpected data stream. Treating them as
+    /// one pair makes application-level I/O fixtures exhaustive by default.
+    fn validate_stream_contracts(&self) -> Result<(), String> {
+        let has_stdout = self.streams.standard_output.is_some();
+        let has_stderr = self.streams.standard_error.is_some();
+        if has_stdout == has_stderr {
+            return Ok(());
+        }
+
+        let missing = if has_stdout { "STDERR" } else { "STDOUT" };
+        Err(format!(
+            "line {}: exact output contract also requires the missing {missing} directive",
+            self.source_line
+        ))
     }
 
     fn materialize(&self, fixture_path: &Path, sandbox: &FixtureSandbox) -> MaterializedCommand {
@@ -291,6 +375,47 @@ impl RunDirective {
         ))
     }
 
+    /// Checks exact separated output only after the process terminates as expected.
+    fn verify_exact_streams(&self, command: &str, output: &CapturedProcess) -> Result<(), String> {
+        self.verify_exact_stream(
+            command,
+            StreamKind::Output,
+            self.streams.standard_output.as_deref(),
+            &output.stdout,
+        )?;
+        self.verify_exact_stream(
+            command,
+            StreamKind::Error,
+            self.streams.standard_error.as_deref(),
+            &output.stderr,
+        )
+    }
+
+    fn verify_exact_stream(
+        &self,
+        command: &str,
+        kind: StreamKind,
+        expected: Option<&[u8]>,
+        observed: &[u8],
+    ) -> Result<(), String> {
+        let Some(expected) = expected else {
+            return Ok(());
+        };
+        if expected == observed {
+            return Ok(());
+        }
+
+        Err(self.failure_heading(
+            command,
+            &format!(
+                "{} mismatch\nexpected: {}\nobserved: {}",
+                kind.display_name(),
+                display_stream_bytes(expected),
+                display_stream_bytes(observed)
+            ),
+        ))
+    }
+
     fn failure_heading(&self, command: &str, detail: &str) -> String {
         format!(
             "RUN at source line {} failed\ndirective: {}\ncommand: {command}\n{detail}",
@@ -317,6 +442,53 @@ struct MaterializedCommand {
     program: OsString,
     arguments: Vec<OsString>,
     display: String,
+}
+
+/// Exact UTF-8 bytes attached to one command's three standard streams.
+///
+/// `None` means that the fixture makes no assertion for that stream. `Some`
+/// with an empty vector is an explicit empty-input or empty-output contract.
+#[derive(Debug, Default)]
+struct StreamContracts {
+    standard_input: Option<Vec<u8>>,
+    standard_output: Option<Vec<u8>>,
+    standard_error: Option<Vec<u8>>,
+}
+
+impl StreamContracts {
+    fn slot_mut(&mut self, kind: StreamKind) -> &mut Option<Vec<u8>> {
+        match kind {
+            StreamKind::Input => &mut self.standard_input,
+            StreamKind::Output => &mut self.standard_output,
+            StreamKind::Error => &mut self.standard_error,
+        }
+    }
+}
+
+/// One standard stream named by a fixture directive.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StreamKind {
+    Input,
+    Output,
+    Error,
+}
+
+impl StreamKind {
+    fn directive_name(self) -> &'static str {
+        match self {
+            Self::Input => "STDIN",
+            Self::Output => "STDOUT",
+            Self::Error => "STDERR",
+        }
+    }
+
+    fn display_name(self) -> &'static str {
+        match self {
+            Self::Input => "standard input",
+            Self::Output => "standard output",
+            Self::Error => "standard error",
+        }
+    }
 }
 
 /// Owns all artifacts and captures produced by one fixture scenario.
@@ -349,6 +521,18 @@ impl FixtureSandbox {
         self.path().join(format!("command-{command_index}"))
     }
 
+    /// Materializes command input as a regular sandbox file.
+    ///
+    /// File-backed input avoids a writer thread and cannot fill a pipe while
+    /// the harness is waiting for a verbose or stalled child.
+    fn write_standard_input(&self, command_index: usize, bytes: &[u8]) -> Result<PathBuf, String> {
+        let path = self.path().join(format!("command-{command_index}.stdin"));
+        fs::write(&path, bytes).map_err(|error| {
+            format!("failed to write fixture input {}: {error}", path.display())
+        })?;
+        Ok(path)
+    }
+
     fn finish(self, result: Result<(), String>) -> Result<(), String> {
         let cleanup = self
             .directory
@@ -361,6 +545,35 @@ impl FixtureSandbox {
             (Ok(()), Err(cleanup)) => Err(cleanup),
             (Err(failure), Err(cleanup)) => Err(format!("{failure}\n{cleanup}")),
         }
+    }
+}
+
+/// Decodes one exact stream value from a JSON string literal.
+///
+/// Reusing a familiar escaped-string grammar makes newlines, quotes, null
+/// bytes, and an explicitly empty stream unambiguous without inventing shell
+/// quoting or an ad-hoc fixture escape language.
+fn parse_stream_text(source_line: usize, kind: StreamKind, text: &str) -> Result<Vec<u8>, String> {
+    if text.is_empty() {
+        return Err(format!(
+            "line {source_line}: {} requires a JSON string literal",
+            kind.directive_name()
+        ));
+    }
+
+    let value = serde_json::from_str::<String>(text).map_err(|error| {
+        format!(
+            "line {source_line}: {} is not a valid JSON string literal: {error}",
+            kind.directive_name()
+        )
+    })?;
+    Ok(value.into_bytes())
+}
+
+fn display_stream_bytes(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => format!("{text:?}"),
+        Err(_) => format!("{bytes:?}"),
     }
 }
 
@@ -507,183 +720,5 @@ fn verify_filecheck_output(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_success_rejection_exact_status_and_trap_contracts() {
-        let source = r#"
-// RUN: /bin/true
-// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
-// RUN: exit 7 -- %{artifact}
-// RUN: trap -- %{artifact}
-"#;
-        let fixture = Fixture::parse(&format!("// PROFILE: {HOSTED_NATIVE_PROFILE}\n{source}"))
-            .expect("fixture contract should parse");
-
-        assert_eq!(
-            fixture.directives[0].expected,
-            ExpectedTermination::ExitCode(0)
-        );
-        assert_eq!(
-            fixture.directives[1].expected,
-            ExpectedTermination::SourceRejection
-        );
-        assert_eq!(
-            fixture.directives[1].output_routing,
-            OutputRouting::MergeStderrIntoStdout
-        );
-        assert_eq!(
-            fixture.directives[2].expected,
-            ExpectedTermination::ExitCode(7)
-        );
-        assert_eq!(
-            fixture.directives[3].expected,
-            ExpectedTermination::RuntimeTrap
-        );
-    }
-
-    #[test]
-    fn rejects_ambiguous_or_overbroad_directives() {
-        let cases = [
-            (
-                "// RUN: not /bin/false",
-                "reserved for expected Lace source rejection",
-            ),
-            (
-                "// RUN: not %{lace} compile %s --emit hir",
-                "must check its diagnostic",
-            ),
-            ("// RUN: exit 256 -- /bin/true", "not between 0 and 255"),
-            ("// RUN: exit 7 /bin/true", "must be `exit N -- <command>`"),
-            ("// RUN: trap /bin/false", "must be `trap -- <command>`"),
-            ("// RUN: trap -- ", "trap expectation has no command"),
-            (
-                "// RUN: trap -- %{lace} compile %s --emit hir",
-                "reserved for a generated `%{artifact}`",
-            ),
-            ("// RUN: /bin/true | cat", "unsupported fixture checker"),
-            ("// RUN: /bin/true ; /bin/false", "unsupported shell syntax"),
-            ("// RUN: %{lace}-suffix", "complete argument"),
-        ];
-
-        for (source, expected) in cases {
-            let error = Fixture::parse(source).expect_err("fixture should be rejected");
-            assert!(
-                error.contains(expected),
-                "`{source}` produced `{error}`, expected `{expected}`"
-            );
-        }
-    }
-
-    #[test]
-    fn requires_an_explicit_profile_for_native_artifacts() {
-        let error = Fixture::parse("// RUN: %{lace} compile %s --emit executable -o %{artifact}\n")
-            .expect_err("native fixture should require a profile");
-
-        assert!(error.contains("PROFILE: hosted-native-test"));
-
-        let error = Fixture::parse("// RUN: %{artifact}\n")
-            .expect_err("executing a fixture artifact should require a profile");
-        assert!(error.contains("PROFILE: hosted-native-test"));
-
-        let error = Fixture::parse("// RUN: %{lace} compile %s --emit=executable -o %{artifact}\n")
-            .expect_err("equals-style executable emission should require a profile");
-        assert!(error.contains("PROFILE: hosted-native-test"));
-
-        Fixture::parse("// PROFILE: hosted-native-test\n// RUN: exit 0 -- %{artifact}\n")
-            .expect("hosted profile should authorize an artifact invocation");
-        Fixture::parse("// PROFILE: hosted-native-test\n// RUN: trap -- %{artifact}\n")
-            .expect("hosted profile should authorize a trapping artifact invocation");
-    }
-
-    #[test]
-    fn sandboxes_are_unique_and_explicitly_removed() {
-        let first = FixtureSandbox::create(Path::new("first.lace")).expect("first sandbox");
-        let second = FixtureSandbox::create(Path::new("second.lace")).expect("second sandbox");
-        let first_path = first.path().to_path_buf();
-        let second_path = second.path().to_path_buf();
-
-        assert_ne!(first_path, second_path);
-        first.finish(Ok(())).expect("first cleanup");
-        second
-            .finish(Err("fixture failed".to_string()))
-            .expect_err("fixture failure");
-        assert!(!first_path.exists());
-        assert!(!second_path.exists());
-    }
-
-    #[test]
-    fn distinguishes_compiler_panic_from_expected_rejection() {
-        let directive =
-            RunDirective::parse(4, "not %{lace} compile %s --emit hir | %{filecheck} %s")
-                .expect("rejection directive");
-        let output = CapturedProcess {
-            termination: ObservedTermination::ExitCode(101),
-            stdout: Vec::new(),
-            stderr: b"panic".to_vec(),
-        };
-
-        let error = directive
-            .verify_termination("lace compile", &output)
-            .expect_err("panic must not satisfy rejection");
-        assert!(error.contains("compiler panic (exit 101)"));
-    }
-
-    #[test]
-    fn accepts_status_one_as_an_intentional_program_result() {
-        let directive =
-            RunDirective::parse(2, "exit 1 -- /bin/false").expect("exact program status directive");
-        let output = CapturedProcess {
-            termination: ObservedTermination::ExitCode(1),
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-        };
-
-        directive
-            .verify_termination("/bin/false", &output)
-            .expect("program status one is not source rejection");
-    }
-
-    #[test]
-    fn runtime_trap_accepts_only_abort_or_signal_termination() {
-        let directive =
-            RunDirective::parse(3, "trap -- %{artifact}").expect("runtime trap directive");
-
-        for termination in [
-            ObservedTermination::Aborted,
-            ObservedTermination::Signaled(4),
-        ] {
-            directive
-                .verify_termination(
-                    "generated artifact",
-                    &CapturedProcess {
-                        termination,
-                        stdout: Vec::new(),
-                        stderr: Vec::new(),
-                    },
-                )
-                .expect("abort and signal termination both satisfy the trap contract");
-        }
-
-        for termination in [
-            ObservedTermination::ExitCode(0),
-            ObservedTermination::ExitCode(1),
-            ObservedTermination::ExitCode(101),
-            ObservedTermination::Abnormal,
-            ObservedTermination::TimedOut(Duration::from_secs(10)),
-        ] {
-            let error = directive
-                .verify_termination(
-                    "generated artifact",
-                    &CapturedProcess {
-                        termination,
-                        stdout: Vec::new(),
-                        stderr: Vec::new(),
-                    },
-                )
-                .expect_err("non-trap outcomes must retain their distinct classifications");
-            assert!(error.contains("expected runtime trap by abort or signal"));
-        }
-    }
-}
+#[path = "harness/tests.rs"]
+mod tests;

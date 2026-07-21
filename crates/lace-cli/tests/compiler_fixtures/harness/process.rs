@@ -1,9 +1,17 @@
 //! Process-group ownership and capture for one fixture command.
 //!
-//! Output goes to files rather than pipes so a verbose child cannot block while
-//! the harness waits for its exit. A process group is essential for the timeout
-//! contract: killing only the direct child could leave a compiler subprocess or
-//! generated program alive after the fixture sandbox has been removed.
+//! Fixture commands need deterministic standard streams and bounded lifetimes
+//! without involving a shell or a pipe-pumping thread. Optional input therefore
+//! arrives as a sandbox-owned regular file, while absent input uses the null
+//! device to deliver immediate EOF. Output likewise goes to regular capture
+//! files so a verbose child cannot block while the harness waits for its exit.
+//!
+//! A process group completes that ownership model for the timeout contract:
+//! killing only the direct child could leave a compiler subprocess or generated
+//! program alive after the fixture sandbox has been removed. This module opens
+//! the request's files, launches and monitors the group, classifies termination,
+//! and returns the captured bytes; fixture syntax and assertions stay in the
+//! parent harness module.
 
 use command_group::{CommandGroup, GroupChild};
 use std::{
@@ -32,6 +40,8 @@ pub(super) struct ProcessRequest {
     pub(super) program: OsString,
     pub(super) arguments: Vec<OsString>,
     pub(super) working_directory: PathBuf,
+    /// Sandbox file supplied as stdin, or `None` to deliver immediate EOF.
+    pub(super) standard_input: Option<PathBuf>,
     pub(super) output_routing: OutputRouting,
     pub(super) capture_stem: PathBuf,
     pub(super) timeout: Duration,
@@ -73,6 +83,11 @@ impl fmt::Display for ObservedTermination {
 /// boundary for forced cleanup, but a normally exiting producer is responsible
 /// for completing any children it intentionally started.
 pub(super) fn run(request: ProcessRequest) -> Result<CapturedProcess, ProcessFailure> {
+    let standard_input = request
+        .standard_input
+        .as_deref()
+        .map(open_standard_input)
+        .transpose()?;
     let stdout_path = request.capture_stem.with_extension("stdout");
     let stderr_path = request.capture_stem.with_extension("stderr");
     let stdout = open_capture(&stdout_path)?;
@@ -85,8 +100,16 @@ pub(super) fn run(request: ProcessRequest) -> Result<CapturedProcess, ProcessFai
     command
         .args(&request.arguments)
         .current_dir(&request.working_directory)
-        .stdin(Stdio::null())
         .stdout(Stdio::from(clone_capture(&stdout, &stdout_path)?));
+
+    match standard_input {
+        Some(standard_input) => {
+            command.stdin(Stdio::from(standard_input));
+        }
+        None => {
+            command.stdin(Stdio::null());
+        }
+    }
 
     match stderr.as_ref() {
         Some(stderr) => {
@@ -134,6 +157,10 @@ pub(super) fn run(request: ProcessRequest) -> Result<CapturedProcess, ProcessFai
 /// mistaken for the status expected by a fixture directive.
 #[derive(Debug)]
 pub(super) enum ProcessFailure {
+    OpenInput {
+        path: PathBuf,
+        source: io::Error,
+    },
     PrepareCapture {
         path: PathBuf,
         source: io::Error,
@@ -154,6 +181,13 @@ pub(super) enum ProcessFailure {
 impl fmt::Display for ProcessFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::OpenInput { path, source } => {
+                write!(
+                    formatter,
+                    "failed to open fixture input {}: {source}",
+                    path.display()
+                )
+            }
             Self::PrepareCapture { path, source } => {
                 write!(
                     formatter,
@@ -181,12 +215,20 @@ impl fmt::Display for ProcessFailure {
 impl Error for ProcessFailure {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::PrepareCapture { source, .. }
+            Self::OpenInput { source, .. }
+            | Self::PrepareCapture { source, .. }
             | Self::Spawn { source, .. }
             | Self::Monitor { source }
             | Self::ReadCapture { source, .. } => Some(source),
         }
     }
+}
+
+fn open_standard_input(path: &Path) -> Result<File, ProcessFailure> {
+    File::open(path).map_err(|source| ProcessFailure::OpenInput {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 fn open_capture(path: &Path) -> Result<File, ProcessFailure> {
@@ -313,6 +355,42 @@ mod tests {
     }
 
     #[test]
+    fn file_backed_input_preserves_exact_bytes_and_default_input_is_closed() {
+        let sandbox = TempDir::new().expect("input sandbox");
+        let input_path = sandbox.path().join("input");
+        let input = b"first line\nsecond line\0";
+        fs::write(&input_path, input).expect("write input");
+
+        let supplied = run(ProcessRequest {
+            program: OsString::from("cat"),
+            arguments: Vec::new(),
+            working_directory: sandbox.path().to_path_buf(),
+            standard_input: Some(input_path),
+            output_routing: OutputRouting::Separate,
+            capture_stem: sandbox.path().join("supplied-input"),
+            timeout: Duration::from_secs(2),
+        })
+        .expect("cat should consume supplied input");
+        assert_eq!(supplied.termination, ObservedTermination::ExitCode(0));
+        assert_eq!(supplied.stdout, input);
+        assert!(supplied.stderr.is_empty());
+
+        let closed = run(ProcessRequest {
+            program: OsString::from("cat"),
+            arguments: Vec::new(),
+            working_directory: sandbox.path().to_path_buf(),
+            standard_input: None,
+            output_routing: OutputRouting::Separate,
+            capture_stem: sandbox.path().join("closed-input"),
+            timeout: Duration::from_secs(2),
+        })
+        .expect("cat should receive immediate EOF by default");
+        assert_eq!(closed.termination, ObservedTermination::ExitCode(0));
+        assert!(closed.stdout.is_empty());
+        assert!(closed.stderr.is_empty());
+    }
+
+    #[test]
     fn merged_routing_places_both_streams_in_the_checked_capture() {
         let sandbox = TempDir::new().expect("capture sandbox");
         let output = run(ProcessRequest {
@@ -322,6 +400,7 @@ mod tests {
                 OsString::from("printf out; printf err >&2"),
             ],
             working_directory: sandbox.path().to_path_buf(),
+            standard_input: None,
             output_routing: OutputRouting::MergeStderrIntoStdout,
             capture_stem: sandbox.path().join("merged-capture"),
             timeout: Duration::from_secs(2),
@@ -334,12 +413,35 @@ mod tests {
     }
 
     #[test]
+    fn separate_routing_preserves_each_standard_output_stream() {
+        let sandbox = TempDir::new().expect("separate-stream sandbox");
+        let output = run(ProcessRequest {
+            program: OsString::from("sh"),
+            arguments: vec![
+                OsString::from("-c"),
+                OsString::from("printf out; printf err >&2"),
+            ],
+            working_directory: sandbox.path().to_path_buf(),
+            standard_input: None,
+            output_routing: OutputRouting::Separate,
+            capture_stem: sandbox.path().join("separate-capture"),
+            timeout: Duration::from_secs(2),
+        })
+        .expect("separated-stream process should complete");
+
+        assert_eq!(output.termination, ObservedTermination::ExitCode(0));
+        assert_eq!(output.stdout, b"out");
+        assert_eq!(output.stderr, b"err");
+    }
+
+    #[test]
     fn classifies_a_missing_producer_as_a_spawn_failure() {
         let sandbox = TempDir::new().expect("capture sandbox");
         let failure = run(ProcessRequest {
             program: OsString::from("/path/that/cannot/exist/lace-fixture-producer"),
             arguments: Vec::new(),
             working_directory: sandbox.path().to_path_buf(),
+            standard_input: None,
             output_routing: OutputRouting::Separate,
             capture_stem: sandbox.path().join("spawn-failure-capture"),
             timeout: Duration::from_secs(2),
@@ -377,6 +479,7 @@ mod tests {
                 pid_path.as_os_str().to_owned(),
             ],
             working_directory: sandbox.path().to_path_buf(),
+            standard_input: None,
             output_routing: OutputRouting::Separate,
             capture_stem: sandbox.path().join("descendant-capture"),
             timeout: Duration::from_millis(250),
@@ -427,6 +530,7 @@ mod tests {
             program: OsString::from("sh"),
             arguments: vec![OsString::from("-c"), OsString::from(script)],
             working_directory: sandbox.path().to_path_buf(),
+            standard_input: None,
             output_routing: OutputRouting::Separate,
             capture_stem: sandbox.path().join(format!("capture-{index}")),
             timeout,

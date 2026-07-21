@@ -38,7 +38,8 @@ Every command has a ten-second deadline. The harness launches the producer and
 its descendants in an isolated process group, kills that group on timeout,
 reaps the producer, and distinguishes timeout, signal, abort, compiler panic,
 spawn failure, and the wrong normal status in its failure report. Standard
-input is closed; fixture-controlled input is deferred to the external tracker.
+input is closed unless that command has an explicit `STDIN` contract as
+described below.
 
 Commands are parsed into arguments and launched directly, without a shell.
 Shell variables, environment assignments, globbing, command substitution,
@@ -81,9 +82,37 @@ optional FileCheck suffix merges stderr into the checked stream:
 ```
 
 `CHECK:`, `CHECK-LABEL:`, `CHECK-NEXT:`, and `CHECK-NOT:` directives in the
-fixture constrain that selected stream. General separated stdout/stderr
-schemas, fixture-provided stdin, target predicates, auxiliary native inputs,
-and deterministic explicit-link fixtures remain owned by the external tracker.
+fixture constrain that selected stream.
+
+### Exact Standard Streams
+
+A `RUN` may instead declare exact UTF-8 input and separated output with
+adjacent JSON string literals:
+
+```text
+// RUN: exit 0 -- %{artifact}
+// STDIN: "one line\nsecond line\n"
+// STDOUT: "ONE LINE\nSECOND LINE\n"
+// STDERR: ""
+```
+
+`STDIN`, `STDOUT`, and `STDERR` belong only to the most recently declared
+`RUN`, before the next `RUN`. `STDIN` is optional; an absent input preserves the
+default immediate EOF. Exact output is an exhaustive pair: if either `STDOUT`
+or `STDERR` appears, both are required, each may occur only once, and an
+explicit empty string requires that stream to be empty. JSON escapes make
+newlines, quotes, Unicode, and null bytes unambiguous. The decoded string is
+supplied and compared as its exact UTF-8 bytes.
+
+Exact output contracts require the streams to remain separate and therefore
+cannot be combined with `2>&1`. They also cannot be combined with the FileCheck
+suffix: use exact streams for application I/O and FileCheck for structural
+compiler output or diagnostics. Input is materialized in the fixture sandbox
+and opened as a regular file, so the harness never needs a pipe-writing thread
+that could deadlock a stalled child.
+
+Target predicates, auxiliary native inputs, and deterministic explicit-link
+fixtures remain owned by the later increments of the external tracker.
 
 ## Native Artifact Profile
 
@@ -132,9 +161,10 @@ lands. Keep the source and its public command-line contract in one fixture:
    `exit N --` even when `N` is zero. Use `trap -- %{artifact}` only when the
    language contract intentionally requires abnormal runtime termination, such
    as a checked arithmetic overflow.
-4. Keep fixtures self-contained. If a proof needs controlled stdin, separate
-   stream assertions, target selection, or auxiliary objects/libraries, leave
-   that extension to later implementation instead of embedding shell behavior in `RUN:`.
+4. Keep fixtures self-contained. Use exact stream directives for controlled
+   application I/O. If a proof needs target selection or auxiliary
+   objects/libraries, leave that extension to the remaining later implementation increments
+   instead of embedding shell behavior in `RUN:`.
 
 Run the complete corpus with:
 
