@@ -1129,25 +1129,49 @@ through an appropriate nominal type declaration.
 Import Declarations
 -------------------
 
-An `import` declaration makes the declarations of another module available in the current scope:
+An `import` declaration makes one available module visible through a namespace
+binding in the importing module:
 
 ```
 import collections
 ```
 
-A `from ... import` form may be used for selective imports:
+The imported module remains a distinct namespace. Its declarations are reached
+through qualified names such as `collections.SortedMap`; a whole-module import
+does not copy those declarations into unqualified lookup.
+
+The initial import form consists of the contextual word `import` followed by
+one ordinary user-defined identifier naming a top-level module. Contextual
+declaration and statement words may serve as that name, just as they may in
+other name positions; built-in literal spellings such as `true` and `false` do
+not become names merely because the lexer keeps them identifier-shaped. The
+declaration ends with a semicolon, a line break, or the end of the module chunk:
 
 ```
-from collections import SortedMap, PriorityQueue
+import C;
+import POSIX
 ```
 
-The precise semantics of imports---including how they interact with the literate programming model's module structure---are still being defined.
+Imports are module-level declarations, not statements or members of a type or
+`implement` body. When referenced from module declaration context, a literate
+declaration scrap contributes its definitions to that same context, so a
+whole-module import may be written in such a definition just like any other
+module declaration. A declaration scrap referenced inside an `implement` body
+does not escape that nested placement and therefore cannot contribute an
+import. A missing module name ends at the line boundary after `import`; it does
+not consume the first declaration on the following line as its name.
+
 Only modules available in the selected [language and build
 environment](../environment.md) can be imported. Environment availability and
 automatic import are separate from ordinary module visibility: an available
 module may still require a written import, while an automatically imported
 core module remains an ordinary source dependency rather than part of the
 compiler kernel.
+
+Child or dotted module paths, package-loading and package-discovery rules,
+selective forms such as `from collections import SortedMap`, import aliases,
+reexports, and public/private export policy are not yet specified. These forms
+are rejected rather than being partially interpreted as whole-module imports.
 
 Subscript Declarations
 ----------------------

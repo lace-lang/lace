@@ -30,10 +30,12 @@
 //! `parse_struct_body_element_sequence` select a grammar for one token range.
 //! The resolved-scrap entry points use the same parsers for definition ranges,
 //! preserving the reference and definition provenance rather than expanding
-//! tokens. `SyntaxRegistry` selects contextual declaration and statement heads;
-//! the recursive-descent parser then constructs postfix expressions, preserves
-//! symbolic infix sequences for semantic association, and performs bounded
-//! probing where generic angle delimiters overlap operator syntax.
+//! tokens. `SyntaxRegistry` selects contextual declaration and statement heads
+//! shared by more than one declaration context. Module-only imports and
+//! compiler-bound kernel declaration claims are selected at the module root
+//! instead. The recursive-descent parser then constructs postfix expressions,
+//! preserves symbolic infix sequences for semantic association, and performs
+//! bounded probing where generic angle delimiters overlap operator syntax.
 //!
 //! This crate depends only on earlier source, lexical, literate, and diagnostic
 //! layers. The driver is the construction client and `lace-sema` is the primary
@@ -150,13 +152,20 @@ impl ModuleSyntax {
     }
 }
 
-/// A top-level declaration syntax node.
+/// A declaration syntax node.
+///
+/// Most cases appear in every declaration context. Whole-module imports and
+/// compiler-bound kernel declarations have narrower placement rules enforced
+/// by the parser entry point that admits them.
+///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DeclarationSyntax {
     /// An `alias` declaration.
     Alias(Box<AliasDeclarationSyntax>),
     /// A `func` declaration.
     Function(Box<FunctionDeclarationSyntax>),
+    /// A whole-module `import ModuleName` declaration.
+    Import(Box<ImportDeclarationSyntax>),
     /// An `interface` declaration.
     Interface(Box<InterfaceDeclarationSyntax>),
     /// An `implement` declaration.
@@ -185,6 +194,7 @@ impl DeclarationSyntax {
         match self {
             DeclarationSyntax::Alias(alias) => alias.span(),
             DeclarationSyntax::Function(function) => function.span(),
+            DeclarationSyntax::Import(import) => import.span(),
             DeclarationSyntax::Interface(interface) => interface.span(),
             DeclarationSyntax::Implementation(implementation) => implementation.span(),
             DeclarationSyntax::Operator(operator) => operator.span(),
@@ -193,6 +203,47 @@ impl DeclarationSyntax {
             DeclarationSyntax::Kernel(kernel) => kernel.span(),
             DeclarationSyntax::ScrapReference(reference) => reference.span(),
         }
+    }
+}
+
+/// Concrete syntax for one whole-module import declaration.
+///
+/// The module name is one source-exact identifier rather than a path or an
+/// expression. Syntax does not decide whether that spelling names an available
+/// module; environment-aware semantic resolution owns that judgment and the
+/// resulting module identity.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImportDeclarationSyntax {
+    span: Span,
+    import_token: SyntaxToken,
+    module_name: SyntaxToken,
+    terminator: BodylessFormTerminatorSyntax,
+}
+
+impl ImportDeclarationSyntax {
+    /// Returns the complete source extent of the import declaration.
+    ///
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the contextual `import` introducer.
+    ///
+    pub fn import_token(&self) -> &SyntaxToken {
+        &self.import_token
+    }
+
+    /// Returns the identifier-shaped top-level module name.
+    ///
+    pub fn module_name(&self) -> &SyntaxToken {
+        &self.module_name
+    }
+
+    /// Returns the explicit or implicit declaration terminator.
+    ///
+    pub fn terminator(&self) -> &BodylessFormTerminatorSyntax {
+        &self.terminator
     }
 }
 
@@ -752,9 +803,9 @@ impl ExternalLabelClauseSyntax {
 
 /// Syntax shared by declarations and clauses that end without an enclosed body.
 ///
-/// Aliases, operator metadata, precedence clauses, and interface requirements
-/// all preserve the same source-exact distinction between a written semicolon
-/// and an implicit grammar boundary.
+/// Imports, aliases, operator metadata, precedence clauses, and interface
+/// requirements all preserve the same source-exact distinction between a
+/// written semicolon and an implicit grammar boundary.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BodylessFormTerminatorSyntax {
     /// An explicit semicolon token.
@@ -1691,6 +1742,14 @@ impl StatementSequenceSyntax {
 }
 
 /// Declaration-position scrap definitions parsed through their resolved reference.
+///
+/// Definition bodies use the broad module-declaration grammar because a scrap
+/// reference node does not encode whether it appeared at module scope or in a
+/// nested declaration block. Returning an import here preserves source syntax;
+/// it does not establish that the reference site admits that import. The client
+/// that expands declarations must validate site-specific placement while it
+/// still has the enclosing declaration context.
+///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ParsedDeclarationScrapReference {
     reference_code_block_index: usize,
@@ -3185,6 +3244,10 @@ pub fn parse_struct_body_element_sequence(
 /// The code-block indexes are local to the document represented by `graph` and
 /// `lexed_code_blocks`. The returned syntax is associated with the preserved
 /// reference node; it does not replace the reference with expanded tokens.
+/// Definition bodies intentionally use broad module grammar. A later client
+/// must validate declarations that have narrower placement, such as imports,
+/// against the reference's actual expansion context.
+///
 pub fn parse_resolved_declaration_scrap_reference(
     lexed_code_blocks: &[LexedCodeBlock],
     graph: &ResolvedScrapGraph,
@@ -3651,12 +3714,33 @@ impl<'code> Parser<'code> {
 
     /// Parses a declaration admitted specifically at module-chunk scope.
     ///
-    /// Compiler-bound declarations deliberately bypass the ordinary syntax
-    /// registry: they are an internal source boundary, not another user-facing
-    /// declaration construct. Keeping this dispatch at the module root also
-    /// prevents a `kernel(role)` spelling in an implementation body from
-    /// acquiring authority or a misleading nested declaration shape.
+    /// Whole-module imports and compiler-bound declarations deliberately bypass
+    /// the ordinary declaration registry because their placement is narrower
+    /// than an implementation body's general declaration grammar. Keeping both
+    /// decisions at the module root prevents nested syntax from acquiring a
+    /// misleading valid shape.
     fn parse_top_level_declaration(&mut self) -> Result<DeclarationSyntax, ParseError> {
+        if self.current_token_is_contextual_identifier("import") {
+            return self
+                .parse_import_declaration()
+                .map(Box::new)
+                .map(DeclarationSyntax::Import);
+        }
+        if self.current_token_is_contextual_identifier("from") {
+            return Err(self.error_at_current(
+                "selective import declarations are not specified yet",
+                "write a whole-module `import ModuleName` declaration",
+            ));
+        }
+        if self.current_token_is_contextual_identifier("public")
+            && self.next_token_is_contextual_identifier("import")
+            && !self.next_token_starts_line()
+        {
+            return Err(self.error_at_current(
+                "import reexports are not specified yet",
+                "the initial import form has no visibility modifier",
+            ));
+        }
         if self.current_token_is_contextual_identifier("kernel") {
             return self
                 .parse_kernel_declaration()
@@ -3665,6 +3749,79 @@ impl<'code> Parser<'code> {
         }
 
         self.parse_declaration()
+    }
+
+    /// Parses the source-faithful `import ModuleName` form.
+    ///
+    /// The line after a bare `import` begins a new declaration rather than
+    /// supplying a delayed module name. Under the parser's first-error contract,
+    /// that boundary produces a focused diagnostic rather than a recovery CST.
+    /// Once the name is present, selected future suffixes receive their own
+    /// diagnostics before the shared terminator representation records a
+    /// semicolon or implicit boundary.
+    fn parse_import_declaration(&mut self) -> Result<ImportDeclarationSyntax, ParseError> {
+        self.context_stack
+            .push("while parsing a whole-module import declaration");
+
+        let result = (|| {
+            let import_token =
+                self.expect_contextual_identifier("import", "the contextual `import` introducer")?;
+            if self.is_at_end() || self.current_token_starts_line() {
+                return Err(self.error_at_span(
+                    import_token.span(),
+                    "expected a module name after `import`",
+                    "this import declaration has no module name",
+                ));
+            }
+            if self.current_token_kind() != Some(&TokenKind::Identifier) {
+                return Err(self.error_at_current(
+                    "expected a module name after `import`",
+                    "this token cannot name a module",
+                ));
+            }
+
+            let module_name = self.expect_user_defined_name("import module name")?;
+            if self.current_token_kind() == Some(&TokenKind::Dot)
+                && !self.current_token_starts_line()
+            {
+                return Err(self.error_at_current(
+                    "dotted import paths are not specified yet",
+                    "the initial import form accepts one top-level module name",
+                ));
+            }
+            if self.current_token_is_contextual_identifier("as")
+                && !self.current_token_starts_line()
+            {
+                return Err(self.error_at_current(
+                    "import aliases are not specified yet",
+                    "this alias clause is outside the whole-module import form",
+                ));
+            }
+            if self.current_token_kind() == Some(&TokenKind::Comma)
+                && !self.current_token_starts_line()
+            {
+                return Err(self.error_at_current(
+                    "selective import declarations are not specified yet",
+                    "write one whole-module import declaration per module",
+                ));
+            }
+
+            let terminator = self.parse_import_declaration_terminator()?;
+            let end_span = terminator
+                .semicolon()
+                .map_or_else(|| module_name.span(), SyntaxToken::span);
+            let span = span_between(import_token.span(), end_span);
+
+            Ok(ImportDeclarationSyntax {
+                span,
+                import_token,
+                module_name,
+                terminator,
+            })
+        })();
+
+        self.context_stack.pop();
+        result
     }
 
     /// Preserves one complete compiler-bound source claim.
@@ -3759,6 +3916,9 @@ impl<'code> Parser<'code> {
     }
 
     fn parse_declaration(&mut self) -> Result<DeclarationSyntax, ParseError> {
+        if self.current_token_is_contextual_identifier("import") {
+            return Err(self.get_import_declaration_outside_module_error());
+        }
         if self.current_token_kind() == Some(&TokenKind::ScrapReference) {
             return self
                 .parse_scrap_reference()
@@ -4138,6 +4298,9 @@ impl<'code> Parser<'code> {
     /// Parses one stored field or nested field-position scrap reference.
     ///
     fn parse_struct_body_element(&mut self) -> Result<StructBodyElementSyntax, ParseError> {
+        if self.current_token_is_contextual_identifier("import") {
+            return Err(self.get_import_declaration_outside_module_error());
+        }
         if self.current_token_kind() == Some(&TokenKind::ScrapReference) {
             return self
                 .parse_scrap_reference()
@@ -4736,6 +4899,9 @@ impl<'code> Parser<'code> {
     }
 
     fn parse_statement(&mut self) -> Result<StatementSyntax, ParseError> {
+        if self.current_tokens_begin_import_declaration_shape() {
+            return Err(self.get_import_declaration_outside_module_error());
+        }
         if self.current_token_kind() == Some(&TokenKind::ScrapReference) {
             return self
                 .parse_scrap_reference_statement()
@@ -6240,6 +6406,29 @@ impl<'code> Parser<'code> {
         )
     }
 
+    /// Parses a terminator whose declaration is admitted only at module scope.
+    ///
+    /// A right brace cannot end an import because imports are not members of a
+    /// braced declaration context. Keeping that distinction here prevents the
+    /// shared bodyless representation from widening import placement.
+    fn parse_import_declaration_terminator(
+        &mut self,
+    ) -> Result<BodylessFormTerminatorSyntax, ParseError> {
+        if self.current_token_kind() == Some(&TokenKind::Semicolon) {
+            return self
+                .consume_current_token()
+                .map(BodylessFormTerminatorSyntax::Semicolon);
+        }
+        if self.is_at_end() || self.current_token_starts_line() {
+            return Ok(BodylessFormTerminatorSyntax::Implicit);
+        }
+
+        Err(self.error_at_current(
+            "expected import declaration terminator",
+            "expected `;`, a line break, or end of input",
+        ))
+    }
+
     fn parse_precedence_clause_terminator(
         &mut self,
     ) -> Result<BodylessFormTerminatorSyntax, ParseError> {
@@ -6370,6 +6559,31 @@ impl<'code> Parser<'code> {
     fn current_token_is_contextual_identifier(&self, spelling: &str) -> bool {
         self.current_token_kind() == Some(&TokenKind::Identifier)
             && self.current_token_text() == Some(spelling)
+    }
+
+    /// Reports whether statement lookahead sees the module-import token shape.
+    ///
+    /// `import` followed on the same line by a separate identifier cannot form
+    /// an ordinary expression. Postfix, ascription, and assignment successors
+    /// remain expression syntax, so this probe claims only the otherwise
+    /// malformed `import ModuleName` shape for a placement-specific diagnostic.
+    fn current_tokens_begin_import_declaration_shape(&self) -> bool {
+        if !self.current_token_is_contextual_identifier("import")
+            || self.next_token_kind() == Some(&TokenKind::Equals)
+            || self.next_token_can_continue_identifier_expression()
+        {
+            return false;
+        }
+
+        !self.next_token_starts_line() && self.next_token_kind() == Some(&TokenKind::Identifier)
+    }
+
+    /// Builds the common diagnostic for an import-shaped invalid placement.
+    fn get_import_declaration_outside_module_error(&self) -> ParseError {
+        self.error_at_current(
+            "`import` declarations are only allowed at module scope",
+            "move this import to the surrounding module",
+        )
     }
 
     /// Returns fixity for the current symbolic token or surviving fragment.
@@ -6723,6 +6937,24 @@ impl<'code> Parser<'code> {
         }
         let token = &self.lexed_code_block.tokens()[next_cursor];
         Some(self.lexed_code_block.lexeme_info(token.raw_token()))
+    }
+
+    /// Reports whether the next unsplit token begins after a line break.
+    fn next_token_starts_line(&self) -> bool {
+        if self.pending_token_fragment.is_some() {
+            return false;
+        }
+        let Some(next_cursor) = self.cursor.checked_add(1) else {
+            return false;
+        };
+        if next_cursor >= self.range.end() {
+            return false;
+        }
+
+        self.lexed_code_block.tokens()[next_cursor]
+            .leading_trivia()
+            .iter()
+            .any(|trivia| trivia_starts_line(self.lexed_code_block, *trivia))
     }
 
     fn current_token_text(&self) -> Option<&str> {

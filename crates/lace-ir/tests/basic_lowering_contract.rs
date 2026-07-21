@@ -295,7 +295,8 @@ fn parse_source_with_scraps(text: &str) -> ParsedSourceWithScraps {
                     );
                 }
             }
-            DeclarationSyntax::Interface(_)
+            DeclarationSyntax::Import(_)
+            | DeclarationSyntax::Interface(_)
             | DeclarationSyntax::Implementation(_)
             | DeclarationSyntax::Kernel(_)
             | DeclarationSyntax::Operator(_)

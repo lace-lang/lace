@@ -241,12 +241,12 @@ use lace_syntax::{
     DeclarationSyntax, ExpressionStatementSyntax, ExpressionSyntax, FunctionDeclarationSyntax,
     FunctionRequirementSyntax, FunctionSignatureSyntax, FunctionTypeExpressionSyntax,
     GenericApplicationExpressionSyntax, GenericParameterSyntax, IdentifierExpressionSyntax,
-    IfStatementSyntax, ImplementationDeclarationSyntax, InfixOperatorSequenceExpressionSyntax,
-    InterfaceDeclarationSyntax, InterfaceRequirementSyntax, KernelDeclarationSyntax, ModuleSyntax,
-    ParameterSyntax, ParsedDeclarationScrapReference, ParsedStatementScrapReference,
-    ParsedStructBodyScrapReference, ReturnStatementSyntax, ScrapReferenceStatementSyntax,
-    ScrapReferenceSyntax, SimpleBindingPatternAtomSyntax, SomeExpressionSyntax,
-    StatementSequenceSyntax, StatementSyntax, StoredFieldDeclarationSyntax,
+    IfStatementSyntax, ImplementationDeclarationSyntax, ImportDeclarationSyntax,
+    InfixOperatorSequenceExpressionSyntax, InterfaceDeclarationSyntax, InterfaceRequirementSyntax,
+    KernelDeclarationSyntax, ModuleSyntax, ParameterSyntax, ParsedDeclarationScrapReference,
+    ParsedStatementScrapReference, ParsedStructBodyScrapReference, ReturnStatementSyntax,
+    ScrapReferenceStatementSyntax, ScrapReferenceSyntax, SimpleBindingPatternAtomSyntax,
+    SomeExpressionSyntax, StatementSequenceSyntax, StatementSyntax, StoredFieldDeclarationSyntax,
     StoredFieldIntroducerSyntax, StructBodyElementSyntax, StructDeclarationSyntax,
     WhereClauseSyntax, WhereConstraintSyntax,
 };
@@ -4119,6 +4119,13 @@ impl<'syntax> SemanticChecker<'syntax> {
                 DeclarationSyntax::Function(function) => {
                     self.index_function(context, function);
                 }
+                DeclarationSyntax::Import(import) => {
+                    if context.implementation_content.is_some() {
+                        self.diagnose_import_declaration_outside_module(import);
+                    } else {
+                        self.diagnose_unresolved_import_declaration(import);
+                    }
+                }
                 DeclarationSyntax::Interface(interface) => {
                     self.index_interface(context, interface);
                 }
@@ -4164,6 +4171,50 @@ impl<'syntax> SemanticChecker<'syntax> {
                 }
             }
         }
+    }
+
+    /// Rejects a module-position import until environment resolution consumes it.
+    ///
+    /// Parsing imports before module identities exist is useful only if later
+    /// compiler phases refuse to pretend that the declaration had no effect.
+    /// Placement has already admitted this declaration at module scope; this
+    /// diagnostic keeps it explicit and unsuccessful until semantic resolution
+    /// can validate environment availability and bind an exact module identity.
+    fn diagnose_unresolved_import_declaration(&mut self, syntax: &ImportDeclarationSyntax) {
+        if !self.claimed_declaration_spans.insert(syntax.span()) {
+            return;
+        }
+
+        self.emit_diagnostic(Diagnostic::new(
+            Severity::Error,
+            "module import resolution is not implemented yet",
+            Label::new(
+                syntax.import_token().span(),
+                "this import has no resolved module identity",
+            ),
+        ));
+    }
+
+    /// Rejects an import contributed to a nested declaration scope by a scrap.
+    ///
+    /// Direct nested imports never leave parsing, but declaration-scrap bodies
+    /// preserve broad declaration syntax without encoding their reference site.
+    /// Indexing still carries the enclosing implementation identity, which
+    /// supplies the missing placement judgment without weakening source
+    /// fidelity in the CST.
+    fn diagnose_import_declaration_outside_module(&mut self, syntax: &ImportDeclarationSyntax) {
+        if !self.claimed_declaration_spans.insert(syntax.span()) {
+            return;
+        }
+
+        self.emit_diagnostic(Diagnostic::new(
+            Severity::Error,
+            "`import` declarations are only allowed at module scope",
+            Label::new(
+                syntax.import_token().span(),
+                "move this import to the surrounding module",
+            ),
+        ));
     }
 
     /// Rejects a parsed kernel claim before it can allocate semantic identity.
@@ -11716,7 +11767,8 @@ mod tests {
                         statement_scraps.push(parsed_reference);
                     }
                 }
-                DeclarationSyntax::Interface(_)
+                DeclarationSyntax::Import(_)
+                | DeclarationSyntax::Interface(_)
                 | DeclarationSyntax::Implementation(_)
                 | DeclarationSyntax::Kernel(_)
                 | DeclarationSyntax::Operator(_)
