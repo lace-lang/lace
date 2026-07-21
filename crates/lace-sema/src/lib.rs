@@ -2500,11 +2500,6 @@ impl<'hir> FunctionBodyEnvironment<'hir> {
         self.local_bindings?.resolve_active_assignment(name, span)
     }
 
-    /// Finds local meaning that categorically shadows a type declaration.
-    fn find_active_local_type_shadow(&self, name: &str) -> Option<ActiveLocalTypeShadow> {
-        self.local_bindings?.find_active_type_shadow(name)
-    }
-
     /// Finds a later introduction only after ordinary lookup has failed.
     fn find_future_local(&self, name: &str) -> Option<&FutureLocalBinding> {
         self.local_bindings?
@@ -2618,13 +2613,15 @@ struct GenericTelescopeTypeEnvironment<'signature> {
     duplicate_names: &'signature HashSet<String>,
 }
 
-/// One of the two lexical environments that can interpret a type expression.
+/// One of the three lexical environments that can interpret a type expression.
 ///
-/// Ordinary declaration annotations see a completed generic environment. A
-/// generic parameter's own annotation instead sees only the earlier telescope
-/// prefix and needs additional source knowledge to diagnose self and forward
-/// references. Recursive type forms preserve whichever environment selected
-/// the outer expression for every nested component.
+/// Ordinary declaration annotations see a completed generic environment.
+/// Function-body annotations add the active sequential-local prefix so a value
+/// shadow cannot fall through to an imported module inside a qualified member.
+/// A generic parameter's own annotation instead sees only the earlier
+/// telescope prefix and needs additional source knowledge to diagnose self and
+/// forward references. Recursive type forms preserve whichever environment
+/// selected the outer expression for every nested component.
 ///
 #[derive(Clone, Copy)]
 enum TypeExpressionResolutionEnvironment<'signature> {
@@ -2632,14 +2629,41 @@ enum TypeExpressionResolutionEnvironment<'signature> {
         starting_scope: ScopeID,
         generic_parameters: &'signature [GenericParameterSignature],
     },
+    Body {
+        starting_scope: ScopeID,
+        generic_parameters: &'signature [GenericParameterSignature],
+        local_bindings: Option<&'signature LocalBindingEnvironment>,
+    },
     Telescope(GenericTelescopeTypeEnvironment<'signature>),
 }
 
-impl TypeExpressionResolutionEnvironment<'_> {
+impl<'signature> TypeExpressionResolutionEnvironment<'signature> {
     fn starting_scope(self) -> ScopeID {
         match self {
             Self::Scoped { starting_scope, .. } => starting_scope,
+            Self::Body { starting_scope, .. } => starting_scope,
             Self::Telescope(environment) => environment.annotation_scope,
+        }
+    }
+
+    fn generic_parameters(self) -> &'signature [GenericParameterSignature] {
+        match self {
+            Self::Scoped {
+                generic_parameters, ..
+            } => generic_parameters,
+            Self::Body {
+                generic_parameters, ..
+            } => generic_parameters,
+            Self::Telescope(environment) => environment.checked_parameters,
+        }
+    }
+
+    fn active_local_type_shadow(self, name: &str) -> Option<ActiveLocalTypeShadow> {
+        match self {
+            Self::Body { local_bindings, .. } => {
+                local_bindings.and_then(|locals| locals.find_active_type_shadow(name))
+            }
+            Self::Scoped { .. } | Self::Telescope(_) => None,
         }
     }
 }
@@ -3120,6 +3144,17 @@ struct ResolvedDirectCallee {
     source_span: Span,
     declaration: DeclRef,
     signature: CallableSignature,
+}
+
+/// Source presentation and exact declarations for one deferred direct call.
+///
+/// Bundling this lookup result prevents qualified and unqualified call paths
+/// from growing parallel parameter lists while overload/generic selection
+/// retains the same use-site context.
+struct DeferredDirectCallSource<'candidate> {
+    spelling: &'candidate str,
+    source_span: Span,
+    candidates: &'candidate [LookupCandidate],
 }
 
 /// Builds the focused diagnostic shared by every unique callable path.
@@ -3886,6 +3921,30 @@ impl<'syntax> SemanticChecker<'syntax> {
         (!shadowed_within_owner).then_some(imported)
     }
 
+    /// Looks up one declaration name in an exact imported module root.
+    ///
+    /// Callers must first resolve namespace visibility to a [`ModuleID`]. This
+    /// operation then consumes that identity directly: it does not repeat name
+    /// resolution, walk the target's prelude parent, or follow provider/import
+    /// closures. Those restrictions are the semantic boundary between whole-
+    /// module qualification and ordinary lexical lookup.
+    fn lookup_direct_module_member(&self, module: ModuleID, name: &str) -> NameLookup {
+        let scope = self
+            .declarations
+            .module_scope_for(module)
+            .expect("every qualified module target has one declaration root");
+        let lookup = self.declarations.lookup_direct(scope, name);
+        debug_assert!(match &lookup {
+            NameLookup::NotFound => true,
+            NameLookup::Unique(candidate) => candidate.contributing_scope() == scope,
+            NameLookup::Overloaded(overloads) => overloads
+                .candidates()
+                .iter()
+                .all(|candidate| candidate.contributing_scope() == scope),
+        });
+        lookup
+    }
+
     fn diagnose_bare_module_namespace(
         &mut self,
         inference_root: &ActiveInferenceRoot,
@@ -3906,7 +3965,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         );
     }
 
-    pub(crate) fn diagnose_qualified_module_lookup(
+    pub(crate) fn diagnose_unsupported_module_value_member_access(
         &mut self,
         inference_root: &ActiveInferenceRoot,
         expression: &MemberAccessExpressionSyntax,
@@ -3915,10 +3974,10 @@ impl<'syntax> SemanticChecker<'syntax> {
             inference_root,
             Diagnostic::new(
                 Severity::Error,
-                "qualified module member lookup is not implemented yet",
+                "module member values are not implemented yet",
                 Label::new(
                     expression.member().span(),
-                    "the module namespace is resolved, but exact member elaboration is not available yet",
+                    "qualified types and direct function calls are supported, but this member is used as a value",
                 ),
             ),
         );
@@ -5607,10 +5666,11 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// Evaluates the deliberately narrow first alias-initializer subset.
     ///
     /// Parsing accepts every ordinary expression form supported by the CST.
-    /// Evaluation accepts an identifier that resolves to a type value or a
-    /// recursively checked function type. Keeping all other rejection here
-    /// makes the prototype boundary explicit without redefining Lace's
-    /// expression grammar around current compiler capability.
+    /// Evaluation accepts an identifier or exact qualified module member that
+    /// resolves to a type value, or a recursively checked function type.
+    /// Keeping all other rejection here makes the prototype boundary explicit
+    /// without redefining Lace's expression grammar around current compiler
+    /// capability.
     ///
     fn evaluate_alias_initializer(
         &mut self,
@@ -5619,7 +5679,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         starting_scope: ScopeID,
     ) -> CompileTimeTerm {
         let identifier = match alias.value().unparenthesized() {
-            ExpressionSyntax::FunctionType(_) => {
+            ExpressionSyntax::FunctionType(_) | ExpressionSyntax::MemberAccess(_) => {
                 return self
                     .resolve_rigid_type_expression(
                         inference_root,
@@ -5641,7 +5701,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                         ),
                         Label::new(
                             alias.value().span(),
-                            "the alias evaluator accepts identifiers and function-type expressions",
+                            "the alias evaluator accepts identifiers, qualified module types, and function-type expressions",
                         ),
                     ),
                 );
@@ -7098,13 +7158,39 @@ impl<'syntax> SemanticChecker<'syntax> {
         )
     }
 
+    /// Resolves a type expression within one sequential function-body scope.
+    ///
+    /// Unlike declaration-signature resolution, this entry point retains the
+    /// active local prefix. A local value categorically shadows an imported
+    /// module namespace throughout a recursive type expression, even though a
+    /// local value cannot itself provide type members.
+    fn resolve_body_type_expression(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        expression: &ExpressionSyntax,
+        environment: &FunctionBodyEnvironment<'_>,
+    ) -> CheckedTypeTerm {
+        self.resolve_type_expression(
+            inference_root,
+            expression,
+            TypeExpressionResolutionEnvironment::Body {
+                starting_scope: environment.body_scope,
+                generic_parameters: environment.generic_parameters,
+                local_bindings: environment.local_bindings,
+            },
+        )
+    }
+
     /// Resolves the recursively closed type-expression subset.
     ///
     /// Parentheses and `()` have their ordinary grouping and `Unit` meanings.
-    /// Identifiers use the selected lexical environment, while a function type
-    /// recursively preserves that same environment for every parameter and its
-    /// result. Other expression categories remain explicit capability
-    /// diagnostics rather than being reinterpreted as types.
+    /// Identifiers use the selected lexical environment. A single member access
+    /// whose unshadowed head resolves to a module uses exact direct-member type
+    /// lookup; other member bases retain their ordinary value or unsupported
+    /// type-member meaning. Function types recursively preserve the same
+    /// environment for every parameter and result, including body-local and
+    /// telescope shadowing. Other expression categories remain explicit
+    /// capability diagnostics rather than being reinterpreted as types.
     ///
     fn resolve_type_expression(
         &mut self,
@@ -7119,6 +7205,10 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         match expression {
             ExpressionSyntax::Identifier(identifier) => {
+                if let Some(local) = environment.active_local_type_shadow(identifier.name().text())
+                {
+                    return self.diagnose_local_type_shadow(inference_root, identifier, local);
+                }
                 self.resolve_type_identifier_in_environment(inference_root, identifier, environment)
             }
             ExpressionSyntax::FunctionType(function_type) => {
@@ -7126,18 +7216,221 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
             ExpressionSyntax::MemberAccess(member) => {
                 if let ExpressionSyntax::Identifier(base) = member.base().unparenthesized() {
-                    if self
-                        .visible_module_namespace(environment.starting_scope(), base.name().text())
-                        .is_some()
+                    if let Some(local) = environment.active_local_type_shadow(base.name().text()) {
+                        return self.diagnose_local_type_shadow(inference_root, base, local);
+                    }
+                    if let TypeExpressionResolutionEnvironment::Telescope(telescope) = environment {
+                        if telescope
+                            .parameter_syntax
+                            .iter()
+                            .any(|parameter| parameter.name().text() == base.name().text())
+                        {
+                            let resolved = self.resolve_type_identifier_in_environment(
+                                inference_root,
+                                base,
+                                environment,
+                            );
+                            if !resolved.contains_error() {
+                                self.diagnose_unsupported_type_expression(
+                                    inference_root,
+                                    expression,
+                                );
+                            }
+                            return self.types.error();
+                        }
+                    }
+                    if let NameLookup::Unique(candidate) = self
+                        .declarations
+                        .lookup(environment.starting_scope(), base.name().text())
                     {
-                        self.diagnose_qualified_module_lookup(inference_root, member);
-                        return self.types.error();
+                        let declaration = candidate.declaration();
+                        let is_function_parameter = self
+                            .declarations
+                            .content(declaration.content())
+                            .is_some_and(|content| {
+                                matches!(content.kind(), DeclContentKind::FunctionParameter(_))
+                            });
+                        if is_function_parameter {
+                            let diagnostic = Diagnostic::new(
+                                Severity::Error,
+                                format!(
+                                    "function parameter `{}` does not provide type members",
+                                    base.name().text()
+                                ),
+                                Label::new(
+                                    member.span(),
+                                    "this base is a runtime value, not a module namespace",
+                                ),
+                            );
+                            let diagnostic = if let Some(span) =
+                                self.diagnostic_name_span_for_declaration(declaration)
+                            {
+                                diagnostic.with_secondary_label(Label::new(
+                                    span,
+                                    "parameter declared here",
+                                ))
+                            } else {
+                                diagnostic
+                            };
+                            self.emit_inference_diagnostic(inference_root, diagnostic);
+                            return self.types.error();
+                        }
+                    }
+                    if let Some(module) = self
+                        .visible_module_namespace(environment.starting_scope(), base.name().text())
+                    {
+                        return self.resolve_qualified_module_type_member(
+                            inference_root,
+                            module,
+                            base.name().text(),
+                            member,
+                        );
                     }
                 }
                 self.diagnose_unsupported_type_expression(inference_root, expression)
             }
             _ => self.diagnose_unsupported_type_expression(inference_root, expression),
         }
+    }
+
+    /// Diagnoses a sequential local that blocks outer type or module meaning.
+    fn diagnose_local_type_shadow(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        identifier: &IdentifierExpressionSyntax,
+        local: ActiveLocalTypeShadow,
+    ) -> CheckedTypeTerm {
+        if local.stored_type.contains_error() {
+            return self.types.error();
+        }
+        let name = identifier.name().text();
+        let stored_type = format_diagnostic_display(&self.types.display(local.stored_type));
+        self.emit_inference_diagnostic(
+            inference_root,
+            Diagnostic::new(
+                Severity::Error,
+                format!("local binding `{name}` does not denote a type"),
+                Label::new(
+                    identifier.span(),
+                    format!("this name resolves to a local place storing `{stored_type}`"),
+                ),
+            )
+            .with_secondary_label(Label::new(
+                local.introduction_span,
+                "the local binding is introduced here",
+            )),
+        );
+        self.types.error()
+    }
+
+    /// Resolves one exact direct module member as a type-valued declaration.
+    fn resolve_qualified_module_type_member(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        module: ModuleID,
+        module_spelling: &str,
+        member: &MemberAccessExpressionSyntax,
+    ) -> CheckedTypeTerm {
+        let member_name = member.member().text();
+        let lookup = self.lookup_direct_module_member(module, member_name);
+        let declaration = match lookup {
+            NameLookup::NotFound => {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!("module `{module_spelling}` has no direct member `{member_name}`"),
+                        Label::new(
+                            member.member().span(),
+                            "no declaration with this name belongs to the imported module root",
+                        ),
+                    ),
+                );
+                return self.types.error();
+            }
+            NameLookup::Unique(candidate) => candidate.declaration(),
+            NameLookup::Overloaded(overloads) => {
+                let diagnostic = Diagnostic::new(
+                    Severity::Error,
+                    format!("module member `{module_spelling}.{member_name}` is not a type"),
+                    Label::new(
+                        member.member().span(),
+                        "this direct member is an overload set of functions",
+                    ),
+                );
+                self.report_overload_use_diagnostic(inference_root, &overloads, diagnostic);
+                return self.types.error();
+            }
+        };
+
+        if let Some(checked_type) = self.type_term_from_declaration(inference_root, declaration) {
+            return checked_type;
+        }
+
+        let diagnostic = Diagnostic::new(
+            Severity::Error,
+            format!("module member `{module_spelling}.{member_name}` is not a type"),
+            Label::new(
+                member.member().span(),
+                "this direct member does not denote a type",
+            ),
+        );
+        let diagnostic = if let Some(span) = self.diagnostic_name_span_for_declaration(declaration)
+        {
+            diagnostic.with_secondary_label(Label::new(span, "member declared here"))
+        } else {
+            diagnostic
+        };
+        self.emit_inference_diagnostic(inference_root, diagnostic);
+        self.types.error()
+    }
+
+    /// Projects type meaning from one already-selected declaration.
+    ///
+    /// `Some(error)` means the declaration has type intent but its defining
+    /// semantic query already failed; `None` means the selected declaration is
+    /// categorically not a type. Generic parameters are handled by their
+    /// telescope-aware caller and never enter direct module roots.
+    fn type_term_from_declaration(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        declaration: DeclRef,
+    ) -> Option<CheckedTypeTerm> {
+        let content_kind = self
+            .declarations
+            .content(declaration.content())
+            .expect("a selected declaration has indexed content")
+            .kind()
+            .clone();
+        match content_kind {
+            DeclContentKind::BuiltinType(builtin_type) => Some(builtin_type.checked_type()),
+            DeclContentKind::Struct(structure) => Some(structure.checked_type()),
+            DeclContentKind::Alias(_) => {
+                let value = self.query_alias_value(Some(inference_root), declaration);
+                self.types
+                    .project_type_term(value)
+                    .ok()
+                    .or_else(|| value.contains_error().then(|| self.types.error()))
+            }
+            DeclContentKind::Function(_)
+            | DeclContentKind::KernelIntrinsic(_)
+            | DeclContentKind::Generic(_)
+            | DeclContentKind::GenericParameter(_)
+            | DeclContentKind::FunctionParameter(_)
+            | DeclContentKind::Protocol(_)
+            | DeclContentKind::FunctionRequirement(_)
+            | DeclContentKind::FunctionRequirementParameter(_)
+            | DeclContentKind::Implementation(_) => None,
+        }
+    }
+
+    /// Returns the most specific declaration-name anchor available for notes.
+    fn diagnostic_name_span_for_declaration(&self, declaration: DeclRef) -> Option<Span> {
+        let binding = self.declarations.binding_for_reference(declaration)?;
+        binding.name().written_span().or_else(|| {
+            let binding_id = self.declarations.content(declaration.content())?.binding();
+            self.declarations.diagnostic_span_for_binding(binding_id)
+        })
     }
 
     /// Builds one canonical function type after checking its complete shape.
@@ -7214,15 +7507,14 @@ impl<'syntax> SemanticChecker<'syntax> {
         environment: TypeExpressionResolutionEnvironment<'_>,
     ) -> CheckedTypeTerm {
         match environment {
-            TypeExpressionResolutionEnvironment::Scoped {
-                starting_scope,
-                generic_parameters,
-            } => self.resolve_type_identifier_from_scope(
-                inference_root,
-                identifier,
-                starting_scope,
-                generic_parameters,
-            ),
+            TypeExpressionResolutionEnvironment::Scoped { .. }
+            | TypeExpressionResolutionEnvironment::Body { .. } => self
+                .resolve_type_identifier_from_scope(
+                    inference_root,
+                    identifier,
+                    environment.starting_scope(),
+                    environment.generic_parameters(),
+                ),
             TypeExpressionResolutionEnvironment::Telescope(environment) => {
                 self.resolve_telescope_type_identifier(inference_root, identifier, environment)
             }
@@ -8083,66 +8375,48 @@ impl<'syntax> SemanticChecker<'syntax> {
             .kind()
             .clone();
 
-        match content_kind {
-            DeclContentKind::BuiltinType(builtin_type) => return builtin_type.checked_type(),
-            DeclContentKind::Struct(structure) => return structure.checked_type(),
-            DeclContentKind::Alias(_) => {
-                let value = self.query_alias_value(Some(inference_root), declaration);
-
-                if let Ok(checked_type) = self.types.project_type_term(value) {
-                    return checked_type;
-                }
-                if value.contains_error() {
-                    return self.types.error();
-                }
-            }
-            DeclContentKind::GenericParameter(_) => {
-                let parameter = generic_parameters
-                    .iter()
-                    .find(|parameter| parameter.declaration.content() == declaration.content())
-                    .copied()
-                    .expect("a parameter visible in a telescope scope must already be checked");
-                if parameter.declared_type.contains_error() {
-                    return self.types.error();
-                }
-                if let Some(type_term) = parameter.type_term {
-                    return type_term;
-                }
-
-                let binding = self
-                    .declarations
-                    .binding(parameter.binding)
-                    .expect("a checked generic parameter binding should resolve");
-                let declared_type =
-                    format_diagnostic_display(&self.types.display(parameter.declared_type));
-                let diagnostic = Diagnostic::new(
-                    Severity::Error,
-                    format!("generic parameter `{type_name}` does not denote a type"),
-                    Label::new(
-                        identifier.span(),
-                        format!("this parameter denotes a value of type `{declared_type}`"),
-                    ),
-                );
-                let diagnostic = if let Some(name_span) = binding.name().written_span() {
-                    diagnostic.with_secondary_label(Label::new(
-                        name_span,
-                        "the value parameter is declared here",
-                    ))
-                } else {
-                    diagnostic
-                };
-                self.emit_inference_diagnostic(inference_root, diagnostic);
-
+        if matches!(content_kind, DeclContentKind::GenericParameter(_)) {
+            let parameter = generic_parameters
+                .iter()
+                .find(|parameter| parameter.declaration.content() == declaration.content())
+                .copied()
+                .expect("a parameter visible in a telescope scope must already be checked");
+            if parameter.declared_type.contains_error() {
                 return self.types.error();
             }
-            DeclContentKind::Function(_)
-            | DeclContentKind::KernelIntrinsic(_)
-            | DeclContentKind::Generic(_)
-            | DeclContentKind::FunctionParameter(_)
-            | DeclContentKind::Protocol(_)
-            | DeclContentKind::FunctionRequirement(_)
-            | DeclContentKind::FunctionRequirementParameter(_)
-            | DeclContentKind::Implementation(_) => {}
+            if let Some(type_term) = parameter.type_term {
+                return type_term;
+            }
+
+            let binding = self
+                .declarations
+                .binding(parameter.binding)
+                .expect("a checked generic parameter binding should resolve");
+            let declared_type =
+                format_diagnostic_display(&self.types.display(parameter.declared_type));
+            let diagnostic = Diagnostic::new(
+                Severity::Error,
+                format!("generic parameter `{type_name}` does not denote a type"),
+                Label::new(
+                    identifier.span(),
+                    format!("this parameter denotes a value of type `{declared_type}`"),
+                ),
+            );
+            let diagnostic = if let Some(name_span) = binding.name().written_span() {
+                diagnostic.with_secondary_label(Label::new(
+                    name_span,
+                    "the value parameter is declared here",
+                ))
+            } else {
+                diagnostic
+            };
+            self.emit_inference_diagnostic(inference_root, diagnostic);
+
+            return self.types.error();
+        }
+
+        if let Some(checked_type) = self.type_term_from_declaration(inference_root, declaration) {
+            return checked_type;
         }
 
         self.emit_inference_diagnostic(
@@ -9668,36 +9942,17 @@ impl<'syntax> SemanticChecker<'syntax> {
                             HIRErrorExpression::new(expression.span(), self.types.error()),
                         ));
                     };
-                    let arguments = expression
-                        .arguments()
-                        .iter()
-                        .map(|argument| {
-                            self.precheck_expression(
-                                inference_root,
-                                argument.expression(),
-                                environment,
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    let callee = DeferredOverloadSet::new(
-                        callee_syntax.name().text(),
-                        callee_syntax.span(),
-                        candidates
-                            .iter()
-                            .map(|candidate| candidate.declaration())
-                            .collect::<Vec<_>>(),
+                    return self.precheck_deferred_direct_call(
+                        inference_root,
+                        expression,
+                        DeferredDirectCallSource {
+                            spelling: callee_syntax.name().text(),
+                            source_span: callee_syntax.span(),
+                            candidates: &candidates,
+                        },
+                        &written_arguments,
+                        environment,
                     );
-                    return PrecheckedExpression::Deferred(DeferredExpression::Call(Box::new(
-                        DeferredCall::new(
-                            expression.span(),
-                            callee,
-                            None,
-                            arguments,
-                            written_arguments.clone(),
-                            self.provider_visibility_context(environment.body_scope),
-                            environment.generic_requirements.to_vec(),
-                        ),
-                    )));
                 }
 
                 // A uniquely named generic still needs the same contextual
@@ -9747,44 +10002,18 @@ impl<'syntax> SemanticChecker<'syntax> {
                         );
                     }
 
-                    let is_generic_function = self
-                        .declarations
-                        .content(candidate.declaration().content())
-                        .and_then(|content| match content.kind() {
-                            DeclContentKind::Generic(generic) => {
-                                self.declarations.content(generic.inner_content())
-                            }
-                            _ => None,
-                        })
-                        .is_some_and(|inner| matches!(inner.kind(), DeclContentKind::Function(_)));
-                    if is_generic_function {
-                        let arguments = expression
-                            .arguments()
-                            .iter()
-                            .map(|argument| {
-                                self.precheck_expression(
-                                    inference_root,
-                                    argument.expression(),
-                                    environment,
-                                )
-                            })
-                            .collect::<Vec<_>>();
-                        let callee = DeferredOverloadSet::new(
-                            callee_syntax.name().text(),
-                            callee_syntax.span(),
-                            [candidate.declaration()],
+                    if self.declaration_is_generic_function(candidate.declaration()) {
+                        return self.precheck_deferred_direct_call(
+                            inference_root,
+                            expression,
+                            DeferredDirectCallSource {
+                                spelling: callee_syntax.name().text(),
+                                source_span: callee_syntax.span(),
+                                candidates: &[candidate],
+                            },
+                            &written_arguments,
+                            environment,
                         );
-                        return PrecheckedExpression::Deferred(DeferredExpression::Call(Box::new(
-                            DeferredCall::new(
-                                expression.span(),
-                                callee,
-                                None,
-                                arguments,
-                                written_arguments.clone(),
-                                self.provider_visibility_context(environment.body_scope),
-                                environment.generic_requirements.to_vec(),
-                            ),
-                        )));
                     }
                 }
 
@@ -9904,51 +10133,16 @@ impl<'syntax> SemanticChecker<'syntax> {
                 resolved
             }
             ExpressionSyntax::MemberAccess(member) => {
-                let resolved_module = match member.base().unparenthesized() {
-                    ExpressionSyntax::Identifier(base)
-                        if environment
-                            .resolve_active_local(base.name().text(), base.span())
-                            .is_none() =>
-                    {
-                        self.visible_module_namespace(environment.body_scope, base.name().text())
-                    }
-                    _ => None,
-                };
-                if resolved_module.is_some() {
-                    self.diagnose_qualified_module_lookup(inference_root, member);
-                } else {
-                    self.emit_inference_diagnostic(
-                        inference_root,
-                        Diagnostic::new(
-                            Severity::Error,
-                            "this function-call form is not implemented yet",
-                            Label::new(
-                                expression.callee().span(),
-                                "the prototype currently requires a direct identifier callee",
-                            ),
-                        ),
-                    );
-                }
-                return PrecheckedExpression::Checked(HIRExpression::Error(
-                    HIRErrorExpression::new(expression.span(), self.types.error()),
-                ));
+                return self.precheck_qualified_module_call(
+                    inference_root,
+                    expression,
+                    member,
+                    &written_arguments,
+                    environment,
+                );
             }
             _ => {
-                self.emit_inference_diagnostic(
-                    inference_root,
-                    Diagnostic::new(
-                        Severity::Error,
-                        "this function-call form is not implemented yet",
-                        Label::new(
-                            expression.callee().span(),
-                            "the prototype currently requires a direct identifier callee",
-                        ),
-                    ),
-                );
-
-                return PrecheckedExpression::Checked(HIRExpression::Error(
-                    HIRErrorExpression::new(expression.span(), self.types.error()),
-                ));
+                return self.diagnose_unsupported_call_form(inference_root, expression);
             }
         };
 
@@ -9959,6 +10153,227 @@ impl<'syntax> SemanticChecker<'syntax> {
             resolved_callee,
             environment,
         )
+    }
+
+    /// Resolves and checks one exact `Module.member(...)` direct call.
+    ///
+    /// Runtime values shadow the namespace before this operation consumes the
+    /// checked import edge. Member lookup is then restricted to the target's
+    /// declaration root and feeds the same unique/deferred call pipelines as
+    /// unqualified source. No imported declaration is copied into lexical
+    /// lookup, and no target-prelude declaration can enter the candidate set.
+    fn precheck_qualified_module_call(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        expression: &CallExpressionSyntax,
+        member: &MemberAccessExpressionSyntax,
+        written_arguments: &ValidatedWrittenArguments,
+        environment: &FunctionBodyEnvironment<'_>,
+    ) -> PrecheckedExpression {
+        let ExpressionSyntax::Identifier(base) = member.base().unparenthesized() else {
+            return self.diagnose_unsupported_call_form(inference_root, expression);
+        };
+        if let Some(local) = environment.resolve_active_local(base.name().text(), base.span()) {
+            return match local {
+                ActiveLocalResolution::Place(_) => {
+                    self.diagnose_unsupported_call_form(inference_root, expression)
+                }
+                ActiveLocalResolution::Poisoned(recovery_type) => PrecheckedExpression::Checked(
+                    HIRExpression::Error(HIRErrorExpression::new(expression.span(), recovery_type)),
+                ),
+            };
+        }
+        let Some(module) =
+            self.visible_module_namespace(environment.body_scope, base.name().text())
+        else {
+            return self.diagnose_unsupported_call_form(inference_root, expression);
+        };
+
+        let member_name = member.member().text();
+        let spelling = format!("{}.{member_name}", base.name().text());
+        let lookup = self.lookup_direct_module_member(module, member_name);
+        let candidate = match lookup {
+            NameLookup::NotFound => {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!(
+                            "module `{}` has no direct member `{member_name}`",
+                            base.name().text()
+                        ),
+                        Label::new(
+                            member.member().span(),
+                            "no declaration with this name belongs to the imported module root",
+                        ),
+                    ),
+                );
+                return PrecheckedExpression::Checked(HIRExpression::Error(
+                    HIRErrorExpression::new(expression.span(), self.types.error()),
+                ));
+            }
+            NameLookup::Overloaded(overloads) => {
+                let OverloadCandidateValidation::Valid(candidates) =
+                    self.validated_overload_candidates(inference_root, &overloads)
+                else {
+                    return PrecheckedExpression::Checked(HIRExpression::Error(
+                        HIRErrorExpression::new(expression.span(), self.types.error()),
+                    ));
+                };
+                return self.precheck_deferred_direct_call(
+                    inference_root,
+                    expression,
+                    DeferredDirectCallSource {
+                        spelling: &spelling,
+                        source_span: member.span(),
+                        candidates: &candidates,
+                    },
+                    written_arguments,
+                    environment,
+                );
+            }
+            NameLookup::Unique(candidate) => candidate,
+        };
+        let declaration = candidate.declaration();
+
+        if self.declaration_is_generic_function(declaration) {
+            return self.precheck_deferred_direct_call(
+                inference_root,
+                expression,
+                DeferredDirectCallSource {
+                    spelling: &spelling,
+                    source_span: member.span(),
+                    candidates: &[candidate],
+                },
+                written_arguments,
+                environment,
+            );
+        }
+
+        let content_kind = self
+            .declarations
+            .content(declaration.content())
+            .expect("a direct module-member candidate has indexed content")
+            .kind();
+        if !matches!(
+            content_kind,
+            DeclContentKind::Function(_) | DeclContentKind::KernelIntrinsic(_)
+        ) {
+            let label = if matches!(content_kind, DeclContentKind::Struct(_)) {
+                "qualified struct construction is not implemented by this direct-function lookup"
+            } else {
+                "this direct member does not denote a function"
+            };
+            let diagnostic = Diagnostic::new(
+                Severity::Error,
+                format!("module member `{spelling}` is not a directly callable function"),
+                Label::new(member.member().span(), label),
+            );
+            let diagnostic =
+                if let Some(span) = self.diagnostic_name_span_for_declaration(declaration) {
+                    diagnostic.with_secondary_label(Label::new(span, "member declared here"))
+                } else {
+                    diagnostic
+                };
+            self.emit_inference_diagnostic(inference_root, diagnostic);
+            return PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
+                expression.span(),
+                self.types.error(),
+            )));
+        }
+
+        let signature = self.query_callable_signature(Some(inference_root), declaration);
+        if signature.contains_error() {
+            return PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
+                expression.span(),
+                self.types.error(),
+            )));
+        }
+        self.precheck_unique_direct_call(
+            inference_root,
+            expression,
+            written_arguments,
+            ResolvedDirectCallee {
+                spelling,
+                source_span: member.span(),
+                declaration,
+                signature,
+            },
+            environment,
+        )
+    }
+
+    /// Preserves one exact callable candidate set for contextual selection.
+    fn precheck_deferred_direct_call(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        expression: &CallExpressionSyntax,
+        source: DeferredDirectCallSource<'_>,
+        written_arguments: &ValidatedWrittenArguments,
+        environment: &FunctionBodyEnvironment<'_>,
+    ) -> PrecheckedExpression {
+        debug_assert!(!source.candidates.is_empty());
+        let arguments = expression
+            .arguments()
+            .iter()
+            .map(|argument| {
+                self.precheck_expression(inference_root, argument.expression(), environment)
+            })
+            .collect::<Vec<_>>();
+        let callee = DeferredOverloadSet::new(
+            source.spelling,
+            source.source_span,
+            source
+                .candidates
+                .iter()
+                .map(|candidate| candidate.declaration())
+                .collect::<Vec<_>>(),
+        );
+        PrecheckedExpression::Deferred(DeferredExpression::Call(Box::new(DeferredCall::new(
+            expression.span(),
+            callee,
+            None,
+            arguments,
+            written_arguments.clone(),
+            self.provider_visibility_context(environment.body_scope),
+            environment.generic_requirements.to_vec(),
+        ))))
+    }
+
+    /// Reports whether one selected declaration wraps a generic function.
+    fn declaration_is_generic_function(&self, declaration: DeclRef) -> bool {
+        self.declarations
+            .content(declaration.content())
+            .and_then(|content| match content.kind() {
+                DeclContentKind::Generic(generic) => {
+                    self.declarations.content(generic.inner_content())
+                }
+                _ => None,
+            })
+            .is_some_and(|inner| matches!(inner.kind(), DeclContentKind::Function(_)))
+    }
+
+    /// Rejects a call whose callee is neither an identifier nor a module member.
+    fn diagnose_unsupported_call_form(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        expression: &CallExpressionSyntax,
+    ) -> PrecheckedExpression {
+        self.emit_inference_diagnostic(
+            inference_root,
+            Diagnostic::new(
+                Severity::Error,
+                "this function-call form is not implemented yet",
+                Label::new(
+                    expression.callee().span(),
+                    "the prototype currently requires an identifier or exact module member",
+                ),
+            ),
+        );
+        PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
+            expression.span(),
+            self.types.error(),
+        )))
     }
 
     /// Matches and checks one already-resolved unique nongeneric direct call.
@@ -10456,12 +10871,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                 self.pre_check_compile_time_identifier(inference_root, identifier, environment)
             }
             ExpressionSyntax::FunctionType(_) => {
-                let checked_type = self.resolve_rigid_type_expression(
-                    inference_root,
-                    expression,
-                    environment.body_scope,
-                    environment.generic_parameters,
-                );
+                let checked_type =
+                    self.resolve_body_type_expression(inference_root, expression, environment);
                 Some(SpecializationArgument::CompileTime(
                     checked_type.as_compile_time_term(),
                 ))
@@ -10470,18 +10881,29 @@ impl<'syntax> SemanticChecker<'syntax> {
                 self.pre_check_compile_time_infix_sequence(inference_root, sequence, environment)
             }
             ExpressionSyntax::MemberAccess(member) => {
-                let resolved_module = match member.base().unparenthesized() {
-                    ExpressionSyntax::Identifier(base)
-                        if environment
+                let has_type_directed_base = match member.base().unparenthesized() {
+                    ExpressionSyntax::Identifier(base) => {
+                        environment
                             .resolve_active_local(base.name().text(), base.span())
-                            .is_none() =>
-                    {
-                        self.visible_module_namespace(environment.body_scope, base.name().text())
+                            .is_some()
+                            || self
+                                .visible_module_namespace(
+                                    environment.body_scope,
+                                    base.name().text(),
+                                )
+                                .is_some()
                     }
-                    _ => None,
+                    _ => false,
                 };
-                if resolved_module.is_some() {
-                    self.diagnose_qualified_module_lookup(inference_root, member);
+                if has_type_directed_base {
+                    let checked_type =
+                        self.resolve_body_type_expression(inference_root, expression, environment);
+                    if checked_type.contains_error() {
+                        return None;
+                    }
+                    return Some(SpecializationArgument::CompileTime(
+                        checked_type.as_compile_time_term(),
+                    ));
                 } else {
                     self.emit_inference_diagnostic(
                         inference_root,

@@ -285,19 +285,11 @@ fn imported_ordinary_functions_do_not_enter_unqualified_lookup() {
 }
 
 #[test]
-fn visible_module_syntax_has_namespace_specific_staging_diagnostics() {
+fn bare_module_syntax_has_namespace_specific_diagnostics() {
     for (source, expected) in [
         (
             "import C\nfunc use() -> Unit { C }\n",
             "module namespace `C` is not a runtime value",
-        ),
-        (
-            "import C\nfunc use() -> Unit { C.helper() }\n",
-            "qualified module member lookup is not implemented yet",
-        ),
-        (
-            "import C\nfunc use(value: C.Item) -> Unit { return }\n",
-            "qualified module member lookup is not implemented yet",
         ),
         (
             "import C\nfunc use() -> Unit { C = Unit }\n",
@@ -307,20 +299,15 @@ fn visible_module_syntax_has_namespace_specific_staging_diagnostics() {
             "import C\nfunc use() -> Unit { C<Int32>() }\n",
             "module namespace `C` is not a callable value",
         ),
-        (
-            "import C\nfunc identity<T>(value: T) -> T { return value }\n\
-             func use(value: Int32) -> Int32 { return identity<C.Item>(value) }\n",
-            "qualified module member lookup is not implemented yet",
-        ),
     ] {
         let error = check_activated_modules(
-            "func helper() -> Unit { return }\nstruct Item {}\n",
+            "",
             "",
             &[source],
             &[EnvironmentModuleRole::C, EnvironmentModuleRole::POSIX],
             &[],
         )
-        .expect_err("later implementation still owns qualified member elaboration");
+        .expect_err("a bare module namespace is not an ordinary expression");
         assert!(semantic_error(error)
             .diagnostics()
             .iter()

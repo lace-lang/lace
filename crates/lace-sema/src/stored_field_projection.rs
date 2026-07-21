@@ -167,7 +167,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .visible_module_namespace(environment.body_scope, base.name().text())
                     .is_some()
             {
-                self.diagnose_qualified_module_lookup(inference_root, expression);
+                self.diagnose_unsupported_module_value_member_access(inference_root, expression);
                 return self.error_stored_field_projection(expression.span());
             }
         }

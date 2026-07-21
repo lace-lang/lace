@@ -467,11 +467,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                 )))
             }
             ExpressionSyntax::TypeAscription(ascription) => {
-                let destination_type = self.resolve_rigid_type_expression(
+                let destination_type = self.resolve_body_type_expression(
                     inference_root,
                     ascription.type_expression(),
-                    environment.body_scope,
-                    environment.generic_parameters,
+                    environment,
                 );
                 let operand =
                     self.precheck_expression(inference_root, ascription.operand(), environment);

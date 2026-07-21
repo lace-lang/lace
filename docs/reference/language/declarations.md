@@ -1200,6 +1200,23 @@ graph transitively, because those facilities are explicitly non-lexical and
 must agree on one complete visibility closure. Imported ordinary functions and
 types still require qualified lookup.
 
+Qualified lookup resolves the namespace binding to one exact module identity
+before looking up the member. It searches only that module's own root
+declarations: it does not search declarations inherited from the target's
+prelude and does not follow modules imported by the target. Thus, if
+`application` imports `collections`, `collections.Sort` may name a direct
+declaration of `collections`, but it cannot accidentally select a prelude
+declaration or a declaration belonging only to `ordering`.
+
+The current prototype elaborates direct qualified type-valued declarations
+(including transparent aliases) and direct qualified function calls. Unique,
+overloaded, and inferred-generic functions all retain their exact module-owned
+declaration identity through HIR. Qualified module members used as standalone
+runtime values, qualified struct construction, explicit generic application to
+a qualified function such as `collections.make<Int32>()`, and longer dotted
+paths remain explicit capability errors rather than falling back to value
+member lookup or spelling-based module discovery.
+
 Child or dotted module paths, package-loading and package-discovery rules,
 selective forms such as `from collections import SortedMap`, import aliases,
 reexports, and public/private export policy are not yet specified. These forms

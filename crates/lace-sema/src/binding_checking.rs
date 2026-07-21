@@ -232,38 +232,8 @@ impl<'syntax> SemanticChecker<'syntax> {
         type_expression: &ExpressionSyntax,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> CheckedTypeTerm {
-        if let ExpressionSyntax::Identifier(identifier) = type_expression.unparenthesized() {
-            let name = identifier.name().text();
-            if let Some(local) = environment.find_active_local_type_shadow(name) {
-                if local.stored_type.contains_error() {
-                    return self.types.error();
-                }
-                let stored_type = format_diagnostic_display(&self.types.display(local.stored_type));
-                self.emit_inference_diagnostic(
-                    inference_root,
-                    Diagnostic::new(
-                        Severity::Error,
-                        format!("local binding `{name}` does not denote a type"),
-                        Label::new(
-                            identifier.span(),
-                            format!("this name resolves to a local place storing `{stored_type}`"),
-                        ),
-                    )
-                    .with_secondary_label(Label::new(
-                        local.introduction_span,
-                        "the local binding is introduced here",
-                    )),
-                );
-                return self.types.error();
-            }
-        }
-
-        let checked_type = self.resolve_rigid_type_expression(
-            inference_root,
-            type_expression,
-            environment.body_scope,
-            environment.generic_parameters,
-        );
+        let checked_type =
+            self.resolve_body_type_expression(inference_root, type_expression, environment);
         if checked_type.contains_error() {
             return checked_type;
         }
