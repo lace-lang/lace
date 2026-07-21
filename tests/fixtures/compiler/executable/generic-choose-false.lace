@@ -2,18 +2,27 @@
 // RUN: %{lace} compile %s --emit executable -o %{artifact}
 // RUN: exit 29 -- %{artifact}
 
-// This companion run selects the other edge of the same generic source shape.
-// Keeping the program self-contained avoids treating the hosted linker profile
-// as permission to introduce C or platform calls into Lace source.
-func choose<T>(condition: Bool, left: T, right: T) -> T
+// This companion run selects the other edge of the same constrained generic
+// source shape. Keeping the program self-contained avoids treating the hosted
+// linker profile as permission to introduce C or platform calls into Lace.
+interface Marker {}
+
+implement Marker for Int32 {}
+
+func relay<T: Marker>(value: T) -> T
+{
+    return value
+}
+
+func choose<T: Marker>(condition: Bool, left: T, right: T) -> T
 {
     if condition
     {
-        return left
+        return relay<T>(left)
     }
     else
     {
-        return right
+        return relay<T>(right)
     }
 }
 

@@ -2,18 +2,28 @@
 // RUN: %{lace} compile %s --emit executable -o %{artifact}
 // RUN: exit 17 -- %{artifact}
 
-// This executable calls one concrete specialization with a true condition.
-// Its distinct nonzero alternatives make an inverted or ignored edge visible
-// without relying on C, platform APIs, command-line arguments, or standard I/O.
-func choose<T>(condition: Bool, left: T, right: T) -> T
+// This executable carries a checked interface requirement and its concrete
+// witness through one specialized CFG with a true condition. Its distinct
+// nonzero alternatives make an inverted or ignored edge visible without
+// relying on C, platform APIs, command-line arguments, or standard I/O.
+interface Marker {}
+
+implement Marker for Int32 {}
+
+func relay<T: Marker>(value: T) -> T
+{
+    return value
+}
+
+func choose<T: Marker>(condition: Bool, left: T, right: T) -> T
 {
     if condition
     {
-        return left
+        return relay<T>(left)
     }
     else
     {
-        return right
+        return relay<T>(right)
     }
 }
 
