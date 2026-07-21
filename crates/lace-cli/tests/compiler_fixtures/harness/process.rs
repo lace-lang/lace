@@ -28,11 +28,18 @@ use std::{
 
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
-/// Whether a checked command keeps stderr separate or appends it to stdout.
+/// Physical routing used while capturing a child process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum OutputRouting {
+pub(super) enum CaptureMode {
     Separate,
     MergeStderrIntoStdout,
+}
+
+/// The operating-system source installed as the child's standard input.
+#[derive(Debug)]
+pub(super) enum StandardInputSource {
+    EndOfFile,
+    File(PathBuf),
 }
 
 /// A fully substituted operating-system process request.
@@ -40,19 +47,24 @@ pub(super) struct ProcessRequest {
     pub(super) program: OsString,
     pub(super) arguments: Vec<OsString>,
     pub(super) working_directory: PathBuf,
-    /// Sandbox file supplied as stdin, or `None` to deliver immediate EOF.
-    pub(super) standard_input: Option<PathBuf>,
-    pub(super) output_routing: OutputRouting,
+    pub(super) standard_input: StandardInputSource,
+    pub(super) capture: CaptureMode,
     pub(super) capture_stem: PathBuf,
     pub(super) timeout: Duration,
 }
 
-/// The classified outcome and bytes captured from an observed producer.
+/// The classified outcome and physically accurate captured streams.
 #[derive(Debug)]
-pub(super) struct CapturedProcess {
+pub(super) struct ProcessObservation {
     pub(super) termination: ObservedTermination,
-    pub(super) stdout: Vec<u8>,
-    pub(super) stderr: Vec<u8>,
+    pub(super) output: CapturedOutput,
+}
+
+/// Captured bytes whose shape records whether stderr was merged.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum CapturedOutput {
+    Separate { stdout: Vec<u8>, stderr: Vec<u8> },
+    Merged { stdout_and_stderr: Vec<u8> },
 }
 
 /// Mutually exclusive ways a fixture process can stop.
@@ -82,18 +94,17 @@ impl fmt::Display for ObservedTermination {
 /// The producer is always reaped. Its process group supplies the ownership
 /// boundary for forced cleanup, but a normally exiting producer is responsible
 /// for completing any children it intentionally started.
-pub(super) fn run(request: ProcessRequest) -> Result<CapturedProcess, ProcessFailure> {
-    let standard_input = request
-        .standard_input
-        .as_deref()
-        .map(open_standard_input)
-        .transpose()?;
+pub(super) fn run(request: ProcessRequest) -> Result<ProcessObservation, ProcessFailure> {
+    let standard_input = match &request.standard_input {
+        StandardInputSource::EndOfFile => None,
+        StandardInputSource::File(path) => Some(open_standard_input(path)?),
+    };
     let stdout_path = request.capture_stem.with_extension("stdout");
     let stderr_path = request.capture_stem.with_extension("stderr");
     let stdout = open_capture(&stdout_path)?;
-    let stderr = match request.output_routing {
-        OutputRouting::Separate => Some(open_capture(&stderr_path)?),
-        OutputRouting::MergeStderrIntoStdout => None,
+    let stderr = match request.capture {
+        CaptureMode::Separate => Some(open_capture(&stderr_path)?),
+        CaptureMode::MergeStderrIntoStdout => None,
     };
 
     let mut command = Command::new(&request.program);
@@ -118,7 +129,7 @@ pub(super) fn run(request: ProcessRequest) -> Result<CapturedProcess, ProcessFai
         None => {
             // `try_clone` duplicates the file descriptor and therefore shares
             // its cursor. Writes from both streams retain the kernel-observed
-            // order in the one FileCheck input.
+            // order in the one merged capture.
             command.stderr(Stdio::from(clone_capture(&stdout, &stdout_path)?));
         }
     }
@@ -139,15 +150,19 @@ pub(super) fn run(request: ProcessRequest) -> Result<CapturedProcess, ProcessFai
     drop(stdout);
     drop(stderr);
     let stdout = read_capture(&stdout_path)?;
-    let stderr = match request.output_routing {
-        OutputRouting::Separate => read_capture(&stderr_path)?,
-        OutputRouting::MergeStderrIntoStdout => Vec::new(),
+    let output = match request.capture {
+        CaptureMode::Separate => CapturedOutput::Separate {
+            stdout,
+            stderr: read_capture(&stderr_path)?,
+        },
+        CaptureMode::MergeStderrIntoStdout => CapturedOutput::Merged {
+            stdout_and_stderr: stdout,
+        },
     };
 
-    Ok(CapturedProcess {
+    Ok(ProcessObservation {
         termination,
-        stdout,
-        stderr,
+        output,
     })
 }
 
@@ -343,7 +358,11 @@ mod tests {
             .expect("large-output process should complete");
 
         assert_eq!(output.termination, ObservedTermination::ExitCode(0));
-        assert_eq!(output.stdout.len(), 131_072);
+        assert!(matches!(
+            output.output,
+            CapturedOutput::Separate { ref stdout, ref stderr }
+                if stdout.len() == 131_072 && stderr.is_empty()
+        ));
     }
 
     #[test]
@@ -365,33 +384,43 @@ mod tests {
             program: OsString::from("cat"),
             arguments: Vec::new(),
             working_directory: sandbox.path().to_path_buf(),
-            standard_input: Some(input_path),
-            output_routing: OutputRouting::Separate,
+            standard_input: StandardInputSource::File(input_path),
+            capture: CaptureMode::Separate,
             capture_stem: sandbox.path().join("supplied-input"),
             timeout: Duration::from_secs(2),
         })
         .expect("cat should consume supplied input");
         assert_eq!(supplied.termination, ObservedTermination::ExitCode(0));
-        assert_eq!(supplied.stdout, input);
-        assert!(supplied.stderr.is_empty());
+        assert_eq!(
+            supplied.output,
+            CapturedOutput::Separate {
+                stdout: input.to_vec(),
+                stderr: Vec::new(),
+            }
+        );
 
         let closed = run(ProcessRequest {
             program: OsString::from("cat"),
             arguments: Vec::new(),
             working_directory: sandbox.path().to_path_buf(),
-            standard_input: None,
-            output_routing: OutputRouting::Separate,
+            standard_input: StandardInputSource::EndOfFile,
+            capture: CaptureMode::Separate,
             capture_stem: sandbox.path().join("closed-input"),
             timeout: Duration::from_secs(2),
         })
         .expect("cat should receive immediate EOF by default");
         assert_eq!(closed.termination, ObservedTermination::ExitCode(0));
-        assert!(closed.stdout.is_empty());
-        assert!(closed.stderr.is_empty());
+        assert_eq!(
+            closed.output,
+            CapturedOutput::Separate {
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            }
+        );
     }
 
     #[test]
-    fn merged_routing_places_both_streams_in_the_checked_capture() {
+    fn merged_routing_places_both_streams_in_one_physical_capture() {
         let sandbox = TempDir::new().expect("capture sandbox");
         let output = run(ProcessRequest {
             program: OsString::from("sh"),
@@ -400,16 +429,20 @@ mod tests {
                 OsString::from("printf out; printf err >&2"),
             ],
             working_directory: sandbox.path().to_path_buf(),
-            standard_input: None,
-            output_routing: OutputRouting::MergeStderrIntoStdout,
+            standard_input: StandardInputSource::EndOfFile,
+            capture: CaptureMode::MergeStderrIntoStdout,
             capture_stem: sandbox.path().join("merged-capture"),
             timeout: Duration::from_secs(2),
         })
         .expect("merged-stream process should complete");
 
         assert_eq!(output.termination, ObservedTermination::ExitCode(0));
-        assert_eq!(output.stdout, b"outerr");
-        assert!(output.stderr.is_empty());
+        assert_eq!(
+            output.output,
+            CapturedOutput::Merged {
+                stdout_and_stderr: b"outerr".to_vec(),
+            }
+        );
     }
 
     #[test]
@@ -422,16 +455,21 @@ mod tests {
                 OsString::from("printf out; printf err >&2"),
             ],
             working_directory: sandbox.path().to_path_buf(),
-            standard_input: None,
-            output_routing: OutputRouting::Separate,
+            standard_input: StandardInputSource::EndOfFile,
+            capture: CaptureMode::Separate,
             capture_stem: sandbox.path().join("separate-capture"),
             timeout: Duration::from_secs(2),
         })
         .expect("separated-stream process should complete");
 
         assert_eq!(output.termination, ObservedTermination::ExitCode(0));
-        assert_eq!(output.stdout, b"out");
-        assert_eq!(output.stderr, b"err");
+        assert_eq!(
+            output.output,
+            CapturedOutput::Separate {
+                stdout: b"out".to_vec(),
+                stderr: b"err".to_vec(),
+            }
+        );
     }
 
     #[test]
@@ -441,8 +479,8 @@ mod tests {
             program: OsString::from("/path/that/cannot/exist/lace-fixture-producer"),
             arguments: Vec::new(),
             working_directory: sandbox.path().to_path_buf(),
-            standard_input: None,
-            output_routing: OutputRouting::Separate,
+            standard_input: StandardInputSource::EndOfFile,
+            capture: CaptureMode::Separate,
             capture_stem: sandbox.path().join("spawn-failure-capture"),
             timeout: Duration::from_secs(2),
         })
@@ -479,8 +517,8 @@ mod tests {
                 pid_path.as_os_str().to_owned(),
             ],
             working_directory: sandbox.path().to_path_buf(),
-            standard_input: None,
-            output_routing: OutputRouting::Separate,
+            standard_input: StandardInputSource::EndOfFile,
+            capture: CaptureMode::Separate,
             capture_stem: sandbox.path().join("descendant-capture"),
             timeout: Duration::from_millis(250),
         })
@@ -524,14 +562,14 @@ mod tests {
         script: &str,
         timeout: Duration,
         index: usize,
-    ) -> Result<CapturedProcess, ProcessFailure> {
+    ) -> Result<ProcessObservation, ProcessFailure> {
         let sandbox = TempDir::new().expect("shell-test sandbox");
         run(ProcessRequest {
             program: OsString::from("sh"),
             arguments: vec![OsString::from("-c"), OsString::from(script)],
             working_directory: sandbox.path().to_path_buf(),
-            standard_input: None,
-            output_routing: OutputRouting::Separate,
+            standard_input: StandardInputSource::EndOfFile,
+            capture: CaptureMode::Separate,
             capture_stem: sandbox.path().join(format!("capture-{index}")),
             timeout,
         })
