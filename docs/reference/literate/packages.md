@@ -81,11 +81,11 @@ suffix. This merge rule retains provenance while making archive placement
 deterministic. A foreign declaration never adds a native input by itself, and
 the C calling convention never implies libc. A reachable unresolved symbol may
 remain in an object artifact; an executable request that cannot resolve it
-produces a structured link failure containing the selected linker, target,
-typed inputs, captured diagnostics, and reachable foreign-symbol inventory. It
-names a particular unresolved symbol when the linker or a portable inspection
-step identifies one. See [Environment And Link
-Dependencies](../language/foreign-interoperation.md#environment-and-link-dependencies).
+produces a structured link failure containing the selected environment profile,
+executable-link provider, linker, target, typed inputs, captured diagnostics,
+and reachable foreign-symbol inventory. It names a particular unresolved
+symbol when the linker or a portable inspection step identifies one. See
+[Environment And Link Dependencies](../language/foreign-interoperation.md#environment-and-link-dependencies).
 
 The structured-metadata spelling for these typed entries remains to be
 specified alongside package build implementation. This is not permission for

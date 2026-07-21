@@ -160,10 +160,11 @@ fn render_human_failure(
 //
 // A link failure has no Lace source location, but it does have enough structured
 // evidence to explain the failed request without interpreting GNU, lld, or
-// platform-specific prose. The presentation follows the request from its
-// target and driver through the ordered input sequence, then reports whichever
-// typed stopping point was reached. Exact process streams come last so even
-// control and non-Unicode bytes remain visible without taking over the summary.
+// platform-specific prose. The presentation follows resolution from the
+// environment profile and provider to its target and concrete driver, then
+// walks the ordered input sequence and reports whichever typed stopping point
+// was reached. Exact process streams come last so even control and non-Unicode
+// bytes remain visible without taking over the summary.
 
 /// Appends the complete structured link evidence retained by the driver.
 fn render_human_link_evidence(output: &mut String, failure: &ExecutableLinkFailure) {
@@ -174,18 +175,31 @@ fn render_human_link_evidence(output: &mut String, failure: &ExecutableLinkFailu
     writeln!(output, "  link evidence:").expect("writing to a string should not fail");
     writeln!(output, "    reason: {}", link_failure_reason(error.kind()))
         .expect("writing to a string should not fail");
+    writeln!(
+        output,
+        "    environment profile: {}",
+        failure.environment_profile().name()
+    )
+    .expect("writing to a string should not fail");
+    writeln!(
+        output,
+        "    executable link provider: {}",
+        failure.executable_link_provider().name()
+    )
+    .expect("writing to a string should not fail");
     writeln!(output, "    target: {}", failure.target_name())
         .expect("writing to a string should not fail");
+    let compiler_driver = request.compiler_driver_selection();
     writeln!(
         output,
         "    linker: {}",
-        render_os_value(request.linker_path().as_os_str())
+        render_os_value(compiler_driver.executable_path().as_os_str())
     )
     .expect("writing to a string should not fail");
     writeln!(
         output,
         "    driver flavor: {}",
-        request.compiler_driver_flavor().name()
+        compiler_driver.flavor().name()
     )
     .expect("writing to a string should not fail");
     writeln!(
@@ -425,6 +439,8 @@ impl<'source> WireFailure<'source> {
 #[derive(Debug, Serialize)]
 struct WireLinkFailure {
     reason: &'static str,
+    environment_profile: &'static str,
+    executable_link_provider: &'static str,
     target: &'static str,
     linker: WireOsValue,
     driver_flavor: &'static str,
@@ -448,6 +464,7 @@ impl WireLinkFailure {
     fn new(failure: &ExecutableLinkFailure) -> Self {
         let link_error = failure.link_error();
         let request = link_error.request();
+        let compiler_driver = request.compiler_driver_selection();
         let unavailable = link_error.native_input_preflight_failure();
         let process = link_error.linker_process_failure();
         let native_inputs = request
@@ -469,9 +486,11 @@ impl WireLinkFailure {
 
         Self {
             reason: link_failure_reason(link_error.kind()),
+            environment_profile: failure.environment_profile().name(),
+            executable_link_provider: failure.executable_link_provider().name(),
             target: failure.target_name(),
-            linker: WireOsValue::new(request.linker_path().as_os_str()),
-            driver_flavor: request.compiler_driver_flavor().name(),
+            linker: WireOsValue::new(compiler_driver.executable_path().as_os_str()),
+            driver_flavor: compiler_driver.flavor().name(),
             output: WireOsValue::new(request.output_path().as_os_str()),
             native_inputs,
             spawn_error: link_error.invocation_error().map(WireIoError::new),

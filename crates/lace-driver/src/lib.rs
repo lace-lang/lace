@@ -8,8 +8,9 @@
 //! clients. Every request selects a compiler-neutral target before source
 //! loading and an environment profile that is resolved against that target.
 //! The driver preserves both identities in successful results, keeps them in
-//! every failure, and passes the target unchanged to target artifact generation
-//! and executable-link failure evidence.
+//! every failure, passes the target unchanged to artifact generation, and gives
+//! executable linking the provider and concrete tool chosen by the resolved
+//! environment.
 //!
 
 mod environment;
@@ -48,14 +49,14 @@ use lace_target::Target;
 
 pub use environment::{
     EnvironmentCapability, EnvironmentModule, EnvironmentProfile, EnvironmentProfileTargetError,
-    ExecutableLinkProvider, KernelEnvironmentComponent, PreludeEnvironmentComponent,
-    ResolvedEnvironment, RuntimeContract, RuntimeProviderSelection,
+    ExecutableLinkProvider, ExecutableLinkProviderSelection, KernelEnvironmentComponent,
+    PreludeEnvironmentComponent, ResolvedEnvironment, RuntimeContract, RuntimeProviderSelection,
 };
 
 /// Typed native request and failure evidence exposed at the compiler boundary.
 pub use lace_link::{
-    CompilerDriverFlavor, LinkError, LinkErrorKind, LinkExecutableRequest, LinkerProcessFailure,
-    NativeInputPath, NativeInputPathKind, NativeInputPreflightFailure,
+    CompilerDriverFlavor, CompilerDriverSelection, LinkError, LinkErrorKind, LinkExecutableRequest,
+    LinkerProcessFailure, NativeInputPath, NativeInputPathKind, NativeInputPreflightFailure,
     NativeInputPreflightFailureReason, NativeLinkInput, NativeLinkInputKind,
 };
 
@@ -1176,13 +1177,16 @@ impl Error for CompileFailure {
 /// Driver context retained around one failed executable link request.
 ///
 /// The low-level link error owns the immutable typed request and process or
-/// preflight cause. This wrapper adds the selected Lace target, ordered input
-/// layer boundaries, and exact native-symbol inventories known to the compiler.
-/// It deliberately does not retain the temporary object directory: all public
-/// evidence is self-contained and must remain reportable after physical build
-/// intermediates have been cleaned up.
+/// preflight cause. This wrapper adds the environment profile and provider that
+/// authorized it, the selected Lace target, ordered input-layer boundaries,
+/// and exact native-symbol inventories known to the compiler. It deliberately
+/// does not retain the temporary object directory: all public evidence is
+/// self-contained and must remain reportable after physical build intermediates
+/// have been cleaned up.
 #[derive(Debug)]
 pub struct ExecutableLinkFailure {
+    environment_profile: EnvironmentProfile,
+    executable_link_provider: ExecutableLinkProvider,
     target: Target,
     native_input_layers: NativeLinkInputLayerLayout,
     reachable_foreign_symbols: Vec<NativeSymbolName>,
@@ -1192,22 +1196,42 @@ pub struct ExecutableLinkFailure {
 
 impl ExecutableLinkFailure {
     fn new(
-        target: Target,
+        resolved_environment: &ResolvedEnvironment,
         native_input_layers: NativeLinkInputLayerLayout,
         source: LinkError,
     ) -> Self {
+        let executable_link_provider_selection = resolved_environment
+            .executable_link_provider_selection()
+            .expect("link failure construction requires its validated environment provider");
         debug_assert_eq!(
             source.request().native_inputs().len(),
             native_input_layers.total_input_count,
             "link request and provenance layout must describe the same ordered inputs"
         );
+        debug_assert_eq!(
+            source.request().compiler_driver_selection(),
+            executable_link_provider_selection.compiler_driver_selection(),
+            "link request must retain the tool selected by its environment provider"
+        );
         Self {
-            target,
+            environment_profile: resolved_environment.profile(),
+            executable_link_provider: executable_link_provider_selection.provider(),
+            target: resolved_environment.target(),
             native_input_layers,
             reachable_foreign_symbols: Vec::new(),
             identified_unresolved_symbol: None,
             source,
         }
+    }
+
+    /// Returns the environment profile that authorized executable linking.
+    pub const fn environment_profile(&self) -> EnvironmentProfile {
+        self.environment_profile
+    }
+
+    /// Returns the provider identity selected by environment resolution.
+    pub const fn executable_link_provider(&self) -> ExecutableLinkProvider {
+        self.executable_link_provider
     }
 
     /// Returns the stable Lace-level name of the selected target.
@@ -1954,7 +1978,9 @@ fn validate_environment_capabilities(
     resolved_environment: &ResolvedEnvironment,
 ) -> Result<(), CompileError> {
     if options.emit() != EmitKind::Executable
-        || resolved_environment.executable_link_provider().is_some()
+        || resolved_environment
+            .executable_link_provider_selection()
+            .is_some()
     {
         return Ok(());
     }
@@ -2822,8 +2848,14 @@ fn link_executable(
         return Ok(None);
     }
 
-    let executable_link_provider = resolved_environment
-        .executable_link_provider()
+    debug_assert_eq!(
+        target,
+        resolved_environment.target(),
+        "executable linking must preserve the target accepted during environment resolution"
+    );
+
+    let executable_link_provider_selection = resolved_environment
+        .executable_link_provider_selection()
         .expect("validated executable emit should have a link provider");
     let object = object.expect("executable emit should generate a temporary object first");
     let output_path = output_path.expect("executable emit should require an output path");
@@ -2849,15 +2881,24 @@ fn link_executable(
     };
     let native_input_layer_layout = native_input_layers.layout();
     let request = native_input_layers.into_ordered_inputs().fold(
-        LinkExecutableRequest::new(output_path),
+        LinkExecutableRequest::new(
+            executable_link_provider_selection
+                .compiler_driver_selection()
+                .clone(),
+            output_path,
+        ),
         LinkExecutableRequest::with_native_input,
     );
 
-    match executable_link_provider {
+    match executable_link_provider_selection.provider() {
         ExecutableLinkProvider::HostedCompilerDriver => {
             lace_link::link_executable(&request).map_err(|source| {
                 CompileError::LinkExecutable {
-                    source: ExecutableLinkFailure::new(target, native_input_layer_layout, source),
+                    source: ExecutableLinkFailure::new(
+                        resolved_environment,
+                        native_input_layer_layout,
+                        source,
+                    ),
                 }
             })?;
         }

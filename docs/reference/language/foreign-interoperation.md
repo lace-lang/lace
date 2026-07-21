@@ -247,11 +247,13 @@ startup objects and system-library defaults as an explicit profile property;
 that does not turn those facilities into dependencies of pure Lace source.
 Object and textual LLVM emission can retain unresolved foreign declarations.
 Executable linking must diagnose a missing native input as a build/link failure
-that reports the linker, target, typed native-input request, captured linker
-diagnostics, and reachable foreign-symbol inventory, not as a source type error
-or compiler panic. It names the exact unresolved symbol when the linker or a
-portable inspection step identifies one; the contract does not assume every
-linker reports one in a machine-readable form.
+that reports the environment profile, executable-link provider, linker, target,
+typed native-input request, captured linker diagnostics, and reachable
+foreign-symbol inventory.
+That condition is not a source type error or compiler panic.
+The failure names the exact unresolved symbol when the linker or a portable
+inspection step identifies one; the contract does not assume every linker
+reports one in a machine-readable form.
 
 Initial Diagnostics And Deferred Surface
 ----------------------------------------

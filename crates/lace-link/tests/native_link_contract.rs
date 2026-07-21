@@ -10,7 +10,10 @@
 
 #![cfg(unix)]
 
-use lace_link::{link_executable, LinkExecutableRequest, NativeLinkInput};
+use lace_link::{
+    link_executable, CompilerDriverFlavor, CompilerDriverSelection, LinkExecutableRequest,
+    NativeLinkInput,
+};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -42,8 +45,9 @@ done
     fs::create_dir(sandbox.path().join("-libs")).expect("create leading-dash search path");
     fs::write(sandbox.path().join("tail.o"), []).expect("write trailing object");
 
-    let request = LinkExecutableRequest::new("-program-output")
-        .with_linker_path(&driver_path)
+    let compiler_driver =
+        CompilerDriverSelection::new(&driver_path, CompilerDriverFlavor::GNUCompatible);
+    let request = LinkExecutableRequest::new(compiler_driver, "-program-output")
         .with_native_input(NativeLinkInput::object_file("-main.o", sandbox.path()))
         .with_native_input(NativeLinkInput::static_library_file(
             "-support.a",

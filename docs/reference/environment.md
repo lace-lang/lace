@@ -121,7 +121,9 @@ The `minimal-host-test` profile has no executable-link provider.
 It can compile language-only HIR, LIR, LLVM IR, and object artifacts, but a request for an executable fails as a missing environment capability before source loading or native linking.
 
 The `hosted-native-test` profile additionally selects the prototype's audited host compiler-driver executable provider.
-That provider may use the toolchain's ordinary startup and system-library defaults, but it contributes no typed native input and creates no source-level C or libc dependency.
+Environment resolution uses the exact `LACE_LINKER` operating-system string when that variable is present and otherwise selects `cc`; it pairs that executable with the GNU-compatible driver dialect without checking whether the tool exists.
+Native-input preflight and process creation later produce the corresponding link evidence.
+The provider may use the toolchain's ordinary startup and system-library defaults, but it contributes no typed native input and creates no source-level C or libc dependency.
 
 `C` and `POSIX` are not yet members of either resolved module inventory.
 Environment-module integration owns contributing their real identities and compiler-distributed source components to `hosted-native-test`; merely naming that intended work does not make either module available now.

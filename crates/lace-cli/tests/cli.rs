@@ -574,6 +574,11 @@ fn json_missing_linker_failure_is_an_environment_failure() {
     assert_eq!(failure["diagnostics"], json!([]));
     assert_eq!(failure["link"]["reason"], "spawn-failed");
     assert_eq!(failure["link"]["target"], "host");
+    assert_eq!(failure["link"]["environment_profile"], "hosted-native-test");
+    assert_eq!(
+        failure["link"]["executable_link_provider"],
+        "hosted-compiler-driver"
+    );
     assert_eq!(
         failure["link"]["linker"],
         json!({ "utf8": missing_linker.display().to_string() })
@@ -641,6 +646,11 @@ fn missing_native_input_has_portable_json_and_human_link_evidence() {
     assert_eq!(failure["diagnostics"], json!([]));
     assert_eq!(failure["link"]["reason"], "native-input-unavailable");
     assert_eq!(failure["link"]["target"], "host");
+    assert_eq!(failure["link"]["environment_profile"], "hosted-native-test");
+    assert_eq!(
+        failure["link"]["executable_link_provider"],
+        "hosted-compiler-driver"
+    );
     assert_eq!(failure["link"]["driver_flavor"], "gnu-compatible");
     assert_eq!(failure["link"]["native_inputs"][0]["index"], 0);
     assert_eq!(failure["link"]["native_inputs"][0]["layer"], "artifact");
@@ -688,6 +698,12 @@ fn missing_native_input_has_portable_json_and_human_link_evidence() {
         .stderr(
             predicate::str::contains("link evidence:")
                 .and(predicate::str::contains("reason: native-input-unavailable"))
+                .and(predicate::str::contains(
+                    "environment profile: hosted-native-test",
+                ))
+                .and(predicate::str::contains(
+                    "executable link provider: hosted-compiler-driver",
+                ))
                 .and(predicate::str::contains("target: host"))
                 .and(predicate::str::contains("[1] artifact object-file"))
                 .and(predicate::str::contains(

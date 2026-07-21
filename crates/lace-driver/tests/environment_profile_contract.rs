@@ -61,11 +61,18 @@ fn profiles_resolve_independent_environment_axes_for_the_host_target() {
     }
 
     assert_eq!(minimal.profile(), EnvironmentProfile::MinimalHostTest);
-    assert_eq!(minimal.executable_link_provider(), None);
+    assert!(minimal.executable_link_provider_selection().is_none());
     assert_eq!(hosted.profile(), EnvironmentProfile::HostedNativeTest);
+    let hosted_link = hosted
+        .executable_link_provider_selection()
+        .expect("the hosted profile should resolve its executable provider");
     assert_eq!(
-        hosted.executable_link_provider(),
-        Some(ExecutableLinkProvider::HostedCompilerDriver)
+        hosted_link.provider(),
+        ExecutableLinkProvider::HostedCompilerDriver
+    );
+    assert_eq!(
+        hosted_link.compiler_driver_selection().flavor().name(),
+        "gnu-compatible"
     );
 }
 

@@ -1,11 +1,14 @@
-//! Typed construction and invocation of native compiler-driver link commands.
+//! Execution of fully resolved native compiler-driver link commands.
 //!
-//! Lace invokes a compiler driver rather than exposing its callers to an
-//! unstructured list of target-linker flags. Native inputs retain their source
-//! kind and order until this crate flattens them according to one explicit
-//! driver dialect. Path-bearing inputs also retain both their written spelling
-//! and resolution base, so any dependence on the process working directory is
-//! explicit rather than inferred, and no filesystem canonicalization occurs.
+//! Environment resolution chooses a concrete compiler-driver executable and
+//! argument dialect before a request reaches this crate. Lace then preserves
+//! that selection together with typed native inputs rather than exposing its
+//! callers to an unstructured list of target-linker flags. Inputs retain their
+//! source kind and order until this crate flattens them according to the
+//! selected dialect. Path-bearing inputs also retain both their written
+//! spelling and resolution base, so any dependence on the process working
+//! directory is explicit rather than inferred, and no filesystem
+//! canonicalization occurs.
 //!
 //! Before starting the driver, the crate checks every path-bearing input in
 //! exact request order. Object and static-library inputs must be files, while a
@@ -17,11 +20,12 @@
 //! authoritative failure evidence.
 //!
 //! Every failure owns an immutable copy of the complete request that reached
-//! this boundary. This crate supplies typed request, preflight, and process
-//! evidence; the compiler's driver layer decides which inputs belong to a build
-//! and attaches target, composition-layer, and reachable-symbol context.
+//! this boundary. This crate neither consults process environment variables nor
+//! guesses a tool default: it supplies typed request, preflight, and process
+//! evidence, while the compiler's driver layer resolves the environment,
+//! decides which inputs belong to a build, and attaches target,
+//! composition-layer, and reachable-symbol context.
 
-use std::env;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -30,32 +34,15 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
-/// Returns the compiler-driver path selected for executable output.
-///
-/// `LACE_LINKER` overrides the default host C compiler driver. When the
-/// variable is unset, Lace invokes `cc` and lets the host toolchain provide its
-/// usual startup files and linker defaults. Selecting a path never infers or
-/// changes the request's explicit [`CompilerDriverFlavor`].
-pub fn default_linker_path() -> PathBuf {
-    linker_path_from_environment(env::var_os("LACE_LINKER"))
-}
-
-fn linker_path_from_environment(linker_path: Option<OsString>) -> PathBuf {
-    linker_path
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("cc"))
-}
-
 /// Compiler-driver command-line dialect used to flatten typed native inputs.
 ///
 /// The flavor describes argument spelling, not the target ABI. Clang, GCC, and
 /// compatible `cc` drivers all accept the initial GNU-compatible form.
 // Repository terminology treats GNU as an all-capital initialism.
 #[allow(clippy::upper_case_acronyms)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CompilerDriverFlavor {
     /// GNU-compatible `-l name`, `-L path`, and `-o output` arguments.
-    #[default]
     GNUCompatible,
 }
 
@@ -65,6 +52,40 @@ impl CompilerDriverFlavor {
         match self {
             Self::GNUCompatible => "gnu-compatible",
         }
+    }
+}
+
+/// Concrete compiler driver chosen before low-level link execution.
+///
+/// The executable and argument dialect form one immutable selection. Keeping
+/// them together prevents a request from changing one without reconsidering
+/// how its typed inputs are flattened, while leaving target ABI and environment
+/// provider identity to their respective owners in Lace's orchestration layer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompilerDriverSelection {
+    executable_path: PathBuf,
+    flavor: CompilerDriverFlavor,
+}
+
+impl CompilerDriverSelection {
+    /// Records an explicit executable and the dialect it accepts.
+    ///
+    /// Construction performs no environment lookup or tool-availability check.
+    pub fn new(executable_path: impl Into<PathBuf>, flavor: CompilerDriverFlavor) -> Self {
+        Self {
+            executable_path: executable_path.into(),
+            flavor,
+        }
+    }
+
+    /// Returns the executable passed directly to process creation.
+    pub fn executable_path(&self) -> &Path {
+        &self.executable_path
+    }
+
+    /// Returns the dialect used to flatten every typed native input.
+    pub const fn flavor(&self) -> CompilerDriverFlavor {
+        self.flavor
     }
 }
 
@@ -231,45 +252,30 @@ impl NativeLinkInput {
 /// intent without reconstructing the command line.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LinkExecutableRequest {
-    linker_path: PathBuf,
-    compiler_driver_flavor: CompilerDriverFlavor,
+    compiler_driver_selection: CompilerDriverSelection,
     output_path: PathBuf,
     native_inputs: Vec<NativeLinkInput>,
     flattened_input_arguments: Vec<OsString>,
 }
 
 impl LinkExecutableRequest {
-    /// Creates a GNU-compatible link request that writes to `output_path`.
-    pub fn new(output_path: impl Into<PathBuf>) -> Self {
+    /// Creates a request for one already-selected compiler driver and output.
+    pub fn new(
+        compiler_driver_selection: CompilerDriverSelection,
+        output_path: impl Into<PathBuf>,
+    ) -> Self {
         Self {
-            linker_path: default_linker_path(),
-            compiler_driver_flavor: CompilerDriverFlavor::default(),
+            compiler_driver_selection,
             output_path: output_path.into(),
             native_inputs: Vec::new(),
             flattened_input_arguments: Vec::new(),
         }
     }
 
-    /// Uses an explicit compiler-driver executable without inferring its flavor.
-    pub fn with_linker_path(mut self, linker_path: impl Into<PathBuf>) -> Self {
-        self.linker_path = linker_path.into();
-        self
-    }
-
-    /// Selects the compiler-driver dialect and re-flattens existing inputs.
-    pub fn with_compiler_driver_flavor(
-        mut self,
-        compiler_driver_flavor: CompilerDriverFlavor,
-    ) -> Self {
-        self.compiler_driver_flavor = compiler_driver_flavor;
-        self.rebuild_flattened_inputs();
-        self
-    }
-
     /// Appends one typed input without disturbing cross-kind sequence order.
     pub fn with_native_input(mut self, input: NativeLinkInput) -> Self {
         flatten_native_input(
-            self.compiler_driver_flavor,
+            self.compiler_driver_selection.flavor(),
             &input,
             &mut self.flattened_input_arguments,
         );
@@ -277,14 +283,9 @@ impl LinkExecutableRequest {
         self
     }
 
-    /// Returns the compiler-driver executable path.
-    pub fn linker_path(&self) -> &Path {
-        &self.linker_path
-    }
-
-    /// Returns the explicit argument dialect independently of driver path.
-    pub fn compiler_driver_flavor(&self) -> CompilerDriverFlavor {
-        self.compiler_driver_flavor
+    /// Returns the complete immutable compiler-driver selection.
+    pub const fn compiler_driver_selection(&self) -> &CompilerDriverSelection {
+        &self.compiler_driver_selection
     }
 
     /// Returns the requested executable output path.
@@ -303,17 +304,6 @@ impl LinkExecutableRequest {
     /// appended after this slice by [`link_executable`].
     pub fn flattened_input_arguments(&self) -> &[OsString] {
         &self.flattened_input_arguments
-    }
-
-    fn rebuild_flattened_inputs(&mut self) {
-        self.flattened_input_arguments.clear();
-        for input in &self.native_inputs {
-            flatten_native_input(
-                self.compiler_driver_flavor,
-                input,
-                &mut self.flattened_input_arguments,
-            );
-        }
     }
 }
 
@@ -548,9 +538,9 @@ pub enum LinkErrorKind {
 ///
 /// Keeping the request separate from [`LinkErrorKind`] prevents individual
 /// failure variants from retaining only the fields convenient to their local
-/// implementation. Every client can inspect the same linker path, driver
-/// flavor, output path, typed inputs, and flattened arguments regardless of
-/// whether validation, spawn, or the compiler-driver process failed.
+/// implementation. Every client can inspect the same compiler-driver selection,
+/// output path, typed inputs, and flattened arguments regardless of whether
+/// validation, spawn, or the compiler-driver process failed.
 #[derive(Debug)]
 pub struct LinkError {
     request: Box<LinkExecutableRequest>,
@@ -625,7 +615,7 @@ pub fn link_executable(request: &LinkExecutableRequest) -> Result<(), LinkError>
         LinkError::new(request, LinkErrorKind::NativeInputUnavailable { failure })
     })?;
 
-    let mut command = Command::new(request.linker_path());
+    let mut command = Command::new(request.compiler_driver_selection().executable_path());
     command.args(request.flattened_input_arguments());
     command.arg(OsStr::new("-o")).arg(request.output_path());
 
@@ -690,24 +680,25 @@ fn preflight_native_inputs(
 
 impl fmt::Display for LinkError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let compiler_driver_path = self.request.compiler_driver_selection().executable_path();
         match self.kind.as_ref() {
             LinkErrorKind::NoObjectFiles => write!(
                 formatter,
                 "linker `{}` cannot produce {} without object files",
-                self.request.linker_path().display(),
+                compiler_driver_path.display(),
                 self.request.output_path().display()
             ),
             LinkErrorKind::NativeInputUnavailable { failure } => failure.fmt(formatter),
             LinkErrorKind::InvokeFailed { source } => write!(
                 formatter,
                 "failed to invoke linker `{}`: {source}",
-                self.request.linker_path().display()
+                compiler_driver_path.display()
             ),
             LinkErrorKind::LinkerFailed { failure } => {
                 write!(
                     formatter,
                     "linker `{}` failed with {}",
-                    self.request.linker_path().display(),
+                    compiler_driver_path.display(),
                     failure.status()
                 )
             }
@@ -772,20 +763,32 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
+    /// Builds an explicit GNU-compatible request for low-level execution tests.
+    fn test_request(
+        compiler_driver_path: impl Into<PathBuf>,
+        output_path: impl Into<PathBuf>,
+    ) -> LinkExecutableRequest {
+        LinkExecutableRequest::new(
+            CompilerDriverSelection::new(compiler_driver_path, CompilerDriverFlavor::GNUCompatible),
+            output_path,
+        )
+    }
+
     #[test]
     fn request_retains_typed_inputs_flavor_and_exact_flattened_order() {
-        let request = LinkExecutableRequest::new("hello")
-            .with_linker_path("custom-cc")
-            .with_compiler_driver_flavor(CompilerDriverFlavor::GNUCompatible)
+        let request = test_request("custom-cc", "hello")
             .with_native_input(NativeLinkInput::object_file("-main.o", "/build"))
             .with_native_input(NativeLinkInput::static_library_file("support.a", "/vendor"))
             .with_native_input(NativeLinkInput::dynamic_library_name("runtime"))
             .with_native_input(NativeLinkInput::library_search_path("-libs", "/sdk"));
 
         assert_eq!(request.output_path(), Path::new("hello"));
-        assert_eq!(request.linker_path(), Path::new("custom-cc"));
         assert_eq!(
-            request.compiler_driver_flavor(),
+            request.compiler_driver_selection().executable_path(),
+            Path::new("custom-cc")
+        );
+        assert_eq!(
+            request.compiler_driver_selection().flavor(),
             CompilerDriverFlavor::GNUCompatible
         );
         assert_eq!(
@@ -878,17 +881,8 @@ mod tests {
     }
 
     #[test]
-    fn default_linker_uses_environment_override_when_present() {
-        assert_eq!(
-            linker_path_from_environment(Some(OsString::from("custom-cc"))),
-            PathBuf::from("custom-cc")
-        );
-        assert_eq!(linker_path_from_environment(None), PathBuf::from("cc"));
-    }
-
-    #[test]
     fn rejects_requests_without_object_files() {
-        let request = LinkExecutableRequest::new("hello")
+        let request = test_request("unused-cc", "hello")
             .with_native_input(NativeLinkInput::static_library_file("support.a", "."));
         let expected_request = request.clone();
         let error = link_executable(&request)
@@ -906,8 +900,7 @@ mod tests {
         let sandbox = tempfile::tempdir().expect("missing-driver sandbox");
         let linker_path = sandbox.path().join("missing-linker");
         fs::write(sandbox.path().join("main.o"), []).expect("write valid preflight input");
-        let request = LinkExecutableRequest::new("hello")
-            .with_linker_path(&linker_path)
+        let request = test_request(&linker_path, "hello")
             .with_native_input(NativeLinkInput::object_file("main.o", sandbox.path()));
         let expected_request = request.clone();
 
@@ -933,12 +926,9 @@ mod tests {
         let driver_path = sandbox.path().join("fake-cc");
         let marker_path = driver_invocation_marker(&driver_path);
         write_executable_driver(&driver_path, "#!/bin/sh\nset -eu\n: > \"${0}.invoked\"\n");
-        let request = LinkExecutableRequest::new(sandbox.path().join("program"))
-            .with_linker_path(&driver_path)
-            .with_native_input(NativeLinkInput::object_file(
-                "missing/../main.o",
-                sandbox.path(),
-            ));
+        let request = test_request(&driver_path, sandbox.path().join("program")).with_native_input(
+            NativeLinkInput::object_file("missing/../main.o", sandbox.path()),
+        );
         let expected_request = request.clone();
 
         let error = link_executable(&request).expect_err("missing object should fail preflight");
@@ -974,20 +964,22 @@ mod tests {
     fn preflight_skips_dynamic_names_and_reports_the_first_missing_path_in_order() {
         let sandbox = tempfile::tempdir().expect("ordered preflight sandbox");
         fs::write(sandbox.path().join("main.o"), []).expect("write object input");
-        let request = LinkExecutableRequest::new(sandbox.path().join("program"))
-            .with_linker_path(sandbox.path().join("unused-driver"))
-            .with_native_input(NativeLinkInput::object_file("main.o", sandbox.path()))
-            .with_native_input(NativeLinkInput::dynamic_library_name(
-                "not-a-filesystem-path",
-            ))
-            .with_native_input(NativeLinkInput::static_library_file(
-                "first-missing.a",
-                sandbox.path(),
-            ))
-            .with_native_input(NativeLinkInput::library_search_path(
-                "second-missing",
-                sandbox.path(),
-            ));
+        let request = test_request(
+            sandbox.path().join("unused-driver"),
+            sandbox.path().join("program"),
+        )
+        .with_native_input(NativeLinkInput::object_file("main.o", sandbox.path()))
+        .with_native_input(NativeLinkInput::dynamic_library_name(
+            "not-a-filesystem-path",
+        ))
+        .with_native_input(NativeLinkInput::static_library_file(
+            "first-missing.a",
+            sandbox.path(),
+        ))
+        .with_native_input(NativeLinkInput::library_search_path(
+            "second-missing",
+            sandbox.path(),
+        ));
 
         let error = link_executable(&request).expect_err("the first missing path should win");
         let failure = error
@@ -1006,7 +998,7 @@ mod tests {
         fs::create_dir(sandbox.path().join("archive.a")).expect("create archive-shaped directory");
         fs::write(sandbox.path().join("not-a-directory"), []).expect("write search-shaped file");
 
-        let archive_request = LinkExecutableRequest::new(sandbox.path().join("program"))
+        let archive_request = test_request("unused-cc", sandbox.path().join("program"))
             .with_native_input(NativeLinkInput::object_file("main.o", sandbox.path()))
             .with_native_input(NativeLinkInput::static_library_file(
                 "archive.a",
@@ -1027,7 +1019,7 @@ mod tests {
             Some(NativeInputPathKind::Directory)
         );
 
-        let search_request = LinkExecutableRequest::new(sandbox.path().join("program"))
+        let search_request = test_request("unused-cc", sandbox.path().join("program"))
             .with_native_input(NativeLinkInput::object_file("main.o", sandbox.path()))
             .with_native_input(NativeLinkInput::library_search_path(
                 "not-a-directory",
@@ -1060,8 +1052,7 @@ mod tests {
         let driver_path = sandbox.path().join("fake-cc");
         fs::write(sandbox.path().join("main.o"), []).expect("write object input");
         write_executable_driver(&driver_path, "#!/bin/sh\nexit 0\n");
-        let request = LinkExecutableRequest::new(sandbox.path().join("program"))
-            .with_linker_path(driver_path)
+        let request = test_request(driver_path, sandbox.path().join("program"))
             .with_native_input(NativeLinkInput::object_file("main.o", sandbox.path()))
             .with_native_input(NativeLinkInput::dynamic_library_name(
                 "name/that/is/not/a/path",
@@ -1082,8 +1073,7 @@ mod tests {
             &driver_path,
             "#!/bin/sh\nset -eu\nrm \"$1\"\nprintf 'driver stdout\\n'\nprintf 'driver stderr\\n' >&2\nexit 23\n",
         );
-        let request = LinkExecutableRequest::new(sandbox.path().join("program"))
-            .with_linker_path(driver_path)
+        let request = test_request(driver_path, sandbox.path().join("program"))
             .with_native_input(NativeLinkInput::object_file("main.o", sandbox.path()));
         let expected_request = request.clone();
 

@@ -8,19 +8,28 @@
 //! turn a language-only compilation into a hosted one.
 //!
 //! Resolution first checks that the profile admits the independently selected
-//! target, then records each dependency axis separately. Kernel bootstrap,
-//! ordinary prelude loading, module availability, automatic imports, runtime
-//! contracts, provider selections, executable linking, and profile native
-//! inputs do not imply one another. The initial profiles intentionally leave
-//! the module, automatic-import, runtime-contract, runtime-provider, and native-
-//! input inventories empty. The typed axes remain able to express those
-//! dependencies when an environment actually contributes them.
+//! target, then records each dependency axis separately. For the hosted test
+//! profile it also resolves the compiler-driver executable exactly once,
+//! preserving an explicit argument dialect beside the provider identity.
+//! Kernel bootstrap, ordinary prelude loading, module availability, automatic
+//! imports, runtime contracts, provider selections, executable linking, and
+//! profile native inputs do not imply one another. The initial profiles
+//! intentionally leave the module, automatic-import, runtime-contract,
+//! runtime-provider, and native-input inventories empty. The typed axes remain
+//! able to express those dependencies when an environment actually contributes
+//! them.
 
+use std::env;
 use std::error::Error;
+use std::ffi::OsString;
 use std::fmt;
+use std::path::PathBuf;
 
-use lace_link::NativeLinkInput;
+use lace_link::{CompilerDriverFlavor, CompilerDriverSelection, NativeLinkInput};
 use lace_target::Target;
+
+/// Process-environment override understood by the hosted test profile.
+const HOSTED_LINKER_OVERRIDE: &str = "LACE_LINKER";
 
 /// Explicit build-environment contract selected for one compilation.
 ///
@@ -83,12 +92,28 @@ impl EnvironmentProfile {
             });
         }
 
-        let executable_link_provider = match self {
+        Ok(self.resolve_compatible_target(target, || env::var_os(HOSTED_LINKER_OVERRIDE)))
+    }
+
+    /// Resolves the independent dependency axes after target compatibility.
+    ///
+    /// The one-shot reader makes process-state ownership testable without
+    /// mutating global environment. Only the hosted profile invokes it; the
+    /// minimal profile constructs no tool selection at all.
+    fn resolve_compatible_target(
+        self,
+        target: Target,
+        read_hosted_linker_override: impl FnOnce() -> Option<OsString>,
+    ) -> ResolvedEnvironment {
+        let executable_link_provider_selection = match self {
             Self::MinimalHostTest => None,
-            Self::HostedNativeTest => Some(ExecutableLinkProvider::HostedCompilerDriver),
+            Self::HostedNativeTest => Some(ExecutableLinkProviderSelection::new(
+                ExecutableLinkProvider::HostedCompilerDriver,
+                hosted_compiler_driver_selection(read_hosted_linker_override()),
+            )),
         };
 
-        Ok(ResolvedEnvironment {
+        ResolvedEnvironment {
             profile: self,
             target,
             kernel_component: KernelEnvironmentComponent::LaceKernel,
@@ -97,11 +122,27 @@ impl EnvironmentProfile {
             automatically_imported_modules: Vec::new(),
             required_runtime_contracts: Vec::new(),
             runtime_provider_selections: Vec::new(),
-            executable_link_provider,
+            executable_link_provider_selection,
             profile_prefix_native_inputs: Vec::new(),
             profile_suffix_native_inputs: Vec::new(),
-        })
+        }
     }
+}
+
+/// Chooses the hosted compiler driver without inspecting or validating the
+/// filesystem.
+///
+/// An explicitly present override is preserved exactly, including an empty or
+/// non-Unicode operating-system string. Absence alone selects `cc`. Tool
+/// availability remains a link-execution concern so native-input preflight can
+/// still report the earliest portable request failure before process spawn.
+fn hosted_compiler_driver_selection(
+    hosted_linker_override: Option<OsString>,
+) -> CompilerDriverSelection {
+    let executable_path = hosted_linker_override
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("cc"));
+    CompilerDriverSelection::new(executable_path, CompilerDriverFlavor::GNUCompatible)
 }
 
 /// Compiler-distributed kernel component selected during environment resolution.
@@ -159,6 +200,49 @@ pub enum ExecutableLinkProvider {
     HostedCompilerDriver,
 }
 
+impl ExecutableLinkProvider {
+    /// Returns the stable kebab-case provider name used by diagnostics.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::HostedCompilerDriver => "hosted-compiler-driver",
+        }
+    }
+}
+
+/// Resolved provider identity together with its concrete compiler driver.
+///
+/// The identity explains which environment contract authorized linking; the
+/// compiler-driver selection records the executable and argument dialect that
+/// implement that contract for this build. Grouping them prevents the driver
+/// from retaining a provider while silently reconstructing a different tool.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExecutableLinkProviderSelection {
+    provider: ExecutableLinkProvider,
+    compiler_driver_selection: CompilerDriverSelection,
+}
+
+impl ExecutableLinkProviderSelection {
+    fn new(
+        provider: ExecutableLinkProvider,
+        compiler_driver_selection: CompilerDriverSelection,
+    ) -> Self {
+        Self {
+            provider,
+            compiler_driver_selection,
+        }
+    }
+
+    /// Returns the environment provider that authorized executable linking.
+    pub const fn provider(&self) -> ExecutableLinkProvider {
+        self.provider
+    }
+
+    /// Returns the exact compiler driver selected for low-level execution.
+    pub const fn compiler_driver_selection(&self) -> &CompilerDriverSelection {
+        &self.compiler_driver_selection
+    }
+}
+
 /// Fully resolved environment dependencies for one target-compatible build.
 ///
 /// Every accessor corresponds to one independent environment axis. Empty
@@ -175,7 +259,7 @@ pub struct ResolvedEnvironment {
     automatically_imported_modules: Vec<EnvironmentModule>,
     required_runtime_contracts: Vec<RuntimeContract>,
     runtime_provider_selections: Vec<RuntimeProviderSelection>,
-    executable_link_provider: Option<ExecutableLinkProvider>,
+    executable_link_provider_selection: Option<ExecutableLinkProviderSelection>,
     profile_prefix_native_inputs: Vec<NativeLinkInput>,
     profile_suffix_native_inputs: Vec<NativeLinkInput>,
 }
@@ -231,10 +315,11 @@ impl ResolvedEnvironment {
         &self.runtime_provider_selections
     }
 
-    /// Returns the provider selected for executable linking, if any.
-    ///
-    pub const fn executable_link_provider(&self) -> Option<ExecutableLinkProvider> {
-        self.executable_link_provider
+    /// Returns the resolved executable provider and tool, if this profile has one.
+    pub const fn executable_link_provider_selection(
+        &self,
+    ) -> Option<&ExecutableLinkProviderSelection> {
+        self.executable_link_provider_selection.as_ref()
     }
 
     /// Returns profile-owned native inputs placed before artifact inputs.
@@ -313,3 +398,67 @@ impl fmt::Display for EnvironmentProfileTargetError {
 }
 
 impl Error for EnvironmentProfileTargetError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosted_tool_selection_distinguishes_an_absent_override_from_empty_text() {
+        let fallback = hosted_compiler_driver_selection(None);
+        let empty = hosted_compiler_driver_selection(Some(OsString::new()));
+
+        assert_eq!(fallback.executable_path(), PathBuf::from("cc"));
+        assert_eq!(empty.executable_path(), PathBuf::new());
+        assert_eq!(fallback.flavor(), CompilerDriverFlavor::GNUCompatible);
+        assert_eq!(empty.flavor(), CompilerDriverFlavor::GNUCompatible);
+    }
+
+    #[test]
+    fn minimal_resolution_does_not_read_a_hosted_tool_override() {
+        let resolved = EnvironmentProfile::MinimalHostTest
+            .resolve_compatible_target(Target::Host, || {
+                panic!("the minimal profile must not inspect a hosted tool override")
+            });
+
+        assert!(resolved.executable_link_provider_selection().is_none());
+    }
+
+    #[test]
+    fn hosted_resolution_retains_the_exact_override_in_its_provider_selection() {
+        let resolved = EnvironmentProfile::HostedNativeTest
+            .resolve_compatible_target(Target::Host, || Some(OsString::from("custom-host-cc")));
+        let executable_provider = resolved
+            .executable_link_provider_selection()
+            .expect("the hosted profile should select an executable provider");
+
+        assert_eq!(
+            executable_provider.provider(),
+            ExecutableLinkProvider::HostedCompilerDriver
+        );
+        assert_eq!(
+            executable_provider
+                .compiler_driver_selection()
+                .executable_path(),
+            PathBuf::from("custom-host-cc")
+        );
+        assert_eq!(
+            executable_provider.compiler_driver_selection().flavor(),
+            CompilerDriverFlavor::GNUCompatible
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hosted_tool_selection_preserves_non_utf8_executable_bytes() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let written = OsString::from_vec(vec![b'c', b'c', 0xff]);
+        let resolved = hosted_compiler_driver_selection(Some(written));
+
+        assert_eq!(
+            resolved.executable_path().as_os_str().as_bytes(),
+            &[b'c', b'c', 0xff]
+        );
+    }
+}

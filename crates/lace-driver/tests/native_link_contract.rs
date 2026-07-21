@@ -109,6 +109,14 @@ fn unavailable_artifact_input_retains_target_layers_request_and_cleanup_safe_evi
         .executable_link_failure()
         .expect("link failures should publish driver context");
     assert_eq!(link.target_name(), "host");
+    assert_eq!(
+        link.environment_profile(),
+        EnvironmentProfile::HostedNativeTest
+    );
+    assert_eq!(
+        link.executable_link_provider(),
+        lace_driver::ExecutableLinkProvider::HostedCompilerDriver
+    );
     assert_eq!(link.link_request().output_path(), output_path);
     assert!(link.profile_prefix_native_inputs().is_empty());
     assert_eq!(link.artifact_native_inputs().len(), 2);
