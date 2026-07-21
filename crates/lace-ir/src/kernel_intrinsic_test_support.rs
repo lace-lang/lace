@@ -1,4 +1,4 @@
-//! Shared white-box fixtures for runtime-kernel calls.
+//! Shared white-box fixtures for compiler-kernel callable references.
 //!
 //! Surface source cannot name a kernel intrinsic, while ordinary embedded
 //! prelude functions add unrelated structure to representation mutations.

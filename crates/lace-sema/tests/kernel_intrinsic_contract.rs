@@ -116,10 +116,37 @@ fn checked_intrinsic_signatures_are_source_backed_under_each_program_owner() {
 }
 
 #[test]
-fn kernel_declarations_derive_the_same_contract_and_remain_prelude_only() {
+fn checked_kernel_registries_publish_one_distinct_declaration_per_role() {
     let checked = check("func user() -> Unit {}\n");
     let declarations = checked.declarations();
     let mut registered_declarations = Vec::new();
+
+    for role in KernelPrimitiveTypeRole::ALL {
+        let registered = checked
+            .kernel()
+            .primitive_type_declarations()
+            .declaration(*role);
+        assert!(
+            !registered_declarations.contains(&registered),
+            "each primitive role must publish one distinct declaration"
+        );
+        registered_declarations.push(registered);
+        let content = declarations
+            .content(registered.content())
+            .expect("the primitive registry should retain declaration content");
+        let DeclContentKind::BuiltinType(primitive) = content.kind() else {
+            panic!("a primitive registry entry must select built-in type content");
+        };
+        assert_eq!(primitive.role(), *role);
+        assert!(matches!(
+            declarations
+                .binding(content.binding())
+                .expect("the primitive content should retain its binding")
+                .origin(),
+            DeclOrigin::Kernel(_)
+        ));
+    }
+
     for intrinsic in KernelIntrinsic::ALL {
         let registered = checked
             .kernel()
@@ -160,7 +187,11 @@ fn kernel_declarations_derive_the_same_contract_and_remain_prelude_only() {
             "ordinary user source must not look up `{intrinsic:?}`",
         );
     }
-    assert_eq!(registered_declarations.len(), KernelIntrinsic::ALL.len());
+    assert_eq!(
+        registered_declarations.len(),
+        KernelPrimitiveTypeRole::ALL.len() + KernelIntrinsic::ALL.len(),
+        "the published kernel inventory should contain exactly ten authenticated roles",
+    );
 }
 
 #[test]

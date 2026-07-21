@@ -2964,7 +2964,7 @@ mod tests {
     use super::*;
     use lace_lex::{LexError, LexemeKind, TokenKind};
     use lace_literate::TokenRange;
-    use lace_sema::HIRStatement;
+    use lace_sema::{HIRStatement, KernelIntrinsic, KernelPrimitiveTypeRole};
     use lace_source::SourceFile;
     use lace_syntax::{DeclarationSyntax, StatementSyntax};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -3367,8 +3367,11 @@ mod tests {
         let mut malformed_kernel = EMBEDDED_KERNEL_SOURCE.to_owned();
         malformed_kernel.replace_range(result_start..result_start + "Bool".len(), "Int32");
 
-        let (failure, compiler_sources) =
-            compile_hir_with_compiler_sources(malformed_kernel, EMBEDDED_PRELUDE_SOURCE.to_owned());
+        let (failure, compiler_sources) = compile_hir_with_compiler_sources(
+            malformed_kernel,
+            EMBEDDED_PRELUDE_SOURCE.to_owned(),
+            "func main() -> Int32 { return 0 }\n",
+        );
 
         assert_compiler_semantic_failure(
             &failure,
@@ -3383,14 +3386,123 @@ mod tests {
             "kernel(checked_add_int32) func __lace_checked_add_int32(left: Int32, right: Int32) -> Int32;\n";
         let prelude = format!("{EMBEDDED_PRELUDE_SOURCE}\n{copied_claim}");
 
-        let (failure, compiler_sources) =
-            compile_hir_with_compiler_sources(EMBEDDED_KERNEL_SOURCE.to_owned(), prelude);
+        let (failure, compiler_sources) = compile_hir_with_compiler_sources(
+            EMBEDDED_KERNEL_SOURCE.to_owned(),
+            prelude,
+            "func main() -> Int32 { return 0 }\n",
+        );
 
         assert_compiler_semantic_failure(
             &failure,
             compiler_sources.prelude,
             EMBEDDED_PRELUDE_SOURCE_NAME,
         );
+    }
+
+    #[test]
+    fn malformed_compiler_components_keep_exact_lex_and_parse_ownership() {
+        for (kernel, prelude, expected_domain, expected_source) in [
+            (
+                "\"".to_owned(),
+                EMBEDDED_PRELUDE_SOURCE.to_owned(),
+                CompileFailureDomain::Lexing,
+                EMBEDDED_KERNEL_SOURCE_NAME,
+            ),
+            (
+                EMBEDDED_KERNEL_SOURCE.to_owned(),
+                "return 0\n".to_owned(),
+                CompileFailureDomain::Parsing,
+                EMBEDDED_PRELUDE_SOURCE_NAME,
+            ),
+        ] {
+            let (failure, compiler_sources) = compile_hir_with_compiler_sources(
+                kernel,
+                prelude,
+                "func main() -> Int32 { return 0 }\n",
+            );
+            let expected_source_id = if expected_source == EMBEDDED_KERNEL_SOURCE_NAME {
+                compiler_sources.kernel
+            } else {
+                compiler_sources.prelude
+            };
+
+            assert_eq!(failure.class(), CompileFailureClass::Internal);
+            assert_eq!(failure.domain(), expected_domain);
+            let [diagnostic] = failure.diagnostics() else {
+                panic!("one malformed compiler component should diagnose once");
+            };
+            assert_eq!(diagnostic.primary().span().source_id(), expected_source_id);
+            assert_eq!(
+                failure
+                    .source_manager()
+                    .source(expected_source_id)
+                    .expect("the failure should retain the exact compiler source")
+                    .name(),
+                expected_source,
+            );
+        }
+    }
+
+    #[test]
+    fn empty_kernel_components_reach_complete_semantic_role_validation() {
+        let expected_messages = KernelPrimitiveTypeRole::ALL
+            .iter()
+            .map(|role| format!("missing compiler-kernel role `{}`", role.role_name()))
+            .chain(KernelIntrinsic::ALL.iter().map(|intrinsic| {
+                format!("missing compiler-kernel role `{}`", intrinsic.role_name())
+            }))
+            .collect::<Vec<_>>();
+
+        for kernel in ["", "// component intentionally has no declarations\n"] {
+            let (failure, compiler_sources) = compile_hir_with_compiler_sources(
+                kernel.to_owned(),
+                EMBEDDED_PRELUDE_SOURCE.to_owned(),
+                "func main() -> Int32 { return 0 }\n",
+            );
+
+            assert_eq!(failure.class(), CompileFailureClass::Internal);
+            assert_eq!(failure.domain(), CompileFailureDomain::SemanticAnalysis);
+            assert_eq!(
+                failure
+                    .diagnostics()
+                    .iter()
+                    .map(|diagnostic| diagnostic.message())
+                    .collect::<Vec<_>>(),
+                expected_messages
+            );
+            assert!(failure.diagnostics().iter().all(|diagnostic| {
+                diagnostic.primary().span().source_id() == compiler_sources.kernel
+            }));
+        }
+    }
+
+    #[test]
+    fn a_user_primary_with_prelude_context_remains_a_source_failure() {
+        let (failure, compiler_sources) = compile_hir_with_compiler_sources(
+            EMBEDDED_KERNEL_SOURCE.to_owned(),
+            EMBEDDED_PRELUDE_SOURCE.to_owned(),
+            "infix operator + : AdditionPrecedence\n",
+        );
+
+        assert_eq!(failure.class(), CompileFailureClass::Source);
+        assert_eq!(failure.domain(), CompileFailureDomain::SemanticAnalysis);
+        let diagnostic = failure
+            .diagnostics()
+            .iter()
+            .find(|diagnostic| diagnostic.message() == "duplicate infix operator metadata `+`")
+            .unwrap_or_else(|| {
+                panic!(
+                    "the user redeclaration should retain its duplicate-provider diagnostic: {:?}",
+                    failure.diagnostics()
+                )
+            });
+        assert!(!compiler_sources
+            .all()
+            .contains(&diagnostic.primary().span().source_id()));
+        assert!(diagnostic
+            .secondary_labels()
+            .iter()
+            .any(|label| label.span().source_id() == compiler_sources.prelude));
     }
 
     #[test]
@@ -3420,11 +3532,11 @@ mod tests {
         let second_role = second_prelude.roles().implicit_conversion().constructor();
         let first_int32 = compiled.checked_programs()[0]
             .kernel()
-            .primitive_types()
+            .primitive_type_declarations()
             .declaration(lace_sema::KernelPrimitiveTypeRole::Int32);
         let second_int32 = compiled.checked_programs()[1]
             .kernel()
-            .primitive_types()
+            .primitive_type_declarations()
             .declaration(lace_sema::KernelPrimitiveTypeRole::Int32);
 
         assert_ne!(first_role, second_role);
@@ -4273,24 +4385,6 @@ mod tests {
     }
 
     #[test]
-    fn compiler_owned_lexer_failure_is_internal() {
-        let mut source_manager = SourceManager::new();
-        let source_id = source_manager.add_source(EMBEDDED_KERNEL_SOURCE_NAME, "\"");
-        let span = source_manager
-            .span(source_id, BytePosition::new(0), BytePosition::new(1))
-            .unwrap();
-        let error = CompileError::LexSource {
-            source_name: EMBEDDED_KERNEL_SOURCE_NAME.to_owned(),
-            source: LexError::UnterminatedStringLiteral { span },
-        };
-        let failure = CompileFailure::new(source_manager, vec![source_id], error);
-
-        assert_eq!(failure.class(), CompileFailureClass::Internal);
-        assert_eq!(failure.domain(), CompileFailureDomain::Lexing);
-        assert_eq!(failure.diagnostics().len(), 1);
-    }
-
-    #[test]
     fn a_compiler_display_name_does_not_classify_an_ordinary_source_as_internal() {
         let mut source_manager = SourceManager::new();
         let trusted_kernel =
@@ -4319,34 +4413,6 @@ mod tests {
                 .name(),
             EMBEDDED_KERNEL_SOURCE_NAME
         );
-    }
-
-    #[test]
-    fn compiler_owned_parse_failure_is_internal() {
-        let mut source_manager = SourceManager::new();
-        let source_id = source_manager.add_source(EMBEDDED_KERNEL_SOURCE_NAME, "return 0\n");
-        let source = source_manager.source(source_id).unwrap();
-        let span = source
-            .span(BytePosition::new(0), source.text().end_position())
-            .unwrap();
-        let lexed_code_block = lace_lex::lex_code_block(source, span).unwrap();
-        let chunks = lace_literate::chunk_code_block(&lexed_code_block);
-        let parse_error = lace_syntax::parse_module_chunk(
-            &lexed_code_block,
-            chunks
-                .module_chunk()
-                .expect("source should be a module chunk"),
-        )
-        .unwrap_err();
-        let error = CompileError::ParseSource {
-            source_name: EMBEDDED_KERNEL_SOURCE_NAME.to_owned(),
-            source: parse_error,
-        };
-        let failure = CompileFailure::new(source_manager, vec![source_id], error);
-
-        assert_eq!(failure.class(), CompileFailureClass::Internal);
-        assert_eq!(failure.domain(), CompileFailureDomain::Parsing);
-        assert_eq!(failure.diagnostics().len(), 1);
     }
 
     #[test]
@@ -5627,9 +5693,10 @@ mod tests {
     fn compile_hir_with_compiler_sources(
         kernel_source: String,
         prelude_source: String,
+        user_source: &str,
     ) -> (CompileFailure, CompilerSourceIDs) {
         let path = temporary_path("lace");
-        fs::write(&path, "func main() -> Int32 { return 0 }\n").unwrap();
+        fs::write(&path, user_source).unwrap();
 
         let mut source_manager = SourceManager::new();
         let compiler_sources = CompilerSourceIDs {
@@ -5646,7 +5713,7 @@ mod tests {
         fs::remove_file(path).unwrap();
 
         let error = compile_attempt
-            .expect_err("the substituted compiler component should fail semantic checking");
+            .expect_err("the substituted compiler environment should fail compilation");
 
         (
             CompileFailure::new(source_manager, compiler_sources.all().to_vec(), error),

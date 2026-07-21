@@ -31,14 +31,14 @@ use lace_source::Span;
 use lace_syntax::{
     AliasDeclarationSyntax, ExpressionSyntax, FunctionDeclarationSyntax, FunctionRequirementSyntax,
     ImplementationDeclarationSyntax, InterfaceDeclarationSyntax, InterfaceRequirementSyntax,
-    KernelDeclarationSyntax, KernelFunctionDeclarationSyntax, KernelTypeDeclarationSyntax,
     StoredFieldDeclarationSyntax, StructDeclarationSyntax,
 };
 
+use crate::kernel::{CheckedKernelIntrinsicClaim, ValidatedKernelTypeClaim};
 use crate::{
     CheckedKernelIntrinsicSignature, CheckedTypeTerm, CompileTimeNormalForm, ConformanceEvidence,
     DeclBindingID, DeclContentID, KernelIntrinsic, KernelPrimitiveTypeRole, ScopeID,
-    SemanticProgramID, StructID, SubstitutionEnvironmentID, SyntaxID,
+    SemanticProgramID, StructID, SubstitutionEnvironmentID, SyntaxID, TypeStore,
 };
 
 /// Direct source location for an indexed syntax occurrence.
@@ -373,7 +373,7 @@ pub enum DeclContentKind {
     Implementation(ImplementationDeclContent),
     /// A type supplied by the compiler's semantic kernel.
     BuiltinType(BuiltinTypeDeclContent),
-    /// A runtime operation supplied by the compiler's semantic kernel.
+    /// An irreducible callable supplied by the compiler's semantic kernel.
     KernelIntrinsic(KernelIntrinsicDeclContent),
 }
 
@@ -978,7 +978,7 @@ pub struct KernelIntrinsicDeclContent {
 }
 
 impl KernelIntrinsicDeclContent {
-    /// Returns the irreducible runtime operation denoted by this declaration.
+    /// Returns the irreducible compiler-kernel callable identity.
     pub fn intrinsic(&self) -> KernelIntrinsic {
         self.intrinsic
     }
@@ -1007,6 +1007,11 @@ impl DeclRef {
         }
     }
 
+    /// Returns whether both constituent identities share one semantic owner.
+    pub(crate) fn belongs_to_program(self, program: SemanticProgramID) -> bool {
+        self.content.belongs_to(program) && self.substitutions.belongs_to(program)
+    }
+
     /// Returns the selected declaration-content layer.
     pub fn content(self) -> DeclContentID {
         self.content
@@ -1015,6 +1020,96 @@ impl DeclRef {
     /// Returns the environment supplying enclosing generic arguments.
     pub fn substitutions(self) -> SubstitutionEnvironmentID {
         self.substitutions
+    }
+}
+
+/// One indexed primitive declaration authenticated for a role and program.
+///
+/// Only [`DeclarationIndex::bind_kernel_primitive_type`] can construct this
+/// proof. Registry publication therefore receives the role and owner checked
+/// while the declaration's exact content was created, rather than independently
+/// supplied values or authority recovered from spelling and array position.
+#[derive(Clone, Copy)]
+pub(crate) struct BoundKernelPrimitiveDeclaration {
+    program: SemanticProgramID,
+    role: KernelPrimitiveTypeRole,
+    declaration: DeclRef,
+}
+
+impl BoundKernelPrimitiveDeclaration {
+    /// Seals the role and exact declaration produced by primitive binding.
+    fn new(
+        program: SemanticProgramID,
+        role: KernelPrimitiveTypeRole,
+        declaration: DeclRef,
+    ) -> Self {
+        assert!(
+            declaration.belongs_to_program(program),
+            "a bound kernel primitive requires a same-program declaration"
+        );
+        Self {
+            program,
+            role,
+            declaration,
+        }
+    }
+
+    /// Returns the semantic revision that owns the bound declaration.
+    pub(crate) fn program(self) -> SemanticProgramID {
+        self.program
+    }
+
+    /// Returns the primitive role authenticated before declaration binding.
+    pub(crate) fn role(self) -> KernelPrimitiveTypeRole {
+        self.role
+    }
+
+    /// Returns the exact declaration reference created for this role.
+    pub(crate) fn declaration(self) -> DeclRef {
+        self.declaration
+    }
+}
+
+/// One indexed intrinsic declaration authenticated for an identity and program.
+///
+/// Only [`DeclarationIndex::bind_kernel_intrinsic`] can construct this
+/// post-binding counterpart to [`CheckedKernelIntrinsicClaim`]. Its closed
+/// construction path ties the resulting reference to the identity and checked
+/// evidence consumed while creating its declaration content.
+#[derive(Clone, Copy)]
+pub(crate) struct BoundKernelIntrinsicDeclaration {
+    program: SemanticProgramID,
+    intrinsic: KernelIntrinsic,
+    declaration: DeclRef,
+}
+
+impl BoundKernelIntrinsicDeclaration {
+    /// Seals the identity and exact declaration produced by intrinsic binding.
+    fn new(program: SemanticProgramID, intrinsic: KernelIntrinsic, declaration: DeclRef) -> Self {
+        assert!(
+            declaration.belongs_to_program(program),
+            "a bound kernel intrinsic requires a same-program declaration"
+        );
+        Self {
+            program,
+            intrinsic,
+            declaration,
+        }
+    }
+
+    /// Returns the semantic revision that owns the bound declaration.
+    pub(crate) fn program(self) -> SemanticProgramID {
+        self.program
+    }
+
+    /// Returns the intrinsic identity authenticated before declaration binding.
+    pub(crate) fn intrinsic(self) -> KernelIntrinsic {
+        self.intrinsic
+    }
+
+    /// Returns the exact declaration reference created for this identity.
+    pub(crate) fn declaration(self) -> DeclRef {
+        self.declaration
     }
 }
 
@@ -1806,6 +1901,10 @@ impl DeclarationIndex {
     }
 
     /// Looks up one name without consulting any enclosing lexical scope.
+    ///
+    /// This is raw declaration-scope inspection, not ordinary source name
+    /// resolution: it deliberately does not apply the inherited visibility
+    /// policy that hides kernel intrinsics after crossing into user modules.
     ///
     /// Implementation requirement matching uses this operation to distinguish
     /// declarations supplied by the implementation body from declarations
@@ -3102,11 +3201,17 @@ impl DeclarationIndex {
     /// Binds one previously validated primitive claim to its canonical type.
     pub(crate) fn bind_kernel_primitive_type(
         &mut self,
-        role: KernelPrimitiveTypeRole,
-        declaration: &KernelDeclarationSyntax,
-        type_declaration: &KernelTypeDeclarationSyntax,
-        checked_type: CheckedTypeTerm,
-    ) -> DeclRef {
+        claim: ValidatedKernelTypeClaim<'_>,
+        types: &TypeStore,
+    ) -> BoundKernelPrimitiveDeclaration {
+        assert!(
+            types.belongs_to_program(self.program),
+            "kernel primitive binding requires a same-program type store"
+        );
+        let role = claim.role();
+        let declaration = claim.declaration();
+        let type_declaration = claim.type_declaration();
+        let checked_type = role.checked_type(types);
         assert_eq!(
             type_declaration.name().text(),
             role.declaration_name(),
@@ -3141,7 +3246,11 @@ impl DeclarationIndex {
             kind: DeclContentKind::BuiltinType(BuiltinTypeDeclContent { role, checked_type }),
         });
         self.insert_binding_into_scope(binding_id);
-        self.reference_to_content(content_id)
+        BoundKernelPrimitiveDeclaration::new(
+            self.program,
+            role,
+            self.reference_to_content(content_id),
+        )
     }
 
     /// Binds one validated intrinsic claim and its checked source signature.
@@ -3152,11 +3261,16 @@ impl DeclarationIndex {
     /// evidence independently of the intrinsic's static compiler contract.
     pub(crate) fn bind_kernel_intrinsic(
         &mut self,
-        intrinsic: KernelIntrinsic,
-        declaration: &KernelDeclarationSyntax,
-        function_declaration: &KernelFunctionDeclarationSyntax,
-        checked_signature: CheckedKernelIntrinsicSignature,
-    ) -> DeclRef {
+        claim: CheckedKernelIntrinsicClaim<'_>,
+    ) -> BoundKernelIntrinsicDeclaration {
+        assert!(
+            claim.belongs_to_program(self.program),
+            "kernel intrinsic binding requires same-program checked evidence"
+        );
+        let intrinsic = claim.intrinsic();
+        let declaration = claim.declaration();
+        let function_declaration = claim.function_declaration();
+        let checked_signature = claim.checked_signature().clone();
         assert_eq!(
             function_declaration.signature().name().text(),
             intrinsic.declaration_name(),
@@ -3191,7 +3305,11 @@ impl DeclarationIndex {
             }),
         });
         self.insert_binding_into_scope(binding_id);
-        self.reference_to_content(content_id)
+        BoundKernelIntrinsicDeclaration::new(
+            self.program,
+            intrinsic,
+            self.reference_to_content(content_id),
+        )
     }
 
     #[cfg(test)]
@@ -3310,8 +3428,8 @@ impl DeclarationIndex {
 mod tests {
     use super::*;
     use crate::{
-        ConcreteValue, ConformanceWitnessID, GenericConformanceRequirementRef,
-        KernelPrimitiveTypeRoles, TypeStore,
+        CheckedKernelIntrinsicParameter, ConcreteValue, ConformanceWitnessID,
+        GenericConformanceRequirementRef, TypeStore,
     };
     use lace_literate::TokenRange;
     use lace_source::{BytePosition, SourceManager};
@@ -3323,6 +3441,167 @@ mod tests {
         let declarations = DeclarationIndex::new(program);
 
         (types, declarations)
+    }
+
+    #[test]
+    #[should_panic(expected = "kernel primitive binding requires a same-program type store")]
+    fn kernel_primitive_binding_rejects_a_foreign_type_store() {
+        let (_, mut declarations) = declaration_index();
+        let foreign_types = TypeStore::new(SemanticProgramID::fresh());
+        let mut sources = SourceManager::new();
+        let kernel = lace_frontend_test_support::parse_plain_module(
+            &mut sources,
+            crate::EMBEDDED_KERNEL_SOURCE_NAME,
+            crate::EMBEDDED_KERNEL_SOURCE,
+        )
+        .expect("the standard kernel should parse for owner validation");
+        let validated = crate::kernel::ValidatedKernelSyntax::validate(
+            crate::KernelSyntaxInput::new(kernel.module()),
+        )
+        .expect("the standard kernel should pass structural validation");
+
+        declarations.bind_kernel_primitive_type(
+            validated.claim(KernelPrimitiveTypeRole::Int32),
+            &foreign_types,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "kernel intrinsic binding requires same-program checked evidence")]
+    fn kernel_intrinsic_binding_rejects_foreign_checked_evidence() {
+        let (_, mut declarations) = declaration_index();
+        let foreign_program = SemanticProgramID::fresh();
+        let foreign_types = TypeStore::new(foreign_program);
+        let mut sources = SourceManager::new();
+        let kernel = lace_frontend_test_support::parse_plain_module(
+            &mut sources,
+            crate::EMBEDDED_KERNEL_SOURCE_NAME,
+            crate::EMBEDDED_KERNEL_SOURCE,
+        )
+        .expect("the standard kernel should parse for owner validation");
+        let validated = crate::kernel::ValidatedKernelSyntax::validate(
+            crate::KernelSyntaxInput::new(kernel.module()),
+        )
+        .expect("the standard kernel should pass structural validation");
+        let intrinsic = KernelIntrinsic::WidenInt32ToInt;
+        let checked_signature = CheckedKernelIntrinsicSignature::new(
+            vec![CheckedKernelIntrinsicParameter::new(
+                None,
+                foreign_types.int32(),
+            )],
+            foreign_types.int(),
+        );
+        let checked_claim = crate::kernel::CheckedKernelIntrinsicClaim::new(
+            foreign_program,
+            validated.intrinsic_claim(intrinsic),
+            checked_signature,
+            &foreign_types,
+        );
+
+        declarations.bind_kernel_intrinsic(checked_claim);
+    }
+
+    fn synthetic_declaration(program: SemanticProgramID, index: usize) -> DeclRef {
+        DeclRef::new(
+            DeclContentID::new(program, index),
+            SubstitutionEnvironmentID::new(program, 0),
+        )
+    }
+
+    #[test]
+    fn kernel_registries_derive_slots_from_bound_roles_not_input_order() {
+        let program = SemanticProgramID::fresh();
+        let primitive_declarations: [DeclRef; KernelPrimitiveTypeRole::ALL.len()] =
+            std::array::from_fn(|index| synthetic_declaration(program, index));
+        let primitive_bindings = [
+            BoundKernelPrimitiveDeclaration::new(
+                program,
+                KernelPrimitiveTypeRole::Int32,
+                primitive_declarations[4],
+            ),
+            BoundKernelPrimitiveDeclaration::new(
+                program,
+                KernelPrimitiveTypeRole::Bool,
+                primitive_declarations[2],
+            ),
+            BoundKernelPrimitiveDeclaration::new(
+                program,
+                KernelPrimitiveTypeRole::Type,
+                primitive_declarations[0],
+            ),
+            BoundKernelPrimitiveDeclaration::new(
+                program,
+                KernelPrimitiveTypeRole::Int,
+                primitive_declarations[3],
+            ),
+            BoundKernelPrimitiveDeclaration::new(
+                program,
+                KernelPrimitiveTypeRole::Unit,
+                primitive_declarations[1],
+            ),
+        ];
+        let primitives = crate::KernelPrimitiveTypeDeclarations::new(program, primitive_bindings);
+
+        let intrinsic_declarations: [DeclRef; KernelIntrinsic::ALL.len()] =
+            std::array::from_fn(|index| synthetic_declaration(program, index + 5));
+        let intrinsic_bindings = [
+            BoundKernelIntrinsicDeclaration::new(
+                program,
+                KernelIntrinsic::SignedLessThanInt32,
+                intrinsic_declarations[4],
+            ),
+            BoundKernelIntrinsicDeclaration::new(
+                program,
+                KernelIntrinsic::CheckedMultiplyInt32,
+                intrinsic_declarations[3],
+            ),
+            BoundKernelIntrinsicDeclaration::new(
+                program,
+                KernelIntrinsic::WidenInt32ToInt,
+                intrinsic_declarations[0],
+            ),
+            BoundKernelIntrinsicDeclaration::new(
+                program,
+                KernelIntrinsic::CheckedAddInt32,
+                intrinsic_declarations[1],
+            ),
+            BoundKernelIntrinsicDeclaration::new(
+                program,
+                KernelIntrinsic::CheckedSubtractInt32,
+                intrinsic_declarations[2],
+            ),
+        ];
+        let intrinsics = crate::KernelIntrinsicDeclarations::new(program, intrinsic_bindings);
+
+        for (index, role) in KernelPrimitiveTypeRole::ALL.iter().copied().enumerate() {
+            assert_eq!(primitives.declaration(role), primitive_declarations[index]);
+        }
+        for (index, intrinsic) in KernelIntrinsic::ALL.iter().copied().enumerate() {
+            assert_eq!(
+                intrinsics.declaration(intrinsic),
+                intrinsic_declarations[index]
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "a primitive registry rejects duplicate role bindings")]
+    fn primitive_registry_rejects_duplicate_bound_role_evidence() {
+        let program = SemanticProgramID::fresh();
+        let bindings = std::array::from_fn(|index| {
+            let role = if index == 1 {
+                KernelPrimitiveTypeRole::Type
+            } else {
+                KernelPrimitiveTypeRole::ALL[index]
+            };
+            BoundKernelPrimitiveDeclaration::new(
+                program,
+                role,
+                synthetic_declaration(program, index),
+            )
+        });
+
+        crate::KernelPrimitiveTypeDeclarations::new(program, bindings);
     }
 
     #[test]
@@ -3830,80 +4109,6 @@ mod tests {
             ),
             NameLookup::NotFound,
             "the scopes-only constructor must not synthesize kernel callables"
-        );
-    }
-
-    #[test]
-    fn kernel_intrinsics_use_ordinary_callable_identity_and_exact_types() {
-        let (types, mut declarations) = declaration_index();
-        let mut sources = SourceManager::new();
-        let kernel = lace_frontend_test_support::parse_plain_module(
-            &mut sources,
-            crate::EMBEDDED_KERNEL_SOURCE_NAME,
-            crate::EMBEDDED_KERNEL_SOURCE,
-        )
-        .expect("the standard kernel should parse for declaration-index tests");
-        let validated = crate::kernel::ValidatedKernelSyntax::validate(
-            crate::KernelSyntaxInput::new(kernel.module()),
-        )
-        .expect("the standard kernel should pass structural validation");
-        let primitive_declarations = std::array::from_fn(|index| {
-            let role = KernelPrimitiveTypeRole::ALL[index];
-            let claim = validated.claim(role);
-            declarations.bind_kernel_primitive_type(
-                role,
-                claim.declaration(),
-                claim.type_declaration(),
-                role.checked_type(&types),
-            )
-        });
-        let _primitive_types = KernelPrimitiveTypeRoles::new(primitive_declarations);
-        let intrinsic = KernelIntrinsic::WidenInt32ToInt;
-        let claim = validated.intrinsic_claim(intrinsic);
-        declarations.bind_kernel_intrinsic(
-            intrinsic,
-            claim.declaration(),
-            claim.function_declaration(),
-            types.instantiate_kernel_intrinsic_signature(intrinsic.signature()),
-        );
-        let NameLookup::Unique(candidate) =
-            declarations.lookup(declarations.prelude_scope(), "__lace_widen_int32_to_int")
-        else {
-            panic!("the widening intrinsic should be inherited by the embedded prelude");
-        };
-        let content = declarations
-            .content(candidate.declaration().content())
-            .unwrap();
-        let binding = declarations.binding(content.binding()).unwrap();
-
-        assert_eq!(candidate.contributing_scope(), declarations.kernel_scope());
-        assert!(matches!(binding.origin(), DeclOrigin::Kernel(_)));
-        assert_eq!(binding.containing_scope(), declarations.kernel_scope());
-        assert_eq!(binding.name().text(), Some("__lace_widen_int32_to_int"));
-        assert_eq!(
-            binding.name().written_span(),
-            Some(claim.function_declaration().signature().name().span())
-        );
-        assert_eq!(
-            binding.outermost_content(),
-            candidate.declaration().content()
-        );
-        assert_eq!(content.outer_content(), None);
-
-        let DeclContentKind::KernelIntrinsic(kind) = content.kind() else {
-            panic!("the kernel binding should expose intrinsic callable content");
-        };
-        assert_eq!(kind.intrinsic(), KernelIntrinsic::WidenInt32ToInt);
-        let signature = kind.checked_signature();
-        assert_eq!(signature.parameters().len(), 1);
-        assert_eq!(signature.parameters()[0].external_label(), None);
-        assert_eq!(signature.parameters()[0].checked_type(), types.int32());
-        assert_eq!(signature.return_type(), types.int());
-
-        assert_eq!(
-            declarations.lookup(declarations.module_scope(), "__lace_widen_int32_to_int"),
-            NameLookup::NotFound,
-            "kernel intrinsics must not enter user-source lookup"
         );
     }
 

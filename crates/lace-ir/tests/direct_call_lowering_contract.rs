@@ -198,6 +198,43 @@ fn nested_calls_thread_results_through_runtime_arguments() {
 }
 
 #[test]
+fn a_same_spelled_user_callable_remains_an_ordinary_function_reference() {
+    let program = lower(
+        "func __lace_checked_add_int32(left: Int32, right: Int32) -> Int32 { return left }\n\
+         func caller(left: Int32, right: Int32) -> Int32 { return __lace_checked_add_int32(left, right) }\n",
+    );
+    let ordinary = function_named(&program, "__lace_checked_add_int32", 2);
+    let caller = function_named(&program, "caller", 2);
+    let [block] = caller.blocks() else {
+        panic!("the caller should lower to one entry block")
+    };
+    let [instruction] = block.instructions() else {
+        panic!("the caller should contain one direct ordinary call")
+    };
+    let (call, arguments) = function_call(&program, instruction);
+
+    assert_eq!(
+        call.template(),
+        ordinary.id(),
+        "generic lowering must preserve semantic identity instead of rediscovering privilege by name",
+    );
+    assert_eq!(
+        arguments,
+        &[
+            caller.parameters()[0].value(),
+            caller.parameters()[1].value()
+        ]
+    );
+    assert!(matches!(
+        program
+            .declaration(ordinary.declaration())
+            .expect("the ordinary function declaration should resolve")
+            .kind(),
+        GenericLIRDeclarationKind::Function(function) if function == ordinary.id()
+    ));
+}
+
+#[test]
 fn overloads_share_a_display_name_but_not_identity_or_linkage() {
     const SOURCE: &str = "func choose(value: Int32) -> Int32 { return value }\n\
                           func choose(left: Int32, right: Int32) -> Int32 { return right }\n\

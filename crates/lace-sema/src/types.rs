@@ -399,10 +399,7 @@ impl TypeStore {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "later implementation establishes protocol identity before declaration indexing consumes it"
-    )]
+    /// Returns whether this canonical type store belongs to the given semantic revision.
     pub(crate) fn belongs_to_program(&self, program: SemanticProgramID) -> bool {
         self.program == program
     }

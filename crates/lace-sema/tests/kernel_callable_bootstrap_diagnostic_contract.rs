@@ -163,6 +163,40 @@ fn callable_role_requires_exact_arity_labels_and_annotations() {
 }
 
 #[test]
+fn callable_parameters_require_distinct_internal_names() {
+    let source = COMPLETE_KERNEL.replace(
+        "__lace_checked_add_int32(left: Int32, right: Int32)",
+        "__lace_checked_add_int32(left: Int32, left: Int32)",
+    );
+    let (error, kernel_source_id) = check(&source, "");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("one repeated internal name should produce one focused diagnostic");
+    };
+
+    assert_eq!(
+        diagnostic.message(),
+        "duplicate internal parameter name `left`"
+    );
+    assert_eq!(diagnostic.primary().span().source_id(), kernel_source_id);
+    assert_eq!(
+        diagnostic.primary().message(),
+        "this internal name is repeated"
+    );
+    let declaration_start = source.find("__lace_checked_add_int32").unwrap();
+    let first_name =
+        declaration_start + source[declaration_start..].find("(left").unwrap() + "(".len();
+    let repeated_name =
+        declaration_start + source[declaration_start..].find(", left").unwrap() + ", ".len();
+    assert_eq!(diagnostic.primary().span().start().offset(), repeated_name);
+    let [first_declaration] = diagnostic.secondary_labels() else {
+        panic!("the repeated name should point back to its first declaration");
+    };
+    assert_eq!(first_declaration.message(), "first declared here");
+    assert_eq!(first_declaration.span().source_id(), kernel_source_id);
+    assert_eq!(first_declaration.span().start().offset(), first_name);
+}
+
+#[test]
 fn callable_types_are_resolved_then_compared_with_the_identity_contract() {
     let wrong_parameter = COMPLETE_KERNEL.replace(
         "__lace_checked_add_int32(left: Int32",

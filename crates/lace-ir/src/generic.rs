@@ -1461,7 +1461,7 @@ pub enum GenericLIRDeclarationKind {
     KernelIntrinsic(GenericLIRKernelIntrinsic),
 }
 
-/// Exact runtime-kernel identities preserved by backend-independent LIR.
+/// Exact compiler-kernel callable identities preserved by backend-independent LIR.
 ///
 /// Each identity owns its callable contract and stable presentation through
 /// methods defined in the kernel-intrinsic boundary module. An identity may be

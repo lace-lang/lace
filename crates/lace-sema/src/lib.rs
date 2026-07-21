@@ -158,8 +158,8 @@ pub use identity::{
 pub use kernel::{
     CheckedKernel, CheckedKernelIntrinsicParameter, CheckedKernelIntrinsicSignature,
     KernelIntrinsic, KernelIntrinsicDeclarations, KernelIntrinsicParameterContract,
-    KernelIntrinsicSignature, KernelPrimitiveTypeRole, KernelPrimitiveTypeRoles, KernelSyntaxInput,
-    EMBEDDED_KERNEL_SOURCE, EMBEDDED_KERNEL_SOURCE_NAME,
+    KernelIntrinsicSignature, KernelPrimitiveTypeDeclarations, KernelPrimitiveTypeRole,
+    KernelSyntaxInput, EMBEDDED_KERNEL_SOURCE, EMBEDDED_KERNEL_SOURCE_NAME,
 };
 pub use locals::{
     HIRAssignmentStatement, HIRBindingPattern, HIRBindingStatement, HIRLocalBinding, HIRLocalPlace,
@@ -242,13 +242,13 @@ use lace_syntax::{
     FunctionRequirementSyntax, FunctionSignatureSyntax, FunctionTypeExpressionSyntax,
     GenericApplicationExpressionSyntax, GenericParameterSyntax, IdentifierExpressionSyntax,
     IfStatementSyntax, ImplementationDeclarationSyntax, InfixOperatorSequenceExpressionSyntax,
-    InterfaceDeclarationSyntax, InterfaceRequirementSyntax, KernelDeclarationSyntax,
-    KernelFunctionDeclarationSyntax, ModuleSyntax, ParameterSyntax,
-    ParsedDeclarationScrapReference, ParsedStatementScrapReference, ParsedStructBodyScrapReference,
-    ReturnStatementSyntax, ScrapReferenceStatementSyntax, ScrapReferenceSyntax,
-    SimpleBindingPatternAtomSyntax, SomeExpressionSyntax, StatementSequenceSyntax, StatementSyntax,
-    StoredFieldDeclarationSyntax, StoredFieldIntroducerSyntax, StructBodyElementSyntax,
-    StructDeclarationSyntax, WhereClauseSyntax, WhereConstraintSyntax,
+    InterfaceDeclarationSyntax, InterfaceRequirementSyntax, KernelDeclarationSyntax, ModuleSyntax,
+    ParameterSyntax, ParsedDeclarationScrapReference, ParsedStatementScrapReference,
+    ParsedStructBodyScrapReference, ReturnStatementSyntax, ScrapReferenceStatementSyntax,
+    ScrapReferenceSyntax, SimpleBindingPatternAtomSyntax, SomeExpressionSyntax,
+    StatementSequenceSyntax, StatementSyntax, StoredFieldDeclarationSyntax,
+    StoredFieldIntroducerSyntax, StructBodyElementSyntax, StructDeclarationSyntax,
+    WhereClauseSyntax, WhereConstraintSyntax,
 };
 
 /// Checks one parsed module against the compiler kernel only.
@@ -3077,6 +3077,8 @@ struct ActiveRedeclarationValidation {
 }
 
 struct SemanticChecker<'syntax> {
+    /// Owner shared by every semantic store and identity in this revision.
+    program: SemanticProgramID,
     types: TypeStore,
     solver: solver::Solver,
     declarations: DeclarationIndex,
@@ -3344,6 +3346,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let structs = StructStore::new(program);
         let protocols = ProtocolStore::new(program);
         Self {
+            program,
             types,
             solver,
             declarations,
@@ -3375,13 +3378,15 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
     }
 
-    /// Resolves and atomically publishes a structurally valid kernel.
+    /// Resolves and publishes a structurally authenticated kernel.
     ///
-    /// Primitive declarations enter the kernel scope first because their exact
-    /// source identities give meaning to callable type expressions. Every
-    /// intrinsic signature is then resolved and compared while the callable
-    /// declarations themselves remain unbound. Only a diagnostic-free complete
-    /// set is committed to the declaration graph and `CheckedKernel` registry.
+    /// Bootstrap has three visible phases. Authenticated primitive declarations
+    /// first enter checker-local state so their exact source identities give
+    /// meaning to callable type expressions. Every intrinsic signature is then
+    /// resolved and compared while callable declarations remain unbound. Only
+    /// after that diagnostic gate do callable bindings and `CheckedKernel`
+    /// become available. A failing checker discards its provisional primitive
+    /// bindings, so no partial kernel can escape in a published `CheckedProgram`.
     fn bootstrap_kernel(
         &mut self,
         validated: kernel::ValidatedKernelSyntax<'_>,
@@ -3390,25 +3395,47 @@ impl<'syntax> SemanticChecker<'syntax> {
             self.checked_kernel.is_none(),
             "one semantic checker bootstraps its kernel exactly once"
         );
-        let primitive_declarations = std::array::from_fn(|index| {
+        let primitive_type_declarations = self.provision_kernel_primitive_declarations(&validated);
+        let checked_intrinsic_claims = self.check_kernel_intrinsic_claims(&validated)?;
+        let intrinsic_declarations =
+            self.bind_kernel_intrinsic_declarations(checked_intrinsic_claims);
+        self.checked_kernel = Some(CheckedKernel::new(
+            self.program,
+            validated.component_span(),
+            self.declarations.kernel_scope(),
+            primitive_type_declarations,
+            intrinsic_declarations,
+        ));
+
+        Ok(())
+    }
+
+    /// Provisionally binds canonical primitive types for signature resolution.
+    fn provision_kernel_primitive_declarations(
+        &mut self,
+        validated: &kernel::ValidatedKernelSyntax<'_>,
+    ) -> KernelPrimitiveTypeDeclarations {
+        let declarations = std::array::from_fn(|index| {
             let role = KernelPrimitiveTypeRole::ALL[index];
             let claim = validated.claim(role);
-            self.declarations.bind_kernel_primitive_type(
-                role,
-                claim.declaration(),
-                claim.type_declaration(),
-                role.checked_type(&self.types),
-            )
+            self.declarations
+                .bind_kernel_primitive_type(claim, &self.types)
         });
-        let primitive_types = KernelPrimitiveTypeRoles::new(primitive_declarations);
+        KernelPrimitiveTypeDeclarations::new(self.program, declarations)
+    }
+
+    /// Resolves every source signature before permitting any callable binding.
+    fn check_kernel_intrinsic_claims<'kernel>(
+        &mut self,
+        validated: &kernel::ValidatedKernelSyntax<'kernel>,
+    ) -> Result<
+        [kernel::CheckedKernelIntrinsicClaim<'kernel>; KernelIntrinsic::ALL.len()],
+        SemanticError,
+    > {
         let mut checked_signatures = Vec::with_capacity(KernelIntrinsic::ALL.len());
         for intrinsic in KernelIntrinsic::ALL.iter().copied() {
             let claim = validated.intrinsic_claim(intrinsic);
-            checked_signatures.push(self.check_kernel_intrinsic_signature(
-                intrinsic,
-                claim.declaration().prefix().role().span(),
-                claim.function_declaration(),
-            ));
+            checked_signatures.push(self.check_kernel_intrinsic_signature(claim));
         }
 
         if !self.diagnostics.is_empty() {
@@ -3420,24 +3447,25 @@ impl<'syntax> SemanticChecker<'syntax> {
             checked_signatures
                 .try_into()
                 .unwrap_or_else(|_| unreachable!("all intrinsic signatures were checked"));
-        let intrinsic_declarations = std::array::from_fn(|index| {
+        Ok(std::array::from_fn(|index| {
             let intrinsic = KernelIntrinsic::ALL[index];
             let claim = validated.intrinsic_claim(intrinsic);
-            self.declarations.bind_kernel_intrinsic(
-                intrinsic,
-                claim.declaration(),
-                claim.function_declaration(),
+            kernel::CheckedKernelIntrinsicClaim::new(
+                self.program,
+                claim,
                 checked_signatures[index].clone(),
+                &self.types,
             )
-        });
-        self.checked_kernel = Some(CheckedKernel::new(
-            validated.component_span(),
-            self.declarations.kernel_scope(),
-            primitive_types,
-            KernelIntrinsicDeclarations::new(intrinsic_declarations),
-        ));
+        }))
+    }
 
-        Ok(())
+    /// Binds a complete diagnostic-free callable inventory in role order.
+    fn bind_kernel_intrinsic_declarations(
+        &mut self,
+        claims: [kernel::CheckedKernelIntrinsicClaim<'_>; KernelIntrinsic::ALL.len()],
+    ) -> KernelIntrinsicDeclarations {
+        let declarations = claims.map(|claim| self.declarations.bind_kernel_intrinsic(claim));
+        KernelIntrinsicDeclarations::new(self.program, declarations)
     }
 
     /// Resolves one source signature and checks its identity-owned contract.
@@ -3448,10 +3476,11 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// active, then the root is closed before the evidence can be published.
     fn check_kernel_intrinsic_signature(
         &mut self,
-        intrinsic: KernelIntrinsic,
-        role_span: Span,
-        declaration: &KernelFunctionDeclarationSyntax,
+        claim: kernel::ValidatedKernelIntrinsicClaim<'_>,
     ) -> CheckedKernelIntrinsicSignature {
+        let intrinsic = claim.intrinsic();
+        let declaration = claim.function_declaration();
+        let role_span = claim.declaration().prefix().role().span();
         let signature_span = declaration.signature().span();
         let root = self
             .solver

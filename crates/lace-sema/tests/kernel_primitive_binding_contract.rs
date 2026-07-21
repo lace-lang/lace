@@ -40,7 +40,9 @@ fn checked_kernel_publishes_complete_source_backed_primitive_roles() {
         declarations.kernel_scope()
     );
     for role in KernelPrimitiveTypeRole::ALL.iter().copied() {
-        let declaration = checked_kernel.primitive_types().declaration(role);
+        let declaration = checked_kernel
+            .primitive_type_declarations()
+            .declaration(role);
         let NameLookup::Unique(looked_up) =
             declarations.lookup_direct(declarations.kernel_scope(), role.declaration_name())
         else {
@@ -129,7 +131,7 @@ fn declarationless_protocol_classifier_does_not_gain_a_kernel_name() {
     let user = parse_plain_module(&mut sources, "empty-user.lace", "")
         .expect("the empty user module should parse");
     let checked = check_module(KernelSyntaxInput::new(kernel.module()), user.module())
-        .expect("the five primitive roles should form a complete kernel");
+        .expect("the complete ten-role kernel should check");
 
     assert_eq!(
         checked
