@@ -386,6 +386,21 @@ impl<'program> GenericLIRTreeDumper<'program> {
                     self.declaration_name(definition.declaration()),
                 ));
             }
+            GenericLIRInstructionKind::ProjectField { base, field } => {
+                let definition = self
+                    .program
+                    .struct_definition(field.structure())
+                    .expect("a projection's nominal owner belongs to its LIR program");
+                let stored = definition
+                    .field(*field)
+                    .expect("a validated projection retains exact field identity");
+                self.line(format_args!(
+                    "{result} = project {}.{} from {} : {result_type}",
+                    self.declaration_name(definition.declaration()),
+                    stored.name(),
+                    value_name(*base),
+                ));
+            }
             GenericLIRInstructionKind::MaterializeCompileTimeTerm { term } => {
                 let term = self.render_term(*term);
                 self.line(format_args!(

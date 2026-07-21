@@ -792,6 +792,13 @@ impl<'program> Planner<'program> {
                             "this memberwise construction is currently preserved only through Generic LIR",
                         ));
                     }
+                    GenericLIRInstructionKind::ProjectField { .. } => {
+                        return Err(self.diagnostic(
+                            "type specialization does not support stored-field projection yet",
+                            instruction.source_span().or(declaration_span),
+                            "this stored-field read is currently preserved only through Generic LIR",
+                        ));
+                    }
                     GenericLIRInstructionKind::Call { callable, .. } => {
                         let target = match callable {
                             GenericLIRCallableReference::KernelIntrinsic(intrinsic) => {

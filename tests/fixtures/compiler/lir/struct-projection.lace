@@ -1,0 +1,22 @@
+// RUN: %{lace} compile %s --emit lir | %{filecheck} %s
+
+struct Inner
+{
+    let value: Int32
+}
+
+struct Outer
+{
+    let inner: Inner
+}
+
+func read(input: Outer) -> Int32
+{
+    return input.inner.value
+}
+
+// CHECK-LABEL: function read(input: Outer) -> Int32
+// CHECK-NEXT: block block<0>() [entry] [display: entry]
+// CHECK-NEXT: %1 = project Outer.inner from %0 : Inner
+// CHECK-NEXT: %2 = project Inner.value from %1 : Int32
+// CHECK-NEXT: return %2

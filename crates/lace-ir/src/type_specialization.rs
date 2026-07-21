@@ -439,6 +439,11 @@ fn materialize_instruction(
                 "specialization planning rejects struct construction before type-specialized LIR"
             )
         }
+        GenericLIRInstructionKind::ProjectField { .. } => {
+            unreachable!(
+                "specialization planning rejects stored-field projection before type-specialized LIR"
+            )
+        }
         GenericLIRInstructionKind::MaterializeCompileTimeTerm { .. } => {
             let Some(PlannedRuntimeMaterialization::Int32 { value, .. }) = closed.materialization
             else {

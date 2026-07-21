@@ -19,10 +19,11 @@
 //!
 //! Nominal structs follow the opposite identity rule: their arena identity, not
 //! their field shape, determines type equality. Complete ordered definitions
-//! retain logical field types and mutability while deferring construction,
-//! projection, specialization, and physical layout to explicit later phases.
+//! retain logical field types and mutability. Generic LIR represents nominal
+//! construction and field projection explicitly while leaving specialization
+//! and physical layout to later phases.
 //!
-//! Construction is crate-private. Consumers receive immutable handles and
+//! Program assembly is crate-private. Consumers receive immutable handles and
 //! resolve them through [`GenericLIRProgram`], which makes ownership checks a
 //! routine part of every lookup. A separate unpublished CFG builder represents
 //! incomplete blocks; the program seal proves ownership, reachability, edge
@@ -1195,10 +1196,7 @@ impl GenericLIRProgram {
     /// Resolves a stored field through its nominal owner and exact ordinal.
     ///
     pub fn stored_field(&self, id: GenericLIRFieldID) -> Option<&GenericLIRStoredField> {
-        self.struct_definition(id.structure())?
-            .fields()
-            .get(id.ordinal())
-            .filter(|field| field.id() == id)
+        self.struct_definition(id.structure())?.field(id)
     }
 
     /// Resolves a generic function template owned by this program.
@@ -2338,6 +2336,13 @@ pub enum GenericLIRInstructionKind {
         /// Complete field/value pairs in declaration and evaluation order.
         ///
         initializers: Vec<GenericLIRStructFieldInitializer>,
+    },
+    /// Selects one exact logical field from an aggregate SSA value.
+    ProjectField {
+        /// The already-evaluated aggregate value being projected.
+        base: GenericLIRValueID,
+        /// The owner-qualified nominal field selected from `base`.
+        field: GenericLIRFieldID,
     },
     Call {
         callable: GenericLIRCallableReference,

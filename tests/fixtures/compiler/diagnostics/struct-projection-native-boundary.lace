@@ -1,0 +1,15 @@
+// RUN: not %{lace} compile %s --emit llvm-ir 2>&1 | %{filecheck} %s
+
+struct Point
+{
+    let value: Int32
+}
+
+func read(input: Point) -> Int32
+{
+    return input.value
+}
+
+// CHECK: error: type specialization does not support stored-field projection yet
+// CHECK: this stored-field read is currently preserved only through Generic LIR
+// CHECK-NOT: panicked

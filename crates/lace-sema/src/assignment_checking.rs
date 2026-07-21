@@ -8,9 +8,11 @@
 //! value while the old local version remains visible and replace that version
 //! only after evaluation continues normally.
 //!
-//! The current place vocabulary contains only locals. Calls and other values
-//! receive category diagnostics, parameters remain an explicit future place
-//! capability, and member chains are reserved for stored-field support.
+//! The broader HIR place vocabulary includes local-rooted stored-field paths
+//! for reads. This checker still admits only an unprojected local assignment
+//! destination; writing through those retained field paths is a separate
+//! lowering capability. Calls and other values receive category diagnostics,
+//! while parameter places remain part of the future borrowing model.
 
 use lace_diagnostics::{Diagnostic, Label, Severity};
 use lace_source::Span;

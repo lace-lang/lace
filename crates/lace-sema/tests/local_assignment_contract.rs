@@ -11,8 +11,8 @@ use lace_literate::TokenRange;
 use lace_sema::{
     check_module, check_modules_with_prelude_and_scraps, dump_hir_program, CheckedProgram,
     HIRAssignmentStatement, HIRCallExpression, HIRDeclaration, HIRExpression, HIRFunction,
-    HIRPlace, HIRStatement, ModuleSyntaxInput, PreludeSyntaxInput, SemanticError,
-    TypeConvertibilityWitness, EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
+    HIRStatement, ModuleSyntaxInput, PreludeSyntaxInput, SemanticError, TypeConvertibilityWitness,
+    EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 use lace_source::{BytePosition, SourceManager, Span};
 use lace_syntax::ModuleSyntax;
@@ -39,7 +39,9 @@ fn successive_assignments_retain_one_place_and_read_it_on_each_right_hand_side()
         .expect("current should introduce one local place");
 
     for assignment in [first, second] {
-        let HIRPlace::Local(destination) = assignment.destination();
+        let Some(destination) = assignment.destination().as_local() else {
+            panic!("the assignment should target an unprojected local");
+        };
         assert_eq!(destination.binding(), local.id());
         assert_eq!(destination.stored_type(), checked.types().int32());
         assert!(destination.capabilities().is_readable());
@@ -112,7 +114,9 @@ fn generic_and_unit_assignments_keep_their_canonical_stored_types() {
             .pattern()
             .introduced_local()
             .expect("the replacement local should be named");
-        let HIRPlace::Local(destination) = assignment.destination();
+        let Some(destination) = assignment.destination().as_local() else {
+            panic!("the replacement assignment should target its local directly");
+        };
 
         assert_eq!(destination.binding(), local.id());
         assert_eq!(assignment.value().checked_type(), local.stored_type());
@@ -319,7 +323,9 @@ fn conditional_bodies_allow_writes_to_their_own_and_enclosing_locals() {
     let [HIRStatement::Assignment(assignment)] = arm.body().statements() else {
         panic!("the arm should retain its enclosing-place assignment");
     };
-    let HIRPlace::Local(destination) = assignment.destination();
+    let Some(destination) = assignment.destination().as_local() else {
+        panic!("the conditional assignment should target its outer local directly");
+    };
 
     assert_eq!(destination.binding(), outer.id());
     assert_place_read(returned.expression(), outer.id());
@@ -345,7 +351,9 @@ fn assert_place_read(expression: &HIRExpression, expected: lace_sema::LocalBindi
     let HIRExpression::PlaceRead(read) = expression else {
         panic!("the expression should read a checked local place");
     };
-    let HIRPlace::Local(place) = read.place();
+    let Some(place) = read.place().as_local() else {
+        panic!("the expression should read an unprojected local place");
+    };
     assert_eq!(place.binding(), expected);
 }
 

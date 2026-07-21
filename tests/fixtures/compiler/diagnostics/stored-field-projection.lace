@@ -1,0 +1,29 @@
+// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+
+struct Point
+{
+    let x: Int32
+}
+
+func missing(value: Point) -> Int32
+{
+    return value.z
+}
+
+func nonStruct(value: Int32) -> Int32
+{
+    return value.z
+}
+
+func positional(value: Point) -> Int32
+{
+    return value.0
+}
+
+// CHECK: error: `Point` has no visible stored field `z`
+// CHECK: no visible field with this name belongs to the nominal base type
+// CHECK: nominal struct declared here
+// CHECK: error: member access on non-struct values is not implemented yet
+// CHECK: this base has type `Int32`; only stored-field lookup on nominal structs is currently supported
+// CHECK: error: tuple-element access is not implemented yet
+// CHECK: integer members are reserved for positional tuple elements

@@ -25,10 +25,11 @@ use super::{
     },
     focused_argument_label_mismatch_diagnostic,
     solver::ActiveInferenceRoot,
-    CheckedTypeTerm, DeclarationIndex, DeclarationVisibility, FieldID, FunctionBodyEnvironment,
-    HIRErrorExpression, HIRExpression, MemberwiseConstructorSignature,
-    MemberwiseConstructorVisibility, MemberwiseConstructorVisibilityBlocker, PrecheckedExpression,
-    SemanticChecker, StructConstructorID, StructID, StructStore, SyntaxID, TypeData, TypeStore,
+    struct_visibility::IndexedDeclarationAvailability,
+    CheckedTypeTerm, FieldID, FunctionBodyEnvironment, HIRErrorExpression, HIRExpression,
+    MemberwiseConstructorSignature, MemberwiseConstructorVisibility,
+    MemberwiseConstructorVisibilityBlocker, PrecheckedExpression, SemanticChecker,
+    StructConstructorID, StructID, StructStore, TypeData, TypeStore,
 };
 
 /// One checked value assigned to an exact stored field during construction.
@@ -189,26 +190,6 @@ impl HIRStructConstructionExpression {
     }
 }
 
-/// Temporary visibility adapter for source checking without a package graph.
-///
-/// Lexical lookup has already selected the owning struct at the use site, but
-/// the current checker input carries no document-edge visibility relation from
-/// the future package layer. This adapter therefore answers only whether the
-/// syntax belongs to the active semantic revision; it is intentionally not an
-/// implementation of Lace's public/private document rules. Routing every
-/// construction through [`DeclarationVisibility`] keeps that known capability
-/// boundary explicit and replaceable when package-aware checking is added.
-///
-struct IndexedDeclarationAvailability<'index> {
-    declarations: &'index DeclarationIndex,
-}
-
-impl DeclarationVisibility for IndexedDeclarationAvailability<'_> {
-    fn is_declaration_visible(&self, syntax: SyntaxID) -> bool {
-        self.declarations.syntax(syntax).is_some()
-    }
-}
-
 impl<'syntax> SemanticChecker<'syntax> {
     /// Elaborates one type-name call through its dedicated nominal constructor.
     ///
@@ -234,9 +215,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .structs
             .memberwise_constructor_visibility(
                 structure,
-                &IndexedDeclarationAvailability {
-                    declarations: &self.declarations,
-                },
+                &IndexedDeclarationAvailability::new(&self.declarations),
             )
             .expect("a looked-up struct has a complete local definition");
         match visibility {

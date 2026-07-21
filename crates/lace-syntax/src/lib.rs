@@ -2665,6 +2665,15 @@ impl MemberAccessExpressionSyntax {
     pub fn member(&self) -> &SyntaxToken {
         &self.member
     }
+
+    /// Reports whether the selected member was written as a positional integer.
+    ///
+    /// Integer members belong to tuple-element access rather than named member
+    /// lookup. Exposing that syntactic category lets semantic clients preserve
+    /// the distinction without depending directly on the lexer token enum.
+    pub fn member_is_positional(&self) -> bool {
+        self.member.kind() == &TokenKind::IntegerLiteral
+    }
 }
 
 /// Concrete syntax for a literal expression.

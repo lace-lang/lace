@@ -16,7 +16,7 @@ use lace_literate::TokenRange;
 use lace_sema::{
     check_module, check_modules_with_prelude_and_scraps, dump_hir_program, CheckedProgram,
     HIRBindingPattern, HIRBindingStatement, HIRCallExpression, HIRDeclaration, HIRExpression,
-    HIRFunction, HIRGenericDeclaration, HIRLocalBinding, HIRPlace, HIRStatement, ModuleSyntaxInput,
+    HIRFunction, HIRGenericDeclaration, HIRLocalBinding, HIRStatement, ModuleSyntaxInput,
     PreludeSyntaxInput, SemanticError, TypeConvertibilityWitness, EMBEDDED_PRELUDE_SOURCE,
     EMBEDDED_PRELUDE_SOURCE_NAME,
 };
@@ -67,7 +67,9 @@ fn an_alias_annotation_canonicalizes_before_converting_one_place_read() {
     let HIRExpression::PlaceRead(read) = conversion.operand() else {
         panic!("contextual conversion should consume one explicit read of `source`");
     };
-    let HIRPlace::Local(source_place) = read.place();
+    let Some(source_place) = read.place().as_local() else {
+        panic!("the ascribed source read should remain an unprojected local");
+    };
 
     assert_eq!(source_local.stored_type(), checked.types().int32());
     assert_eq!(widened_local.stored_type(), checked.types().int());
@@ -103,7 +105,9 @@ fn an_annotated_wildcard_converts_once_without_consuming_a_local_ordinal() {
     let HIRExpression::PlaceRead(read) = conversion.operand() else {
         panic!("the selected conversion should wrap exactly one place read");
     };
-    let HIRPlace::Local(place) = read.place();
+    let Some(place) = read.place().as_local() else {
+        panic!("the converted wildcard operand should read an unprojected local");
+    };
 
     assert_wildcard_pattern(wildcard, source, "let _: Int = first", "_: Int");
     assert_eq!(first_local.id().ordinal(), 0);
@@ -146,7 +150,9 @@ fn unannotated_wildcards_synthesize_place_data_and_compile_time_terms() {
     let HIRExpression::PlaceRead(read) = place_wildcard.initializer() else {
         panic!("discarding a readable local should retain its place read");
     };
-    let HIRPlace::Local(place) = read.place();
+    let Some(place) = read.place().as_local() else {
+        panic!("the discarded local value should not contain a field path");
+    };
     assert_eq!(place.binding(), source_local.id());
     assert_eq!(read.checked_type(), checked.types().int());
 

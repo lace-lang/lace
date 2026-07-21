@@ -616,7 +616,9 @@ impl CheckedFunctionCFGLowerer {
     /// local and that the converted value has its exact stored type; lowering
     /// restates the cross-phase invariants at the representation boundary.
     fn lower_assignment(&mut self, statement: &HIRAssignmentStatement, lowerer: &mut Lowerer<'_>) {
-        let HIRPlace::Local(destination) = statement.destination();
+        let destination = statement.destination().as_local().expect(
+            "Generic lowering only receives assignment destinations it can replace directly",
+        );
         assert_eq!(
             destination.binding().owner(),
             self.semantic_function,
@@ -742,7 +744,7 @@ impl CheckedFunctionCFGLowerer {
             HIRExpression::Unit(unit) => self.lower_unit(unit, lowerer),
             HIRExpression::BooleanLiteral(literal) => self.lower_boolean(literal, lowerer),
             HIRExpression::IntegerLiteral(literal) => self.lower_integer(literal, lowerer),
-            HIRExpression::PlaceRead(read) => self.lower_place_read(read),
+            HIRExpression::PlaceRead(read) => self.lower_place_read(read, lowerer),
             HIRExpression::ParameterReference(reference) => {
                 self.lower_parameter(reference, lowerer)
             }
@@ -792,11 +794,25 @@ impl CheckedFunctionCFGLowerer {
                     },
                 )
             }
+            HIRExpression::StoredFieldProjection(projection) => {
+                let base = self.lower_expression(projection.base(), lowerer);
+                self.emit_stored_field_projection(
+                    base,
+                    projection.field(),
+                    projection.checked_type(),
+                    projection.span(),
+                    lowerer,
+                )
+            }
         }
     }
 
-    /// Reuses the SSA value previously published for one readable local place.
-    fn lower_place_read(&self, read: &HIRPlaceReadExpression) -> GenericLIRValueID {
+    /// Reads the current root SSA value and projects every retained field edge.
+    fn lower_place_read(
+        &mut self,
+        read: &HIRPlaceReadExpression,
+        lowerer: &mut Lowerer<'_>,
+    ) -> GenericLIRValueID {
         assert!(
             read.place().capabilities().is_readable(),
             "a checked place-read expression denotes readable storage"
@@ -807,7 +823,7 @@ impl CheckedFunctionCFGLowerer {
             "a checked place read has its place's exact stored type"
         );
 
-        let HIRPlace::Local(place) = read.place();
+        let place = read.place().root_local();
         assert_eq!(
             place.binding().owner(),
             self.semantic_function,
@@ -827,7 +843,37 @@ impl CheckedFunctionCFGLowerer {
             self.function,
             "a local read reuses a value owned by its lowered function"
         );
-        lowered.value
+        let mut value = lowered.value;
+        if let HIRPlace::StoredField(place) = read.place() {
+            for projection in place.projections() {
+                value = self.emit_stored_field_projection(
+                    value,
+                    projection.field(),
+                    projection.stored_type(),
+                    projection.span(),
+                    lowerer,
+                );
+            }
+        }
+        value
+    }
+
+    /// Emits one exact owner-qualified field read from an aggregate SSA value.
+    fn emit_stored_field_projection(
+        &mut self,
+        base: GenericLIRValueID,
+        field: lace_sema::FieldID,
+        checked_type: CheckedTypeTerm,
+        span: Span,
+        lowerer: &mut Lowerer<'_>,
+    ) -> GenericLIRValueID {
+        let field = lowerer.lower_struct_field(field);
+        let result_type = lowerer.lower_checked_type(checked_type, &self.normalization);
+        self.emit_instruction(
+            result_type,
+            Some(span),
+            GenericLIRInstructionKind::ProjectField { base, field },
+        )
     }
 
     /// Emits Lace's singleton Unit as one ordinary typed SSA definition.

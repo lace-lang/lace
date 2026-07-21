@@ -700,6 +700,18 @@ impl StructSignature {
         &self.fields
     }
 
+    /// Resolves one exact owner-qualified field in this checked signature.
+    ///
+    /// Owner and ordinal are both verified. Consumers therefore cannot use an
+    /// equal spelling or a plausible position from another nominal struct to
+    /// obtain a checked field type.
+    pub fn field(&self, field: FieldID) -> Option<&StructFieldSignature> {
+        (field.owner() == self.structure)
+            .then(|| self.fields.get(field.ordinal()))
+            .flatten()
+            .filter(|signature| signature.field() == field)
+    }
+
     /// Returns the synthesized constructor's complete callable contract.
     ///
     pub fn constructor(&self) -> &MemberwiseConstructorSignature {

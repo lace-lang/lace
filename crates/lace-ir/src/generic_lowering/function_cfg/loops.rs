@@ -255,7 +255,7 @@ fn collect_assignment_destinations(body: &HIRBlock, assigned: &mut HashSet<Local
     for statement in body.statements() {
         match statement {
             HIRStatement::Assignment(assignment) => {
-                let lace_sema::HIRPlace::Local(destination) = assignment.destination();
+                let destination = assignment.destination().root_local();
                 assigned.insert(destination.binding());
             }
             HIRStatement::Conditional(conditional) => {

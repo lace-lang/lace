@@ -9,7 +9,7 @@
 use lace_literate::{DocumentCodeBlock, TokenRange};
 use lace_sema::{
     check_module, check_module_with_scraps, CheckedProgram, HIRBindingPattern,
-    HIRControlTransferKind, HIRDeclaration, HIRExpression, HIRFunction, HIRPlace, HIRStatement,
+    HIRControlTransferKind, HIRDeclaration, HIRExpression, HIRFunction, HIRStatement,
     TypeConvertibilityWitness,
 };
 use lace_source::{BytePosition, SourceManager, Span};
@@ -82,7 +82,9 @@ fn while_body_scope_allows_outer_writes_and_shadowing_without_leaking() {
     let HIRBindingPattern::Named(shadow_local) = shadow.pattern() else {
         panic!("the body condition shadow should be named");
     };
-    let HIRPlace::Local(destination) = assignment.destination();
+    let Some(destination) = assignment.destination().as_local() else {
+        panic!("the loop assignment should still target an unprojected local");
+    };
 
     assert_eq!(outer_local.id().ordinal(), 0);
     assert_eq!(shadow_local.id().ordinal(), 1);
@@ -228,7 +230,9 @@ fn assert_local_read(expression: &HIRExpression, expected: lace_sema::LocalBindi
     let HIRExpression::PlaceRead(read) = coercion.operand() else {
         panic!("the final return should read the outer local");
     };
-    let HIRPlace::Local(place) = read.place();
+    let Some(place) = read.place().as_local() else {
+        panic!("the final return should read an unprojected local");
+    };
     assert_eq!(place.binding(), expected);
 }
 

@@ -10,7 +10,7 @@
 use lace_literate::{DocumentCodeBlock, TokenRange};
 use lace_sema::{
     check_module, check_module_with_scraps, CheckedProgram, HIRBindingStatement, HIRDeclaration,
-    HIRExpression, HIRFunction, HIRLocalBinding, HIRPlace, HIRStatement, LocalBindingID,
+    HIRExpression, HIRFunction, HIRLocalBinding, HIRStatement, LocalBindingID,
     TypeConvertibilityWitness,
 };
 use lace_source::{BytePosition, SourceManager, Span};
@@ -237,7 +237,9 @@ fn a_literate_scrap_preserves_mutable_capabilities_at_its_reference_site() {
     let HIRExpression::PlaceRead(read) = strip_identity_coercions(returned.expression()) else {
         panic!("the reference-site return should read the mutable scrap local");
     };
-    let HIRPlace::Local(place) = read.place();
+    let Some(place) = read.place().as_local() else {
+        panic!("the scrap local read should not contain a field path");
+    };
     assert_eq!(place.binding(), local.id());
     assert!(place.capabilities().is_readable());
     assert!(place.capabilities().is_writable());
@@ -377,7 +379,9 @@ fn assert_local_place_read(
     let HIRExpression::PlaceRead(read) = strip_identity_coercions(expression) else {
         panic!("a local consumed as a value should retain an explicit place read");
     };
-    let HIRPlace::Local(place) = read.place();
+    let Some(place) = read.place().as_local() else {
+        panic!("the local value read should not contain a field path");
+    };
 
     assert_eq!(read.checked_type(), expected_type);
     assert_eq!(place.binding(), expected_binding);

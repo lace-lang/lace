@@ -353,6 +353,8 @@ impl<'program> FunctionValidator<'program> {
                 initializers,
                 use_location,
             ),
+            GenericLIRInstructionKind::ProjectField { base, field } => self
+                .validate_field_projection(instruction.result_type(), *base, *field, use_location),
             GenericLIRInstructionKind::MaterializeCompileTimeTerm { term } => {
                 let materialized_type = self.materialized_term_runtime_type(*term);
                 self.assert_same_type(
@@ -416,6 +418,39 @@ impl<'program> FunctionValidator<'program> {
                 "a struct initializer value has its stored field's declared type",
             );
         }
+    }
+
+    /// Proves nominal ownership, exact field identity, and operand availability.
+    ///
+    /// A field identity already carries its nominal owner, so the operation has
+    /// no redundant structure operand. Publication instead joins that owner to
+    /// the base value's exact nominal type and the selected field's declared
+    /// result type. Equal-shaped foreign structs therefore remain unrelated.
+    fn validate_field_projection(
+        &self,
+        result_type: GenericLIRType,
+        base: GenericLIRValueID,
+        field: crate::GenericLIRFieldID,
+        use_location: ValueUseLocation,
+    ) {
+        let definition = self
+            .program
+            .struct_definition(field.structure())
+            .expect("a projected field's nominal owner belongs to its generic LIR program");
+        let stored = definition
+            .field(field)
+            .expect("a projection retains exact field identity and a valid owner-local ordinal");
+        let base_type = self.require_available_value(base, use_location);
+        self.assert_same_type(
+            base_type,
+            definition.type_(),
+            "a field projection base has its field owner's exact nominal type",
+        );
+        self.assert_same_type(
+            result_type,
+            stored.declared_type(),
+            "a field projection result has its stored field's declared type",
+        );
     }
 
     fn validate_call(
@@ -1238,6 +1273,78 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(
+        expected = "a projected field's nominal owner belongs to its generic LIR program"
+    )]
+    fn field_projection_rejects_a_foreign_field_identity() {
+        let program = lower(field_projection_fixture());
+        let foreign = lower(field_projection_fixture());
+        let foreign_field = struct_named(&foreign, "Pair").fields()[0].id();
+        let mut read = function_named(&program, "read").clone();
+        *projection_kind_mut(&mut read).1 = foreign_field;
+
+        assert_function_is_well_formed(&program, &read);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a projection retains exact field identity and a valid owner-local ordinal"
+    )]
+    fn field_projection_rejects_an_out_of_range_field_ordinal() {
+        let program = lower(field_projection_fixture());
+        let pair = struct_named(&program, "Pair");
+        let mut read = function_named(&program, "read").clone();
+        *projection_kind_mut(&mut read).1 =
+            crate::GenericLIRFieldID::new(pair.id(), pair.fields().len());
+
+        assert_function_is_well_formed(&program, &read);
+    }
+
+    #[test]
+    #[should_panic(expected = "a field projection base has its field owner's exact nominal type")]
+    fn field_projection_rejects_an_equal_shaped_foreign_owner() {
+        let program = lower(field_projection_fixture());
+        let other_field = struct_named(&program, "Other").fields()[0].id();
+        let mut read = function_named(&program, "read").clone();
+        *projection_kind_mut(&mut read).1 = other_field;
+
+        assert_function_is_well_formed(&program, &read);
+    }
+
+    #[test]
+    #[should_panic(expected = "a field projection base has its field owner's exact nominal type")]
+    fn field_projection_rejects_a_non_struct_base_operand() {
+        let program = lower(field_projection_fixture());
+        let mut read = function_named(&program, "read").clone();
+        let marker = read.parameters[1].value;
+        *projection_kind_mut(&mut read).0 = marker;
+
+        assert_function_is_well_formed(&program, &read);
+    }
+
+    #[test]
+    #[should_panic(expected = "a field projection result has its stored field's declared type")]
+    fn field_projection_rejects_the_wrong_result_type() {
+        let program = lower(field_projection_fixture());
+        let wrong_type = struct_named(&program, "Other").type_();
+        let mut read = function_named(&program, "read").clone();
+        read.blocks[0].instructions[0].result_type = wrong_type;
+
+        assert_function_is_well_formed(&program, &read);
+    }
+
+    #[test]
+    #[should_panic(expected = "an instruction result precedes every use in its block")]
+    fn field_projection_rejects_its_own_not_yet_available_result() {
+        let program = lower(field_projection_fixture());
+        let mut read = function_named(&program, "read").clone();
+        let result = read.blocks[0].instructions[0].result;
+        *projection_kind_mut(&mut read).0 = result;
+
+        assert_function_is_well_formed(&program, &read);
+    }
+
+    #[test]
     fn kernel_call_contract_accepts_the_exact_widening_signature_at_publication() {
         let mut program = lower(kernel_call_fixture());
         let mut caller = function_named(&program, "caller").clone();
@@ -1516,11 +1623,30 @@ mod tests {
         initializers
     }
 
+    fn projection_kind_mut(
+        function: &mut GenericLIRFunction,
+    ) -> (&mut GenericLIRValueID, &mut crate::GenericLIRFieldID) {
+        let GenericLIRInstructionKind::ProjectField { base, field } =
+            &mut function.blocks[0].instructions[0].kind
+        else {
+            panic!("the projection fixture should contain one field-read instruction")
+        };
+        (base, field)
+    }
+
     fn struct_construction_fixture() -> &'static str {
         "struct Pair { let value: Int32\n let marker: Unit }\n\
          struct Other { let value: Int32\n let marker: Unit }\n\
          func make(value: Int32, marker: Unit) -> Pair {\n\
              return Pair(value: value, marker: marker)\n\
+         }\n"
+    }
+
+    fn field_projection_fixture() -> &'static str {
+        "struct Pair { let value: Int32\n let marker: Unit }\n\
+         struct Other { let value: Int32\n let marker: Unit }\n\
+         func read(pair: Pair, marker: Unit) -> Int32 {\n\
+             return pair.value\n\
          }\n"
     }
 

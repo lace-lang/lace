@@ -54,7 +54,7 @@ use lace_sema::{
     ConcreteValue, ConformanceEvidence, ConformanceWitnessID, DeclBindingID, DeclContentID,
     DeclContentKind, DeclName, DeclOrigin, DeclRef, FieldID, GenericConformanceRequirement,
     GenericParameterSignature, HIRBlock, HIRDeclaration, HIRExpression, HIRFunction,
-    HIRFunctionCompletion, HIRStatement, ImplementationKind, KernelIntrinsic,
+    HIRFunctionCompletion, HIRPlace, HIRStatement, ImplementationKind, KernelIntrinsic,
     NeutralCompileTimeTerm, NormalizationEnvironment, ProtocolConstructorID, ProtocolPropositionID,
     ProtocolSignature, SemanticFact, SemanticQuery, StoredFieldMutability, StructDefinition,
     StructID, StructRuntimeReadiness, StructSignature, SubstitutionEnvironment,
@@ -539,7 +539,7 @@ impl<'program> Lowerer<'program> {
         id
     }
 
-    /// Translates one semantic field after proving its exact nominal owner.
+    /// Translates one semantic aggregate field after proving its exact owner.
     ///
     /// Field ordinals are stable only within their owner. Resolving through
     /// the semantic store before rebuilding that structural identity prevents
@@ -1918,8 +1918,8 @@ impl<'program> Lowerer<'program> {
             HIRExpression::Error(_)
             | HIRExpression::Unit(_)
             | HIRExpression::BooleanLiteral(_)
-            | HIRExpression::IntegerLiteral(_)
-            | HIRExpression::PlaceRead(_) => {}
+            | HIRExpression::IntegerLiteral(_) => {}
+            HIRExpression::PlaceRead(read) => self.discover_place(read.place()),
             HIRExpression::ParameterReference(reference) => {
                 self.ensure_reference(reference.declaration());
             }
@@ -1936,6 +1936,10 @@ impl<'program> Lowerer<'program> {
                     self.discover_expression(initializer.value());
                 }
             }
+            HIRExpression::StoredFieldProjection(projection) => {
+                self.lower_struct_field(projection.field());
+                self.discover_expression(projection.base());
+            }
             HIRExpression::Coercion(coercion) => {
                 self.discover_expression(coercion.operand());
                 if let TypeConvertibilityWitness::UserDefined(witness) = coercion.witness() {
@@ -1944,6 +1948,15 @@ impl<'program> Lowerer<'program> {
                         witness.requirement_implementation().implementation(),
                     );
                 }
+            }
+        }
+    }
+
+    /// Discovers nominal identities retained by a local-rooted field path.
+    fn discover_place(&mut self, place: &HIRPlace) {
+        if let HIRPlace::StoredField(place) = place {
+            for projection in place.projections() {
+                self.lower_struct_field(projection.field());
             }
         }
     }

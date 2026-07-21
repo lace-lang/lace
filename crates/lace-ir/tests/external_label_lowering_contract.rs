@@ -22,7 +22,7 @@ use lace_ir::{
 use lace_literate::TokenRange;
 use lace_sema::{
     check_module, CheckedProgram, HIRCallExpression, HIRDeclaration, HIRExpression, HIRFunction,
-    HIRPlace, HIRStatement, TypeConvertibilityWitness,
+    HIRStatement, TypeConvertibilityWitness,
 };
 use lace_source::{BytePosition, SourceManager, Span};
 use lace_syntax::ModuleSyntax;
@@ -59,7 +59,9 @@ fn label_selected_declaration_and_positional_operands_survive_runtime_lowering()
     else {
         panic!("the second HIR operand should read the identity-result local");
     };
-    let HIRPlace::Local(second_place) = second_read.place();
+    let Some(second_place) = second_read.place().as_local() else {
+        panic!("the identity-result local read should not contain a field path");
+    };
     assert_eq!(
         second_place.binding(),
         identity_local.id(),

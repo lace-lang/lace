@@ -395,6 +395,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             ExpressionSyntax::Call(expression) => {
                 self.precheck_call_expression(inference_root, expression, environment)
             }
+            ExpressionSyntax::MemberAccess(expression) => {
+                self.precheck_stored_field_projection(inference_root, expression, environment)
+            }
             ExpressionSyntax::FunctionType(expression) => {
                 self.emit_inference_diagnostic(
                     inference_root,
@@ -412,7 +415,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     self.types.error(),
                 )))
             }
-            ExpressionSyntax::GenericApplication(_) | ExpressionSyntax::MemberAccess(_) => {
+            ExpressionSyntax::GenericApplication(_) => {
                 self.emit_inference_diagnostic(
                     inference_root,
                     Diagnostic::new(

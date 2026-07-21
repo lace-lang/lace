@@ -9,7 +9,7 @@
 use lace_literate::TokenRange;
 use lace_sema::{
     check_module, dump_hir_program, CheckedProgram, HIRBindingPattern, HIRBindingStatement,
-    HIRDeclaration, HIRExpression, HIRFunction, HIRPlace, HIRStatement, LocalBindingMutability,
+    HIRDeclaration, HIRExpression, HIRFunction, HIRStatement, LocalBindingMutability,
     TypeConvertibilityWitness,
 };
 use lace_source::{BytePosition, SourceManager};
@@ -153,7 +153,9 @@ fn assert_mutable_read(expression: &HIRExpression, expected_binding: lace_sema::
     let HIRExpression::PlaceRead(read) = strip_identity_coercions(expression) else {
         panic!("a mutable place consumed as a value should retain an explicit read");
     };
-    let HIRPlace::Local(place) = read.place();
+    let Some(place) = read.place().as_local() else {
+        panic!("the mutable local read should not contain a field path");
+    };
     assert_eq!(place.binding(), expected_binding);
     assert!(place.capabilities().is_readable());
     assert!(place.capabilities().is_writable());

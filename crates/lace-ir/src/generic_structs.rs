@@ -252,4 +252,16 @@ impl GenericLIRStructDefinition {
     pub fn fields(&self) -> &[GenericLIRStoredField] {
         &self.fields
     }
+
+    /// Resolves one exact owner-qualified field in this nominal definition.
+    ///
+    /// Owner, ordinal, and stored identity must all agree. Validation and
+    /// dumping share this operation so neither can accidentally accept a field
+    /// from an equal-shaped foreign nominal definition.
+    pub fn field(&self, field: GenericLIRFieldID) -> Option<&GenericLIRStoredField> {
+        (field.structure() == self.id)
+            .then(|| self.fields.get(field.ordinal()))
+            .flatten()
+            .filter(|stored| stored.id() == field)
+    }
 }

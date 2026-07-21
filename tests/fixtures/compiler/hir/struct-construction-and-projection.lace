@@ -1,0 +1,35 @@
+// RUN: %{lace} compile %s --emit hir | %{filecheck} %s
+
+struct Inner
+{
+    let value: Int32
+    let marker: Unit
+}
+
+struct Outer
+{
+    let inner: Inner
+}
+
+func make() -> Outer
+{
+    return Outer(inner: Inner(value: 7, marker: ()))
+}
+
+func readLocal(input: Outer) -> Unit
+{
+    let local: Outer = input
+    return local.inner.marker
+}
+
+func readTemporary() -> Int32
+{
+    return make().inner.value
+}
+
+// CHECK-LABEL: function readLocal(input: Outer) -> Unit
+// CHECK: read local#0.inner.marker : Unit
+// CHECK-LABEL: function readTemporary -> Int32
+// CHECK: project Inner.value : Int32
+// CHECK: project Outer.inner : Inner
+// CHECK: call make : Outer

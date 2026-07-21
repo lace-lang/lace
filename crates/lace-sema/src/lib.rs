@@ -33,8 +33,10 @@ mod query;
 mod semantic_database;
 mod solver;
 mod specialization;
+mod stored_field_projection;
 mod struct_checking;
 mod struct_construction;
+mod struct_visibility;
 mod structs;
 mod types;
 mod while_checking;
@@ -78,7 +80,8 @@ pub use identity::{
 pub use kernel::{CheckedKernelIntrinsicSignature, KernelIntrinsic, KernelIntrinsicSignature};
 pub use locals::{
     HIRAssignmentStatement, HIRBindingPattern, HIRBindingStatement, HIRLocalBinding, HIRLocalPlace,
-    HIRPlace, HIRPlaceCapabilities, HIRPlaceReadExpression, LocalBindingID, LocalBindingMutability,
+    HIRPlace, HIRPlaceCapabilities, HIRPlaceReadExpression, HIRStoredFieldPlace,
+    HIRStoredFieldPlaceProjection, LocalBindingID, LocalBindingMutability,
 };
 pub use operator_metadata::{
     OperatorCallable, OperatorCallableRole, OperatorDeclaration, OperatorKey,
@@ -105,6 +108,7 @@ pub use semantic_database::{
     SemanticQueryCyclePolicy,
 };
 pub use specialization::{GenericSpecializationError, SpecializationArgument};
+pub use stored_field_projection::HIRStoredFieldProjectionExpression;
 pub use struct_construction::{HIRStructConstructionExpression, HIRStructFieldInitializer};
 pub use structs::{
     DeclarationVisibility, MemberwiseConstructorParameterSignature, MemberwiseConstructorSignature,
@@ -1340,6 +1344,8 @@ pub enum HIRExpression {
     ParameterReference(HIRParameterReferenceExpression),
     /// A value loaded explicitly from a typed storage place.
     PlaceRead(Box<HIRPlaceReadExpression>),
+    /// A field value selected from a value-producing nominal aggregate base.
+    StoredFieldProjection(Box<HIRStoredFieldProjectionExpression>),
     /// A direct call whose selected declaration is preserved by identity.
     Call(Box<HIRCallExpression>),
     /// A nominal product value initialized through its synthetic constructor.
@@ -1357,6 +1363,7 @@ impl HIRExpression {
             HIRExpression::IntegerLiteral(expression) => expression.span(),
             HIRExpression::ParameterReference(expression) => expression.span(),
             HIRExpression::PlaceRead(expression) => expression.span(),
+            HIRExpression::StoredFieldProjection(expression) => expression.span(),
             HIRExpression::Call(expression) => expression.span(),
             HIRExpression::StructConstruction(expression) => expression.span(),
         }
@@ -1372,6 +1379,7 @@ impl HIRExpression {
             HIRExpression::IntegerLiteral(expression) => expression.checked_type(),
             HIRExpression::ParameterReference(expression) => expression.checked_type(),
             HIRExpression::PlaceRead(expression) => expression.checked_type(),
+            HIRExpression::StoredFieldProjection(expression) => expression.checked_type(),
             HIRExpression::Call(expression) => expression.checked_type(),
             HIRExpression::StructConstruction(expression) => expression.checked_type(),
         }
@@ -1386,6 +1394,7 @@ impl HIRExpression {
         match self {
             Self::Error(_) => true,
             Self::Coercion(expression) => expression.operand.contains_error(),
+            Self::StoredFieldProjection(expression) => expression.base().contains_error(),
             Self::Call(expression) => expression.arguments.iter().any(Self::contains_error),
             Self::StructConstruction(expression) => expression
                 .initializers
@@ -7629,6 +7638,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                     summary.then(&self.summarize_expression_control_flow(argument))
                 })
                 .then(&self.summarize_expression_result_control_flow(expression.checked_type())),
+            HIRExpression::StoredFieldProjection(expression) => self
+                .summarize_expression_control_flow(expression.base())
+                .then(&self.summarize_expression_result_control_flow(expression.checked_type())),
             HIRExpression::StructConstruction(expression) => expression
                 .initializers()
                 .iter()
@@ -9254,6 +9266,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
             HIRExpression::Unit(_)
             | HIRExpression::BooleanLiteral(_)
+            | HIRExpression::StoredFieldProjection(_)
             | HIRExpression::StructConstruction(_)
             | HIRExpression::PlaceRead(_) => Some(SpecializationArgument::RuntimeOnly {
                 checked_type: expression.checked_type(),
@@ -9764,10 +9777,10 @@ impl<'program> HIRTreeDumper<'program> {
     }
 
     fn dump_assignment_statement(&mut self, statement: &HIRAssignmentStatement) {
-        let HIRPlace::Local(destination) = statement.destination();
+        let destination = statement.destination();
         self.line(format_args!(
-            "assign local#{} : {}",
-            destination.binding().ordinal(),
+            "assign {} : {}",
+            self.format_place(destination),
             format_diagnostic_display(&self.types.display(destination.stored_type())),
         ));
         self.indented(|dumper| dumper.dump_expression(statement.value()));
@@ -9815,12 +9828,28 @@ impl<'program> HIRTreeDumper<'program> {
                 format_diagnostic_display(&self.types.display(expression.checked_type()))
             )),
             HIRExpression::PlaceRead(expression) => {
-                let HIRPlace::Local(place) = expression.place();
                 self.line(format_args!(
-                    "read local#{} : {}",
-                    place.binding().ordinal(),
+                    "read {} : {}",
+                    self.format_place(expression.place()),
                     format_diagnostic_display(&self.types.display(expression.checked_type()))
                 ));
+            }
+            HIRExpression::StoredFieldProjection(expression) => {
+                let field = self
+                    .structs
+                    .field(expression.field())
+                    .expect("checked value projections retain local nominal fields");
+                let owner = self
+                    .structs
+                    .definition(expression.field().owner())
+                    .expect("checked projection fields retain their nominal owner");
+                self.line(format_args!(
+                    "project {}.{} : {}",
+                    owner.name(),
+                    field.name(),
+                    format_diagnostic_display(&self.types.display(expression.checked_type()))
+                ));
+                self.indented(|dumper| dumper.dump_expression(expression.base()));
             }
             HIRExpression::Call(expression) => {
                 let callee = self.format_call_callee(expression);
@@ -9853,6 +9882,22 @@ impl<'program> HIRTreeDumper<'program> {
                 });
             }
         }
+    }
+
+    /// Formats one local-rooted place without discarding its nominal field path.
+    fn format_place(&self, place: &HIRPlace) -> String {
+        let mut rendered = format!("local#{}", place.root_local().binding().ordinal());
+        if let HIRPlace::StoredField(place) = place {
+            for projection in place.projections() {
+                let field = self
+                    .structs
+                    .field(projection.field())
+                    .expect("checked place projections retain local nominal fields");
+                rendered.push('.');
+                rendered.push_str(field.name());
+            }
+        }
+        rendered
     }
 
     fn dump_coercion_expression(&mut self, expression: &HIRCoercionExpression) {
