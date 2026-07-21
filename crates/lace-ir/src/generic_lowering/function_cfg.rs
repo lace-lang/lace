@@ -66,8 +66,8 @@ use lace_source::Span;
 use crate::generic_cfg_builder::{GenericLIRCFGConstructionError, GenericLIRFunctionBuilder};
 use crate::{
     GenericLIRBlockID, GenericLIRBranchDestination, GenericLIRCallableReference,
-    GenericLIRFunction, GenericLIRFunctionID, GenericLIRInstructionKind, GenericLIRTerminatorKind,
-    GenericLIRType, GenericLIRValueID,
+    GenericLIRFunction, GenericLIRFunctionID, GenericLIRInstructionKind,
+    GenericLIRStructFieldInitializer, GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID,
 };
 
 use super::Lowerer;
@@ -769,6 +769,27 @@ impl CheckedFunctionCFGLowerer {
                     call.checked_type(),
                     call.span(),
                     lowerer,
+                )
+            }
+            HIRExpression::StructConstruction(construction) => {
+                let initializers = construction
+                    .initializers()
+                    .iter()
+                    .map(|initializer| GenericLIRStructFieldInitializer {
+                        field: lowerer.lower_struct_field(initializer.field()),
+                        value: self.lower_expression(initializer.value(), lowerer),
+                    })
+                    .collect();
+                let result_type =
+                    lowerer.lower_checked_type(construction.checked_type(), &self.normalization);
+                let structure = lowerer.ensure_struct(construction.constructor().owner());
+                self.emit_instruction(
+                    result_type,
+                    Some(construction.span()),
+                    GenericLIRInstructionKind::ConstructStruct {
+                        structure,
+                        initializers,
+                    },
                 )
             }
         }

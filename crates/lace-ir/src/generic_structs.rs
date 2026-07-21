@@ -13,7 +13,7 @@
 
 use lace_source::Span;
 
-use crate::{GenericLIRDeclarationID, GenericLIRProgramID, GenericLIRType};
+use crate::{GenericLIRDeclarationID, GenericLIRProgramID, GenericLIRType, GenericLIRValueID};
 
 /// Identifies one nominal struct definition owned by a generic-LIR program.
 ///
@@ -66,6 +66,34 @@ impl GenericLIRFieldID {
     ///
     pub const fn ordinal(self) -> usize {
         self.ordinal
+    }
+}
+
+/// One exact field operand of a generic-LIR struct construction.
+///
+/// Field identity is intentionally redundant with vector position. That
+/// redundancy lets publication validation reject omitted, reordered, or
+/// foreign same-shaped fields before later aggregate operations consume the
+/// instruction. `value` remains an ordinary typed SSA operand, including for
+/// logical `Unit` fields that a physical backend may eventually erase.
+///
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GenericLIRStructFieldInitializer {
+    pub(crate) field: GenericLIRFieldID,
+    pub(crate) value: GenericLIRValueID,
+}
+
+impl GenericLIRStructFieldInitializer {
+    /// Returns the exact nominal field initialized by this operand.
+    ///
+    pub const fn field(self) -> GenericLIRFieldID {
+        self.field
+    }
+
+    /// Returns the typed SSA value assigned to the field.
+    ///
+    pub const fn value(self) -> GenericLIRValueID {
+        self.value
     }
 }
 

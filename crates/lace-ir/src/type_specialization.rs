@@ -434,6 +434,11 @@ fn materialize_instruction(
             assert!(closed.materialization.is_none());
             TypeSpecializedInstructionKind::IntegerConstant(*value)
         }
+        GenericLIRInstructionKind::ConstructStruct { .. } => {
+            unreachable!(
+                "specialization planning rejects struct construction before type-specialized LIR"
+            )
+        }
         GenericLIRInstructionKind::MaterializeCompileTimeTerm { .. } => {
             let Some(PlannedRuntimeMaterialization::Int32 { value, .. }) = closed.materialization
             else {

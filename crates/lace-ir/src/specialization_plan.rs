@@ -785,6 +785,13 @@ impl<'program> Planner<'program> {
                     GenericLIRInstructionKind::UnitConstant
                     | GenericLIRInstructionKind::BooleanConstant(_)
                     | GenericLIRInstructionKind::IntegerConstant(_) => {}
+                    GenericLIRInstructionKind::ConstructStruct { .. } => {
+                        return Err(self.diagnostic(
+                            "type specialization does not support struct construction yet",
+                            instruction.source_span().or(declaration_span),
+                            "this memberwise construction is currently preserved only through Generic LIR",
+                        ));
+                    }
                     GenericLIRInstructionKind::Call { callable, .. } => {
                         let target = match callable {
                             GenericLIRCallableReference::KernelIntrinsic(intrinsic) => {

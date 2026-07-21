@@ -1,0 +1,15 @@
+// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+
+struct Point
+{
+    let x: Int32
+}
+
+func invalid() -> Point
+{
+    return Point(x: true)
+}
+
+// CHECK: error: expected `Int32`, found `Bool`
+// CHECK: expression has the wrong type
+// CHECK: stored field type declared here

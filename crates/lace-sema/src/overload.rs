@@ -849,7 +849,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .iter()
                     .enumerate()
                     .map(|(ordinal, parameter)| {
-                        MatchableParameter::new(ordinal, parameter, ParameterProvision::Required)
+                        MatchableParameter::new(
+                            ordinal,
+                            parameter.external_label(),
+                            ParameterProvision::Required,
+                        )
                     })
                     .collect::<Vec<_>>();
                 let argument_match = match_arguments(
@@ -1344,7 +1348,11 @@ impl<'syntax> SemanticChecker<'syntax> {
             .iter()
             .enumerate()
             .map(|(ordinal, parameter)| {
-                MatchableParameter::new(ordinal, parameter, ParameterProvision::Required)
+                MatchableParameter::new(
+                    ordinal,
+                    parameter.external_label(),
+                    ParameterProvision::Required,
+                )
             })
             .collect::<Vec<_>>();
         match match_arguments(&parameters, written_arguments, notation) {

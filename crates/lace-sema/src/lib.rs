@@ -34,6 +34,7 @@ mod semantic_database;
 mod solver;
 mod specialization;
 mod struct_checking;
+mod struct_construction;
 mod structs;
 mod types;
 mod while_checking;
@@ -104,6 +105,7 @@ pub use semantic_database::{
     SemanticQueryCyclePolicy,
 };
 pub use specialization::{GenericSpecializationError, SpecializationArgument};
+pub use struct_construction::{HIRStructConstructionExpression, HIRStructFieldInitializer};
 pub use structs::{
     DeclarationVisibility, MemberwiseConstructorParameterSignature, MemberwiseConstructorSignature,
     MemberwiseConstructorVisibility, MemberwiseConstructorVisibilityBlocker, StoredField,
@@ -518,7 +520,7 @@ impl CheckedProgram {
 /// The dump is intended for tests and early compiler debugging, not as a stable
 /// interchange format.
 pub fn dump_hir_program(program: &CheckedProgram) -> String {
-    let mut dumper = HIRTreeDumper::new(program.types(), program.declarations());
+    let mut dumper = HIRTreeDumper::new(program.types(), program.declarations(), program.structs());
 
     for module in program.modules() {
         dumper.dump_module(module);
@@ -1340,6 +1342,8 @@ pub enum HIRExpression {
     PlaceRead(Box<HIRPlaceReadExpression>),
     /// A direct call whose selected declaration is preserved by identity.
     Call(Box<HIRCallExpression>),
+    /// A nominal product value initialized through its synthetic constructor.
+    StructConstruction(Box<HIRStructConstructionExpression>),
 }
 
 impl HIRExpression {
@@ -1354,6 +1358,7 @@ impl HIRExpression {
             HIRExpression::ParameterReference(expression) => expression.span(),
             HIRExpression::PlaceRead(expression) => expression.span(),
             HIRExpression::Call(expression) => expression.span(),
+            HIRExpression::StructConstruction(expression) => expression.span(),
         }
     }
 
@@ -1368,6 +1373,7 @@ impl HIRExpression {
             HIRExpression::ParameterReference(expression) => expression.checked_type(),
             HIRExpression::PlaceRead(expression) => expression.checked_type(),
             HIRExpression::Call(expression) => expression.checked_type(),
+            HIRExpression::StructConstruction(expression) => expression.checked_type(),
         }
     }
 
@@ -1381,6 +1387,10 @@ impl HIRExpression {
             Self::Error(_) => true,
             Self::Coercion(expression) => expression.operand.contains_error(),
             Self::Call(expression) => expression.arguments.iter().any(Self::contains_error),
+            Self::StructConstruction(expression) => expression
+                .initializers
+                .iter()
+                .any(|initializer| initializer.value.contains_error()),
             Self::Unit(_)
             | Self::BooleanLiteral(_)
             | Self::IntegerLiteral(_)
@@ -7619,6 +7629,13 @@ impl<'syntax> SemanticChecker<'syntax> {
                     summary.then(&self.summarize_expression_control_flow(argument))
                 })
                 .then(&self.summarize_expression_result_control_flow(expression.checked_type())),
+            HIRExpression::StructConstruction(expression) => expression
+                .initializers()
+                .iter()
+                .fold(HIRControlFlowSummary::normal(), |summary, initializer| {
+                    summary.then(&self.summarize_expression_control_flow(initializer.value()))
+                })
+                .then(&self.summarize_expression_result_control_flow(expression.checked_type())),
             HIRExpression::Unit(_)
             | HIRExpression::BooleanLiteral(_)
             | HIRExpression::IntegerLiteral(_)
@@ -8258,6 +8275,44 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .declarations
                     .lookup(environment.body_scope, callee_syntax.name().text())
                 {
+                    let declaration = candidate.declaration();
+                    let content_kind = self
+                        .declarations
+                        .content(declaration.content())
+                        .expect("a unique lookup candidate has indexed declaration content")
+                        .kind()
+                        .clone();
+                    let constructed_structure = match content_kind {
+                        DeclContentKind::Struct(structure) => Some(structure.struct_id()),
+                        DeclContentKind::Alias(_) => {
+                            let alias_value =
+                                self.query_alias_value(Some(inference_root), declaration);
+                            if alias_value.contains_error() {
+                                return PrecheckedExpression::Checked(HIRExpression::Error(
+                                    HIRErrorExpression::new(expression.span(), self.types.error()),
+                                ));
+                            }
+                            self.types
+                                .project_type_term(alias_value)
+                                .ok()
+                                .and_then(|type_| match self.types.data(type_.type_id()) {
+                                    Some(TypeData::Struct(structure)) => Some(structure),
+                                    _ => None,
+                                })
+                        }
+                        _ => None,
+                    };
+                    if let Some(structure) = constructed_structure {
+                        return self.precheck_memberwise_struct_construction(
+                            inference_root,
+                            expression,
+                            callee_syntax,
+                            structure,
+                            &written_arguments,
+                            environment,
+                        );
+                    }
+
                     let is_generic_function = self
                         .declarations
                         .content(candidate.declaration().content())
@@ -8456,7 +8511,11 @@ impl<'syntax> SemanticChecker<'syntax> {
             .iter()
             .enumerate()
             .map(|(ordinal, parameter)| {
-                MatchableParameter::new(ordinal, parameter, ParameterProvision::Required)
+                MatchableParameter::new(
+                    ordinal,
+                    parameter.external_label(),
+                    ParameterProvision::Required,
+                )
             })
             .collect::<Vec<_>>();
         let argument_match = match match_arguments(
@@ -9195,6 +9254,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
             HIRExpression::Unit(_)
             | HIRExpression::BooleanLiteral(_)
+            | HIRExpression::StructConstruction(_)
             | HIRExpression::PlaceRead(_) => Some(SpecializationArgument::RuntimeOnly {
                 checked_type: expression.checked_type(),
             }),
@@ -9514,15 +9574,21 @@ impl<'syntax> SemanticChecker<'syntax> {
 struct HIRTreeDumper<'program> {
     types: &'program TypeStore,
     declarations: &'program DeclarationIndex,
+    structs: &'program StructStore,
     output: String,
     indent: usize,
 }
 
 impl<'program> HIRTreeDumper<'program> {
-    fn new(types: &'program TypeStore, declarations: &'program DeclarationIndex) -> Self {
+    fn new(
+        types: &'program TypeStore,
+        declarations: &'program DeclarationIndex,
+        structs: &'program StructStore,
+    ) -> Self {
         Self {
             types,
             declarations,
+            structs,
             output: String::new(),
             indent: 0,
         }
@@ -9766,6 +9832,23 @@ impl<'program> HIRTreeDumper<'program> {
                 self.indented(|dumper| {
                     for argument in expression.arguments() {
                         dumper.dump_expression(argument);
+                    }
+                });
+            }
+            HIRExpression::StructConstruction(expression) => {
+                self.line(format_args!(
+                    "construct {} : {}",
+                    expression.callee_spelling(),
+                    format_diagnostic_display(&self.types.display(expression.checked_type()))
+                ));
+                self.indented(|dumper| {
+                    for initializer in expression.initializers() {
+                        let field = dumper
+                            .structs
+                            .field(initializer.field())
+                            .expect("checked construction initializers retain local fields");
+                        dumper.line(format_args!("field {}", field.name()));
+                        dumper.indented(|dumper| dumper.dump_expression(initializer.value()));
                     }
                 });
             }

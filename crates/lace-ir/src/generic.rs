@@ -35,7 +35,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use lace_source::Span;
 
 use crate::{
-    GenericLIRFieldID, GenericLIRStoredField, GenericLIRStructDefinition, GenericLIRStructID,
+    GenericLIRFieldID, GenericLIRStoredField, GenericLIRStructDefinition,
+    GenericLIRStructFieldInitializer, GenericLIRStructID,
 };
 
 static NEXT_GENERIC_LIR_PROGRAM_ID: AtomicU64 = AtomicU64::new(1);
@@ -2328,6 +2329,16 @@ pub enum GenericLIRInstructionKind {
     BooleanConstant(bool),
     /// Defines a signed value of the built-in integer type carried by the result.
     IntegerConstant(i128),
+    /// Produces one complete nominal product from declaration-ordered fields.
+    ///
+    ConstructStruct {
+        /// The exact nominal definition whose value is produced.
+        ///
+        structure: GenericLIRStructID,
+        /// Complete field/value pairs in declaration and evaluation order.
+        ///
+        initializers: Vec<GenericLIRStructFieldInitializer>,
+    },
     Call {
         callable: GenericLIRCallableReference,
         arguments: Vec<GenericLIRValueID>,

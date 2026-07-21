@@ -1,0 +1,23 @@
+// RUN: %{lace} compile %s --emit lir | %{filecheck} %s
+
+struct Point
+{
+    let x: Int32
+    let y: Int32
+}
+
+func first() -> Int32 { return 1 }
+func second() -> Int32 { return 2 }
+
+func make() -> Point
+{
+    return Point(x: first(), y: second())
+}
+
+// CHECK-LABEL: function make -> Point
+// CHECK-NEXT: block block<0>() [entry] [display: entry]
+// CHECK-NEXT: %0 = call first() : Int32
+// CHECK-NEXT: %1 = call second() : Int32
+// CHECK-NEXT: %2 = construct Point(x: %0, y: %1) : Point
+// CHECK-NEXT: return %2
+// CHECK-NOT: materialize

@@ -25,9 +25,9 @@ use crate::{
     GenericLIRCompileTimeTermID, GenericLIRCompileTimeTermKind, GenericLIRCompileTimeTermType,
     GenericLIRConcreteValue, GenericLIRDeclarationID, GenericLIRDeclarationKind,
     GenericLIRFunction, GenericLIRFunctionReference, GenericLIRGenericID, GenericLIRInstruction,
-    GenericLIRInstructionKind, GenericLIRProgram, GenericLIRSubstitutionEnvironmentID,
-    GenericLIRSubstitutionEnvironmentKind, GenericLIRTerminatorKind, GenericLIRType,
-    GenericLIRValueID, LIRKernelCallContract,
+    GenericLIRInstructionKind, GenericLIRProgram, GenericLIRStructFieldInitializer,
+    GenericLIRStructID, GenericLIRSubstitutionEnvironmentID, GenericLIRSubstitutionEnvironmentKind,
+    GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID, LIRKernelCallContract,
 };
 
 mod struct_definitions;
@@ -344,6 +344,15 @@ impl<'program> FunctionValidator<'program> {
                 result_type.is_builtin_integer(),
                 "an integer constant has a built-in integer type"
             ),
+            GenericLIRInstructionKind::ConstructStruct {
+                structure,
+                initializers,
+            } => self.validate_struct_construction(
+                instruction.result_type(),
+                *structure,
+                initializers,
+                use_location,
+            ),
             GenericLIRInstructionKind::MaterializeCompileTimeTerm { term } => {
                 let materialized_type = self.materialized_term_runtime_type(*term);
                 self.assert_same_type(
@@ -361,6 +370,51 @@ impl<'program> FunctionValidator<'program> {
                 arguments,
                 use_location,
             ),
+        }
+    }
+
+    /// Proves complete, ordered, and well-typed nominal initialization.
+    ///
+    /// The operation redundantly carries its nominal identity, initializer
+    /// field identities, and result type. Joining all three facts against the
+    /// published definition detects omissions, reordering, and same-shaped
+    /// foreign fields rather than trusting vector position or structural type
+    /// equality alone. Operand validation also proves source-order definitions
+    /// are available before the aggregate value comes into existence.
+    ///
+    fn validate_struct_construction(
+        &self,
+        result_type: GenericLIRType,
+        structure: GenericLIRStructID,
+        initializers: &[GenericLIRStructFieldInitializer],
+        use_location: ValueUseLocation,
+    ) {
+        let definition = self
+            .program
+            .struct_definition(structure)
+            .expect("a constructed struct belongs to its generic LIR program");
+        self.assert_same_type(
+            result_type,
+            definition.type_(),
+            "a struct construction result has its exact nominal type",
+        );
+        assert_eq!(
+            initializers.len(),
+            definition.fields().len(),
+            "a struct construction initializes every stored field exactly once",
+        );
+        for (initializer, field) in initializers.iter().zip(definition.fields()) {
+            assert_eq!(
+                initializer.field(),
+                field.id(),
+                "a struct construction preserves exact field identity and declaration order",
+            );
+            let value_type = self.require_available_value(initializer.value(), use_location);
+            self.assert_same_type(
+                value_type,
+                field.declared_type(),
+                "a struct initializer value has its stored field's declared type",
+            );
         }
     }
 
@@ -1100,6 +1154,90 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "a struct construction initializes every stored field exactly once")]
+    fn struct_construction_rejects_a_missing_initializer() {
+        let program = lower(struct_construction_fixture());
+        let mut make = function_named(&program, "make").clone();
+        construction_initializers_mut(&mut make).pop();
+
+        assert_function_is_well_formed(&program, &make);
+    }
+
+    #[test]
+    #[should_panic(expected = "a constructed struct belongs to its generic LIR program")]
+    fn struct_construction_rejects_a_foreign_nominal_identity() {
+        let program = lower(struct_construction_fixture());
+        let foreign = lower(struct_construction_fixture());
+        let foreign_structure = struct_named(&foreign, "Pair").id();
+        let mut make = function_named(&program, "make").clone();
+        let GenericLIRInstructionKind::ConstructStruct { structure, .. } =
+            &mut make.blocks[0].instructions[0].kind
+        else {
+            panic!("the construction fixture should contain one aggregate instruction")
+        };
+        *structure = foreign_structure;
+
+        assert_function_is_well_formed(&program, &make);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a struct construction preserves exact field identity and declaration order"
+    )]
+    fn struct_construction_rejects_an_equal_shaped_foreign_field() {
+        let program = lower(struct_construction_fixture());
+        let foreign_field = struct_named(&program, "Other").fields()[0].id();
+        let mut make = function_named(&program, "make").clone();
+        construction_initializers_mut(&mut make)[0].field = foreign_field;
+
+        assert_function_is_well_formed(&program, &make);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a struct construction preserves exact field identity and declaration order"
+    )]
+    fn struct_construction_rejects_reordered_fields() {
+        let program = lower(struct_construction_fixture());
+        let mut make = function_named(&program, "make").clone();
+        construction_initializers_mut(&mut make).swap(0, 1);
+
+        assert_function_is_well_formed(&program, &make);
+    }
+
+    #[test]
+    #[should_panic(expected = "a struct initializer value has its stored field's declared type")]
+    fn struct_construction_rejects_an_operand_with_the_wrong_type() {
+        let program = lower(struct_construction_fixture());
+        let mut make = function_named(&program, "make").clone();
+        construction_initializers_mut(&mut make)[0].value = make.parameters[1].value;
+
+        assert_function_is_well_formed(&program, &make);
+    }
+
+    #[test]
+    #[should_panic(expected = "a struct construction result has its exact nominal type")]
+    fn struct_construction_rejects_the_wrong_nominal_result_type() {
+        let program = lower(struct_construction_fixture());
+        let foreign_type = struct_named(&program, "Other").type_();
+        let mut make = function_named(&program, "make").clone();
+        make.blocks[0].instructions[0].result_type = foreign_type;
+
+        assert_function_is_well_formed(&program, &make);
+    }
+
+    #[test]
+    #[should_panic(expected = "an instruction result precedes every use in its block")]
+    fn struct_construction_rejects_its_own_not_yet_available_result() {
+        let program = lower(struct_construction_fixture());
+        let mut make = function_named(&program, "make").clone();
+        let construction_result = make.blocks[0].instructions[0].result;
+        construction_initializers_mut(&mut make)[0].value = construction_result;
+
+        assert_function_is_well_formed(&program, &make);
+    }
+
+    #[test]
     fn kernel_call_contract_accepts_the_exact_widening_signature_at_publication() {
         let mut program = lower(kernel_call_fixture());
         let mut caller = function_named(&program, "caller").clone();
@@ -1348,6 +1486,42 @@ mod tests {
                     == Some(name)
             })
             .unwrap_or_else(|| panic!("{name} should lower to a function"))
+    }
+
+    fn struct_named<'program>(
+        program: &'program GenericLIRProgram,
+        name: &str,
+    ) -> &'program crate::GenericLIRStructDefinition {
+        program
+            .struct_definitions()
+            .iter()
+            .find(|definition| {
+                program
+                    .declaration(definition.declaration())
+                    .and_then(|declaration| program.binding(declaration.binding()))
+                    .and_then(|binding| binding.name().text())
+                    == Some(name)
+            })
+            .unwrap_or_else(|| panic!("{name} should lower to a struct definition"))
+    }
+
+    fn construction_initializers_mut(
+        function: &mut GenericLIRFunction,
+    ) -> &mut Vec<GenericLIRStructFieldInitializer> {
+        let GenericLIRInstructionKind::ConstructStruct { initializers, .. } =
+            &mut function.blocks[0].instructions[0].kind
+        else {
+            panic!("the construction fixture should contain one aggregate instruction")
+        };
+        initializers
+    }
+
+    fn struct_construction_fixture() -> &'static str {
+        "struct Pair { let value: Int32\n let marker: Unit }\n\
+         struct Other { let value: Int32\n let marker: Unit }\n\
+         func make(value: Int32, marker: Unit) -> Pair {\n\
+             return Pair(value: value, marker: marker)\n\
+         }\n"
     }
 
     fn executable_binary_int32_intrinsics() -> [GenericLIRKernelIntrinsic; 4] {

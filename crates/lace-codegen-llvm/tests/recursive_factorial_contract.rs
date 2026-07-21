@@ -197,6 +197,7 @@ fn generic_function_calls(function: &GenericLIRFunction) -> Vec<GenericLIRFuncti
             GenericLIRInstructionKind::UnitConstant
             | GenericLIRInstructionKind::BooleanConstant(_)
             | GenericLIRInstructionKind::IntegerConstant(_)
+            | GenericLIRInstructionKind::ConstructStruct { .. }
             | GenericLIRInstructionKind::MaterializeCompileTimeTerm { .. } => None,
             GenericLIRInstructionKind::Call {
                 callable: GenericLIRCallableReference::KernelIntrinsic(intrinsic),

@@ -361,6 +361,31 @@ impl<'program> GenericLIRTreeDumper<'program> {
             GenericLIRInstructionKind::IntegerConstant(value) => {
                 self.line(format_args!("{result} = integer {value} : {result_type}"))
             }
+            GenericLIRInstructionKind::ConstructStruct {
+                structure,
+                initializers,
+            } => {
+                let definition = self
+                    .program
+                    .struct_definition(*structure)
+                    .expect("a construction's nominal identity belongs to its LIR program");
+                let fields = initializers
+                    .iter()
+                    .map(|initializer| {
+                        let field = definition
+                            .fields()
+                            .get(initializer.field().ordinal())
+                            .filter(|field| field.id() == initializer.field())
+                            .expect("validated construction fields resolve by exact identity");
+                        format!("{}: {}", field.name(), value_name(initializer.value()))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.line(format_args!(
+                    "{result} = construct {}({fields}) : {result_type}",
+                    self.declaration_name(definition.declaration()),
+                ));
+            }
             GenericLIRInstructionKind::MaterializeCompileTimeTerm { term } => {
                 let term = self.render_term(*term);
                 self.line(format_args!(

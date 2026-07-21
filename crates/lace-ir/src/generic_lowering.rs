@@ -52,7 +52,7 @@ use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_sema::{
     BuiltinType, CheckedProgram, CheckedTypeTerm, CompileTimeIntrinsic, CompileTimeNormalForm,
     ConcreteValue, ConformanceEvidence, ConformanceWitnessID, DeclBindingID, DeclContentID,
-    DeclContentKind, DeclName, DeclOrigin, DeclRef, GenericConformanceRequirement,
+    DeclContentKind, DeclName, DeclOrigin, DeclRef, FieldID, GenericConformanceRequirement,
     GenericParameterSignature, HIRBlock, HIRDeclaration, HIRExpression, HIRFunction,
     HIRFunctionCompletion, HIRStatement, ImplementationKind, KernelIntrinsic,
     NeutralCompileTimeTerm, NormalizationEnvironment, ProtocolConstructorID, ProtocolPropositionID,
@@ -537,6 +537,27 @@ impl<'program> Lowerer<'program> {
         self.struct_keys.push(key);
         self.struct_definitions.push(None);
         id
+    }
+
+    /// Translates one semantic field after proving its exact nominal owner.
+    ///
+    /// Field ordinals are stable only within their owner. Resolving through
+    /// the semantic store before rebuilding that structural identity prevents
+    /// a foreign or unknown field from being smuggled into aggregate LIR by an
+    /// apparently plausible ordinal.
+    ///
+    fn lower_struct_field(&mut self, field: FieldID) -> GenericLIRFieldID {
+        let stored = self
+            .program
+            .structs()
+            .field(field)
+            .expect("checked HIR construction fields resolve in the semantic struct store");
+        assert_eq!(
+            stored.id(),
+            field,
+            "semantic field lookup preserves exact owner-qualified identity",
+        );
+        GenericLIRFieldID::new(self.ensure_struct(field.owner()), field.ordinal())
     }
 
     fn ensure_function(&mut self, key: DeclContentID) -> GenericLIRFunctionID {
@@ -1906,6 +1927,13 @@ impl<'program> Lowerer<'program> {
                 self.lower_callable(call.callee());
                 for argument in call.arguments() {
                     self.discover_expression(argument);
+                }
+            }
+            HIRExpression::StructConstruction(construction) => {
+                self.ensure_struct(construction.constructor().owner());
+                for initializer in construction.initializers() {
+                    self.lower_struct_field(initializer.field());
+                    self.discover_expression(initializer.value());
                 }
             }
             HIRExpression::Coercion(coercion) => {

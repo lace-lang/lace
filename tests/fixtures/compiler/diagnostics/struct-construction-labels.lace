@@ -1,0 +1,18 @@
+// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+
+struct Point
+{
+    let x: Int32
+    let y: Int32
+}
+
+func invalid() -> Point
+{
+    return Point(y: missing, x: unknown)
+}
+
+// CHECK: error: argument labels are out of declaration order
+// CHECK: label `y` appears before required label `x`
+// CHECK: required stored field declared here
+// CHECK-NOT: unknown name `missing`
+// CHECK-NOT: unknown name `unknown`

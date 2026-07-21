@@ -1,0 +1,15 @@
+// RUN: not %{lace} compile %s --emit llvm-ir 2>&1 | %{filecheck} %s
+
+struct Point
+{
+    let x: Int32
+}
+
+func make() -> Point
+{
+    return Point(x: 1)
+}
+
+// CHECK: error: type specialization does not support struct construction yet
+// CHECK: this memberwise construction is currently preserved only through Generic LIR
+// CHECK-NOT: panicked

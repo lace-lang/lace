@@ -2,9 +2,10 @@
 //!
 //! A call first contributes an ordered sequence of written argument records.
 //! Candidate-independent validation rejects duplicate written labels exactly
-//! once. A callable then contributes canonical parameter descriptors together
-//! with provision facts that do not participate in callable identity: whether
-//! a parameter may be omitted or has already been supplied by call notation.
+//! once. The selected invocation target then contributes canonical parameter
+//! descriptors together with provision facts that do not participate in its
+//! identity: whether a parameter may be omitted or has already been supplied
+//! by call notation.
 //! Matching combines those two inputs without inspecting expression types,
 //! conversions, inference state, or declaration source names.
 //!
@@ -19,8 +20,6 @@
 use std::collections::HashMap;
 
 use lace_source::Span;
-
-use crate::CallableParameterSignature;
 
 /// Owned source evidence attached to one written external label.
 ///
@@ -196,7 +195,7 @@ pub(super) enum ParameterProvision {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct MatchableParameter<'signature> {
     ordinal: usize,
-    signature: &'signature CallableParameterSignature,
+    external_label: Option<&'signature str>,
     provision: ParameterProvision,
 }
 
@@ -205,18 +204,18 @@ impl<'signature> MatchableParameter<'signature> {
     ///
     pub(super) const fn new(
         ordinal: usize,
-        signature: &'signature CallableParameterSignature,
+        external_label: Option<&'signature str>,
         provision: ParameterProvision,
     ) -> Self {
         Self {
             ordinal,
-            signature,
+            external_label,
             provision,
         }
     }
 
     fn external_label(self) -> Option<&'signature str> {
-        self.signature.external_label()
+        self.external_label
     }
 }
 
@@ -261,8 +260,9 @@ impl ArgumentMatch {
 /// One candidate-specific reason that ordered arguments do not match.
 ///
 /// Label failures retain the written argument's source-order ordinal in
-/// addition to exact spans. Aggregate overload diagnostics can therefore name
-/// the same reader-visible position without rediscovering it from source text.
+/// addition to exact spans. Overload summaries and selected aggregate
+/// diagnostics can therefore name the same reader-visible position without
+/// rediscovering it from source text.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum ArgumentMatchFailure {
@@ -288,6 +288,9 @@ pub(super) enum ArgumentMatchFailure {
         argument_ordinal: usize,
         label_span: Span,
         spelling: String,
+        /// The current parameter that rejected the label, when one remains.
+        ///
+        blocking_parameter_ordinal: Option<usize>,
         context: UnexpectedLabelContext,
     },
     /// A known label names another writable slot outside the monotonic position.
@@ -301,6 +304,9 @@ pub(super) enum ArgumentMatchFailure {
         label_span: Span,
         spelling: String,
         expected_label: Option<String>,
+        /// The earlier parameter that must be supplied next, when one remains.
+        ///
+        blocking_parameter_ordinal: Option<usize>,
     },
 }
 
@@ -434,6 +440,7 @@ fn classify_label_mismatch(
                 label_span: label.span(),
                 spelling: label.spelling().to_owned(),
                 expected_label: Some(expected_label.to_owned()),
+                blocking_parameter_ordinal: Some(parameter.ordinal),
             };
         }
     }
@@ -442,6 +449,7 @@ fn classify_label_mismatch(
         argument_ordinal,
         label_span: label.span(),
         spelling: label.spelling().to_owned(),
+        blocking_parameter_ordinal: Some(parameter.ordinal),
         context: expected_label.map_or(UnexpectedLabelContext::PositionalParameter, |label| {
             UnexpectedLabelContext::RequiredLabel(label.to_owned())
         }),
@@ -473,12 +481,14 @@ fn classify_argument_after_parameter_exhaustion(
                     label_span: label.span(),
                     spelling: label.spelling().to_owned(),
                     expected_label: None,
+                    blocking_parameter_ordinal: None,
                 };
             }
             return ArgumentMatchFailure::UnexpectedLabel {
                 argument_ordinal,
                 label_span: label.span(),
                 spelling: label.spelling().to_owned(),
+                blocking_parameter_ordinal: None,
                 context: UnexpectedLabelContext::NoRemainingParameter,
             };
         }
@@ -526,9 +536,21 @@ mod tests {
             parameter(&types, Some("using")),
         ];
         let parameters = [
-            MatchableParameter::new(0, &signatures[0], ParameterProvision::Required),
-            MatchableParameter::new(1, &signatures[1], ParameterProvision::Omittable),
-            MatchableParameter::new(2, &signatures[2], ParameterProvision::Omittable),
+            MatchableParameter::new(
+                0,
+                signatures[0].external_label(),
+                ParameterProvision::Required,
+            ),
+            MatchableParameter::new(
+                1,
+                signatures[1].external_label(),
+                ParameterProvision::Omittable,
+            ),
+            MatchableParameter::new(
+                2,
+                signatures[2].external_label(),
+                ParameterProvision::Omittable,
+            ),
         ];
         let [to_span, using_span] = spans::<2>();
         let arguments = validated([
@@ -548,8 +570,16 @@ mod tests {
         let types = TypeStore::new(SemanticProgramID::fresh());
         let signatures = [parameter(&types, None), parameter(&types, None)];
         let parameters = [
-            MatchableParameter::new(0, &signatures[0], ParameterProvision::Omittable),
-            MatchableParameter::new(1, &signatures[1], ParameterProvision::Omittable),
+            MatchableParameter::new(
+                0,
+                signatures[0].external_label(),
+                ParameterProvision::Omittable,
+            ),
+            MatchableParameter::new(
+                1,
+                signatures[1].external_label(),
+                ParameterProvision::Omittable,
+            ),
         ];
         let [argument_span] = spans::<1>();
         let arguments = validated([WrittenArgument::new(argument_span, None)]);
@@ -569,8 +599,16 @@ mod tests {
             parameter(&types, Some("value")),
         ];
         let parameters = [
-            MatchableParameter::new(0, &signatures[0], ParameterProvision::SuppliedImplicitly),
-            MatchableParameter::new(1, &signatures[1], ParameterProvision::Required),
+            MatchableParameter::new(
+                0,
+                signatures[0].external_label(),
+                ParameterProvision::SuppliedImplicitly,
+            ),
+            MatchableParameter::new(
+                1,
+                signatures[1].external_label(),
+                ParameterProvision::Required,
+            ),
         ];
         let [argument_span] = spans::<1>();
         let arguments = validated([labeled_argument("value", argument_span)]);
@@ -590,8 +628,16 @@ mod tests {
             parameter(&types, Some("right")),
         ];
         let parameters = [
-            MatchableParameter::new(0, &signatures[0], ParameterProvision::Required),
-            MatchableParameter::new(1, &signatures[1], ParameterProvision::Required),
+            MatchableParameter::new(
+                0,
+                signatures[0].external_label(),
+                ParameterProvision::Required,
+            ),
+            MatchableParameter::new(
+                1,
+                signatures[1].external_label(),
+                ParameterProvision::Required,
+            ),
         ];
         let [left_span, right_span] = spans::<2>();
         let arguments = validated([
@@ -618,8 +664,16 @@ mod tests {
             parameter(&types, Some("to")),
         ];
         let parameters = [
-            MatchableParameter::new(0, &signatures[0], ParameterProvision::Required),
-            MatchableParameter::new(1, &signatures[1], ParameterProvision::Required),
+            MatchableParameter::new(
+                0,
+                signatures[0].external_label(),
+                ParameterProvision::Required,
+            ),
+            MatchableParameter::new(
+                1,
+                signatures[1].external_label(),
+                ParameterProvision::Required,
+            ),
         ];
         let [wrong_span] = spans::<1>();
         let arguments = validated([labeled_argument("wrong", wrong_span)]);
@@ -633,6 +687,7 @@ mod tests {
                 argument_ordinal: 0,
                 label_span: wrong_span,
                 spelling: "wrong".to_owned(),
+                blocking_parameter_ordinal: Some(0),
                 context: UnexpectedLabelContext::RequiredLabel("from".to_owned()),
             }
         );
@@ -652,6 +707,7 @@ mod tests {
                 argument_ordinal: 0,
                 label_span: using_span,
                 spelling: "using".to_owned(),
+                blocking_parameter_ordinal: None,
                 context: UnexpectedLabelContext::NoRemainingParameter,
             }
         );
@@ -663,7 +719,7 @@ mod tests {
         let signatures = [parameter(&types, Some("from"))];
         let parameters = [MatchableParameter::new(
             0,
-            &signatures[0],
+            signatures[0].external_label(),
             ParameterProvision::Omittable,
         )];
         let [using_span] = spans::<1>();
@@ -678,6 +734,7 @@ mod tests {
                 argument_ordinal: 0,
                 label_span: using_span,
                 spelling: "using".to_owned(),
+                blocking_parameter_ordinal: None,
                 context: UnexpectedLabelContext::NoRemainingParameter,
             }
         );
@@ -691,8 +748,16 @@ mod tests {
             parameter(&types, Some("to")),
         ];
         let parameters = [
-            MatchableParameter::new(0, &signatures[0], ParameterProvision::Omittable),
-            MatchableParameter::new(1, &signatures[1], ParameterProvision::Required),
+            MatchableParameter::new(
+                0,
+                signatures[0].external_label(),
+                ParameterProvision::Omittable,
+            ),
+            MatchableParameter::new(
+                1,
+                signatures[1].external_label(),
+                ParameterProvision::Required,
+            ),
         ];
         let [to_span, from_span] = spans::<2>();
         let arguments = validated([
@@ -710,6 +775,7 @@ mod tests {
                 label_span: from_span,
                 spelling: "from".to_owned(),
                 expected_label: None,
+                blocking_parameter_ordinal: None,
             }
         );
     }
@@ -722,8 +788,16 @@ mod tests {
             parameter(&types, Some("value")),
         ];
         let parameters = [
-            MatchableParameter::new(0, &signatures[0], ParameterProvision::SuppliedImplicitly),
-            MatchableParameter::new(1, &signatures[1], ParameterProvision::Required),
+            MatchableParameter::new(
+                0,
+                signatures[0].external_label(),
+                ParameterProvision::SuppliedImplicitly,
+            ),
+            MatchableParameter::new(
+                1,
+                signatures[1].external_label(),
+                ParameterProvision::Required,
+            ),
         ];
         let [receiver_span] = spans::<1>();
         let arguments = validated([labeled_argument("receiver", receiver_span)]);
@@ -737,6 +811,7 @@ mod tests {
                 argument_ordinal: 0,
                 label_span: receiver_span,
                 spelling: "receiver".to_owned(),
+                blocking_parameter_ordinal: Some(1),
                 context: UnexpectedLabelContext::RequiredLabel("value".to_owned()),
             }
         );

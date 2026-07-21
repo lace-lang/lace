@@ -1,0 +1,30 @@
+// RUN: %{lace} compile %s --emit hir | %{filecheck} %s
+
+struct Empty {}
+
+struct Pair
+{
+    let in: Int32
+    let marker: Unit
+    let empty: Empty
+}
+
+alias PairAlias = Pair
+
+func make() -> Pair
+{
+    return PairAlias(in: 1, marker: (), empty: Empty())
+}
+
+// CHECK-LABEL: module
+// CHECK: function make -> Pair
+// CHECK: construct PairAlias : Pair
+// CHECK-NEXT: field in
+// CHECK-NEXT: integer 1 : Int32
+// CHECK-NEXT: field marker
+// CHECK-NEXT: coercion identity : Unit
+// CHECK-NEXT: unit : Unit
+// CHECK-NEXT: field empty
+// CHECK-NEXT: coercion identity : Empty
+// CHECK-NEXT: construct Empty : Empty
+// CHECK-NOT: call PairAlias

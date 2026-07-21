@@ -288,6 +288,33 @@ impl<'syntax> SemanticChecker<'syntax> {
         )
     }
 
+    /// Completes one expression while retaining consumer-side type evidence.
+    ///
+    /// The ordinary coercion rules and primary expression diagnostic remain
+    /// unchanged. When conversion is refuted, the additional label explains
+    /// the declaration that imposed the expected type. Struct construction
+    /// uses this seam for exact stored-field annotation provenance without
+    /// duplicating contextual elaboration or conversion policy.
+    ///
+    pub(super) fn fully_check_expression_with_secondary_label(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        expression: &ExpressionSyntax,
+        expected_type: CheckedTypeTerm,
+        environment: &FunctionBodyEnvironment<'_>,
+        secondary_label: Label,
+    ) -> CheckedExpressionDraft {
+        let expression = self.precheck_expression(inference_root, expression, environment);
+
+        self.coerce_expression_with_secondary_label(
+            inference_root,
+            expression,
+            expected_type,
+            ConformanceVisibilityContext::new(environment.body_scope),
+            secondary_label,
+        )
+    }
+
     /// Performs context-independent work and preserves contextual syntax.
     pub(super) fn precheck_expression(
         &mut self,
@@ -562,6 +589,47 @@ impl<'syntax> SemanticChecker<'syntax> {
         expected_type: CheckedTypeTerm,
         visibility: ConformanceVisibilityContext,
     ) -> CheckedExpressionDraft {
+        self.coerce_expression_with_diagnostic_evidence(
+            inference_root,
+            expression,
+            expected_type,
+            visibility,
+            None,
+        )
+    }
+
+    /// Applies ordinary coercion with one consumer declaration as evidence.
+    ///
+    fn coerce_expression_with_secondary_label(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        expression: PrecheckedExpression,
+        expected_type: CheckedTypeTerm,
+        visibility: ConformanceVisibilityContext,
+        secondary_label: Label,
+    ) -> CheckedExpressionDraft {
+        self.coerce_expression_with_diagnostic_evidence(
+            inference_root,
+            expression,
+            expected_type,
+            visibility,
+            Some(secondary_label),
+        )
+    }
+
+    /// Implements the one coercion transaction used by every contextual site.
+    ///
+    /// Consumer evidence affects diagnostics only; it cannot influence
+    /// inference, convertibility, witness selection, or checked HIR.
+    ///
+    fn coerce_expression_with_diagnostic_evidence(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        expression: PrecheckedExpression,
+        expected_type: CheckedTypeTerm,
+        visibility: ConformanceVisibilityContext,
+        secondary_label: Option<Label>,
+    ) -> CheckedExpressionDraft {
         let owner = self
             .solver
             .draft_owner(inference_root)
@@ -648,9 +716,13 @@ impl<'syntax> SemanticChecker<'syntax> {
                 owner,
                 HIRExpression::Error(HIRErrorExpression::new(expression.span(), expected_type)),
             ),
-            CoercionPreparation::Refuted | CoercionPreparation::Indeterminate => {
-                self.diagnose_failed_coercion(inference_root, expression, expected_type)
-            }
+            CoercionPreparation::Refuted | CoercionPreparation::Indeterminate => self
+                .diagnose_failed_coercion(
+                    inference_root,
+                    expression,
+                    expected_type,
+                    secondary_label,
+                ),
         }
     }
 
@@ -1192,6 +1264,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         inference_root: &ActiveInferenceRoot,
         expression: PrecheckedExpression,
         expected_type: CheckedTypeTerm,
+        secondary_label: Option<Label>,
     ) -> CheckedExpressionDraft {
         let span = expression.span();
         let (message, label) = match &expression {
@@ -1248,10 +1321,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                 unreachable!("deferred calls are resolved before coercion failure policy")
             }
         };
-        self.emit_inference_diagnostic(
-            inference_root,
-            Diagnostic::new(Severity::Error, message, Label::new(span, label)),
-        );
+        let mut diagnostic = Diagnostic::new(Severity::Error, message, Label::new(span, label));
+        if let Some(secondary_label) = secondary_label {
+            diagnostic = diagnostic.with_secondary_label(secondary_label);
+        }
+        self.emit_inference_diagnostic(inference_root, diagnostic);
         let owner = self
             .solver
             .draft_owner(inference_root)
