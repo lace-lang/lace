@@ -231,12 +231,13 @@ use lace_syntax::{
     FunctionRequirementSyntax, FunctionSignatureSyntax, FunctionTypeExpressionSyntax,
     GenericApplicationExpressionSyntax, GenericParameterSyntax, IdentifierExpressionSyntax,
     IfStatementSyntax, ImplementationDeclarationSyntax, InfixOperatorSequenceExpressionSyntax,
-    InterfaceDeclarationSyntax, InterfaceRequirementSyntax, ModuleSyntax, ParameterSyntax,
-    ParsedDeclarationScrapReference, ParsedStatementScrapReference, ParsedStructBodyScrapReference,
-    ReturnStatementSyntax, ScrapReferenceStatementSyntax, ScrapReferenceSyntax,
-    SimpleBindingPatternAtomSyntax, SomeExpressionSyntax, StatementSequenceSyntax, StatementSyntax,
-    StoredFieldDeclarationSyntax, StoredFieldIntroducerSyntax, StructBodyElementSyntax,
-    StructDeclarationSyntax, WhereClauseSyntax, WhereConstraintSyntax,
+    InterfaceDeclarationSyntax, InterfaceRequirementSyntax, KernelDeclarationSyntax, ModuleSyntax,
+    ParameterSyntax, ParsedDeclarationScrapReference, ParsedStatementScrapReference,
+    ParsedStructBodyScrapReference, ReturnStatementSyntax, ScrapReferenceStatementSyntax,
+    ScrapReferenceSyntax, SimpleBindingPatternAtomSyntax, SomeExpressionSyntax,
+    StatementSequenceSyntax, StatementSyntax, StoredFieldDeclarationSyntax,
+    StoredFieldIntroducerSyntax, StructBodyElementSyntax, StructDeclarationSyntax,
+    WhereClauseSyntax, WhereConstraintSyntax,
 };
 
 /// Checks one parsed module against the compiler kernel only.
@@ -3798,11 +3799,43 @@ impl<'syntax> SemanticChecker<'syntax> {
                 DeclarationSyntax::Struct(structure) => {
                     self.index_struct(context, structure);
                 }
+                DeclarationSyntax::Kernel(kernel) => {
+                    self.reject_untrusted_kernel_declaration(context.domain, kernel);
+                }
                 DeclarationSyntax::ScrapReference(reference) => {
                     self.index_declaration_scrap_reference(context, reference);
                 }
             }
         }
+    }
+
+    /// Rejects a parsed kernel claim before it can allocate semantic identity.
+    ///
+    /// The current semantic input domains are both untrusted for this purpose:
+    /// user source is never privileged, and the ordinary embedded prelude must
+    /// build abstractions over compiler-owned primitives rather than declare
+    /// those primitives itself. Matching every domain explicitly makes adding
+    /// a future compiler-owned input a deliberate authority-boundary change.
+    fn reject_untrusted_kernel_declaration(
+        &mut self,
+        domain: DeclarationSyntaxDomain,
+        syntax: &KernelDeclarationSyntax,
+    ) {
+        let authority_failure = match domain {
+            DeclarationSyntaxDomain::Source | DeclarationSyntaxDomain::Prelude => {
+                "this source domain cannot grant kernel authority"
+            }
+        };
+
+        if !self.claimed_declaration_spans.insert(syntax.span()) {
+            return;
+        }
+
+        self.emit_diagnostic(Diagnostic::new(
+            Severity::Error,
+            "`kernel` declarations require compiler-owned source",
+            Label::new(syntax.prefix().kernel_token().span(), authority_failure),
+        ));
     }
 
     fn diagnose_implementation_local_operator_metadata(&mut self, introducer_span: Span) {
@@ -11256,6 +11289,7 @@ mod tests {
                 }
                 DeclarationSyntax::Interface(_)
                 | DeclarationSyntax::Implementation(_)
+                | DeclarationSyntax::Kernel(_)
                 | DeclarationSyntax::Operator(_)
                 | DeclarationSyntax::PrecedenceGroup(_)
                 | DeclarationSyntax::Struct(_) => {}

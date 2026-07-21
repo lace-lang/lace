@@ -299,6 +299,7 @@ fn parse_source_with_scraps(text: &str) -> ParsedSourceWithScraps {
             }
             DeclarationSyntax::Interface(_)
             | DeclarationSyntax::Implementation(_)
+            | DeclarationSyntax::Kernel(_)
             | DeclarationSyntax::Operator(_)
             | DeclarationSyntax::PrecedenceGroup(_)
             | DeclarationSyntax::Struct(_) => {}

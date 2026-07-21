@@ -1956,10 +1956,10 @@ fn collect_scrap_references_in_declarations(
 ) -> Result<(), CompileError> {
     for declaration in declarations {
         match declaration {
-            // Alias annotations and values are ordinary expressions, but the
-            // current expression grammar has no literate scrap-reference
-            // form to recurse into.
-            DeclarationSyntax::Alias(_) => {}
+            // Alias values and kernel signatures use ordinary expressions,
+            // whose current grammar has no literate scrap-reference form to
+            // recurse into. Kernel declarations are also always bodyless.
+            DeclarationSyntax::Alias(_) | DeclarationSyntax::Kernel(_) => {}
             DeclarationSyntax::Function(function) => collect_scrap_references_in_statements(
                 source_manager,
                 lexed_code_blocks,

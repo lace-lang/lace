@@ -168,6 +168,13 @@ pub enum DeclarationSyntax {
     /// A nominal value-type declaration with stored fields.
     ///
     Struct(Box<StructDeclarationSyntax>),
+    /// A compiler-bound declaration headed by `kernel(role)`.
+    ///
+    /// Parsing preserves this claim but does not authenticate the source that
+    /// made it. Semantic analysis admits privileged meaning only for a separate
+    /// compiler-owned input domain.
+    ///
+    Kernel(Box<KernelDeclarationSyntax>),
     /// A declaration-position literate scrap reference.
     ScrapReference(ScrapReferenceSyntax),
 }
@@ -183,8 +190,235 @@ impl DeclarationSyntax {
             DeclarationSyntax::Operator(operator) => operator.span(),
             DeclarationSyntax::PrecedenceGroup(precedence) => precedence.span(),
             DeclarationSyntax::Struct(structure) => structure.span(),
+            DeclarationSyntax::Kernel(kernel) => kernel.span(),
             DeclarationSyntax::ScrapReference(reference) => reference.span(),
         }
+    }
+}
+
+/// Concrete syntax for one compiler-bound `kernel(role)` declaration form.
+///
+/// This syntax is deliberately a source claim rather than proof of authority.
+/// Keeping the prefix separate from the declared kind lets later compiler-owned
+/// loading bind a role by exact syntax identity, while ordinary semantic inputs
+/// can reject the same complete node at its `kernel` marker.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KernelDeclarationSyntax {
+    span: Span,
+    prefix: KernelDeclarationPrefixSyntax,
+    kind: KernelDeclarationKindSyntax,
+}
+
+impl KernelDeclarationSyntax {
+    /// Returns the source extent from `kernel` through the required semicolon.
+    ///
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the source-exact prefix that names the claimed compiler role.
+    ///
+    pub fn prefix(&self) -> &KernelDeclarationPrefixSyntax {
+        &self.prefix
+    }
+
+    /// Returns the compiler-bound declaration kind and its complete syntax.
+    pub fn kind(&self) -> &KernelDeclarationKindSyntax {
+        &self.kind
+    }
+}
+
+/// The `kernel(role)` prefix shared by compiler-bound declaration forms.
+///
+/// The role remains an identifier-shaped source token. The parser neither maps
+/// it to a compiler operation nor trusts a filename, spelling, or signature.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KernelDeclarationPrefixSyntax {
+    span: Span,
+    kernel_token: SyntaxToken,
+    left_parenthesis: SyntaxToken,
+    role: SyntaxToken,
+    right_parenthesis: SyntaxToken,
+}
+
+impl KernelDeclarationPrefixSyntax {
+    /// Returns the source extent from `kernel` through the closing parenthesis.
+    ///
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the contextual `kernel` introducer.
+    ///
+    pub fn kernel_token(&self) -> &SyntaxToken {
+        &self.kernel_token
+    }
+
+    /// Returns the opening parenthesis before the role spelling.
+    ///
+    pub fn left_parenthesis(&self) -> &SyntaxToken {
+        &self.left_parenthesis
+    }
+
+    /// Returns the identifier-shaped compiler-role spelling.
+    ///
+    pub fn role(&self) -> &SyntaxToken {
+        &self.role
+    }
+
+    /// Returns the closing parenthesis after the role spelling.
+    ///
+    pub fn right_parenthesis(&self) -> &SyntaxToken {
+        &self.right_parenthesis
+    }
+}
+
+/// The declaration kind selected immediately after a `kernel(role)` prefix.
+///
+/// These cases are intentionally narrower than ordinary structs and functions:
+/// a primitive binding has only a name, and a callable has a signature but no
+/// Lace body. Both carry a required explicit semicolon in their concrete node.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum KernelDeclarationKindSyntax {
+    /// A bodyless `type Name;` primitive-binding declaration.
+    Type(Box<KernelTypeDeclarationSyntax>),
+    /// A bodyless `func name(...) -> Result;` callable declaration.
+    Function(Box<KernelFunctionDeclarationSyntax>),
+}
+
+impl KernelDeclarationKindSyntax {
+    /// Returns the source extent from the kind introducer through its semicolon.
+    ///
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Type(declaration) => declaration.span(),
+            Self::Function(declaration) => declaration.span(),
+        }
+    }
+}
+
+/// Concrete syntax for a compiler-bound named primitive binding.
+///
+/// This form has no representation body. Its eventual primitive meaning comes
+/// from trusted provenance and a validated role, never from the `type` or name
+/// spellings retained here.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KernelTypeDeclarationSyntax {
+    span: Span,
+    type_token: SyntaxToken,
+    name: SyntaxToken,
+    terminator: SyntaxToken,
+}
+
+impl KernelTypeDeclarationSyntax {
+    /// Returns the source extent from `type` through the required semicolon.
+    ///
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the contextual `type` declaration-kind token.
+    ///
+    pub fn type_token(&self) -> &SyntaxToken {
+        &self.type_token
+    }
+
+    /// Returns the declared primitive-binding name.
+    ///
+    pub fn name(&self) -> &SyntaxToken {
+        &self.name
+    }
+
+    /// Returns the required explicit semicolon.
+    ///
+    pub fn terminator(&self) -> &SyntaxToken {
+        &self.terminator
+    }
+}
+
+/// Concrete syntax for a compiler-bound bodyless callable declaration.
+///
+/// A distinct node prevents this declaration from being mistaken for either an
+/// ordinary function definition, an interface requirement, or a foreign
+/// callable. Those constructs have different authority and implementation
+/// contracts even when their signatures resemble one another.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KernelFunctionDeclarationSyntax {
+    span: Span,
+    signature: KernelFunctionSignatureSyntax,
+    terminator: SyntaxToken,
+}
+
+impl KernelFunctionDeclarationSyntax {
+    /// Returns the source extent from `func` through the required semicolon.
+    ///
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the complete nongeneric callable signature.
+    ///
+    pub fn signature(&self) -> &KernelFunctionSignatureSyntax {
+        &self.signature
+    }
+
+    /// Returns the required explicit semicolon.
+    ///
+    pub fn terminator(&self) -> &SyntaxToken {
+        &self.terminator
+    }
+}
+
+/// The required signature of a compiler-bound kernel callable.
+///
+/// Unlike an ordinary [`FunctionSignatureSyntax`], this form always has a
+/// result clause and cannot carry fixity, generic parameters, constraints, or a
+/// body. Parameter and result expressions still use the shared ordinary CST so
+/// source fidelity does not create a second type-expression grammar.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KernelFunctionSignatureSyntax {
+    span: Span,
+    func_token: SyntaxToken,
+    name: SyntaxToken,
+    parameters: ParameterListSyntax,
+    return_type: ReturnTypeClauseSyntax,
+}
+
+impl KernelFunctionSignatureSyntax {
+    /// Returns the source extent from `func` through the result type expression.
+    ///
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the contextual `func` declaration-kind token.
+    ///
+    pub fn func_token(&self) -> &SyntaxToken {
+        &self.func_token
+    }
+
+    /// Returns the declared callable name.
+    ///
+    pub fn name(&self) -> &SyntaxToken {
+        &self.name
+    }
+
+    /// Returns the source-exact parameter list.
+    ///
+    pub fn parameters(&self) -> &ParameterListSyntax {
+        &self.parameters
+    }
+
+    /// Returns the required result-type clause.
+    ///
+    pub fn return_type(&self) -> &ReturnTypeClauseSyntax {
+        &self.return_type
     }
 }
 
@@ -3367,7 +3601,7 @@ impl<'code> Parser<'code> {
         let mut declarations = Vec::new();
 
         while !self.is_at_end() {
-            declarations.push(self.parse_declaration()?);
+            declarations.push(self.parse_top_level_declaration()?);
         }
 
         self.context_stack.pop();
@@ -3413,6 +3647,115 @@ impl<'code> Parser<'code> {
             span: range_span(self.lexed_code_block, self.range),
             elements,
         })
+    }
+
+    /// Parses a declaration admitted specifically at module-chunk scope.
+    ///
+    /// Compiler-bound declarations deliberately bypass the ordinary syntax
+    /// registry: they are an internal source boundary, not another user-facing
+    /// declaration construct. Keeping this dispatch at the module root also
+    /// prevents a `kernel(role)` spelling in an implementation body from
+    /// acquiring authority or a misleading nested declaration shape.
+    fn parse_top_level_declaration(&mut self) -> Result<DeclarationSyntax, ParseError> {
+        if self.current_token_is_contextual_identifier("kernel") {
+            return self
+                .parse_kernel_declaration()
+                .map(Box::new)
+                .map(DeclarationSyntax::Kernel);
+        }
+
+        self.parse_declaration()
+    }
+
+    /// Preserves one complete compiler-bound source claim.
+    ///
+    /// This parser recognizes structure only. In particular, it does not map
+    /// the written role to a compiler operation and cannot establish that the
+    /// surrounding source came from a trusted compiler-owned input domain.
+    fn parse_kernel_declaration(&mut self) -> Result<KernelDeclarationSyntax, ParseError> {
+        let kernel_token =
+            self.expect_contextual_identifier("kernel", "the contextual `kernel` introducer")?;
+        let left_parenthesis =
+            self.expect_token_kind(TokenKind::LeftParenthesis, "`(` after `kernel`")?;
+        let role = self.expect_user_defined_name("kernel role")?;
+        let right_parenthesis =
+            self.expect_token_kind(TokenKind::RightParenthesis, "`)` after kernel role")?;
+        let prefix_span = span_between(kernel_token.span(), right_parenthesis.span());
+        let prefix = KernelDeclarationPrefixSyntax {
+            span: prefix_span,
+            kernel_token,
+            left_parenthesis,
+            role,
+            right_parenthesis,
+        };
+
+        let kind = if self.current_token_is_contextual_identifier("type") {
+            KernelDeclarationKindSyntax::Type(Box::new(self.parse_kernel_type_declaration()?))
+        } else if self.current_token_is_contextual_identifier("func") {
+            KernelDeclarationKindSyntax::Function(Box::new(
+                self.parse_kernel_function_declaration()?,
+            ))
+        } else {
+            return Err(self.error_at_current(
+                "expected a kernel declaration kind",
+                "expected contextual `type` or `func` after this kernel prefix",
+            ));
+        };
+        let span = span_between(prefix.span(), kind.span());
+
+        Ok(KernelDeclarationSyntax { span, prefix, kind })
+    }
+
+    /// Parses the closed `type Name;` kernel-binding form.
+    fn parse_kernel_type_declaration(&mut self) -> Result<KernelTypeDeclarationSyntax, ParseError> {
+        let type_token =
+            self.expect_contextual_identifier("type", "the contextual `type` declaration kind")?;
+        let name = self.expect_user_defined_name("kernel type name")?;
+        let terminator = self.expect_kernel_declaration_terminator()?;
+        let span = span_between(type_token.span(), terminator.span());
+
+        Ok(KernelTypeDeclarationSyntax {
+            span,
+            type_token,
+            name,
+            terminator,
+        })
+    }
+
+    /// Parses the closed `func name(parameters) -> Result;` kernel form.
+    fn parse_kernel_function_declaration(
+        &mut self,
+    ) -> Result<KernelFunctionDeclarationSyntax, ParseError> {
+        let func_token =
+            self.expect_contextual_identifier("func", "the contextual `func` declaration kind")?;
+        let name = self.expect_user_defined_name("kernel function name")?;
+        let parameters = self.parse_parameter_list()?;
+        let return_type = self.parse_return_type_clause()?;
+        let signature_span = span_between(func_token.span(), return_type.span());
+        let signature = KernelFunctionSignatureSyntax {
+            span: signature_span,
+            func_token,
+            name,
+            parameters,
+            return_type,
+        };
+        let terminator = self.expect_kernel_declaration_terminator()?;
+        let span = span_between(signature.span(), terminator.span());
+
+        Ok(KernelFunctionDeclarationSyntax {
+            span,
+            signature,
+            terminator,
+        })
+    }
+
+    /// Consumes the explicit terminator required by both kernel forms.
+    ///
+    /// Ordinary declaration/statement terminators may be inferred at a source
+    /// boundary. Compiler-bound declarations instead require punctuation so a
+    /// missing token cannot blur the end of a compiler-significant contract.
+    fn expect_kernel_declaration_terminator(&mut self) -> Result<SyntaxToken, ParseError> {
+        self.expect_token_kind(TokenKind::Semicolon, "`;` after kernel declaration")
     }
 
     fn parse_declaration(&mut self) -> Result<DeclarationSyntax, ParseError> {
