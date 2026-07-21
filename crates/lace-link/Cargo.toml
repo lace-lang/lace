@@ -3,7 +3,10 @@ name = "lace-link"
 version.workspace = true
 edition.workspace = true
 repository.workspace = true
-description = "Host linker-driver invocation for the Lace toolchain."
+description = "Typed compiler-driver link invocation for the Lace toolchain."
 publish = false
 
 [dependencies]
+
+[dev-dependencies]
+tempfile = "3.10"

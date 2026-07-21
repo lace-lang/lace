@@ -580,6 +580,9 @@ dependencies = [
 [[package]]
 name = "lace-link"
 version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
 
 [[package]]
 name = "lace-literate"
