@@ -121,8 +121,9 @@ Prototype Test Profiles
 -----------------------
 
 The prototype represents two deliberately test-scoped profiles.
-Both admit only the compiler-neutral `host` target, supply the compiler-owned Lace kernel source for later semantic authentication, and supply the ordinary Lace prelude.
-Their current optional-module, automatic-import, runtime-contract, runtime-provider, profile-prefix-native-input, and profile-suffix-native-input inventories are all empty.
+Both admit only the compiler-neutral `host` target, supply the compiler-owned Lace kernel source for later semantic authentication, supply the ordinary Lace prelude, and make one compiler-distributed `TestCore` module available and automatically imported.
+`TestCore` is ordinary Lace source used to exercise the environment boundary; its automatic visibility is a checked module edge and grants neither kernel authority nor prelude membership.
+Both profiles leave their runtime-contract, runtime-provider, profile-prefix-native-input, and profile-suffix-native-input inventories empty.
 
 The prototype compiler command requires `--environment-profile PROFILE` for every compilation.
 It accepts the two names below without supplying a default or deriving one from the requested artifact kind.
@@ -135,6 +136,11 @@ The `hosted-native-test` profile additionally selects the prototype's audited ho
 Environment resolution uses the exact `LACE_LINKER` operating-system string when that variable is present and otherwise selects `cc`; it pairs that executable with the GNU-compatible driver dialect without checking whether the tool exists.
 Native-input preflight and process creation later produce the corresponding link evidence.
 The provider may use the toolchain's ordinary startup and system-library defaults, but it contributes no typed native input and creates no source-level C or libc dependency.
+
+The `TestCore` component contributes only ordinary Lace declarations.
+It adds no runtime contract or provider, native input, foreign symbol, executable-link capability, or source-level libc dependency.
+The driver loads it because automatic-import policy places its role in the initial activation set, not merely because the compiler knows its catalog name or the profile makes it available.
+Primary source may consequently qualify `TestCore` declarations without writing an import, while the checked import graph still records the exact automatic edge.
 
 `C` and `POSIX` are not yet members of either resolved module inventory.
 Environment-module integration owns contributing their real identities and compiler-distributed source components to `hosted-native-test`; merely naming that intended work does not make either module available now.

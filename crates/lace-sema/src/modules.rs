@@ -939,9 +939,10 @@ impl ProviderVisibilityContext {
 
 /// Stable logical spelling used to present a module to diagnostics and tools.
 ///
-/// Spelling is not module identity and does not currently perform qualified
-/// lookup. Import resolution will consume it in the follow-on module-graph
-/// increment; semantic APIs use [`ModuleID`] meanwhile.
+/// Spelling is not module identity. Import resolution matches it against the
+/// environment catalog and retains it on an exact checked edge; qualified
+/// lookup then consumes the resolved [`ModuleID`] rather than matching the
+/// spelling again.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ModuleName(Box<str>);
 
@@ -959,12 +960,12 @@ impl ModuleName {
 
 /// Compiler-selected role of an environment module.
 ///
-/// These role names reserve typed identities for structured semantic inputs;
-/// this increment deliberately does not install C or POSIX source components
-/// into any environment profile.
+/// `TestCore` is exercised by the compiler's test profiles. The C and POSIX
+/// identities remain reserved for structured inputs; no profile installs their
+/// source components yet.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum EnvironmentModuleRole {
-    /// Exact role of the planned compiler-distributed test core component.
+    /// Exact role of the compiler-distributed automatic test core component.
     TestCore,
     /// Reserved identity for a future C interoperability module.
     C,

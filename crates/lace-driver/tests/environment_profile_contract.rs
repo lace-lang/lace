@@ -11,8 +11,9 @@ use std::fs;
 
 use lace_driver::{
     compile_source_files, compile_source_files_with_options, CompileError, CompileFailureClass,
-    CompileFailureDomain, CompileOptions, EmitKind, EnvironmentCapability, EnvironmentProfile,
-    ExecutableLinkProvider, KernelEnvironmentComponent, PreludeEnvironmentComponent,
+    CompileFailureDomain, CompileOptions, EmitKind, EnvironmentCapability, EnvironmentModuleKind,
+    EnvironmentModuleRole, EnvironmentProfile, ExecutableLinkProvider, KernelEnvironmentComponent,
+    PreludeEnvironmentComponent,
 };
 use lace_target::Target;
 
@@ -52,9 +53,20 @@ fn profiles_resolve_independent_environment_axes_for_the_host_target() {
             resolved.prelude_component(),
             PreludeEnvironmentComponent::OrdinaryLacePrelude
         );
-        assert!(resolved.known_environment_modules().is_empty());
-        assert!(resolved.available_module_roles().is_empty());
-        assert!(resolved.automatically_imported_module_roles().is_empty());
+        let [known] = resolved.known_environment_modules() else {
+            panic!("each test profile should know exactly the test core module");
+        };
+        assert_eq!(known.role(), EnvironmentModuleRole::TestCore);
+        assert_eq!(known.kind(), EnvironmentModuleKind::Core);
+        assert_eq!(known.name().as_str(), "TestCore");
+        assert_eq!(
+            resolved.available_module_roles(),
+            &[EnvironmentModuleRole::TestCore]
+        );
+        assert_eq!(
+            resolved.automatically_imported_module_roles(),
+            &[EnvironmentModuleRole::TestCore]
+        );
         assert!(resolved.required_runtime_contracts().is_empty());
         assert!(resolved.runtime_provider_selections().is_empty());
         assert!(resolved.profile_prefix_native_inputs().is_empty());

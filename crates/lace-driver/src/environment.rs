@@ -13,11 +13,10 @@
 //! preserving an explicit argument dialect beside the provider identity.
 //! Kernel bootstrap, ordinary prelude loading, module availability, automatic
 //! imports, runtime contracts, provider selections, executable linking, and
-//! profile native inputs do not imply one another. The initial profiles
-//! intentionally leave the module, automatic-import, runtime-contract,
-//! runtime-provider, and native-input inventories empty. The typed axes remain
-//! able to express those dependencies when an environment actually contributes
-//! them.
+//! profile native inputs do not imply one another. Both test profiles know,
+//! make available, and automatically import one ordinary `TestCore` module;
+//! they leave runtime-contract, runtime-provider, and native-input inventories
+//! empty. The hosted link provider remains the profiles' only difference.
 
 use std::env;
 use std::error::Error;
@@ -28,6 +27,8 @@ use std::path::PathBuf;
 use lace_link::{CompilerDriverFlavor, CompilerDriverSelection, NativeLinkInput};
 use lace_sema::{EnvironmentModuleRole, KnownEnvironmentModule};
 use lace_target::Target;
+
+use crate::environment_components::known_environment_modules;
 
 /// Process-environment override understood by the hosted test profile.
 const HOSTED_LINKER_OVERRIDE: &str = "LACE_LINKER";
@@ -119,9 +120,9 @@ impl EnvironmentProfile {
             target,
             kernel_component: KernelEnvironmentComponent::LaceKernel,
             prelude_component: PreludeEnvironmentComponent::OrdinaryLacePrelude,
-            known_environment_modules: Vec::new(),
-            available_module_roles: Vec::new(),
-            automatically_imported_module_roles: Vec::new(),
+            known_environment_modules: known_environment_modules(),
+            available_module_roles: vec![EnvironmentModuleRole::TestCore],
+            automatically_imported_module_roles: vec![EnvironmentModuleRole::TestCore],
             required_runtime_contracts: Vec::new(),
             runtime_provider_selections: Vec::new(),
             executable_link_provider_selection,

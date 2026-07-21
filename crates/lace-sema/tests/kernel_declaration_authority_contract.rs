@@ -15,7 +15,7 @@ use lace_sema::{
 };
 use lace_source::{SourceID, SourceManager};
 
-const MESSAGE: &str = "`kernel` declarations require compiler-owned source";
+const MESSAGE: &str = "`kernel` declarations require the authenticated kernel input";
 const LABEL: &str = "this source domain cannot grant kernel authority";
 
 #[test]
@@ -57,7 +57,7 @@ fn a_kernel_display_filename_does_not_upgrade_ordinary_user_source() {
         .expect("the forged display name should still parse structurally");
     let source_id = user.source_id();
     let error = check_module(KernelSyntaxInput::new(kernel.module()), user.module())
-        .expect_err("a display filename must not grant compiler-owned source authority");
+        .expect_err("a display filename must not grant authenticated-kernel authority");
     let [diagnostic] = error.diagnostics() else {
         panic!("the forged filename should produce one focused authority diagnostic");
     };

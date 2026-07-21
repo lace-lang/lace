@@ -1,19 +1,20 @@
 //! Orchestration boundary for complete Lace compilation requests.
 //!
-//! The driver loads explicit inputs and the compiler-owned kernel and prelude,
-//! advances them through the requested front-end, IR, backend, and link stages,
-//! and publishes a result only after the full request succeeds. On failure it
-//! keeps the concrete stage error together with the exact source manager that
-//! gives diagnostic spans meaning, leaving human and machine presentation to
-//! clients. Every request selects a compiler-neutral target before source
-//! loading and an environment profile that is resolved against that target.
-//! The driver preserves both identities in successful results, keeps them in
-//! every failure, passes the target unchanged to artifact generation, and gives
-//! executable linking the provider and concrete tool chosen by the resolved
-//! environment.
+//! The driver loads explicit inputs plus the compiler-distributed kernel,
+//! prelude, and activated environment modules. It advances them through the
+//! requested front-end, IR, backend, and link stages, and publishes a result
+//! only after the full request succeeds. On failure it keeps the concrete stage
+//! error together with the exact source manager that gives diagnostic spans
+//! meaning, leaving human and machine presentation to clients. Every request
+//! selects a compiler-neutral target before source loading and an environment
+//! profile that is resolved against that target. The driver preserves both
+//! identities in successful results, keeps them in every failure, passes the
+//! target unchanged to artifact generation, and gives executable linking the
+//! provider and concrete tool chosen by the resolved environment.
 //!
 
 mod environment;
+mod environment_components;
 
 use std::error::Error;
 use std::fmt;
@@ -35,9 +36,9 @@ use lace_literate::{
 };
 use lace_markdown::MarkdownParseError;
 use lace_sema::{
-    CheckedProgram, HIRDeclaration, HIRFunction, HIRModule, KernelSyntaxInput,
-    LogicalModuleSyntaxInput, ModuleSyntaxInput, PreludeSyntaxInput, SemanticError,
-    SemanticProgramCheckError, SemanticProgramInput, SemanticProgramInputError,
+    CheckedProgram, EnvironmentModuleSyntaxInput, HIRDeclaration, HIRFunction, HIRModule,
+    KernelSyntaxInput, LogicalModuleSyntaxInput, ModuleName, ModuleSyntaxInput, PreludeSyntaxInput,
+    SemanticError, SemanticProgramCheckError, SemanticProgramInput, SemanticProgramInputError,
     EMBEDDED_KERNEL_SOURCE, EMBEDDED_KERNEL_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE,
     EMBEDDED_PRELUDE_SOURCE_NAME,
 };
@@ -49,12 +50,16 @@ use lace_syntax::{
 };
 use lace_target::Target;
 
+use crate::environment_components::{
+    components_for_activation_roles, CompilerEnvironmentModuleSource,
+};
+
 pub use environment::{
     EnvironmentCapability, EnvironmentProfile, EnvironmentProfileTargetError,
     ExecutableLinkProvider, ExecutableLinkProviderSelection, KernelEnvironmentComponent,
     PreludeEnvironmentComponent, ResolvedEnvironment, RuntimeContract, RuntimeProviderSelection,
 };
-pub use lace_sema::{EnvironmentModuleRole, KnownEnvironmentModule};
+pub use lace_sema::{EnvironmentModuleKind, EnvironmentModuleRole, KnownEnvironmentModule};
 
 /// Typed native request and failure evidence exposed at the compiler boundary.
 pub use lace_link::{
@@ -94,6 +99,7 @@ pub struct CompileResult {
     source_manager: SourceManager,
     embedded_kernel: EmbeddedKernel,
     embedded_prelude: EmbeddedPrelude,
+    embedded_environment_modules: Vec<EmbeddedEnvironmentModule>,
     inputs: Vec<CompileInput>,
     lexed_code_blocks: Vec<LexedCodeBlock>,
     chunked_code_blocks: Vec<CodeBlockChunks>,
@@ -152,6 +158,15 @@ impl CompileResult {
     /// diagnostics without making compiler-supplied code look user-authored.
     pub fn embedded_prelude(&self) -> &EmbeddedPrelude {
         &self.embedded_prelude
+    }
+
+    /// Returns compiler-distributed environment modules activated for the request.
+    ///
+    /// These components are ordinary Lace modules selected through exact
+    /// environment roles. Their exact registered source identity supports
+    /// diagnostics and loading provenance; it grants no kernel authority.
+    pub fn embedded_environment_modules(&self) -> &[EmbeddedEnvironmentModule] {
+        &self.embedded_environment_modules
     }
 
     /// Returns the loaded source-file inputs requested by the command.
@@ -262,9 +277,10 @@ impl CompileResult {
 
 /// Source-backed front-end products shared by one typed compiler component.
 ///
-/// The kernel and prelude intentionally expose distinct public wrappers even
-/// though both retain this same physical pipeline output. Keeping the shared
-/// storage private prevents callers from interchanging their semantic roles.
+/// Kernel, prelude, and activated environment modules expose distinct public
+/// wrappers even though all retain this same physical pipeline output. Keeping
+/// the shared storage private prevents callers from interchanging their
+/// semantic roles.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct EmbeddedCompilerModule {
     source_id: SourceID,
@@ -361,6 +377,69 @@ impl EmbeddedPrelude {
     pub fn span(&self) -> Span {
         self.component.span()
     }
+}
+
+/// Ordinary front-end products for one activated environment module.
+///
+/// Unlike the kernel and prelude, this component enters semantic checking
+/// through [`EnvironmentModuleSyntaxInput`]. Its exact role and logical name
+/// are retained beside the parsed source so clients can observe activation
+/// without mistaking compiler distribution for bootstrap authority.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmbeddedEnvironmentModule {
+    role: EnvironmentModuleRole,
+    name: ModuleName,
+    component: EmbeddedCompilerModule,
+}
+
+impl EmbeddedEnvironmentModule {
+    /// Returns the exact environment role selected by component activation.
+    pub fn role(&self) -> EnvironmentModuleRole {
+        self.role
+    }
+
+    /// Returns the source-facing logical module name.
+    pub fn name(&self) -> &ModuleName {
+        &self.name
+    }
+
+    /// Returns the virtual source retained by the request source manager.
+    pub fn source_id(&self) -> SourceID {
+        self.component.source_id
+    }
+
+    /// Returns tokens produced by ordinary Lace lexing.
+    pub fn lexed_code_block(&self) -> &LexedCodeBlock {
+        &self.component.lexed_code_block
+    }
+
+    /// Returns the component's ordinary literate chunk classification.
+    pub fn chunks(&self) -> &CodeBlockChunks {
+        &self.component.chunks
+    }
+
+    /// Returns the parsed ordinary module supplied to semantic analysis.
+    pub fn module(&self) -> &ModuleSyntax {
+        &self.component.module
+    }
+
+    /// Returns the complete virtual-source span.
+    pub fn span(&self) -> Span {
+        self.component.span()
+    }
+}
+
+/// Prepared compiler-distributed modules shared by input-local semantic checks.
+///
+/// Grouping these source-backed layers preserves their distinct typed wrappers
+/// while letting orchestration pass one coherent compiler environment. Profile
+/// policy remains in [`ResolvedEnvironment`] rather than being inferred from
+/// the presence of any prepared component.
+#[derive(Clone, Copy, Debug)]
+struct PreparedCompilerModules<'request> {
+    kernel: &'request EmbeddedKernel,
+    prelude: &'request EmbeddedPrelude,
+    environment: &'request [EmbeddedEnvironmentModule],
 }
 
 /// Client-selected options for one complete compile-driver request.
@@ -1695,17 +1774,26 @@ where
         ));
     }
 
+    // Automatic policy supplies the initial activation roots. Component
+    // selection cannot see the known or available inventories, so neither axis
+    // can accidentally cause eager source loading.
+    let activated_environment_components =
+        components_for_activation_roles(resolved_environment.automatically_imported_module_roles());
     // Compiler components enter the request's one source-identity domain in
-    // bootstrap order. The exact IDs, rather than either virtual display name,
-    // are retained as the authority for failure classification.
-    let compiler_sources = register_compiler_sources(&mut source_manager, &resolved_environment);
-    let compiler_owned_source_ids = compiler_sources.all().to_vec();
+    // layer order. Exact IDs, rather than virtual display names, classify any
+    // compiler-distributed source failure.
+    let compiler_sources = register_compiler_sources(
+        &mut source_manager,
+        &resolved_environment,
+        &activated_environment_components,
+    );
+    let compiler_owned_source_ids = compiler_sources.all().collect();
     let compile_attempt = compile_validated_source_files(
         input_paths,
         options,
         resolved_environment,
         &mut source_manager,
-        compiler_sources,
+        &compiler_sources,
     );
 
     match compile_attempt {
@@ -1722,28 +1810,38 @@ where
 
 /// Manager-local source identities assigned to the compiler environment.
 ///
-/// Keeping this pair typed prevents the classification inventory from drifting
-/// away from the components prepared by the compile pipeline. Their numeric
-/// order is stable within one validated request: kernel, then prelude, followed
-/// by any explicit inputs loaded later.
+/// The numeric order is stable within one validated request: kernel, prelude,
+/// activated environment modules in activation order, then explicit inputs.
+/// Environment entries retain their physical descriptors so preparation and
+/// semantic construction consume the same exact role/name/source decision.
 ///
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct CompilerSourceIDs {
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RegisteredCompilerSources {
     kernel: SourceID,
     prelude: SourceID,
+    environment: Vec<RegisteredEnvironmentModuleSource>,
+}
+
+/// One activated ordinary component registered in the request source domain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RegisteredEnvironmentModuleSource {
+    descriptor: CompilerEnvironmentModuleSource,
+    source_id: SourceID,
 }
 
 /// Registers the compiler-owned source components selected by the environment.
 ///
 /// Environment resolution chooses component identities but grants no semantic
-/// authority. Registering their source here gives the later semantic bootstrap
-/// exact provenance with which to authenticate kernel declarations and check
-/// the ordinary prelude.
+/// authority. Registration assigns exact source provenance for front-end work,
+/// retained products, and failure classification. Later typed semantic inputs
+/// independently distinguish authenticated kernel syntax from the ordinary
+/// prelude and environment modules.
 ///
 fn register_compiler_sources(
     source_manager: &mut SourceManager,
     resolved_environment: &ResolvedEnvironment,
-) -> CompilerSourceIDs {
+    activated_environment_components: &[CompilerEnvironmentModuleSource],
+) -> RegisteredCompilerSources {
     let kernel = match resolved_environment.kernel_component() {
         KernelEnvironmentComponent::LaceKernel => {
             source_manager.add_source(EMBEDDED_KERNEL_SOURCE_NAME, EMBEDDED_KERNEL_SOURCE)
@@ -1755,13 +1853,29 @@ fn register_compiler_sources(
         }
     };
 
-    CompilerSourceIDs { kernel, prelude }
+    let environment = activated_environment_components
+        .iter()
+        .copied()
+        .map(|descriptor| RegisteredEnvironmentModuleSource {
+            descriptor,
+            source_id: source_manager
+                .add_source(descriptor.virtual_source_name(), descriptor.source()),
+        })
+        .collect();
+
+    RegisteredCompilerSources {
+        kernel,
+        prelude,
+        environment,
+    }
 }
 
-impl CompilerSourceIDs {
-    /// Returns both compiler-owned identities in bootstrap order.
-    fn all(self) -> [SourceID; 2] {
+impl RegisteredCompilerSources {
+    /// Enumerates every compiler-owned source identity in registration order.
+    fn all(&self) -> impl Iterator<Item = SourceID> + '_ {
         [self.kernel, self.prelude]
+            .into_iter()
+            .chain(self.environment.iter().map(|source| source.source_id))
     }
 }
 
@@ -1781,7 +1895,7 @@ fn compile_validated_source_files(
     options: CompileOptions,
     resolved_environment: ResolvedEnvironment,
     source_manager: &mut SourceManager,
-    compiler_sources: CompilerSourceIDs,
+    compiler_sources: &RegisteredCompilerSources,
 ) -> Result<CompileResult, CompileError> {
     // Target identity is request context, not a backend default. The resolved
     // environment repeats the accepted value as evidence, so disagreement here
@@ -1799,6 +1913,17 @@ fn compile_validated_source_files(
     let embedded_prelude = EmbeddedPrelude {
         component: prepare_embedded_compiler_module(source_manager, compiler_sources.prelude)?,
     };
+    let embedded_environment_modules = compiler_sources
+        .environment
+        .iter()
+        .map(|registered| {
+            Ok(EmbeddedEnvironmentModule {
+                role: registered.descriptor.role(),
+                name: ModuleName::new(registered.descriptor.module_name()),
+                component: prepare_embedded_compiler_module(source_manager, registered.source_id)?,
+            })
+        })
+        .collect::<Result<Vec<_>, CompileError>>()?;
     let mut inputs = Vec::with_capacity(input_paths.len());
 
     for path in input_paths {
@@ -1825,10 +1950,14 @@ fn compile_validated_source_files(
         &resolved_scrap_graphs,
         &parsed_module_chunks,
     )?;
+    let prepared_compiler_modules = PreparedCompilerModules {
+        kernel: &embedded_kernel,
+        prelude: &embedded_prelude,
+        environment: &embedded_environment_modules,
+    };
     let checked_programs = check_parsed_modules(
         source_manager,
-        &embedded_kernel,
-        &embedded_prelude,
+        prepared_compiler_modules,
         &resolved_environment,
         &inputs,
         &parsed_module_chunks,
@@ -1871,6 +2000,7 @@ fn compile_validated_source_files(
         source_manager: std::mem::take(source_manager),
         embedded_kernel,
         embedded_prelude,
+        embedded_environment_modules,
         inputs,
         lexed_code_blocks,
         chunked_code_blocks,
@@ -2608,8 +2738,7 @@ fn parse_struct_body_scrap_reference(
 
 fn check_parsed_modules(
     source_manager: &SourceManager,
-    embedded_kernel: &EmbeddedKernel,
-    embedded_prelude: &EmbeddedPrelude,
+    compiler_modules: PreparedCompilerModules<'_>,
     resolved_environment: &ResolvedEnvironment,
     inputs: &[CompileInput],
     parsed_module_chunks: &[ParsedModuleChunk],
@@ -2630,6 +2759,27 @@ fn check_parsed_modules(
         parsed_scrap_references.statements.len(),
         "parsed statement scrap groups should match inputs"
     );
+
+    // Each activated component is one complete plain module. Build stable
+    // chunk storage before the logical inputs that borrow it, then reuse the
+    // parsed syntax while every input-local semantic check allocates fresh
+    // module identities and HIR owners.
+    let environment_module_chunks = compiler_modules
+        .environment
+        .iter()
+        .map(|component| [ModuleSyntaxInput::new(0, component.module())])
+        .collect::<Vec<_>>();
+    let environment_inputs = compiler_modules
+        .environment
+        .iter()
+        .zip(&environment_module_chunks)
+        .map(|(component, chunks)| {
+            EnvironmentModuleSyntaxInput::new(
+                component.role(),
+                LogicalModuleSyntaxInput::new(component.name().as_str(), chunks),
+            )
+        })
+        .collect::<Vec<_>>();
 
     let mut checked_programs = Vec::with_capacity(inputs.len());
     let mut code_block_start = 0usize;
@@ -2657,10 +2807,10 @@ fn check_parsed_modules(
         );
         let logical_name = source_name(source_manager, input.source_id());
         let input_program = lace_sema::check_semantic_program(
-            KernelSyntaxInput::new(embedded_kernel.module()),
+            KernelSyntaxInput::new(compiler_modules.kernel.module()),
             SemanticProgramInput::new(
-                Some(PreludeSyntaxInput::new(embedded_prelude.module())),
-                &[],
+                Some(PreludeSyntaxInput::new(compiler_modules.prelude.module())),
+                &environment_inputs,
                 LogicalModuleSyntaxInput::new(logical_name, &module_inputs),
                 scrap_input,
             )
@@ -3514,6 +3664,13 @@ mod tests {
             .source_manager()
             .source(embedded_prelude.source_id())
             .expect("the compile-owned source manager should retain the embedded prelude");
+        let [embedded_environment] = compiled.embedded_environment_modules() else {
+            panic!("the hosted profile should activate exactly one environment module");
+        };
+        let environment_source = compiled
+            .source_manager()
+            .source(embedded_environment.source_id())
+            .expect("the source manager should retain the activated environment module");
 
         // Registration order is part of the shared provenance contract. The
         // component wrappers and explicit-input arrays keep their semantic
@@ -3523,7 +3680,11 @@ mod tests {
         assert_eq!(embedded_kernel.source_id().index(), 0);
         assert_eq!(prelude_source.name(), EMBEDDED_PRELUDE_SOURCE_NAME);
         assert_eq!(embedded_prelude.source_id().index(), 1);
-        assert_eq!(compiled.inputs()[0].source_id().index(), 2);
+        assert_eq!(embedded_environment.role(), EnvironmentModuleRole::TestCore);
+        assert_eq!(embedded_environment.name().as_str(), "TestCore");
+        assert_eq!(environment_source.name(), "<lace-test-core>");
+        assert_eq!(embedded_environment.source_id().index(), 2);
+        assert_eq!(compiled.inputs()[0].source_id().index(), 3);
         assert!(kernel_source
             .text()
             .as_str()
@@ -3536,6 +3697,8 @@ mod tests {
         assert!(embedded_kernel.chunks().scrap_definitions().is_empty());
         assert!(embedded_prelude.chunks().module_chunk().is_some());
         assert!(embedded_prelude.chunks().scrap_definitions().is_empty());
+        assert!(embedded_environment.chunks().module_chunk().is_some());
+        assert!(embedded_environment.chunks().scrap_definitions().is_empty());
         assert_eq!(
             embedded_kernel.span(),
             embedded_kernel.lexed_code_block().span()
@@ -3573,6 +3736,10 @@ mod tests {
         assert_ne!(
             compiled.inputs()[0].source_id(),
             embedded_prelude.source_id()
+        );
+        assert_ne!(
+            compiled.inputs()[0].source_id(),
+            embedded_environment.source_id()
         );
         assert_eq!(compiled.lexed_code_blocks().len(), 1);
         assert_eq!(compiled.chunked_code_blocks().len(), 1);
@@ -3664,9 +3831,9 @@ mod tests {
         };
         assert_eq!(
             diagnostic.message(),
-            "`kernel` declarations require compiler-owned source"
+            "`kernel` declarations require the authenticated kernel input"
         );
-        assert_eq!(diagnostic.primary().span().source_id().index(), 2);
+        assert_eq!(diagnostic.primary().span().source_id().index(), 3);
         assert_eq!(
             failure
                 .source_manager()
@@ -3727,6 +3894,35 @@ mod tests {
             &failure,
             compiler_sources.prelude,
             EMBEDDED_PRELUDE_SOURCE_NAME,
+        );
+    }
+
+    #[test]
+    fn a_kernel_claim_in_an_environment_component_is_internal_but_unprivileged() {
+        let copied_claim =
+            "kernel(checked_add_int32) func __lace_checked_add_int32(left: Int32, right: Int32) -> Int32;\n";
+        let (failure, compiler_sources) = compile_hir_with_environment_source(
+            EMBEDDED_KERNEL_SOURCE.to_owned(),
+            EMBEDDED_PRELUDE_SOURCE.to_owned(),
+            copied_claim.to_owned(),
+            "func main() -> Int32 { return 0 }\n",
+        );
+        let [environment_source] = compiler_sources.environment.as_slice() else {
+            panic!("the substituted profile should activate exactly one environment source");
+        };
+
+        assert_compiler_semantic_failure(
+            &failure,
+            environment_source.source_id,
+            "<lace-test-core>",
+        );
+        let [diagnostic] = failure.diagnostics() else {
+            panic!("the copied environment claim should diagnose exactly once");
+        };
+        assert_eq!(
+            diagnostic.message(),
+            "`kernel` declarations require the authenticated kernel input",
+            "compiler distribution controls failure ownership, not kernel authority",
         );
     }
 
@@ -3829,7 +4025,7 @@ mod tests {
             });
         assert!(!compiler_sources
             .all()
-            .contains(&diagnostic.primary().span().source_id()));
+            .any(|source_id| source_id == diagnostic.primary().span().source_id()));
         assert!(diagnostic
             .secondary_labels()
             .iter()
@@ -3868,9 +4064,26 @@ mod tests {
             .kernel()
             .primitive_type_declarations()
             .declaration(lace_sema::KernelPrimitiveTypeRole::Int32);
+        let first_core = compiled.checked_programs()[0]
+            .environment_module(EnvironmentModuleRole::TestCore)
+            .expect("the first program should instantiate the automatic core");
+        let second_core = compiled.checked_programs()[1]
+            .environment_module(EnvironmentModuleRole::TestCore)
+            .expect("the second program should instantiate the automatic core");
 
         assert_ne!(first_role, second_role);
         assert_ne!(first_int32, second_int32);
+        assert_ne!(first_core.id(), second_core.id());
+        assert_ne!(
+            direct_hir_functions(first_core.hir().expect("first core HIR should exist"))
+                .next()
+                .expect("the test core should contain its answer function")
+                .declaration(),
+            direct_hir_functions(second_core.hir().expect("second core HIR should exist"))
+                .next()
+                .expect("the test core should contain its answer function")
+                .declaration(),
+        );
         assert_eq!(compiled.inputs().len(), 2);
         assert_eq!(compiled.parsed_module_chunks().len(), 2);
         assert_eq!(compiled.checked_programs().len(), 2);
@@ -6062,14 +6275,40 @@ mod tests {
         kernel_source: String,
         prelude_source: String,
         user_source: &str,
-    ) -> (CompileFailure, CompilerSourceIDs) {
+    ) -> (CompileFailure, RegisteredCompilerSources) {
+        let [test_core] = components_for_activation_roles(&[EnvironmentModuleRole::TestCore])
+            .try_into()
+            .expect("the test profile should activate exactly one core component");
+        compile_hir_with_environment_source(
+            kernel_source,
+            prelude_source,
+            test_core.source().to_owned(),
+            user_source,
+        )
+    }
+
+    /// Runs the validated pipeline with a substituted ordinary environment component.
+    fn compile_hir_with_environment_source(
+        kernel_source: String,
+        prelude_source: String,
+        environment_source: String,
+        user_source: &str,
+    ) -> (CompileFailure, RegisteredCompilerSources) {
         let path = temporary_path("lace");
         fs::write(&path, user_source).unwrap();
 
         let mut source_manager = SourceManager::new();
-        let compiler_sources = CompilerSourceIDs {
+        let [test_core] = components_for_activation_roles(&[EnvironmentModuleRole::TestCore])
+            .try_into()
+            .expect("the test profile should activate exactly one core component");
+        let compiler_sources = RegisteredCompilerSources {
             kernel: source_manager.add_source(EMBEDDED_KERNEL_SOURCE_NAME, kernel_source),
             prelude: source_manager.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, prelude_source),
+            environment: vec![RegisteredEnvironmentModuleSource {
+                descriptor: test_core,
+                source_id: source_manager
+                    .add_source(test_core.virtual_source_name(), environment_source),
+            }],
         };
         let compile_attempt = compile_validated_source_files(
             vec![path.clone()],
@@ -6082,7 +6321,7 @@ mod tests {
                 .resolve_for_target(Target::Host)
                 .expect("the hosted test environment should admit the host target"),
             &mut source_manager,
-            compiler_sources,
+            &compiler_sources,
         );
 
         fs::remove_file(path).unwrap();
@@ -6095,7 +6334,7 @@ mod tests {
                 Target::Host,
                 EnvironmentProfile::HostedNativeTest,
                 source_manager,
-                compiler_sources.all().to_vec(),
+                compiler_sources.all().collect(),
                 error,
             ),
             compiler_sources,

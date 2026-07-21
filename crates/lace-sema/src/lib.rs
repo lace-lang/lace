@@ -5007,11 +5007,11 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     /// Rejects a parsed kernel claim before it can allocate semantic identity.
     ///
-    /// The current semantic input domains are both untrusted for this purpose:
-    /// user source is never privileged, and the ordinary embedded prelude must
-    /// build abstractions over compiler-owned primitives rather than declare
-    /// those primitives itself. Matching every domain explicitly makes adding
-    /// a future compiler-owned input a deliberate authority-boundary change.
+    /// The ordinary source domain covers user and environment modules; neither
+    /// compiler distribution nor a virtual filename grants it privilege. The
+    /// embedded prelude is likewise ordinary and must build abstractions over
+    /// authenticated primitives rather than declare them. Kernel authority
+    /// comes only from the separate [`KernelSyntaxInput`] bootstrap path.
     fn reject_untrusted_kernel_declaration(
         &mut self,
         context: DeclarationIndexingContext,
@@ -5029,7 +5029,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         self.emit_diagnostic(Diagnostic::new(
             Severity::Error,
-            "`kernel` declarations require compiler-owned source",
+            "`kernel` declarations require the authenticated kernel input",
             Label::new(syntax.prefix().kernel_token().span(), authority_failure),
         ));
     }
