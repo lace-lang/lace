@@ -933,13 +933,26 @@ fully applied proposition represented schematically as
 `Collection<T, Element>`.
 
 An unnamed `implement Printable for Point` declaration introduces a conformance template that is eligible for automatic resolution.
-When checking a constraint, the compiler accumulates candidates from the dedicated conformance inventory of the use site's declaration scope and from the inventories of all its visible lexical ancestors.
-This accumulation is not ordinary name lookup: a candidate in a nearer scope neither shadows nor outranks a candidate in an outer scope.
+When checking a constraint, the compiler starts from the logical module that
+owns the exact use-site scope. It accumulates provider-level candidates from
+that module's complete provider closure, whose base is the standard prelude
+plus the owning module for an ordinary non-prelude module, and overlays
+candidates from nested lexical scopes within that owning module. Another
+closure member contributes only its module root inventory; its nested scopes do
+not leak across the module boundary. The compiler kernel is not a provider
+module.
+
+This accumulation is not ordinary name lookup: a candidate in a nearer scope
+or a different provider module neither shadows nor outranks another candidate,
+and the provider closure does not alter lexical identifier lookup.
 A generic conformance template is applicable only when matching its protocol-proposition pattern against the required proposition uniquely infers every generic parameter declared by the implementation.
 Selecting and specializing the unique applicable template yields the required witness; a generic template may therefore yield distinct witnesses for distinct applications.
 Implementation declarations have no ordinary lookup name, and a plain `implement Point` declaration does not enter the conformance inventory.
 Finding no applicable template leaves the constraint unsatisfied; finding more than one is an ambiguity.
-Overlap remains ambiguous even when the applicable templates come from different lexical scopes; neither source order, scope distance, nor a specificity preference manufactures a winner in the initial model.
+Overlap remains ambiguous even when the applicable templates come from
+different nested scopes or provider modules in the same closure; neither source
+order, scope distance, provider order, nor a specificity preference
+manufactures a winner in the initial model.
 Named first-class witness declarations are deferred; if introduced, they are explicit-only by default rather than silently joining automatic resolution.
 
 Because an interface constructor or subject-awaiting specialization is not a
@@ -1182,7 +1195,11 @@ compiler knows every declaration in an acyclic path from `A` through `B` to
 never proves `A: ImplicitlyConvertibleTo<C>` and cannot justify the coercion.
 
 The visible declared conversion edges, including edges supplied by the
-standard prelude, must form a directed acyclic graph. For nongeneric
+standard prelude, must form a directed acyclic graph. Conversion visibility is
+the same owner-selected provider closure and within-owner lexical overlay used
+for conformance resolution. Edges from sibling modules therefore neither
+supply conversion evidence nor combine into a cycle unless an import makes
+both modules members of the use site's closure. For nongeneric
 declarations whose source and destination are concrete types, the compiler
 rejects every self-loop and every strongly connected component containing more
 than one type. It diagnoses each such component once and identifies the

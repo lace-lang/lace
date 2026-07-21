@@ -166,8 +166,16 @@ fn checked_prelude_publishes_exact_standard_int32_operator_roles() {
         .expect("prelude checking should publish complete roles")
         .roles()
         .standard_int32_operators();
+    let closure = checked
+        .provider_visibility_context(
+            checked
+                .prelude_module()
+                .expect("the fixture supplies a prelude module")
+                .declaration_scope(),
+        )
+        .expect("the prelude scope owns one provider closure")
+        .module_closure();
     let metadata = checked.operator_metadata();
-    let closure = metadata.primary_module_closure();
 
     for (name, identity, associativity) in [
         (
@@ -203,6 +211,7 @@ fn checked_prelude_publishes_exact_standard_int32_operator_roles() {
     assert_eq!(
         metadata
             .compare_precedence(
+                closure,
                 roles.multiplication_precedence(),
                 roles.addition_precedence(),
             )
@@ -211,7 +220,11 @@ fn checked_prelude_publishes_exact_standard_int32_operator_roles() {
     );
     assert_eq!(
         metadata
-            .compare_precedence(roles.addition_precedence(), roles.comparison_precedence(),)
+            .compare_precedence(
+                closure,
+                roles.addition_precedence(),
+                roles.comparison_precedence(),
+            )
             .unwrap(),
         PrecedenceComparison::Higher
     );

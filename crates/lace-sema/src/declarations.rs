@@ -1543,9 +1543,12 @@ impl DeclarationIndex {
 
     /// Returns conformance candidates declared directly in one lexical scope.
     ///
-    /// Plain implementation blocks are intentionally absent. Later automatic
-    /// conformance search can walk lexical parents and inspect these explicit
-    /// tiers without confusing source order with semantic preference.
+    /// Plain implementation blocks are intentionally absent. Automatic
+    /// conformance search consumes these direct-scope inventories from the
+    /// selected provider-closure roots and then from nested lexical overlays
+    /// within the use site's owning module. This inventory is independent of
+    /// ordinary name lookup and does not make lexical parents into module
+    /// imports.
     pub fn conformance_implementation_bindings_in_scope(&self, scope: ScopeID) -> &[DeclBindingID] {
         if self.scope(scope).is_none() {
             return &[];

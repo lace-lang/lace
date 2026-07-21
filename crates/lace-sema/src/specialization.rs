@@ -1208,9 +1208,8 @@ mod tests {
     use lace_source::SourceManager;
 
     use crate::{
-        ConformanceResolution, ConformanceVisibilityContext, GenericConformanceRequirement,
-        GenericConformanceRequirementRef, ImplementationSignature, NameLookup,
-        NeutralCompileTimeTerm, SemanticProgramID,
+        ConformanceResolution, GenericConformanceRequirement, GenericConformanceRequirementRef,
+        ImplementationSignature, NameLookup, NeutralCompileTimeTerm, SemanticProgramID,
     };
 
     #[test]
@@ -1405,7 +1404,9 @@ mod tests {
         let witness = match checked
             .resolve_conformance(
                 &terms,
-                ConformanceVisibilityContext::new(scope),
+                checked
+                    .provider_visibility_context(scope)
+                    .expect("the specialization test scope belongs to the checked program"),
                 proposition,
             )
             .expect("the concrete proposition should be resolvable")
@@ -1460,7 +1461,9 @@ mod tests {
         let other_witness = match checked
             .resolve_conformance(
                 &terms,
-                ConformanceVisibilityContext::new(checked.module_scope()),
+                checked
+                    .provider_visibility_context(checked.module_scope())
+                    .expect("the module scope belongs to the checked program"),
                 other,
             )
             .expect("the Other proposition should be resolvable")

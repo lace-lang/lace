@@ -48,9 +48,9 @@ use super::{
         InferenceDraftOwner, InferenceOrigin, InferenceTerm, RelationEnforcement,
         SolutionPreference, SolvedInferenceRoot, SolverError, TypeConvertibilityEvidence,
     },
-    BuiltinType, CheckedTypeTerm, ConformanceVisibilityContext, DeclRef, FunctionBodyEnvironment,
-    HIRBooleanLiteralExpression, HIRCoercionExpression, HIRErrorExpression, HIRExpression,
-    HIRIntegerLiteralExpression, HIRPlace, HIRPlaceReadExpression, HIRUnitExpression,
+    BuiltinType, CheckedTypeTerm, DeclRef, FunctionBodyEnvironment, HIRBooleanLiteralExpression,
+    HIRCoercionExpression, HIRErrorExpression, HIRExpression, HIRIntegerLiteralExpression,
+    HIRPlace, HIRPlaceReadExpression, HIRUnitExpression, ProviderVisibilityContext,
     SemanticChecker, TypeConvertibilityClassification, TypeConvertibilityWitness,
     UserDefinedTypeConversionWitness,
 };
@@ -284,7 +284,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             inference_root,
             expression,
             expected_type,
-            ConformanceVisibilityContext::new(environment.body_scope),
+            self.provider_visibility_context(environment.body_scope),
         )
     }
 
@@ -310,7 +310,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             inference_root,
             expression,
             expected_type,
-            ConformanceVisibilityContext::new(environment.body_scope),
+            self.provider_visibility_context(environment.body_scope),
             secondary_label,
         )
     }
@@ -479,7 +479,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     inference_root,
                     operand,
                     destination_type,
-                    ConformanceVisibilityContext::new(environment.body_scope),
+                    self.provider_visibility_context(environment.body_scope),
                 );
                 let checked = checked.into_subexpression(self, inference_root);
                 PrecheckedExpression::Checked(
@@ -505,25 +505,21 @@ impl<'syntax> SemanticChecker<'syntax> {
         sequence: &InfixOperatorSequenceExpressionSyntax,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
+        let visibility = self.provider_visibility_context(environment.body_scope);
         let Some(metadata) = self.operator_metadata.as_ref() else {
             return PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
                 sequence.span(),
                 self.types.error(),
             )));
         };
-        let module = self
-            .declarations
-            .scope(environment.body_scope)
-            .expect("a function body retains its lexical scope")
-            .owning_module();
-        let closure = metadata
-            .closure_for_module(module)
-            .expect("every source module receives an operator metadata closure");
-        let association = associate_infix_operator_sequence(metadata, closure, sequence);
+        let association = associate_infix_operator_sequence(metadata, visibility, sequence);
         match association {
-            Ok(associated) => {
-                self.precheck_associated_infix_expression(inference_root, &associated, environment)
-            }
+            Ok(associated) => self.precheck_associated_infix_expression(
+                inference_root,
+                &associated,
+                visibility,
+                environment,
+            ),
             Err(failure) => {
                 for diagnostic in failure.into_diagnostics() {
                     self.emit_inference_diagnostic(inference_root, diagnostic);
@@ -547,6 +543,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         &mut self,
         inference_root: &ActiveInferenceRoot,
         associated: &AssociatedInfixExpression<'_>,
+        visibility: ProviderVisibilityContext,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
         let Some(application) = associated.application() else {
@@ -561,11 +558,13 @@ impl<'syntax> SemanticChecker<'syntax> {
         let left = self.precheck_associated_infix_expression(
             inference_root,
             application.left(),
+            visibility,
             environment,
         );
         let right = self.precheck_associated_infix_expression(
             inference_root,
             application.right(),
+            visibility,
             environment,
         );
 
@@ -578,10 +577,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 application.operator_span(),
             ),
             vec![left, right],
-            OperatorCallEnvironment::new(
-                ConformanceVisibilityContext::new(environment.body_scope),
-                environment.generic_requirements,
-            ),
+            OperatorCallEnvironment::new(visibility, environment.generic_requirements),
         )
     }
 
@@ -597,7 +593,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         inference_root: &ActiveInferenceRoot,
         expression: PrecheckedExpression,
         expected_type: CheckedTypeTerm,
-        visibility: ConformanceVisibilityContext,
+        visibility: ProviderVisibilityContext,
     ) -> CheckedExpressionDraft {
         self.coerce_expression_with_diagnostic_evidence(
             inference_root,
@@ -615,7 +611,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         inference_root: &ActiveInferenceRoot,
         expression: PrecheckedExpression,
         expected_type: CheckedTypeTerm,
-        visibility: ConformanceVisibilityContext,
+        visibility: ProviderVisibilityContext,
         secondary_label: Label,
     ) -> CheckedExpressionDraft {
         self.coerce_expression_with_diagnostic_evidence(
@@ -637,7 +633,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         inference_root: &ActiveInferenceRoot,
         expression: PrecheckedExpression,
         expected_type: CheckedTypeTerm,
-        visibility: ConformanceVisibilityContext,
+        visibility: ProviderVisibilityContext,
         secondary_label: Option<Label>,
     ) -> CheckedExpressionDraft {
         let owner = self
@@ -826,7 +822,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         candidate: &GroundCandidateInferenceWorld,
         expression: &PrecheckedExpression,
         expected_type: CheckedTypeTerm,
-        visibility: ConformanceVisibilityContext,
+        visibility: ProviderVisibilityContext,
     ) -> Result<CoercionPreparation, SolverError> {
         let preparation =
             self.prepare_coercion_with(expression, expected_type, |source, destination| {
@@ -852,7 +848,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         candidate: &GroundCandidateInferenceWorld,
         source_type: CheckedTypeTerm,
         expected_type: CheckedTypeTerm,
-        visibility: ConformanceVisibilityContext,
+        visibility: ProviderVisibilityContext,
     ) -> Result<CoercionPreparation, SolverError> {
         let preparation = match candidate.prepare_checked_type_convertibility(
             &self.types,
@@ -882,7 +878,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     fn prepare_user_defined_fallback(
         &mut self,
         parent_root: Option<&ActiveInferenceRoot>,
-        visibility: ConformanceVisibilityContext,
+        visibility: ProviderVisibilityContext,
         expression: &PrecheckedExpression,
         expected_type: CheckedTypeTerm,
         preparation: CoercionPreparation,
@@ -908,7 +904,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     fn prepare_user_defined_checked_types(
         &mut self,
         parent_root: Option<&ActiveInferenceRoot>,
-        visibility: ConformanceVisibilityContext,
+        visibility: ProviderVisibilityContext,
         source_type: CheckedTypeTerm,
         destination_type: CheckedTypeTerm,
     ) -> CoercionPreparation {
@@ -1653,7 +1649,7 @@ mod tests {
         let span = test_span("missing");
         let poisoned = HIRExpression::Error(HIRErrorExpression::new(span, checker.types.error()));
         let expected_type = checker.types.int32();
-        let visibility = ConformanceVisibilityContext::new(checker.declarations.module_scope());
+        let visibility = checker.provider_visibility_context(checker.declarations.module_scope());
         let root = begin_test_root(&mut checker);
         let draft = checker.coerce_expression(
             &root,

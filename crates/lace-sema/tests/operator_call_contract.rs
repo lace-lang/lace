@@ -229,7 +229,7 @@ fn a_concrete_implementation_member_joins_the_exact_operator_inventory() {
     let operator = operator_declaration(&checked, "+");
     let implementation_members = checked
         .operator_metadata()
-        .callables(operator)
+        .callables(primary_closure(&checked), operator)
         .expect("the operator identity should resolve")
         .iter()
         .filter(|candidate| candidate.role() == OperatorCallableRole::ImplementationMember)
@@ -372,13 +372,16 @@ fn assert_identity_arguments(call: &HIRCallExpression, expected_type: CheckedTyp
 fn operator_declaration(program: &CheckedProgram, spelling: &str) -> OperatorDeclarationID {
     program
         .operator_metadata()
-        .operator_declared(
-            program.operator_metadata().primary_module_closure(),
-            OperatorFixity::Infix,
-            spelling,
-        )
+        .operator_declared(primary_closure(program), OperatorFixity::Infix, spelling)
         .expect("the metadata query should belong to this checked program")
         .unwrap_or_else(|| panic!("the fixture should declare infix operator `{spelling}`"))
+}
+
+fn primary_closure(program: &CheckedProgram) -> lace_sema::ModuleProviderClosureID {
+    program
+        .provider_visibility_context(program.module_scope())
+        .expect("the primary module scope owns one provider closure")
+        .module_closure()
 }
 
 /// Checks the coherent source-facing provenance attached to an operator call.

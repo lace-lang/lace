@@ -61,10 +61,11 @@ use super::{
         SpecializationArgument,
     },
     CallableParameterSignature, CallableSignature, CheckedTypeTerm, ConformanceEvidence,
-    ConformanceResolutionError, ConformanceVisibilityContext, DeclContent, DeclContentKind,
-    DeclOrigin, DeclRef, GenericConformanceRequirement, GenericSignature, HIRCallExpression,
-    HIRCallSite, HIRErrorExpression, HIRExpression, OperatorCallableRole, OperatorDeclarationID,
-    ProtocolConstructorID, SemanticChecker, SynthesizedDeclRole, TypeConvertibilityWitness,
+    ConformanceResolutionError, DeclContent, DeclContentKind, DeclOrigin, DeclRef,
+    GenericConformanceRequirement, GenericSignature, HIRCallExpression, HIRCallSite,
+    HIRErrorExpression, HIRExpression, OperatorCallableRole, OperatorDeclarationID,
+    ProtocolConstructorID, ProviderVisibilityContext, SemanticChecker, SynthesizedDeclRole,
+    TypeConvertibilityWitness,
 };
 
 /// A reader-facing callable inventory preserved until contextual selection.
@@ -173,17 +174,22 @@ impl<'source> InfixOperatorCallSource<'source> {
     }
 }
 
-/// Lexical semantic context shared by every candidate at one operator use.
+/// Checked lexical/module-provider context shared by one operator use.
+///
+/// The visibility value authenticates both the exact lexical scope and its
+/// owning module's provider closure. Generic requirements add the abstract
+/// evidence available at that same use site; neither component is
+/// candidate-specific.
 #[derive(Clone, Copy)]
 pub(super) struct OperatorCallEnvironment<'context> {
-    visibility: ConformanceVisibilityContext,
+    visibility: ProviderVisibilityContext,
     available_requirements: &'context [GenericConformanceRequirement],
 }
 
 impl<'context> OperatorCallEnvironment<'context> {
-    /// Captures the lexical visibility and abstract evidence available at a call.
+    /// Captures checked provider visibility and abstract evidence at a call.
     pub(super) fn new(
-        visibility: ConformanceVisibilityContext,
+        visibility: ProviderVisibilityContext,
         available_requirements: &'context [GenericConformanceRequirement],
     ) -> Self {
         Self {
@@ -269,7 +275,7 @@ pub(super) struct DeferredCall {
     call_site: DeferredCallSite,
     explicit_generic_arguments: Option<DeferredExplicitGenericArguments>,
     arguments: PrecheckedCallArguments,
-    visibility: ConformanceVisibilityContext,
+    visibility: ProviderVisibilityContext,
     available_requirements: Box<[GenericConformanceRequirement]>,
 }
 
@@ -282,7 +288,7 @@ impl DeferredCall {
         explicit_generic_arguments: Option<DeferredExplicitGenericArguments>,
         arguments: impl Into<Box<[PrecheckedExpression]>>,
         written_arguments: ValidatedWrittenArguments,
-        visibility: ConformanceVisibilityContext,
+        visibility: ProviderVisibilityContext,
         available_requirements: impl Into<Box<[GenericConformanceRequirement]>>,
     ) -> Self {
         Self {
@@ -303,7 +309,7 @@ impl DeferredCall {
         operator: OperatorDeclarationID,
         callee: DeferredOverloadSet,
         arguments: impl Into<Box<[PrecheckedExpression]>>,
-        visibility: ConformanceVisibilityContext,
+        visibility: ProviderVisibilityContext,
         available_requirements: impl Into<Box<[GenericConformanceRequirement]>>,
     ) -> Self {
         Self {
@@ -671,7 +677,7 @@ struct CandidateCallContext<'call> {
     explicit_generic_arguments: Option<&'call DeferredExplicitGenericArguments>,
     arguments: &'call [PrecheckedExpression],
     expected_result: Option<CheckedTypeTerm>,
-    visibility: ConformanceVisibilityContext,
+    visibility: ProviderVisibilityContext,
     available_requirements: &'call [GenericConformanceRequirement],
 }
 
@@ -803,7 +809,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .operator_metadata
             .as_ref()
             .expect("operator-call checking requires sealed metadata")
-            .callables(source.operator)
+            .callables(environment.visibility.module_closure(), source.operator)
             .expect("association supplies a same-program operator identity")
             .iter()
             .filter(|callable| callable.role() != OperatorCallableRole::InterfaceRequirement)
@@ -1865,7 +1871,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     fn prepare_generic_conformance_arguments(
         &mut self,
         inference_root: &ActiveInferenceRoot,
-        visibility: ConformanceVisibilityContext,
+        visibility: ProviderVisibilityContext,
         available_requirements: &[GenericConformanceRequirement],
         signature: &GenericSignature,
         specialization: &PreparedCallableSpecialization,

@@ -12,10 +12,11 @@ use kernel_environment::{parse_standard_kernel, StandardKernelEnvironment};
 use lace_frontend_test_support::parse_plain_module;
 use lace_literate::DocumentCodeBlock;
 use lace_sema::{
-    check_semantic_program, CheckedModuleProvenance, EnvironmentModuleKind, EnvironmentModuleRole,
-    EnvironmentModuleSyntaxInput, KernelSyntaxInput, KnownEnvironmentModule,
+    check_semantic_program, CheckedModuleProvenance, DeclContentKind, EnvironmentModuleKind,
+    EnvironmentModuleRole, EnvironmentModuleSyntaxInput, KernelSyntaxInput, KnownEnvironmentModule,
     LogicalModuleSyntaxInput, ModuleName, ModuleSyntaxInput, NameLookup, ParsedScrapSyntaxInput,
-    SemanticProgramCheckError, SemanticProgramInput, SemanticProgramInputError,
+    PreludeSyntaxInput, SemanticProgramCheckError, SemanticProgramInput, SemanticProgramInputError,
+    EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::{parse_resolved_declaration_scrap_reference, DeclarationSyntax, OperatorFixity};
@@ -92,6 +93,112 @@ fn module_ids_are_program_owned_and_roles_are_exact() {
         first.primary_module().provenance(),
         CheckedModuleProvenance::PrimarySource
     );
+}
+
+#[test]
+fn provider_closures_are_owner_qualified_and_derive_exact_scope_contexts() {
+    let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
+    let prelude = parse_plain_module(
+        &mut sources,
+        EMBEDDED_PRELUDE_SOURCE_NAME,
+        EMBEDDED_PRELUDE_SOURCE,
+    )
+    .expect("the embedded prelude should parse");
+    let environment = parse_plain_module(&mut sources, "provider-c.lace", "")
+        .expect("the empty environment module should parse");
+    let primary = parse_plain_module(
+        &mut sources,
+        "provider-primary.lace",
+        "func main() -> Int32 { return 0 }\n",
+    )
+    .expect("the primary provider fixture should parse");
+    let environment_chunks = [ModuleSyntaxInput::new(0, environment.module())];
+    let primary_chunks = [ModuleSyntaxInput::new(0, primary.module())];
+    let environments = [EnvironmentModuleSyntaxInput::new(
+        EnvironmentModuleRole::C,
+        LogicalModuleSyntaxInput::new("C", &environment_chunks),
+    )];
+    let catalog = [KnownEnvironmentModule::new(EnvironmentModuleRole::C, "C")];
+    let available = [EnvironmentModuleRole::C];
+    let checked = check_semantic_program(
+        KernelSyntaxInput::new(kernel.module()),
+        SemanticProgramInput::new(
+            Some(PreludeSyntaxInput::new(prelude.module())),
+            &environments,
+            LogicalModuleSyntaxInput::new("application", &primary_chunks),
+            ParsedScrapSyntaxInput::empty(),
+        )
+        .with_known_environment_modules(&catalog)
+        .with_available_environment_modules(&available),
+    )
+    .expect("the provider-closure fixture should check");
+
+    let inventory = checked.module_inventory();
+    let closures = inventory.provider_closures();
+    let prelude = checked
+        .prelude_module()
+        .expect("the fixture supplies the standard prelude");
+    let environment = checked
+        .environment_module(EnvironmentModuleRole::C)
+        .expect("the fixture activates the C environment");
+    let primary = checked.primary_module();
+    let prelude_closure = closures
+        .closure_for_module(prelude.id())
+        .expect("the prelude should own a provider closure");
+    let environment_closure = closures
+        .closure_for_module(environment.id())
+        .expect("the environment should own a provider closure");
+    let primary_closure = closures
+        .closure_for_module(primary.id())
+        .expect("the primary should own a provider closure");
+
+    assert_eq!(prelude_closure.id().index(), 0);
+    assert_eq!(environment_closure.id().index(), 1);
+    assert_eq!(primary_closure.id().index(), 2);
+    assert_eq!(prelude_closure.provider_modules(), [prelude.id()]);
+    assert_eq!(
+        environment_closure.provider_modules(),
+        [prelude.id(), environment.id()],
+    );
+    assert_eq!(
+        primary_closure.provider_modules(),
+        [prelude.id(), primary.id()],
+    );
+    assert!(closures
+        .closure_for_module(checked.kernel_module().id())
+        .is_none());
+
+    let NameLookup::Unique(main) = checked
+        .declarations()
+        .lookup_direct(primary.declaration_scope(), "main")
+    else {
+        panic!("the primary main declaration should resolve directly");
+    };
+    let DeclContentKind::Function(main) = checked
+        .declarations()
+        .content(main.declaration().content())
+        .expect("the main declaration should retain content")
+        .kind()
+    else {
+        panic!("the main declaration should retain function content");
+    };
+    let context = checked
+        .provider_visibility_context(main.body_scope())
+        .expect("a nested primary scope should derive provider visibility");
+    assert_eq!(context.lexical_scope(), main.body_scope());
+    assert_eq!(context.module_closure(), primary_closure.id());
+
+    let foreign = check_minimal("foreign");
+    let foreign_closure = foreign
+        .module_inventory()
+        .provider_closures()
+        .closure_for_module(foreign.primary_module().id())
+        .expect("the foreign primary should own a provider closure");
+    assert!(closures.closure(foreign_closure.id()).is_none());
+    assert!(checked
+        .provider_visibility_context(foreign.module_scope())
+        .is_none());
 }
 
 #[test]
@@ -635,13 +742,16 @@ fn sibling_modules_receive_independent_operator_base_closures() {
     let c = checked
         .environment_module(EnvironmentModuleRole::C)
         .expect("the C component should be selected");
-    let metadata = checked.operator_metadata();
-    let c_closure = metadata
+    let provider_closures = checked.module_inventory().provider_closures();
+    let c_closure = provider_closures
         .closure_for_module(c.id())
-        .expect("the environment module should have a base closure");
-    let primary_closure = metadata
+        .expect("the environment module should have a base closure")
+        .id();
+    let primary_closure = provider_closures
         .closure_for_module(checked.primary_module().id())
-        .expect("the primary module should have a base closure");
+        .expect("the primary module should have a base closure")
+        .id();
+    let metadata = checked.operator_metadata();
 
     assert_ne!(c_closure, primary_closure);
     let c_operator = metadata

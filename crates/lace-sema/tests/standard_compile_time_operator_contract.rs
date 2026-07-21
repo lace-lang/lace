@@ -38,21 +38,18 @@ fn standard_addition_supplies_both_ordinary_metadata_and_compile_time_meaning() 
         .declarations()
         .substitution_environment(call.callee().substitutions())
         .expect("the selected value specialization should retain its argument");
+    let closure = primary_closure(&checked);
     let metadata = checked.operator_metadata();
-    let closure = metadata
-        .closure(metadata.primary_module_closure())
-        .expect("the program metadata closure should resolve");
+    let projection = metadata
+        .provider_projection(closure)
+        .expect("the primary closure should have an operator-provider projection");
     let operator = metadata
-        .operator_declared(
-            metadata.primary_module_closure(),
-            OperatorFixity::Infix,
-            "+",
-        )
+        .operator_declared(closure, OperatorFixity::Infix, "+")
         .expect("the metadata lookup should belong to this program")
         .expect("the standard prelude should declare infix plus");
     let standard_add = prelude_function_named(&checked, "+");
     let callable = metadata
-        .callables(operator)
+        .callables(closure, operator)
         .expect("standard plus metadata should resolve")
         .iter()
         .find(|callable| callable.exposed_declaration() == standard_add.declaration())
@@ -67,7 +64,7 @@ fn standard_addition_supplies_both_ordinary_metadata_and_compile_time_meaning() 
     );
     assert_eq!(callable.role(), OperatorCallableRole::Function);
     assert_eq!(
-        closure.providers().len(),
+        projection.providers().len(),
         2,
         "the production closure should contain prelude and user providers"
     );
@@ -148,17 +145,14 @@ fn a_distinct_bool_overload_participates_without_acquiring_integer_add_authority
         .declarations()
         .substitution_environment(compile_time_call.callee().substitutions())
         .expect("the compile-time sum should select one value specialization");
+    let closure = primary_closure(&checked);
     let metadata = checked.operator_metadata();
     let operator = metadata
-        .operator_declared(
-            metadata.primary_module_closure(),
-            OperatorFixity::Infix,
-            "+",
-        )
+        .operator_declared(closure, OperatorFixity::Infix, "+")
         .expect("the metadata lookup should belong to this program")
         .expect("the standard prelude should provide visible plus metadata");
     let callable = metadata
-        .callables(operator)
+        .callables(closure, operator)
         .expect("the standard operator identity should resolve")
         .iter()
         .find(|candidate| candidate.exposed_declaration() == plus.declaration())
@@ -280,6 +274,13 @@ fn check_with_standard_prelude(text: &str) -> Result<CheckedProgram, SemanticErr
         &[],
         &[],
     )
+}
+
+fn primary_closure(checked: &CheckedProgram) -> lace_sema::ModuleProviderClosureID {
+    checked
+        .provider_visibility_context(checked.module_scope())
+        .expect("the primary module scope owns one provider closure")
+        .module_closure()
 }
 
 fn parse_module(text: &str) -> StandardKernelModule {

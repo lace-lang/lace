@@ -1,10 +1,10 @@
 //! Identity-based precedence reachability and cycle classification.
 //!
-//! The graph is intentionally tiny and eager. A boolean transitive-closure
-//! matrix makes the semantic contract obvious: direct source edges are only
-//! inputs, while every later comparison is constant-time reachability. The
-//! matrix also exposes strongly connected cyclic components without a second
-//! traversal algorithm.
+//! Each invocation analyzes the relations visible in one semantic module
+//! closure. A boolean transitive-closure matrix makes the semantic contract
+//! explicit: direct source edges are only inputs, while every later comparison
+//! in that same closure is constant-time reachability. The matrix also exposes
+//! strongly connected cyclic components without a second traversal algorithm.
 
 /// Complete graph analysis over zero-based precedence-group arena indexes.
 pub(super) struct PrecedenceGraphValidation {

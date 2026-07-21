@@ -14,7 +14,7 @@ use crate::{
     DeclContentKind, DeclOrigin, DeclRef, HIRExpression, HIRStatement, KernelIntrinsic,
     OperatorCallable, OperatorCallableRole, OperatorDeclarationID, OperatorMetadataProviderID,
     OperatorMetadataProviderSource, PrecedenceAssociativity, PrecedenceComparison,
-    PrecedenceGroupID, SemanticChecker, TypeConvertibilityWitness,
+    PrecedenceGroupID, ProviderVisibilityContext, SemanticChecker, TypeConvertibilityWitness,
 };
 
 /// Validated metadata and ordinary function identity for one standard operator.
@@ -150,28 +150,34 @@ impl SemanticChecker<'_> {
         // cycle diagnostics. With no sealed store there is no identity-safe
         // role to validate and another diagnostic would only be a cascade.
         self.operator_metadata.as_ref()?;
+        let visibility = self.provider_visibility_context(self.declarations.prelude_scope());
 
         let multiplication_precedence = self.validate_standard_precedence_group(
+            visibility,
             prelude_span,
             "MultiplicationPrecedence",
             PrecedenceAssociativity::Left,
         )?;
         let addition_precedence = self.validate_standard_precedence_group(
+            visibility,
             prelude_span,
             "AdditionPrecedence",
             PrecedenceAssociativity::Left,
         )?;
         let comparison_precedence = self.validate_standard_precedence_group(
+            visibility,
             prelude_span,
             "ComparisonPrecedence",
             PrecedenceAssociativity::None,
         )?;
 
         if !self.standard_precedence_is(
+            visibility,
             multiplication_precedence,
             addition_precedence,
             PrecedenceComparison::Higher,
         ) || !self.standard_precedence_is(
+            visibility,
             addition_precedence,
             comparison_precedence,
             PrecedenceComparison::Higher,
@@ -185,18 +191,25 @@ impl SemanticChecker<'_> {
         }
 
         let multiplication = self.validate_standard_operator_wrapper(
+            visibility,
             prelude_span,
             MULTIPLICATION,
             multiplication_precedence,
         )?;
-        let addition =
-            self.validate_standard_operator_wrapper(prelude_span, ADDITION, addition_precedence)?;
+        let addition = self.validate_standard_operator_wrapper(
+            visibility,
+            prelude_span,
+            ADDITION,
+            addition_precedence,
+        )?;
         let subtraction = self.validate_standard_operator_wrapper(
+            visibility,
             prelude_span,
             SUBTRACTION,
             addition_precedence,
         )?;
         let less_than = self.validate_standard_operator_wrapper(
+            visibility,
             prelude_span,
             LESS_THAN,
             comparison_precedence,
@@ -215,6 +228,7 @@ impl SemanticChecker<'_> {
 
     fn validate_standard_precedence_group(
         &mut self,
+        visibility: ProviderVisibilityContext,
         prelude_span: Span,
         name: &'static str,
         expected_associativity: PrecedenceAssociativity,
@@ -223,16 +237,8 @@ impl SemanticChecker<'_> {
             .operator_metadata
             .as_ref()
             .expect("standard roles require sealed operator metadata");
-        let prelude_module = self
-            .declarations
-            .scope(self.declarations.prelude_scope())
-            .expect("the prelude root scope resolves")
-            .owning_module();
-        let prelude_closure = metadata
-            .closure_for_module(prelude_module)
-            .expect("a checked prelude receives its own metadata closure");
         let group = metadata
-            .precedence_group_named(prelude_closure, name)
+            .precedence_group_named(visibility.module_closure(), name)
             .expect("the prelude closure belongs to its metadata store");
         let Some(group) = group else {
             self.emit_invalid_named_prelude_role(
@@ -274,6 +280,7 @@ impl SemanticChecker<'_> {
 
     fn standard_precedence_is(
         &self,
+        visibility: ProviderVisibilityContext,
         left: PrecedenceGroupID,
         right: PrecedenceGroupID,
         expected: PrecedenceComparison,
@@ -281,12 +288,13 @@ impl SemanticChecker<'_> {
         self.operator_metadata
             .as_ref()
             .expect("standard roles require sealed operator metadata")
-            .compare_precedence(left, right)
+            .compare_precedence(visibility.module_closure(), left, right)
             .is_ok_and(|comparison| comparison == expected)
     }
 
     fn validate_standard_operator_wrapper(
         &mut self,
+        visibility: ProviderVisibilityContext,
         prelude_span: Span,
         contract: StandardOperatorContract,
         expected_precedence: PrecedenceGroupID,
@@ -296,16 +304,12 @@ impl SemanticChecker<'_> {
                 .operator_metadata
                 .as_ref()
                 .expect("standard roles require sealed operator metadata");
-            let prelude_module = self
-                .declarations
-                .scope(self.declarations.prelude_scope())
-                .expect("the prelude root scope resolves")
-                .owning_module();
-            let prelude_closure = metadata
-                .closure_for_module(prelude_module)
-                .expect("a checked prelude receives its own metadata closure");
             let operator = metadata
-                .operator_declared(prelude_closure, OperatorFixity::Infix, contract.spelling)
+                .operator_declared(
+                    visibility.module_closure(),
+                    OperatorFixity::Infix,
+                    contract.spelling,
+                )
                 .expect("the prelude module closure belongs to its metadata store");
             let Some(operator) = operator else {
                 self.emit_invalid_named_prelude_role(
@@ -326,7 +330,7 @@ impl SemanticChecker<'_> {
                     .expect("a resolved operator retains provider provenance")
                     .to_vec(),
                 metadata
-                    .callables(operator)
+                    .callables(visibility.module_closure(), operator)
                     .expect("a resolved operator retains its callable inventory")
                     .to_vec(),
             )

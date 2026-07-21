@@ -7,7 +7,10 @@
 // A witness exists only after a particular use site has gathered the templates visible there, proved one template applicable in an isolated solver world, and selected it without an unresolved competitor.
 //
 // This module owns that second operation.
-// Resolution is not ordinary name lookup: unnamed implementations live in a dedicated inventory, and templates accumulate through every lexical ancestor without shadowing.
+// Resolution is not ordinary name lookup: unnamed implementations live in a
+// dedicated inventory. A use site sees the roots of its owner-selected provider
+// module closure plus nested lexical overlays within that owner; providers do
+// not shadow one another, and lexical ancestry never crosses module ownership.
 // It is not a semantic query either: visibility belongs to a use site, while
 // overload candidates may carry a prepared answer until a larger speculative
 // choice has won.
@@ -22,7 +25,7 @@
 // arguments must first be zonked and ground resolution repeated before a
 // witness can exist.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 
@@ -42,20 +45,11 @@ use crate::{
     CompileTimeNormalizer, CompileTimeTerm, CompileTimeTermStore, ConcreteValue,
     ConformanceTemplate, ConformanceTemplateMapping, ConformanceWitnessID, DeclContentID,
     DeclContentKind, DeclRef, GenericParameterSignature, GenericSignature, ImplementationKind,
-    ImplementationSignature, NeutralCompileTimeTerm, ProtocolConstructorID, ProtocolPropositionID,
+    ImplementationSignature, ModuleProviderClosureStore, NeutralCompileTimeTerm,
+    ProtocolConstructorID, ProtocolPropositionID, ProviderVisibilityContext,
     RequirementImplementation, RequirementImplementationProvenance, ScopeID, SemanticChecker,
     SemanticFact, SemanticQuery, SpecializationArgument,
 };
-
-/// The declaration visibility from which unnamed conformance search begins.
-///
-/// Resolution considers the dedicated conformance inventory in this scope and in every lexical ancestor.
-/// A nearer declaration neither hides nor outranks an outer declaration.
-/// Wrapping the scope in a distinct type prevents relation clients from silently substituting whole-program search and leaves room for later module-import visibility without changing the resolution signature.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct ConformanceVisibilityContext {
-    lexical_scope: ScopeID,
-}
 
 /// One fully normalized protocol application that does not yet have durable identity.
 ///
@@ -86,18 +80,6 @@ impl StructuralProtocolProposition {
 
     pub(crate) fn constructor(&self) -> ProtocolConstructorID {
         self.constructor
-    }
-}
-
-impl ConformanceVisibilityContext {
-    /// Begins conformance visibility at one exact lexical scope.
-    pub fn new(lexical_scope: ScopeID) -> Self {
-        Self { lexical_scope }
-    }
-
-    /// Returns the innermost lexical scope visible to the requesting use site.
-    pub fn lexical_scope(self) -> ScopeID {
-        self.lexical_scope
     }
 }
 
@@ -200,6 +182,7 @@ impl Error for ConformanceResolutionError {}
 struct ConformanceResolutionContext<'program> {
     types: &'program crate::TypeStore,
     declarations: &'program crate::DeclarationIndex,
+    provider_closures: &'program ModuleProviderClosureStore,
     protocols: &'program crate::ProtocolStore,
     semantic_database: &'program crate::SemanticDatabase,
 }
@@ -208,12 +191,14 @@ impl<'program> ConformanceResolutionContext<'program> {
     fn new(
         types: &'program crate::TypeStore,
         declarations: &'program crate::DeclarationIndex,
+        provider_closures: &'program ModuleProviderClosureStore,
         protocols: &'program crate::ProtocolStore,
         semantic_database: &'program crate::SemanticDatabase,
     ) -> Self {
         Self {
             types,
             declarations,
+            provider_closures,
             protocols,
             semantic_database,
         }
@@ -232,6 +217,7 @@ impl CheckedProgram {
         ConformanceResolutionContext::new(
             &self.types,
             &self.declarations,
+            self.module_inventory.provider_closures(),
             &self.protocols,
             &self.semantic_database,
         )
@@ -251,6 +237,7 @@ impl SemanticChecker<'_> {
         ConformanceResolutionContext::new(
             &self.types,
             &self.declarations,
+            &self.module_provider_closures,
             &self.protocols,
             &self.semantic_database,
         )
@@ -262,6 +249,20 @@ impl SemanticChecker<'_> {
             declarations: &mut self.declarations,
             protocols: &mut self.protocols,
         }
+    }
+
+    /// Enumerates automatic conformance providers at one checked use site.
+    ///
+    /// This is the shared visibility seam for demand loading, candidate
+    /// probing, and implicit-conversion analysis. Keeping those consumers on
+    /// one operation prevents any of them from reconstructing module
+    /// visibility from lexical parents or a whole-program inventory.
+    pub(super) fn visible_conformance_declarations(
+        &self,
+        visibility: ProviderVisibilityContext,
+    ) -> Result<Vec<DeclRef>, ConformanceResolutionError> {
+        self.conformance_resolution_context()
+            .visible_conformance_declarations(visibility)
     }
 
     /// Demands the declaration facts shared by structural conformance requests.
@@ -282,12 +283,10 @@ impl SemanticChecker<'_> {
     pub(super) fn demand_structural_conformance_facts(
         &mut self,
         parent_root: Option<&ActiveInferenceRoot>,
-        visibility: ConformanceVisibilityContext,
+        visibility: ProviderVisibilityContext,
         constructor: ProtocolConstructorID,
     ) -> Result<(), ConformanceResolutionError> {
-        let declarations = self
-            .conformance_resolution_context()
-            .visible_conformance_declarations(visibility)?;
+        let declarations = self.visible_conformance_declarations(visibility)?;
         if self.protocols.constructor(constructor).is_none() {
             return Err(ConformanceResolutionError::CompilerInvariant {
                 detail: format!(
@@ -323,7 +322,7 @@ impl SemanticChecker<'_> {
     /// without publishing queries, propositions, substitutions, or witnesses.
     fn prepare_structural_conformance_resolution_from_demanded_facts(
         &self,
-        visibility: ConformanceVisibilityContext,
+        visibility: ProviderVisibilityContext,
         proposition: StructuralProtocolProposition,
     ) -> Result<PreparedGroundConformanceResolution, ConformanceResolutionError> {
         self.conformance_resolution_context()
@@ -343,7 +342,7 @@ impl SemanticChecker<'_> {
     pub(super) fn prepare_structural_conformance_resolution(
         &mut self,
         parent_root: Option<&ActiveInferenceRoot>,
-        visibility: ConformanceVisibilityContext,
+        visibility: ProviderVisibilityContext,
         proposition: StructuralProtocolProposition,
     ) -> Result<PreparedGroundConformanceResolution, ConformanceResolutionError> {
         self.demand_structural_conformance_facts(
@@ -378,7 +377,7 @@ impl CheckedProgram {
     pub fn resolve_conformance(
         &mut self,
         terms: &CompileTimeTermStore,
-        visibility: ConformanceVisibilityContext,
+        visibility: ProviderVisibilityContext,
         proposition: ProtocolPropositionID,
     ) -> Result<ConformanceResolution, ConformanceResolutionError> {
         match self.prepare_ground_conformance_resolution(terms, visibility, proposition)? {
@@ -409,7 +408,7 @@ impl CheckedProgram {
     pub(crate) fn prepare_ground_conformance_resolution(
         &self,
         terms: &CompileTimeTermStore,
-        visibility: ConformanceVisibilityContext,
+        visibility: ProviderVisibilityContext,
         proposition: ProtocolPropositionID,
     ) -> Result<PreparedGroundConformanceResolution, ConformanceResolutionError> {
         self.conformance_resolution_context()
@@ -427,7 +426,7 @@ impl CheckedProgram {
     pub(crate) fn prepare_structural_conformance_resolution(
         &self,
         terms: &CompileTimeTermStore,
-        visibility: ConformanceVisibilityContext,
+        visibility: ProviderVisibilityContext,
         proposition: StructuralProtocolProposition,
     ) -> Result<PreparedGroundConformanceResolution, ConformanceResolutionError> {
         self.conformance_resolution_context()
@@ -495,7 +494,7 @@ impl ConformanceResolutionContext<'_> {
     fn prepare_ground_conformance_resolution(
         &self,
         terms: &CompileTimeTermStore,
-        visibility: ConformanceVisibilityContext,
+        visibility: ProviderVisibilityContext,
         proposition: ProtocolPropositionID,
     ) -> Result<PreparedGroundConformanceResolution, ConformanceResolutionError> {
         let goal = self.prepare_ground_conformance_goal(visibility, proposition)?;
@@ -505,7 +504,7 @@ impl ConformanceResolutionContext<'_> {
     fn prepare_structural_conformance_resolution(
         &self,
         terms: &CompileTimeTermStore,
-        visibility: ConformanceVisibilityContext,
+        visibility: ProviderVisibilityContext,
         proposition: StructuralProtocolProposition,
     ) -> Result<PreparedGroundConformanceResolution, ConformanceResolutionError> {
         let goal = self.prepare_structural_conformance_goal(visibility, proposition)?;
@@ -567,7 +566,7 @@ impl ConformanceResolutionContext<'_> {
 
     fn prepare_ground_conformance_goal(
         &self,
-        visibility: ConformanceVisibilityContext,
+        visibility: ProviderVisibilityContext,
         proposition: ProtocolPropositionID,
     ) -> Result<PreparedConformanceGoal, ConformanceResolutionError> {
         let proposition_data = self
@@ -595,7 +594,7 @@ impl ConformanceResolutionContext<'_> {
 
     fn prepare_structural_conformance_goal(
         &self,
-        visibility: ConformanceVisibilityContext,
+        visibility: ProviderVisibilityContext,
         proposition: StructuralProtocolProposition,
     ) -> Result<PreparedConformanceGoal, ConformanceResolutionError> {
         let requirement_contents =
@@ -1120,10 +1119,10 @@ impl ConformanceResolutionContext<'_> {
         Ok(constructor_data.requirements().to_vec().into_boxed_slice())
     }
 
-    /// Accumulates the dedicated conformance inventories of every lexical ancestor.
+    /// Gathers candidates under the use site's checked module visibility.
     fn gather_visible_conformance_candidates(
         &self,
-        visibility: ConformanceVisibilityContext,
+        visibility: ProviderVisibilityContext,
     ) -> Result<Vec<GatheredConformanceCandidate>, ConformanceResolutionError> {
         Ok(self
             .visible_conformance_declarations(visibility)?
@@ -1134,20 +1133,46 @@ impl ConformanceResolutionContext<'_> {
 
     /// Enumerates exactly the declarations whose facts resolution must demand.
     ///
-    /// The semantic checker uses this read-only inventory before it starts the
-    /// shared matcher. Keeping enumeration here prevents demand loading and
-    /// candidate probing from developing subtly different visibility rules.
+    /// Module roots come from the exact owner-selected provider closure.
+    /// Nested lexical scopes are a separate overlay confined to the use site's
+    /// owning module: another closure member never exports implementation-local
+    /// conformances. Provider roots use deterministic dependency order, then
+    /// local scopes use outer-to-inner order. Neither order ranks candidates.
+    /// Exact declaration identity removes repeated provider paths.
     fn visible_conformance_declarations(
         &self,
-        visibility: ConformanceVisibilityContext,
+        visibility: ProviderVisibilityContext,
     ) -> Result<Vec<DeclRef>, ConformanceResolutionError> {
+        let lexical_scope = visibility.lexical_scope();
+        let lexical_scope_data = self.declarations.scope(lexical_scope).ok_or(
+            ConformanceResolutionError::UnknownVisibilityScope {
+                scope: lexical_scope,
+            },
+        )?;
+        let owner = lexical_scope_data.owning_module();
+        let closure = self
+            .provider_closures
+            .closure(visibility.module_closure())
+            .ok_or_else(|| ConformanceResolutionError::CompilerInvariant {
+                detail: format!(
+                    "provider closure {:?} for conformance use site {lexical_scope:?} does not resolve in this program",
+                    visibility.module_closure(),
+                )
+                .into_boxed_str(),
+            })?;
+        if closure.owner() != owner {
+            return Err(ConformanceResolutionError::CompilerInvariant {
+                detail: format!(
+                    "conformance use site {lexical_scope:?} belongs to module {owner:?}, but its visibility closure belongs to {:?}",
+                    closure.owner(),
+                )
+                .into_boxed_str(),
+            });
+        }
+
         let mut declarations = Vec::new();
-        let mut current_scope = Some(visibility.lexical_scope());
-        while let Some(scope) = current_scope {
-            let scope_data = self
-                .declarations
-                .scope(scope)
-                .ok_or(ConformanceResolutionError::UnknownVisibilityScope { scope })?;
+        let mut seen = HashSet::new();
+        let mut append_scope = |scope| {
             for binding in self
                 .declarations
                 .conformance_implementation_bindings_in_scope(scope)
@@ -1159,10 +1184,62 @@ impl ConformanceResolutionContext<'_> {
                 let declaration = self
                     .declarations
                     .reference_to_content(binding.outermost_content());
-                declarations.push(declaration);
+                if seen.insert(declaration) {
+                    declarations.push(declaration);
+                }
             }
-            current_scope = scope_data.parent();
+        };
+
+        for provider_module in closure.provider_modules() {
+            let root_scope = self
+                .declarations
+                .module_scope_for(*provider_module)
+                .ok_or_else(|| ConformanceResolutionError::CompilerInvariant {
+                    detail: format!(
+                        "provider module {provider_module:?} in closure {:?} has no declaration root",
+                        closure.id(),
+                    )
+                    .into_boxed_str(),
+                })?;
+            append_scope(root_scope);
         }
+
+        let owner_root = self.declarations.module_scope_for(owner).ok_or_else(|| {
+            ConformanceResolutionError::CompilerInvariant {
+                detail: format!("conformance use-site owner {owner:?} has no declaration root")
+                    .into_boxed_str(),
+            }
+        })?;
+        let mut nested_scopes = Vec::new();
+        let mut current_scope = lexical_scope;
+        while current_scope != owner_root {
+            let scope_data = self.declarations.scope(current_scope).ok_or(
+                ConformanceResolutionError::UnknownVisibilityScope {
+                    scope: current_scope,
+                },
+            )?;
+            if scope_data.owning_module() != owner {
+                return Err(ConformanceResolutionError::CompilerInvariant {
+                    detail: format!(
+                        "scope {current_scope:?} crosses module ownership before reaching root {owner_root:?}"
+                    )
+                    .into_boxed_str(),
+                });
+            }
+            nested_scopes.push(current_scope);
+            current_scope = scope_data.parent().ok_or_else(|| {
+                ConformanceResolutionError::CompilerInvariant {
+                    detail: format!(
+                        "scope {current_scope:?} cannot reach its owning module root {owner_root:?}"
+                    )
+                    .into_boxed_str(),
+                }
+            })?;
+        }
+        for scope in nested_scopes.into_iter().rev() {
+            append_scope(scope);
+        }
+
         Ok(declarations)
     }
 
@@ -1282,7 +1359,7 @@ impl ConformanceResolutionContext<'_> {
     reason = "future conformance solving may construct flexible demands owned by active inference roots"
 )]
 pub(crate) struct FlexibleConformanceGoal {
-    visibility: ConformanceVisibilityContext,
+    visibility: ProviderVisibilityContext,
     constructor: ProtocolConstructorID,
     arguments: Box<[InferenceTerm]>,
 }
@@ -1293,7 +1370,7 @@ impl FlexibleConformanceGoal {
         reason = "production constraint elaboration will construct flexible goals after the ground resolver establishes the provider contract"
     )]
     pub(crate) fn new(
-        visibility: ConformanceVisibilityContext,
+        visibility: ProviderVisibilityContext,
         constructor: ProtocolConstructorID,
         arguments: impl IntoIterator<Item = InferenceTerm>,
     ) -> Self {
@@ -1307,7 +1384,7 @@ impl FlexibleConformanceGoal {
 
 /// A validated goal representation shared by ground and flexible probes.
 struct PreparedConformanceGoal {
-    visibility: ConformanceVisibilityContext,
+    visibility: ProviderVisibilityContext,
     constructor: ProtocolConstructorID,
     arguments: Box<[ConformanceGoalArgument]>,
     ground_evidence: Option<GroundConformanceEvidence>,
@@ -2432,6 +2509,13 @@ mod tests {
 
     use super::*;
 
+    /// Obtains the checked provider context paired with a program-owned scope.
+    fn visibility_at(checked: &CheckedProgram, scope: ScopeID) -> ProviderVisibilityContext {
+        checked
+            .provider_visibility_context(scope)
+            .expect("a conformance test scope belongs to the checked program")
+    }
+
     #[test]
     fn ground_preparation_allocates_nothing_and_repeated_commit_is_canonical() {
         let mut checked = check(
@@ -2461,7 +2545,7 @@ mod tests {
         let proposition = implementation_signature(&checked, concrete)
             .proposition()
             .expect("the concrete conformance should retain its proposition");
-        let visibility = ConformanceVisibilityContext::new(checked.module_scope());
+        let visibility = visibility_at(&checked, checked.module_scope());
         let terms = CompileTimeTermStore::new();
         let environments_before = checked.declarations.substitution_environment_count();
         let witnesses_before = checked.protocols.witness_count();
@@ -2535,7 +2619,7 @@ mod tests {
         let goal = checked
             .conformance_resolution_context()
             .prepare_ground_conformance_goal(
-                ConformanceVisibilityContext::new(checked.module_scope()),
+                visibility_at(&checked, checked.module_scope()),
                 left_proposition,
             )
             .expect("Left should form a ground conformance goal");
@@ -2576,7 +2660,7 @@ mod tests {
         let goal = checked
             .conformance_resolution_context()
             .prepare_ground_conformance_goal(
-                ConformanceVisibilityContext::new(checked.module_scope()),
+                visibility_at(&checked, checked.module_scope()),
                 selected_proposition,
             )
             .expect("the selected proposition should form a ground goal");
@@ -2672,7 +2756,7 @@ mod tests {
         let goal = checked
             .conformance_resolution_context()
             .prepare_ground_conformance_goal(
-                ConformanceVisibilityContext::new(checked.module_scope()),
+                visibility_at(&checked, checked.module_scope()),
                 concrete_proposition,
             )
             .expect("the concrete proposition should form a ground goal");
@@ -2745,7 +2829,7 @@ mod tests {
         let goal = checked
             .conformance_resolution_context()
             .prepare_ground_conformance_goal(
-                ConformanceVisibilityContext::new(checked.module_scope()),
+                visibility_at(&checked, checked.module_scope()),
                 proposition,
             )
             .expect("the conformance should form a ground goal");
@@ -2851,7 +2935,7 @@ mod tests {
             &provider_solver,
             &foreign_root,
             FlexibleConformanceGoal::new(
-                ConformanceVisibilityContext::new(checked.module_scope()),
+                visibility_at(&checked, checked.module_scope()),
                 constructor,
                 [foreign_argument],
             ),
@@ -2866,7 +2950,7 @@ mod tests {
             &provider_solver,
             &provider_root,
             FlexibleConformanceGoal::new(
-                ConformanceVisibilityContext::new(checked.module_scope()),
+                visibility_at(&checked, checked.module_scope()),
                 constructor,
                 [foreign_argument],
             ),
@@ -2889,7 +2973,7 @@ mod tests {
             &foreign_program_solver,
             &foreign_program_root,
             FlexibleConformanceGoal::new(
-                ConformanceVisibilityContext::new(checked.module_scope()),
+                visibility_at(&checked, checked.module_scope()),
                 constructor,
                 [foreign_program_argument],
             ),
@@ -2908,7 +2992,7 @@ mod tests {
             &provider_solver,
             &provider_root,
             FlexibleConformanceGoal::new(
-                ConformanceVisibilityContext::new(checked.module_scope()),
+                visibility_at(&checked, checked.module_scope()),
                 foreign_constructor,
                 [],
             ),
@@ -2923,7 +3007,7 @@ mod tests {
             &provider_solver,
             &provider_root,
             FlexibleConformanceGoal::new(
-                ConformanceVisibilityContext::new(checked.module_scope()),
+                visibility_at(&checked, checked.module_scope()),
                 constructor,
                 [],
             ),
@@ -2952,7 +3036,7 @@ mod tests {
             &provider_solver,
             &provider_root,
             FlexibleConformanceGoal::new(
-                ConformanceVisibilityContext::new(checked.module_scope()),
+                visibility_at(&checked, checked.module_scope()),
                 constructor,
                 [wrong_typed_argument],
             ),
@@ -3022,7 +3106,7 @@ mod tests {
                 &solver,
                 &root,
                 FlexibleConformanceGoal::new(
-                    ConformanceVisibilityContext::new(checked.module_scope()),
+                    visibility_at(&checked, checked.module_scope()),
                     constructor,
                     [subject, element_type, value],
                 ),
@@ -3157,7 +3241,7 @@ mod tests {
              }\n",
         );
         let constructor = protocol_constructor_named(&checked, "Identity");
-        let visibility = ConformanceVisibilityContext::new(checked.module_scope());
+        let visibility = visibility_at(&checked, checked.module_scope());
         let terms = CompileTimeTermStore::new();
         let arguments = [CompileTimeNormalForm::Concrete(ConcreteValue::type_value(
             checked.types.unit().type_id(),
@@ -3224,7 +3308,7 @@ mod tests {
         let result = unsatisfied
             .prepare_structural_conformance_resolution(
                 &terms,
-                ConformanceVisibilityContext::new(unsatisfied_scope),
+                visibility_at(&unsatisfied, unsatisfied_scope),
                 StructuralProtocolProposition::new(
                     constructor,
                     [CompileTimeNormalForm::Concrete(ConcreteValue::type_value(
@@ -3250,7 +3334,7 @@ mod tests {
         let result = ambiguous
             .prepare_structural_conformance_resolution(
                 &terms,
-                ConformanceVisibilityContext::new(ambiguous_scope),
+                visibility_at(&ambiguous, ambiguous_scope),
                 StructuralProtocolProposition::new(
                     constructor,
                     [CompileTimeNormalForm::Concrete(ConcreteValue::type_value(
@@ -3288,7 +3372,7 @@ mod tests {
         let proposition_data = checked.protocols.proposition(proposition).unwrap();
         let constructor = proposition_data.constructor();
         let arguments = proposition_data.arguments().to_vec().into_boxed_slice();
-        let visibility = ConformanceVisibilityContext::new(checked.module_scope());
+        let visibility = visibility_at(&checked, checked.module_scope());
         let terms = CompileTimeTermStore::new();
         let before = durable_resolution_counts(&checked);
 
@@ -3359,7 +3443,7 @@ mod tests {
         }
         let propositions_before = checker.protocols.proposition_count();
         let witnesses_before = checker.protocols.witness_count();
-        let visibility = ConformanceVisibilityContext::new(checker.declarations.module_scope());
+        let visibility = checker.provider_visibility_context(checker.declarations.module_scope());
         let unit = checker.types.unit().type_id();
 
         let prepared = checker
@@ -3444,7 +3528,7 @@ mod tests {
                     .reference_to_content(implementation.exposed_content)
             })
             .collect::<Vec<_>>();
-        let visibility = ConformanceVisibilityContext::new(checker.declarations.module_scope());
+        let visibility = checker.provider_visibility_context(checker.declarations.module_scope());
         assert!(checker
             .semantic_database
             .record(SemanticQuery::ProtocolSignature(constructor))
@@ -3576,7 +3660,7 @@ mod tests {
                 &solver,
                 &root,
                 FlexibleConformanceGoal::new(
-                    ConformanceVisibilityContext::new(checked.module_scope()),
+                    visibility_at(&checked, checked.module_scope()),
                     proposition.constructor(),
                     [outer],
                 ),

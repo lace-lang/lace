@@ -257,28 +257,6 @@ impl OperatorMetadataProviderID {
     }
 }
 
-/// Identifies one transitive operator-metadata provider closure.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct OperatorMetadataClosureID {
-    program: SemanticProgramID,
-    index: usize,
-}
-
-impl OperatorMetadataClosureID {
-    pub(crate) fn new(program: SemanticProgramID, index: usize) -> Self {
-        Self { program, index }
-    }
-
-    pub(crate) fn belongs_to(self, program: SemanticProgramID) -> bool {
-        self.program == program
-    }
-
-    /// Returns the table index used for diagnostics and directed debugging.
-    pub fn index(self) -> usize {
-        self.index
-    }
-}
-
 /// Identifies one named precedence-group declaration.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct PrecedenceGroupID {
@@ -344,6 +322,33 @@ impl ModuleID {
     }
 
     /// Returns the table index used for diagnostics and directed debugging.
+    pub fn index(self) -> usize {
+        self.index
+    }
+}
+
+/// Identifies one transitive module-provider closure in a semantic program.
+///
+/// The closure itself is owned by the checked module inventory. Keeping its
+/// identity distinct from [`ModuleID`] prevents a use site from confusing the
+/// module that owns source syntax with the complete set of modules allowed to
+/// contribute provider-sensitive semantics there.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ModuleProviderClosureID {
+    program: SemanticProgramID,
+    index: usize,
+}
+
+impl ModuleProviderClosureID {
+    pub(crate) fn new(program: SemanticProgramID, index: usize) -> Self {
+        Self { program, index }
+    }
+
+    pub(crate) fn belongs_to(self, program: SemanticProgramID) -> bool {
+        self.program == program
+    }
+
+    /// Returns the dense table index used for diagnostics and directed debugging.
     pub fn index(self) -> usize {
         self.index
     }

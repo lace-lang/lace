@@ -33,9 +33,9 @@ use crate::conformance_resolution::{
 use crate::solver::ActiveInferenceRoot;
 use crate::{
     BuiltinType, CheckedTypeTerm, CompileTimeNormalForm, CompileTimeNormalizer, CompileTimeTerm,
-    ConformanceResolutionCapability, ConformanceResolutionError, ConformanceVisibilityContext,
-    DeclOrigin, DeclRef, ImplementationKind, NeutralCompileTimeTerm, ScopeID, SemanticChecker,
-    SemanticFact, SemanticQuery,
+    ConformanceResolutionCapability, ConformanceResolutionError, DeclOrigin, DeclRef,
+    ImplementationKind, NeutralCompileTimeTerm, ProviderVisibilityContext, ScopeID,
+    SemanticChecker, SemanticFact, SemanticQuery,
 };
 
 // ## Concrete Declaration Graph
@@ -146,6 +146,7 @@ impl ImplicitConversionProviderQuarantine {
     }
 
     /// Returns every provider suppressed by an already-owned cycle diagnostic.
+    #[cfg(test)]
     pub(super) fn providers(&self) -> &[DeclRef] {
         &self.providers
     }
@@ -156,17 +157,20 @@ impl ImplicitConversionProviderQuarantine {
     }
 }
 
-/// Immutable concrete conversion knowledge visible from one lexical scope.
+/// Immutable concrete conversion knowledge for one exact provider visibility context.
 ///
-/// Parent-scope graph construction contributes only admissible edges. Adding
-/// local declarations may create new cyclic components; their providers move
-/// into `quarantine`, while `admissible_edges` remains a DAG suitable for the
+/// Construction starts from the context's complete provider-module closure and
+/// within-owner lexical overlay. The graph is rebuilt and cached for that full
+/// context rather than extended through lexical-parent links: two sibling
+/// modules, or two nested scopes in one owner, may therefore have different
+/// cycles and quarantines. Providers in cyclic components move into
+/// `quarantine`, while `admissible_edges` remains a DAG suitable for the
 /// diagnostic-only path search. Keeping rejected edges out of that graph
 /// prevents an error-recovery artifact from being recommended as a useful
 /// missing direct relationship.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct ImplicitConversionGraph {
-    visibility_scope: ScopeID,
+    _visibility_scope: ScopeID,
     admissible_edges: Box<[ConcreteImplicitConversionEdge]>,
     cyclic_components: Box<[CyclicImplicitConversionComponent]>,
     quarantine: ImplicitConversionProviderQuarantine,
@@ -181,7 +185,7 @@ impl ImplicitConversionGraph {
         quarantine: ImplicitConversionProviderQuarantine,
     ) -> Self {
         Self {
-            visibility_scope,
+            _visibility_scope: visibility_scope,
             admissible_edges: admissible_edges.into(),
             cyclic_components: cyclic_components.into(),
             quarantine,
@@ -189,8 +193,9 @@ impl ImplicitConversionGraph {
     }
 
     /// Returns the lexical scope whose complete visible inventory was checked.
+    #[cfg(test)]
     pub(super) fn visibility_scope(&self) -> ScopeID {
-        self.visibility_scope
+        self._visibility_scope
     }
 
     /// Returns the acyclic edges available for explanatory path search.
@@ -198,7 +203,7 @@ impl ImplicitConversionGraph {
         &self.admissible_edges
     }
 
-    /// Returns components first diagnosed while constructing this scope fact.
+    /// Returns every cyclic component found in this context-relative graph.
     pub(super) fn cyclic_components(&self) -> &[CyclicImplicitConversionComponent] {
         &self.cyclic_components
     }
@@ -217,7 +222,7 @@ impl ImplicitConversionGraph {
 /// orders grants one conversion provider priority over another.
 ///
 /// Every edge whose endpoints belong to the same cyclic component is removed
-/// from `admissible_edges`, and its provider is placed in the visibility-local
+/// from `admissible_edges`, and its provider is placed in the context-relative
 /// quarantine. Edges entering or leaving a cyclic component do not themselves
 /// participate in that component and remain admissible; once the internal
 /// edges are removed, the retained graph is a DAG.
@@ -498,11 +503,12 @@ impl KnownImplicitConversionPath {
 /// One normalized direct-conversion goal at an exact visibility boundary.
 ///
 /// Normal forms preserve concrete and rigid generic arguments uniformly. The
-/// lexical scope remains part of the key because equal endpoint terms may see
-/// different provider inventories in different nested scopes.
+/// checked visibility context retains both the lexical overlay and its owning
+/// module closure because equal endpoint terms may see different provider
+/// inventories in sibling modules or different nested scopes.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) struct ImplicitConversionSearchKey {
-    visibility_scope: ScopeID,
+    visibility: ProviderVisibilityContext,
     source: CompileTimeNormalForm,
     destination: CompileTimeNormalForm,
 }
@@ -510,12 +516,12 @@ pub(super) struct ImplicitConversionSearchKey {
 impl ImplicitConversionSearchKey {
     /// Forms a key after both checked endpoints have been normalized.
     pub(super) fn new(
-        visibility_scope: ScopeID,
+        visibility: ProviderVisibilityContext,
         source: CompileTimeNormalForm,
         destination: CompileTimeNormalForm,
     ) -> Self {
         Self {
-            visibility_scope,
+            visibility,
             source,
             destination,
         }
@@ -681,70 +687,51 @@ pub(super) enum DirectImplicitConversionResolution {
 // ## Checker Integration
 
 impl SemanticChecker<'_> {
-    /// Demands immutable concrete conversion knowledge for one visibility scope.
+    /// Demands immutable concrete conversion knowledge for one checked use site.
     ///
-    /// The query extends the parent scope's admissible DAG with local
-    /// compiler-role templates, diagnoses newly formed SCCs, and stores the
-    /// immutable result in the checker's visibility cache. It does not inspect
-    /// function bodies or begin a solver world.
+    /// Conformance resolution supplies the complete owner-selected module
+    /// closure plus its within-owner lexical overlay. Building from that one
+    /// inventory prevents lexical parent links from accidentally importing a
+    /// sibling module and keeps graph validation aligned with exact direct
+    /// conformance lookup. It does not inspect function bodies or begin a
+    /// solver world.
     pub(super) fn query_implicit_conversion_graph(
         &mut self,
-        visibility: ConformanceVisibilityContext,
+        visibility: ProviderVisibilityContext,
     ) -> ImplicitConversionGraph {
         let visibility_scope = visibility.lexical_scope();
-        if let Some(graph) = self.implicit_conversion_graphs.get(&visibility_scope) {
+        if let Some(graph) = self.implicit_conversion_graphs.get(&visibility) {
             return graph.clone();
         }
 
-        let parent_scope = self
-            .declarations
-            .scope(visibility_scope)
-            .unwrap_or_else(|| {
-                panic!("conversion visibility scope {visibility_scope:?} must resolve")
-            })
-            .parent();
-        let parent = parent_scope.map(|parent_scope| {
-            self.query_implicit_conversion_graph(ConformanceVisibilityContext::new(parent_scope))
-        });
-        let local_providers = self
-            .declarations
-            .conformance_implementation_bindings_in_scope(visibility_scope)
-            .iter()
-            .map(|binding| {
-                let content = self
-                    .declarations
-                    .binding(*binding)
-                    .expect("a conformance inventory retains its binding")
-                    .outermost_content();
-                self.declarations.reference_to_content(content)
-            })
-            .collect::<Vec<_>>();
-        let graph = self.compute_implicit_conversion_graph(
-            visibility_scope,
-            parent.as_ref(),
-            &local_providers,
-        );
+        let visible_providers = self
+            .visible_conformance_declarations(visibility)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "checked conversion visibility {visibility:?} must enumerate providers: {error}"
+                )
+            });
+        let graph = self.compute_implicit_conversion_graph(visibility_scope, &visible_providers);
         self.diagnose_implicit_conversion_cycles(graph.cyclic_components());
         let previous = self
             .implicit_conversion_graphs
-            .insert(visibility_scope, graph.clone());
+            .insert(visibility, graph.clone());
         assert!(previous.is_none(), "a conversion graph is published once");
 
         graph
     }
 
-    /// Extends inherited graph knowledge with providers declared in one scope.
+    /// Extracts concrete edges from one complete visible provider inventory.
     ///
     /// The provider will read only completed implementation signatures and
     /// conformance templates. Concrete compiler-role propositions become
     /// edges; generic propositions remain outside the static graph. SCC
-    /// analysis returns newly cyclic components and a cumulative quarantine,
-    /// but diagnostic emission remains the surrounding query's responsibility.
+    /// analysis computes a quarantine for this exact visibility context, while
+    /// diagnostic emission remains the surrounding query's responsibility.
     fn compute_implicit_conversion_graph(
         &self,
         visibility_scope: ScopeID,
-        parent: Option<&ImplicitConversionGraph>,
-        local_providers: &[DeclRef],
+        visible_providers: &[DeclRef],
     ) -> ImplicitConversionGraph {
         let Some(role) = self
             .compiler_prelude_roles
@@ -752,11 +739,9 @@ impl SemanticChecker<'_> {
         else {
             return compute_implicit_conversion_graph(visibility_scope, &[]);
         };
-        let mut edges = parent
-            .map(|graph| graph.admissible_edges().to_vec())
-            .unwrap_or_default();
+        let mut edges = Vec::new();
 
-        for provider in local_providers {
+        for provider in visible_providers {
             let Some(signature_record) = self
                 .semantic_database
                 .record(SemanticQuery::ImplementationSignature(*provider))
@@ -813,30 +798,17 @@ impl SemanticChecker<'_> {
             ));
         }
 
-        let computed = compute_implicit_conversion_graph(visibility_scope, &edges);
-        let mut quarantine = parent
-            .map(|graph| graph.quarantine().providers().to_vec())
-            .unwrap_or_default();
-        for provider in computed.quarantine().providers() {
-            if !quarantine.contains(provider) {
-                quarantine.push(*provider);
-            }
-        }
-        ImplicitConversionGraph::new(
-            visibility_scope,
-            computed.admissible_edges().to_vec(),
-            computed.cyclic_components().to_vec(),
-            ImplicitConversionProviderQuarantine::new(quarantine.into_boxed_slice()),
-        )
+        compute_implicit_conversion_graph(visibility_scope, &edges)
     }
 
-    /// Emits one declaration-owned diagnostic for each newly cyclic component.
+    /// Emits one declaration-owned diagnostic for each distinct cyclic component.
     ///
     /// Keeping reporting outside graph construction makes the algorithm pure
-    /// enough for focused tests. Publishing each scope graph once also gives
-    /// the eager validation phase single ownership of its diagnostics. Every
-    /// component edge contributes its provider declaration span; source order
-    /// affects presentation only.
+    /// enough for focused tests. The same provider component may appear in a
+    /// module-root context and several nested overlays, so a canonical exact-
+    /// declaration key suppresses repeated reports without turning quarantine
+    /// into a program-global validity bit. Every component edge contributes its
+    /// provider declaration span; source order affects presentation only.
     fn diagnose_implicit_conversion_cycles(
         &mut self,
         components: &[CyclicImplicitConversionComponent],
@@ -851,6 +823,15 @@ impl SemanticChecker<'_> {
                 if !providers.contains(&provider) {
                     providers.push(provider);
                 }
+            }
+            let mut cycle_key = providers.clone();
+            cycle_key.sort_by_key(|provider| provider.content().index());
+            cycle_key.dedup();
+            if !self
+                .diagnosed_implicit_conversion_cycles
+                .insert(cycle_key.into_boxed_slice())
+            {
+                continue;
             }
             let provider_labels = providers
                 .into_iter()
@@ -903,7 +884,7 @@ impl SemanticChecker<'_> {
     pub(super) fn prepare_direct_implicit_conversion(
         &mut self,
         parent_root: Option<&ActiveInferenceRoot>,
-        visibility: ConformanceVisibilityContext,
+        visibility: ProviderVisibilityContext,
         source_type: CheckedTypeTerm,
         destination_type: CheckedTypeTerm,
     ) -> DirectImplicitConversionResolution {
@@ -1022,7 +1003,7 @@ impl SemanticChecker<'_> {
             );
         }
         let key = ImplicitConversionSearchKey::new(
-            graph.visibility_scope(),
+            visibility,
             normalized_arguments[0].clone(),
             normalized_arguments[1].clone(),
         );
@@ -1128,10 +1109,16 @@ impl SemanticChecker<'_> {
     /// member normally satisfies only its enclosing one. Returning the complete
     /// declaration set ensures that neither mapping form can use unfinished
     /// evidence from any template whose implementation body it is defining.
+    /// The shared conformance enumerator is essential here: a nested provider
+    /// outside the function's lexical overlay and a provider in a sibling
+    /// module must not create a false self-dependency.
     pub(super) fn implicit_conversion_providers_for_function(
         &self,
         indexed: crate::IndexedFunction<'_>,
     ) -> Vec<DeclRef> {
+        // First establish that the indexed declaration is an ordinary function
+        // that could serve as an executable conversion body. Its exact body
+        // scope and the compiler-known conversion role define the later query.
         let Some(role) = self
             .compiler_prelude_roles
             .map(|roles| roles.implicit_conversion())
@@ -1145,30 +1132,26 @@ impl SemanticChecker<'_> {
             return Vec::new();
         };
         let body_scope = function.body_scope();
+
+        // Self-dependency is possible only through providers visible from this
+        // body. Derive the authenticated lexical/module context and enumerate
+        // its shared module roots plus owner-local lexical overlays; scanning
+        // every program declaration would incorrectly admit sibling providers.
+        let visibility = self.provider_visibility_context(body_scope);
+        let visible_implementations = self
+            .visible_conformance_declarations(visibility)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "checked conversion function visibility {visibility:?} must enumerate providers: {error}"
+                )
+            });
+
+        // Retain completed templates for the exact conversion protocol role
+        // only when their conversion-requirement mapping selects this indexed
+        // function identity. A fallback body may satisfy several templates, so
+        // deduplicate the exact template declaration without ranking providers.
         let mut providers = Vec::new();
-        for implementation in &self.indexed_implementations {
-            if implementation.syntax.conformance().is_none() {
-                continue;
-            }
-            let provider = self
-                .declarations
-                .reference_to_content(implementation.exposed_content);
-            let Some(provider_scope) = self
-                .declarations
-                .binding_for_reference(provider)
-                .map(|binding| binding.containing_scope())
-            else {
-                continue;
-            };
-            let mut visible_scope = Some(body_scope);
-            while visible_scope.is_some_and(|scope| scope != provider_scope) {
-                visible_scope = visible_scope
-                    .and_then(|scope| self.declarations.scope(scope))
-                    .and_then(|scope| scope.parent());
-            }
-            if visible_scope.is_none() {
-                continue;
-            }
+        for provider in visible_implementations {
             let Some(record) = self
                 .semantic_database
                 .record(SemanticQuery::ConformanceTemplate(provider))
@@ -1268,21 +1251,31 @@ pub(super) fn explain_missing_direct_conversion(
 mod tests {
     use super::*;
     use crate::identity::{DeclContentID, SemanticProgramID, SubstitutionEnvironmentID};
+    use crate::modules::{ModuleProviderClosureStore, SemanticModuleLayout};
     use crate::types::{TypeStore, UniverseLevel};
-    use crate::ConcreteValue;
+    use crate::{ConcreteValue, DeclarationIndex};
 
     struct GraphFixture {
         program: SemanticProgramID,
         scope: ScopeID,
+        visibility: ProviderVisibilityContext,
         types: TypeStore,
     }
 
     impl GraphFixture {
         fn new() -> Self {
             let program = SemanticProgramID::fresh();
+            let layout = SemanticModuleLayout::new(program, false, []);
+            let declarations = DeclarationIndex::new_with_module_layout(program, &layout);
+            let provider_closures = ModuleProviderClosureStore::from_layout(&layout);
+            let scope = declarations.module_scope();
+            let visibility = provider_closures
+                .visibility_context(&declarations, scope)
+                .expect("the test primary scope owns one provider closure");
             Self {
                 program,
-                scope: ScopeID::new(program, 17),
+                scope,
+                visibility,
                 types: TypeStore::new(program),
             }
         }
@@ -1472,7 +1465,7 @@ mod tests {
         let destination = CompileTimeNormalForm::Concrete(ConcreteValue::type_value(
             fixture.types.int().type_id(),
         ));
-        let key = ImplicitConversionSearchKey::new(fixture.scope, source, destination);
+        let key = ImplicitConversionSearchKey::new(fixture.visibility, source, destination);
         let mut search = ImplicitConversionSearchSession::new();
 
         search

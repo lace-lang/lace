@@ -893,8 +893,24 @@ Together they determine one fully applied protocol proposition.
 The unnamed `implement` declaration introduces a conformance template eligible for automatic resolution.
 Selecting an applicable template produces a conformance witness of the proposition.
 Conformance implementations are collected in a dedicated inventory associated with their containing declaration scope; ordinary name lookup does not discover them.
-Automatic resolution accumulates candidates from the use site's declaration scope and every visible lexical ancestor rather than stopping at the nearest non-empty inventory.
-A candidate from a nearer scope neither shadows nor outranks an applicable candidate from an outer scope, so overlap across those scopes is ambiguous.
+Automatic resolution determines provider visibility from the logical module that
+owns the exact use-site scope. It accumulates provider-level candidates from
+every module in that module's transitive provider closure. Within the owning
+module, it additionally accumulates candidates from nested declaration scopes
+between the use site and the module root. A different module contributes only
+its provider-level inventory; its nested lexical scopes do not become visible
+merely because the module belongs to the closure.
+
+Before explicit or automatic imports are added, an ordinary non-prelude
+module's base provider closure contains the standard prelude and that module
+itself. The compiler kernel is not a provider module: ordinary prelude
+declarations may wrap kernel facilities, but kernel declarations do not enter
+automatic conformance search. Provider visibility is distinct from ordinary
+name lookup and does not change its lexical shadowing rules.
+
+A candidate from a nearer scope or different provider module neither shadows
+nor outranks another applicable candidate, so overlap across any visible
+inventories is ambiguous.
 A plain implementation does not enter this inventory because it establishes no conformance.
 
 As in `interface` declarations, a `this` parameter inside an `implement` block may elide its type annotation.
@@ -1462,13 +1478,13 @@ infix operator ** : MissingPrecedence // error: no such precedence group
 ```
 
 Metadata visibility is determined from the complete *provider closure* of the
-document containing the use: all module declarations supplied by that document
-and by its visible imported or built-in providers, followed transitively
-through those providers. Every operator key must identify exactly one distinct
-declaration throughout that closure. Reaching the same declaration identity
-through more than one import or re-export path still finds one declaration;
-reaching distinct declarations with the same key is an error even if their
-source text is structurally identical.
+logical module that owns the exact use-site scope: that module and its visible
+imported or built-in providers, followed transitively through those providers.
+Every operator key must identify exactly one distinct declaration throughout
+that closure. Reaching the same declaration identity through more than one
+import or re-export path still finds one declaration; reaching distinct
+declarations with the same key is an error even if their source text is
+structurally identical.
 
 Operator metadata does not participate in ordinary lexical shadowing. A nested
 or more local declaration cannot replace metadata supplied by the provider
@@ -1484,11 +1500,13 @@ provider closure, but it cannot create implementation-local metadata. This
 restriction keeps metadata visibility independent of the lexical scope in
 which a particular overload is found.
 
-> Until imports and re-exports are represented explicitly, the prototype
-> models one provider closure as the embedded prelude plus every module chunk
-> supplied in the same semantic input. The dedicated provider identities are
-> retained so this temporary whole-input approximation does not become a
-> lexical-lookup or source-order rule.
+> The current prototype gives each ordinary logical module an independent base
+> provider closure containing the embedded prelude and that module. Physical
+> chunks contribute declarations to their owning module; they are not separate
+> closure members. The kernel is excluded. Explicit and automatic imports
+> remain staging failures until import resolution can expand this same closure
+> atomically for operator metadata, matching callables, conformances, and
+> implicit conversions.
 
 For example, the second declaration here is an error rather than a harmless
 redeclaration or a new overload:
@@ -1504,6 +1522,13 @@ function with the matching symbol and fixity:
 ```
 infix func **(base: Float, exponent: Float) -> Float { ... }
 ```
+
+After an operator's metadata identity has been selected, its matching callable
+overloads come from the same provider closure and are compared by ordinary
+overload applicability and ranking. A callable attached to the same inherited
+operator identity in a sibling module is not a candidate unless that module is
+in the use site's closure. This provider filter is specific to operator
+notation; it does not change ordinary unqualified identifier lookup.
 
 The standard library uses this mechanism for the currently selected arithmetic
 and comparison operators. Additional arithmetic, logical, and bitwise metadata
@@ -1550,6 +1575,10 @@ Precedence-group metadata is non-overloadable and keyed by its declared name.
 It has the same provider-closure uniqueness and no-shadowing rules as operator
 metadata: repeated paths to one stable declaration identity are harmless, but
 two distinct visible declarations named `AdditionPrecedence` conflict.
+Each provider closure has its own precedence graph. Relation paths contribute
+only where every declaring module is a member of that closure, so declarations
+split across sibling modules neither order one another's operators nor combine
+into a program-wide cycle.
 
 Precedence declarations are unordered and may refer to groups declared later:
 

@@ -15,21 +15,36 @@
 //! role; until import edges are implemented, non-empty policy is rejected rather
 //! than silently published as effective. No axis is a [`ModuleID`].
 //!
+//! Provider-sensitive semantics form a second, explicit relation over those
+//! modules. Each ordinary module owns one [`ModuleProviderClosure`] that names
+//! the modules allowed to contribute operators, conformances, and implicit
+//! conversions. A [`ProviderVisibilityContext`] couples that closure to the
+//! exact lexical scope of a use site; ordinary name lookup remains owned by the
+//! declaration index rather than being reconstructed from provider modules.
+//!
 //! # Construction and invariants
 //!
 //! [`SemanticProgramInput`] borrows parser-owned chunks and validates trusted
 //! integration structure before source checking. A checker then allocates one
 //! dense, owner-qualified [`ModuleID`] per admitted logical module, creates its
 //! root declaration scope, and aggregates every chunk into module-owned HIR.
+//! The layout also builds the import-free provider closure for each ordinary
+//! owner from its prelude and owner module. Constructing a visibility context
+//! deliberately consults both [`DeclarationIndex`] and the closure store: the
+//! former authenticates the lexical scope's module owner, while the latter
+//! supplies that owner's checked closure. This dependency prevents clients
+//! from forging a mismatched scope/closure pair without moving lexical lookup
+//! policy into this module layer.
 //! Only a diagnostic-free check publishes [`CheckedModuleInventory`]; malformed
 //! Lace source and invalid driver integration remain distinct failure domains.
 //!
 //! # Reading order
 //!
-//! Read the syntax-input bundles and their validation errors first, followed by
-//! names and environment roles, then the checked module and inventory output.
+//! Read the syntax-input bundles and their validation errors first.
 //! [`SemanticModuleLayout`] is the private bridge that preallocates identities
-//! before declaration scopes can record their owners.
+//! before declaration scopes can record their owners; the provider-closure
+//! store and visibility context follow it. Names and environment roles then
+//! lead into the checked module and inventory output.
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -39,8 +54,8 @@ use lace_source::Span;
 use lace_syntax::ModuleSyntax;
 
 use crate::{
-    HIRModule, ModuleID, ParsedScrapSyntaxInput, PreludeSyntaxInput, ScopeID, SemanticError,
-    SemanticProgramID,
+    DeclarationIndex, HIRModule, ModuleID, ModuleProviderClosureID, ParsedScrapSyntaxInput,
+    PreludeSyntaxInput, ScopeID, SemanticError, SemanticProgramID,
 };
 
 /// A parsed source chunk with its document-local code-block index.
@@ -448,6 +463,7 @@ impl Error for SemanticProgramCheckError {
 /// its semantic owner at the instant it is created.
 #[derive(Clone, Debug)]
 pub(crate) struct SemanticModuleLayout {
+    pub(crate) program: SemanticProgramID,
     pub(crate) kernel: ModuleID,
     pub(crate) prelude: Option<ModuleID>,
     pub(crate) environment: Vec<(EnvironmentModuleRole, ModuleID)>,
@@ -478,6 +494,7 @@ impl SemanticModuleLayout {
         let primary = ModuleID::new(program, next_index);
 
         Self {
+            program,
             kernel,
             prelude,
             environment,
@@ -493,6 +510,205 @@ impl SemanticModuleLayout {
         self.environment
             .iter()
             .find_map(|(candidate, id)| (*candidate == role).then_some(*id))
+    }
+}
+
+/// Modules allowed to contribute provider-sensitive semantics to one owner.
+///
+/// A closure is distinct from both lexical scope ancestry and physical source
+/// providers. Its modules contribute non-lexical facilities such as operator
+/// metadata, operator callables, conformances, and implicit conversions. The
+/// current base closure contains only the optional prelude and the owner; the
+/// follow-on import increment may extend this same representation with checked
+/// transitive import edges.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModuleProviderClosure {
+    id: ModuleProviderClosureID,
+    owner: ModuleID,
+    provider_modules: Box<[ModuleID]>,
+}
+
+impl ModuleProviderClosure {
+    /// Returns this closure's owner-qualified semantic identity.
+    pub fn id(&self) -> ModuleProviderClosureID {
+        self.id
+    }
+
+    /// Returns the logical module whose use sites select this closure.
+    pub fn owner(&self) -> ModuleID {
+        self.owner
+    }
+
+    /// Returns visible provider modules in deterministic dependency order.
+    ///
+    /// Order is presentation data only. It cannot rank candidates, resolve a
+    /// duplicate, or imply lexical shadowing.
+    pub fn provider_modules(&self) -> &[ModuleID] {
+        &self.provider_modules
+    }
+}
+
+/// Immutable provider-closure inventory for one semantic-program revision.
+///
+/// The store is the single owner of module-level provider visibility. Operator,
+/// conformance, and conversion subsystems may project their own indexed facts
+/// through these closures, but none may reconstruct prelude-plus-owner policy
+/// independently.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModuleProviderClosureStore {
+    program: SemanticProgramID,
+    closures: Vec<ModuleProviderClosure>,
+    closure_by_owner: HashMap<ModuleID, ModuleProviderClosureID>,
+}
+
+impl ModuleProviderClosureStore {
+    /// Builds the import-free base closures admitted by one module layout.
+    pub(crate) fn from_layout(layout: &SemanticModuleLayout) -> Self {
+        let mut closures = Vec::new();
+        let mut closure_by_owner = HashMap::new();
+        let owners = layout
+            .prelude
+            .into_iter()
+            .chain(layout.environment.iter().map(|(_, module)| *module))
+            .chain(std::iter::once(layout.primary));
+
+        for owner in owners {
+            let mut provider_modules = Vec::with_capacity(2);
+            if let Some(prelude) = layout.prelude {
+                provider_modules.push(prelude);
+            }
+            if Some(owner) != layout.prelude {
+                provider_modules.push(owner);
+            }
+            let id = ModuleProviderClosureID::new(layout.program, closures.len());
+            closures.push(ModuleProviderClosure {
+                id,
+                owner,
+                provider_modules: provider_modules.into_boxed_slice(),
+            });
+            assert!(
+                closure_by_owner.insert(owner, id).is_none(),
+                "one logical module must own exactly one provider closure",
+            );
+        }
+
+        let store = Self {
+            program: layout.program,
+            closures,
+            closure_by_owner,
+        };
+        store.assert_base_invariants(layout);
+        store
+    }
+
+    /// Resolves an owner-qualified provider-closure identity.
+    pub fn closure(&self, id: ModuleProviderClosureID) -> Option<&ModuleProviderClosure> {
+        id.belongs_to(self.program)
+            .then(|| self.closures.get(id.index()))
+            .flatten()
+    }
+
+    /// Returns the provider closure selected by one logical module.
+    pub fn closure_for_module(&self, module: ModuleID) -> Option<&ModuleProviderClosure> {
+        module
+            .belongs_to(self.program)
+            .then(|| self.closure_by_owner.get(&module))
+            .flatten()
+            .and_then(|closure| self.closure(*closure))
+    }
+
+    /// Returns every provider closure in deterministic owner order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &ModuleProviderClosure> {
+        self.closures.iter()
+    }
+
+    /// Derives checked provider visibility from an exact lexical scope owner.
+    ///
+    /// This is the only constructor for [`ProviderVisibilityContext`]. Looking
+    /// up both facts together makes a mismatched scope/closure pair impossible
+    /// for clients to manufacture.
+    pub(crate) fn visibility_context(
+        &self,
+        declarations: &DeclarationIndex,
+        lexical_scope: ScopeID,
+    ) -> Option<ProviderVisibilityContext> {
+        let module = declarations.scope(lexical_scope)?.owning_module();
+        let closure = self.closure_for_module(module)?;
+        Some(ProviderVisibilityContext {
+            lexical_scope,
+            module_closure: closure.id,
+        })
+    }
+
+    fn assert_base_invariants(&self, layout: &SemanticModuleLayout) {
+        assert!(
+            self.closures.iter().enumerate().all(|(index, closure)| {
+                closure.id.belongs_to(self.program)
+                    && closure.id.index() == index
+                    && closure.owner.belongs_to(self.program)
+                    && closure
+                        .provider_modules
+                        .iter()
+                        .all(|module| module.belongs_to(self.program) && *module != layout.kernel)
+                    && closure
+                        .provider_modules
+                        .iter()
+                        .filter(|module| **module == closure.owner)
+                        .count()
+                        == 1
+                    && closure
+                        .provider_modules
+                        .iter()
+                        .copied()
+                        .collect::<HashSet<_>>()
+                        .len()
+                        == closure.provider_modules.len()
+            }),
+            "provider closures must be dense, owner-qualified, kernel-free, and duplicate-free",
+        );
+        assert_eq!(
+            self.closure_by_owner.len(),
+            self.closures.len(),
+            "provider closure ownership must be bijective",
+        );
+        assert!(
+            self.closures.iter().all(|closure| {
+                let has_expected_providers = match layout.prelude {
+                    Some(prelude) if prelude == closure.owner => {
+                        closure.provider_modules.as_ref() == [prelude]
+                    }
+                    Some(prelude) => closure.provider_modules.as_ref() == [prelude, closure.owner],
+                    None => closure.provider_modules.as_ref() == [closure.owner],
+                };
+                self.closure_by_owner.get(&closure.owner) == Some(&closure.id)
+                    && has_expected_providers
+            }),
+            "base provider closures must contain exactly prelude plus owner",
+        );
+    }
+}
+
+/// Checked lexical and module-provider visibility for one semantic use site.
+///
+/// Lexical scope remains necessary for nested declarations and local generic
+/// evidence. The module closure separately identifies non-lexical provider
+/// contributions. Values are created only by checked scope lookup through
+/// [`ModuleProviderClosureStore`].
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ProviderVisibilityContext {
+    lexical_scope: ScopeID,
+    module_closure: ModuleProviderClosureID,
+}
+
+impl ProviderVisibilityContext {
+    /// Returns the innermost lexical scope visible to the requesting use site.
+    pub fn lexical_scope(self) -> ScopeID {
+        self.lexical_scope
+    }
+
+    /// Returns the exact module-provider closure visible at this use site.
+    pub fn module_closure(self) -> ModuleProviderClosureID {
+        self.module_closure
     }
 }
 
@@ -714,6 +930,7 @@ pub struct CheckedModuleInventory {
     prelude: Option<ModuleID>,
     environment: HashMap<EnvironmentModuleRole, ModuleID>,
     primary: ModuleID,
+    provider_closures: ModuleProviderClosureStore,
     known_environment_modules: Box<[KnownEnvironmentModule]>,
     available_environment_modules: Box<[EnvironmentModuleRole]>,
     automatic_environment_imports: Box<[EnvironmentModuleRole]>,
@@ -731,6 +948,7 @@ impl CheckedModuleInventory {
         prelude: Option<ModuleID>,
         environment: HashMap<EnvironmentModuleRole, ModuleID>,
         primary: ModuleID,
+        provider_closures: ModuleProviderClosureStore,
         known_environment_modules: Box<[KnownEnvironmentModule]>,
         available_environment_modules: Box<[EnvironmentModuleRole]>,
         automatic_environment_imports: Box<[EnvironmentModuleRole]>,
@@ -839,6 +1057,26 @@ impl CheckedModuleInventory {
                 }
             }
         }
+        assert_eq!(
+            provider_closures.program, program,
+            "the provider-closure store must share the checked inventory owner",
+        );
+        assert!(
+            provider_closures.closure_for_module(kernel).is_none(),
+            "the authenticated kernel cannot acquire ordinary provider visibility",
+        );
+        assert!(
+            modules
+                .iter()
+                .filter(|module| module.id != kernel)
+                .all(|module| provider_closures.closure_for_module(module.id).is_some()),
+            "every ordinary checked module must own one provider closure",
+        );
+        assert_eq!(
+            provider_closures.iter().len(),
+            modules.len() - 1,
+            "provider closure ownership must be bijective with ordinary modules",
+        );
 
         Self {
             program,
@@ -847,6 +1085,7 @@ impl CheckedModuleInventory {
             prelude,
             environment,
             primary,
+            provider_closures,
             known_environment_modules,
             available_environment_modules,
             automatic_environment_imports,
@@ -879,6 +1118,11 @@ impl CheckedModuleInventory {
 
     pub(crate) fn primary_id(&self) -> ModuleID {
         self.primary
+    }
+
+    /// Returns the immutable module-provider closure inventory.
+    pub fn provider_closures(&self) -> &ModuleProviderClosureStore {
+        &self.provider_closures
     }
 
     /// Returns known environment components, including unavailable ones.

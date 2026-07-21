@@ -51,18 +51,21 @@ fn every_module_chunk_contributes_to_one_order_independent_closure() {
         let checked =
             check_modules_with_scraps(KernelSyntaxInput::new(kernel.module()), &modules, &[], &[])
                 .expect("forward metadata should resolve across module chunks in either order");
+        let closure = primary_closure(&checked);
         let metadata = checked.operator_metadata();
-        let closure = metadata.closure(metadata.primary_module_closure()).unwrap();
-        assert_eq!(closure.providers().len(), 2);
+        assert_eq!(
+            metadata
+                .provider_projection(closure)
+                .unwrap()
+                .providers()
+                .len(),
+            2,
+        );
         let operator = metadata
-            .operator_declared(
-                metadata.primary_module_closure(),
-                OperatorFixity::Infix,
-                "+",
-            )
+            .operator_declared(closure, OperatorFixity::Infix, "+")
             .unwrap()
             .expect("the closure should expose the operator");
-        assert_eq!(metadata.callables(operator).unwrap().len(), 1);
+        assert_eq!(metadata.callables(closure, operator).unwrap().len(), 1);
     }
 }
 
@@ -87,8 +90,8 @@ fn repeated_presentation_of_one_declaration_unions_provider_paths_without_duplic
         &[],
     )
     .expect("two provider paths to the same syntax should retain one declaration identity");
+    let closure = primary_closure(&checked);
     let metadata = checked.operator_metadata();
-    let closure = metadata.primary_module_closure();
     let group = metadata
         .precedence_group_named(closure, "Addition")
         .unwrap()
@@ -97,7 +100,7 @@ fn repeated_presentation_of_one_declaration_unions_provider_paths_without_duplic
         .operator_declared(closure, OperatorFixity::Infix, "+")
         .unwrap()
         .unwrap();
-    let [callable] = metadata.callables(operator).unwrap() else {
+    let [callable] = metadata.callables(closure, operator).unwrap() else {
         panic!("provider re-exposure must not duplicate callable meaning");
     };
 
@@ -319,22 +322,26 @@ fn user_functions_link_to_operator_metadata_supplied_by_the_prelude_provider() {
         &[],
     )
     .expect("ordinary user overloads may implement prelude-owned operator metadata");
+    let closure = primary_closure(&checked);
     let metadata = checked.operator_metadata();
     let operator = metadata
-        .operator_declared(
-            metadata.primary_module_closure(),
-            OperatorFixity::Infix,
-            "+",
-        )
+        .operator_declared(closure, OperatorFixity::Infix, "+")
         .unwrap()
         .unwrap();
 
     assert_eq!(metadata.operator_providers(operator).unwrap().len(), 1);
     assert_eq!(
-        metadata.callables(operator).unwrap().len(),
+        metadata.callables(closure, operator).unwrap().len(),
         2,
         "the prelude Int32 implementation and user Bool implementation share one operator"
     );
+}
+
+fn primary_closure(checked: &lace_sema::CheckedProgram) -> lace_sema::ModuleProviderClosureID {
+    checked
+        .provider_visibility_context(checked.module_scope())
+        .expect("the primary module scope owns one provider closure")
+        .module_closure()
 }
 
 fn duplicate_snapshot(

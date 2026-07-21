@@ -15,11 +15,10 @@ use std::collections::HashSet;
 
 use lace_sema::{
     check_module, CheckedProgram, CompileTimeNormalForm, CompileTimeTermStore,
-    ConformanceResolution, ConformanceResolutionError, ConformanceTemplate,
-    ConformanceVisibilityContext, ConformanceWitnessID, DeclContentKind, DeclRef,
-    ImplementationKind, ImplementationSignature, NameLookup, ProtocolPropositionID,
-    RequirementImplementationProvenance, ScopeID, SemanticFact, SemanticQuery,
-    SpecializedProtocolSignature,
+    ConformanceResolution, ConformanceResolutionError, ConformanceTemplate, ConformanceWitnessID,
+    DeclContentKind, DeclRef, ImplementationKind, ImplementationSignature, NameLookup,
+    ProtocolPropositionID, RequirementImplementationProvenance, ScopeID, SemanticFact,
+    SemanticQuery, SpecializedProtocolSignature,
 };
 
 #[test]
@@ -122,7 +121,7 @@ fn a_nested_candidate_is_absent_from_module_visibility() {
 }
 
 #[test]
-fn lexical_ancestors_accumulate_without_scope_distance_ranking() {
+fn within_owner_nested_overlays_accumulate_without_scope_distance_ranking() {
     let mut checked = check(
         "interface Marker {}\n\
          implement Marker for Int32 {}\n\
@@ -482,7 +481,7 @@ fn plain_implementations_never_enter_conformance_selection() {
 }
 
 #[test]
-fn foreign_visibility_and_proposition_ids_are_rejected_without_mutation() {
+fn visibility_contexts_cannot_cross_programs_and_foreign_propositions_are_rejected() {
     let mut first = check(
         "interface Marker {}\n\
          implement Marker for Int32 {}\n",
@@ -492,34 +491,45 @@ fn foreign_visibility_and_proposition_ids_are_rejected_without_mutation() {
          implement Marker for Int32 {}\n",
     );
     let first_implementation = only_conformance_implementation(&first, "Marker");
-    let second_implementation = only_conformance_implementation(&second, "Marker");
     let first_proposition = conformance_proposition(&first, first_implementation);
+    let second_implementation = only_conformance_implementation(&second, "Marker");
     let second_proposition = conformance_proposition(&second, second_implementation);
     let foreign_scope = second.module_scope();
+    let foreign_visibility = second
+        .provider_visibility_context(foreign_scope)
+        .expect("the second program owns its module visibility context");
     let terms = CompileTimeTermStore::new();
 
+    assert_eq!(first.provider_visibility_context(foreign_scope), None);
+    let witnesses_before = first.protocols().witness_count();
+    let substitutions_before = first.declarations().substitution_environment_count();
     assert_eq!(
-        first.resolve_conformance(
-            &terms,
-            ConformanceVisibilityContext::new(foreign_scope),
-            first_proposition,
-        ),
+        first.resolve_conformance(&terms, foreign_visibility, first_proposition),
         Err(ConformanceResolutionError::UnknownVisibilityScope {
             scope: foreign_scope,
         })
     );
-    let first_scope = first.module_scope();
+    assert_eq!(first.protocols().witness_count(), witnesses_before);
     assert_eq!(
-        first.resolve_conformance(
-            &terms,
-            ConformanceVisibilityContext::new(first_scope),
-            second_proposition,
-        ),
+        first.declarations().substitution_environment_count(),
+        substitutions_before,
+    );
+
+    let first_scope = first.module_scope();
+    let visibility = first
+        .provider_visibility_context(first_scope)
+        .expect("the first program owns its module scope");
+    assert_eq!(
+        first.resolve_conformance(&terms, visibility, second_proposition),
         Err(ConformanceResolutionError::UnknownProtocolProposition {
             proposition: second_proposition,
         })
     );
-    assert_eq!(first.protocols().witness_count(), 0);
+    assert_eq!(first.protocols().witness_count(), witnesses_before);
+    assert_eq!(
+        first.declarations().substitution_environment_count(),
+        substitutions_before,
+    );
 }
 
 fn assert_concrete_overlap(text: &str) {
@@ -547,8 +557,11 @@ fn resolve(
     scope: ScopeID,
     proposition: ProtocolPropositionID,
 ) -> ConformanceResolution {
+    let visibility = checked
+        .provider_visibility_context(scope)
+        .expect("the requested conformance scope belongs to the checked program");
     checked
-        .resolve_conformance(terms, ConformanceVisibilityContext::new(scope), proposition)
+        .resolve_conformance(terms, visibility, proposition)
         .expect("the public resolver should compute a language-level answer")
 }
 

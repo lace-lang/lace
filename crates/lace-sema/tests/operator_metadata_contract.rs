@@ -39,8 +39,8 @@ fn forward_metadata_seals_a_transitive_partial_order_and_callable_link() {
          precedence ExplicitNone { associativity: none }\n\
          func ordinary(value: Int32) -> Int32 { return value }\n",
     );
+    let closure = primary_closure(&checked);
     let metadata = checked.operator_metadata();
-    let closure = metadata.primary_module_closure();
     assert!(matches!(
         checked
             .declarations()
@@ -106,20 +106,20 @@ fn forward_metadata_seals_a_transitive_partial_order_and_callable_link() {
             .associativity()
     );
     assert_eq!(
-        metadata.compare_precedence(multiplication, comparison),
+        metadata.compare_precedence(closure, multiplication, comparison),
         Ok(PrecedenceComparison::Higher),
         "comparison should use transitive reachability"
     );
     assert_eq!(
-        metadata.compare_precedence(comparison, multiplication),
+        metadata.compare_precedence(closure, comparison, multiplication),
         Ok(PrecedenceComparison::Lower)
     );
     assert_eq!(
-        metadata.compare_precedence(addition, addition),
+        metadata.compare_precedence(closure, addition, addition),
         Ok(PrecedenceComparison::Equal)
     );
     assert_eq!(
-        metadata.compare_precedence(addition, unrelated),
+        metadata.compare_precedence(closure, addition, unrelated),
         Ok(PrecedenceComparison::Incomparable)
     );
 
@@ -141,7 +141,7 @@ fn forward_metadata_seals_a_transitive_partial_order_and_callable_link() {
         metadata.operator(operator).unwrap().precedence_group(),
         Some(addition)
     );
-    let callables = metadata.callables(operator).unwrap();
+    let callables = metadata.callables(closure, operator).unwrap();
     assert_eq!(callables.len(), 2);
     for callable in callables {
         assert_eq!(callable.role(), OperatorCallableRole::Function);
@@ -172,16 +172,13 @@ fn generic_functions_requirements_and_members_preserve_distinct_callable_roles()
              infix func +(this, right: Int32) -> Int32 { return right }\n\
          }\n",
     );
+    let closure = primary_closure(&checked);
     let metadata = checked.operator_metadata();
     let operator = metadata
-        .operator_declared(
-            metadata.primary_module_closure(),
-            OperatorFixity::Infix,
-            "+",
-        )
+        .operator_declared(closure, OperatorFixity::Infix, "+")
         .unwrap()
         .expect("the shared exact operator should resolve");
-    let callables = metadata.callables(operator).unwrap();
+    let callables = metadata.callables(closure, operator).unwrap();
 
     assert_eq!(callables.len(), 4);
     for role in [
@@ -286,9 +283,12 @@ fn metadata_handles_are_rejected_by_a_different_program_owner() {
                   infix func +(left: Int32, right: Int32) -> Int32 { return left }\n";
     let first = check(source);
     let second = check(source);
+    let first_closure = primary_closure(&first);
     let first_metadata = first.operator_metadata();
-    let first_closure = first_metadata.primary_module_closure();
-    let first_provider = first_metadata.closure(first_closure).unwrap().providers()[0];
+    let first_provider = first_metadata
+        .provider_projection(first_closure)
+        .unwrap()
+        .providers()[0];
     let first_group = first_metadata
         .precedence_group_named(first_closure, "Addition")
         .unwrap()
@@ -297,7 +297,10 @@ fn metadata_handles_are_rejected_by_a_different_program_owner() {
         .operator_declared(first_closure, OperatorFixity::Infix, "+")
         .unwrap()
         .unwrap();
-    let first_callable = first_metadata.callables(first_operator).unwrap()[0].exposed_declaration();
+    let first_callable = first_metadata
+        .callables(first_closure, first_operator)
+        .unwrap()[0]
+        .exposed_declaration();
     let second_metadata = second.operator_metadata();
 
     assert_eq!(
@@ -305,8 +308,10 @@ fn metadata_handles_are_rejected_by_a_different_program_owner() {
         Err(OperatorMetadataLookupError::ForeignProvider(first_provider))
     );
     assert_eq!(
-        second_metadata.closure(first_closure),
-        Err(OperatorMetadataLookupError::ForeignClosure(first_closure))
+        second_metadata.provider_projection(first_closure),
+        Err(OperatorMetadataLookupError::ForeignModuleClosure(
+            first_closure
+        ))
     );
     assert_eq!(
         second_metadata.precedence_group(first_group),
@@ -322,6 +327,13 @@ fn metadata_handles_are_rejected_by_a_different_program_owner() {
         second_metadata.operator_for_callable(first_callable),
         Err(OperatorMetadataLookupError::ForeignCallable(first_callable))
     );
+}
+
+fn primary_closure(checked: &lace_sema::CheckedProgram) -> lace_sema::ModuleProviderClosureID {
+    checked
+        .provider_visibility_context(checked.module_scope())
+        .expect("the primary module scope owns one provider closure")
+        .module_closure()
 }
 
 fn check(text: &str) -> lace_sema::CheckedProgram {

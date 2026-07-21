@@ -34,8 +34,8 @@ use lace_syntax::{
 };
 
 use crate::{
-    OperatorDeclarationID, OperatorMetadataClosureID, OperatorMetadataStore,
-    PrecedenceAssociativity, PrecedenceComparison, PrecedenceGroupID,
+    OperatorDeclarationID, OperatorMetadataStore, PrecedenceAssociativity, PrecedenceComparison,
+    PrecedenceGroupID, ProviderVisibilityContext,
 };
 
 /// One operand or declaration-associated application in an infix tree.
@@ -84,9 +84,10 @@ impl<'syntax> AssociatedInfixExpression<'syntax> {
 /// One untyped application selected solely from operator metadata.
 ///
 /// The application preserves both semantic and source identity. Later
-/// elaboration uses `operator` to obtain the exact callable inventory, while
-/// diagnostics and checked call-site data use the original spelling and token
-/// span. `span` covers both associated operands and the operator between them.
+/// elaboration uses `operator` together with the unchanged provider-visibility
+/// context to obtain the exact callable inventory. Diagnostics and checked
+/// call-site data use the original spelling and token span. `span` covers both
+/// associated operands and the operator between them.
 ///
 #[derive(Debug)]
 pub(crate) struct AssociatedInfixApplication<'syntax> {
@@ -185,7 +186,7 @@ impl InfixAssociationFailure {
 /// Associates one flat infix sequence using exact visible metadata.
 ///
 /// Resolution is deliberately all-or-nothing: every occurrence first resolves
-/// the exact `(infix, spelling)` key in `closure`. If any key is absent, the
+/// the exact `(infix, spelling)` key in `visibility`'s module closure. If any key is absent, the
 /// function reports all absent occurrences and performs no reduction. A
 /// successful result contains only source operands and exact operator
 /// identities; it does not inspect or select ordinary callable declarations.
@@ -196,10 +197,10 @@ impl InfixAssociationFailure {
 ///
 pub(crate) fn associate_infix_operator_sequence<'syntax>(
     metadata: &OperatorMetadataStore,
-    closure: OperatorMetadataClosureID,
+    visibility: ProviderVisibilityContext,
     sequence: &'syntax InfixOperatorSequenceExpressionSyntax,
 ) -> Result<AssociatedInfixExpression<'syntax>, InfixAssociationFailure> {
-    let operators = resolve_operator_occurrences(metadata, closure, sequence)?;
+    let operators = resolve_operator_occurrences(metadata, visibility, sequence)?;
     let operands = sequence.operands();
     assert_eq!(
         operators.len() + 1,
@@ -220,7 +221,7 @@ pub(crate) fn associate_infix_operator_sequence<'syntax>(
 
     for (incoming, right_operand) in operators.into_iter().zip(&operands[1..]) {
         while let Some(stacked) = operator_stack.last() {
-            match decide_neighboring_order(metadata, stacked, &incoming) {
+            match decide_neighboring_order(metadata, visibility, stacked, &incoming) {
                 Ok(NeighboringOrder::ReduceLeft) => {
                     reduce_stack_top(&mut expression_stack, &mut operator_stack);
                 }
@@ -278,7 +279,7 @@ struct ResolvedOperatorOccurrence<'syntax> {
 ///
 fn resolve_operator_occurrences<'syntax>(
     metadata: &OperatorMetadataStore,
-    closure: OperatorMetadataClosureID,
+    visibility: ProviderVisibilityContext,
     sequence: &'syntax InfixOperatorSequenceExpressionSyntax,
 ) -> Result<Vec<ResolvedOperatorOccurrence<'syntax>>, InfixAssociationFailure> {
     let mut resolved = Vec::with_capacity(sequence.operators().len());
@@ -286,7 +287,11 @@ fn resolve_operator_occurrences<'syntax>(
 
     for token in sequence.operators() {
         let declaration = metadata
-            .operator_declared(closure, OperatorFixity::Infix, token.text())
+            .operator_declared(
+                visibility.module_closure(),
+                OperatorFixity::Infix,
+                token.text(),
+            )
             .expect("the requested closure belongs to this sealed operator metadata store");
         let Some(declaration) = declaration else {
             diagnostics.push(Diagnostic::new(
@@ -341,11 +346,16 @@ enum NeighboringOrder {
 ///
 fn decide_neighboring_order(
     metadata: &OperatorMetadataStore,
+    visibility: ProviderVisibilityContext,
     left: &ResolvedOperatorOccurrence<'_>,
     right: &ResolvedOperatorOccurrence<'_>,
 ) -> Result<NeighboringOrder, Box<Diagnostic>> {
     let comparison = metadata
-        .compare_precedence(left.precedence_group, right.precedence_group)
+        .compare_precedence(
+            visibility.module_closure(),
+            left.precedence_group,
+            right.precedence_group,
+        )
         .expect("resolved operator groups belong to this sealed metadata store");
 
     match comparison {
@@ -475,18 +485,18 @@ mod tests {
              infix operator ^^ : High\n\
              infix operator %% : Low\n",
         );
+        let visibility = primary_visibility(&checked);
         let metadata = checked.operator_metadata();
-        let closure = metadata.primary_module_closure();
         let module = parse_module("alias Result = a %% b ^^ c\n");
         let sequence = only_infix_sequence(&module);
         let [low_token, high_token] = sequence.operators() else {
             panic!("the fixture should contain two operator occurrences");
         };
 
-        let associated = associate_infix_operator_sequence(metadata, closure, sequence)
+        let associated = associate_infix_operator_sequence(metadata, visibility, sequence)
             .expect("transitive precedence should determine one tree");
-        let low = operator_identity(metadata, closure, "%%");
-        let high = operator_identity(metadata, closure, "^^");
+        let low = operator_identity(metadata, visibility, "%%");
+        let high = operator_identity(metadata, visibility, "^^");
         let root = associated
             .application()
             .expect("the lower operator should be the tree root");
@@ -525,15 +535,12 @@ mod tests {
                  infix operator ^^ : Chain\n\
                  infix operator %% : Chain\n"
             ));
+            let visibility = primary_visibility(&checked);
             let metadata = checked.operator_metadata();
             let module = parse_module("alias Result = a ^^ b %% c\n");
             let sequence = only_infix_sequence(&module);
-            let associated = associate_infix_operator_sequence(
-                metadata,
-                metadata.primary_module_closure(),
-                sequence,
-            )
-            .expect("declared associativity should determine one tree");
+            let associated = associate_infix_operator_sequence(metadata, visibility, sequence)
+                .expect("declared associativity should determine one tree");
             let root = associated
                 .application()
                 .expect("the chain should associate");
@@ -568,15 +575,12 @@ mod tests {
              infix operator %% : B\n\
              infix operator &&& : C\n",
         );
+        let visibility = primary_visibility(&checked);
         let metadata = checked.operator_metadata();
         let module = parse_module("alias Result = a ^^ b %% c &&& d\n");
         let sequence = only_infix_sequence(&module);
-        let associated = associate_infix_operator_sequence(
-            metadata,
-            metadata.primary_module_closure(),
-            sequence,
-        )
-        .expect("independent high-side reductions should commute");
+        let associated = associate_infix_operator_sequence(metadata, visibility, sequence)
+            .expect("independent high-side reductions should commute");
         let root = associated
             .application()
             .expect("the chain should associate");
@@ -608,18 +612,15 @@ mod tests {
              infix operator %% : Peak\n\
              infix operator &&& : Right\n",
         );
+        let visibility = primary_visibility(&checked);
         let metadata = checked.operator_metadata();
         let module = parse_module("alias Result = a ^^ b %% c &&& d\n");
         let sequence = only_infix_sequence(&module);
         let [left, _, right] = sequence.operators() else {
             panic!("the fixture should contain three operator occurrences");
         };
-        let failure = associate_infix_operator_sequence(
-            metadata,
-            metadata.primary_module_closure(),
-            sequence,
-        )
-        .expect_err("reducing the peak should expose the incomparable outer pair");
+        let failure = associate_infix_operator_sequence(metadata, visibility, sequence)
+            .expect_err("reducing the peak should expose the incomparable outer pair");
         let [diagnostic] = failure.diagnostics() else {
             panic!("one required incomparable comparison should produce one diagnostic");
         };
@@ -641,15 +642,12 @@ mod tests {
             "precedence Known {}\n\
              infix operator ^^ : Known\n",
         );
+        let visibility = primary_visibility(&checked);
         let metadata = checked.operator_metadata();
         let module = parse_module("alias Result = a %% b &&& c\n");
         let sequence = only_infix_sequence(&module);
-        let failure = associate_infix_operator_sequence(
-            metadata,
-            metadata.primary_module_closure(),
-            sequence,
-        )
-        .expect_err("both absent exact keys should diagnose before association");
+        let failure = associate_infix_operator_sequence(metadata, visibility, sequence)
+            .expect_err("both absent exact keys should diagnose before association");
 
         assert_eq!(
             failure
@@ -670,11 +668,11 @@ mod tests {
 
     fn operator_identity(
         metadata: &OperatorMetadataStore,
-        closure: OperatorMetadataClosureID,
+        visibility: ProviderVisibilityContext,
         spelling: &str,
     ) -> OperatorDeclarationID {
         metadata
-            .operator_declared(closure, OperatorFixity::Infix, spelling)
+            .operator_declared(visibility.module_closure(), OperatorFixity::Infix, spelling)
             .expect("the fixture closure should belong to its metadata store")
             .expect("the fixture should declare the requested operator")
     }
@@ -718,6 +716,12 @@ mod tests {
                     .collect::<Vec<_>>()
             )
         })
+    }
+
+    fn primary_visibility(checked: &CheckedProgram) -> ProviderVisibilityContext {
+        checked
+            .provider_visibility_context(checked.module_scope())
+            .expect("the primary module scope owns one provider closure")
     }
 
     fn parse_module(text: &str) -> ModuleSyntax {

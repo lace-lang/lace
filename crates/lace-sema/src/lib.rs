@@ -128,7 +128,6 @@ pub use compile_time::{
 };
 pub use conformance_resolution::{
     ConformanceResolution, ConformanceResolutionCapability, ConformanceResolutionError,
-    ConformanceVisibilityContext,
 };
 pub use control_flow::{
     HIRControlFlowSummary, HIRControlTransfer, HIRControlTransferKind, HIRControlTransferTargetID,
@@ -152,9 +151,9 @@ pub use generic_constraints::{
 };
 pub use identity::{
     ConformanceWitnessID, DeclBindingID, DeclContentID, FieldID, FunctionTypeID, ModuleID,
-    OperatorDeclarationID, OperatorMetadataClosureID, OperatorMetadataProviderID,
-    PrecedenceGroupID, ProtocolConstructorID, ProtocolPropositionID, ScopeID, SemanticProgramID,
-    StructConstructorID, StructID, SubstitutionEnvironmentID, SyntaxID, TypeID,
+    ModuleProviderClosureID, OperatorDeclarationID, OperatorMetadataProviderID, PrecedenceGroupID,
+    ProtocolConstructorID, ProtocolPropositionID, ScopeID, SemanticProgramID, StructConstructorID,
+    StructID, SubstitutionEnvironmentID, SyntaxID, TypeID,
 };
 pub use kernel::{
     CheckedKernel, CheckedKernelIntrinsicParameter, CheckedKernelIntrinsicSignature,
@@ -170,13 +169,14 @@ pub use locals::{
 pub use modules::{
     CheckedModule, CheckedModuleInventory, CheckedModuleProvenance, EnvironmentModuleKind,
     EnvironmentModuleRole, EnvironmentModuleSyntaxInput, KnownEnvironmentModule,
-    LogicalModuleSyntaxInput, ModuleName, ModuleSourceChunk, ModuleSyntaxInput,
-    SemanticProgramCheckError, SemanticProgramInput, SemanticProgramInputError,
+    LogicalModuleSyntaxInput, ModuleName, ModuleProviderClosure, ModuleProviderClosureStore,
+    ModuleSourceChunk, ModuleSyntaxInput, ProviderVisibilityContext, SemanticProgramCheckError,
+    SemanticProgramInput, SemanticProgramInputError,
 };
 pub use operator_metadata::{
     OperatorCallable, OperatorCallableRole, OperatorDeclaration, OperatorKey,
-    OperatorMetadataClosure, OperatorMetadataLookupError, OperatorMetadataProvider,
-    OperatorMetadataProviderSource, OperatorMetadataStore, PrecedenceAssociativity,
+    OperatorMetadataLookupError, OperatorMetadataProvider, OperatorMetadataProviderSource,
+    OperatorMetadataStore, OperatorProviderProjection, PrecedenceAssociativity,
     PrecedenceComparison, PrecedenceGroup,
 };
 pub use prelude::{
@@ -731,6 +731,21 @@ impl CheckedProgram {
     /// Returns the complete logical module inventory for this semantic program.
     pub fn module_inventory(&self) -> &CheckedModuleInventory {
         &self.module_inventory
+    }
+
+    /// Constructs provider visibility for one lexical scope in this program.
+    ///
+    /// The returned context couples the requested scope to the closure owned by
+    /// that scope's exact [`ModuleID`]. `None` means that the scope belongs to
+    /// another program, is unknown, or belongs to the kernel rather than an
+    /// ordinary provider module.
+    pub fn provider_visibility_context(
+        &self,
+        lexical_scope: ScopeID,
+    ) -> Option<ProviderVisibilityContext> {
+        self.module_inventory
+            .provider_closures()
+            .visibility_context(&self.declarations, lexical_scope)
     }
 
     /// Resolves one owner-qualified logical module identity.
@@ -3196,6 +3211,8 @@ struct SemanticChecker<'syntax> {
     program: SemanticProgramID,
     /// Preallocated module identities shared by scopes, provenance, and HIR.
     module_layout: SemanticModuleLayout,
+    /// Shared module-level visibility selected from every lexical scope owner.
+    module_provider_closures: ModuleProviderClosureStore,
     types: TypeStore,
     solver: solver::Solver,
     declarations: DeclarationIndex,
@@ -3215,13 +3232,18 @@ struct SemanticChecker<'syntax> {
     /// the result on the checker lets coercion use exact declaration identity
     /// without reaching forward to the not-yet-assembled `CheckedPrelude`.
     compiler_prelude_roles: Option<CompilerPreludeRoles>,
-    /// Validated concrete conversion knowledge at each demanded lexical scope.
+    /// Validated concrete conversion knowledge at each demanded provider use site.
     ///
-    /// Every conformance-bearing scope is built after all shape-only templates
-    /// and before any function body. Other use-site scopes inherit the same
-    /// graph lazily from their exact lexical parents, so speculative overload
-    /// checking never discovers declaration cycles or emits their diagnostics.
-    implicit_conversion_graphs: HashMap<ScopeID, ImplicitConversionGraph>,
+    /// Every conformance-bearing visibility context is built after all
+    /// shape-only templates and before any function body. The full context key
+    /// prevents equal lexical shapes in sibling modules from sharing graphs.
+    implicit_conversion_graphs: HashMap<ProviderVisibilityContext, ImplicitConversionGraph>,
+    /// Canonical provider sets whose conversion cycle diagnostic was emitted.
+    ///
+    /// Several lexical contexts can expose the same module-root or enclosing
+    /// cycle. Quarantine remains context-relative, while this set gives the
+    /// declaration error exactly one deterministic diagnostic owner.
+    diagnosed_implicit_conversion_cycles: HashSet<Box<[DeclRef]>>,
     /// Normalized direct-conversion goals active on the checker call stack.
     ///
     /// The stack is shared across nested conversion work but is restored before
@@ -3468,6 +3490,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let program = SemanticProgramID::fresh();
         let module_layout =
             SemanticModuleLayout::new(program, has_prelude, environment_roles.iter().copied());
+        let module_provider_closures = ModuleProviderClosureStore::from_layout(&module_layout);
         let types = TypeStore::new(program);
         let solver = solver::Solver::new(&types);
         let declarations = DeclarationIndex::new_with_module_layout(program, &module_layout);
@@ -3476,6 +3499,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         Self {
             program,
             module_layout,
+            module_provider_closures,
             types,
             solver,
             declarations,
@@ -3488,6 +3512,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             checked_kernel: None,
             compiler_prelude_roles: None,
             implicit_conversion_graphs: HashMap::new(),
+            diagnosed_implicit_conversion_cycles: HashSet::new(),
             implicit_conversion_search: ImplicitConversionSearchSession::new(),
             active_redeclaration_validations: Vec::new(),
             active_implicit_conversion_providers: Vec::new(),
@@ -3799,6 +3824,28 @@ impl<'syntax> SemanticChecker<'syntax> {
         )
     }
 
+    /// Constructs provider visibility from a checker-owned lexical scope.
+    ///
+    /// All semantic use-site scopes belong to an ordinary prelude, environment,
+    /// or primary module. Kernel scopes deliberately have no provider closure.
+    fn provider_visibility_context(&self, lexical_scope: ScopeID) -> ProviderVisibilityContext {
+        self.try_provider_visibility_context(lexical_scope)
+            .expect("an ordinary semantic use-site scope owns one provider closure")
+    }
+
+    /// Attempts to construct provider visibility while traversing scope parents.
+    ///
+    /// The compiler kernel is the parent of the prelude in the declaration
+    /// graph, but it is not an ordinary provider. Recursive provider-sensitive
+    /// analyses use this checked boundary to stop before entering kernel scope.
+    fn try_provider_visibility_context(
+        &self,
+        lexical_scope: ScopeID,
+    ) -> Option<ProviderVisibilityContext> {
+        self.module_provider_closures
+            .visibility_context(&self.declarations, lexical_scope)
+    }
+
     /// Allocates one empty HIR presentation owner for every ordinary module.
     ///
     /// The vector is indexed by dense [`ModuleID`] ordinal. Kernel declarations
@@ -3866,7 +3913,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
     }
 
-    /// Seals the eager owner-local operator-metadata base closures.
+    /// Seals operator projections and graphs for the shared module closures.
     ///
     /// Every provider has been indexed before this phase, so sealing admits
     /// forward references while diagnosing duplicates, unknown groups, and
@@ -3876,7 +3923,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .operator_metadata_indexer
             .take()
             .expect("operator metadata seals exactly once after indexing");
-        match metadata_indexer.seal(&self.module_layout) {
+        match metadata_indexer.seal(&self.module_provider_closures) {
             Ok(store) => self.operator_metadata = Some(store),
             Err(diagnostics) => self.diagnostics.extend(diagnostics),
         }
@@ -4043,22 +4090,27 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
     }
 
-    /// Demands implicit-conversion graphs for every conformance-bearing scope.
+    /// Demands implicit-conversion graphs for every provider visibility root.
     ///
     /// Conversion cycles are declaration-graph errors, not discoveries to make
-    /// while checking a coercion. Each graph recursively inherits its lexical
-    /// parent, so a cycle is diagnosed where its closing edge becomes visible.
-    fn check_implicit_conversion_roots(&mut self, primary_scope: ScopeID) {
+    /// while checking a coercion. Each ordinary module root selects its own
+    /// shared provider closure; conformance-bearing nested scopes add the only
+    /// permitted lexical overlays. Sibling modules are therefore validated
+    /// independently even though all declarations share one checked program.
+    fn check_implicit_conversion_roots(&mut self) {
         if self.compiler_prelude_roles.is_none() {
             return;
         }
 
-        let mut scopes = vec![self.declarations.prelude_scope(), primary_scope];
-        scopes.extend(self.module_layout.environment.iter().map(|(_, module)| {
-            self.declarations
-                .module_scope_for(*module)
-                .expect("an environment module owns one root scope")
-        }));
+        let mut scopes = self
+            .module_provider_closures
+            .iter()
+            .map(|closure| {
+                self.declarations
+                    .module_scope_for(closure.owner())
+                    .expect("every provider-closure owner has one module root")
+            })
+            .collect::<Vec<_>>();
         for implementation in &self.indexed_implementations {
             if implementation.syntax.conformance().is_none() {
                 continue;
@@ -4078,7 +4130,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
         }
         for scope in scopes {
-            self.query_implicit_conversion_graph(ConformanceVisibilityContext::new(scope));
+            self.query_implicit_conversion_graph(self.provider_visibility_context(scope));
         }
     }
 
@@ -4207,7 +4259,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         self.compiler_prelude_roles = prelude_roles;
 
         self.check_implementation_roots();
-        self.check_implicit_conversion_roots(primary_scope);
+        self.check_implicit_conversion_roots();
         self.check_function_roots(&redeclaration_validations, &mut hir_modules);
 
         let checked_prelude = match (self.module_layout.prelude, prelude_roles) {
@@ -4329,6 +4381,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             self.module_layout.prelude,
             environment_ids,
             primary_id,
+            self.module_provider_closures.clone(),
             known_environment_modules.to_vec().into_boxed_slice(),
             available_environment_modules.to_vec().into_boxed_slice(),
             automatic_environment_imports.to_vec().into_boxed_slice(),
@@ -7384,6 +7437,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             None,
             HashMap::new(),
             self.module_layout.primary,
+            self.module_provider_closures.clone(),
             Box::new([]),
             Box::new([]),
             Box::new([]),
@@ -8930,7 +8984,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 statement_root,
                 unit,
                 return_type,
-                ConformanceVisibilityContext::new(environment.body_scope),
+                self.provider_visibility_context(environment.body_scope),
             )
         };
         let owner = self
@@ -9340,7 +9394,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                             None,
                             arguments,
                             written_arguments.clone(),
-                            ConformanceVisibilityContext::new(environment.body_scope),
+                            self.provider_visibility_context(environment.body_scope),
                             environment.generic_requirements.to_vec(),
                         ),
                     )));
@@ -9427,7 +9481,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                                 None,
                                 arguments,
                                 written_arguments.clone(),
-                                ConformanceVisibilityContext::new(environment.body_scope),
+                                self.provider_visibility_context(environment.body_scope),
                                 environment.generic_requirements.to_vec(),
                             ),
                         )));
@@ -9855,7 +9909,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             Some(explicit_generic_arguments),
             arguments,
             written_arguments.clone(),
-            ConformanceVisibilityContext::new(environment.body_scope),
+            self.provider_visibility_context(environment.body_scope),
             environment.generic_requirements.to_vec(),
         ))))
     }
@@ -11148,7 +11202,7 @@ mod tests {
                 .operator_metadata_indexer
                 .take()
                 .expect("the focused checker should retain its unsealed metadata index")
-                .seal(&checker.module_layout)
+                .seal(&checker.module_provider_closures)
                 .expect("an empty provider closure should seal"),
         );
         let module_inventory = checker.empty_test_module_inventory();

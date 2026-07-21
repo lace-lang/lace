@@ -13,7 +13,7 @@
 mod checking;
 mod precedence_graph;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 
@@ -21,7 +21,7 @@ use lace_source::Span;
 use lace_syntax::OperatorFixity;
 
 use crate::{
-    DeclContentID, DeclRef, ModuleID, OperatorDeclarationID, OperatorMetadataClosureID,
+    DeclContentID, DeclRef, ModuleID, ModuleProviderClosureID, OperatorDeclarationID,
     OperatorMetadataProviderID, PrecedenceGroupID, SemanticProgramID,
 };
 
@@ -83,10 +83,9 @@ pub enum PrecedenceComparison {
 
 /// Source domain represented by one metadata provider.
 ///
-/// Each provider belongs to one logical module. Sealing builds a base closure
-/// from that module's providers plus inherited prelude providers; sibling
-/// modules never become visible merely because they share a checked program.
-/// Explicit provider records leave a seam for later import/re-export closures.
+/// Each provider belongs to one logical module. The semantic module layer
+/// decides which modules are visible; operator sealing projects the physical
+/// providers owned by those modules without reconstructing visibility.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OperatorMetadataProviderSource {
     /// The compiler-supplied Lace prelude module.
@@ -137,20 +136,24 @@ impl OperatorMetadataProvider {
     }
 }
 
-/// One explicit set of transitively visible metadata providers.
+/// Physical operator providers selected by one semantic module closure.
+///
+/// Module membership comes exclusively from [`crate::ModuleProviderClosure`].
+/// This projection retains the source chunks that contribute operator syntax
+/// for that membership; it neither defines nor extends visibility.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OperatorMetadataClosure {
-    id: OperatorMetadataClosureID,
+pub struct OperatorProviderProjection {
+    module_closure: ModuleProviderClosureID,
     providers: Box<[OperatorMetadataProviderID]>,
 }
 
-impl OperatorMetadataClosure {
-    /// Returns the closure's program-owned identity.
-    pub fn id(&self) -> OperatorMetadataClosureID {
-        self.id
+impl OperatorProviderProjection {
+    /// Returns the semantic module closure projected by this record.
+    pub fn module_closure(&self) -> ModuleProviderClosureID {
+        self.module_closure
     }
 
-    /// Returns provider identities in deterministic presentation order.
+    /// Returns physical provider identities in deterministic presentation order.
     ///
     /// This order is diagnostic data only. It never resolves a duplicate or
     /// supplies an unstated precedence relationship.
@@ -289,18 +292,28 @@ pub enum OperatorMetadataLookupError {
     ForeignProvider(OperatorMetadataProviderID),
     /// A same-program provider identity has no record in this store.
     UnknownProvider(OperatorMetadataProviderID),
-    /// A closure identity belongs to another checked program.
-    ForeignClosure(OperatorMetadataClosureID),
-    /// A same-program closure identity has no record in this store.
-    UnknownClosure(OperatorMetadataClosureID),
+    /// A semantic module-closure identity belongs to another checked program.
+    ForeignModuleClosure(ModuleProviderClosureID),
+    /// A same-program semantic module closure has no operator projection.
+    UnknownModuleClosure(ModuleProviderClosureID),
     /// A precedence-group identity belongs to another checked program.
     ForeignPrecedenceGroup(PrecedenceGroupID),
     /// A same-program precedence-group identity has no record in this store.
     UnknownPrecedenceGroup(PrecedenceGroupID),
+    /// A known precedence group is absent from the requested module closure.
+    PrecedenceGroupNotVisible {
+        closure: ModuleProviderClosureID,
+        group: PrecedenceGroupID,
+    },
     /// An operator identity belongs to another checked program.
     ForeignOperator(OperatorDeclarationID),
     /// A same-program operator identity has no record in this store.
     UnknownOperator(OperatorDeclarationID),
+    /// A known operator declaration is absent from the requested module closure.
+    OperatorNotVisible {
+        closure: ModuleProviderClosureID,
+        operator: OperatorDeclarationID,
+    },
     /// A callable reference belongs to another checked program.
     ForeignCallable(DeclRef),
 }
@@ -320,16 +333,16 @@ impl fmt::Display for OperatorMetadataLookupError {
                     "metadata provider {provider:?} is not in this store"
                 )
             }
-            Self::ForeignClosure(closure) => {
+            Self::ForeignModuleClosure(closure) => {
                 write!(
                     formatter,
-                    "metadata closure {closure:?} belongs to another program"
+                    "module provider closure {closure:?} belongs to another program"
                 )
             }
-            Self::UnknownClosure(closure) => {
+            Self::UnknownModuleClosure(closure) => {
                 write!(
                     formatter,
-                    "metadata closure {closure:?} is not in this store"
+                    "module provider closure {closure:?} has no operator projection in this store"
                 )
             }
             Self::ForeignPrecedenceGroup(group) => {
@@ -341,6 +354,10 @@ impl fmt::Display for OperatorMetadataLookupError {
             Self::UnknownPrecedenceGroup(group) => {
                 write!(formatter, "precedence group {group:?} is not in this store")
             }
+            Self::PrecedenceGroupNotVisible { closure, group } => write!(
+                formatter,
+                "precedence group {group:?} is not visible in module provider closure {closure:?}",
+            ),
             Self::ForeignOperator(operator) => {
                 write!(
                     formatter,
@@ -350,6 +367,10 @@ impl fmt::Display for OperatorMetadataLookupError {
             Self::UnknownOperator(operator) => {
                 write!(formatter, "operator {operator:?} is not in this store")
             }
+            Self::OperatorNotVisible { closure, operator } => write!(
+                formatter,
+                "operator {operator:?} is not visible in module provider closure {closure:?}",
+            ),
             Self::ForeignCallable(callable) => {
                 write!(
                     formatter,
@@ -367,16 +388,14 @@ impl Error for OperatorMetadataLookupError {}
 pub struct OperatorMetadataStore {
     program: SemanticProgramID,
     providers: Vec<OperatorMetadataProvider>,
-    closures: Vec<OperatorMetadataClosure>,
-    primary_module_closure: OperatorMetadataClosureID,
-    module_closures: HashMap<ModuleID, OperatorMetadataClosureID>,
+    provider_projections: Vec<OperatorProviderProjection>,
     precedence_groups: Vec<PrecedenceGroup>,
     precedence_group_providers: Vec<Box<[OperatorMetadataProviderID]>>,
     operators: Vec<OperatorDeclaration>,
     operator_providers: Vec<Box<[OperatorMetadataProviderID]>>,
-    callables: Vec<Box<[OperatorCallable]>>,
+    callables_by_closure: Vec<Vec<Box<[OperatorCallable]>>>,
     operator_by_callable: HashMap<DeclContentID, OperatorDeclarationID>,
-    reachability: Vec<Vec<bool>>,
+    precedence_reachability_by_closure: Vec<Vec<Vec<bool>>>,
     groups_by_closure: Vec<HashMap<String, PrecedenceGroupID>>,
     operators_by_closure: Vec<HashMap<OperatorKey, OperatorDeclarationID>>,
 }
@@ -385,40 +404,23 @@ pub struct OperatorMetadataStore {
 ///
 /// Bundling the parallel arenas makes their shared-index invariant visible at
 /// the sealing boundary: every group and operator has a matching provider-path
-/// entry, every operator has one callable slice, and precedence reachability
-/// has one square row per group.
+/// entry, while every shared closure has one exact lookup map, one callable
+/// slice per operator, and one square precedence-reachability matrix.
 struct ValidatedOperatorMetadata {
     program: SemanticProgramID,
     providers: Vec<OperatorMetadataProvider>,
-    closures: Vec<OperatorMetadataClosure>,
-    primary_closure: OperatorMetadataClosureID,
-    module_closures: HashMap<ModuleID, OperatorMetadataClosureID>,
+    provider_projections: Vec<OperatorProviderProjection>,
     precedence_groups: Vec<PrecedenceGroup>,
     precedence_group_providers: Vec<Box<[OperatorMetadataProviderID]>>,
     operators: Vec<OperatorDeclaration>,
     operator_providers: Vec<Box<[OperatorMetadataProviderID]>>,
-    callables: Vec<Box<[OperatorCallable]>>,
-    reachability: Vec<Vec<bool>>,
+    callables_by_closure: Vec<Vec<Box<[OperatorCallable]>>>,
+    precedence_reachability_by_closure: Vec<Vec<Vec<bool>>>,
+    groups_by_closure: Vec<HashMap<String, PrecedenceGroupID>>,
+    operators_by_closure: Vec<HashMap<OperatorKey, OperatorDeclarationID>>,
 }
 
 impl OperatorMetadataStore {
-    /// Returns the base metadata closure visible from the primary module.
-    pub fn primary_module_closure(&self) -> OperatorMetadataClosureID {
-        self.primary_module_closure
-    }
-
-    /// Returns the base metadata closure visible from one logical module.
-    ///
-    /// The closure contains that module's providers plus prelude providers.
-    /// Import resolution can extend this seam with imported provider closures
-    /// without changing provider identity.
-    pub fn closure_for_module(&self, module: ModuleID) -> Option<OperatorMetadataClosureID> {
-        module
-            .belongs_to(self.program)
-            .then(|| self.module_closures.get(&module).copied())
-            .flatten()
-    }
-
     /// Iterates providers physically owned by one logical module.
     pub fn providers_for_module(
         &self,
@@ -439,13 +441,13 @@ impl OperatorMetadataStore {
             .map(|index| &self.providers[index])
     }
 
-    /// Resolves a provider-closure identity.
-    pub fn closure(
+    /// Resolves the operator-provider projection for one semantic closure.
+    pub fn provider_projection(
         &self,
-        closure: OperatorMetadataClosureID,
-    ) -> Result<&OperatorMetadataClosure, OperatorMetadataLookupError> {
+        closure: ModuleProviderClosureID,
+    ) -> Result<&OperatorProviderProjection, OperatorMetadataLookupError> {
         self.closure_index(closure)
-            .map(|index| &self.closures[index])
+            .map(|index| &self.provider_projections[index])
     }
 
     /// Resolves a precedence-group identity.
@@ -487,7 +489,7 @@ impl OperatorMetadataStore {
     /// Resolves a unique precedence-group name in one sealed provider closure.
     pub fn precedence_group_named(
         &self,
-        closure: OperatorMetadataClosureID,
+        closure: ModuleProviderClosureID,
         name: &str,
     ) -> Result<Option<PrecedenceGroupID>, OperatorMetadataLookupError> {
         let closure_index = self.closure_index(closure)?;
@@ -497,7 +499,7 @@ impl OperatorMetadataStore {
     /// Resolves one exact operator key in a sealed provider closure.
     pub fn operator_declared(
         &self,
-        closure: OperatorMetadataClosureID,
+        closure: ModuleProviderClosureID,
         fixity: OperatorFixity,
         spelling: &str,
     ) -> Result<Option<OperatorDeclarationID>, OperatorMetadataLookupError> {
@@ -510,30 +512,55 @@ impl OperatorMetadataStore {
     /// Compares two groups through transitive precedence reachability.
     pub fn compare_precedence(
         &self,
+        closure: ModuleProviderClosureID,
         left: PrecedenceGroupID,
         right: PrecedenceGroupID,
     ) -> Result<PrecedenceComparison, OperatorMetadataLookupError> {
+        let closure_index = self.closure_index(closure)?;
         let left_index = self.precedence_group_index(left)?;
         let right_index = self.precedence_group_index(right)?;
+        for group in [left, right] {
+            if !self.groups_by_closure[closure_index]
+                .values()
+                .any(|visible| *visible == group)
+            {
+                return Err(OperatorMetadataLookupError::PrecedenceGroupNotVisible {
+                    closure,
+                    group,
+                });
+            }
+        }
         if left == right {
             return Ok(PrecedenceComparison::Equal);
         }
-        if self.reachability[left_index][right_index] {
+        let reachability = &self.precedence_reachability_by_closure[closure_index];
+        if reachability[left_index][right_index] {
             return Ok(PrecedenceComparison::Higher);
         }
-        if self.reachability[right_index][left_index] {
+        if reachability[right_index][left_index] {
             return Ok(PrecedenceComparison::Lower);
         }
         Ok(PrecedenceComparison::Incomparable)
     }
 
-    /// Returns ordinary callable links attached to one operator identity.
+    /// Returns visible ordinary callable links for one operator identity.
+    ///
+    /// Candidate enumeration is closure-explicit so callables from sibling
+    /// modules cannot leak through a shared inherited operator declaration.
     pub fn callables(
         &self,
+        closure: ModuleProviderClosureID,
         operator: OperatorDeclarationID,
     ) -> Result<&[OperatorCallable], OperatorMetadataLookupError> {
-        self.operator_index(operator)
-            .map(|index| self.callables[index].as_ref())
+        let closure_index = self.closure_index(closure)?;
+        let operator_index = self.operator_index(operator)?;
+        if !self.operators_by_closure[closure_index]
+            .values()
+            .any(|visible| *visible == operator)
+        {
+            return Err(OperatorMetadataLookupError::OperatorNotVisible { closure, operator });
+        }
+        Ok(self.callables_by_closure[closure_index][operator_index].as_ref())
     }
 
     /// Returns the exact operator attached to an exposed callable declaration.
@@ -562,15 +589,15 @@ impl OperatorMetadataStore {
         let ValidatedOperatorMetadata {
             program,
             providers,
-            closures,
-            primary_closure,
-            module_closures,
+            provider_projections,
             precedence_groups,
             precedence_group_providers,
             operators,
             operator_providers,
-            callables,
-            reachability,
+            callables_by_closure,
+            precedence_reachability_by_closure,
+            groups_by_closure,
+            operators_by_closure,
         } = validated;
         assert!(
             providers.iter().enumerate().all(|(index, provider)| {
@@ -579,24 +606,17 @@ impl OperatorMetadataStore {
             "sealed metadata providers must form a dense same-program arena"
         );
         assert!(
-            closures.iter().enumerate().all(|(index, closure)| {
-                closure.id.belongs_to(program)
-                    && closure.id.index() == index
-                    && closure.providers.iter().all(|provider| {
-                        provider.belongs_to(program) && provider.index() < providers.len()
-                    })
-            }),
-            "metadata closures must be dense and contain known same-program providers",
-        );
-        assert!(
-            primary_closure.belongs_to(program)
-                && primary_closure.index() < closures.len()
-                && module_closures.iter().all(|(module, closure)| {
-                    module.belongs_to(program)
-                        && closure.belongs_to(program)
-                        && closure.index() < closures.len()
+            provider_projections
+                .iter()
+                .enumerate()
+                .all(|(index, projection)| {
+                    projection.module_closure.belongs_to(program)
+                        && projection.module_closure.index() == index
+                        && projection.providers.iter().all(|provider| {
+                            provider.belongs_to(program) && provider.index() < providers.len()
+                        })
                 }),
-            "distinguished metadata closures must resolve in the sealed store",
+            "operator-provider projections must be dense and contain known same-program providers",
         );
         assert_eq!(
             precedence_groups.len(),
@@ -608,17 +628,29 @@ impl OperatorMetadataStore {
             operator_providers.len(),
             "every sealed operator must retain its provider paths"
         );
-        assert_eq!(
-            operators.len(),
-            callables.len(),
-            "every sealed operator must own one callable inventory"
+        assert!(
+            callables_by_closure.len() == provider_projections.len()
+                && callables_by_closure
+                    .iter()
+                    .all(|callables| callables.len() == operators.len()),
+            "every closure and operator pair must own one callable inventory",
         );
         assert!(
-            reachability.len() == precedence_groups.len()
-                && reachability
+            precedence_reachability_by_closure.len() == provider_projections.len()
+                && precedence_reachability_by_closure
                     .iter()
-                    .all(|row| row.len() == precedence_groups.len()),
-            "sealed precedence reachability must be square over the group arena"
+                    .all(|reachability| {
+                        reachability.len() == precedence_groups.len()
+                            && reachability
+                                .iter()
+                                .all(|row| row.len() == precedence_groups.len())
+                    }),
+            "each closure's precedence reachability must be square over the group arena",
+        );
+        assert!(
+            groups_by_closure.len() == provider_projections.len()
+                && operators_by_closure.len() == provider_projections.len(),
+            "every provider closure must retain exact group and operator lookup tables",
         );
         assert!(
             precedence_groups.iter().enumerate().all(|(index, group)| {
@@ -638,30 +670,8 @@ impl OperatorMetadataStore {
             }),
             "sealed groups and operators must have dense owners and fixity-appropriate shape"
         );
-        let primary_module_closure = primary_closure;
-        let mut groups_by_closure = Vec::with_capacity(closures.len());
-        let mut operators_by_closure = Vec::with_capacity(closures.len());
-
-        for closure in &closures {
-            let visible = closure.providers.iter().copied().collect::<HashSet<_>>();
-            let groups = precedence_groups
-                .iter()
-                .zip(&precedence_group_providers)
-                .filter(|(_, provider_ids)| provider_ids.iter().any(|id| visible.contains(id)))
-                .map(|(group, _)| (group.name.clone(), group.id))
-                .collect();
-            let declared_operators = operators
-                .iter()
-                .zip(&operator_providers)
-                .filter(|(_, provider_ids)| provider_ids.iter().any(|id| visible.contains(id)))
-                .map(|(operator, _)| (operator.key.clone(), operator.id))
-                .collect();
-            groups_by_closure.push(groups);
-            operators_by_closure.push(declared_operators);
-        }
-
         let mut operator_by_callable = HashMap::new();
-        for callable in callables.iter().flatten() {
+        for callable in callables_by_closure.iter().flatten().flatten() {
             assert!(
                 callable.operator.belongs_to(program)
                     && callable.exposed_declaration.content().belongs_to(program)
@@ -676,27 +686,25 @@ impl OperatorMetadataStore {
                         .belongs_to(program),
                 "sealed operator callables must share the metadata store's program owner"
             );
+            let previous = operator_by_callable
+                .insert(callable.exposed_declaration.content(), callable.operator);
             assert!(
-                operator_by_callable
-                    .insert(callable.exposed_declaration.content(), callable.operator)
-                    .is_none(),
-                "one exposed callable declaration cannot implement multiple operator identities"
+                previous.is_none_or(|operator| operator == callable.operator),
+                "one exposed callable declaration cannot implement multiple operator identities",
             );
         }
 
         Self {
             program,
             providers,
-            closures,
-            primary_module_closure,
-            module_closures,
+            provider_projections,
             precedence_groups,
             precedence_group_providers,
             operators,
             operator_providers,
-            callables,
+            callables_by_closure,
             operator_by_callable,
-            reachability,
+            precedence_reachability_by_closure,
             groups_by_closure,
             operators_by_closure,
         }
@@ -717,15 +725,16 @@ impl OperatorMetadataStore {
 
     fn closure_index(
         &self,
-        closure: OperatorMetadataClosureID,
+        closure: ModuleProviderClosureID,
     ) -> Result<usize, OperatorMetadataLookupError> {
         if !closure.belongs_to(self.program) {
-            return Err(OperatorMetadataLookupError::ForeignClosure(closure));
+            return Err(OperatorMetadataLookupError::ForeignModuleClosure(closure));
         }
-        self.closures
+        self.provider_projections
             .get(closure.index())
+            .filter(|projection| projection.module_closure == closure)
             .map(|_| closure.index())
-            .ok_or(OperatorMetadataLookupError::UnknownClosure(closure))
+            .ok_or(OperatorMetadataLookupError::UnknownModuleClosure(closure))
     }
 
     fn precedence_group_index(
