@@ -1,4 +1,4 @@
-// RUN: %{lace} compile %s --emit lir | %{filecheck} %s
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit lir | %{filecheck} %s
 
 func identity<T>(value: T) -> T
 {
@@ -10,3 +10,4 @@ func identity<T>(value: T) -> T
 // CHECK-NEXT: function identity(value: T) -> T
 // CHECK-NEXT: block block<0>() [entry] [display: entry]
 // CHECK-NEXT: return %0
+// PROFILE: minimal-host-test

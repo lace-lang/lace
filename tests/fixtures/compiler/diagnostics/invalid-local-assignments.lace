@@ -1,4 +1,4 @@
-// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
 
 func non_place() -> Int32
 {
@@ -25,3 +25,4 @@ func mismatched_value() -> Int32
 // CHECK: name is not bound in this scope
 // CHECK: error: expected `Int32`, found `Unit`
 // CHECK: expression has the wrong type
+// PROFILE: minimal-host-test

@@ -7,6 +7,11 @@
 //! explicit I/O contracts to process requests, and checks observations without
 //! losing the originating `RUN` line or text.
 //!
+//! The fixture-wide environment profile follows the same path as source and
+//! artifact substitutions: validation publishes one typed identity, and every
+//! Lace compile RUN materializes that identity as the public CLI value. The
+//! harness never chooses a profile from an emit kind or native resource.
+//!
 //! Native fixture contracts add one more bounded adaptation here: the harness
 //! selects declared host tools, validates repository-owned sidecars before any
 //! command runs, and installs an explicit linker choice only on Lace executable
@@ -84,7 +89,8 @@ fn execute_contract(
     timeout: Duration,
 ) -> Result<(), String> {
     for (command_index, run) in contract.runs().iter().enumerate() {
-        let command = materialize_command(run, resources, fixture_path, sandbox);
+        let command =
+            materialize_command(run, contract.profile(), resources, fixture_path, sandbox);
         let standard_input = match run.command_io().input().exact_bytes() {
             Some(bytes) => StandardInputSource::File(
                 sandbox
@@ -160,16 +166,31 @@ struct MaterializedCommand {
 /// Applies only the typed whole-argument substitutions accepted by the grammar.
 fn materialize_command(
     run: &RunContract,
+    environment_profile: lace_driver::EnvironmentProfile,
     resources: &FixtureResources,
     fixture_path: &Path,
     sandbox: &FixtureSandbox,
 ) -> MaterializedCommand {
-    let program = materialize_word(run.command().program(), resources, fixture_path, sandbox);
+    let program = materialize_word(
+        run.command().program(),
+        environment_profile,
+        resources,
+        fixture_path,
+        sandbox,
+    );
     let arguments = run
         .command()
         .arguments()
         .iter()
-        .map(|argument| materialize_word(argument, resources, fixture_path, sandbox))
+        .map(|argument| {
+            materialize_word(
+                argument,
+                environment_profile,
+                resources,
+                fixture_path,
+                sandbox,
+            )
+        })
         .collect::<Vec<_>>();
     let display = std::iter::once(&program)
         .chain(arguments.iter())
@@ -423,6 +444,7 @@ impl FixtureSandbox {
 
 fn materialize_word(
     word: &CommandWord,
+    environment_profile: lace_driver::EnvironmentProfile,
     resources: &FixtureResources,
     fixture_path: &Path,
     sandbox: &FixtureSandbox,
@@ -431,6 +453,9 @@ fn materialize_word(
         CommandWord::Literal(text) => OsString::from(text),
         CommandWord::Substitution(Substitution::LaceExecutable) => {
             OsString::from(env!("CARGO_BIN_EXE_lace"))
+        }
+        CommandWord::Substitution(Substitution::EnvironmentProfile) => {
+            OsString::from(environment_profile.name())
         }
         CommandWord::Substitution(Substitution::FixtureSource) => {
             fixture_path.as_os_str().to_owned()

@@ -1,5 +1,5 @@
 // PROFILE: hosted-native-test
-// RUN: not %{lace} compile %s --emit executable -o %{artifact} 2>&1 | %{filecheck} %s
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} 2>&1 | %{filecheck} %s
 
 // Unit is an ordinary first-class function result, but the current hosted
 // executable profile still requires its process entry point to return Int32.

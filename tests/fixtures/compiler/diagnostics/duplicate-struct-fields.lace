@@ -1,4 +1,4 @@
-// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
 
 struct Invalid
 {
@@ -9,3 +9,4 @@ struct Invalid
 // CHECK: error: duplicate stored field `repeated`
 // CHECK: this field name is already used by the same struct
 // CHECK: first declared here
+// PROFILE: minimal-host-test

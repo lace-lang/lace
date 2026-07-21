@@ -1,4 +1,4 @@
-// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
 
 struct Leaf
 {
@@ -61,3 +61,4 @@ func unknownField(input: MutableOuter) -> Unit
 // CHECK-NOT: unknown name `missing_rhs`
 // CHECK: no visible field with this name belongs to the nominal base type
 // CHECK-NOT: unknown name `missing_rhs`
+// PROFILE: minimal-host-test

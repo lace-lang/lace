@@ -1,4 +1,4 @@
-// RUN: %{lace} compile %s --emit hir | %{filecheck} %s
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit hir | %{filecheck} %s
 
 alias Done = Unit
 
@@ -42,3 +42,4 @@ func explicit_value() -> Int32
 // CHECK-NEXT: return
 // CHECK-NEXT: integer 7 : Int32
 // CHECK-NOT: implicit function completion
+// PROFILE: minimal-host-test

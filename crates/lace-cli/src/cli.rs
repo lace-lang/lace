@@ -88,6 +88,10 @@ struct CompileCommand {
     #[arg(value_name = "INPUT", num_args = 1..)]
     inputs: Vec<PathBuf>,
 
+    /// Build environment whose facilities this compilation may use.
+    #[arg(long, value_enum, required = true, value_name = "PROFILE")]
+    environment_profile: EnvironmentProfileArgument,
+
     /// Compiler stage or artifact to emit.
     #[arg(long, value_enum, required = true, value_name = "KIND")]
     emit: EmitKind,
@@ -113,6 +117,7 @@ impl CompileCommand {
     fn execute(self) -> ExitCode {
         let CompileCommand {
             inputs,
+            environment_profile,
             emit,
             output,
             diagnostic_format,
@@ -164,12 +169,12 @@ impl CompileCommand {
             }
         };
 
-        // The prototype exposes neither target nor environment selection at
-        // this command boundary yet. The CLI still makes both decisions
-        // explicitly for its driver request; the follow-up profile CLI
-        // contract replaces this temporary hosted choice with user input.
+        // Target and environment answer independent build questions. The
+        // prototype still has only the host target, while the required profile
+        // argument prevents an executable emit from silently opting into host
+        // startup and linker policy.
         let target = Target::Host;
-        let environment_profile = lace_driver::EnvironmentProfile::HostedNativeTest;
+        let environment_profile = environment_profile.into();
         let driver_options = match emit {
             EmitKind::Executable => match output.as_ref() {
                 Some(output_path) => {
@@ -324,6 +329,31 @@ fn report_output_error(format: DiagnosticFormat, output_path: Option<&Path>, err
     );
 }
 
+/// One environment profile accepted at the command-line boundary.
+///
+/// Clap vocabulary stays private to the CLI while the exhaustive conversion
+/// below preserves the driver-owned environment identity without introducing
+/// a default or deriving it from the requested artifact kind.
+///
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum EnvironmentProfileArgument {
+    /// Host-targeted compilation without an executable-link provider.
+    #[value(name = "minimal-host-test")]
+    MinimalHostTest,
+    /// Host-targeted compilation with the audited executable-link provider.
+    #[value(name = "hosted-native-test")]
+    HostedNativeTest,
+}
+
+impl From<EnvironmentProfileArgument> for lace_driver::EnvironmentProfile {
+    fn from(profile: EnvironmentProfileArgument) -> Self {
+        match profile {
+            EnvironmentProfileArgument::MinimalHostTest => Self::MinimalHostTest,
+            EnvironmentProfileArgument::HostedNativeTest => Self::HostedNativeTest,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 #[allow(
     clippy::upper_case_acronyms,
@@ -360,8 +390,14 @@ mod tests {
 
     #[test]
     fn compile_requires_emit_option() {
-        let error = LaceCommand::try_parse_from(["lace", "compile", "input.lace"])
-            .expect_err("compile command should require an explicit emit kind");
+        let error = LaceCommand::try_parse_from([
+            "lace",
+            "compile",
+            "input.lace",
+            "--environment-profile",
+            "minimal-host-test",
+        ])
+        .expect_err("compile command should require an explicit emit kind");
 
         assert_eq!(
             error.kind(),
@@ -372,12 +408,23 @@ mod tests {
 
     #[test]
     fn compile_accepts_emit_and_defaults_to_human_diagnostics() {
-        let command =
-            LaceCommand::try_parse_from(["lace", "compile", "input.lace", "--emit", "hir"])
-                .expect("compile command should parse");
+        let command = LaceCommand::try_parse_from([
+            "lace",
+            "compile",
+            "input.lace",
+            "--environment-profile",
+            "minimal-host-test",
+            "--emit",
+            "hir",
+        ])
+        .expect("compile command should parse");
         let LaceSubcommand::Compile(command) = command.command;
 
         assert_eq!(command.inputs, vec![PathBuf::from("input.lace")]);
+        assert_eq!(
+            command.environment_profile,
+            EnvironmentProfileArgument::MinimalHostTest
+        );
         assert_eq!(command.emit, EmitKind::HIR);
         assert_eq!(command.output, None);
         assert_eq!(command.diagnostic_format, DiagnosticFormat::Human);
@@ -389,6 +436,8 @@ mod tests {
         let command = LaceCommand::try_parse_from([
             "lace",
             "compile",
+            "--environment-profile",
+            "minimal-host-test",
             "examples/hello",
             "--emit",
             "llvm-ir",
@@ -411,6 +460,8 @@ mod tests {
         let command = LaceCommand::try_parse_from([
             "lace",
             "compile",
+            "--environment-profile",
+            "hosted-native-test",
             "input.lace",
             "--emit",
             "executable",
@@ -486,6 +537,8 @@ mod tests {
         let command = LaceCommand::try_parse_from([
             "lace",
             "compile",
+            "--environment-profile",
+            "hosted-native-test",
             "input.lace",
             "--emit",
             "executable",
@@ -529,7 +582,15 @@ mod tests {
     #[test]
     fn compile_accepts_multiple_source_file_inputs() {
         let command = LaceCommand::try_parse_from([
-            "lace", "compile", "a.lace", "b.lace", "c.lace", "--emit", "hir",
+            "lace",
+            "compile",
+            "a.lace",
+            "b.lace",
+            "c.lace",
+            "--environment-profile",
+            "minimal-host-test",
+            "--emit",
+            "hir",
         ])
         .expect("compile command should parse multiple inputs");
         let LaceSubcommand::Compile(command) = command.command;
@@ -541,6 +602,18 @@ mod tests {
                 PathBuf::from("b.lace"),
                 PathBuf::from("c.lace")
             ]
+        );
+    }
+
+    #[test]
+    fn environment_profile_arguments_map_exactly_to_driver_profiles() {
+        assert_eq!(
+            lace_driver::EnvironmentProfile::from(EnvironmentProfileArgument::MinimalHostTest),
+            lace_driver::EnvironmentProfile::MinimalHostTest
+        );
+        assert_eq!(
+            lace_driver::EnvironmentProfile::from(EnvironmentProfileArgument::HostedNativeTest),
+            lace_driver::EnvironmentProfile::HostedNativeTest
         );
     }
 }

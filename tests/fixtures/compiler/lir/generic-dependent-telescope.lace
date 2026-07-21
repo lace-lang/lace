@@ -1,4 +1,4 @@
-// RUN: %{lace} compile %s --emit lir | %{filecheck} %s
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit lir | %{filecheck} %s
 
 func dependent<T: Type, N: Int32, V: T>(value: T) -> T
 {
@@ -10,3 +10,4 @@ func dependent<T: Type, N: Int32, V: T>(value: T) -> T
 // CHECK-NEXT: function dependent(value: T) -> T
 // CHECK-NEXT: block block<0>() [entry] [display: entry]
 // CHECK-NEXT: return %0
+// PROFILE: minimal-host-test

@@ -1,4 +1,4 @@
-// RUN: %{lace} compile %s --emit hir | %{filecheck} %s
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit hir | %{filecheck} %s
 
 func even() -> Int32
 {
@@ -21,3 +21,4 @@ func odd() -> Int32
 // CHECK-NEXT: return
 // CHECK-NEXT: coercion identity : Int32
 // CHECK-NEXT: call even : Int32
+// PROFILE: minimal-host-test

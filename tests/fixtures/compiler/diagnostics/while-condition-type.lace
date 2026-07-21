@@ -1,4 +1,4 @@
-// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
 
 func invalid(value: Int32) -> Unit
 {
@@ -7,3 +7,4 @@ func invalid(value: Int32) -> Unit
 
 // CHECK: error: expected `Bool`, found `Int32`
 // CHECK: while-condition-type.lace:5:11: expression has the wrong type
+// PROFILE: minimal-host-test

@@ -1,5 +1,5 @@
 // PROFILE: hosted-native-test
-// RUN: %{lace} compile %s --emit executable -o %{artifact}
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
 // RUN: %{artifact}
 
 // This fixture observes the runtime cases that graph-shape contracts cannot:

@@ -1,4 +1,4 @@
-// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
 
 func missing_value() -> Int32
 {
@@ -13,3 +13,4 @@ func missing_generic<T>() -> T
 // CHECK: error: function body may reach its closing brace without producing `T`
 // CHECK: missing-return.lace:9:1: this closing brace is reachable
 // CHECK-NOT: function body did not produce an LIR terminator
+// PROFILE: minimal-host-test

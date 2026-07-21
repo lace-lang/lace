@@ -1,4 +1,4 @@
-// RUN: %{lace} compile %s --emit lir | %{filecheck} %s
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit lir | %{filecheck} %s
 
 // Runtime function and call records below use internal parameter names and
 // positional operands. The source labels have completed their job in semantic
@@ -44,3 +44,4 @@ func main() -> Int32
 // CHECK-NEXT: %2 = integer 19 : Int32
 // CHECK-NEXT: %3 = call choose(%2, %1) : Int32
 // CHECK-NEXT: return %3
+// PROFILE: minimal-host-test

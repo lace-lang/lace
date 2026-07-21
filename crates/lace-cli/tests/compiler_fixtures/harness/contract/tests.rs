@@ -6,17 +6,34 @@
 
 use super::*;
 
+/// Parses a fixture whose behavior does not depend on hosted facilities.
+///
+/// Most grammar tests exercise commands, streams, and diagnostics rather than
+/// profile selection. Supplying their explicit minimal contract here keeps
+/// those tests focused while the dedicated profile tests use complete source
+/// text directly.
+///
+fn parse_minimal_fixture(source: &str) -> Result<FixtureContract, String> {
+    FixtureContract::parse(&format!(
+        "{source}\n// PROFILE: {}",
+        lace_driver::EnvironmentProfile::MinimalHostTest.name()
+    ))
+}
+
 #[test]
 fn parses_success_rejection_compiler_failure_exact_status_and_trap_outcomes() {
     let source = r#"
 // RUN: /bin/true
-// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
-// RUN: compiler-failure -- %{lace} compile %s --emit executable --diagnostic-format json | %{filecheck-json-stderr} %s
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
+// RUN: compiler-failure -- %{lace} compile %s --environment-profile %{profile} --emit executable --diagnostic-format json | %{filecheck-json-stderr} %s
 // RUN: exit 7 -- %{artifact}
 // RUN: trap -- %{artifact}
 "#;
-    let fixture = FixtureContract::parse(&format!("// PROFILE: {HOSTED_NATIVE_PROFILE}\n{source}"))
-        .expect("fixture contract should parse");
+    let fixture = FixtureContract::parse(&format!(
+        "// PROFILE: {}\n{source}",
+        lace_driver::EnvironmentProfile::HostedNativeTest.name()
+    ))
+    .expect("fixture contract should parse");
 
     assert_eq!(
         fixture.runs()[0].expected_outcome(),
@@ -59,7 +76,7 @@ fn publishes_complete_command_io_variants() {
 // STDERR: ""
 // RUN: /bin/true
 "#;
-    let fixture = FixtureContract::parse(source).expect("stream contracts should parse");
+    let fixture = parse_minimal_fixture(source).expect("stream contracts should parse");
 
     assert_eq!(
         fixture.runs()[0].command_io(),
@@ -92,7 +109,7 @@ fn publishes_complete_command_io_variants() {
 #[test]
 fn publishes_typed_substitutions_and_preserves_run_origin() {
     let source = "// RUN: tool %s %{tmp} %{artifact} literal\n";
-    let fixture = FixtureContract::parse(source).expect("typed command should parse");
+    let fixture = parse_minimal_fixture(source).expect("typed command should parse");
     let run = &fixture.runs()[0];
 
     assert_eq!(run.origin().source_line(), 1);
@@ -124,7 +141,7 @@ fn publishes_requirements_linker_selection_and_native_substitutions() {
 // LINKER: host-c-compiler
 // RUN: %{c-compiler} -c %{c-source} -o %{aux-object}
 // RUN: tool --native-input %{aux-object-input} --native-input %{missing-aux-object-input}
-// RUN: %{lace} compile %s --emit executable
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable
 "#;
     let fixture = FixtureContract::parse(source).expect("native fixture contract should parse");
 
@@ -174,7 +191,7 @@ let unrelated = true
 // STDOUT: "\u03bb"
 // STDERR: ""
 "#;
-    let fixture = FixtureContract::parse(source).expect("stream contract should parse");
+    let fixture = parse_minimal_fixture(source).expect("stream contract should parse");
     let io = fixture.runs()[0].command_io();
 
     assert_eq!(io.input(), &StandardInput::Exact("λ\0".as_bytes().to_vec()));
@@ -194,7 +211,7 @@ fn input_is_orthogonal_to_merged_and_unchecked_output_modes() {
 // STDIN: "input"
 // RUN: /bin/true 2>&1
 "#;
-    let fixture = FixtureContract::parse(source).expect("orthogonal I/O modes should parse");
+    let fixture = parse_minimal_fixture(source).expect("orthogonal I/O modes should parse");
 
     assert_eq!(
         fixture.runs()[0].command_io(),
@@ -218,9 +235,9 @@ fn filecheck_inputs_distinguish_stdout_merged_output_and_json_stderr() {
     let source = r#"
 // RUN: printf plain | %{filecheck} %s
 // RUN: printf merged 2>&1 | %{filecheck} %s
-// RUN: compiler-failure -- %{lace} compile input.lace --diagnostic-format json | %{filecheck-json-stderr} %s
+// RUN: compiler-failure -- %{lace} compile input.lace --environment-profile %{profile} --diagnostic-format json | %{filecheck-json-stderr} %s
 "#;
-    let fixture = FixtureContract::parse(source).expect("checker inputs should parse");
+    let fixture = parse_minimal_fixture(source).expect("checker inputs should parse");
 
     assert_eq!(
         fixture.runs()[0].filecheck_input(),
@@ -278,7 +295,7 @@ fn rejects_orphan_duplicate_malformed_and_ambiguous_stream_contracts() {
     ];
 
     for (source, expected) in cases {
-        let error = FixtureContract::parse(source).expect_err("fixture should be rejected");
+        let error = parse_minimal_fixture(source).expect_err("fixture should be rejected");
         assert!(
             error.contains(expected),
             "`{source}` produced `{error}`, expected `{expected}`"
@@ -320,7 +337,7 @@ fn rejects_invalid_requirements_and_linker_selections() {
     ];
 
     for (source, expected) in cases {
-        let error = FixtureContract::parse(source).expect_err("fixture should be rejected");
+        let error = parse_minimal_fixture(source).expect_err("fixture should be rejected");
         assert!(
             error.contains(expected),
             "`{source}` produced `{error}`, expected `{expected}`"
@@ -328,7 +345,7 @@ fn rejects_invalid_requirements_and_linker_selections() {
     }
 
     let unavailable = FixtureContract::parse(
-        "// PROFILE: hosted-native-test\n// REQUIRES: target=host\n// LINKER: unavailable\n// RUN: %{lace} compile %s --emit executable",
+        "// PROFILE: hosted-native-test\n// REQUIRES: target=host\n// LINKER: unavailable\n// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable",
     )
     .expect("an unavailable linker is an explicit fixture choice, not a skipped requirement");
     assert_eq!(
@@ -367,7 +384,7 @@ fn native_substitutions_require_explicit_target_and_tool_capabilities() {
     ];
 
     for (source, expected) in cases {
-        let error = FixtureContract::parse(source).expect_err("fixture should be rejected");
+        let error = parse_minimal_fixture(source).expect_err("fixture should be rejected");
         assert!(
             error.contains(expected),
             "`{source}` produced `{error}`, expected `{expected}`"
@@ -377,8 +394,8 @@ fn native_substitutions_require_explicit_target_and_tool_capabilities() {
 
 #[test]
 fn compiler_failure_is_lace_only_checked_and_distinct_from_source_rejection() {
-    let accepted = FixtureContract::parse(
-        "// RUN: compiler-failure -- %{lace} compile %s --diagnostic-format json | %{filecheck-json-stderr} %s",
+    let accepted = parse_minimal_fixture(
+        "// RUN: compiler-failure -- %{lace} compile %s --environment-profile %{profile} --diagnostic-format json | %{filecheck-json-stderr} %s",
     )
     .expect("a checked Lace compiler failure should parse");
     assert_eq!(
@@ -410,7 +427,7 @@ fn compiler_failure_is_lace_only_checked_and_distinct_from_source_rejection() {
     ];
 
     for (source, expected) in cases {
-        let error = FixtureContract::parse(source).expect_err("fixture should be rejected");
+        let error = parse_minimal_fixture(source).expect_err("fixture should be rejected");
         assert!(
             error.contains(expected),
             "`{source}` produced `{error}`, expected `{expected}`"
@@ -443,7 +460,7 @@ fn rejects_ambiguous_or_overbroad_run_directives() {
     ];
 
     for (source, expected) in cases {
-        let error = FixtureContract::parse(source).expect_err("fixture should be rejected");
+        let error = parse_minimal_fixture(source).expect_err("fixture should be rejected");
         assert!(
             error.contains(expected),
             "`{source}` produced `{error}`, expected `{expected}`"
@@ -471,4 +488,109 @@ fn requires_an_explicit_profile_for_native_artifacts() {
         .expect("hosted profile should authorize an artifact invocation");
     FixtureContract::parse("// PROFILE: hosted-native-test\n// RUN: trap -- %{artifact}\n")
         .expect("hosted profile should authorize a trapping artifact invocation");
+}
+
+#[test]
+fn publishes_the_explicit_profile_and_typed_cli_substitution() {
+    let source = r#"// PROFILE: minimal-host-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit hir
+"#;
+    let fixture = FixtureContract::parse(source).expect("explicit minimal fixture should parse");
+
+    assert_eq!(
+        fixture.profile(),
+        lace_driver::EnvironmentProfile::MinimalHostTest
+    );
+    assert_eq!(
+        fixture.runs()[0].command().arguments(),
+        &[
+            CommandWord::Literal("compile".to_owned()),
+            CommandWord::Substitution(Substitution::FixtureSource),
+            CommandWord::Literal("--environment-profile".to_owned()),
+            CommandWord::Substitution(Substitution::EnvironmentProfile),
+            CommandWord::Literal("--emit".to_owned()),
+            CommandWord::Literal("hir".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn rejects_missing_duplicate_and_unknown_fixture_profiles() {
+    let cases = [
+        ("// RUN: /bin/true", "fixture does not declare a PROFILE"),
+        ("// PROFILE:\n// RUN: /bin/true", "PROFILE has no value"),
+        (
+            "// PROFILE: minimal-host-test\n// PROFILE: hosted-native-test\n// RUN: /bin/true",
+            "fixture declares more than one PROFILE",
+        ),
+        (
+            "// PROFILE: ambient-host\n// RUN: /bin/true",
+            "unsupported fixture profile `ambient-host`",
+        ),
+    ];
+
+    for (source, expected) in cases {
+        let error = FixtureContract::parse(source).expect_err("fixture should be rejected");
+        assert!(
+            error.contains(expected),
+            "`{source}` produced `{error}`, expected `{expected}`"
+        );
+    }
+}
+
+#[test]
+fn every_lace_compile_run_must_select_the_fixture_profile_by_substitution() {
+    let cases = [
+        (
+            "// RUN: %{lace} compile %s --emit hir",
+            "must select its fixture PROFILE with `--environment-profile %{profile}`",
+        ),
+        (
+            "// RUN: %{lace} compile %s --environment-profile minimal-host-test --emit hir",
+            "must use `%{profile}` as the value of `--environment-profile`",
+        ),
+        (
+            "// RUN: %{lace} compile %s --environment-profile hosted-native-test --emit hir",
+            "must use `%{profile}` as the value of `--environment-profile`",
+        ),
+        (
+            "// RUN: %{lace} compile %s --environment-profile %{tmp} --emit hir",
+            "must use `%{profile}` as the value of `--environment-profile`",
+        ),
+        (
+            "// RUN: %{lace} compile %s --environment-profile=hosted-native-test --emit hir",
+            "must use `%{profile}` as the value of `--environment-profile`",
+        ),
+        (
+            "// RUN: %{lace} compile %s --environment-profile %{profile} --environment-profile %{profile} --emit hir",
+            "declares `--environment-profile` more than once",
+        ),
+        (
+            "// RUN: %{lace} compile %s -- --environment-profile %{profile}",
+            "must place `--environment-profile %{profile}` before the `--` end-of-options marker",
+        ),
+        (
+            "// RUN: tool %{profile}",
+            "substitution `%{profile}` is reserved for a Lace compile profile value",
+        ),
+        (
+            "// RUN: %{profile} tool",
+            "substitution `%{profile}` is reserved for a Lace compile profile value",
+        ),
+    ];
+
+    for (run, expected) in cases {
+        let source = format!("// PROFILE: minimal-host-test\n{run}\n");
+        let error = FixtureContract::parse(&source).expect_err("fixture should be rejected");
+        assert!(
+            error.contains(expected),
+            "`{source}` produced `{error}`, expected `{expected}`"
+        );
+    }
+
+    FixtureContract::parse(
+        "// PROFILE: minimal-host-test\n\
+         // RUN: %{lace} compile --environment-profile %{profile} -- %s\n",
+    )
+    .expect("a profile selected before the end-of-options marker should remain valid");
 }

@@ -1,4 +1,4 @@
-// RUN: %{lace} compile %s --emit hir | %{filecheck} %s
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit hir | %{filecheck} %s
 
 func replace_once(condition: Bool, old: Int32, replacement: Int32) -> Int32
 {
@@ -26,3 +26,4 @@ func replace_once(condition: Bool, old: Int32, replacement: Int32) -> Int32
 // CHECK: parameter replacement : Int32
 // CHECK: return
 // CHECK: read local#0 : Int32
+// PROFILE: minimal-host-test

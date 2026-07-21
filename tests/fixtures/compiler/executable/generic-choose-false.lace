@@ -1,5 +1,5 @@
 // PROFILE: hosted-native-test
-// RUN: %{lace} compile %s --emit executable -o %{artifact}
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
 // RUN: exit 29 -- %{artifact}
 
 // This companion run selects the other edge of the same constrained generic

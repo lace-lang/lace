@@ -1,4 +1,4 @@
-// RUN: %{lace} compile %s --emit lir | %{filecheck} %s
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit lir | %{filecheck} %s
 
 interface Marker {
     func first(this, value: Int32) -> Int32
@@ -48,3 +48,4 @@ func caller(value: Int32) -> Int32
 // CHECK-NEXT: block block<0>() [entry] [display: entry]
 // CHECK-NEXT: %1 = call outer(%0) [substitutions: frame outer<Int32> {evidence: concrete witness#0 {proposition: Marker for Int32; implementation: conformance#{{[0-9]+}}; requirements: [first@{frame Marker<Int32>} -> first, second@{frame Marker<Int32>} -> second]}}] : Int32
 // CHECK-NEXT: return %1
+// PROFILE: minimal-host-test

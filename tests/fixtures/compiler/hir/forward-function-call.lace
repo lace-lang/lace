@@ -1,4 +1,4 @@
-// RUN: %{lace} compile %s --emit hir | %{filecheck} %s
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit hir | %{filecheck} %s
 
 func first() -> Int32
 {
@@ -20,3 +20,4 @@ func second() -> Int32
 // CHECK-NEXT: block
 // CHECK-NEXT: return
 // CHECK-NEXT: integer 0 : Int32
+// PROFILE: minimal-host-test

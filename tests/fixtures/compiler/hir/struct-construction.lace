@@ -1,4 +1,4 @@
-// RUN: %{lace} compile %s --emit hir | %{filecheck} %s
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit hir | %{filecheck} %s
 
 struct Empty {}
 
@@ -28,3 +28,4 @@ func make() -> Pair
 // CHECK-NEXT: coercion identity : Empty
 // CHECK-NEXT: construct Empty : Empty
 // CHECK-NOT: call PairAlias
+// PROFILE: minimal-host-test

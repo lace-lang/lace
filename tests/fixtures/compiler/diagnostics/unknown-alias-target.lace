@@ -1,7 +1,8 @@
-// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
 
 alias Result = Missing
 
 // CHECK: error: unknown name `Missing` in alias value
 // CHECK: this name is not bound in the alias scope
 // CHECK-NOT: recursive alias definition
+// PROFILE: minimal-host-test

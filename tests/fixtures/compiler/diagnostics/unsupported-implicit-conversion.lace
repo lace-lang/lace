@@ -1,4 +1,4 @@
-// RUN: not %{lace} compile %s --emit llvm-ir 2>&1 | %{filecheck} %s
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit llvm-ir 2>&1 | %{filecheck} %s
 
 func caller(value: Int32) -> Int32
 {
@@ -8,3 +8,4 @@ func caller(value: Int32) -> Int32
 
 // CHECK: error: kernel intrinsic `widen_int32_to_int` cannot execute in monomorphic LIR
 // CHECK-NEXT: unsupported-implicit-conversion.lace:5:13: this reachable call requires runtime `Int`, which is outside the sealed monomorphic subset
+// PROFILE: minimal-host-test

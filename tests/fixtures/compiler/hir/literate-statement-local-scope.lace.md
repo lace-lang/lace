@@ -1,4 +1,4 @@
-// RUN: %{lace} compile %s --emit hir | %{filecheck} %s
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit hir | %{filecheck} %s
 
 # Locals Follow Effective Statement Order
 
@@ -75,3 +75,4 @@ second definition can therefore read a local introduced by the first.
 // CHECK-NEXT: return
 // CHECK-NEXT: coercion identity : Int32
 // CHECK-NEXT: read local#6 : Int32
+// PROFILE: minimal-host-test

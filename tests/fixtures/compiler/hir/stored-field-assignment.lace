@@ -1,4 +1,4 @@
-// RUN: %{lace} compile %s --emit hir | %{filecheck} %s
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit hir | %{filecheck} %s
 
 struct Leaf
 {
@@ -25,3 +25,4 @@ func update(input: Outer, replacement: Int32) -> Unit
 // CHECK: parameter replacement : Int32
 // CHECK: assign local#0.leaf.marker : Unit
 // CHECK: unit : Unit
+// PROFILE: minimal-host-test

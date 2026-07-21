@@ -1,4 +1,4 @@
-// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
 
 func invalid()
 {
@@ -10,3 +10,4 @@ func invalid()
 // CHECK: this expression has type `Int`
 // CHECK: write `let _ = ...` when discarding the result is intentional
 // CHECK-NOT: function body did not produce an LIR terminator
+// PROFILE: minimal-host-test

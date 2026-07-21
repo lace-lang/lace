@@ -1,4 +1,4 @@
-// RUN: %{lace} compile %s --emit lir | %{filecheck} %s
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit lir | %{filecheck} %s
 
 alias Done = Unit
 
@@ -57,3 +57,4 @@ func calls(value: Unit) -> Done
 // CHECK-NEXT: %1 = call explicit() : Unit
 // CHECK-NEXT: %2 = call identity(%0) [substitutions: frame identity<Unit>] : Unit
 // CHECK-NEXT: return %2
+// PROFILE: minimal-host-test

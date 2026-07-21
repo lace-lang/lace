@@ -1,4 +1,4 @@
-// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
 
 # Reachability Across Statement Scraps
 
@@ -53,3 +53,4 @@ still diagnose the independent unknown name later in the suffix.
 // CHECK-NOT: error: statement is unreachable
 // CHECK-NOT: may reach its closing brace
 // CHECK-NOT: statement is unreachable after an LIR terminator
+// PROFILE: minimal-host-test

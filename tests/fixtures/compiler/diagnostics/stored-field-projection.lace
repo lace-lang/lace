@@ -1,4 +1,4 @@
-// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
 
 struct Point
 {
@@ -27,3 +27,4 @@ func positional(value: Point) -> Int32
 // CHECK: this base has type `Int32`; only stored-field lookup on nominal structs is currently supported
 // CHECK: error: tuple-element access is not implemented yet
 // CHECK: integer members are reserved for positional tuple elements
+// PROFILE: minimal-host-test

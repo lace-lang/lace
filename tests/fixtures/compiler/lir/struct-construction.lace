@@ -1,4 +1,4 @@
-// RUN: %{lace} compile %s --emit lir | %{filecheck} %s
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit lir | %{filecheck} %s
 
 struct Point
 {
@@ -21,3 +21,4 @@ func make() -> Point
 // CHECK-NEXT: %2 = construct Point(x: %0, y: %1) : Point
 // CHECK-NEXT: return %2
 // CHECK-NOT: materialize
+// PROFILE: minimal-host-test

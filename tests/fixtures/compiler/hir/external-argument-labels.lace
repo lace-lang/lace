@@ -1,4 +1,4 @@
-// RUN: %{lace} compile %s --emit hir | %{filecheck} %s
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit hir | %{filecheck} %s
 
 // Source-facing HIR retains each external/internal parameter-name pair, while
 // selected calls contain only checked positional operands in parameter order.
@@ -51,3 +51,4 @@ func main() -> Int32
 // CHECK-NEXT: integer 19 : Int32
 // CHECK-NEXT: coercion identity : Int32
 // CHECK-NEXT: read local#0 : Int32
+// PROFILE: minimal-host-test

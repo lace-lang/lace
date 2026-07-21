@@ -1,4 +1,4 @@
-// RUN: %{lace} compile %s --emit lir | %{filecheck} %s
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit lir | %{filecheck} %s
 
 alias Coordinate = Int32
 
@@ -25,3 +25,4 @@ struct Point {
 // CHECK-NEXT: let x: Int32
 // CHECK-NEXT: let y: Int32
 // CHECK-NOT: unsupported
+// PROFILE: minimal-host-test

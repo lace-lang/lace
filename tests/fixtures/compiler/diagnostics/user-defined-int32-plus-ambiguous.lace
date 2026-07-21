@@ -1,4 +1,4 @@
-// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
 
 // A user overload with the standard Int32 signature is an equally applicable
 // ordinary candidate. Prelude provenance grants compile-time intrinsic meaning
@@ -15,3 +15,4 @@ func main(left: Int32, right: Int32) -> Int32
 
 // CHECK: error: call to `+` is ambiguous
 // CHECK-NEXT: {{.*}}user-defined-int32-plus-ambiguous.lace:13:12: more than one declaration accepts these arguments
+// PROFILE: minimal-host-test

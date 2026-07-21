@@ -1,4 +1,4 @@
-// RUN: %{lace} compile %s --emit hir | %{filecheck} %s
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit hir | %{filecheck} %s
 
 func ignored(value: Int32) -> Int32
 {
@@ -10,3 +10,4 @@ func ignored(value: Int32) -> Int32
 // CHECK-NEXT: block
 // CHECK-NEXT: return
 // CHECK-NEXT: integer 0 : Int32
+// PROFILE: minimal-host-test

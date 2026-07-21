@@ -1,4 +1,4 @@
-// RUN: %{lace} compile %s --emit hir | %{filecheck} %s
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit hir | %{filecheck} %s
 
 func truth() -> Bool
 {
@@ -21,3 +21,4 @@ func falsehood() -> Bool
 // CHECK-NEXT: return
 // CHECK-NEXT: coercion identity : Bool
 // CHECK-NEXT: boolean false : Bool
+// PROFILE: minimal-host-test

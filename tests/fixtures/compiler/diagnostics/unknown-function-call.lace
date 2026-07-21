@@ -1,4 +1,4 @@
-// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
 
 func main() -> Int32
 {
@@ -8,3 +8,4 @@ func main() -> Int32
 // CHECK: error: unknown name `missing`
 // CHECK: name is not bound in this scope
 // CHECK-NOT: function calls are not supported
+// PROFILE: minimal-host-test

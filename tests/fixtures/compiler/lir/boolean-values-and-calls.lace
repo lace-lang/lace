@@ -1,4 +1,4 @@
-// RUN: %{lace} compile %s --emit lir | %{filecheck} %s
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit lir | %{filecheck} %s
 
 func identity<T>(value: T) -> T
 {
@@ -28,3 +28,4 @@ func exercise() -> Bool
 // CHECK-NEXT: %2 = call keep(%0) : Bool
 // CHECK-NEXT: %3 = call identity(%1) [substitutions: frame identity<Bool>] : Bool
 // CHECK-NEXT: return %3
+// PROFILE: minimal-host-test

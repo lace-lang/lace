@@ -1,4 +1,4 @@
-// RUN: %{lace} compile %s --emit hir | %{filecheck} %s
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit hir | %{filecheck} %s
 
 # Hello
 
@@ -15,3 +15,4 @@ func main() -> Int32
 // CHECK-NEXT: return
 // CHECK-NEXT: integer 0 : Int32
 // CHECK-NOT: unsupported
+// PROFILE: minimal-host-test

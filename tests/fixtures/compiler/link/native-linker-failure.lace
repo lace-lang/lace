@@ -5,7 +5,7 @@
 // RUN: %{c-compiler} -c %{c-source} -o %{aux-object}
 // STDOUT: ""
 // STDERR: ""
-// RUN: compiler-failure -- %{lace} compile %s --emit executable -o %{artifact} --native-input %{aux-object-input} --diagnostic-format json | %{filecheck-json-stderr} %s
+// RUN: compiler-failure -- %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input} --diagnostic-format json | %{filecheck-json-stderr} %s
 
 // CHECK: "failure_class":"environment"
 // CHECK: "domain":"link"

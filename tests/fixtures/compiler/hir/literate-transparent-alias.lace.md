@@ -1,4 +1,4 @@
-// RUN: %{lace} compile %s --emit hir | %{filecheck} %s
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit hir | %{filecheck} %s
 
 # A Literate Transparent Alias
 
@@ -26,3 +26,4 @@ alias BackingNumber = Int32
 
 // CHECK: function accept(value: Int32) -> Int32
 // CHECK: integer 0 : Int32
+// PROFILE: minimal-host-test

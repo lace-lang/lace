@@ -117,6 +117,10 @@ The prototype represents two deliberately test-scoped profiles.
 Both admit only the compiler-neutral `host` target, supply the compiler-owned Lace kernel source for later semantic authentication, and supply the ordinary Lace prelude.
 Their current optional-module, automatic-import, runtime-contract, runtime-provider, profile-prefix-native-input, and profile-suffix-native-input inventories are all empty.
 
+The prototype compiler command requires `--environment-profile PROFILE` for every compilation.
+It accepts the two names below without supplying a default or deriving one from the requested artifact kind.
+Compilation target selection remains a separate request decision even though the current CLI exposes only the host target.
+
 The `minimal-host-test` profile has no executable-link provider.
 It can compile language-only HIR, LIR, LLVM IR, and object artifacts, but a request for an executable fails as a missing environment capability before source loading or native linking.
 

@@ -54,6 +54,9 @@ fn compile_help_lists_initial_options() {
         .success()
         .stdout(
             predicate::str::contains("Compile one or more Lace source files")
+                .and(predicate::str::contains("--environment-profile <PROFILE>"))
+                .and(predicate::str::contains("minimal-host-test"))
+                .and(predicate::str::contains("hosted-native-test"))
                 .and(predicate::str::contains("--emit <KIND>"))
                 .and(predicate::str::contains("--output <PATH>"))
                 .and(predicate::str::contains("--native-input <KIND=VALUE>"))
@@ -62,9 +65,107 @@ fn compile_help_lists_initial_options() {
 }
 
 #[test]
+fn compile_requires_an_explicit_environment_profile() {
+    lace()
+        .args(["compile", "input.lace", "--emit", "hir"])
+        .assert()
+        .code(2)
+        .stdout("")
+        .stderr(
+            predicate::str::starts_with("error:")
+                .and(predicate::str::contains("required"))
+                .and(predicate::str::contains("--environment-profile <PROFILE>"))
+                .and(predicate::str::contains("\"schema_version\"").not()),
+        );
+}
+
+#[test]
+fn environment_profile_option_requires_its_own_value() {
+    lace()
+        .args([
+            "compile",
+            "input.lace",
+            "--environment-profile",
+            "--emit",
+            "hir",
+            "--diagnostic-format",
+            "json",
+        ])
+        .assert()
+        .code(2)
+        .stdout("")
+        .stderr(
+            predicate::str::starts_with("error:")
+                .and(predicate::str::contains("--environment-profile <PROFILE>"))
+                .and(predicate::str::contains("value is required"))
+                .and(predicate::str::contains("\"schema_version\"").not()),
+        );
+}
+
+#[test]
+fn unknown_environment_profile_is_rejected_with_the_complete_vocabulary() {
+    lace()
+        .args([
+            "compile",
+            "input.lace",
+            "--environment-profile",
+            "ambient-host",
+            "--emit",
+            "hir",
+            "--diagnostic-format",
+            "json",
+        ])
+        .assert()
+        .code(2)
+        .stdout("")
+        .stderr(
+            predicate::str::starts_with("error:")
+                .and(predicate::str::contains("invalid value 'ambient-host'"))
+                .and(predicate::str::contains("minimal-host-test"))
+                .and(predicate::str::contains("hosted-native-test"))
+                .and(predicate::str::contains("\"schema_version\"").not()),
+        );
+}
+
+#[test]
+fn minimal_profile_rejects_executable_emission_before_source_loading() {
+    let output = lace()
+        .args([
+            "compile",
+            "source-need-not-exist.lace",
+            "--environment-profile",
+            "minimal-host-test",
+            "--emit",
+            "executable",
+            "-o",
+            "program-need-not-exist",
+            "--diagnostic-format",
+            "json",
+        ])
+        .output()
+        .expect("run Lace CLI");
+
+    assert_diagnostics_only_failure(&output);
+    let failure = parse_json_failure(&output);
+    assert_json_failure_identity(&failure, "unsupported", "environment");
+    assert_eq!(
+        failure["message"],
+        "environment profile `minimal-host-test` does not provide required capability `executable-link-provider`"
+    );
+    assert_eq!(failure["diagnostics"], json!([]));
+}
+
+#[test]
 fn invalid_emit_kind_is_rejected() {
     lace()
-        .args(["compile", "input.lace", "--emit", "bytecode"])
+        .args([
+            "compile",
+            "--environment-profile",
+            "minimal-host-test",
+            "input.lace",
+            "--emit",
+            "bytecode",
+        ])
         .assert()
         .failure()
         .stderr(
@@ -77,7 +178,14 @@ fn invalid_emit_kind_is_rejected() {
 #[test]
 fn check_emit_kind_is_retired() {
     lace()
-        .args(["compile", "input.lace", "--emit", "check"])
+        .args([
+            "compile",
+            "--environment-profile",
+            "minimal-host-test",
+            "input.lace",
+            "--emit",
+            "check",
+        ])
         .assert()
         .failure()
         .stderr(
@@ -92,6 +200,8 @@ fn invalid_diagnostic_format_is_rejected() {
     lace()
         .args([
             "compile",
+            "--environment-profile",
+            "minimal-host-test",
             "input.lace",
             "--emit",
             "hir",
@@ -116,6 +226,8 @@ fn native_inputs_require_executable_emission_at_the_cli_boundary() {
     let output = lace()
         .args([
             "compile",
+            "--environment-profile",
+            "minimal-host-test",
             "source-need-not-exist.lace",
             "--emit",
             "hir",
@@ -142,6 +254,8 @@ fn incomplete_native_input_preserves_the_following_diagnostic_option() {
     let output = lace()
         .args([
             "compile",
+            "--environment-profile",
+            "hosted-native-test",
             "source-need-not-exist.lace",
             "--emit",
             "executable",
@@ -170,6 +284,8 @@ fn json_diagnostic_format_preserves_successful_hir_stdout() {
     lace()
         .args([
             "compile",
+            "--environment-profile",
+            "minimal-host-test",
             path.to_str().unwrap(),
             "--emit",
             "hir",
@@ -192,6 +308,8 @@ fn json_parse_failure_has_a_stable_v1_envelope() {
     let output = lace()
         .args([
             "compile",
+            "--environment-profile",
+            "minimal-host-test",
             path.to_str().unwrap(),
             "--emit",
             "hir",
@@ -239,6 +357,8 @@ fn json_lexer_failure_preserves_its_source_range() {
     let output = lace()
         .args([
             "compile",
+            "--environment-profile",
+            "minimal-host-test",
             path.to_str().unwrap(),
             "--emit",
             "hir",
@@ -278,6 +398,8 @@ fn json_semantic_failure_preserves_secondary_labels_and_notes() {
     let output = lace()
         .args([
             "compile",
+            "--environment-profile",
+            "minimal-host-test",
             path.to_str().unwrap(),
             "--emit",
             "hir",
@@ -335,6 +457,8 @@ fn json_semantic_failure_preserves_diagnostic_array_order() {
     let output = lace()
         .args([
             "compile",
+            "--environment-profile",
+            "minimal-host-test",
             path.to_str().unwrap(),
             "--emit",
             "hir",
@@ -397,7 +521,14 @@ fn default_human_diagnostic_format_renders_structured_source_evidence() {
     fs::write(&path, "return 0\n").unwrap();
 
     lace()
-        .args(["compile", path.to_str().unwrap(), "--emit", "hir"])
+        .args([
+            "compile",
+            "--environment-profile",
+            "minimal-host-test",
+            path.to_str().unwrap(),
+            "--emit",
+            "hir",
+        ])
         .assert()
         .code(1)
         .stdout("")
@@ -415,7 +546,14 @@ fn lir_emission_succeeds_for_unit_values() {
     fs::write(&path, "func main() -> Unit\n{\n}\n").unwrap();
 
     lace()
-        .args(["compile", path.to_str().unwrap(), "--emit", "lir"])
+        .args([
+            "compile",
+            "--environment-profile",
+            "minimal-host-test",
+            path.to_str().unwrap(),
+            "--emit",
+            "lir",
+        ])
         .assert()
         .success()
         .stdout(
@@ -434,6 +572,8 @@ fn json_diagnostic_format_preserves_successful_unit_llvm_ir_stdout() {
     lace()
         .args([
             "compile",
+            "--environment-profile",
+            "minimal-host-test",
             path.to_str().unwrap(),
             "--emit",
             "llvm-ir",
@@ -460,6 +600,8 @@ fn json_monomorphization_failure_remains_an_unsupported_failure() {
     let output = lace()
         .args([
             "compile",
+            "--environment-profile",
+            "minimal-host-test",
             path.to_str().unwrap(),
             "--emit",
             "llvm-ir",
@@ -500,6 +642,8 @@ fn json_generic_lir_lowering_failure_has_its_own_unsupported_domain() {
     let output = lace()
         .args([
             "compile",
+            "--environment-profile",
+            "minimal-host-test",
             path.to_str().unwrap(),
             "--emit",
             "lir",
@@ -549,6 +693,8 @@ fn json_missing_linker_failure_is_an_environment_failure() {
         .env("LACE_LINKER", &missing_linker)
         .args([
             "compile",
+            "--environment-profile",
+            "hosted-native-test",
             input_path.to_str().unwrap(),
             "--emit",
             "executable",
@@ -627,6 +773,8 @@ fn missing_native_input_has_portable_json_and_human_link_evidence() {
         .current_dir(sandbox.path())
         .args([
             "compile",
+            "--environment-profile",
+            "hosted-native-test",
             "main.lace",
             "--emit",
             "executable",
@@ -684,6 +832,8 @@ fn missing_native_input_has_portable_json_and_human_link_evidence() {
         .current_dir(sandbox.path())
         .args([
             "compile",
+            "--environment-profile",
+            "hosted-native-test",
             "main.lace",
             "--emit",
             "executable",
@@ -732,6 +882,8 @@ fn nonzero_linker_retains_exact_status_and_non_utf8_streams() {
         .env("LACE_LINKER", &driver_path)
         .args([
             "compile",
+            "--environment-profile",
+            "hosted-native-test",
             "main.lace",
             "--emit",
             "executable",
@@ -786,6 +938,8 @@ fn nonzero_linker_retains_captured_empty_streams() {
         .env("LACE_LINKER", &driver_path)
         .args([
             "compile",
+            "--environment-profile",
+            "hosted-native-test",
             "main.lace",
             "--emit",
             "executable",
@@ -810,6 +964,8 @@ fn nonzero_linker_retains_captured_empty_streams() {
         .env("LACE_LINKER", &driver_path)
         .args([
             "compile",
+            "--environment-profile",
+            "hosted-native-test",
             "main.lace",
             "--emit",
             "executable",
@@ -843,7 +999,14 @@ fn compile_hir_loads_plain_lace_source() {
     fs::write(&path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
 
     lace()
-        .args(["compile", path.to_str().unwrap(), "--emit", "hir"])
+        .args([
+            "compile",
+            "--environment-profile",
+            "minimal-host-test",
+            path.to_str().unwrap(),
+            "--emit",
+            "hir",
+        ])
         .assert()
         .success()
         .stdout("module\n  function main -> Int32\n    block\n      return\n        integer 0 : Int32\n")
@@ -858,7 +1021,14 @@ fn compile_hir_exposes_a_parametrically_checked_generic_body() {
     fs::write(&path, "func identity<T>(value: T) -> T { return value }\n").unwrap();
 
     lace()
-        .args(["compile", path.to_str().unwrap(), "--emit", "hir"])
+        .args([
+            "compile",
+            "--environment-profile",
+            "minimal-host-test",
+            path.to_str().unwrap(),
+            "--emit",
+            "hir",
+        ])
         .assert()
         .success()
         .stdout(concat!(
@@ -887,7 +1057,14 @@ fn compile_hir_renders_definitionally_equal_generic_arguments_canonically() {
     .unwrap();
 
     lace()
-        .args(["compile", path.to_str().unwrap(), "--emit", "hir"])
+        .args([
+            "compile",
+            "--environment-profile",
+            "minimal-host-test",
+            path.to_str().unwrap(),
+            "--emit",
+            "hir",
+        ])
         .assert()
         .success()
         .stdout(concat!(
@@ -917,7 +1094,12 @@ fn compile_hir_renders_definitionally_equal_generic_arguments_canonically() {
 #[test]
 fn compile_requires_emit_option() {
     lace()
-        .args(["compile", "input.lace"])
+        .args([
+            "compile",
+            "--environment-profile",
+            "minimal-host-test",
+            "input.lace",
+        ])
         .assert()
         .failure()
         .stderr(
@@ -928,7 +1110,14 @@ fn compile_requires_emit_option() {
 #[test]
 fn compile_requires_emit_option_with_output_path() {
     lace()
-        .args(["compile", "input.lace", "-o", "output.hir"])
+        .args([
+            "compile",
+            "--environment-profile",
+            "minimal-host-test",
+            "input.lace",
+            "-o",
+            "output.hir",
+        ])
         .assert()
         .failure()
         .stderr(
@@ -945,6 +1134,8 @@ fn compile_hir_writes_output_path() {
     lace()
         .args([
             "compile",
+            "--environment-profile",
+            "minimal-host-test",
             input_path.to_str().unwrap(),
             "--emit",
             "hir",
@@ -971,7 +1162,14 @@ fn compile_lir_loads_plain_lace_source() {
     fs::write(&path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
 
     lace()
-        .args(["compile", path.to_str().unwrap(), "--emit", "lir"])
+        .args([
+            "compile",
+            "--environment-profile",
+            "minimal-host-test",
+            path.to_str().unwrap(),
+            "--emit",
+            "lir",
+        ])
         .assert()
         .success()
         .stdout("module\n  function main -> Int32\n    block block<0>() [entry] [display: entry]\n      %0 = integer 0 : Int32\n      return %0\n")
@@ -986,7 +1184,14 @@ fn compile_lir_exposes_a_generic_template() {
     fs::write(&path, "func identity<T>(value: T) -> T { return value }\n").unwrap();
 
     lace()
-        .args(["compile", path.to_str().unwrap(), "--emit", "lir"])
+        .args([
+            "compile",
+            "--environment-profile",
+            "minimal-host-test",
+            path.to_str().unwrap(),
+            "--emit",
+            "lir",
+        ])
         .assert()
         .success()
         .stdout(concat!(
@@ -1010,6 +1215,8 @@ fn compile_lir_writes_output_path() {
     lace()
         .args([
             "compile",
+            "--environment-profile",
+            "minimal-host-test",
             input_path.to_str().unwrap(),
             "--emit",
             "lir",
@@ -1041,7 +1248,14 @@ fn compile_llvm_ir_monomorphizes_a_reachable_generic_call() {
     .unwrap();
 
     lace()
-        .args(["compile", path.to_str().unwrap(), "--emit", "llvm-ir"])
+        .args([
+            "compile",
+            "--environment-profile",
+            "minimal-host-test",
+            path.to_str().unwrap(),
+            "--emit",
+            "llvm-ir",
+        ])
         .assert()
         .success()
         .stdout(
@@ -1063,6 +1277,8 @@ fn compile_llvm_ir_writes_output_path() {
     lace()
         .args([
             "compile",
+            "--environment-profile",
+            "minimal-host-test",
             input_path.to_str().unwrap(),
             "--emit",
             "llvm-ir",
@@ -1092,6 +1308,8 @@ fn compile_object_writes_output_path() {
     lace()
         .args([
             "compile",
+            "--environment-profile",
+            "minimal-host-test",
             input_path.to_str().unwrap(),
             "--emit",
             "object",
@@ -1112,7 +1330,14 @@ fn compile_object_writes_output_path() {
 #[test]
 fn compile_object_requires_output_path() {
     lace()
-        .args(["compile", "input.lace", "--emit", "object"])
+        .args([
+            "compile",
+            "--environment-profile",
+            "minimal-host-test",
+            "input.lace",
+            "--emit",
+            "object",
+        ])
         .assert()
         .failure()
         .stderr(predicate::str::contains(
@@ -1123,7 +1348,14 @@ fn compile_object_requires_output_path() {
 #[test]
 fn compile_executable_requires_output_path() {
     lace()
-        .args(["compile", "input.lace", "--emit", "executable"])
+        .args([
+            "compile",
+            "--environment-profile",
+            "hosted-native-test",
+            "input.lace",
+            "--emit",
+            "executable",
+        ])
         .assert()
         .failure()
         .stderr(predicate::str::contains(
@@ -1139,6 +1371,8 @@ fn compile_executable_writes_runnable_binary() {
     lace()
         .args([
             "compile",
+            "--environment-profile",
+            "hosted-native-test",
             input_path.to_str().unwrap(),
             "--emit",
             "executable",
@@ -1196,6 +1430,8 @@ done
         .env("LACE_LINKER", &driver_path)
         .args([
             "compile",
+            "--environment-profile",
+            "hosted-native-test",
             "main.lace",
             "--emit",
             "executable",
@@ -1256,7 +1492,14 @@ fn compile_hir_loads_literate_markdown_source() {
     .unwrap();
 
     lace()
-        .args(["compile", path.to_str().unwrap(), "--emit", "hir"])
+        .args([
+            "compile",
+            "--environment-profile",
+            "minimal-host-test",
+            path.to_str().unwrap(),
+            "--emit",
+            "hir",
+        ])
         .assert()
         .success()
         .stdout("module\n  function main -> Int32\n    block\n      return\n        integer 0 : Int32\n")
@@ -1271,7 +1514,14 @@ fn compile_hir_reports_unresolved_scraps() {
     fs::write(&path, "<<missing>>\n").unwrap();
 
     lace()
-        .args(["compile", path.to_str().unwrap(), "--emit", "hir"])
+        .args([
+            "compile",
+            "--environment-profile",
+            "minimal-host-test",
+            path.to_str().unwrap(),
+            "--emit",
+            "hir",
+        ])
         .assert()
         .failure()
         .stderr(

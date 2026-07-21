@@ -1,4 +1,4 @@
-// RUN: %{lace} compile %s --emit hir | %{filecheck} %s
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit hir | %{filecheck} %s
 
 struct Inner
 {
@@ -33,3 +33,4 @@ func readTemporary() -> Int32
 // CHECK: project Inner.value : Int32
 // CHECK: project Outer.inner : Inner
 // CHECK: call make : Outer
+// PROFILE: minimal-host-test

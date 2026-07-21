@@ -1,4 +1,4 @@
-// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
 
 alias First = Second
 alias Second = First
@@ -8,3 +8,4 @@ alias Second = First
 // CHECK: this alias is another member of the cycle
 // CHECK: alias cycle: First -> Second -> First
 // CHECK-NOT: recursive alias definition
+// PROFILE: minimal-host-test

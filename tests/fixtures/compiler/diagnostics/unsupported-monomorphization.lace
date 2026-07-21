@@ -1,4 +1,4 @@
-// RUN: not %{lace} compile %s --emit llvm-ir 2>&1 | %{filecheck} %s
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit llvm-ir 2>&1 | %{filecheck} %s
 
 func keep(value: Int) -> Int
 {
@@ -7,3 +7,4 @@ func keep(value: Int) -> Int
 
 // CHECK: error: monomorphic LIR currently supports only Bool, Int32, Unit, and closed nominal struct values
 // CHECK-NEXT: unsupported-monomorphization.lace:3:1: this runtime type is outside the sealed logical runtime subset
+// PROFILE: minimal-host-test

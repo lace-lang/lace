@@ -1,4 +1,4 @@
-// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
 
 func invalid() -> Int32
 {
@@ -7,3 +7,4 @@ func invalid() -> Int32
 
 // CHECK: error: expected `Int32`, found `Bool`
 // CHECK-NEXT: {{.*}}bool-int32-mismatch.lace:5:12: expression has the wrong type
+// PROFILE: minimal-host-test

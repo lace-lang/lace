@@ -1,4 +1,4 @@
-// RUN: %{lace} compile %s --emit hir | %{filecheck} %s
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit hir | %{filecheck} %s
 
 # A Literate Forward Call
 
@@ -26,3 +26,4 @@ func helper() -> Int32
 // CHECK: call helper : Int32
 // CHECK: function helper -> Int32
 // CHECK: integer 42 : Int32
+// PROFILE: minimal-host-test

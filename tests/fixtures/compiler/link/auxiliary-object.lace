@@ -5,7 +5,7 @@
 // RUN: %{c-compiler} -c %{c-source} -o %{aux-object}
 // STDOUT: ""
 // STDERR: ""
-// RUN: %{lace} compile %s --emit executable -o %{artifact} --native-input %{aux-object-input}
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input}
 // STDOUT: ""
 // STDERR: ""
 // RUN: exit 37 -- %{artifact}

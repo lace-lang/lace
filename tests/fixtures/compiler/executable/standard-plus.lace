@@ -1,5 +1,5 @@
 // PROFILE: hosted-native-test
-// RUN: %{lace} compile %s --emit executable -o %{artifact}
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
 // RUN: exit 3 -- %{artifact}
 
 // The standard `Int32` operator is an ordinary embedded-prelude function. This

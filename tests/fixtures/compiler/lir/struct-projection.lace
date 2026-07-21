@@ -1,4 +1,4 @@
-// RUN: %{lace} compile %s --emit lir | %{filecheck} %s
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit lir | %{filecheck} %s
 
 struct Inner
 {
@@ -20,3 +20,4 @@ func read(input: Outer) -> Int32
 // CHECK-NEXT: %1 = project Outer.inner from %0 : Inner
 // CHECK-NEXT: %2 = project Inner.value from %1 : Int32
 // CHECK-NEXT: return %2
+// PROFILE: minimal-host-test

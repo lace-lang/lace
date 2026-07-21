@@ -11,6 +11,16 @@ fn no_fixture_resources() -> FixtureResources {
     FixtureResources::without_native_resources()
 }
 
+/// Parses a fixture scenario that requires no hosted compiler facilities.
+///
+fn parse_minimal_fixture(source: &str) -> FixtureContract {
+    FixtureContract::parse(&format!(
+        "{source}\n// PROFILE: {}",
+        lace_driver::EnvironmentProfile::MinimalHostTest.name()
+    ))
+    .expect("minimal fixture contract should parse")
+}
+
 #[test]
 fn executes_file_backed_input_and_exact_output_through_every_layer() {
     let source = r#"
@@ -19,7 +29,7 @@ fn executes_file_backed_input_and_exact_output_through_every_layer() {
 // STDOUT: "fixture input\n"
 // STDERR: ""
 "#;
-    let contract = FixtureContract::parse(source).expect("stream contract should parse");
+    let contract = parse_minimal_fixture(source);
     let fixture_path = Path::new("exact-streams.lace");
     let sandbox = FixtureSandbox::create(fixture_path).expect("stream sandbox");
     let result = execute_contract(
@@ -43,7 +53,7 @@ fn filecheck_failure_retains_run_origin_command_and_stderr_evidence() {
 // RUN: printf actual | %{filecheck} %s
 // CHECK: expected
 "#;
-    let contract = FixtureContract::parse(source).expect("FileCheck contract should parse");
+    let contract = parse_minimal_fixture(source);
     let fixture_path = Path::new("filecheck-context.lace");
     let sandbox = FixtureSandbox::create(fixture_path).expect("FileCheck sandbox");
     let error = execute_contract(
@@ -88,7 +98,7 @@ fn exact_output_failure_retains_run_origin_command_and_both_values() {
 // STDOUT: "expected"
 // STDERR: ""
 "#;
-    let contract = FixtureContract::parse(source).expect("exact output contract should parse");
+    let contract = parse_minimal_fixture(source);
     let fixture_path = Path::new("exact-output-context.lace");
     let sandbox = FixtureSandbox::create(fixture_path).expect("exact output sandbox");
     let error = execute_contract(
@@ -114,7 +124,7 @@ fn exact_output_failure_retains_run_origin_command_and_both_values() {
 #[test]
 fn process_failure_retains_run_origin_and_materialized_command() {
     let source = "// RUN: /path/that/cannot/exist/lace-fixture-producer\n";
-    let contract = FixtureContract::parse(source).expect("process contract should parse");
+    let contract = parse_minimal_fixture(source);
     let fixture_path = Path::new("process-failure-context.lace");
     let sandbox = FixtureSandbox::create(fixture_path).expect("process failure sandbox");
     let error = execute_contract(
@@ -138,11 +148,12 @@ fn process_failure_retains_run_origin_and_materialized_command() {
 #[test]
 fn materialization_interprets_typed_substitutions_without_reparsing_strings() {
     let source = "// RUN: tool %s %{tmp} %{artifact} literal\n";
-    let contract = FixtureContract::parse(source).expect("substitution contract should parse");
+    let contract = parse_minimal_fixture(source);
     let fixture_path = Path::new("typed-substitutions.lace");
     let sandbox = FixtureSandbox::create(fixture_path).expect("substitution sandbox");
     let command = materialize_command(
         &contract.runs()[0],
+        contract.profile(),
         &no_fixture_resources(),
         fixture_path,
         &sandbox,
@@ -166,6 +177,38 @@ fn materialization_interprets_typed_substitutions_without_reparsing_strings() {
 }
 
 #[test]
+fn materialization_passes_the_fixture_profile_to_the_public_cli_option() {
+    let source = r#"// PROFILE: minimal-host-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit hir
+"#;
+    let contract = FixtureContract::parse(source).expect("profile contract should parse");
+    let fixture_path = Path::new("profile-substitution.lace");
+    let sandbox = FixtureSandbox::create(fixture_path).expect("profile substitution sandbox");
+    let command = materialize_command(
+        &contract.runs()[0],
+        contract.profile(),
+        &no_fixture_resources(),
+        fixture_path,
+        &sandbox,
+    );
+
+    assert_eq!(
+        command.arguments,
+        [
+            OsString::from("compile"),
+            fixture_path.as_os_str().to_owned(),
+            OsString::from("--environment-profile"),
+            OsString::from("minimal-host-test"),
+            OsString::from("--emit"),
+            OsString::from("hir"),
+        ]
+    );
+    sandbox
+        .finish(Ok(()))
+        .expect("profile substitution cleanup");
+}
+
+#[test]
 fn native_materialization_preserves_programs_paths_and_input_order() {
     let repository = tempfile::tempdir().expect("native repository sandbox");
     let fixture_path = repository.path().join("native-inputs.lace");
@@ -181,7 +224,13 @@ fn native_materialization_preserves_programs_paths_and_input_order() {
     let resources = FixtureResources::with_c_sidecar("selected-c-compiler", c_source.clone());
     let sandbox = FixtureSandbox::create(&fixture_path).expect("native substitution sandbox");
 
-    let command = materialize_command(&contract.runs()[0], &resources, &fixture_path, &sandbox);
+    let command = materialize_command(
+        &contract.runs()[0],
+        contract.profile(),
+        &resources,
+        &fixture_path,
+        &sandbox,
+    );
 
     let mut auxiliary_input = OsString::from("object-file=");
     auxiliary_input.push(sandbox.auxiliary_object_path());
@@ -208,6 +257,7 @@ fn sidecar_validation_precedes_command_execution() {
     let source = r#"// REQUIRES: target=host
 // REQUIRES: tool=c-compiler
 // RUN: %{c-compiler} -c %{c-source}
+// PROFILE: minimal-host-test
 "#;
     fs::write(&fixture_path, source).expect("write fixture without C sidecar");
 
@@ -228,6 +278,7 @@ fn unavailable_selected_c_compiler_is_a_contextual_harness_failure() {
     let source = r#"// REQUIRES: target=host
 // REQUIRES: tool=c-compiler
 // RUN: %{c-compiler} -c %{c-source} -o %{aux-object}
+// PROFILE: minimal-host-test
 "#;
     let contract = FixtureContract::parse(source).expect("missing-tool contract should parse");
     let missing_program = repository.path().join("unavailable-c-compiler");
@@ -259,7 +310,7 @@ fn linker_selection_mutates_only_lace_executable_link_requests() {
 // LINKER: host-c-compiler
 // RUN: %{c-compiler} --version
 // RUN: %{lace} --version
-// RUN: %{lace} compile %s --emit executable
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable
 "#;
     let contract = FixtureContract::parse(source).expect("linker contract should parse");
     let resources = FixtureResources::with_host_c_compiler("selected-c-compiler");

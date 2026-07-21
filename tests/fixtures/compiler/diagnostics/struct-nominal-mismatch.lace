@@ -1,4 +1,4 @@
-// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
 
 struct First
 {
@@ -17,3 +17,4 @@ func invalid(value: Second) -> First
 
 // CHECK: error: expected `First`, found `Second`
 // CHECK: expression has the wrong type
+// PROFILE: minimal-host-test

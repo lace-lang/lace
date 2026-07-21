@@ -10,16 +10,21 @@
 //! The published [`FixtureContract`] contains only validated states. A private
 //! builder accepts the order-dependent stream directives and converts them into
 //! explicit command-I/O variants once the whole source has been seen. The
-//! parent harness consumes those contracts and maps them to operating-system
+//! fixture-wide `PROFILE` becomes the driver's typed identity, and validation
+//! requires every Lace compile RUN to consume it through the public CLI's
+//! separated option and `%{profile}` value. No RUN may introduce a second
+//! profile authority through literal command text.
+//!
+//! The parent harness consumes those contracts and maps them to operating-system
 //! process requests; this module does not launch processes or inspect observed
 //! output.
 
-const HOSTED_NATIVE_PROFILE: &str = "hosted-native-test";
+use lace_driver::EnvironmentProfile;
 
 /// The validated, ordered contract declared by a fixture source file.
 #[derive(Debug)]
 pub(super) struct FixtureContract {
-    profile: Option<FixtureProfile>,
+    profile: EnvironmentProfile,
     requirements: Vec<FixtureRequirement>,
     linker_selection: Option<FixtureLinker>,
     runs: Vec<RunContract>,
@@ -43,7 +48,7 @@ impl FixtureContract {
                         "line {line_number}: fixture declares more than one PROFILE"
                     ));
                 }
-                profile = Some(FixtureProfile::parse(line_number, value.trim())?);
+                profile = Some(parse_fixture_profile(line_number, value.trim())?);
             } else if let Some(value) = comment.strip_prefix("// REQUIRES:") {
                 let requirement = FixtureRequirement::parse(line_number, value.trim())?;
                 if requirements.contains(&requirement) {
@@ -89,6 +94,14 @@ impl FixtureContract {
         if pending_runs.is_empty() {
             return Err("fixture has no RUN directives".to_string());
         }
+        let profile = profile.ok_or_else(|| {
+            format!(
+                "fixture does not declare a PROFILE; expected `// PROFILE: {}` or \
+                 `// PROFILE: {}`",
+                EnvironmentProfile::MinimalHostTest.name(),
+                EnvironmentProfile::HostedNativeTest.name()
+            )
+        })?;
 
         let runs = pending_runs
             .into_iter()
@@ -100,9 +113,19 @@ impl FixtureContract {
             linker_selection,
             runs,
         };
-        contract.validate_profile()?;
+        contract.validate_environment_profile_contract()?;
         contract.validate_requirements()?;
         Ok(contract)
+    }
+
+    /// Returns the compiler environment profile selected by this fixture.
+    ///
+    /// Every Lace compile command consumes this one identity through the typed
+    /// `%{profile}` substitution, so an individual RUN cannot silently select
+    /// a different environment.
+    ///
+    pub(super) fn profile(&self) -> EnvironmentProfile {
+        self.profile
     }
 
     /// Returns hard capabilities this fixture requires from its execution host.
@@ -129,16 +152,23 @@ impl FixtureContract {
         &self.runs
     }
 
-    fn validate_profile(&self) -> Result<(), String> {
+    /// Checks profile propagation and native-executable capability as one contract.
+    ///
+    fn validate_environment_profile_contract(&self) -> Result<(), String> {
+        for run in &self.runs {
+            run.validate_environment_profile_selection()?;
+        }
+
         let needs_hosted_native = self
             .runs
             .iter()
             .any(RunContract::requires_hosted_native_profile);
 
-        if needs_hosted_native && self.profile != Some(FixtureProfile::HostedNativeTest) {
+        if needs_hosted_native && self.profile != EnvironmentProfile::HostedNativeTest {
             return Err(format!(
                 "fixture emits or invokes a native artifact but does not declare \
-                 `// PROFILE: {HOSTED_NATIVE_PROFILE}`"
+                 `// PROFILE: {}`",
+                EnvironmentProfile::HostedNativeTest.name()
             ));
         }
 
@@ -334,13 +364,7 @@ impl RunContract {
     /// This is a contract predicate, not an observed pipeline result: later
     /// compiler validation can still reject the invocation before linking.
     pub(super) fn requests_lace_executable_link(&self) -> bool {
-        self.command.program == CommandWord::Substitution(Substitution::LaceExecutable)
-            && self
-                .command
-                .arguments
-                .first()
-                .and_then(CommandWord::literal)
-                == Some("compile")
+        self.is_lace_compile()
             && (self
                 .command
                 .arguments
@@ -359,6 +383,121 @@ impl RunContract {
     fn requires_hosted_native_profile(&self) -> bool {
         self.command.program == CommandWord::Substitution(Substitution::Artifact)
             || self.requests_lace_executable_link()
+    }
+
+    /// Checks that a Lace compile command consumes the fixture-wide profile.
+    ///
+    /// The fixture language accepts only the public CLI's separated option and
+    /// typed value. Literal and equals-style spellings would create a second
+    /// profile authority inside one scenario, so validation rejects them even
+    /// when their text happens to match the `PROFILE` directive. The pair must
+    /// also precede the CLI's `--` end-of-options marker; after that boundary,
+    /// option-like words are positional source inputs rather than selections.
+    ///
+    fn validate_environment_profile_selection(&self) -> Result<(), String> {
+        let profile_substitution_positions = self
+            .command
+            .arguments
+            .iter()
+            .enumerate()
+            .filter_map(|(index, word)| {
+                (word.substitution() == Some(Substitution::EnvironmentProfile)).then_some(index)
+            })
+            .collect::<Vec<_>>();
+
+        if !self.is_lace_compile() {
+            let profile_is_program =
+                self.command.program.substitution() == Some(Substitution::EnvironmentProfile);
+            if !profile_is_program && profile_substitution_positions.is_empty() {
+                return Ok(());
+            }
+            return Err(format!(
+                "RUN at source line {}: substitution `%{{profile}}` is reserved for a Lace \
+                 compile profile value",
+                self.origin.source_line()
+            ));
+        }
+
+        let end_of_options_position = self
+            .command
+            .arguments
+            .iter()
+            .position(|word| word.literal() == Some("--"));
+        if let Some(position) = end_of_options_position {
+            let selection_follows_end_of_options = self
+                .command
+                .arguments
+                .iter()
+                .skip(position + 1)
+                .any(CommandWord::is_environment_profile_option);
+            if selection_follows_end_of_options {
+                return Err(format!(
+                    "RUN at source line {} must place `--environment-profile %{{profile}}` \
+                     before the `--` end-of-options marker",
+                    self.origin.source_line()
+                ));
+            }
+        }
+
+        let selection_positions = self
+            .command
+            .arguments
+            .iter()
+            .take(end_of_options_position.unwrap_or(self.command.arguments.len()))
+            .enumerate()
+            .filter_map(|(index, word)| word.is_environment_profile_option().then_some(index))
+            .collect::<Vec<_>>();
+
+        let [selection_position] = selection_positions.as_slice() else {
+            if selection_positions.len() > 1 {
+                return Err(format!(
+                    "RUN at source line {} declares `--environment-profile` more than once",
+                    self.origin.source_line()
+                ));
+            }
+            return Err(format!(
+                "RUN at source line {} must select its fixture PROFILE with \
+                 `--environment-profile %{{profile}}`",
+                self.origin.source_line()
+            ));
+        };
+
+        let selection_word = &self.command.arguments[*selection_position];
+        let value_position = selection_position + 1;
+        let selection_uses_typed_value = selection_word.literal() == Some("--environment-profile")
+            && self
+                .command
+                .arguments
+                .get(value_position)
+                .and_then(CommandWord::substitution)
+                == Some(Substitution::EnvironmentProfile);
+        if !selection_uses_typed_value {
+            return Err(format!(
+                "RUN at source line {} must use `%{{profile}}` as the value of \
+                 `--environment-profile`",
+                self.origin.source_line()
+            ));
+        }
+
+        if profile_substitution_positions.as_slice() != [value_position] {
+            return Err(format!(
+                "RUN at source line {}: substitution `%{{profile}}` is reserved for a Lace \
+                 compile profile value",
+                self.origin.source_line()
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn is_lace_compile(&self) -> bool {
+        self.command.program == CommandWord::Substitution(Substitution::LaceExecutable)
+            && self
+                .command
+                .arguments
+                .first()
+                .and_then(CommandWord::literal)
+                == Some("compile")
     }
 }
 
@@ -421,12 +560,21 @@ impl CommandWord {
             Self::Literal(_) => None,
         }
     }
+
+    /// Returns whether this word has a CLI environment-profile option spelling.
+    fn is_environment_profile_option(&self) -> bool {
+        self.literal().is_some_and(|literal| {
+            literal == "--environment-profile" || literal.starts_with("--environment-profile=")
+        })
+    }
 }
 
 /// Typed substitutions accepted by the fixture contract language.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Substitution {
     LaceExecutable,
+    /// The fixture-wide compiler environment profile name.
+    EnvironmentProfile,
     FixtureSource,
     TemporaryDirectory,
     Artifact,
@@ -446,6 +594,7 @@ impl Substitution {
     const fn spelling(self) -> &'static str {
         match self {
             Self::LaceExecutable => "%{lace}",
+            Self::EnvironmentProfile => "%{profile}",
             Self::FixtureSource => "%s",
             Self::TemporaryDirectory => "%{tmp}",
             Self::Artifact => "%{artifact}",
@@ -622,22 +771,21 @@ pub(super) enum ExpectedOutcome {
     RuntimeTrap,
 }
 
-/// Profiles make host dependencies explicit without silently skipping tests.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FixtureProfile {
-    HostedNativeTest,
-}
-
-impl FixtureProfile {
-    fn parse(line_number: usize, value: &str) -> Result<Self, String> {
-        match value {
-            HOSTED_NATIVE_PROFILE => Ok(Self::HostedNativeTest),
-            "" => Err(format!("line {line_number}: PROFILE has no value")),
-            _ => Err(format!(
-                "line {line_number}: unsupported fixture profile `{value}`"
-            )),
-        }
+/// Parses one fixture profile from the driver's stable environment vocabulary.
+///
+fn parse_fixture_profile(line_number: usize, value: &str) -> Result<EnvironmentProfile, String> {
+    if value == EnvironmentProfile::MinimalHostTest.name() {
+        return Ok(EnvironmentProfile::MinimalHostTest);
     }
+    if value == EnvironmentProfile::HostedNativeTest.name() {
+        return Ok(EnvironmentProfile::HostedNativeTest);
+    }
+    if value.is_empty() {
+        return Err(format!("line {line_number}: PROFILE has no value"));
+    }
+    Err(format!(
+        "line {line_number}: unsupported fixture profile `{value}`"
+    ))
 }
 
 /// Accumulates order-dependent directives before publishing a valid run.
@@ -987,6 +1135,7 @@ fn parse_command(source_line: usize, words: Vec<String>) -> Result<CommandTempla
 fn parse_command_word(source_line: usize, word: String) -> Result<CommandWord, String> {
     let substitution = match word.as_str() {
         "%{lace}" => Some(Substitution::LaceExecutable),
+        "%{profile}" => Some(Substitution::EnvironmentProfile),
         "%s" => Some(Substitution::FixtureSource),
         "%{tmp}" => Some(Substitution::TemporaryDirectory),
         "%{artifact}" => Some(Substitution::Artifact),

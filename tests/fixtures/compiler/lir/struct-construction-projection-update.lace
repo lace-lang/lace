@@ -1,4 +1,4 @@
-// RUN: %{lace} compile %s --emit lir | %{filecheck} %s
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit lir | %{filecheck} %s
 
 struct Counter
 {
@@ -18,3 +18,4 @@ func replace(input: Int32, replacement: Int32) -> Int32
 // CHECK-NEXT: %3 = update Counter.value in %2 with %1 : Counter
 // CHECK-NEXT: %4 = project Counter.value from %3 : Int32
 // CHECK-NEXT: return %4
+// PROFILE: minimal-host-test

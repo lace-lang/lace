@@ -1,4 +1,4 @@
-// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
 
 struct Left
 {
@@ -13,3 +13,4 @@ struct Right
 // CHECK: error: recursive by-value struct containment
 // CHECK: this field completes a by-value containment cycle
 // CHECK: containment cycle: Left -> Right -> Left
+// PROFILE: minimal-host-test

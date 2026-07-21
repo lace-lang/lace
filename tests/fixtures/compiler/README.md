@@ -6,6 +6,11 @@ FileCheck constraints that describe the observable result. The harness runs
 fixtures from `tests/fixtures/compiler` in sorted path order and reports every
 fixture that fails.
 
+Every fixture declares exactly one environment profile. Every Lace compiler RUN
+passes that fixture-wide identity through `%{lace} compile`'s public
+`--environment-profile %{profile}` option; an individual command cannot choose
+a literal or different profile.
+
 ## Run Directives
 
 A `RUN:` directive has one of five status contracts:
@@ -56,6 +61,9 @@ complete arguments rather than fragments such as `--output=%{artifact}`.
 The harness always recognizes these complete-argument substitutions:
 
 - `%{lace}` is the just-built `lace` executable.
+- `%{profile}` is the stable compiler environment-profile name declared by this
+  fixture. It is valid only as the complete value of `--environment-profile`
+  in a `%{lace} compile` RUN.
 - `%s` is the fixture source path.
 - `%{tmp}` is a unique temporary directory shared by all commands in this one
   fixture.
@@ -98,7 +106,8 @@ FileCheck sees stdout by default. A terminal `2>&1` immediately before the
 optional FileCheck suffix merges stderr into the checked stream:
 
 ```text
-// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+// PROFILE: minimal-host-test
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
 ```
 
 `CHECK:`, `CHECK-LABEL:`, `CHECK-NEXT:`, and `CHECK-NOT:` directives in the
@@ -107,7 +116,8 @@ fixture constrain that selected stream.
 Compiler failures with structured JSON use a second bounded suffix:
 
 ```text
-// RUN: compiler-failure -- %{lace} compile %s --emit executable --diagnostic-format json | %{filecheck-json-stderr} %s
+// PROFILE: hosted-native-test
+// RUN: compiler-failure -- %{lace} compile %s --environment-profile %{profile} --emit executable --diagnostic-format json | %{filecheck-json-stderr} %s
 ```
 
 This checker preserves separated capture, requires stdout to be empty, and
@@ -123,6 +133,7 @@ A `RUN` may instead declare exact UTF-8 input and separated output with
 adjacent JSON string literals:
 
 ```text
+// PROFILE: hosted-native-test
 // RUN: exit 0 -- %{artifact}
 // STDIN: "one line\nsecond line\n"
 // STDOUT: "ONE LINE\nSECOND LINE\n"
@@ -172,36 +183,56 @@ resulting object through the public ordered native-input CLI:
 
 ```text
 // RUN: %{c-compiler} -c %{c-source} -o %{aux-object}
-// RUN: %{lace} compile %s --emit executable -o %{artifact} --native-input %{aux-object-input}
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input}
 ```
 
-`LINKER: host-c-compiler` gives Lace the same selected program through its
-documented linker environment contract. `LINKER: unavailable` instead supplies
-a known-absent sandbox path, allowing a fixture to prove portable spawn-failure
+`LINKER: host-c-compiler` supplies the same selected program to the hosted
+environment resolver, which reads that bounded override once before building
+the low-level link request. `LINKER: unavailable` instead supplies a known-
+absent sandbox path, allowing a fixture to prove portable spawn-failure
 evidence without relying on a host-specific executable name. The directive is
 bounded to Lace executable-link commands; the fixture language does not expose
 arbitrary child environment assignment.
 
-## Native Artifact Profile
+## Environment Profiles
 
-A fixture that emits or executes a host-native artifact must state the current
-environment profile once:
+A fixture states one environment profile even when it only checks a language
+representation or source diagnostic. Language-only HIR, LIR, LLVM IR, and
+object proofs use:
+
+```text
+// PROFILE: minimal-host-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit hir | %{filecheck} %s
+```
+
+`minimal-host-test` selects the compiler-owned kernel and prelude for the host
+target but no executable-link provider. It does not mean that Lace has a
+freestanding executable environment.
+
+A fixture that emits or executes a host-native executable instead declares:
 
 ```text
 // PROFILE: hosted-native-test
 ```
 
-This records the host target, linker-driver defaults, startup/runtime support,
-and system-library assumptions exercised by the proof. It is not a Lace source
-semantic requirement and does not make libc or C APIs implicitly available to
-Lace programs.
+This selects the audited compiler-driver executable provider and its host
+startup and system-library defaults. Both profiles currently contribute no
+optional modules, automatic imports, runtime contracts, runtime providers, or
+typed native inputs. In particular, `hosted-native-test` does not make libc or
+C APIs available to Lace source.
+
+Profiles do not replace fixture capabilities. `REQUIRES: target=host` still
+states that auxiliary native artifacts share the compiler target, and
+`REQUIRES: tool=c-compiler` still requires a host tool. `LINKER` selects a
+controlled provider executable for a hosted link proof; none of those
+directives selects or changes `PROFILE`.
 
 For example, an executable proof compiles into its isolated artifact and then
 asserts the program's exact result:
 
 ```text
 // PROFILE: hosted-native-test
-// RUN: %{lace} compile %s --emit executable -o %{artifact}
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
 // RUN: exit 7 -- %{artifact}
 ```
 
@@ -210,7 +241,7 @@ and compilation step, followed by the artifact-only trap expectation:
 
 ```text
 // PROFILE: hosted-native-test
-// RUN: %{lace} compile %s --emit executable -o %{artifact}
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
 // RUN: trap -- %{artifact}
 ```
 
@@ -220,15 +251,18 @@ Add each Procedural Language Core proof as soon as its prerequisite slice
 lands. Keep the source and its public command-line contract in one fixture:
 
 1. Put phase-output proofs under the corresponding `hir` or `lir` directory
-   and check only the semantic facts the test needs.
+   and check only the semantic facts the test needs. Declare
+   `PROFILE: minimal-host-test` and pass it with the typed CLI substitution.
 2. Put rejected-source or unsupported-capability proofs under `diagnostics`,
-   use `not`, and check the focused diagnostic so an unrelated status `1`
-   cannot satisfy the test silently.
+   declare the narrowest profile the failing phase requires, use `not`, and
+   check the focused diagnostic so an unrelated status `1` cannot satisfy the
+   test silently.
 3. Put runnable programs under `executable`, declare
-   `PROFILE: hosted-native-test`, compile to `%{artifact}`, and invoke it with
-   `exit N --` even when `N` is zero. Use `trap -- %{artifact}` only when the
-   language contract intentionally requires abnormal runtime termination, such
-   as a checked arithmetic overflow.
+   `PROFILE: hosted-native-test`, pass `%{profile}` to the compile command,
+   compile to `%{artifact}`, and invoke it with `exit N --` even when `N` is
+   zero. Use `trap -- %{artifact}` only when the language contract intentionally
+   requires abnormal runtime termination, such as a checked arithmetic
+   overflow.
 4. Keep fixtures self-contained. Use exact stream directives for controlled
    application I/O. Native-link proofs use explicit hard requirements,
    repository sidecars, sandbox outputs, and typed whole-argument substitutions

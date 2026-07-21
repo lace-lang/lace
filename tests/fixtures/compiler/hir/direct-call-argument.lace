@@ -1,4 +1,4 @@
-// RUN: %{lace} compile %s --emit hir | %{filecheck} %s
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit hir | %{filecheck} %s
 
 func identity(value: Int32) -> Int32
 {
@@ -21,3 +21,4 @@ func main() -> Int32
 // CHECK-NEXT: coercion identity : Int32
 // CHECK-NEXT: call identity : Int32
 // CHECK-NEXT: integer 42 : Int32
+// PROFILE: minimal-host-test

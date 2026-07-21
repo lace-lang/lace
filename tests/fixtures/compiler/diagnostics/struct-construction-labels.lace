@@ -1,4 +1,4 @@
-// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
 
 struct Point
 {
@@ -47,3 +47,4 @@ func outOfOrderLabels() -> Point
 // CHECK: required stored field declared here
 // CHECK-NOT: unknown name `missing`
 // CHECK-NOT: unknown name `unknown`
+// PROFILE: minimal-host-test

@@ -1,4 +1,4 @@
-// RUN: %{lace} compile %s --emit lir | %{filecheck} %s
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit lir | %{filecheck} %s
 
 func merge<T>(condition: Bool, old: T, replacement: T) -> T
 {
@@ -17,3 +17,4 @@ func merge<T>(condition: Bool, old: T, replacement: T) -> T
 // CHECK-NEXT: branch block<2>(%2)
 // CHECK-NEXT: block block<2>(%3: T) [display: conditional.0.join]
 // CHECK-NEXT: return %3
+// PROFILE: minimal-host-test

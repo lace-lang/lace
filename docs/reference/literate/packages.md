@@ -57,10 +57,11 @@ profile](../environment.md#environment-profiles). The build request selects its
 target independently; environment resolution validates that target against the
 profile, then supplies available components, runtime providers, startup, and
 link policy. Both choices are independent of the artifact type below. The
-package syntax for selecting profiles and naming additional native inputs
-remains to be specified, but a build tool must not infer those dependencies
-merely from the presence of a foreign declaration or a calling convention the
-compiler understands.
+prototype's direct compiler command accepts an explicit
+`--environment-profile` option, while package syntax for selecting profiles and
+naming additional native inputs remains to be specified. A build tool must not
+infer those dependencies merely from the presence of a foreign declaration or
+a calling convention the compiler understands.
 
 ### Native Inputs
 

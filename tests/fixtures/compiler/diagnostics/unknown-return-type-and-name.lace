@@ -1,4 +1,4 @@
-// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
 
 func main() -> Mystery
 {
@@ -9,3 +9,4 @@ func main() -> Mystery
 // CHECK: this name does not resolve to a type in the current scope
 // CHECK: error: unknown name `answer`
 // CHECK: name is not bound in this scope
+// PROFILE: minimal-host-test
