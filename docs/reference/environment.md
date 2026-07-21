@@ -145,7 +145,7 @@ Both profiles leave their runtime-contract, runtime-provider, profile-prefix-nat
 | Axis | `minimal-host-test` | `hosted-native-test` |
 |---|---|---|
 | Known module catalog | `TestCore`, `C`, `POSIX` | `TestCore`, `C`, `POSIX` |
-| Available modules | `TestCore` | `TestCore`, `C`, `POSIX` |
+| Available modules | `TestCore` | `TestCore`, plus `C` and `POSIX` when the selected target publishes their ABI capabilities |
 | Automatic imports | `TestCore` | `TestCore` |
 | Initial activation without written imports | `TestCore` | `TestCore` |
 | Runtime contracts and providers | none | none |
@@ -169,14 +169,14 @@ It adds no runtime contract or provider, native input, foreign symbol, executabl
 The driver loads it because automatic-import policy places its role in the initial activation set, not merely because the compiler knows its catalog name or the profile makes it available.
 Primary source may consequently qualify `TestCore` declarations without writing an import, while the checked import graph still records the exact automatic edge.
 
-`C` is an ordinary foreign-module shell and `POSIX` is an ordinary platform-
-module shell. `hosted-native-test` makes both available for explicit import but
-imports neither automatically. A valid import activates the exact component;
-pure source activates neither, and importing one does not load the other unless
-an activated component explicitly imports it. The current comment-only shells
-declare no carrier type, ABI fact, foreign callable, platform operation,
-runtime requirement, native symbol, or link input. Populating those modules
-begins with the target-aware C ABI work in later implementation.
+`C` is an ordinary foreign-module shell and `POSIX` is an ordinary platform-module shell.
+`hosted-native-test` makes each available for explicit import only when the independently selected target publishes the corresponding audited ABI capability, and imports neither automatically.
+The current prototype publishes both capabilities for its x86-64 GNU/Linux
+default-LP64 host configuration and publishes neither on other host
+configurations, including the distinct x32 ABI.
+A valid import activates the exact component; pure source activates neither, and importing one does not load the other unless an activated component explicitly imports it.
+The current comment-only shells declare no carrier type, ABI fact, foreign callable, platform operation, runtime requirement, native symbol, or link input.
+Populating those modules begins with the target-aware C ABI work in later implementation.
 
 Environment provenance is selected from the physical compiler component
 catalog. Equal source bytes, a matching module spelling, or a virtual-looking

@@ -25,8 +25,9 @@
 //!
 //! # Construction and invariants
 //!
-//! [`SemanticProgramInput`] borrows parser-owned chunks and validates trusted
-//! integration structure before source checking. A checker then allocates one
+//! [`SemanticProgramInput`] carries the request's resolved target description,
+//! borrows parser-owned chunks, and validates trusted integration structure
+//! before source checking. A checker then allocates one
 //! dense, owner-qualified [`ModuleID`] per admitted logical module, creates its
 //! root declaration scope, and aggregates every chunk into module-owned HIR.
 //! Indexed imports resolve through catalog, availability, and activation before
@@ -55,6 +56,7 @@ use std::fmt;
 
 use lace_source::Span;
 use lace_syntax::{DeclarationSyntax, ImportDeclarationSyntax, ModuleSyntax};
+use lace_target::{resolve_target, Target, TargetDescription};
 
 use crate::{
     DeclarationIndex, HIRModule, ModuleID, ModuleProviderClosureID, ParsedScrapSyntaxInput,
@@ -216,10 +218,13 @@ impl<'syntax> EnvironmentModuleSyntaxInput<'syntax> {
 /// Activated environment modules carry source syntax. Known, available, and
 /// automatically imported roles are explicit profile axes with validated subset
 /// relationships: activated roles must be available, automatic roles must also
-/// be activated, and every available role must be known. [`Self::validate`]
-/// checks those integration invariants without inspecting Lace source.
+/// be activated, every available role must be known, and target-dependent
+/// available roles must have matching facts in `target_description`.
+/// [`Self::validate`] checks those integration invariants without inspecting
+/// Lace source.
 #[derive(Clone, Debug)]
 pub struct SemanticProgramInput<'syntax> {
+    target_description: TargetDescription,
     prelude: Option<PreludeSyntaxInput<'syntax>>,
     environment_modules: &'syntax [EnvironmentModuleSyntaxInput<'syntax>],
     known_environment_modules: &'syntax [KnownEnvironmentModule],
@@ -230,14 +235,43 @@ pub struct SemanticProgramInput<'syntax> {
 }
 
 impl<'syntax> SemanticProgramInput<'syntax> {
-    /// Creates a semantic input with no requested environment auto-imports.
+    /// Creates a host-targeted compatibility input with no auto-imports.
+    ///
+    /// Focused semantic tests and tools historically construct inputs without
+    /// a surrounding build request. This seam resolves the host description
+    /// for those clients. Production orchestration must instead call
+    /// [`Self::new_for_target`] with its already resolved request evidence.
+    ///
     pub fn new(
         prelude: Option<PreludeSyntaxInput<'syntax>>,
         environment_modules: &'syntax [EnvironmentModuleSyntaxInput<'syntax>],
         primary: LogicalModuleSyntaxInput<'syntax>,
         primary_scraps: ParsedScrapSyntaxInput<'syntax>,
     ) -> Self {
+        Self::new_for_target(
+            resolve_target(Target::Host),
+            prelude,
+            environment_modules,
+            primary,
+            primary_scraps,
+        )
+    }
+
+    /// Creates a target-aware semantic input with no environment auto-imports.
+    ///
+    /// `target_description` must be the one resolved for the surrounding build
+    /// request. Keeping it in this structured input prevents semantic checking
+    /// from inspecting the compiler host or reconstructing ABI facts.
+    ///
+    pub fn new_for_target(
+        target_description: TargetDescription,
+        prelude: Option<PreludeSyntaxInput<'syntax>>,
+        environment_modules: &'syntax [EnvironmentModuleSyntaxInput<'syntax>],
+        primary: LogicalModuleSyntaxInput<'syntax>,
+        primary_scraps: ParsedScrapSyntaxInput<'syntax>,
+    ) -> Self {
         Self {
+            target_description,
             prelude,
             environment_modules,
             known_environment_modules: &[],
@@ -246,6 +280,12 @@ impl<'syntax> SemanticProgramInput<'syntax> {
             primary,
             primary_scraps,
         }
+    }
+
+    /// Returns the resolved target evidence for this semantic program.
+    ///
+    pub fn target_description(&self) -> TargetDescription {
+        self.target_description
     }
 
     /// Retains the complete known environment catalog for later import lookup.
@@ -349,6 +389,11 @@ impl<'syntax> SemanticProgramInput<'syntax> {
             if !known_roles.contains(role) {
                 return Err(SemanticProgramInputError::AvailableRoleUnknown { role: *role });
             }
+            validate_available_role_target_capability(
+                TargetEnvironmentCapabilities::from_description(self.target_description),
+                *role,
+                self.target_description.configuration(),
+            )?;
         }
 
         for module in self.environment_modules {
@@ -395,6 +440,159 @@ impl<'syntax> SemanticProgramInput<'syntax> {
     }
 }
 
+/// Target capabilities relevant to environment-module policy.
+///
+/// This private projection gives policy code and unit tests a small input while
+/// leaving [`TargetDescription`] as the only public, non-forgeable source of
+/// target evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TargetEnvironmentCapabilities {
+    c_abi: bool,
+    posix_abi: bool,
+}
+
+impl TargetEnvironmentCapabilities {
+    fn from_description(target: TargetDescription) -> Self {
+        Self {
+            c_abi: target.c_abi().is_some(),
+            posix_abi: target.posix_abi().is_some(),
+        }
+    }
+
+    const fn provides(self, role: EnvironmentModuleRole) -> bool {
+        match role {
+            EnvironmentModuleRole::TestCore => true,
+            EnvironmentModuleRole::C => self.c_abi,
+            EnvironmentModuleRole::POSIX => self.posix_abi,
+        }
+    }
+}
+
+fn validate_available_role_target_capability(
+    capabilities: TargetEnvironmentCapabilities,
+    role: EnvironmentModuleRole,
+    target_configuration: lace_target::TargetConfiguration,
+) -> Result<(), SemanticProgramInputError> {
+    if capabilities.provides(role) {
+        Ok(())
+    } else {
+        Err(
+            SemanticProgramInputError::AvailableRoleMissingTargetCapability {
+                role,
+                target_configuration,
+            },
+        )
+    }
+}
+
+/// Source-facing explanation for a known module blocked by target capability.
+pub(crate) struct MissingTargetCapabilityDiagnostic {
+    pub(crate) message: String,
+    pub(crate) primary_label: String,
+}
+
+/// Finds a target-caused unavailability diagnostic, if capability is absent.
+pub(crate) fn find_missing_target_capability_diagnostic(
+    target: TargetDescription,
+    known: &KnownEnvironmentModule,
+) -> Option<MissingTargetCapabilityDiagnostic> {
+    find_missing_target_capability_diagnostic_for_capabilities(
+        TargetEnvironmentCapabilities::from_description(target),
+        target.configuration(),
+        known,
+    )
+}
+
+fn find_missing_target_capability_diagnostic_for_capabilities(
+    capabilities: TargetEnvironmentCapabilities,
+    target_configuration: lace_target::TargetConfiguration,
+    known: &KnownEnvironmentModule,
+) -> Option<MissingTargetCapabilityDiagnostic> {
+    if capabilities.provides(known.role()) {
+        return None;
+    }
+
+    let required_abi = match known.role() {
+        EnvironmentModuleRole::C => "C ABI",
+        EnvironmentModuleRole::POSIX => "POSIX ABI",
+        EnvironmentModuleRole::TestCore => return None,
+    };
+
+    Some(MissingTargetCapabilityDiagnostic {
+        message: format!(
+            "module `{}` is unavailable for target configuration `{target_configuration}`",
+            known.name().as_str(),
+        ),
+        primary_label: format!(
+            "the selected target does not provide the {required_abi} facts required by this module"
+        ),
+    })
+}
+
+#[cfg(test)]
+mod target_capability_tests {
+    use super::*;
+
+    const UNAUDITED_CONFIGURATION: lace_target::TargetConfiguration =
+        lace_target::TargetConfiguration::OtherHost {
+            architecture: "x86_64",
+            operating_system: "linux",
+            abi_environment_class: lace_target::TargetABIEnvironmentClass::GNU,
+            abi_class: lace_target::TargetABIClass::X32,
+            pointer_bit_width: 32,
+        };
+    const NO_FOREIGN_ABIS: TargetEnvironmentCapabilities = TargetEnvironmentCapabilities {
+        c_abi: false,
+        posix_abi: false,
+    };
+
+    #[test]
+    fn target_capabilities_reject_inconsistent_available_roles() {
+        assert!(validate_available_role_target_capability(
+            NO_FOREIGN_ABIS,
+            EnvironmentModuleRole::TestCore,
+            UNAUDITED_CONFIGURATION,
+        )
+        .is_ok());
+
+        for role in [EnvironmentModuleRole::C, EnvironmentModuleRole::POSIX] {
+            assert_eq!(
+                validate_available_role_target_capability(
+                    NO_FOREIGN_ABIS,
+                    role,
+                    UNAUDITED_CONFIGURATION,
+                ),
+                Err(
+                    SemanticProgramInputError::AvailableRoleMissingTargetCapability {
+                        role,
+                        target_configuration: UNAUDITED_CONFIGURATION,
+                    }
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn unavailable_foreign_module_diagnostic_names_the_missing_target_facts() {
+        let known = KnownEnvironmentModule::new(EnvironmentModuleRole::C, "C");
+        let diagnostic = find_missing_target_capability_diagnostic_for_capabilities(
+            NO_FOREIGN_ABIS,
+            UNAUDITED_CONFIGURATION,
+            &known,
+        )
+        .expect("an unavailable C ABI should have a target-focused explanation");
+
+        assert_eq!(
+            diagnostic.message,
+            "module `C` is unavailable for target configuration `x86_64-linux-gnu (ABI x32, 32-bit pointers)`"
+        );
+        assert_eq!(
+            diagnostic.primary_label,
+            "the selected target does not provide the C ABI facts required by this module"
+        );
+    }
+}
+
 /// Structural failure in compiler-supplied semantic program components.
 ///
 /// These errors describe invalid integration state, not invalid Lace source,
@@ -415,6 +613,11 @@ pub enum SemanticProgramInputError {
     DuplicateAvailableRole { role: EnvironmentModuleRole },
     /// An available role has no entry in the complete known catalog.
     AvailableRoleUnknown { role: EnvironmentModuleRole },
+    /// An available role requires ABI facts absent from the selected target.
+    AvailableRoleMissingTargetCapability {
+        role: EnvironmentModuleRole,
+        target_configuration: lace_target::TargetConfiguration,
+    },
     /// The automatic-import inventory repeats one role.
     DuplicateAutomaticImportRole { role: EnvironmentModuleRole },
     /// Activated syntax names a role unavailable under the selected profile.
@@ -456,6 +659,14 @@ impl fmt::Display for SemanticProgramInputError {
             Self::AvailableRoleUnknown { role } => write!(
                 formatter,
                 "available environment role `{}` is absent from the known catalog",
+                role.stable_name(),
+            ),
+            Self::AvailableRoleMissingTargetCapability {
+                role,
+                target_configuration,
+            } => write!(
+                formatter,
+                "environment role `{}` is unavailable for target configuration `{target_configuration}`",
                 role.stable_name(),
             ),
             Self::DuplicateAutomaticImportRole { role } => write!(
@@ -1025,7 +1236,8 @@ impl ModuleName {
 /// Compiler-selected role of an environment module.
 ///
 /// `TestCore` is exercised by both compiler test profiles. C and POSIX identify
-/// explicit-import component shells made available by the hosted test profile;
+/// explicit-import component shells made conditionally available by the hosted
+/// test profile when its selected target supplies the corresponding ABI facts;
 /// their exact source inputs remain ordinary and unprivileged.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum EnvironmentModuleRole {

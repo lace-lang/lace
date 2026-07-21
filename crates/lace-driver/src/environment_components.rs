@@ -127,8 +127,9 @@ mod tests {
 
     #[test]
     fn catalog_lookup_is_exact_and_independent_of_profile_availability() {
+        let target_description = lace_target::resolve_target(Target::Host);
         let resolved = EnvironmentProfile::MinimalHostTest
-            .resolve_for_target(Target::Host)
+            .resolve_for_target_description(&target_description)
             .expect("the minimal test profile should admit the host target");
         assert_eq!(
             resolved.available_module_roles(),

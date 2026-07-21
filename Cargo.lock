@@ -626,6 +626,7 @@ dependencies = [
  "lace-literate",
  "lace-source",
  "lace-syntax",
+ "lace-target",
 ]
 
 [[package]]

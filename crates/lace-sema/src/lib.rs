@@ -16,6 +16,8 @@
 //!
 //! The crate consumes `lace-syntax` trees whose locations come from
 //! `lace-source`, and reports failures as structured `lace-diagnostics` values.
+//! Target-dependent checking consumes one compiler-neutral
+//! [`TargetDescription`] resolved before this crate is entered.
 //! It has no dependency on Lace LIR, LLVM, linking, the command-line interface,
 //! or driver policy. The production driver is responsible for parsing and for
 //! supplying the explicitly trusted kernel, the ordinary prelude, and
@@ -262,6 +264,7 @@ use lace_syntax::{
     StoredFieldDeclarationSyntax, StoredFieldIntroducerSyntax, StructBodyElementSyntax,
     StructDeclarationSyntax, WhereClauseSyntax, WhereConstraintSyntax,
 };
+use lace_target::{resolve_target, Target, TargetDescription};
 
 /// Checks one parsed module against the compiler kernel only.
 ///
@@ -302,6 +305,12 @@ use lace_syntax::{
 /// Provider-scoped infix operator declarations and precedence groups are
 /// indexed eagerly across the complete input, while their ordinary function
 /// overloads and interface requirements retain exact metadata identities.
+///
+/// This compatibility family resolves [`Target::Host`] internally and retains
+/// that host description in the returned [`CheckedProgram`]. Production and
+/// target-sensitive callers must use [`check_semantic_program`] with a
+/// [`SemanticProgramInput::new_for_target`] constructed from their request's
+/// already resolved target evidence.
 ///
 pub fn check_module(
     kernel: KernelSyntaxInput<'_>,
@@ -409,7 +418,8 @@ pub fn check_modules_with_scrap_input(
     scraps: ParsedScrapSyntaxInput<'_>,
 ) -> Result<CheckedProgram, SemanticError> {
     let validated_kernel = kernel::ValidatedKernelSyntax::validate(kernel)?;
-    let mut checker = SemanticChecker::new_with_components(scraps, false, &[]);
+    let mut checker =
+        SemanticChecker::new_with_components(resolve_target(Target::Host), scraps, false, &[]);
     checker.bootstrap_kernel(validated_kernel)?;
     checker.check_modules(
         None,
@@ -468,7 +478,8 @@ pub fn check_modules_with_prelude_and_scrap_input(
     scraps: ParsedScrapSyntaxInput<'_>,
 ) -> Result<CheckedProgram, SemanticError> {
     let validated_kernel = kernel::ValidatedKernelSyntax::validate(kernel)?;
-    let mut checker = SemanticChecker::new_with_components(scraps, true, &[]);
+    let mut checker =
+        SemanticChecker::new_with_components(resolve_target(Target::Host), scraps, true, &[]);
     checker.bootstrap_kernel(validated_kernel)?;
     checker.check_modules(
         Some(prelude),
@@ -505,6 +516,7 @@ pub fn check_semantic_program(
         .map(EnvironmentModuleSyntaxInput::role)
         .collect::<Vec<_>>();
     let mut checker = SemanticChecker::new_with_components(
+        input.target_description(),
         input.primary_scraps(),
         input.prelude().is_some(),
         &roles,
@@ -541,6 +553,7 @@ pub fn check_semantic_program(
 /// all required semantic facts are complete.
 #[derive(Debug, Eq, PartialEq)]
 pub struct CheckedProgram {
+    target_description: TargetDescription,
     types: TypeStore,
     declarations: DeclarationIndex,
     structs: StructStore,
@@ -554,6 +567,15 @@ pub struct CheckedProgram {
 }
 
 impl CheckedProgram {
+    /// Returns the resolved target evidence used by semantic checking.
+    ///
+    /// Later target-aware phases must consume this value rather than resolve a
+    /// second description or infer ABI facts from their private representation.
+    ///
+    pub fn target_description(&self) -> TargetDescription {
+        self.target_description
+    }
+
     /// Returns the program-owned semantic type inventory and relation kernel.
     pub fn types(&self) -> &TypeStore {
         &self.types
@@ -3363,6 +3385,8 @@ struct ActiveRedeclarationValidation {
 }
 
 struct SemanticChecker<'syntax> {
+    /// Request-wide target evidence used by every target-dependent check.
+    target_description: TargetDescription,
     /// Owner shared by every semantic store and identity in this revision.
     program: SemanticProgramID,
     /// Preallocated module identities shared by scopes, provenance, and HIR.
@@ -3624,6 +3648,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let validated_kernel = kernel::ValidatedKernelSyntax::validate(kernel)
             .expect("a white-box checker requires an explicitly valid kernel input");
         let mut checker = Self::new_with_components(
+            resolve_target(Target::Host),
             ParsedScrapSyntaxInput::new(
                 declaration_scrap_references,
                 &[],
@@ -3641,6 +3666,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// Creates a semantic checker with every parsed literate grammar context.
     ///
     fn new_with_components(
+        target_description: TargetDescription,
         scraps: ParsedScrapSyntaxInput<'syntax>,
         has_prelude: bool,
         environment_roles: &[EnvironmentModuleRole],
@@ -3656,6 +3682,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let structs = StructStore::new(program);
         let protocols = ProtocolStore::new(program);
         Self {
+            target_description,
             program,
             module_layout,
             module_provider_closures,
@@ -4169,9 +4196,12 @@ impl<'syntax> SemanticChecker<'syntax> {
     ///
     /// Catalog membership, availability, and activation are tested in that
     /// order so each failed source request identifies the precise environment
-    /// boundary. Only activated modules have `ModuleID`s and may contribute a
-    /// successful edge. The resulting graph is sealed before any provider-
-    /// sensitive subsystem, then used once to rebuild all transitive closures.
+    /// boundary. A known but unavailable target-dependent role is first
+    /// distinguished from ordinary profile exclusion through this checker's
+    /// request-wide target description. Only activated modules have `ModuleID`s
+    /// and may contribute a successful edge. The resulting graph is sealed
+    /// before any provider-sensitive subsystem, then used once to rebuild all
+    /// transitive closures.
     fn resolve_module_imports(
         &mut self,
         known_environment_modules: &[KnownEnvironmentModule],
@@ -4214,6 +4244,20 @@ impl<'syntax> SemanticChecker<'syntax> {
                 continue;
             };
             if !available.contains(&known.role()) {
+                if let Some(diagnostic) = modules::find_missing_target_capability_diagnostic(
+                    self.target_description,
+                    known,
+                ) {
+                    self.emit_diagnostic(Diagnostic::new(
+                        Severity::Error,
+                        diagnostic.message,
+                        Label::new(
+                            indexed.syntax.module_name().span(),
+                            diagnostic.primary_label,
+                        ),
+                    ));
+                    continue;
+                }
                 self.emit_diagnostic(Diagnostic::new(
                     Severity::Error,
                     format!(
@@ -8063,6 +8107,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 "successful semantic output cannot retain a partly indexed struct"
             );
             Ok(CheckedProgram {
+                target_description: self.target_description,
                 types: self.types,
                 declarations: self.declarations,
                 structs: self.structs,

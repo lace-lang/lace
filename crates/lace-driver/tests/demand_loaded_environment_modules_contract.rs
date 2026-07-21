@@ -14,12 +14,20 @@ use lace_driver::{
 };
 use lace_sema::{CheckedModuleImportProvenance, CheckedModuleProvenance};
 use lace_source::Span;
-use lace_target::Target;
+use lace_target::{resolve_target, Target};
 
 const MAIN: &str = "func main() -> Int32\n{\n    return 0\n}\n";
 
+fn host_provides_foreign_module_shells() -> bool {
+    let target = resolve_target(Target::Host);
+    target.c_abi().is_some() && target.posix_abi().is_some()
+}
+
 #[test]
 fn hosted_activation_follows_only_explicit_first_demand() {
+    if !host_provides_foreign_module_shells() {
+        return;
+    }
     let sandbox = tempfile::tempdir().expect("demand-loaded module sandbox");
 
     let pure = compile_hir(
@@ -138,6 +146,9 @@ fn hosted_activation_follows_only_explicit_first_demand() {
 
 #[test]
 fn duplicate_imports_load_one_component_and_retain_each_written_origin() {
+    if !host_provides_foreign_module_shells() {
+        return;
+    }
     let sandbox = tempfile::tempdir().expect("duplicate import sandbox");
     let compiled = compile_hir(
         sandbox.path(),
@@ -169,13 +180,33 @@ fn duplicate_imports_load_one_component_and_retain_each_written_origin() {
 #[test]
 fn minimal_imports_distinguish_known_unavailable_modules_from_unknown_names() {
     let sandbox = tempfile::tempdir().expect("unavailable module sandbox");
+    let target_description = resolve_target(Target::Host);
     for (name, expected_message) in [
-        ("C", "module `C` is unavailable in the selected environment"),
+        (
+            "C",
+            target_description.c_abi().map_or_else(
+                || {
+                    format!(
+                        "module `C` is unavailable for target configuration `{}`",
+                        target_description.configuration()
+                    )
+                },
+                |_| "module `C` is unavailable in the selected environment".to_owned(),
+            ),
+        ),
         (
             "POSIX",
-            "module `POSIX` is unavailable in the selected environment",
+            target_description.posix_abi().map_or_else(
+                || {
+                    format!(
+                        "module `POSIX` is unavailable for target configuration `{}`",
+                        target_description.configuration()
+                    )
+                },
+                |_| "module `POSIX` is unavailable in the selected environment".to_owned(),
+            ),
         ),
-        ("Missing", "unknown module `Missing`"),
+        ("Missing", "unknown module `Missing`".to_owned()),
     ] {
         let path = sandbox.path().join(format!("{name}.lace"));
         let source = format!("import {name}\n{MAIN}");
@@ -210,6 +241,9 @@ fn minimal_imports_distinguish_known_unavailable_modules_from_unknown_names() {
 
 #[test]
 fn empty_shells_leave_llvm_and_native_dependency_axes_unchanged() {
+    if !host_provides_foreign_module_shells() {
+        return;
+    }
     let sandbox = tempfile::tempdir().expect("empty-shell native sandbox");
     let pure_path = sandbox.path().join("pure.lace");
     let imported_path = sandbox.path().join("imported.lace");
@@ -276,6 +310,9 @@ fn empty_shells_leave_llvm_and_native_dependency_axes_unchanged() {
 
 #[test]
 fn virtual_looking_user_source_cannot_forge_c_component_provenance() {
+    if !host_provides_foreign_module_shells() {
+        return;
+    }
     let sandbox = tempfile::tempdir().expect("C provenance sandbox");
     let path = sandbox.path().join("<lace-c>.lace");
     fs::write(&path, "import C\n").expect("write virtual-looking primary source");

@@ -48,7 +48,7 @@ use lace_syntax::{
     ParsedStatementScrapReference, ParsedStructBodyScrapReference, StatementSyntax,
     StructBodyElementSyntax,
 };
-use lace_target::Target;
+use lace_target::{resolve_target, Target};
 
 use crate::environment_components::{
     compiler_environment_component_catalog, component_for_role, CompilerEnvironmentModuleSource,
@@ -1768,21 +1768,25 @@ where
         ));
     }
 
-    // Profile resolution is independent of the requested stopping stage. It
-    // only validates the target already chosen by the client and derives the
-    // environment's typed dependency inventories.
-    let resolved_environment = match environment_profile.resolve_for_target(target) {
-        Ok(resolved_environment) => resolved_environment,
-        Err(source) => {
-            return Err(CompileFailure::new(
-                target,
-                environment_profile,
-                source_manager,
-                Vec::new(),
-                CompileError::ResolveEnvironment { source },
-            ));
-        }
-    };
+    // Resolve compiler-neutral target facts exactly once before any consumer
+    // decides environment availability or checks target-dependent source.
+    // Profile resolution is independent of the requested stopping stage: it
+    // validates the target already chosen by the client and derives typed
+    // dependency inventories from this same immutable description.
+    let target_description = resolve_target(target);
+    let resolved_environment =
+        match environment_profile.resolve_for_target_description(&target_description) {
+            Ok(resolved_environment) => resolved_environment,
+            Err(source) => {
+                return Err(CompileFailure::new(
+                    target,
+                    environment_profile,
+                    source_manager,
+                    Vec::new(),
+                    CompileError::ResolveEnvironment { source },
+                ));
+            }
+        };
 
     // Artifact capability is checked only after structural invocation errors
     // have won, but before any compiler-owned or user source is registered.
@@ -2978,7 +2982,8 @@ fn check_parsed_modules(
         let logical_name = source_name(source_manager, input.source_id());
         let input_program = lace_sema::check_semantic_program(
             KernelSyntaxInput::new(compiler_modules.kernel.module()),
-            SemanticProgramInput::new(
+            SemanticProgramInput::new_for_target(
+                resolved_environment.target_description(),
                 Some(PreludeSyntaxInput::new(compiler_modules.prelude.module())),
                 &environment_inputs,
                 LogicalModuleSyntaxInput::new(logical_name, &module_inputs),
@@ -6756,7 +6761,7 @@ mod tests {
                 EmitKind::HIR,
             ),
             EnvironmentProfile::HostedNativeTest
-                .resolve_for_target(Target::Host)
+                .resolve_for_target_description(&resolve_target(Target::Host))
                 .expect("the hosted test environment should admit the host target"),
             &mut source_manager,
             &mut compiler_sources,

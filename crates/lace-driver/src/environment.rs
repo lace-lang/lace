@@ -7,18 +7,21 @@
 //! driver requires both choices so requesting an executable cannot silently
 //! turn a language-only compilation into a hosted one.
 //!
-//! Resolution first checks that the profile admits the independently selected
-//! target, then records each dependency axis separately. For the hosted test
+//! Resolution first checks that the profile admits the independently resolved
+//! target description, then records each dependency axis separately. C and
+//! POSIX module availability comes from ABI capabilities in that description
+//! rather than from the profile name alone. For the hosted test
 //! profile it also resolves the compiler-driver executable exactly once,
 //! preserving an explicit argument dialect beside the provider identity.
 //! Kernel bootstrap, ordinary prelude loading, module availability, automatic
 //! imports, runtime contracts, provider selections, executable linking, and
 //! profile native inputs do not imply one another. Both test profiles know,
 //! make available, and automatically import one ordinary `TestCore` module.
-//! The hosted profile additionally makes the C and POSIX source shells
-//! available and selects an executable-link provider; neither difference makes
-//! those optional modules automatic. Both profiles leave runtime-contract,
-//! runtime-provider, and native-input inventories empty.
+//! When the target description publishes their ABI capabilities, the hosted
+//! profile additionally makes the C and POSIX source shells available. It also
+//! selects an executable-link provider; neither difference makes those optional
+//! modules automatic. Both profiles leave runtime-contract, runtime-provider,
+//! and native-input inventories empty.
 
 use std::env;
 use std::error::Error;
@@ -28,7 +31,7 @@ use std::path::PathBuf;
 
 use lace_link::{CompilerDriverFlavor, CompilerDriverSelection, NativeLinkInput};
 use lace_sema::{EnvironmentModuleRole, KnownEnvironmentModule};
-use lace_target::Target;
+use lace_target::{Target, TargetDescription};
 
 use crate::environment_components::known_environment_modules;
 
@@ -82,21 +85,25 @@ impl EnvironmentProfile {
     /// as checked evidence while [`crate::CompileOptions`] remains the source
     /// of the target choice.
     ///
-    pub fn resolve_for_target(
+    pub fn resolve_for_target_description(
         self,
-        target: Target,
+        target_description: &TargetDescription,
     ) -> Result<ResolvedEnvironment, EnvironmentProfileTargetError> {
         // Compatibility is a one-way check against the request's target. A
         // profile never substitutes a preferred target when this check fails.
         //
-        if !self.admitted_targets().contains(&target) {
+        if !self
+            .admitted_targets()
+            .contains(&target_description.target())
+        {
             return Err(EnvironmentProfileTargetError {
                 profile: self,
-                selected_target: target,
+                selected_target: target_description.target(),
             });
         }
 
-        Ok(self.resolve_compatible_target(target, || env::var_os(HOSTED_LINKER_OVERRIDE)))
+        Ok(self
+            .resolve_compatible_target(target_description, || env::var_os(HOSTED_LINKER_OVERRIDE)))
     }
 
     /// Resolves the independent dependency axes after target compatibility.
@@ -106,7 +113,7 @@ impl EnvironmentProfile {
     /// minimal profile constructs no tool selection at all.
     fn resolve_compatible_target(
         self,
-        target: Target,
+        target_description: &TargetDescription,
         read_hosted_linker_override: impl FnOnce() -> Option<OsString>,
     ) -> ResolvedEnvironment {
         let executable_link_provider_selection = match self {
@@ -117,18 +124,14 @@ impl EnvironmentProfile {
             )),
         };
 
-        let available_module_roles = match self {
-            Self::MinimalHostTest => vec![EnvironmentModuleRole::TestCore],
-            Self::HostedNativeTest => vec![
-                EnvironmentModuleRole::TestCore,
-                EnvironmentModuleRole::C,
-                EnvironmentModuleRole::POSIX,
-            ],
-        };
+        let available_module_roles = self.get_available_module_roles_for_capabilities(
+            target_description.c_abi().is_some(),
+            target_description.posix_abi().is_some(),
+        );
 
         ResolvedEnvironment {
             profile: self,
-            target,
+            target_description: *target_description,
             kernel_component: KernelEnvironmentComponent::LaceKernel,
             prelude_component: PreludeEnvironmentComponent::OrdinaryLacePrelude,
             known_environment_modules: known_environment_modules(),
@@ -140,6 +143,29 @@ impl EnvironmentProfile {
             profile_prefix_native_inputs: Vec::new(),
             profile_suffix_native_inputs: Vec::new(),
         }
+    }
+
+    /// Gets source-module availability from profile and target policy.
+    ///
+    /// `TestCore` is target-independent. The hosted profile permits C and
+    /// POSIX modules only when the target description supplies the facts that
+    /// semantic checking will later use for their declarations.
+    fn get_available_module_roles_for_capabilities(
+        self,
+        has_c_abi: bool,
+        has_posix_abi: bool,
+    ) -> Vec<EnvironmentModuleRole> {
+        let mut available = vec![EnvironmentModuleRole::TestCore];
+        if self != Self::HostedNativeTest {
+            return available;
+        }
+        if has_c_abi {
+            available.push(EnvironmentModuleRole::C);
+        }
+        if has_posix_abi {
+            available.push(EnvironmentModuleRole::POSIX);
+        }
+        available
     }
 }
 
@@ -257,7 +283,7 @@ impl ExecutableLinkProviderSelection {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedEnvironment {
     profile: EnvironmentProfile,
-    target: Target,
+    target_description: TargetDescription,
     kernel_component: KernelEnvironmentComponent,
     prelude_component: PreludeEnvironmentComponent,
     known_environment_modules: Vec<KnownEnvironmentModule>,
@@ -280,7 +306,16 @@ impl ResolvedEnvironment {
     /// Returns the independently selected target accepted by this profile.
     ///
     pub const fn target(&self) -> Target {
-        self.target
+        self.target_description.target()
+    }
+
+    /// Returns the resolved target evidence accepted by this environment.
+    ///
+    /// Semantic checking consumes this exact description, making the target
+    /// identity and ABI capability decision part of one immutable contract.
+    ///
+    pub const fn target_description(&self) -> TargetDescription {
+        self.target_description
     }
 
     /// Returns the kernel component supplied to semantic bootstrap.
@@ -450,8 +485,9 @@ mod tests {
 
     #[test]
     fn minimal_resolution_does_not_read_a_hosted_tool_override() {
+        let target_description = lace_target::resolve_target(Target::Host);
         let resolved = EnvironmentProfile::MinimalHostTest
-            .resolve_compatible_target(Target::Host, || {
+            .resolve_compatible_target(&target_description, || {
                 panic!("the minimal profile must not inspect a hosted tool override")
             });
 
@@ -460,8 +496,11 @@ mod tests {
 
     #[test]
     fn hosted_resolution_retains_the_exact_override_in_its_provider_selection() {
+        let target_description = lace_target::resolve_target(Target::Host);
         let resolved = EnvironmentProfile::HostedNativeTest
-            .resolve_compatible_target(Target::Host, || Some(OsString::from("custom-host-cc")));
+            .resolve_compatible_target(&target_description, || {
+                Some(OsString::from("custom-host-cc"))
+            });
         let executable_provider = resolved
             .executable_link_provider_selection()
             .expect("the hosted profile should select an executable provider");
@@ -479,6 +518,28 @@ mod tests {
         assert_eq!(
             executable_provider.compiler_driver_selection().flavor(),
             CompilerDriverFlavor::GNUCompatible
+        );
+    }
+
+    #[test]
+    fn hosted_module_availability_requires_each_target_abi_capability() {
+        assert_eq!(
+            EnvironmentProfile::HostedNativeTest
+                .get_available_module_roles_for_capabilities(false, false),
+            [EnvironmentModuleRole::TestCore]
+        );
+        assert_eq!(
+            EnvironmentProfile::HostedNativeTest
+                .get_available_module_roles_for_capabilities(true, false),
+            [EnvironmentModuleRole::TestCore, EnvironmentModuleRole::C]
+        );
+        assert_eq!(
+            EnvironmentProfile::HostedNativeTest
+                .get_available_module_roles_for_capabilities(false, true),
+            [
+                EnvironmentModuleRole::TestCore,
+                EnvironmentModuleRole::POSIX
+            ]
         );
     }
 

@@ -3,5 +3,5 @@ name = "lace-target"
 version.workspace = true
 edition.workspace = true
 repository.workspace = true
-description = "Compiler-neutral target identity for the Lace compiler."
+description = "Compiler-neutral target identity and ABI facts for the Lace compiler."
 publish = false

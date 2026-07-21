@@ -15,10 +15,11 @@ use lace_driver::{
     EnvironmentModuleRole, EnvironmentProfile, ExecutableLinkProvider, KernelEnvironmentComponent,
     PreludeEnvironmentComponent,
 };
-use lace_target::Target;
+use lace_target::{resolve_target, ForeignCallingConvention, Target, TargetConfiguration};
 
 #[test]
 fn profiles_resolve_independent_environment_axes_for_the_host_target() {
+    let target_description = resolve_target(Target::Host);
     assert_eq!(
         EnvironmentProfile::MinimalHostTest.name(),
         "minimal-host-test"
@@ -37,14 +38,15 @@ fn profiles_resolve_independent_environment_axes_for_the_host_target() {
     );
 
     let minimal = EnvironmentProfile::MinimalHostTest
-        .resolve_for_target(Target::Host)
+        .resolve_for_target_description(&target_description)
         .expect("the minimal host profile should admit the host target");
     let hosted = EnvironmentProfile::HostedNativeTest
-        .resolve_for_target(Target::Host)
+        .resolve_for_target_description(&target_description)
         .expect("the hosted native profile should admit the host target");
 
     for resolved in [&minimal, &hosted] {
         assert_eq!(resolved.target(), Target::Host);
+        assert_eq!(resolved.target_description(), target_description);
         assert_eq!(
             resolved.kernel_component(),
             KernelEnvironmentComponent::LaceKernel
@@ -91,14 +93,14 @@ fn profiles_resolve_independent_environment_axes_for_the_host_target() {
         minimal.available_module_roles(),
         &[EnvironmentModuleRole::TestCore],
     );
-    assert_eq!(
-        hosted.available_module_roles(),
-        &[
-            EnvironmentModuleRole::TestCore,
-            EnvironmentModuleRole::C,
-            EnvironmentModuleRole::POSIX,
-        ],
-    );
+    let mut expected_hosted_modules = vec![EnvironmentModuleRole::TestCore];
+    if target_description.c_abi().is_some() {
+        expected_hosted_modules.push(EnvironmentModuleRole::C);
+    }
+    if target_description.posix_abi().is_some() {
+        expected_hosted_modules.push(EnvironmentModuleRole::POSIX);
+    }
+    assert_eq!(hosted.available_module_roles(), expected_hosted_modules);
 
     assert_eq!(minimal.profile(), EnvironmentProfile::MinimalHostTest);
     assert!(minimal.executable_link_provider_selection().is_none());
@@ -114,6 +116,33 @@ fn profiles_resolve_independent_environment_axes_for_the_host_target() {
         hosted_link.compiler_driver_selection().flavor().name(),
         "gnu-compatible"
     );
+}
+
+#[test]
+fn hosted_environment_and_target_abi_evidence_form_one_contract() {
+    let target_description = resolve_target(Target::Host);
+    if target_description.c_abi().is_none() || target_description.posix_abi().is_none() {
+        return;
+    }
+    let environment = EnvironmentProfile::HostedNativeTest
+        .resolve_for_target_description(&target_description)
+        .expect("the hosted profile should admit the audited host target");
+
+    assert_eq!(
+        target_description.configuration(),
+        TargetConfiguration::X86_64LinuxGNU
+    );
+    assert_eq!(
+        target_description.supported_foreign_calling_conventions(),
+        &[ForeignCallingConvention::C]
+    );
+    assert!(environment
+        .available_module_roles()
+        .contains(&EnvironmentModuleRole::C));
+    assert!(environment
+        .available_module_roles()
+        .contains(&EnvironmentModuleRole::POSIX));
+    assert_eq!(environment.target_description(), target_description);
 }
 
 #[test]

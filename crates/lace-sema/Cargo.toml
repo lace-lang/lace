@@ -10,6 +10,7 @@ publish = false
 lace-diagnostics = { path = "../lace-diagnostics" }
 lace-source = { path = "../lace-source" }
 lace-syntax = { path = "../lace-syntax" }
+lace-target = { path = "../lace-target" }
 
 [dev-dependencies]
 lace-frontend-test-support = { path = "../lace-frontend-test-support" }

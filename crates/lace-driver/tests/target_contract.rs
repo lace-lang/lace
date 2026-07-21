@@ -12,7 +12,7 @@ use lace_driver::{
     compile_source_files, compile_source_files_with_options, CompileOptions, EmitKind,
     EnvironmentProfile,
 };
-use lace_target::Target;
+use lace_target::{resolve_target, Target};
 
 #[test]
 fn compile_options_retain_the_explicit_target() {
@@ -45,6 +45,15 @@ fn convenience_compilation_retains_the_explicit_target_in_its_result() {
     .expect("the HIR request should compile");
 
     assert_eq!(result.target(), Target::Host);
+    let target_description = resolve_target(Target::Host);
+    assert_eq!(
+        result.resolved_environment().target_description(),
+        target_description
+    );
+    assert!(result
+        .checked_programs()
+        .iter()
+        .all(|program| program.target_description() == target_description));
 }
 
 #[test]
