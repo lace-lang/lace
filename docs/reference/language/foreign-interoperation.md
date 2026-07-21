@@ -133,6 +133,13 @@ The initial `C` module supplies these data types:
 | `C.RawPtr` | An opaque C `void*` value. |
 | `C.Ptr<T>` | An opaque pointer to a foreign-ABI object type `T`. |
 
+These are target-owned identities supplied through the exact `C` environment
+component; they are not structural aliases that ordinary source can reproduce.
+Compiler implementations may use privileged source declarations to describe
+them, but parsing or copying such an internal declaration spelling grants no
+authority. A matching user-defined name, signature, module spelling, or
+representation shape remains an ordinary Lace declaration with no C ABI.
+
 `C` names the C language and ABI vocabulary. Making that module available does
 not select libc or any particular C implementation library. Availability also
 does not create source visibility: the initial surface requires an explicit

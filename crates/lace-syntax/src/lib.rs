@@ -32,11 +32,11 @@
 //! preserving the reference and definition provenance rather than expanding
 //! tokens. `SyntaxRegistry` selects contextual declaration and statement heads
 //! shared by more than one declaration context. Module-only imports, foreign
-//! functions, and compiler-bound kernel declaration claims are selected at the
-//! module root instead. The recursive-descent parser then constructs postfix
-//! expressions, preserves symbolic infix sequences for semantic association,
-//! and performs bounded probing where generic angle delimiters overlap operator
-//! syntax.
+//! functions, and compiler-bound kernel and target-facility declaration claims
+//! are selected at the module root instead. The recursive-descent parser then
+//! constructs postfix expressions, preserves symbolic infix sequences for
+//! semantic association, and performs bounded probing where generic angle
+//! delimiters overlap operator syntax.
 //!
 //! This crate depends only on earlier source, lexical, literate, and diagnostic
 //! layers. The driver is the construction client and `lace-sema` is the primary
@@ -156,8 +156,9 @@ impl ModuleSyntax {
 /// A declaration syntax node.
 ///
 /// Most cases appear in every declaration context. Whole-module imports,
-/// foreign functions, and compiler-bound kernel declarations have narrower
-/// placement rules enforced by the parser entry point that admits them.
+/// foreign functions, and compiler-bound kernel and target-facility
+/// declarations have narrower placement rules enforced by the parser entry
+/// point that admits them.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DeclarationSyntax {
@@ -187,6 +188,13 @@ pub enum DeclarationSyntax {
     /// compiler-owned input domain.
     ///
     Kernel(Box<KernelDeclarationSyntax>),
+    /// A compiler-bound declaration headed by `target(role)`.
+    ///
+    /// The CST preserves a target-facility claim without interpreting its role
+    /// or authenticating the source. Semantic analysis must reject or validate
+    /// the claim from compiler-provided provenance and resolved target facts.
+    ///
+    TargetFacility(Box<TargetFacilityDeclarationSyntax>),
     /// A declaration-position literate scrap reference.
     ScrapReference(ScrapReferenceSyntax),
 }
@@ -205,6 +213,7 @@ impl DeclarationSyntax {
             DeclarationSyntax::PrecedenceGroup(precedence) => precedence.span(),
             DeclarationSyntax::Struct(structure) => structure.span(),
             DeclarationSyntax::Kernel(kernel) => kernel.span(),
+            DeclarationSyntax::TargetFacility(target_facility) => target_facility.span(),
             DeclarationSyntax::ScrapReference(reference) => reference.span(),
         }
     }
@@ -585,6 +594,241 @@ impl KernelFunctionSignatureSyntax {
     }
 
     /// Returns the declared callable name.
+    ///
+    pub fn name(&self) -> &SyntaxToken {
+        &self.name
+    }
+
+    /// Returns the source-exact parameter list.
+    ///
+    pub fn parameters(&self) -> &ParameterListSyntax {
+        &self.parameters
+    }
+
+    /// Returns the required result-type clause.
+    ///
+    pub fn return_type(&self) -> &ReturnTypeClauseSyntax {
+        &self.return_type
+    }
+}
+
+/// Concrete syntax for one compiler-bound `target(role)` declaration form.
+///
+/// A **target facility declaration** describes a target-owned type or operation
+/// in compiler-contributed environment source. This node is source evidence,
+/// not authority: the role remains uninterpreted until semantic checking can
+/// combine it with exact component provenance and resolved target facts.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TargetFacilityDeclarationSyntax {
+    span: Span,
+    prefix: TargetFacilityDeclarationPrefixSyntax,
+    kind: TargetFacilityDeclarationKindSyntax,
+}
+
+impl TargetFacilityDeclarationSyntax {
+    /// Returns the source extent from `target` through the required semicolon.
+    ///
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the source-exact prefix that names the claimed target-facility role.
+    ///
+    pub fn prefix(&self) -> &TargetFacilityDeclarationPrefixSyntax {
+        &self.prefix
+    }
+
+    /// Returns the target-facility declaration kind and its complete syntax.
+    ///
+    pub fn kind(&self) -> &TargetFacilityDeclarationKindSyntax {
+        &self.kind
+    }
+}
+
+/// The `target(role)` prefix shared by target-facility declaration forms.
+///
+/// The role remains an identifier-shaped source token. Syntax neither maps the
+/// spelling to an ABI fact nor checks whether the containing source is the
+/// compiler-contributed `C` or `POSIX` component.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TargetFacilityDeclarationPrefixSyntax {
+    span: Span,
+    target_token: SyntaxToken,
+    left_parenthesis: SyntaxToken,
+    role: SyntaxToken,
+    right_parenthesis: SyntaxToken,
+}
+
+impl TargetFacilityDeclarationPrefixSyntax {
+    /// Returns the source extent from `target` through the closing parenthesis.
+    ///
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the contextual `target` introducer.
+    ///
+    pub fn target_token(&self) -> &SyntaxToken {
+        &self.target_token
+    }
+
+    /// Returns the opening parenthesis before the role spelling.
+    ///
+    pub fn left_parenthesis(&self) -> &SyntaxToken {
+        &self.left_parenthesis
+    }
+
+    /// Returns the identifier-shaped target-facility role spelling.
+    ///
+    pub fn role(&self) -> &SyntaxToken {
+        &self.role
+    }
+
+    /// Returns the closing parenthesis after the role spelling.
+    ///
+    pub fn right_parenthesis(&self) -> &SyntaxToken {
+        &self.right_parenthesis
+    }
+}
+
+/// The declaration kind selected after a `target(role)` prefix.
+///
+/// Target-owned scalar and pointer carriers use the type case. Target-provided
+/// operations use the callable case. Both are bodyless and require an explicit
+/// semicolon so the compiler-bound contract has one unambiguous source extent.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TargetFacilityDeclarationKindSyntax {
+    /// A bodyless `type Name` declaration with an optional generic binder.
+    Type(Box<TargetFacilityTypeDeclarationSyntax>),
+    /// A bodyless `func name(...) -> Result` operation declaration.
+    Function(Box<TargetFacilityFunctionDeclarationSyntax>),
+}
+
+impl TargetFacilityDeclarationKindSyntax {
+    /// Returns the source extent from the kind introducer through its semicolon.
+    ///
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Type(declaration) => declaration.span(),
+            Self::Function(declaration) => declaration.span(),
+        }
+    }
+}
+
+/// Concrete syntax for a target-owned carrier or type-constructor claim.
+///
+/// Scalar carriers omit `generic_parameters`; a pointer constructor such as
+/// `C.Ptr<T>` retains its binder. Syntax preserves whatever identifier-shaped
+/// role and binder were written, while later authentication owns role-specific
+/// name, arity, and annotation validation.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TargetFacilityTypeDeclarationSyntax {
+    span: Span,
+    type_token: SyntaxToken,
+    name: SyntaxToken,
+    generic_parameters: Option<GenericParameterClauseSyntax>,
+    terminator: SyntaxToken,
+}
+
+impl TargetFacilityTypeDeclarationSyntax {
+    /// Returns the source extent from `type` through the required semicolon.
+    ///
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the contextual `type` declaration-kind token.
+    ///
+    pub fn type_token(&self) -> &SyntaxToken {
+        &self.type_token
+    }
+
+    /// Returns the declared target-facility type name.
+    ///
+    pub fn name(&self) -> &SyntaxToken {
+        &self.name
+    }
+
+    /// Returns the written generic binder, when the type is a constructor.
+    ///
+    pub fn generic_parameters(&self) -> Option<&GenericParameterClauseSyntax> {
+        self.generic_parameters.as_ref()
+    }
+
+    /// Returns the required explicit semicolon.
+    ///
+    pub fn terminator(&self) -> &SyntaxToken {
+        &self.terminator
+    }
+}
+
+/// Concrete syntax for a bodyless target-provided operation claim.
+///
+/// A target operation is distinct from both a kernel intrinsic and a foreign
+/// function. The former is irreducible language machinery; the latter names an
+/// external implementation. Authentication and lowering give the operation its
+/// eventual semantic identity without changing this source-faithful shape.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TargetFacilityFunctionDeclarationSyntax {
+    span: Span,
+    signature: TargetFacilityFunctionSignatureSyntax,
+    terminator: SyntaxToken,
+}
+
+impl TargetFacilityFunctionDeclarationSyntax {
+    /// Returns the source extent from `func` through the required semicolon.
+    ///
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the complete nongeneric target-operation signature.
+    ///
+    pub fn signature(&self) -> &TargetFacilityFunctionSignatureSyntax {
+        &self.signature
+    }
+
+    /// Returns the required explicit semicolon.
+    ///
+    pub fn terminator(&self) -> &SyntaxToken {
+        &self.terminator
+    }
+}
+
+/// The required signature of a compiler-bound target operation.
+///
+/// Target operations in the initial ABI model are nongeneric and always write
+/// a result clause. Parameter and result terms use ordinary expression CST so
+/// target-facility syntax does not invent a second type-expression language.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TargetFacilityFunctionSignatureSyntax {
+    span: Span,
+    func_token: SyntaxToken,
+    name: SyntaxToken,
+    parameters: ParameterListSyntax,
+    return_type: ReturnTypeClauseSyntax,
+}
+
+impl TargetFacilityFunctionSignatureSyntax {
+    /// Returns the source extent from `func` through the result type expression.
+    ///
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the contextual `func` declaration-kind token.
+    ///
+    pub fn func_token(&self) -> &SyntaxToken {
+        &self.func_token
+    }
+
+    /// Returns the declared target-operation name.
     ///
     pub fn name(&self) -> &SyntaxToken {
         &self.name
@@ -3930,6 +4174,12 @@ impl<'code> Parser<'code> {
                 .map(Box::new)
                 .map(DeclarationSyntax::Kernel);
         }
+        if self.current_token_is_contextual_identifier("target") {
+            return self
+                .parse_target_facility_declaration()
+                .map(Box::new)
+                .map(DeclarationSyntax::TargetFacility);
+        }
 
         self.parse_declaration()
     }
@@ -4244,6 +4494,122 @@ impl<'code> Parser<'code> {
     /// missing token cannot blur the end of a compiler-significant contract.
     fn expect_kernel_declaration_terminator(&mut self) -> Result<SyntaxToken, ParseError> {
         self.expect_token_kind(TokenKind::Semicolon, "`;` after kernel declaration")
+    }
+
+    /// Preserves one complete compiler-bound target-facility claim.
+    ///
+    /// The parser deliberately knows only the shared shape. It does not map a
+    /// role spelling such as `c_int` to target evidence, decide which role
+    /// needs a generic binder, or authenticate the containing component.
+    /// Keeping those judgments out of syntax prevents a copied declaration from
+    /// acquiring authority merely because its tokens are well formed.
+    fn parse_target_facility_declaration(
+        &mut self,
+    ) -> Result<TargetFacilityDeclarationSyntax, ParseError> {
+        let target_token =
+            self.expect_contextual_identifier("target", "the contextual `target` introducer")?;
+        let left_parenthesis =
+            self.expect_token_kind(TokenKind::LeftParenthesis, "`(` after `target`")?;
+        let role = self.expect_user_defined_name("target-facility role")?;
+        let right_parenthesis = self.expect_token_kind(
+            TokenKind::RightParenthesis,
+            "`)` after target-facility role",
+        )?;
+        let prefix_span = span_between(target_token.span(), right_parenthesis.span());
+        let prefix = TargetFacilityDeclarationPrefixSyntax {
+            span: prefix_span,
+            target_token,
+            left_parenthesis,
+            role,
+            right_parenthesis,
+        };
+
+        let kind = if self.current_token_is_contextual_identifier("type") {
+            TargetFacilityDeclarationKindSyntax::Type(Box::new(
+                self.parse_target_facility_type_declaration()?,
+            ))
+        } else if self.current_token_is_contextual_identifier("func") {
+            TargetFacilityDeclarationKindSyntax::Function(Box::new(
+                self.parse_target_facility_function_declaration()?,
+            ))
+        } else {
+            return Err(self.error_at_current(
+                "expected a target-facility declaration kind",
+                "expected contextual `type` or `func` after this target prefix",
+            ));
+        };
+        let span = span_between(prefix.span(), kind.span());
+
+        Ok(TargetFacilityDeclarationSyntax { span, prefix, kind })
+    }
+
+    /// Parses a target-owned type claim and its optional constructor binder.
+    ///
+    /// This form is intentionally narrower than an ordinary generic
+    /// declaration: only a type claim may write the shared generic-parameter
+    /// clause, and no `where` clause or representation body follows it. Syntax
+    /// still preserves arbitrary binder contents so role-aware semantic
+    /// authentication can diagnose an incorrect arity or annotation precisely.
+    fn parse_target_facility_type_declaration(
+        &mut self,
+    ) -> Result<TargetFacilityTypeDeclarationSyntax, ParseError> {
+        let type_token =
+            self.expect_contextual_identifier("type", "the contextual `type` declaration kind")?;
+        let name = self.expect_user_defined_name("target-facility type name")?;
+        let generic_parameters = if self.current_token_starts_with_opening_angle() {
+            Some(self.parse_generic_parameter_clause()?)
+        } else {
+            None
+        };
+        let terminator = self.expect_target_facility_declaration_terminator()?;
+        let span = span_between(type_token.span(), terminator.span());
+
+        Ok(TargetFacilityTypeDeclarationSyntax {
+            span,
+            type_token,
+            name,
+            generic_parameters,
+            terminator,
+        })
+    }
+
+    /// Parses the closed `func name(parameters) -> Result;` target-operation form.
+    fn parse_target_facility_function_declaration(
+        &mut self,
+    ) -> Result<TargetFacilityFunctionDeclarationSyntax, ParseError> {
+        let func_token =
+            self.expect_contextual_identifier("func", "the contextual `func` declaration kind")?;
+        let name = self.expect_user_defined_name("target-operation name")?;
+        let parameters = self.parse_parameter_list()?;
+        let return_type = self.parse_return_type_clause()?;
+        let signature_span = span_between(func_token.span(), return_type.span());
+        let signature = TargetFacilityFunctionSignatureSyntax {
+            span: signature_span,
+            func_token,
+            name,
+            parameters,
+            return_type,
+        };
+        let terminator = self.expect_target_facility_declaration_terminator()?;
+        let span = span_between(signature.span(), terminator.span());
+
+        Ok(TargetFacilityFunctionDeclarationSyntax {
+            span,
+            signature,
+            terminator,
+        })
+    }
+
+    /// Consumes the explicit terminator required by target-facility forms.
+    ///
+    /// Unlike ordinary declarations, these internal compiler contracts do not
+    /// infer a terminator at a line boundary. Punctuation keeps malformed
+    /// compiler-component source from blurring into the next declaration.
+    fn expect_target_facility_declaration_terminator(&mut self) -> Result<SyntaxToken, ParseError> {
+        self.expect_token_kind(
+            TokenKind::Semicolon,
+            "`;` after target-facility declaration",
+        )
     }
 
     fn parse_declaration(&mut self) -> Result<DeclarationSyntax, ParseError> {

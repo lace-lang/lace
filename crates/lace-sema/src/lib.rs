@@ -263,7 +263,8 @@ use lace_syntax::{
     ReturnStatementSyntax, ScrapReferenceStatementSyntax, ScrapReferenceSyntax,
     SimpleBindingPatternAtomSyntax, SomeExpressionSyntax, StatementSequenceSyntax, StatementSyntax,
     StoredFieldDeclarationSyntax, StoredFieldIntroducerSyntax, StructBodyElementSyntax,
-    StructDeclarationSyntax, WhereClauseSyntax, WhereConstraintSyntax,
+    StructDeclarationSyntax, TargetFacilityDeclarationSyntax, WhereClauseSyntax,
+    WhereConstraintSyntax,
 };
 use lace_target::{resolve_target, Target, TargetDescription};
 
@@ -5102,6 +5103,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                 DeclarationSyntax::Kernel(kernel) => {
                     self.reject_untrusted_kernel_declaration(context, kernel);
                 }
+                DeclarationSyntax::TargetFacility(target_facility) => {
+                    self.reject_untrusted_target_facility_declaration(context, target_facility);
+                }
                 DeclarationSyntax::ScrapReference(reference) => {
                     self.index_declaration_scrap_reference(context, reference);
                 }
@@ -5219,6 +5223,36 @@ impl<'syntax> SemanticChecker<'syntax> {
             Severity::Error,
             "`kernel` declarations require the authenticated kernel input",
             Label::new(syntax.prefix().kernel_token().span(), authority_failure),
+        ));
+    }
+
+    /// Rejects a parsed target-facility claim before allocating semantic identity.
+    ///
+    /// Parsing only proves that source has the internal `target(role)` shape.
+    /// Every source domain currently indexed here lacks the complete authority
+    /// tuple: exact compiler-contributed environment role, trusted provenance,
+    /// role-specific declaration contract, and matching resolved target facts.
+    /// Later target authentication may admit that tuple without weakening this
+    /// ordinary-source forgery boundary.
+    fn reject_untrusted_target_facility_declaration(
+        &mut self,
+        context: DeclarationIndexingContext,
+        syntax: &TargetFacilityDeclarationSyntax,
+    ) {
+        let authority_failure = match context.domain {
+            DeclarationSyntaxDomain::Source | DeclarationSyntaxDomain::Prelude => {
+                "this source domain cannot grant target-facility authority"
+            }
+        };
+
+        if !self.claim_declaration_span(context.declaration_scope, syntax.span()) {
+            return;
+        }
+
+        self.emit_diagnostic(Diagnostic::new(
+            Severity::Error,
+            "`target` declarations require authenticated target-facility input",
+            Label::new(syntax.prefix().target_token().span(), authority_failure),
         ));
     }
 
@@ -13462,6 +13496,7 @@ mod tests {
                 | DeclarationSyntax::Interface(_)
                 | DeclarationSyntax::Implementation(_)
                 | DeclarationSyntax::Kernel(_)
+                | DeclarationSyntax::TargetFacility(_)
                 | DeclarationSyntax::Operator(_)
                 | DeclarationSyntax::PrecedenceGroup(_)
                 | DeclarationSyntax::Struct(_) => {}

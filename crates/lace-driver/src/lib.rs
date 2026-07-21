@@ -2180,6 +2180,7 @@ fn activate_environment_component_closure(
                 | DeclarationSyntax::PrecedenceGroup(_)
                 | DeclarationSyntax::Struct(_)
                 | DeclarationSyntax::Kernel(_)
+                | DeclarationSyntax::TargetFacility(_)
                 | DeclarationSyntax::ScrapReference(_) => None,
             })
             .collect::<Vec<_>>();
@@ -2632,14 +2633,14 @@ fn collect_scrap_references_in_declarations(
 ) -> Result<(), CompileError> {
     for declaration in declarations {
         match declaration {
-            // Alias values, import names, foreign signatures, and kernel
-            // signatures have no literate scrap-reference form to recurse
-            // into. The latter three declaration kinds are also always
-            // bodyless.
+            // Alias values and import names have no literate scrap-reference
+            // form. Foreign, kernel, and target-facility signatures likewise
+            // contain no scrap form; each is also bodyless.
             DeclarationSyntax::Alias(_)
             | DeclarationSyntax::Foreign(_)
             | DeclarationSyntax::Import(_)
-            | DeclarationSyntax::Kernel(_) => {}
+            | DeclarationSyntax::Kernel(_)
+            | DeclarationSyntax::TargetFacility(_) => {}
             DeclarationSyntax::Function(function) => collect_scrap_references_in_statements(
                 source_manager,
                 lexed_code_blocks,

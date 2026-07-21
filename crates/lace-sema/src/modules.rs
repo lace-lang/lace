@@ -180,7 +180,8 @@ fn collect_effective_module_imports<'syntax>(
             | DeclarationSyntax::Operator(_)
             | DeclarationSyntax::PrecedenceGroup(_)
             | DeclarationSyntax::Struct(_)
-            | DeclarationSyntax::Kernel(_) => {}
+            | DeclarationSyntax::Kernel(_)
+            | DeclarationSyntax::TargetFacility(_) => {}
         }
     }
 }
