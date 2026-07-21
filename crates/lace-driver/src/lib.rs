@@ -3315,7 +3315,11 @@ mod tests {
         let directory = temporary_directory("kernel-name-spoof");
         fs::create_dir(&directory).unwrap();
         let path = directory.join("<lace-kernel>.lace");
-        fs::write(&path, "kernel(unit_type) type Unit;\n").unwrap();
+        fs::write(
+            &path,
+            "kernel(checked_add_int32) func __lace_checked_add_int32(left: Int32, right: Int32) -> Int32;\n",
+        )
+        .unwrap();
 
         let failure = compile_source_files([&path], Target::Host, EmitKind::HIR).unwrap_err();
 
@@ -3339,6 +3343,53 @@ mod tests {
                 .expect("the failure should retain the ordinary user source")
                 .name(),
             path.display().to_string()
+        );
+    }
+
+    #[test]
+    fn malformed_kernel_callable_is_an_internal_semantic_failure() {
+        const CLAIM: &str = "kernel(signed_less_than_int32)";
+        let declaration_start = EMBEDDED_KERNEL_SOURCE
+            .find(CLAIM)
+            .expect("the standard kernel fixture must contain the callable under test");
+        let declaration_end = declaration_start
+            + EMBEDDED_KERNEL_SOURCE[declaration_start..]
+                .find(';')
+                .expect("the kernel callable must retain its required terminator")
+            + 1;
+        let declaration = &EMBEDDED_KERNEL_SOURCE[declaration_start..declaration_end];
+        assert!(
+            declaration.ends_with(" -> Bool;"),
+            "the signed-less-than role must have its identity-owned result contract"
+        );
+
+        let result_start = declaration_end - "Bool;".len();
+        let mut malformed_kernel = EMBEDDED_KERNEL_SOURCE.to_owned();
+        malformed_kernel.replace_range(result_start..result_start + "Bool".len(), "Int32");
+
+        let (failure, compiler_sources) =
+            compile_hir_with_compiler_sources(malformed_kernel, EMBEDDED_PRELUDE_SOURCE.to_owned());
+
+        assert_compiler_semantic_failure(
+            &failure,
+            compiler_sources.kernel,
+            EMBEDDED_KERNEL_SOURCE_NAME,
+        );
+    }
+
+    #[test]
+    fn a_kernel_claim_in_the_compiler_prelude_is_an_internal_semantic_failure() {
+        let copied_claim =
+            "kernel(checked_add_int32) func __lace_checked_add_int32(left: Int32, right: Int32) -> Int32;\n";
+        let prelude = format!("{EMBEDDED_PRELUDE_SOURCE}\n{copied_claim}");
+
+        let (failure, compiler_sources) =
+            compile_hir_with_compiler_sources(EMBEDDED_KERNEL_SOURCE.to_owned(), prelude);
+
+        assert_compiler_semantic_failure(
+            &failure,
+            compiler_sources.prelude,
+            EMBEDDED_PRELUDE_SOURCE_NAME,
         );
     }
 
@@ -5567,6 +5618,67 @@ mod tests {
 
         assert_eq!(module_root, package_root.join("src/app"));
         assert_eq!(expected_document, package_root.join("src/app/app.lace.md"));
+    }
+
+    /// Runs the validated compiler pipeline with deliberately substituted components.
+    ///
+    /// Tests retain the exact registered identities so they can distinguish
+    /// compiler ownership from display-name coincidence after failure wrapping.
+    fn compile_hir_with_compiler_sources(
+        kernel_source: String,
+        prelude_source: String,
+    ) -> (CompileFailure, CompilerSourceIDs) {
+        let path = temporary_path("lace");
+        fs::write(&path, "func main() -> Int32 { return 0 }\n").unwrap();
+
+        let mut source_manager = SourceManager::new();
+        let compiler_sources = CompilerSourceIDs {
+            kernel: source_manager.add_source(EMBEDDED_KERNEL_SOURCE_NAME, kernel_source),
+            prelude: source_manager.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, prelude_source),
+        };
+        let compile_attempt = compile_validated_source_files(
+            vec![path.clone()],
+            CompileOptions::new(Target::Host, EmitKind::HIR),
+            &mut source_manager,
+            compiler_sources,
+        );
+
+        fs::remove_file(path).unwrap();
+
+        let error = compile_attempt
+            .expect_err("the substituted compiler component should fail semantic checking");
+
+        (
+            CompileFailure::new(source_manager, compiler_sources.all().to_vec(), error),
+            compiler_sources,
+        )
+    }
+
+    fn assert_compiler_semantic_failure(
+        failure: &CompileFailure,
+        expected_source_id: SourceID,
+        expected_source_name: &str,
+    ) {
+        assert_eq!(failure.class(), CompileFailureClass::Internal);
+        assert_eq!(failure.domain(), CompileFailureDomain::SemanticAnalysis);
+
+        let CompileError::CheckSource { source_name, .. } = failure.error() else {
+            panic!("a malformed compiler declaration should fail semantic checking");
+        };
+        assert_eq!(source_name, expected_source_name);
+
+        let [diagnostic] = failure.diagnostics() else {
+            panic!("the malformed compiler declaration should produce one focused diagnostic");
+        };
+        assert_eq!(diagnostic.primary().span().source_id(), expected_source_id);
+        assert_eq!(
+            failure
+                .source_manager()
+                .source(expected_source_id)
+                .expect("the failure should retain its compiler-owned source")
+                .name(),
+            expected_source_name
+        );
     }
 
     fn temporary_path(extension: &str) -> PathBuf {

@@ -1,20 +1,20 @@
 //! Trusted source bindings and irreducible contracts for the compiler kernel.
 //!
-//! The compiler supplies one separately typed syntax input whose five primitive
-//! declarations are validated and bound to canonical program-owned type terms.
-//! Exact syntax identity and spans survive in the ordinary declaration graph;
-//! a copied spelling in user or prelude source grants no authority. Kernel
-//! callables remain a deliberately conspicuous transitional bridge until their
-//! declarations become source-backed: each intrinsic identity owns one static
-//! signature over built-in descriptors, which a `TypeStore` instantiates only
-//! after those descriptors acquire the checked program's owner.
+//! The compiler supplies one separately typed syntax input whose primitive and
+//! callable role claims pass two ordered gates. Structural validation first
+//! authenticates a complete ten-role inventory without semantic state. The
+//! checker then binds the five primitive names to canonical program-owned terms
+//! and resolves every written callable signature through those declarations.
+//! Exact syntax identity, checked source evidence, and spans survive in the
+//! ordinary declaration graph; a copied spelling in user or prelude source
+//! grants no authority.
 //!
 
 use lace_diagnostics::{Diagnostic, Label, Severity};
 use lace_source::Span;
 use lace_syntax::{
     DeclarationSyntax, KernelDeclarationKindSyntax, KernelDeclarationSyntax,
-    KernelTypeDeclarationSyntax, ModuleSyntax,
+    KernelFunctionDeclarationSyntax, KernelTypeDeclarationSyntax, ModuleSyntax, ParameterSyntax,
 };
 
 use crate::{BuiltinType, CheckedTypeTerm, DeclRef, ScopeID, SemanticError, TypeStore};
@@ -22,7 +22,7 @@ use crate::{BuiltinType, CheckedTypeTerm, DeclRef, ScopeID, SemanticError, TypeS
 /// Stable diagnostic filename assigned to the compiler's embedded kernel source.
 pub const EMBEDDED_KERNEL_SOURCE_NAME: &str = "<lace-kernel>";
 
-/// Lace source that names the compiler's primitive type bindings.
+/// Lace source that names the compiler's primitive and intrinsic bindings.
 pub const EMBEDDED_KERNEL_SOURCE: &str = include_str!("../../../stdlib/kernel.lace");
 
 /// One parsed compiler-kernel module supplied explicitly to semantic analysis.
@@ -136,6 +136,27 @@ pub struct KernelPrimitiveTypeRoles {
     declarations: [DeclRef; KernelPrimitiveTypeRole::ALL.len()],
 }
 
+/// Complete declaration registry for source-backed intrinsic callables.
+///
+/// The array is private so clients cannot publish a partial or reordered role
+/// map. Each declaration has already passed structural authentication and
+/// checked-signature comparison before this product can be constructed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KernelIntrinsicDeclarations {
+    declarations: [DeclRef; KernelIntrinsic::ALL.len()],
+}
+
+impl KernelIntrinsicDeclarations {
+    pub(crate) fn new(declarations: [DeclRef; KernelIntrinsic::ALL.len()]) -> Self {
+        Self { declarations }
+    }
+
+    /// Returns the exact source-backed declaration for one intrinsic identity.
+    pub fn declaration(self, intrinsic: KernelIntrinsic) -> DeclRef {
+        self.declarations[intrinsic.ordinal()]
+    }
+}
+
 impl KernelPrimitiveTypeRoles {
     pub(crate) fn new(declarations: [DeclRef; KernelPrimitiveTypeRole::ALL.len()]) -> Self {
         Self { declarations }
@@ -149,15 +170,16 @@ impl KernelPrimitiveTypeRoles {
 
 /// Successfully bootstrapped compiler-kernel knowledge.
 ///
-/// Construction is atomic: this product exists only after all primitive claims
-/// have been validated and bound. Transitional intrinsic callables inhabit the
-/// same lexical scope but intentionally remain outside this source-backed
-/// registry until their declarations are implemented by the next epoch issue.
+/// Construction is atomic: this product exists only after every primitive and
+/// callable claim has been structurally authenticated, every primitive has
+/// been bound, and every callable's checked source signature has matched its
+/// identity-owned contract.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CheckedKernel {
     component_span: Span,
     declaration_scope: ScopeID,
     primitive_types: KernelPrimitiveTypeRoles,
+    intrinsic_declarations: KernelIntrinsicDeclarations,
 }
 
 impl CheckedKernel {
@@ -165,11 +187,13 @@ impl CheckedKernel {
         component_span: Span,
         declaration_scope: ScopeID,
         primitive_types: KernelPrimitiveTypeRoles,
+        intrinsic_declarations: KernelIntrinsicDeclarations,
     ) -> Self {
         Self {
             component_span,
             declaration_scope,
             primitive_types,
+            intrinsic_declarations,
         }
     }
 
@@ -187,6 +211,11 @@ impl CheckedKernel {
     pub fn primitive_types(self) -> KernelPrimitiveTypeRoles {
         self.primitive_types
     }
+
+    /// Returns the complete source-backed intrinsic declaration registry.
+    pub fn intrinsic_declarations(self) -> KernelIntrinsicDeclarations {
+        self.intrinsic_declarations
+    }
 }
 
 /// One primitive claim whose role, kind, and name have all been validated.
@@ -194,6 +223,25 @@ impl CheckedKernel {
 pub(crate) struct ValidatedKernelTypeClaim<'syntax> {
     declaration: &'syntax KernelDeclarationSyntax,
     type_declaration: &'syntax KernelTypeDeclarationSyntax,
+}
+
+/// One callable claim whose role, kind, name, arity, and labels are valid.
+#[derive(Clone, Copy)]
+pub(crate) struct ValidatedKernelIntrinsicClaim<'syntax> {
+    declaration: &'syntax KernelDeclarationSyntax,
+    function_declaration: &'syntax KernelFunctionDeclarationSyntax,
+}
+
+impl<'syntax> ValidatedKernelIntrinsicClaim<'syntax> {
+    /// Returns the complete trusted declaration occurrence.
+    pub(crate) fn declaration(self) -> &'syntax KernelDeclarationSyntax {
+        self.declaration
+    }
+
+    /// Returns the bodyless callable syntax whose types await semantic checking.
+    pub(crate) fn function_declaration(self) -> &'syntax KernelFunctionDeclarationSyntax {
+        self.function_declaration
+    }
 }
 
 impl<'syntax> ValidatedKernelTypeClaim<'syntax> {
@@ -209,7 +257,8 @@ impl<'syntax> ValidatedKernelTypeClaim<'syntax> {
 /// A complete kernel syntax inventory validated before semantic state exists.
 pub(crate) struct ValidatedKernelSyntax<'syntax> {
     component_span: Span,
-    claims: [ValidatedKernelTypeClaim<'syntax>; KernelPrimitiveTypeRole::ALL.len()],
+    primitive_claims: [ValidatedKernelTypeClaim<'syntax>; KernelPrimitiveTypeRole::ALL.len()],
+    intrinsic_claims: [ValidatedKernelIntrinsicClaim<'syntax>; KernelIntrinsic::ALL.len()],
 }
 
 /// Mutable inventory used only while validating one trusted kernel component.
@@ -218,8 +267,12 @@ pub(crate) struct ValidatedKernelSyntax<'syntax> {
 /// known claim occupies its role for duplicate and missing-role purposes, but
 /// cannot enter the product published after diagnostics are checked.
 struct KernelSyntaxValidator<'syntax> {
-    claimed_roles: [Option<Span>; KernelPrimitiveTypeRole::ALL.len()],
-    valid_claims: [Option<ValidatedKernelTypeClaim<'syntax>>; KernelPrimitiveTypeRole::ALL.len()],
+    claimed_primitive_roles: [Option<Span>; KernelPrimitiveTypeRole::ALL.len()],
+    valid_primitive_claims:
+        [Option<ValidatedKernelTypeClaim<'syntax>>; KernelPrimitiveTypeRole::ALL.len()],
+    claimed_intrinsic_roles: [Option<Span>; KernelIntrinsic::ALL.len()],
+    valid_intrinsic_claims:
+        [Option<ValidatedKernelIntrinsicClaim<'syntax>>; KernelIntrinsic::ALL.len()],
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -246,15 +299,25 @@ impl<'syntax> ValidatedKernelSyntax<'syntax> {
 
     /// Returns the fully validated written claim for one required role.
     pub(crate) fn claim(&self, role: KernelPrimitiveTypeRole) -> ValidatedKernelTypeClaim<'syntax> {
-        self.claims[role.ordinal()]
+        self.primitive_claims[role.ordinal()]
+    }
+
+    /// Returns the structurally validated written claim for one intrinsic.
+    pub(crate) fn intrinsic_claim(
+        &self,
+        intrinsic: KernelIntrinsic,
+    ) -> ValidatedKernelIntrinsicClaim<'syntax> {
+        self.intrinsic_claims[intrinsic.ordinal()]
     }
 }
 
 impl<'syntax> KernelSyntaxValidator<'syntax> {
     fn new() -> Self {
         Self {
-            claimed_roles: [None; KernelPrimitiveTypeRole::ALL.len()],
-            valid_claims: [None; KernelPrimitiveTypeRole::ALL.len()],
+            claimed_primitive_roles: [None; KernelPrimitiveTypeRole::ALL.len()],
+            valid_primitive_claims: [None; KernelPrimitiveTypeRole::ALL.len()],
+            claimed_intrinsic_roles: [None; KernelIntrinsic::ALL.len()],
+            valid_intrinsic_claims: [None; KernelIntrinsic::ALL.len()],
             diagnostics: Vec::new(),
         }
     }
@@ -277,25 +340,39 @@ impl<'syntax> KernelSyntaxValidator<'syntax> {
             return;
         };
         let role_token = kernel.prefix().role();
-        let Some(role) = KernelPrimitiveTypeRole::from_role_name(role_token.text()) else {
-            self.diagnostics.push(Diagnostic::new(
-                Severity::Error,
-                format!("unknown compiler-kernel role `{}`", role_token.text()),
-                Label::new(
-                    role_token.span(),
-                    "this role is not recognized by the compiler",
-                ),
-            ));
+        if let Some(role) = KernelPrimitiveTypeRole::from_role_name(role_token.text()) {
+            self.inspect_primitive_claim(role, kernel, role_token.span());
             return;
-        };
+        }
+        if let Some(intrinsic) = KernelIntrinsic::from_role_name(role_token.text()) {
+            self.inspect_intrinsic_claim(intrinsic, kernel, role_token.span());
+            return;
+        }
 
+        self.diagnostics.push(Diagnostic::new(
+            Severity::Error,
+            format!("unknown compiler-kernel role `{}`", role_token.text()),
+            Label::new(
+                role_token.span(),
+                "this role is not recognized by the compiler",
+            ),
+        ));
+    }
+
+    /// Records one primitive claim before checking its kind and fixed name.
+    fn inspect_primitive_claim(
+        &mut self,
+        role: KernelPrimitiveTypeRole,
+        kernel: &'syntax KernelDeclarationSyntax,
+        role_span: Span,
+    ) {
         let ordinal = role.ordinal();
-        if let Some(first_role_span) = self.claimed_roles[ordinal] {
+        if let Some(first_role_span) = self.claimed_primitive_roles[ordinal] {
             self.diagnostics.push(
                 Diagnostic::new(
                     Severity::Error,
                     format!("duplicate compiler-kernel role `{}`", role.role_name()),
-                    Label::new(role_token.span(), "this role was already claimed"),
+                    Label::new(role_span, "this role was already claimed"),
                 )
                 .with_secondary_label(Label::new(
                     first_role_span,
@@ -304,8 +381,34 @@ impl<'syntax> KernelSyntaxValidator<'syntax> {
             );
             return;
         }
-        self.claimed_roles[ordinal] = Some(role_token.span());
-        self.validate_type_claim(role, kernel, role_token.span());
+        self.claimed_primitive_roles[ordinal] = Some(role_span);
+        self.validate_type_claim(role, kernel, role_span);
+    }
+
+    /// Records one callable claim before checking its closed signature shape.
+    fn inspect_intrinsic_claim(
+        &mut self,
+        intrinsic: KernelIntrinsic,
+        kernel: &'syntax KernelDeclarationSyntax,
+        role_span: Span,
+    ) {
+        let ordinal = intrinsic.ordinal();
+        if let Some(first_role_span) = self.claimed_intrinsic_roles[ordinal] {
+            self.diagnostics.push(
+                Diagnostic::new(
+                    Severity::Error,
+                    format!("duplicate compiler-kernel role `{}`", intrinsic.role_name()),
+                    Label::new(role_span, "this role was already claimed"),
+                )
+                .with_secondary_label(Label::new(
+                    first_role_span,
+                    "the first claim for this role is here",
+                )),
+            );
+            return;
+        }
+        self.claimed_intrinsic_roles[ordinal] = Some(role_span);
+        self.validate_intrinsic_claim(intrinsic, kernel, role_span);
     }
 
     /// Validates the declaration shape and fixed name of one known role.
@@ -363,10 +466,292 @@ impl<'syntax> KernelSyntaxValidator<'syntax> {
             return;
         }
 
-        self.valid_claims[role.ordinal()] = Some(ValidatedKernelTypeClaim {
+        self.valid_primitive_claims[role.ordinal()] = Some(ValidatedKernelTypeClaim {
             declaration: kernel,
             type_declaration,
         });
+    }
+
+    /// Validates the source-level callable contract available without types.
+    ///
+    /// This gate checks the declaration kind and fixed name, then the complete
+    /// parameter-list syntax: arity, external labels, unique internal names,
+    /// and explicit annotations. Internal names do not carry intrinsic
+    /// identity, but they must still form a legal Lace signature. The written
+    /// type expressions deliberately survive this gate without interpretation;
+    /// primitive binding gives them meaning during semantic bootstrap.
+    fn validate_intrinsic_claim(
+        &mut self,
+        intrinsic: KernelIntrinsic,
+        kernel: &'syntax KernelDeclarationSyntax,
+        role_span: Span,
+    ) {
+        let Some(function_declaration) =
+            self.require_intrinsic_function_declaration(intrinsic, kernel, role_span)
+        else {
+            return;
+        };
+        if !self.intrinsic_declaration_has_fixed_name(intrinsic, function_declaration, role_span) {
+            return;
+        }
+        if !self.intrinsic_parameters_have_required_syntax(
+            intrinsic,
+            function_declaration,
+            role_span,
+        ) {
+            return;
+        }
+
+        self.valid_intrinsic_claims[intrinsic.ordinal()] = Some(ValidatedKernelIntrinsicClaim {
+            declaration: kernel,
+            function_declaration,
+        });
+    }
+
+    /// Requires one callable role to use function-declaration syntax.
+    fn require_intrinsic_function_declaration(
+        &mut self,
+        intrinsic: KernelIntrinsic,
+        kernel: &'syntax KernelDeclarationSyntax,
+        role_span: Span,
+    ) -> Option<&'syntax KernelFunctionDeclarationSyntax> {
+        let KernelDeclarationKindSyntax::Function(function_declaration) = kernel.kind() else {
+            let KernelDeclarationKindSyntax::Type(type_declaration) = kernel.kind() else {
+                unreachable!("kernel syntax has exactly two declaration kinds")
+            };
+            self.diagnostics.push(
+                Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "compiler-kernel role `{}` requires a function declaration",
+                        intrinsic.role_name()
+                    ),
+                    Label::new(
+                        type_declaration.type_token().span(),
+                        format!(
+                            "declare this role with `func {}`",
+                            intrinsic.declaration_name()
+                        ),
+                    ),
+                )
+                .with_secondary_label(Label::new(
+                    role_span,
+                    "this intrinsic role requires `func` syntax",
+                )),
+            );
+            return None;
+        };
+
+        Some(function_declaration)
+    }
+
+    /// Checks the fixed source name owned by an intrinsic identity.
+    fn intrinsic_declaration_has_fixed_name(
+        &mut self,
+        intrinsic: KernelIntrinsic,
+        function_declaration: &KernelFunctionDeclarationSyntax,
+        role_span: Span,
+    ) -> bool {
+        let signature = function_declaration.signature();
+        if signature.name().text() != intrinsic.declaration_name() {
+            self.diagnostics.push(
+                Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "compiler-kernel role `{}` must declare `{}`",
+                        intrinsic.role_name(),
+                        intrinsic.declaration_name()
+                    ),
+                    Label::new(
+                        signature.name().span(),
+                        format!("expected `{}` for this role", intrinsic.declaration_name()),
+                    ),
+                )
+                .with_secondary_label(Label::new(
+                    role_span,
+                    "this role fixes the intrinsic declaration name",
+                )),
+            );
+            return false;
+        }
+
+        true
+    }
+
+    /// Checks the parameter-list syntax needed before type resolution.
+    ///
+    /// Arity must match before parameter slots can be paired with their static
+    /// contracts. Once paired, three independent checks accumulate diagnostics
+    /// in source order rather than hiding one malformed slot behind another.
+    fn intrinsic_parameters_have_required_syntax(
+        &mut self,
+        intrinsic: KernelIntrinsic,
+        function_declaration: &KernelFunctionDeclarationSyntax,
+        role_span: Span,
+    ) -> bool {
+        let signature = function_declaration.signature();
+        let expected = intrinsic.signature();
+        let written_parameters = signature.parameters().parameters();
+        if written_parameters.len() != expected.parameters().len() {
+            self.diagnostics.push(
+                Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "compiler-kernel role `{}` requires {} parameters",
+                        intrinsic.role_name(),
+                        expected.parameters().len()
+                    ),
+                    Label::new(
+                        signature.parameters().span(),
+                        format!(
+                            "this declaration has {} parameters",
+                            written_parameters.len()
+                        ),
+                    ),
+                )
+                .with_secondary_label(Label::new(
+                    role_span,
+                    "this role fixes the intrinsic callable signature",
+                )),
+            );
+            return false;
+        }
+
+        let mut first_internal_names = std::collections::HashMap::<&str, Span>::new();
+        let mut shape_is_valid = true;
+        for (ordinal, (written, expected)) in written_parameters
+            .iter()
+            .zip(expected.parameters())
+            .enumerate()
+        {
+            shape_is_valid &=
+                self.record_unique_intrinsic_parameter_name(written, &mut first_internal_names);
+            shape_is_valid &= self.intrinsic_parameter_has_required_label(
+                intrinsic, ordinal, written, *expected, role_span,
+            );
+            shape_is_valid &=
+                self.intrinsic_parameter_has_explicit_type(intrinsic, ordinal, written, role_span);
+        }
+
+        shape_is_valid
+    }
+
+    /// Records an internal name, diagnosing a repeated parameter binding.
+    fn record_unique_intrinsic_parameter_name<'name>(
+        &mut self,
+        written: &'name ParameterSyntax,
+        first_internal_names: &mut std::collections::HashMap<&'name str, Span>,
+    ) -> bool {
+        if let Some(first_span) = first_internal_names.get(written.internal_name().text()) {
+            self.diagnostics.push(
+                Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "duplicate internal parameter name `{}`",
+                        written.internal_name().text()
+                    ),
+                    Label::new(
+                        written.internal_name().span(),
+                        "this internal name is repeated",
+                    ),
+                )
+                .with_secondary_label(Label::new(*first_span, "first declared here")),
+            );
+            return false;
+        }
+
+        first_internal_names.insert(
+            written.internal_name().text(),
+            written.internal_name().span(),
+        );
+        true
+    }
+
+    /// Checks the external label that participates in callable identity.
+    fn intrinsic_parameter_has_required_label(
+        &mut self,
+        intrinsic: KernelIntrinsic,
+        ordinal: usize,
+        written: &ParameterSyntax,
+        expected: KernelIntrinsicParameterContract,
+        role_span: Span,
+    ) -> bool {
+        let actual_label = written.external_label().map(|label| label.text());
+        if actual_label == expected.external_label() {
+            return true;
+        }
+
+        let (span, label) = match written.external_label() {
+            Some(label) => (
+                label.span(),
+                match expected.external_label() {
+                    Some(expected) => format!("expected external label `{expected}`"),
+                    None => "this intrinsic parameter is positional".to_owned(),
+                },
+            ),
+            None => (
+                written.internal_name().span(),
+                format!(
+                    "write external label `{}` before this internal name",
+                    expected
+                        .external_label()
+                        .expect("a missing label mismatch requires an expected label")
+                ),
+            ),
+        };
+        let message = match expected.external_label() {
+            Some(expected) => format!(
+                "compiler-kernel role `{}` parameter {} must use external label `{expected}`",
+                intrinsic.role_name(),
+                ordinal + 1
+            ),
+            None => format!(
+                "compiler-kernel role `{}` parameter {} must be unlabeled",
+                intrinsic.role_name(),
+                ordinal + 1
+            ),
+        };
+        self.diagnostics.push(
+            Diagnostic::new(Severity::Error, message, Label::new(span, label))
+                .with_secondary_label(Label::new(
+                    role_span,
+                    "this role fixes the intrinsic callable signature",
+                )),
+        );
+        false
+    }
+
+    /// Requires an annotation whose meaning can be resolved after binding.
+    fn intrinsic_parameter_has_explicit_type(
+        &mut self,
+        intrinsic: KernelIntrinsic,
+        ordinal: usize,
+        written: &ParameterSyntax,
+        role_span: Span,
+    ) -> bool {
+        if written.type_expression().is_some() {
+            return true;
+        }
+
+        self.diagnostics.push(
+            Diagnostic::new(
+                Severity::Error,
+                format!(
+                    "compiler-kernel role `{}` parameter {} must declare a type",
+                    intrinsic.role_name(),
+                    ordinal + 1
+                ),
+                Label::new(
+                    written.span(),
+                    "a kernel callable parameter cannot use a contextual type",
+                ),
+            )
+            .with_secondary_label(Label::new(
+                role_span,
+                "this role fixes the intrinsic callable signature",
+            )),
+        );
+        false
     }
 
     /// Adds stable missing-role diagnostics, then publishes only a full product.
@@ -375,7 +760,7 @@ impl<'syntax> KernelSyntaxValidator<'syntax> {
         component_span: Span,
     ) -> Result<ValidatedKernelSyntax<'syntax>, SemanticError> {
         for role in KernelPrimitiveTypeRole::ALL.iter().copied() {
-            if self.claimed_roles[role.ordinal()].is_none() {
+            if self.claimed_primitive_roles[role.ordinal()].is_none() {
                 self.diagnostics.push(Diagnostic::new(
                     Severity::Error,
                     format!("missing compiler-kernel role `{}`", role.role_name()),
@@ -389,6 +774,21 @@ impl<'syntax> KernelSyntaxValidator<'syntax> {
                 ));
             }
         }
+        for intrinsic in KernelIntrinsic::ALL.iter().copied() {
+            if self.claimed_intrinsic_roles[intrinsic.ordinal()].is_none() {
+                self.diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    format!("missing compiler-kernel role `{}`", intrinsic.role_name()),
+                    Label::new(
+                        component_span,
+                        format!(
+                            "the compiler-owned kernel must claim `{}` exactly once",
+                            intrinsic.role_name()
+                        ),
+                    ),
+                ));
+            }
+        }
 
         if !self.diagnostics.is_empty() {
             return Err(SemanticError {
@@ -397,19 +797,31 @@ impl<'syntax> KernelSyntaxValidator<'syntax> {
         }
 
         let [Some(type_type), Some(unit_type), Some(bool_type), Some(int_type), Some(int32_type)] =
-            self.valid_claims
+            self.valid_primitive_claims
         else {
             unreachable!("diagnostic-free kernel validation completed every primitive role")
         };
+        let [Some(widen), Some(add), Some(subtract), Some(multiply), Some(less_than)] =
+            self.valid_intrinsic_claims
+        else {
+            unreachable!("diagnostic-free kernel validation completed every intrinsic role")
+        };
         Ok(ValidatedKernelSyntax {
             component_span,
-            claims: [type_type, unit_type, bool_type, int_type, int32_type],
+            primitive_claims: [type_type, unit_type, bool_type, int_type, int32_type],
+            intrinsic_claims: [widen, add, subtract, multiply, less_than],
         })
     }
 }
 
-const WIDEN_INT32_TO_INT_PARAMETERS: &[BuiltinType] = &[BuiltinType::Int32];
-const INT32_BINARY_PARAMETERS: &[BuiltinType] = &[BuiltinType::Int32, BuiltinType::Int32];
+const WIDEN_INT32_TO_INT_PARAMETERS: &[KernelIntrinsicParameterContract] =
+    &[KernelIntrinsicParameterContract::unlabeled(
+        KernelPrimitiveTypeRole::Int32,
+    )];
+const INT32_BINARY_PARAMETERS: &[KernelIntrinsicParameterContract] = &[
+    KernelIntrinsicParameterContract::unlabeled(KernelPrimitiveTypeRole::Int32),
+    KernelIntrinsicParameterContract::unlabeled(KernelPrimitiveTypeRole::Int32),
+];
 
 /// Identifies one irreducible runtime operation exposed to embedded prelude source.
 ///
@@ -435,7 +847,7 @@ pub enum KernelIntrinsic {
 }
 
 impl KernelIntrinsic {
-    /// Exhaustively lists the provisional runtime-kernel callable inventory.
+    /// Exhaustively lists the current runtime-kernel callable inventory.
     ///
     pub const ALL: &'static [Self] = &[
         Self::WidenInt32ToInt,
@@ -444,6 +856,17 @@ impl KernelIntrinsic {
         Self::CheckedMultiplyInt32,
         Self::SignedLessThanInt32,
     ];
+
+    /// Returns the exact spelling accepted inside `kernel(role)`.
+    pub const fn role_name(self) -> &'static str {
+        match self {
+            Self::WidenInt32ToInt => "widen_int32_to_int",
+            Self::CheckedAddInt32 => "checked_add_int32",
+            Self::CheckedSubtractInt32 => "checked_subtract_int32",
+            Self::CheckedMultiplyInt32 => "checked_multiply_int32",
+            Self::SignedLessThanInt32 => "signed_less_than_int32",
+        }
+    }
 
     /// Returns the hidden declaration name visible only to embedded prelude source.
     ///
@@ -461,20 +884,72 @@ impl KernelIntrinsic {
     ///
     pub const fn signature(self) -> KernelIntrinsicSignature {
         match self {
-            Self::WidenInt32ToInt => {
-                KernelIntrinsicSignature::new(WIDEN_INT32_TO_INT_PARAMETERS, BuiltinType::Int)
-            }
+            Self::WidenInt32ToInt => KernelIntrinsicSignature::new(
+                WIDEN_INT32_TO_INT_PARAMETERS,
+                KernelPrimitiveTypeRole::Int,
+            ),
             Self::CheckedAddInt32 | Self::CheckedSubtractInt32 | Self::CheckedMultiplyInt32 => {
-                KernelIntrinsicSignature::new(INT32_BINARY_PARAMETERS, BuiltinType::Int32)
+                KernelIntrinsicSignature::new(
+                    INT32_BINARY_PARAMETERS,
+                    KernelPrimitiveTypeRole::Int32,
+                )
             }
-            Self::SignedLessThanInt32 => {
-                KernelIntrinsicSignature::new(INT32_BINARY_PARAMETERS, BuiltinType::Bool)
-            }
+            Self::SignedLessThanInt32 => KernelIntrinsicSignature::new(
+                INT32_BINARY_PARAMETERS,
+                KernelPrimitiveTypeRole::Bool,
+            ),
         }
+    }
+
+    pub(crate) const fn ordinal(self) -> usize {
+        match self {
+            Self::WidenInt32ToInt => 0,
+            Self::CheckedAddInt32 => 1,
+            Self::CheckedSubtractInt32 => 2,
+            Self::CheckedMultiplyInt32 => 3,
+            Self::SignedLessThanInt32 => 4,
+        }
+    }
+
+    fn from_role_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|intrinsic| intrinsic.role_name() == name)
     }
 }
 
-/// A kernel callable signature before its built-in types acquire a program owner.
+/// One identity-owned parameter slot in a static intrinsic contract.
+///
+/// External labels participate in callable identity. The type role names one
+/// required source-backed primitive rather than duplicating its source spelling
+/// or accepting an arbitrary built-in descriptor with no kernel declaration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KernelIntrinsicParameterContract {
+    external_label: Option<&'static str>,
+    type_role: KernelPrimitiveTypeRole,
+}
+
+impl KernelIntrinsicParameterContract {
+    const fn unlabeled(type_role: KernelPrimitiveTypeRole) -> Self {
+        Self {
+            external_label: None,
+            type_role,
+        }
+    }
+
+    /// Returns the exact external label required at this parameter slot.
+    pub const fn external_label(self) -> Option<&'static str> {
+        self.external_label
+    }
+
+    /// Returns the source-backed primitive role required at this slot.
+    pub const fn type_role(self) -> KernelPrimitiveTypeRole {
+        self.type_role
+    }
+}
+
+/// A kernel callable signature before primitive roles acquire a program owner.
 ///
 /// This descriptor is the static authority suitable for auditing the kernel
 /// inventory. It cannot contain `CheckedTypeTerm`, whose identity is meaningful
@@ -482,44 +957,85 @@ impl KernelIntrinsic {
 ///
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct KernelIntrinsicSignature {
-    parameter_types: &'static [BuiltinType],
-    return_type: BuiltinType,
+    parameters: &'static [KernelIntrinsicParameterContract],
+    return_type_role: KernelPrimitiveTypeRole,
 }
 
 impl KernelIntrinsicSignature {
-    const fn new(parameter_types: &'static [BuiltinType], return_type: BuiltinType) -> Self {
+    const fn new(
+        parameters: &'static [KernelIntrinsicParameterContract],
+        return_type_role: KernelPrimitiveTypeRole,
+    ) -> Self {
         Self {
-            parameter_types,
-            return_type,
+            parameters,
+            return_type_role,
         }
     }
 
-    /// Returns positional parameter types in call order.
-    ///
-    pub const fn parameter_types(self) -> &'static [BuiltinType] {
-        self.parameter_types
+    /// Returns ordered label-and-type contracts in declaration order.
+    pub const fn parameters(self) -> &'static [KernelIntrinsicParameterContract] {
+        self.parameters
     }
 
-    /// Returns the built-in result type of the callable.
-    ///
-    pub const fn return_type(self) -> BuiltinType {
-        self.return_type
+    /// Returns the source-backed primitive role required for the result.
+    pub const fn return_type_role(self) -> KernelPrimitiveTypeRole {
+        self.return_type_role
     }
 }
 
-/// A kernel callable signature instantiated under one semantic-program owner.
+/// One owner-qualified parameter in a checked intrinsic signature.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckedKernelIntrinsicParameter {
+    external_label: Option<String>,
+    checked_type: CheckedTypeTerm,
+}
+
+impl CheckedKernelIntrinsicParameter {
+    pub(crate) fn new(external_label: Option<String>, checked_type: CheckedTypeTerm) -> Self {
+        Self {
+            external_label,
+            checked_type,
+        }
+    }
+
+    /// Returns the external label represented by this parameter.
+    pub fn external_label(&self) -> Option<&str> {
+        self.external_label.as_deref()
+    }
+
+    /// Returns this parameter's owner-qualified type.
+    pub fn checked_type(&self) -> CheckedTypeTerm {
+        self.checked_type
+    }
+}
+
+/// One owner-qualified compiler-kernel callable signature.
 ///
+/// Unlike the program-independent [`KernelIntrinsicSignature`], this
+/// representation can hold either a written signature resolved through one
+/// program's kernel scope or the static contract instantiated under that same
+/// owner. Declaration content retains the former only after those independent
+/// values compare equal.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CheckedKernelIntrinsicSignature {
-    parameter_types: Vec<CheckedTypeTerm>,
+    parameters: Vec<CheckedKernelIntrinsicParameter>,
     return_type: CheckedTypeTerm,
 }
 
 impl CheckedKernelIntrinsicSignature {
-    /// Returns owner-qualified positional parameter types in call order.
-    ///
-    pub fn parameter_types(&self) -> &[CheckedTypeTerm] {
-        &self.parameter_types
+    pub(crate) fn new(
+        parameters: Vec<CheckedKernelIntrinsicParameter>,
+        return_type: CheckedTypeTerm,
+    ) -> Self {
+        Self {
+            parameters,
+            return_type,
+        }
+    }
+
+    /// Returns owner-qualified parameters in declaration order.
+    pub fn parameters(&self) -> &[CheckedKernelIntrinsicParameter] {
+        &self.parameters
     }
 
     /// Returns the owner-qualified result type of the callable.
@@ -530,20 +1046,24 @@ impl CheckedKernelIntrinsicSignature {
 }
 
 impl TypeStore {
-    /// Instantiates a static kernel signature under this exact semantic owner.
-    ///
+    /// Instantiates the independent intrinsic contract under this owner.
     pub fn instantiate_kernel_intrinsic_signature(
         &self,
         signature: KernelIntrinsicSignature,
     ) -> CheckedKernelIntrinsicSignature {
         CheckedKernelIntrinsicSignature {
-            parameter_types: signature
-                .parameter_types()
+            parameters: signature
+                .parameters()
                 .iter()
                 .copied()
-                .map(|type_| self.checked_builtin_type(type_))
+                .map(|parameter| {
+                    CheckedKernelIntrinsicParameter::new(
+                        parameter.external_label().map(str::to_owned),
+                        parameter.type_role().checked_type(self),
+                    )
+                })
                 .collect(),
-            return_type: self.checked_builtin_type(signature.return_type()),
+            return_type: signature.return_type_role().checked_type(self),
         }
     }
 }

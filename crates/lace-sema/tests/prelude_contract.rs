@@ -471,6 +471,29 @@ fn malformed_standard_operator_signature_and_kernel_meaning_are_rejected() {
 }
 
 #[test]
+fn a_same_spelled_prelude_function_cannot_satisfy_kernel_wrapper_validation() {
+    let ordinary_impostor =
+        "func __lace_checked_add_int32(shadow left: Int32, right: Int32) -> Int32 { return left }\n";
+    let malformed = format!("{ordinary_impostor}{STANDARD_PRELUDE}").replacen(
+        "return __lace_checked_add_int32(left, right)",
+        "return __lace_checked_add_int32(shadow: left, right)",
+        1,
+    );
+    assert_ne!(
+        malformed,
+        format!("{ordinary_impostor}{STANDARD_PRELUDE}"),
+        "the wrapper call must select the ordinary labeled overload",
+    );
+
+    assert_invalid_role(
+        &malformed,
+        "",
+        "Int32.+",
+        "standard wrapper must return the corresponding kernel call with its parameters in order",
+    );
+}
+
+#[test]
 fn standard_precedence_identity_cannot_be_supplied_by_user_source() {
     let malformed = STANDARD_PRELUDE.replacen(
         "precedence AdditionPrecedence\n{",
@@ -661,6 +684,14 @@ fn assert_exact_kernel_wrapper(
         panic!("a standard wrapper should call kernel-intrinsic content");
     };
 
+    assert_eq!(
+        call.callee(),
+        checked
+            .kernel()
+            .intrinsic_declarations()
+            .declaration(expected_intrinsic),
+        "a standard wrapper must call the trusted declaration, not a same-spelled callable",
+    );
     assert_eq!(intrinsic.intrinsic(), expected_intrinsic);
     assert!(call.evidence_arguments().is_empty());
     let [left_argument, right_argument] = call.arguments() else {

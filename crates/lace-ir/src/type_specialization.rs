@@ -1633,8 +1633,7 @@ impl LinkageEncoder<'_> {
             crate::GenericLIRBindingOrigin::Source { .. } => "source",
             crate::GenericLIRBindingOrigin::Prelude { .. } => "prelude",
             crate::GenericLIRBindingOrigin::Synthesized { .. }
-            | crate::GenericLIRBindingOrigin::Kernel
-            | crate::GenericLIRBindingOrigin::TransitionalKernelIntrinsic => {
+            | crate::GenericLIRBindingOrigin::Kernel { .. } => {
                 unreachable!("published nominal structs originate in source or the prelude")
             }
         };
@@ -2116,8 +2115,7 @@ mod tests {
                 crate::GenericLIRBindingOrigin::Prelude { .. } => prelude = Some(definition.id()),
                 crate::GenericLIRBindingOrigin::Source { .. } => user = Some(definition.id()),
                 crate::GenericLIRBindingOrigin::Synthesized { .. }
-                | crate::GenericLIRBindingOrigin::Kernel
-                | crate::GenericLIRBindingOrigin::TransitionalKernelIntrinsic => {
+                | crate::GenericLIRBindingOrigin::Kernel { .. } => {
                     panic!("the fixture should contain only source-authored structs")
                 }
             }

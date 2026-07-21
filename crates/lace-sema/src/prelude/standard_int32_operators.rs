@@ -444,14 +444,12 @@ impl SemanticChecker<'_> {
         if !call.evidence_arguments().is_empty() || call.arguments().len() != 2 {
             return false;
         }
-        let Some(DeclContentKind::KernelIntrinsic(intrinsic)) = self
-            .declarations
-            .content(call.callee().content())
-            .map(|content| content.kind())
-        else {
-            return false;
-        };
-        if intrinsic.intrinsic() != expected_intrinsic {
+        let expected_declaration = self
+            .checked_kernel
+            .expect("prelude validation runs after complete kernel bootstrap")
+            .intrinsic_declarations()
+            .declaration(expected_intrinsic);
+        if call.callee() != expected_declaration {
             return false;
         }
 

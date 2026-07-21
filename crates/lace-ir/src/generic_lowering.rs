@@ -806,10 +806,13 @@ impl<'program> Lowerer<'program> {
                     role: lower_synthesized_role(origin.role()),
                     diagnostic_anchor: origin.diagnostic_anchor(),
                 },
-                DeclOrigin::Kernel(_) => GenericLIRBindingOrigin::Kernel,
-                DeclOrigin::TransitionalKernelIntrinsic => {
-                    GenericLIRBindingOrigin::TransitionalKernelIntrinsic
-                }
+                DeclOrigin::Kernel(_) => GenericLIRBindingOrigin::Kernel {
+                    declaration_span: self
+                        .program
+                        .declarations()
+                        .declaration_span_for_binding(key)
+                        .expect("kernel binding retains its trusted declaration span"),
+                },
             };
             self.bindings[index] = Some(GenericLIRBinding {
                 id: GenericLIRBindingID::new(self.owner, index),

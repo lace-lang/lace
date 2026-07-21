@@ -1,4 +1,4 @@
-// Compiler-owned declarations for Lace's named primitive types.
+// Compiler-owned declarations for Lace's named primitive types and operations.
 //
 // This file is ordinary source input to the compiler front end, but the
 // `kernel(role)` claims below acquire authority only when the driver supplies
@@ -10,3 +10,9 @@ kernel(unit_type) type Unit;
 kernel(bool_type) type Bool;
 kernel(int_type) type Int;
 kernel(int32_type) type Int32;
+
+kernel(widen_int32_to_int) func __lace_widen_int32_to_int(value: Int32) -> Int;
+kernel(checked_add_int32) func __lace_checked_add_int32(left: Int32, right: Int32) -> Int32;
+kernel(checked_subtract_int32) func __lace_checked_subtract_int32(left: Int32, right: Int32) -> Int32;
+kernel(checked_multiply_int32) func __lace_checked_multiply_int32(left: Int32, right: Int32) -> Int32;
+kernel(signed_less_than_int32) func __lace_signed_less_than_int32(left: Int32, right: Int32) -> Bool;

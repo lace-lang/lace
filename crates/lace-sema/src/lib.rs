@@ -46,12 +46,14 @@
 //!
 //! Semantic checking is one atomic request:
 //!
-//! 1. The complete trusted [`KernelSyntaxInput`] is validated before a checker
-//!    or semantic-program owner exists. A malformed kernel therefore returns
-//!    only kernel-source diagnostics and cannot publish partial semantic state.
-//! 2. A checker allocates a fresh program owner and empty stores, then binds the
-//!    validated primitive declarations to the owner's canonical type terms and
-//!    publishes one complete kernel registry before later source lookup.
+//! 1. The trusted [`KernelSyntaxInput`] passes a complete structural role gate
+//!    before a checker or semantic-program owner exists. Malformed role, kind,
+//!    name, arity, label, and annotation structure therefore returns only
+//!    kernel-source diagnostics.
+//! 2. A checker allocates a fresh owner, binds the validated primitive names to
+//!    canonical terms, resolves every written intrinsic signature through that
+//!    kernel scope, and publishes one complete kernel registry only after all
+//!    five source signatures match their independent compiler contracts.
 //! 3. All supplied declaration chunks and literate declaration definitions are
 //!    indexed before bodies are checked, making forward references independent
 //!    of source order.
@@ -154,9 +156,10 @@ pub use identity::{
     StructConstructorID, StructID, SubstitutionEnvironmentID, SyntaxID, TypeID,
 };
 pub use kernel::{
-    CheckedKernel, CheckedKernelIntrinsicSignature, KernelIntrinsic, KernelIntrinsicSignature,
-    KernelPrimitiveTypeRole, KernelPrimitiveTypeRoles, KernelSyntaxInput, EMBEDDED_KERNEL_SOURCE,
-    EMBEDDED_KERNEL_SOURCE_NAME,
+    CheckedKernel, CheckedKernelIntrinsicParameter, CheckedKernelIntrinsicSignature,
+    KernelIntrinsic, KernelIntrinsicDeclarations, KernelIntrinsicParameterContract,
+    KernelIntrinsicSignature, KernelPrimitiveTypeRole, KernelPrimitiveTypeRoles, KernelSyntaxInput,
+    EMBEDDED_KERNEL_SOURCE, EMBEDDED_KERNEL_SOURCE_NAME,
 };
 pub use locals::{
     HIRAssignmentStatement, HIRBindingPattern, HIRBindingStatement, HIRLocalBinding, HIRLocalPlace,
@@ -239,13 +242,13 @@ use lace_syntax::{
     FunctionRequirementSyntax, FunctionSignatureSyntax, FunctionTypeExpressionSyntax,
     GenericApplicationExpressionSyntax, GenericParameterSyntax, IdentifierExpressionSyntax,
     IfStatementSyntax, ImplementationDeclarationSyntax, InfixOperatorSequenceExpressionSyntax,
-    InterfaceDeclarationSyntax, InterfaceRequirementSyntax, KernelDeclarationSyntax, ModuleSyntax,
-    ParameterSyntax, ParsedDeclarationScrapReference, ParsedStatementScrapReference,
-    ParsedStructBodyScrapReference, ReturnStatementSyntax, ScrapReferenceStatementSyntax,
-    ScrapReferenceSyntax, SimpleBindingPatternAtomSyntax, SomeExpressionSyntax,
-    StatementSequenceSyntax, StatementSyntax, StoredFieldDeclarationSyntax,
-    StoredFieldIntroducerSyntax, StructBodyElementSyntax, StructDeclarationSyntax,
-    WhereClauseSyntax, WhereConstraintSyntax,
+    InterfaceDeclarationSyntax, InterfaceRequirementSyntax, KernelDeclarationSyntax,
+    KernelFunctionDeclarationSyntax, ModuleSyntax, ParameterSyntax,
+    ParsedDeclarationScrapReference, ParsedStatementScrapReference, ParsedStructBodyScrapReference,
+    ReturnStatementSyntax, ScrapReferenceStatementSyntax, ScrapReferenceSyntax,
+    SimpleBindingPatternAtomSyntax, SomeExpressionSyntax, StatementSequenceSyntax, StatementSyntax,
+    StoredFieldDeclarationSyntax, StoredFieldIntroducerSyntax, StructBodyElementSyntax,
+    StructDeclarationSyntax, WhereClauseSyntax, WhereConstraintSyntax,
 };
 
 /// Checks one parsed module against the compiler kernel only.
@@ -255,9 +258,11 @@ use lace_syntax::{
 /// retained for semantic tests and tools that need to isolate kernel behavior.
 /// `kernel` is the explicit trust boundary: callers must parse it in the same
 /// source-identity domain as `module` and deliberately construct
-/// [`KernelSyntaxInput`]. Its complete role inventory is validated before a
-/// semantic-program owner exists, so malformed kernel input returns only
-/// kernel-source diagnostics and `module` is not inspected.
+/// [`KernelSyntaxInput`]. Its complete role inventory and closed callable shape
+/// are validated before a semantic-program owner exists. Written callable
+/// types are then resolved through the freshly bound primitive declarations;
+/// any failure in either gate returns only kernel-source diagnostics and
+/// `module` is not inspected.
 ///
 /// The current semantic surface supports exact external-label matching for
 /// unique functions, ordinary overloads, and inferred or explicit generic
@@ -301,7 +306,7 @@ pub fn check_module(
 /// first-slice scope. Call [`check_module_with_scrap_input`] when the module may
 /// also contain struct-body references.
 ///
-/// `kernel` has the explicit trust and pre-state failure contract described by
+/// `kernel` has the explicit trust and short-circuit contract described by
 /// [`check_module`].
 ///
 pub fn check_module_with_scraps(
@@ -326,7 +331,7 @@ pub fn check_module_with_scraps(
 /// `module_code_block_index` and every coordinate in `scraps` must be local to
 /// the same source document.
 ///
-/// `kernel` has the explicit trust and pre-state failure contract described by
+/// `kernel` has the explicit trust and short-circuit contract described by
 /// [`check_module`].
 ///
 pub fn check_module_with_scrap_input(
@@ -354,7 +359,7 @@ pub fn check_module_with_scrap_input(
 /// same-name groups and canonical same-signature function redeclarations are
 /// diagnosed before bodies.
 ///
-/// `kernel` has the explicit trust and pre-state failure contract described by
+/// `kernel` has the explicit trust and short-circuit contract described by
 /// [`check_module`].
 ///
 pub fn check_modules_with_scraps(
@@ -381,7 +386,7 @@ pub fn check_modules_with_scraps(
 /// grammars. Every reference and module chunk must use code-block indexes local
 /// to the same source document.
 ///
-/// `kernel` has the explicit trust and pre-state failure contract described by
+/// `kernel` has the explicit trust and short-circuit contract described by
 /// [`check_module`].
 ///
 pub fn check_modules_with_scrap_input(
@@ -391,7 +396,7 @@ pub fn check_modules_with_scrap_input(
 ) -> Result<CheckedProgram, SemanticError> {
     let validated_kernel = kernel::ValidatedKernelSyntax::validate(kernel)?;
     let mut checker = SemanticChecker::new_with_scrap_input(scraps);
-    checker.bootstrap_kernel(validated_kernel);
+    checker.bootstrap_kernel(validated_kernel)?;
     checker.check_modules(None, modules)
 }
 
@@ -404,7 +409,7 @@ pub fn check_modules_with_scrap_input(
 /// compatibility seam omits struct-body scraps; use
 /// [`check_modules_with_prelude_and_scrap_input`] when those may occur.
 ///
-/// `kernel` has the explicit trust and pre-state failure contract described by
+/// `kernel` has the explicit trust and short-circuit contract described by
 /// [`check_module`].
 ///
 pub fn check_modules_with_prelude_and_scraps(
@@ -431,7 +436,7 @@ pub fn check_modules_with_prelude_and_scraps(
 /// The prelude remains a separate dependency domain; `scraps` describes only
 /// the one source document represented by `modules`.
 ///
-/// `kernel` has the explicit trust and pre-state failure contract described by
+/// `kernel` has the explicit trust and short-circuit contract described by
 /// [`check_module`]; kernel validation finishes before either the prelude or
 /// user modules are inspected.
 ///
@@ -443,7 +448,7 @@ pub fn check_modules_with_prelude_and_scrap_input(
 ) -> Result<CheckedProgram, SemanticError> {
     let validated_kernel = kernel::ValidatedKernelSyntax::validate(kernel)?;
     let mut checker = SemanticChecker::new_with_scrap_input(scraps);
-    checker.bootstrap_kernel(validated_kernel);
+    checker.bootstrap_kernel(validated_kernel)?;
     checker.check_modules(Some(prelude), modules)
 }
 
@@ -3323,7 +3328,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             &[],
             statement_scrap_references,
         ));
-        checker.bootstrap_kernel(validated_kernel);
+        checker
+            .bootstrap_kernel(validated_kernel)
+            .expect("a white-box checker requires valid kernel callable signatures");
         checker
     }
 
@@ -3368,13 +3375,17 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
     }
 
-    /// Commits a completely validated kernel into otherwise empty semantic state.
+    /// Resolves and atomically publishes a structurally valid kernel.
     ///
-    /// Validation occurs before this checker is constructed. Binding is
-    /// therefore infallible and cannot expose a partial registry. Transitional
-    /// callables are installed only after the complete source-backed primitive
-    /// product exists, making the temporary exception mechanically visible.
-    fn bootstrap_kernel(&mut self, validated: kernel::ValidatedKernelSyntax<'_>) {
+    /// Primitive declarations enter the kernel scope first because their exact
+    /// source identities give meaning to callable type expressions. Every
+    /// intrinsic signature is then resolved and compared while the callable
+    /// declarations themselves remain unbound. Only a diagnostic-free complete
+    /// set is committed to the declaration graph and `CheckedKernel` registry.
+    fn bootstrap_kernel(
+        &mut self,
+        validated: kernel::ValidatedKernelSyntax<'_>,
+    ) -> Result<(), SemanticError> {
         assert!(
             self.checked_kernel.is_none(),
             "one semantic checker bootstraps its kernel exactly once"
@@ -3390,14 +3401,233 @@ impl<'syntax> SemanticChecker<'syntax> {
             )
         });
         let primitive_types = KernelPrimitiveTypeRoles::new(primitive_declarations);
+        let mut checked_signatures = Vec::with_capacity(KernelIntrinsic::ALL.len());
+        for intrinsic in KernelIntrinsic::ALL.iter().copied() {
+            let claim = validated.intrinsic_claim(intrinsic);
+            checked_signatures.push(self.check_kernel_intrinsic_signature(
+                intrinsic,
+                claim.declaration().prefix().role().span(),
+                claim.function_declaration(),
+            ));
+        }
+
+        if !self.diagnostics.is_empty() {
+            return Err(SemanticError {
+                diagnostics: std::mem::take(&mut self.diagnostics),
+            });
+        }
+        let checked_signatures: [CheckedKernelIntrinsicSignature; KernelIntrinsic::ALL.len()] =
+            checked_signatures
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("all intrinsic signatures were checked"));
+        let intrinsic_declarations = std::array::from_fn(|index| {
+            let intrinsic = KernelIntrinsic::ALL[index];
+            let claim = validated.intrinsic_claim(intrinsic);
+            self.declarations.bind_kernel_intrinsic(
+                intrinsic,
+                claim.declaration(),
+                claim.function_declaration(),
+                checked_signatures[index].clone(),
+            )
+        });
         self.checked_kernel = Some(CheckedKernel::new(
             validated.component_span(),
             self.declarations.kernel_scope(),
             primitive_types,
+            KernelIntrinsicDeclarations::new(intrinsic_declarations),
         ));
 
-        self.declarations
-            .install_transitional_kernel_intrinsic_bindings(&primitive_types);
+        Ok(())
+    }
+
+    /// Resolves one source signature and checks its identity-owned contract.
+    ///
+    /// Each signature owns an inference root so ordinary type-resolution
+    /// diagnostics remain attached to its source boundary. Parameters and the
+    /// result are resolved into retained source evidence while that root is
+    /// active, then the root is closed before the evidence can be published.
+    fn check_kernel_intrinsic_signature(
+        &mut self,
+        intrinsic: KernelIntrinsic,
+        role_span: Span,
+        declaration: &KernelFunctionDeclarationSyntax,
+    ) -> CheckedKernelIntrinsicSignature {
+        let signature_span = declaration.signature().span();
+        let root = self
+            .solver
+            .begin_inference_root(
+                &self.types,
+                None,
+                InferenceRootBoundary::Declaration(signature_span),
+            )
+            .expect("each kernel signature begins one independent inference root");
+        let expected = intrinsic.signature();
+
+        // Resolve each written slot through the now-populated kernel scope. A
+        // poisoned term represents an ordinary source error such as an unknown
+        // type; its helper suppresses the redundant derived role mismatch.
+        let parameters = declaration
+            .signature()
+            .parameters()
+            .parameters()
+            .iter()
+            .zip(expected.parameters())
+            .enumerate()
+            .map(|(ordinal, (written, expected))| {
+                self.check_kernel_intrinsic_parameter(
+                    &root, intrinsic, role_span, ordinal, written, *expected,
+                )
+            })
+            .collect::<Vec<_>>();
+        let return_type = self.check_kernel_intrinsic_result(
+            &root,
+            intrinsic,
+            role_span,
+            declaration.signature().return_type().type_expression(),
+            expected.return_type_role(),
+        );
+
+        // Build the evidence before closing the root because resolution and
+        // diagnostic buffering require its active permission. Closure then
+        // proves that no deferred inference escaped. Any error diagnostics keep
+        // the surrounding bootstrap from publishing this transient evidence.
+        let checked = CheckedKernelIntrinsicSignature::new(parameters, return_type);
+        self.close_kernel_intrinsic_signature_root(signature_span, root);
+        checked
+    }
+
+    /// Resolves and compares one parameter while retaining source labels.
+    fn check_kernel_intrinsic_parameter(
+        &mut self,
+        root: &ActiveInferenceRoot,
+        intrinsic: KernelIntrinsic,
+        role_span: Span,
+        ordinal: usize,
+        written: &ParameterSyntax,
+        expected: KernelIntrinsicParameterContract,
+    ) -> CheckedKernelIntrinsicParameter {
+        let type_expression = written
+            .type_expression()
+            .expect("structural kernel validation requires every parameter annotation");
+        let checked_type = self.resolve_rigid_type_expression(
+            root,
+            type_expression,
+            self.declarations.kernel_scope(),
+            &[],
+        );
+        let expected_type = expected.type_role().checked_type(&self.types);
+
+        // The unknown-type diagnostic that created an error term is the useful
+        // root cause. Comparing that recovery term with Int32 would only add a
+        // consequence of the same defect.
+        if !checked_type.contains_error() && checked_type != expected_type {
+            self.emit_inference_diagnostic(
+                root,
+                Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "compiler-kernel role `{}` parameter {} must have type `{}`",
+                        intrinsic.role_name(),
+                        ordinal + 1,
+                        expected.type_role().declaration_name()
+                    ),
+                    Label::new(
+                        type_expression.span(),
+                        format!(
+                            "expected `{}` at this parameter slot",
+                            expected.type_role().declaration_name()
+                        ),
+                    ),
+                )
+                .with_secondary_label(Label::new(
+                    role_span,
+                    "this role fixes the intrinsic callable signature",
+                )),
+            );
+        }
+
+        CheckedKernelIntrinsicParameter::new(
+            written
+                .external_label()
+                .map(|label| label.text().to_owned()),
+            checked_type,
+        )
+    }
+
+    /// Resolves and compares the result slot of one intrinsic signature.
+    fn check_kernel_intrinsic_result(
+        &mut self,
+        root: &ActiveInferenceRoot,
+        intrinsic: KernelIntrinsic,
+        role_span: Span,
+        return_expression: &ExpressionSyntax,
+        expected_role: KernelPrimitiveTypeRole,
+    ) -> CheckedTypeTerm {
+        let return_type = self.resolve_rigid_type_expression(
+            root,
+            return_expression,
+            self.declarations.kernel_scope(),
+            &[],
+        );
+        let expected_return = expected_role.checked_type(&self.types);
+
+        // As with parameters, a poisoned result already owns a precise source
+        // diagnostic and must not cascade into a static-contract mismatch.
+        if !return_type.contains_error() && return_type != expected_return {
+            self.emit_inference_diagnostic(
+                root,
+                Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "compiler-kernel role `{}` must return `{}`",
+                        intrinsic.role_name(),
+                        expected_role.declaration_name()
+                    ),
+                    Label::new(
+                        return_expression.span(),
+                        format!(
+                            "expected `{}` as this intrinsic result",
+                            expected_role.declaration_name()
+                        ),
+                    ),
+                )
+                .with_secondary_label(Label::new(
+                    role_span,
+                    "this role fixes the intrinsic callable signature",
+                )),
+            );
+        }
+
+        return_type
+    }
+
+    /// Closes one signature root and routes its buffered diagnostics.
+    fn close_kernel_intrinsic_signature_root(
+        &mut self,
+        signature_span: Span,
+        mut root: ActiveInferenceRoot,
+    ) {
+        match self.solver.solve_inference_root(&self.types, &mut root) {
+            Ok(mut solved) => {
+                self.solver
+                    .validate_solved_root(&solved)
+                    .expect("a kernel signature releases only solved checked types");
+                let diagnostics = self
+                    .solver
+                    .finish_inference_root(&mut solved)
+                    .expect("a solved kernel signature root finishes exactly once");
+                self.route_inference_diagnostics(diagnostics);
+            }
+            Err(failure) => {
+                let failed = self
+                    .solver
+                    .close_failed_inference_root(&mut root, failure)
+                    .expect("a failed kernel signature root restores its exact parent");
+                let (diagnostics, reason) = failed.into_parts();
+                self.route_inference_diagnostics(diagnostics);
+                self.diagnose_inference_root_failure(signature_span, reason);
+            }
+        }
     }
 
     fn specialization_context(&self) -> specialization::SpecializationContext<'_> {
@@ -5603,13 +5833,21 @@ impl<'syntax> SemanticChecker<'syntax> {
             .content(declaration.content())
             .map(DeclContent::kind)
         {
-            let signature = intrinsic.checked_signature(&self.types);
+            let signature = intrinsic.checked_signature();
             return CallableSignature {
                 parameters: signature
-                    .parameter_types()
+                    .parameters()
                     .iter()
-                    .copied()
-                    .map(CallableParameterSignature::unlabeled)
+                    .map(|parameter| {
+                        if let Some(label) = parameter.external_label() {
+                            CallableParameterSignature::new(
+                                Some(label.to_owned()),
+                                parameter.checked_type(),
+                            )
+                        } else {
+                            CallableParameterSignature::unlabeled(parameter.checked_type())
+                        }
+                    })
                     .collect(),
                 return_type: signature.return_type(),
                 poisoned: false,

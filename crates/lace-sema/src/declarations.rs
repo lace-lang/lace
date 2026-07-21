@@ -31,15 +31,14 @@ use lace_source::Span;
 use lace_syntax::{
     AliasDeclarationSyntax, ExpressionSyntax, FunctionDeclarationSyntax, FunctionRequirementSyntax,
     ImplementationDeclarationSyntax, InterfaceDeclarationSyntax, InterfaceRequirementSyntax,
-    KernelDeclarationSyntax, KernelTypeDeclarationSyntax, StoredFieldDeclarationSyntax,
-    StructDeclarationSyntax,
+    KernelDeclarationSyntax, KernelFunctionDeclarationSyntax, KernelTypeDeclarationSyntax,
+    StoredFieldDeclarationSyntax, StructDeclarationSyntax,
 };
 
 use crate::{
     CheckedKernelIntrinsicSignature, CheckedTypeTerm, CompileTimeNormalForm, ConformanceEvidence,
-    DeclBindingID, DeclContentID, KernelIntrinsic, KernelPrimitiveTypeRole,
-    KernelPrimitiveTypeRoles, ScopeID, SemanticProgramID, StructID, SubstitutionEnvironmentID,
-    SyntaxID, TypeStore,
+    DeclBindingID, DeclContentID, KernelIntrinsic, KernelPrimitiveTypeRole, ScopeID,
+    SemanticProgramID, StructID, SubstitutionEnvironmentID, SyntaxID,
 };
 
 /// Direct source location for an indexed syntax occurrence.
@@ -71,6 +70,8 @@ impl SourceSyntaxOrigin {
 pub enum IndexedSyntaxKind {
     /// A trusted compiler-kernel primitive type declaration occurrence.
     KernelTypeDeclaration,
+    /// A trusted compiler-kernel intrinsic callable declaration occurrence.
+    KernelFunctionDeclaration,
     /// An alias declaration occurrence.
     AliasDeclaration,
     /// A function declaration occurrence.
@@ -287,12 +288,6 @@ pub enum DeclOrigin {
     Synthesized(SynthesizedDeclOrigin),
     /// The declaration was bound from exact trusted compiler-kernel syntax.
     Kernel(SyntaxID),
-    /// A compiler-kernel callable awaiting its source-backed declaration.
-    ///
-    /// This deliberately conspicuous provenance is temporary. It prevents the
-    /// transitional intrinsic installer from masquerading as source-backed
-    /// bootstrap while callable declarations are completed by later implementation.
-    TransitionalKernelIntrinsic,
 }
 
 /// One logical declaration, with optional lexical lookup participation.
@@ -971,12 +966,15 @@ impl BuiltinTypeDeclContent {
 /// Compiler-known callable content introduced through the declaration graph.
 ///
 /// The exact intrinsic identity owns the hidden declaration spelling and
-/// signature. Declaration content therefore cannot retain a second, forgeable
-/// copy of either contract.
+/// static signature contract. This content separately retains the checked
+/// signature derived from trusted source, but only after bootstrap has proven
+/// that evidence equal to the identity-owned contract. Later semantic queries
+/// can therefore inspect source meaning without treating it as authority.
 ///
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KernelIntrinsicDeclContent {
     intrinsic: KernelIntrinsic,
+    checked_signature: CheckedKernelIntrinsicSignature,
 }
 
 impl KernelIntrinsicDeclContent {
@@ -985,10 +983,12 @@ impl KernelIntrinsicDeclContent {
         self.intrinsic
     }
 
-    /// Instantiates the identity-owned signature under one semantic-program owner.
+    /// Returns checked evidence retained from the written kernel signature.
     ///
-    pub fn checked_signature(&self, types: &TypeStore) -> CheckedKernelIntrinsicSignature {
-        types.instantiate_kernel_intrinsic_signature(self.intrinsic.signature())
+    /// Bootstrap compared this source-derived value with the independent
+    /// identity-owned contract before publishing the declaration.
+    pub fn checked_signature(&self) -> &CheckedKernelIntrinsicSignature {
+        &self.checked_signature
     }
 }
 
@@ -1298,9 +1298,9 @@ pub struct DeclarationIndex {
 impl DeclarationIndex {
     /// Allocates the empty lexical skeleton for one semantic program.
     ///
-    /// Kernel declarations are intentionally absent. The caller must first
-    /// validate trusted kernel syntax, then bind the complete primitive role
-    /// registry, and only then install transitional callable intrinsics.
+    /// Kernel declarations are intentionally absent. The bootstrap caller
+    /// authenticates trusted syntax, binds primitive roles, checks every source
+    /// callable signature, and only then binds the complete intrinsic registry.
     pub(crate) fn new(program: SemanticProgramID) -> Self {
         let empty_substitutions = SubstitutionEnvironmentID::new(program, 0);
         let mut substitution_environment_ids = HashMap::new();
@@ -1450,7 +1450,7 @@ impl DeclarationIndex {
             DeclOrigin::Source(syntax)
             | DeclOrigin::Prelude(syntax)
             | DeclOrigin::Kernel(syntax) => syntax,
-            DeclOrigin::Synthesized(_) | DeclOrigin::TransitionalKernelIntrinsic => return None,
+            DeclOrigin::Synthesized(_) => return None,
         };
 
         self.syntax(syntax).map(|syntax| syntax.origin().span())
@@ -1472,7 +1472,6 @@ impl DeclarationIndex {
                 .name()
                 .written_span()
                 .or_else(|| self.declaration_span_for_binding(binding)),
-            DeclOrigin::TransitionalKernelIntrinsic => None,
         }
     }
 
@@ -3145,53 +3144,54 @@ impl DeclarationIndex {
         self.reference_to_content(content_id)
     }
 
-    /// Installs every temporary callable after complete primitive bootstrap.
+    /// Binds one validated intrinsic claim and its checked source signature.
     ///
-    /// Requiring the atomic role registry as phase evidence prevents selective
-    /// callable installation into a partial kernel. later implementation removes this
-    /// bridge when callable declarations become source-backed.
-    pub(crate) fn install_transitional_kernel_intrinsic_bindings(
+    /// The caller validates all five signatures before invoking this operation,
+    /// so no partial callable registry can become visible through successful
+    /// semantic output. The declaration content retains source-derived checked
+    /// evidence independently of the intrinsic's static compiler contract.
+    pub(crate) fn bind_kernel_intrinsic(
         &mut self,
-        primitive_types: &KernelPrimitiveTypeRoles,
-    ) {
-        for role in KernelPrimitiveTypeRole::ALL.iter().copied() {
-            let declaration = primitive_types.declaration(role);
-            let content = self
-                .content(declaration.content())
-                .expect("kernel phase evidence must belong to this declaration index");
-            let binding = self
-                .binding(content.binding())
-                .expect("kernel phase evidence must retain its logical binding");
-            assert!(
-                matches!(
-                    content.kind(),
-                    DeclContentKind::BuiltinType(primitive) if primitive.role() == role
-                ) && matches!(binding.origin(), DeclOrigin::Kernel(_))
-                    && binding.containing_scope() == self.kernel_scope,
-                "kernel phase evidence must bind every exact primitive role"
-            );
-        }
-        for intrinsic in KernelIntrinsic::ALL.iter().copied() {
-            self.allocate_transitional_kernel_intrinsic(intrinsic);
-        }
-    }
-
-    fn allocate_transitional_kernel_intrinsic(&mut self, intrinsic: KernelIntrinsic) {
+        intrinsic: KernelIntrinsic,
+        declaration: &KernelDeclarationSyntax,
+        function_declaration: &KernelFunctionDeclarationSyntax,
+        checked_signature: CheckedKernelIntrinsicSignature,
+    ) -> DeclRef {
+        assert_eq!(
+            function_declaration.signature().name().text(),
+            intrinsic.declaration_name(),
+            "kernel intrinsic binding requires a validated declaration name"
+        );
+        let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+        self.syntaxes.push(IndexedSyntax {
+            origin: SourceSyntaxOrigin {
+                code_block_index: 0,
+                span: declaration.span(),
+            },
+            kind: IndexedSyntaxKind::KernelFunctionDeclaration,
+        });
         let binding_id = DeclBindingID::new(self.program, self.bindings.len());
         let content_id = DeclContentID::new(self.program, self.contents.len());
 
         self.bindings.push(DeclBinding {
-            origin: DeclOrigin::TransitionalKernelIntrinsic,
-            name: DeclName::named(intrinsic.declaration_name(), None),
+            origin: DeclOrigin::Kernel(syntax_id),
+            name: DeclName::named(
+                function_declaration.signature().name().text(),
+                Some(function_declaration.signature().name().span()),
+            ),
             containing_scope: self.kernel_scope,
             outermost_content: content_id,
         });
         self.contents.push(DeclContent {
             binding: binding_id,
             outer_content: None,
-            kind: DeclContentKind::KernelIntrinsic(KernelIntrinsicDeclContent { intrinsic }),
+            kind: DeclContentKind::KernelIntrinsic(KernelIntrinsicDeclContent {
+                intrinsic,
+                checked_signature,
+            }),
         });
         self.insert_binding_into_scope(binding_id);
+        self.reference_to_content(content_id)
     }
 
     #[cfg(test)]
@@ -3280,7 +3280,7 @@ impl DeclarationIndex {
                                 "a named source-backed binding requires a written name span"
                             )
                         }
-                        DeclOrigin::Synthesized(_) | DeclOrigin::TransitionalKernelIntrinsic => {
+                        DeclOrigin::Synthesized(_) => {
                             assert!(
                                 name.written_span().is_none(),
                                 "a named synthesized binding cannot have a written name span"
@@ -3309,7 +3309,10 @@ impl DeclarationIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ConcreteValue, ConformanceWitnessID, GenericConformanceRequirementRef};
+    use crate::{
+        ConcreteValue, ConformanceWitnessID, GenericConformanceRequirementRef,
+        KernelPrimitiveTypeRoles, TypeStore,
+    };
     use lace_literate::TokenRange;
     use lace_source::{BytePosition, SourceManager};
     use lace_syntax::{DeclarationSyntax, ModuleSyntax, StructBodyElementSyntax};
@@ -3320,35 +3323,6 @@ mod tests {
         let declarations = DeclarationIndex::new(program);
 
         (types, declarations)
-    }
-
-    fn bind_test_kernel_primitives(
-        types: &TypeStore,
-        declarations: &mut DeclarationIndex,
-    ) -> KernelPrimitiveTypeRoles {
-        let mut sources = SourceManager::new();
-        let kernel = lace_frontend_test_support::parse_plain_module(
-            &mut sources,
-            crate::EMBEDDED_KERNEL_SOURCE_NAME,
-            crate::EMBEDDED_KERNEL_SOURCE,
-        )
-        .expect("the standard kernel should parse for declaration-index tests");
-        let validated = crate::kernel::ValidatedKernelSyntax::validate(
-            crate::KernelSyntaxInput::new(kernel.module()),
-        )
-        .expect("the standard kernel should validate before direct declaration binding");
-        let primitive_declarations = std::array::from_fn(|index| {
-            let role = KernelPrimitiveTypeRole::ALL[index];
-            let claim = validated.claim(role);
-            declarations.bind_kernel_primitive_type(
-                role,
-                claim.declaration(),
-                claim.type_declaration(),
-                role.checked_type(types),
-            )
-        });
-
-        KernelPrimitiveTypeRoles::new(primitive_declarations)
     }
 
     #[test]
@@ -3855,15 +3829,43 @@ mod tests {
                 KernelIntrinsic::WidenInt32ToInt.declaration_name()
             ),
             NameLookup::NotFound,
-            "the scopes-only constructor must not synthesize transitional callables"
+            "the scopes-only constructor must not synthesize kernel callables"
         );
     }
 
     #[test]
     fn kernel_intrinsics_use_ordinary_callable_identity_and_exact_types() {
         let (types, mut declarations) = declaration_index();
-        let primitive_types = bind_test_kernel_primitives(&types, &mut declarations);
-        declarations.install_transitional_kernel_intrinsic_bindings(&primitive_types);
+        let mut sources = SourceManager::new();
+        let kernel = lace_frontend_test_support::parse_plain_module(
+            &mut sources,
+            crate::EMBEDDED_KERNEL_SOURCE_NAME,
+            crate::EMBEDDED_KERNEL_SOURCE,
+        )
+        .expect("the standard kernel should parse for declaration-index tests");
+        let validated = crate::kernel::ValidatedKernelSyntax::validate(
+            crate::KernelSyntaxInput::new(kernel.module()),
+        )
+        .expect("the standard kernel should pass structural validation");
+        let primitive_declarations = std::array::from_fn(|index| {
+            let role = KernelPrimitiveTypeRole::ALL[index];
+            let claim = validated.claim(role);
+            declarations.bind_kernel_primitive_type(
+                role,
+                claim.declaration(),
+                claim.type_declaration(),
+                role.checked_type(&types),
+            )
+        });
+        let _primitive_types = KernelPrimitiveTypeRoles::new(primitive_declarations);
+        let intrinsic = KernelIntrinsic::WidenInt32ToInt;
+        let claim = validated.intrinsic_claim(intrinsic);
+        declarations.bind_kernel_intrinsic(
+            intrinsic,
+            claim.declaration(),
+            claim.function_declaration(),
+            types.instantiate_kernel_intrinsic_signature(intrinsic.signature()),
+        );
         let NameLookup::Unique(candidate) =
             declarations.lookup(declarations.prelude_scope(), "__lace_widen_int32_to_int")
         else {
@@ -3875,10 +3877,13 @@ mod tests {
         let binding = declarations.binding(content.binding()).unwrap();
 
         assert_eq!(candidate.contributing_scope(), declarations.kernel_scope());
-        assert_eq!(binding.origin(), DeclOrigin::TransitionalKernelIntrinsic);
+        assert!(matches!(binding.origin(), DeclOrigin::Kernel(_)));
         assert_eq!(binding.containing_scope(), declarations.kernel_scope());
         assert_eq!(binding.name().text(), Some("__lace_widen_int32_to_int"));
-        assert_eq!(binding.name().written_span(), None);
+        assert_eq!(
+            binding.name().written_span(),
+            Some(claim.function_declaration().signature().name().span())
+        );
         assert_eq!(
             binding.outermost_content(),
             candidate.declaration().content()
@@ -3889,8 +3894,10 @@ mod tests {
             panic!("the kernel binding should expose intrinsic callable content");
         };
         assert_eq!(kind.intrinsic(), KernelIntrinsic::WidenInt32ToInt);
-        let signature = kind.checked_signature(&types);
-        assert_eq!(signature.parameter_types(), &[types.int32()]);
+        let signature = kind.checked_signature();
+        assert_eq!(signature.parameters().len(), 1);
+        assert_eq!(signature.parameters()[0].external_label(), None);
+        assert_eq!(signature.parameters()[0].checked_type(), types.int32());
         assert_eq!(signature.return_type(), types.int());
 
         assert_eq!(

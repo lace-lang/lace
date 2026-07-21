@@ -98,9 +98,7 @@ fn assert_definition_identity(
                 "prelude structs remain dependencies rather than user module members"
             );
         }
-        GenericLIRBindingOrigin::Synthesized { .. }
-        | GenericLIRBindingOrigin::Kernel
-        | GenericLIRBindingOrigin::TransitionalKernelIntrinsic => {
+        GenericLIRBindingOrigin::Synthesized { .. } | GenericLIRBindingOrigin::Kernel { .. } => {
             panic!("nominal struct definitions originate in source or the prelude")
         }
     }
@@ -144,9 +142,7 @@ fn nominal_declaration_coordinate<'program>(
     let domain = match binding.origin() {
         GenericLIRBindingOrigin::Source { .. } => NominalDeclarationDomain::Source,
         GenericLIRBindingOrigin::Prelude { .. } => NominalDeclarationDomain::Prelude,
-        GenericLIRBindingOrigin::Synthesized { .. }
-        | GenericLIRBindingOrigin::Kernel
-        | GenericLIRBindingOrigin::TransitionalKernelIntrinsic => {
+        GenericLIRBindingOrigin::Synthesized { .. } | GenericLIRBindingOrigin::Kernel { .. } => {
             unreachable!("published nominal structs originate in source or the prelude")
         }
     };

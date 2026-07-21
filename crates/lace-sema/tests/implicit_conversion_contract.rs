@@ -493,6 +493,14 @@ fn assert_prelude_conversion_calls_widening_intrinsic(
         .binding(content.binding())
         .expect("the kernel intrinsic should belong to an indexed binding");
 
+    assert_eq!(
+        call.callee(),
+        checked
+            .kernel()
+            .intrinsic_declarations()
+            .declaration(KernelIntrinsic::WidenInt32ToInt),
+        "the standard conversion must call the trusted kernel declaration",
+    );
     assert_eq!(intrinsic.intrinsic(), KernelIntrinsic::WidenInt32ToInt);
-    assert_eq!(binding.origin(), DeclOrigin::TransitionalKernelIntrinsic);
+    assert!(matches!(binding.origin(), DeclOrigin::Kernel(_)));
 }

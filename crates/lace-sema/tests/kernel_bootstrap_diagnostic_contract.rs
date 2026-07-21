@@ -1,23 +1,20 @@
-//! Failure contracts for validating the trusted compiler-kernel input.
+//! Primitive-role failure contracts for the trusted compiler-kernel input.
 //!
-//! Kernel validation precedes semantic-program construction and ordinary
-//! source checking. Malformed trusted input must therefore produce only
-//! kernel-owned diagnostics, never errors derived from a partial primitive
-//! registry or from user code that semantic analysis should not yet inspect.
+//! The structural inventory contains all primitive and callable roles before
+//! semantic bootstrap begins. A malformed primitive claim must therefore
+//! produce only kernel-owned diagnostics, never errors derived from a partial
+//! registry or from user code that checking should not yet inspect.
 
 use lace_frontend_test_support::parse_plain_module;
-use lace_sema::{check_module, KernelSyntaxInput};
+use lace_sema::{check_module, KernelSyntaxInput, EMBEDDED_KERNEL_SOURCE};
 use lace_source::{SourceID, SourceManager};
 
-const TYPE: &str = "kernel(type_type) type Type;\n";
 const UNIT: &str = "kernel(unit_type) type Unit;\n";
-const BOOL: &str = "kernel(bool_type) type Bool;\n";
-const INT: &str = "kernel(int_type) type Int;\n";
 const INT32: &str = "kernel(int32_type) type Int32;\n";
 
 #[test]
 fn missing_role_short_circuits_before_user_semantics() {
-    let source = format!("{TYPE}{BOOL}{INT}{INT32}");
+    let source = EMBEDDED_KERNEL_SOURCE.replace(UNIT, "");
     let error = check(&source, "func broken() -> Mystery { return unknown }\n");
     let [diagnostic] = error.diagnostics() else {
         panic!(
@@ -38,7 +35,7 @@ fn missing_role_short_circuits_before_user_semantics() {
 
 #[test]
 fn unknown_role_is_rejected_and_does_not_stand_in_for_a_missing_role() {
-    let source = format!("{TYPE}{UNIT}{BOOL}{INT}kernel(int33_type) type Int32;\n");
+    let source = EMBEDDED_KERNEL_SOURCE.replace(INT32, "kernel(int33_type) type Int32;\n");
     let error = check(&source, "");
 
     assert_eq!(error.diagnostics().len(), 2);
@@ -54,7 +51,7 @@ fn unknown_role_is_rejected_and_does_not_stand_in_for_a_missing_role() {
 
 #[test]
 fn duplicate_role_points_back_to_the_first_claim() {
-    let source = format!("{TYPE}{UNIT}{BOOL}{INT}{INT32}{INT32}");
+    let source = format!("{EMBEDDED_KERNEL_SOURCE}{INT32}");
     let (error, kernel_source_id) = check_with_source_id(&source, "");
     let [diagnostic] = error.diagnostics() else {
         panic!("the duplicate should produce one diagnostic");
@@ -82,10 +79,8 @@ fn duplicate_role_points_back_to_the_first_claim() {
 
 #[test]
 fn a_primitive_role_requires_its_exact_kind_and_declaration_name() {
-    let wrong_kind = format!(
-        "{TYPE}{UNIT}{BOOL}{INT}\
-         kernel(int32_type) func Int32() -> Int32;\n"
-    );
+    let wrong_kind =
+        EMBEDDED_KERNEL_SOURCE.replace(INT32, "kernel(int32_type) func Int32() -> Int32;\n");
     let (error, kernel_source_id) = check_with_source_id(&wrong_kind, "");
     let [diagnostic] = error.diagnostics() else {
         panic!("the wrong declaration kind should diagnose once");
@@ -112,7 +107,7 @@ fn a_primitive_role_requires_its_exact_kind_and_declaration_name() {
         wrong_kind.rfind("int32_type").unwrap()
     );
 
-    let wrong_name = format!("{TYPE}{UNIT}{BOOL}{INT}kernel(int32_type) type Word;\n");
+    let wrong_name = EMBEDDED_KERNEL_SOURCE.replace(INT32, "kernel(int32_type) type Word;\n");
     let (error, kernel_source_id) = check_with_source_id(&wrong_name, "");
     let [diagnostic] = error.diagnostics() else {
         panic!("the wrong declaration name should diagnose once");
@@ -141,45 +136,24 @@ fn a_primitive_role_requires_its_exact_kind_and_declaration_name() {
 }
 
 #[test]
-fn callable_claims_and_ordinary_declarations_are_not_silently_ignored() {
-    let source = format!(
-        "{TYPE}{UNIT}{BOOL}{INT}{INT32}\
-         kernel(checked_add_int32) func __lace_checked_add_int32(left: Int32, right: Int32) -> Int32;\n\
-         func helper() -> Unit {{}}\n"
-    );
+fn ordinary_declarations_are_not_silently_ignored() {
+    let source = format!("{EMBEDDED_KERNEL_SOURCE}func helper() -> Unit {{}}\n");
     let (error, kernel_source_id) = check_with_source_id(&source, "");
 
-    assert_eq!(error.diagnostics().len(), 2);
+    let [diagnostic] = error.diagnostics() else {
+        panic!("the ordinary declaration should produce one focused diagnostic");
+    };
     assert_eq!(
-        error.diagnostics()[0].message(),
-        "unknown compiler-kernel role `checked_add_int32`"
-    );
-    assert_eq!(
-        error.diagnostics()[0].primary().message(),
-        "this role is not recognized by the compiler"
-    );
-    assert_eq!(
-        error.diagnostics()[0].primary().span().source_id(),
-        kernel_source_id
-    );
-    assert_eq!(
-        error.diagnostics()[0].primary().span().start().offset(),
-        source.find("checked_add_int32").unwrap()
-    );
-    assert_eq!(
-        error.diagnostics()[1].message(),
+        diagnostic.message(),
         "compiler kernel contains an ordinary declaration"
     );
     assert_eq!(
-        error.diagnostics()[1].primary().message(),
+        diagnostic.primary().message(),
         "only `kernel(role)` declarations are allowed in compiler-owned kernel source"
     );
+    assert_eq!(diagnostic.primary().span().source_id(), kernel_source_id);
     assert_eq!(
-        error.diagnostics()[1].primary().span().source_id(),
-        kernel_source_id
-    );
-    assert_eq!(
-        error.diagnostics()[1].primary().span().start().offset(),
+        diagnostic.primary().span().start().offset(),
         source.find("func helper").unwrap()
     );
 }
