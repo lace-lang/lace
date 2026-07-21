@@ -252,10 +252,11 @@ use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_source::Span;
 use lace_syntax::{
     AliasDeclarationSyntax, BindingStatementSyntax, BlockSyntax, CallExpressionSyntax,
-    DeclarationSyntax, ExpressionStatementSyntax, ExpressionSyntax, FunctionDeclarationSyntax,
-    FunctionRequirementSyntax, FunctionSignatureSyntax, FunctionTypeExpressionSyntax,
-    GenericApplicationExpressionSyntax, GenericParameterSyntax, IdentifierExpressionSyntax,
-    IfStatementSyntax, ImplementationDeclarationSyntax, ImportDeclarationSyntax,
+    DeclarationSyntax, ExpressionStatementSyntax, ExpressionSyntax,
+    ForeignFunctionDeclarationSyntax, FunctionDeclarationSyntax, FunctionRequirementSyntax,
+    FunctionSignatureSyntax, FunctionTypeExpressionSyntax, GenericApplicationExpressionSyntax,
+    GenericParameterSyntax, IdentifierExpressionSyntax, IfStatementSyntax,
+    ImplementationDeclarationSyntax, ImportDeclarationSyntax,
     InfixOperatorSequenceExpressionSyntax, InterfaceDeclarationSyntax, InterfaceRequirementSyntax,
     KernelDeclarationSyntax, MemberAccessExpressionSyntax, ModuleSyntax, ParameterSyntax,
     ParsedDeclarationScrapReference, ParsedStatementScrapReference, ParsedStructBodyScrapReference,
@@ -5054,6 +5055,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                 DeclarationSyntax::Function(function) => {
                     self.index_function(context, function);
                 }
+                DeclarationSyntax::Foreign(foreign) => {
+                    self.reject_unchecked_foreign_declaration(context, foreign);
+                }
                 DeclarationSyntax::Import(import) => {
                     self.index_import_declaration(context, import);
                 }
@@ -5160,6 +5164,31 @@ impl<'syntax> SemanticChecker<'syntax> {
             Label::new(
                 syntax.import_token().span(),
                 "move this import to the surrounding module",
+            ),
+        ));
+    }
+
+    /// Rejects parsed foreign syntax before it can allocate semantic identity.
+    ///
+    /// The syntax layer deliberately recognizes the complete source form before
+    /// target-aware signature checking exists. Until that checking publishes a
+    /// distinct foreign declaration and normalized ABI evidence, accepting or
+    /// silently discarding this node would violate the checked-HIR boundary.
+    fn reject_unchecked_foreign_declaration(
+        &mut self,
+        context: DeclarationIndexingContext,
+        syntax: &ForeignFunctionDeclarationSyntax,
+    ) {
+        if !self.claim_declaration_span(context.declaration_scope, syntax.span()) {
+            return;
+        }
+
+        self.emit_diagnostic(Diagnostic::new(
+            Severity::Error,
+            "foreign function semantic checking is not implemented yet",
+            Label::new(
+                syntax.linkage().foreign_token().span(),
+                "parsing preserves this declaration, but it cannot enter checked HIR yet",
             ),
         ));
     }
@@ -13429,6 +13458,7 @@ mod tests {
                     }
                 }
                 DeclarationSyntax::Import(_)
+                | DeclarationSyntax::Foreign(_)
                 | DeclarationSyntax::Interface(_)
                 | DeclarationSyntax::Implementation(_)
                 | DeclarationSyntax::Kernel(_)

@@ -450,6 +450,58 @@ fn json_semantic_failure_preserves_secondary_labels_and_notes() {
 }
 
 #[test]
+fn parsed_foreign_declarations_fail_at_the_semantic_capability_boundary() {
+    let path = temporary_path("lace");
+    fs::write(
+        &path,
+        "foreign(\"C\", symbol: \"read\") unsafe func read(in descriptor: Int32) -> Int32;\n",
+    )
+    .unwrap();
+
+    let output = lace()
+        .args([
+            "compile",
+            "--environment-profile",
+            "minimal-host-test",
+            path.to_str().unwrap(),
+            "--emit",
+            "hir",
+            "--diagnostic-format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+
+    assert_diagnostics_only_failure(&output);
+    let failure = parse_json_failure(&output);
+    assert_json_failure_identity(&failure, "source", "semantic");
+    let [diagnostic] = failure["diagnostics"]
+        .as_array()
+        .expect("semantic diagnostics should be an array")
+        .as_slice()
+    else {
+        panic!("one parsed foreign declaration should produce one capability diagnostic");
+    };
+    assert_eq!(
+        diagnostic["message"],
+        "foreign function semantic checking is not implemented yet"
+    );
+    assert_eq!(
+        diagnostic["primary"],
+        json!({
+            "message": "parsing preserves this declaration, but it cannot enter checked HIR yet",
+            "source": { "name": path.display().to_string() },
+            "range": {
+                "start": { "byte_offset": 0, "line": 1, "byte_column": 1 },
+                "end": { "byte_offset": 7, "line": 1, "byte_column": 8 }
+            }
+        })
+    );
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn json_semantic_failure_preserves_diagnostic_array_order() {
     let path = temporary_path("lace");
     fs::write(&path, "func main() -> Number\n{\n    return answer\n}\n").unwrap();

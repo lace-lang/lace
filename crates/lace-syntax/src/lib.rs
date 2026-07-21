@@ -31,11 +31,12 @@
 //! The resolved-scrap entry points use the same parsers for definition ranges,
 //! preserving the reference and definition provenance rather than expanding
 //! tokens. `SyntaxRegistry` selects contextual declaration and statement heads
-//! shared by more than one declaration context. Module-only imports and
-//! compiler-bound kernel declaration claims are selected at the module root
-//! instead. The recursive-descent parser then constructs postfix expressions,
-//! preserves symbolic infix sequences for semantic association, and performs
-//! bounded probing where generic angle delimiters overlap operator syntax.
+//! shared by more than one declaration context. Module-only imports, foreign
+//! functions, and compiler-bound kernel declaration claims are selected at the
+//! module root instead. The recursive-descent parser then constructs postfix
+//! expressions, preserves symbolic infix sequences for semantic association,
+//! and performs bounded probing where generic angle delimiters overlap operator
+//! syntax.
 //!
 //! This crate depends only on earlier source, lexical, literate, and diagnostic
 //! layers. The driver is the construction client and `lace-sema` is the primary
@@ -154,9 +155,9 @@ impl ModuleSyntax {
 
 /// A declaration syntax node.
 ///
-/// Most cases appear in every declaration context. Whole-module imports and
-/// compiler-bound kernel declarations have narrower placement rules enforced
-/// by the parser entry point that admits them.
+/// Most cases appear in every declaration context. Whole-module imports,
+/// foreign functions, and compiler-bound kernel declarations have narrower
+/// placement rules enforced by the parser entry point that admits them.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DeclarationSyntax {
@@ -164,6 +165,8 @@ pub enum DeclarationSyntax {
     Alias(Box<AliasDeclarationSyntax>),
     /// A `func` declaration.
     Function(Box<FunctionDeclarationSyntax>),
+    /// A module-scoped, bodyless function implemented outside Lace.
+    Foreign(Box<ForeignFunctionDeclarationSyntax>),
     /// A whole-module `import ModuleName` declaration.
     Import(Box<ImportDeclarationSyntax>),
     /// An `interface` declaration.
@@ -194,6 +197,7 @@ impl DeclarationSyntax {
         match self {
             DeclarationSyntax::Alias(alias) => alias.span(),
             DeclarationSyntax::Function(function) => function.span(),
+            DeclarationSyntax::Foreign(foreign) => foreign.span(),
             DeclarationSyntax::Import(import) => import.span(),
             DeclarationSyntax::Interface(interface) => interface.span(),
             DeclarationSyntax::Implementation(implementation) => implementation.span(),
@@ -203,6 +207,132 @@ impl DeclarationSyntax {
             DeclarationSyntax::Kernel(kernel) => kernel.span(),
             DeclarationSyntax::ScrapReference(reference) => reference.span(),
         }
+    }
+}
+
+/// Concrete syntax for one bodyless foreign function declaration.
+///
+/// A foreign function combines two source claims with different purposes. The
+/// [`ForeignLinkageClauseSyntax`] names the external calling convention and
+/// symbol, while the shared [`FunctionSignatureSyntax`] states the Lace
+/// callable contract, including its required `unsafe` effect. This CST records
+/// those spellings without authenticating either claim or constructing ABI
+/// meaning; semantic analysis owns every such judgment.
+///
+/// The explicit semicolon is part of this node rather than an optional
+/// [`BodylessFormTerminatorSyntax`]. Its presence keeps a foreign declaration
+/// distinct from an ordinary function definition and prevents a line break
+/// from making implementation ownership ambiguous.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ForeignFunctionDeclarationSyntax {
+    span: Span,
+    linkage: ForeignLinkageClauseSyntax,
+    signature: FunctionSignatureSyntax,
+    terminator: SyntaxToken,
+}
+
+impl ForeignFunctionDeclarationSyntax {
+    /// Returns the source extent from `foreign` through the required semicolon.
+    ///
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the complete source-exact foreign linkage clause.
+    ///
+    pub fn linkage(&self) -> &ForeignLinkageClauseSyntax {
+        &self.linkage
+    }
+
+    /// Returns the unsafe callable signature implemented by the foreign symbol.
+    ///
+    pub fn signature(&self) -> &FunctionSignatureSyntax {
+        &self.signature
+    }
+
+    /// Returns the explicit semicolon that completes the bodyless declaration.
+    ///
+    pub fn terminator(&self) -> &SyntaxToken {
+        &self.terminator
+    }
+}
+
+/// The source-exact `foreign(linkage, symbol: name)` clause.
+///
+/// Both operands remain [`SyntaxToken`] string literals. Parsing checks only
+/// their closed, non-interpolated literal shape; it neither decodes escapes nor
+/// recognizes a calling convention, validates symbol contents, or associates
+/// either spelling with a target. Keeping every separator token lets
+/// diagnostics and tooling recover the exact source claim before semantic
+/// checking turns valid metadata into canonical evidence.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ForeignLinkageClauseSyntax {
+    span: Span,
+    foreign_token: SyntaxToken,
+    left_parenthesis: SyntaxToken,
+    calling_convention_literal: SyntaxToken,
+    comma: SyntaxToken,
+    symbol_label: SyntaxToken,
+    colon: SyntaxToken,
+    symbol_literal: SyntaxToken,
+    right_parenthesis: SyntaxToken,
+}
+
+impl ForeignLinkageClauseSyntax {
+    /// Returns the source extent of the complete linkage clause.
+    ///
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the contextual `foreign` introducer.
+    ///
+    pub fn foreign_token(&self) -> &SyntaxToken {
+        &self.foreign_token
+    }
+
+    /// Returns the opening parenthesis before the linkage operand.
+    ///
+    pub fn left_parenthesis(&self) -> &SyntaxToken {
+        &self.left_parenthesis
+    }
+
+    /// Returns the undecoded calling-convention string literal.
+    ///
+    pub fn calling_convention_literal(&self) -> &SyntaxToken {
+        &self.calling_convention_literal
+    }
+
+    /// Returns the comma separating the two linkage operands.
+    ///
+    pub fn comma(&self) -> &SyntaxToken {
+        &self.comma
+    }
+
+    /// Returns the contextual `symbol` label.
+    ///
+    pub fn symbol_label(&self) -> &SyntaxToken {
+        &self.symbol_label
+    }
+
+    /// Returns the colon following the `symbol` label.
+    ///
+    pub fn colon(&self) -> &SyntaxToken {
+        &self.colon
+    }
+
+    /// Returns the undecoded external-symbol string literal.
+    ///
+    pub fn symbol_literal(&self) -> &SyntaxToken {
+        &self.symbol_literal
+    }
+
+    /// Returns the closing parenthesis after the symbol operand.
+    ///
+    pub fn right_parenthesis(&self) -> &SyntaxToken {
+        &self.right_parenthesis
     }
 }
 
@@ -1068,12 +1198,14 @@ impl PrecedenceAssociativitySyntax {
     }
 }
 
-/// The callable signature shared by definitions and interface requirements.
+/// The callable signature shared by definitions, requirements, and foreign functions.
 ///
 /// A signature deliberately stops before the construct-specific completion:
 /// an ordinary declaration owns a statement body, while an interface
-/// requirement owns only a declaration terminator. Keeping that distinction
-/// in the CST prevents bodyless functions from leaking into ordinary source.
+/// requirement owns a declaration terminator and a foreign function owns its
+/// preceding linkage clause plus a required semicolon. Keeping those
+/// completions in their distinct parent nodes prevents bodyless functions from
+/// leaking into ordinary source.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FunctionSignatureSyntax {
     span: Span,
@@ -3759,11 +3891,11 @@ impl<'code> Parser<'code> {
 
     /// Parses a declaration admitted specifically at module-chunk scope.
     ///
-    /// Whole-module imports and compiler-bound declarations deliberately bypass
-    /// the ordinary declaration registry because their placement is narrower
-    /// than an implementation body's general declaration grammar. Keeping both
-    /// decisions at the module root prevents nested syntax from acquiring a
-    /// misleading valid shape.
+    /// Whole-module imports, foreign functions, and compiler-bound declarations
+    /// deliberately bypass the ordinary declaration registry because their
+    /// placement is narrower than an implementation body's general declaration
+    /// grammar. Keeping these decisions at the module root prevents nested
+    /// syntax from acquiring a misleading valid shape.
     fn parse_top_level_declaration(&mut self) -> Result<DeclarationSyntax, ParseError> {
         if self.current_token_is_contextual_identifier("import") {
             return self
@@ -3785,6 +3917,12 @@ impl<'code> Parser<'code> {
                 "import reexports are not specified yet",
                 "the initial import form has no visibility modifier",
             ));
+        }
+        if self.current_token_is_contextual_identifier("foreign") {
+            return self
+                .parse_foreign_function_declaration()
+                .map(Box::new)
+                .map(DeclarationSyntax::Foreign);
         }
         if self.current_token_is_contextual_identifier("kernel") {
             return self
@@ -3867,6 +4005,154 @@ impl<'code> Parser<'code> {
 
         self.context_stack.pop();
         result
+    }
+
+    /// Preserves one complete bodyless foreign function declaration.
+    ///
+    /// This syntax stage divides the source into a linkage claim and a Lace
+    /// callable signature. It checks only the closed grammar needed to retain
+    /// those parts: a plain literal pair, the exact `symbol:` label, an unsafe
+    /// function signature, and an explicit semicolon. Calling-convention
+    /// recognition, literal decoding, target checks, ABI normalization, and
+    /// symbol identity all require semantic context and remain outside this
+    /// operation.
+    fn parse_foreign_function_declaration(
+        &mut self,
+    ) -> Result<ForeignFunctionDeclarationSyntax, ParseError> {
+        self.context_stack
+            .push("while parsing a foreign function declaration");
+
+        let result = (|| {
+            let linkage = self.parse_foreign_linkage_clause()?;
+
+            // Once `foreign(...)` has selected this grammar, the required
+            // callable effect and kind receive construct-specific ownership.
+            // Looking through `unsafe` before invoking the shared signature
+            // parser keeps a malformed successor's label on that successor.
+            if !self.current_token_is_contextual_identifier("unsafe") {
+                return Err(self.error_at_current(
+                    "expected `unsafe` after foreign linkage clause",
+                    "every foreign function has an explicit unsafe callable contract",
+                ));
+            }
+            if !self.next_token_is_contextual_identifier("func") {
+                self.consume_current_token()?;
+                return Err(self.error_at_current(
+                    "expected `func` after `unsafe` in foreign declaration",
+                    "this foreign declaration has no `func` introducer",
+                ));
+            }
+            let signature = self.parse_function_signature()?;
+
+            if self.current_token_kind() == Some(&TokenKind::LeftBrace) {
+                return Err(self.error_at_current(
+                    "foreign function declarations cannot have a Lace body",
+                    "replace this body with the required `;` terminator",
+                ));
+            }
+            let terminator = self.expect_token_kind(
+                TokenKind::Semicolon,
+                "`;` after foreign function declaration",
+            )?;
+            let span = span_between(linkage.span(), terminator.span());
+
+            Ok(ForeignFunctionDeclarationSyntax {
+                span,
+                linkage,
+                signature,
+                terminator,
+            })
+        })();
+
+        self.context_stack.pop();
+        result
+    }
+
+    /// Parses the fixed metadata pair before a foreign callable signature.
+    ///
+    /// Linkage metadata resembles a call argument list, but it is not an
+    /// expression and cannot acquire runtime `String` semantics. A dedicated
+    /// parser therefore preserves the exact tokens while giving missing,
+    /// misspelled, and repeated `symbol:` arguments focused diagnostics.
+    fn parse_foreign_linkage_clause(&mut self) -> Result<ForeignLinkageClauseSyntax, ParseError> {
+        let foreign_token =
+            self.expect_contextual_identifier("foreign", "the contextual `foreign` introducer")?;
+        let left_parenthesis =
+            self.expect_token_kind(TokenKind::LeftParenthesis, "`(` after `foreign`")?;
+        let calling_convention_literal = self.parse_plain_linkage_string_literal(
+            "a calling-convention string literal",
+            "calling convention cannot use string interpolation",
+            "write the calling convention as one plain string literal",
+        )?;
+        let comma = self.expect_token_kind(TokenKind::Comma, "`,` after calling convention")?;
+
+        if !self.current_token_is_contextual_identifier("symbol") {
+            return Err(self.error_at_current(
+                "expected `symbol` in foreign linkage clause",
+                "the external-symbol operand must use the exact `symbol:` label",
+            ));
+        }
+        let symbol_label = self.consume_current_token()?;
+        let colon = self.expect_token_kind(TokenKind::Colon, "`:` after `symbol`")?;
+        let symbol_literal = self.parse_plain_linkage_string_literal(
+            "a foreign-symbol string literal",
+            "foreign symbol cannot use string interpolation",
+            "write the external symbol as one plain string literal",
+        )?;
+
+        if self.current_token_kind() == Some(&TokenKind::Comma) {
+            self.consume_current_token()?;
+            if self.current_token_is_contextual_identifier("symbol") {
+                return Err(self.error_at_current(
+                    "duplicate `symbol:` argument in foreign linkage clause",
+                    "the external symbol was already supplied before this argument",
+                ));
+            }
+            return Err(self.error_at_current(
+                "unexpected argument in foreign linkage clause",
+                "the initial foreign clause accepts only linkage and `symbol:` operands",
+            ));
+        }
+
+        let right_parenthesis = self.expect_token_kind(
+            TokenKind::RightParenthesis,
+            "`)` after foreign linkage clause",
+        )?;
+        let span = span_between(foreign_token.span(), right_parenthesis.span());
+
+        Ok(ForeignLinkageClauseSyntax {
+            span,
+            foreign_token,
+            left_parenthesis,
+            calling_convention_literal,
+            comma,
+            symbol_label,
+            colon,
+            symbol_literal,
+            right_parenthesis,
+        })
+    }
+
+    /// Consumes one non-interpolated string token without interpreting it.
+    ///
+    /// Escape decoding belongs to semantic linkage validation. The parser only
+    /// rejects an unescaped `\(` interpolation opener, because interpolation
+    /// changes the source shape from static metadata into runtime construction.
+    fn parse_plain_linkage_string_literal(
+        &mut self,
+        expected_description: &'static str,
+        interpolation_message: &'static str,
+        interpolation_label: &'static str,
+    ) -> Result<SyntaxToken, ParseError> {
+        let literal = self.expect_token_kind(TokenKind::StringLiteral, expected_description)?;
+        if string_literal_contains_interpolation(literal.text()) {
+            return Err(self.error_at_span(
+                literal.span(),
+                interpolation_message,
+                interpolation_label,
+            ));
+        }
+        Ok(literal)
     }
 
     /// Preserves one complete compiler-bound source claim.
@@ -3963,6 +4249,9 @@ impl<'code> Parser<'code> {
     fn parse_declaration(&mut self) -> Result<DeclarationSyntax, ParseError> {
         if self.current_token_is_contextual_identifier("import") {
             return Err(self.get_import_declaration_outside_module_error());
+        }
+        if self.current_token_is_contextual_identifier("foreign") {
+            return Err(self.get_foreign_declaration_outside_module_error());
         }
         if self.current_token_kind() == Some(&TokenKind::ScrapReference) {
             return self
@@ -4364,6 +4653,9 @@ impl<'code> Parser<'code> {
         if self.current_token_is_contextual_identifier("import") {
             return Err(self.get_import_declaration_outside_module_error());
         }
+        if self.current_token_is_contextual_identifier("foreign") {
+            return Err(self.get_foreign_declaration_outside_module_error());
+        }
         if self.current_token_kind() == Some(&TokenKind::ScrapReference) {
             return self
                 .parse_scrap_reference()
@@ -4608,6 +4900,9 @@ impl<'code> Parser<'code> {
         let mut requirements = Vec::new();
 
         while !self.is_at_end() && self.current_token_kind() != Some(&TokenKind::RightBrace) {
+            if self.current_token_is_contextual_identifier("foreign") {
+                return Err(self.get_foreign_declaration_outside_module_error());
+            }
             if matches!(self.current_token_text(), Some("prefix" | "postfix"))
                 && self.next_token_is_contextual_identifier("func")
             {
@@ -6717,6 +7012,14 @@ impl<'code> Parser<'code> {
         )
     }
 
+    /// Builds the common diagnostic for a foreign head in a nested declaration context.
+    fn get_foreign_declaration_outside_module_error(&self) -> ParseError {
+        self.error_at_current(
+            "foreign function declarations are only allowed at module scope",
+            "move this foreign declaration to its module root",
+        )
+    }
+
     /// Returns fixity for the current symbolic token or surviving fragment.
     ///
     /// A generic parser can consume a leading `>` from a maximal-munch token
@@ -7296,6 +7599,39 @@ fn raw_scrap_reference_name(text: &str) -> &str {
     text.strip_prefix("<<")
         .and_then(|text_after_opener| text_after_opener.strip_suffix(">>"))
         .expect("scrap reference token should be enclosed in << and >>")
+}
+
+/// Reports whether a quoted string spelling contains an interpolation opener.
+///
+/// The lexer keeps the complete literal in one token and treats every
+/// backslash plus successor as an escaped pair. Consequently an opening
+/// parenthesis begins interpolation exactly when preceded by an odd run of
+/// backslashes: paired backslashes denote literal backslashes, while the final
+/// unpaired slash claims `\(`. Byte scanning is sufficient because both marker
+/// characters are ASCII and cannot occur inside a UTF-8 continuation byte.
+fn string_literal_contains_interpolation(spelling: &str) -> bool {
+    debug_assert!(spelling.starts_with('"') && spelling.ends_with('"'));
+
+    let bytes = spelling.as_bytes();
+    let mut cursor = 1;
+    let content_end = bytes.len().saturating_sub(1);
+    while cursor < content_end {
+        if bytes[cursor] != b'\\' {
+            cursor += 1;
+            continue;
+        }
+
+        let slash_run_start = cursor;
+        while cursor < content_end && bytes[cursor] == b'\\' {
+            cursor += 1;
+        }
+        let slash_count = cursor - slash_run_start;
+        if slash_count % 2 == 1 && cursor < content_end && bytes[cursor] == b'(' {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn range_out_of_bounds_error(lexed_code_block: &LexedCodeBlock, range: TokenRange) -> ParseError {

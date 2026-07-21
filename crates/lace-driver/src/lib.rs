@@ -2173,6 +2173,7 @@ fn activate_environment_component_closure(
                 }
                 DeclarationSyntax::Alias(_)
                 | DeclarationSyntax::Function(_)
+                | DeclarationSyntax::Foreign(_)
                 | DeclarationSyntax::Interface(_)
                 | DeclarationSyntax::Implementation(_)
                 | DeclarationSyntax::Operator(_)
@@ -2631,10 +2632,12 @@ fn collect_scrap_references_in_declarations(
 ) -> Result<(), CompileError> {
     for declaration in declarations {
         match declaration {
-            // Alias values, import names, and kernel signatures have no
-            // literate scrap-reference form to recurse into. Imports and
-            // kernel declarations are also always bodyless.
+            // Alias values, import names, foreign signatures, and kernel
+            // signatures have no literate scrap-reference form to recurse
+            // into. The latter three declaration kinds are also always
+            // bodyless.
             DeclarationSyntax::Alias(_)
+            | DeclarationSyntax::Foreign(_)
             | DeclarationSyntax::Import(_)
             | DeclarationSyntax::Kernel(_) => {}
             DeclarationSyntax::Function(function) => collect_scrap_references_in_statements(
