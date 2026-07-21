@@ -561,6 +561,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lace-frontend-test-support"
+version = "0.1.0"
+dependencies = [
+ "lace-lex",
+ "lace-literate",
+ "lace-source",
+ "lace-syntax",
+]
+
+[[package]]
 name = "lace-ir"
 version = "0.1.0"
 dependencies = [
@@ -609,6 +619,7 @@ name = "lace-sema"
 version = "0.1.0"
 dependencies = [
  "lace-diagnostics",
+ "lace-frontend-test-support",
  "lace-lex",
  "lace-literate",
  "lace-source",

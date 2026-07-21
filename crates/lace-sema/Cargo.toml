@@ -12,5 +12,6 @@ lace-source = { path = "../lace-source" }
 lace-syntax = { path = "../lace-syntax" }
 
 [dev-dependencies]
+lace-frontend-test-support = { path = "../lace-frontend-test-support" }
 lace-lex = { path = "../lace-lex" }
 lace-literate = { path = "../lace-literate" }

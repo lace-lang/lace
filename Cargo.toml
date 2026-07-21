@@ -4,6 +4,7 @@ members = [
     "crates/lace-codegen-llvm",
     "crates/lace-diagnostics",
     "crates/lace-driver",
+    "crates/lace-frontend-test-support",
     "crates/lace-ir",
     "crates/lace-lex",
     "crates/lace-link",

@@ -1,0 +1,13 @@
+[package]
+name = "lace-frontend-test-support"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+description = "Shared source-to-syntax construction for Lace compiler tests."
+publish = false
+
+[dependencies]
+lace-lex = { path = "../lace-lex" }
+lace-literate = { path = "../lace-literate" }
+lace-source = { path = "../lace-source" }
+lace-syntax = { path = "../lace-syntax" }
