@@ -7,8 +7,7 @@
 
 use super::*;
 
-use lace_literate::TokenRange;
-use lace_source::{BytePosition, SourceManager};
+use lace_source::SourceManager;
 use lace_syntax::{DeclarationSyntax, ModuleSyntax};
 
 #[test]
@@ -1047,24 +1046,50 @@ fn unique_declaration(declarations: &DeclarationIndex, scope: ScopeID, name: &st
     candidate.declaration()
 }
 
-fn index_module<'syntax>(module: &'syntax ModuleSyntax) -> SemanticChecker<'syntax> {
-    let mut checker = SemanticChecker::new(&[], &[]);
+fn index_module<'syntax>(module: &'syntax StandardKernelModule) -> SemanticChecker<'syntax> {
+    let mut checker = SemanticChecker::new(module.kernel_input(), &[], &[]);
     checker.index_declarations(0, 0, module.declarations());
     checker
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("protocol-declaration-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the complete test source should form a valid span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
+struct StandardKernelModule {
+    _sources: SourceManager,
+    kernel: lace_frontend_test_support::ParsedPlainModule,
+    module: lace_frontend_test_support::ParsedPlainModule,
+}
 
-    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("source should parse")
+impl StandardKernelModule {
+    fn kernel_input(&self) -> KernelSyntaxInput<'_> {
+        KernelSyntaxInput::new(self.kernel.module())
+    }
+}
+
+impl std::ops::Deref for StandardKernelModule {
+    type Target = ModuleSyntax;
+
+    fn deref(&self) -> &Self::Target {
+        self.module.module()
+    }
+}
+
+fn parse_module(text: &str) -> StandardKernelModule {
+    let mut sources = SourceManager::new();
+    let kernel = lace_frontend_test_support::parse_plain_module(
+        &mut sources,
+        EMBEDDED_KERNEL_SOURCE_NAME,
+        EMBEDDED_KERNEL_SOURCE,
+    )
+    .expect("the standard kernel should parse before the declaration fixture");
+    let module = lace_frontend_test_support::parse_plain_module(
+        &mut sources,
+        "protocol-declaration-contract.lace",
+        text,
+    )
+    .expect("the declaration fixture should parse in the kernel source manager");
+
+    StandardKernelModule {
+        _sources: sources,
+        kernel,
+        module,
+    }
 }

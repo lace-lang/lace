@@ -14,6 +14,10 @@
 //! than being reinterpreted as punctuation errors.
 //!
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 use lace_diagnostics::{Diagnostic, Label, Severity};
 use lace_literate::TokenRange;
 use lace_sema::{
@@ -436,14 +440,16 @@ fn underscore_call_labels_remain_a_syntax_error() {
 ///
 fn check(text: &str) -> CheckedProgram {
     let module = parse_module(text);
-    check_module(&module).expect("the direct-call label fixture should check")
+    check_module(module.kernel_input(), module.module())
+        .expect("the direct-call label fixture should check")
 }
 
 /// Returns the semantic failure produced through the public checking boundary.
 ///
 fn check_error(text: &str) -> SemanticError {
     let module = parse_module(text);
-    check_module(&module).expect_err("the invalid direct call should be diagnosed")
+    check_module(module.kernel_input(), module.module())
+        .expect_err("the invalid direct call should be diagnosed")
 }
 
 /// Returns the only diagnostic from a fixture designed around one defect.
@@ -576,8 +582,8 @@ fn assert_boolean_literal(expression: &HIRExpression, expected: bool) {
 
 /// Parses one focused source string through the public syntax boundary.
 ///
-fn parse_module(text: &str) -> ModuleSyntax {
-    parse_module_result(text).expect("the label-contract source should parse")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }
 
 /// Parses one focused source string while preserving syntax failures.

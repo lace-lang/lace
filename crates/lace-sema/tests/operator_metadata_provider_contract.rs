@@ -4,12 +4,15 @@
 //! chunk plus the optional prelude. Input order may affect presentation IDs,
 //! but it must neither hide duplicates nor choose metadata meaning.
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
 #[path = "support/operator_metadata.rs"]
 mod support;
 
+use kernel_environment::parse_standard_kernel;
 use lace_sema::{
-    check_modules_with_prelude_and_scraps, check_modules_with_scraps, ModuleSyntaxInput,
-    PreludeSyntaxInput, EMBEDDED_PRELUDE_SOURCE,
+    check_modules_with_prelude_and_scraps, check_modules_with_scraps, KernelSyntaxInput,
+    ModuleSyntaxInput, PreludeSyntaxInput, EMBEDDED_PRELUDE_SOURCE,
 };
 use lace_source::{SourceManager, Span};
 use lace_syntax::OperatorFixity;
@@ -21,6 +24,7 @@ const STANDARD_PRELUDE: &str = "interface ImplicitlyConvertibleTo<Destination: T
 #[test]
 fn every_module_chunk_contributes_to_one_order_independent_closure() {
     let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let function = support::parse_module(
         &mut sources,
         "function.lace",
@@ -43,8 +47,9 @@ fn every_module_chunk_contributes_to_one_order_independent_closure() {
             ModuleSyntaxInput::new(0, &function),
         ],
     ] {
-        let checked = check_modules_with_scraps(&modules, &[], &[])
-            .expect("forward metadata should resolve across module chunks in either order");
+        let checked =
+            check_modules_with_scraps(KernelSyntaxInput::new(kernel.module()), &modules, &[], &[])
+                .expect("forward metadata should resolve across module chunks in either order");
         let metadata = checked.operator_metadata();
         let closure = metadata.closure(metadata.program_closure()).unwrap();
         assert_eq!(closure.providers().len(), 2);
@@ -59,6 +64,7 @@ fn every_module_chunk_contributes_to_one_order_independent_closure() {
 #[test]
 fn repeated_presentation_of_one_declaration_unions_provider_paths_without_duplication() {
     let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let shared = support::parse_module(
         &mut sources,
         "shared.lace",
@@ -67,6 +73,7 @@ fn repeated_presentation_of_one_declaration_unions_provider_paths_without_duplic
          infix func +(left: Int32, right: Int32) -> Int32 { return left }\n",
     );
     let checked = check_modules_with_scraps(
+        KernelSyntaxInput::new(kernel.module()),
         &[
             ModuleSyntaxInput::new(0, &shared),
             ModuleSyntaxInput::new(1, &shared),
@@ -97,6 +104,7 @@ fn repeated_presentation_of_one_declaration_unions_provider_paths_without_duplic
 #[test]
 fn repeated_presentation_of_a_rejected_interface_does_not_reexpose_missing_requirements() {
     let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let rejected = support::parse_module(
         &mut sources,
         "rejected-interface.lace",
@@ -105,6 +113,7 @@ fn repeated_presentation_of_a_rejected_interface_does_not_reexpose_missing_requi
          }\n",
     );
     let error = check_modules_with_scraps(
+        KernelSyntaxInput::new(kernel.module()),
         &[
             ModuleSyntaxInput::new(0, &rejected),
             ModuleSyntaxInput::new(1, &rejected),
@@ -127,16 +136,23 @@ fn repeated_presentation_of_a_rejected_interface_does_not_reexpose_missing_requi
 #[test]
 fn duplicate_groups_remain_errors_when_module_presentation_order_changes() {
     let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let first = support::parse_module(&mut sources, "first.lace", "precedence Addition {}\n");
     let second = support::parse_module(&mut sources, "second.lace", "precedence Addition {}\n");
-    let first_order = duplicate_snapshot(&[
-        ModuleSyntaxInput::new(0, &first),
-        ModuleSyntaxInput::new(1, &second),
-    ]);
-    let reverse_order = duplicate_snapshot(&[
-        ModuleSyntaxInput::new(1, &second),
-        ModuleSyntaxInput::new(0, &first),
-    ]);
+    let first_order = duplicate_snapshot(
+        KernelSyntaxInput::new(kernel.module()),
+        &[
+            ModuleSyntaxInput::new(0, &first),
+            ModuleSyntaxInput::new(1, &second),
+        ],
+    );
+    let reverse_order = duplicate_snapshot(
+        KernelSyntaxInput::new(kernel.module()),
+        &[
+            ModuleSyntaxInput::new(1, &second),
+            ModuleSyntaxInput::new(0, &first),
+        ],
+    );
 
     assert_eq!(first_order, reverse_order);
     assert_eq!(first_order.len(), 1);
@@ -147,6 +163,7 @@ fn duplicate_groups_remain_errors_when_module_presentation_order_changes() {
 #[test]
 fn duplicate_operator_keys_remain_errors_across_provider_boundaries() {
     let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let group = support::parse_module(&mut sources, "group.lace", "precedence Addition {}\n");
     let first = support::parse_module(
         &mut sources,
@@ -158,11 +175,14 @@ fn duplicate_operator_keys_remain_errors_across_provider_boundaries() {
         "second-operator.lace",
         "infix operator + : Addition\n",
     );
-    let snapshot = duplicate_snapshot(&[
-        ModuleSyntaxInput::new(0, &second),
-        ModuleSyntaxInput::new(1, &group),
-        ModuleSyntaxInput::new(2, &first),
-    ]);
+    let snapshot = duplicate_snapshot(
+        KernelSyntaxInput::new(kernel.module()),
+        &[
+            ModuleSyntaxInput::new(0, &second),
+            ModuleSyntaxInput::new(1, &group),
+            ModuleSyntaxInput::new(2, &first),
+        ],
+    );
 
     assert_eq!(snapshot.len(), 1);
     assert_eq!(snapshot[0].0, "duplicate infix operator metadata `+`");
@@ -172,6 +192,7 @@ fn duplicate_operator_keys_remain_errors_across_provider_boundaries() {
 #[test]
 fn prelude_and_user_metadata_share_the_same_duplicate_authority() {
     let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let prelude = support::parse_module(
         &mut sources,
         "<lace-prelude>",
@@ -179,6 +200,7 @@ fn prelude_and_user_metadata_share_the_same_duplicate_authority() {
     );
     let user = support::parse_module(&mut sources, "user.lace", "precedence Addition {}\n");
     let error = check_modules_with_prelude_and_scraps(
+        KernelSyntaxInput::new(kernel.module()),
         PreludeSyntaxInput::new(&prelude),
         &[ModuleSyntaxInput::new(0, &user)],
         &[],
@@ -199,6 +221,7 @@ fn prelude_and_user_metadata_share_the_same_duplicate_authority() {
 #[test]
 fn user_operator_metadata_cannot_redeclare_a_prelude_exact_key() {
     let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let prelude = support::parse_module(
         &mut sources,
         "<lace-prelude>",
@@ -209,6 +232,7 @@ fn user_operator_metadata_cannot_redeclare_a_prelude_exact_key() {
     );
     let user = support::parse_module(&mut sources, "user.lace", "infix operator + : Addition\n");
     let error = check_modules_with_prelude_and_scraps(
+        KernelSyntaxInput::new(kernel.module()),
         PreludeSyntaxInput::new(&prelude),
         &[ModuleSyntaxInput::new(0, &user)],
         &[],
@@ -229,6 +253,7 @@ fn user_operator_metadata_cannot_redeclare_a_prelude_exact_key() {
 #[test]
 fn user_functions_link_to_operator_metadata_supplied_by_the_prelude_provider() {
     let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let prelude = support::parse_module(&mut sources, "<lace-prelude>", EMBEDDED_PRELUDE_SOURCE);
     let user = support::parse_module(
         &mut sources,
@@ -236,6 +261,7 @@ fn user_functions_link_to_operator_metadata_supplied_by_the_prelude_provider() {
         "infix func +(left: Bool, right: Bool) -> Bool { return left }\n",
     );
     let checked = check_modules_with_prelude_and_scraps(
+        KernelSyntaxInput::new(kernel.module()),
         PreludeSyntaxInput::new(&prelude),
         &[ModuleSyntaxInput::new(0, &user)],
         &[],
@@ -256,8 +282,11 @@ fn user_functions_link_to_operator_metadata_supplied_by_the_prelude_provider() {
     );
 }
 
-fn duplicate_snapshot(modules: &[ModuleSyntaxInput<'_>]) -> Vec<(String, Span, Vec<Span>)> {
-    check_modules_with_scraps(modules, &[], &[])
+fn duplicate_snapshot(
+    kernel: KernelSyntaxInput<'_>,
+    modules: &[ModuleSyntaxInput<'_>],
+) -> Vec<(String, Span, Vec<Span>)> {
+    check_modules_with_scraps(kernel, modules, &[], &[])
         .expect_err("distinct same-name provider declarations must conflict")
         .diagnostics()
         .iter()

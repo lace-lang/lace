@@ -14,10 +14,12 @@ use lace_ir::{
     GenericLIRInstruction, GenericLIRInstructionKind, GenericLIRProgram,
     GenericLIRStructDefinition, GenericLIRTerminatorKind, GenericLIRValueID,
 };
-use lace_literate::TokenRange;
 use lace_sema::{check_module, CheckedProgram};
-use lace_source::{BytePosition, SourceManager, Span};
-use lace_syntax::ModuleSyntax;
+
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 
 #[test]
 fn nested_update_captures_containers_before_one_rhs_call_and_rebuilds_bottom_up() {
@@ -466,20 +468,11 @@ fn lower(text: &str) -> GenericLIRProgram {
 }
 
 fn checked_program(text: &str) -> CheckedProgram {
-    check_module(&parse_module(text)).expect("the stored-field update fixture should check")
+    let module = parse_module(text);
+    check_module(module.kernel_input(), module.module())
+        .expect("the stored-field update fixture should check")
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("struct-update-lowering-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span: Span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole source should form one valid span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("source should parse")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse("struct-update-lowering-contract.lace", text)
 }

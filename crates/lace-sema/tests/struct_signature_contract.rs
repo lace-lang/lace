@@ -9,14 +9,18 @@
 //! semantic meaning and is classified by the corresponding closure fact.
 //!
 
-use lace_literate::{DocumentCodeBlock, TokenRange};
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::{StandardKernelEnvironment, StandardKernelModule};
+use lace_literate::DocumentCodeBlock;
 use lace_sema::{
     check_module, check_modules_with_scrap_input, CheckedProgram, DeclContentKind, DeclRef,
     ModuleSyntaxInput, NameLookup, ParsedScrapSyntaxInput, SemanticFact, SemanticQuery,
     StoredFieldMutability, StructCopyableClosureMembership, StructID, StructRuntimeReadiness,
     TypeData,
 };
-use lace_source::{BytePosition, SourceManager, Span};
+use lace_source::{BytePosition, Span};
 use lace_syntax::{
     parse_resolved_struct_body_scrap_reference, DeclarationSyntax, ModuleSyntax,
     ParsedStructBodyScrapReference, StructBodyElementSyntax,
@@ -277,7 +281,8 @@ fn a_valid_int_field_remains_semantic_meaning_outside_both_prototype_closures() 
 fn invalid_field_annotations_produce_focused_type_diagnostics_without_closure_noise() {
     let source = "struct UnknownFieldType { let value: Missing }\n\
                   struct NonDataFieldType { let value: Type }\n";
-    let error = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("unknown and non-data field annotations must be rejected");
     let [unknown, non_data] = error.diagnostics() else {
         panic!("each invalid annotation should produce one focused diagnostic");
@@ -317,7 +322,8 @@ fn an_unrelated_invalid_field_dominates_later_gaps_in_both_prototype_closures() 
                       let invalid: Missing\n\
                       let validButUnsupported: Int\n\
                   }\n";
-    let error = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("the unknown field type should invalidate the declaration");
     let [diagnostic] = error.diagnostics() else {
         panic!("the invalid field should remain the only source diagnostic");
@@ -336,7 +342,8 @@ fn implementation_local_structs_stop_at_their_rigid_environment_boundary() {
     let source = "implement Int32 {\n\
                       struct Nested { let value: Int32 }\n\
                   }\n";
-    let error = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("implementation-local structs need an enclosing rigid environment");
     let [diagnostic] = error.diagnostics() else {
         panic!("one implementation-local struct should produce one capability diagnostic");
@@ -390,8 +397,9 @@ fn a_cycle_contributed_by_a_nested_struct_scrap_points_to_the_leaf_annotation() 
     let parsed = parse_struct_scrap_document(&texts);
     let modules = [ModuleSyntaxInput::new(0, &parsed.module)];
     let scrap_input = ParsedScrapSyntaxInput::new(&[], &parsed.struct_body_scraps, &[]);
-    let error = check_modules_with_scrap_input(&modules, scrap_input)
-        .expect_err("the scrap-contributed Node field should form a direct value cycle");
+    let error =
+        check_modules_with_scrap_input(parsed.environment.kernel_input(), &modules, scrap_input)
+            .expect_err("the scrap-contributed Node field should form a direct value cycle");
     let [diagnostic] = error.diagnostics() else {
         panic!("the nested scrap cycle should produce one focused diagnostic");
     };
@@ -416,7 +424,8 @@ fn a_cycle_contributed_by_a_nested_struct_scrap_points_to_the_leaf_annotation() 
 }
 
 fn assert_containment_cycle(source: &str, closing_annotation: &str, expected_note: &str) {
-    let error = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("recursive by-value containment must be rejected");
     let [diagnostic] = error.diagnostics() else {
         panic!("one cyclic component should produce one deterministic diagnostic");
@@ -445,7 +454,9 @@ fn assert_containment_cycle(source: &str, closing_annotation: &str, expected_not
 }
 
 fn check(source: &str) -> CheckedProgram {
-    check_module(&parse_module(source)).expect("the struct program should pass semantic checking")
+    let module = parse_module(source);
+    check_module(module.kernel_input(), module.module())
+        .expect("the struct program should pass semantic checking")
 }
 
 fn unique_declaration_named(program: &CheckedProgram, name: &str) -> DeclRef {
@@ -476,23 +487,12 @@ fn assert_source_extent(actual: Span, expected_offset: usize, expected_text: &st
     assert_eq!(actual.end().offset(), expected_offset + expected_text.len());
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("struct-signature-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the test source should form one code block");
-    let lexed = lace_lex::lex_code_block(source, span).expect("test source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("test source should parse")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }
 
 struct ParsedStructScrapDocument {
+    environment: StandardKernelEnvironment,
     lexed_code_blocks: Vec<lace_lex::LexedCodeBlock>,
     module: ModuleSyntax,
     struct_body_scraps: Vec<ParsedStructBodyScrapReference>,
@@ -505,7 +505,8 @@ struct ParsedStructScrapDocument {
 /// that contributed the cyclic field.
 ///
 fn parse_struct_scrap_document(texts: &[&str]) -> ParsedStructScrapDocument {
-    let mut sources = SourceManager::new();
+    let mut environment = StandardKernelEnvironment::new();
+    let sources = environment.sources_mut();
     let lexed_code_blocks = texts
         .iter()
         .enumerate()
@@ -564,6 +565,7 @@ fn parse_struct_scrap_document(texts: &[&str]) -> ParsedStructScrapDocument {
     .expect("the nested definition should parse under struct-body grammar");
 
     ParsedStructScrapDocument {
+        environment,
         lexed_code_blocks,
         module,
         struct_body_scraps: vec![outer_reference, inner_reference],

@@ -10,15 +10,17 @@
 //! eventual zero-sized LLVM representation is a backend concern, not semantic
 //! permission to erase the selected field or its typed value.
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 use lace_diagnostics::{Diagnostic, Label};
-use lace_literate::TokenRange;
 use lace_sema::{
     check_module, CheckedProgram, DeclContentKind, FieldID, HIRDeclaration, HIRExpression,
     HIRFunction, HIRPlace, HIRStatement, NameLookup, SemanticError, StoredFieldMutability,
     StructID, TypeConvertibilityWitness,
 };
-use lace_source::{BytePosition, SourceManager, Span};
-use lace_syntax::ModuleSyntax;
+use lace_source::Span;
 
 #[test]
 fn a_local_nested_projection_retains_its_root_exact_path_and_capabilities() {
@@ -217,11 +219,15 @@ fn a_base_that_still_needs_context_fails_without_forcing_an_incomplete_draft() {
 }
 
 fn check(text: &str) -> CheckedProgram {
-    check_module(&parse_module(text)).expect("the valid stored-field fixture should check")
+    let module = parse_module(text);
+    check_module(module.kernel_input(), module.module())
+        .expect("the valid stored-field fixture should check")
 }
 
 fn check_error(text: &str) -> SemanticError {
-    check_module(&parse_module(text)).expect_err("the invalid stored-field access should fail")
+    let module = parse_module(text);
+    check_module(module.kernel_input(), module.module())
+        .expect_err("the invalid stored-field access should fail")
 }
 
 fn only_diagnostic(error: &SemanticError) -> &Diagnostic {
@@ -318,17 +324,6 @@ fn assert_label_text(label: &Label, source: &str, expected: &str) {
     assert_eq!(&source[start..end], expected);
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("stored-field-projection-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole test source should form one valid span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("source should parse")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }

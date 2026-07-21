@@ -7,19 +7,22 @@
 //! synthesis must produce one actionable source diagnostic rather than let a
 //! deferred expression escape.
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 use lace_diagnostics::Severity;
-use lace_literate::TokenRange;
 use lace_sema::{
     check_module, dump_hir_program, HIRBindingPattern, HIRDeclaration, HIRExpression, HIRStatement,
 };
-use lace_source::{BytePosition, SourceManager, Span};
-use lace_syntax::ModuleSyntax;
+use lace_source::Span;
 
 #[test]
 fn unannotated_wildcard_synthesizes_an_int_literal_without_expected_type() {
     let text = "func main() -> Int32 {\n    let _ = 7\n    return 0\n}\n";
     let module = parse_module(text);
-    let checked = check_module(&module).expect("a discarded integer literal should synthesize");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("a discarded integer literal should synthesize");
     let [HIRDeclaration::Function(main)] = checked.modules()[0].declarations() else {
         panic!("checked HIR should contain the main function");
     };
@@ -73,7 +76,8 @@ fn an_unrepresentable_default_int_literal_is_diagnosed_before_lowering() {
                     return 0\n\
                 }}\n"
     );
-    let error = check_module(&parse_module(&text))
+    let module = parse_module(&text);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("the compiler must reject a literal larger than its HIR value representation");
     let [diagnostic] = error.diagnostics() else {
         panic!("one oversized default literal should produce one diagnostic");
@@ -98,7 +102,8 @@ fn an_unrepresentable_default_int_literal_is_diagnosed_before_lowering() {
 fn a_malformed_digit_separator_is_not_misdiagnosed_as_numeric_overflow() {
     for literal in ["1__0", "999999999999999999999999999999999999999999__0"] {
         let text = format!("func main() -> Int32 {{\n    let _ = {literal}\n    return 0\n}}\n");
-        let error = check_module(&parse_module(&text))
+        let module = parse_module(&text);
+        let error = check_module(module.kernel_input(), module.module())
             .expect_err("a malformed literal spelling must not enter checked HIR");
         let [diagnostic] = error.diagnostics() else {
             panic!("one malformed literal should produce one diagnostic");
@@ -124,7 +129,7 @@ fn a_malformed_digit_separator_is_not_misdiagnosed_as_numeric_overflow() {
 fn empty_array_without_element_context_produces_one_actionable_diagnostic() {
     let text = "func main() -> Int32 {\n    let _ = []\n    return 0\n}\n";
     let module = parse_module(text);
-    let error = check_module(&module)
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("an empty array cannot synthesize its element type without context");
     let [diagnostic] = error.diagnostics() else {
         panic!("missing element-type context should produce exactly one diagnostic");
@@ -160,7 +165,7 @@ fn empty_array_without_element_context_produces_one_actionable_diagnostic() {
 fn contextual_empty_array_reports_only_the_unsupported_capability() {
     let text = "func main() -> Int32 {\n    return []\n}\n";
     let module = parse_module(text);
-    let error = check_module(&module)
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("context supplies a type, but contextual empty arrays are not implemented");
     let [diagnostic] = error.diagnostics() else {
         panic!("the unsupported contextual path should produce exactly one diagnostic");
@@ -183,7 +188,8 @@ fn contextual_empty_array_reports_only_the_unsupported_capability() {
 fn empty_array_under_an_invalid_expected_type_does_not_cascade() {
     let text = "func main() -> Missing {\n    return []\n}\n";
     let module = parse_module(text);
-    let error = check_module(&module).expect_err("the declared result type is unknown");
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("the declared result type is unknown");
     let [diagnostic] = error.diagnostics() else {
         panic!("the invalid expected type should own the only diagnostic");
     };
@@ -198,7 +204,8 @@ fn empty_array_under_an_invalid_expected_type_does_not_cascade() {
 fn an_unsolved_empty_array_does_not_suppress_a_later_statement_diagnostic() {
     let text = "func main() -> Int32 {\n    let _ = []\n    let _ = missing\n    return 0\n}\n";
     let module = parse_module(text);
-    let error = check_module(&module).expect_err("both independent bad statements should fail");
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("both independent bad statements should fail");
     let [empty_array, missing_name] = error.diagnostics() else {
         panic!("the two bad statements should each retain one diagnostic");
     };
@@ -223,7 +230,8 @@ fn separate_declarations_do_not_share_empty_array_element_questions() {
     let text = "func first() -> Int32 {\n    let _ = []\n    return 0\n}\n\
                 func second() -> Int32 {\n    let _ = []\n    return 0\n}\n";
     let module = parse_module(text);
-    let error = check_module(&module).expect_err("each declaration has an unsolved empty array");
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("each declaration has an unsolved empty array");
     let [first, second] = error.diagnostics() else {
         panic!("each declaration should retain its own missing-context diagnostic");
     };
@@ -249,19 +257,6 @@ fn assert_span_offsets(span: Span, expected_start: usize, expected_end: usize) {
     assert_eq!(span.end().offset(), expected_end);
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("source-synthesis-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole test source should form a valid span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk)
-        .expect("source-synthesis contract fixture should parse")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }

@@ -12,8 +12,11 @@
 //! indirect calls at explicit semantic capability boundaries.
 //!
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 use lace_diagnostics::format_diagnostic_display;
-use lace_literate::TokenRange;
 use lace_sema::{
     check_module, CallableSignature, CheckedProgram, CheckedTypeTerm, CompileTimeNormalForm,
     ConformanceTemplate, DeclRef, GenericSignature, HIRCallExpression, HIRDeclaration,
@@ -21,8 +24,7 @@ use lace_sema::{
     ProtocolConstructorID, ProtocolPropositionID, ProtocolSignature, SemanticError, SemanticFact,
     SemanticQuery, SpecializedProtocolSignature, TypeConvertibilityWitness, TypeStoreError,
 };
-use lace_source::{BytePosition, SourceManager, Span};
-use lace_syntax::ModuleSyntax;
+use lace_source::Span;
 
 // ## Structural Identity
 //
@@ -713,31 +715,21 @@ fn assert_span_matches(span: Span, text: &str, spelling: &str, ordinal: usize) {
 /// Checks one focused module and requires semantic success.
 ///
 fn check(text: &str) -> CheckedProgram {
-    check_module(&parse_module(text)).expect("the function-type contract fixture should check")
+    let module = parse_module(text);
+    check_module(module.kernel_input(), module.module())
+        .expect("the function-type contract fixture should check")
 }
 
 /// Checks one focused module and requires a source diagnostic.
 ///
 fn check_error(text: &str) -> SemanticError {
-    check_module(&parse_module(text)).expect_err("the invalid function-type fixture should fail")
+    let module = parse_module(text);
+    check_module(module.kernel_input(), module.module())
+        .expect_err("the invalid function-type fixture should fail")
 }
 
 /// Parses one ordinary module chunk for semantic contract testing.
 ///
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("function-type-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole test source should form a valid span");
-    let lexed_code_block =
-        lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed_code_block);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed_code_block.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed_code_block, module_chunk)
-        .expect("test source should parse as a module")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }

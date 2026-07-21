@@ -15,6 +15,7 @@ lace-ir = { path = "../lace-ir" }
 lace-target = { path = "../lace-target" }
 
 [dev-dependencies]
+lace-frontend-test-support = { path = "../lace-frontend-test-support" }
 lace-ir = { path = "../lace-ir", features = ["cfg-test-support"] }
 lace-lex = { path = "../lace-lex" }
 lace-literate = { path = "../lace-literate" }

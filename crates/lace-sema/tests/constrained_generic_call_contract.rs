@@ -6,15 +6,16 @@
 //! that separation from source signature through candidate selection,
 //! specialization identity, and HIR.
 
-use lace_literate::TokenRange;
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 use lace_sema::{
     check_module, dump_hir_program, CheckedProgram, CompileTimeNormalForm, ConformanceEvidence,
     DeclRef, GenericSignature, HIRCallExpression, HIRDeclaration, HIRExpression, HIRFunction,
     HIRGenericDeclaration, HIRStatement, NeutralCompileTimeTerm, SemanticError, SemanticFact,
     SemanticQuery,
 };
-use lace_source::{BytePosition, SourceManager};
-use lace_syntax::ModuleSyntax;
 
 #[test]
 fn interface_shorthand_separates_a_type_parameter_from_its_requirement() {
@@ -107,7 +108,8 @@ fn trailing_where_constraint_has_the_same_parametric_shape_as_shorthand() {
 fn interface_arguments_in_constraints_must_satisfy_the_interface_telescope() {
     let text = "interface Tagged<Tag: Type> {}\n\
                 func invalid<N: Int32, T: Tagged<N>>(value: T) -> T { return value }\n";
-    let error = check_module(&parse_module(text))
+    let module = parse_module(text);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("an Int32 value cannot fill a type-valued interface parameter");
     let diagnostic = error
         .diagnostics()
@@ -165,8 +167,9 @@ fn missing_conformance_is_diagnosed_at_the_call_independent_of_source_order() {
     let mut messages = Vec::new();
 
     for text in fixtures {
-        let error =
-            check_module(&parse_module(text)).expect_err("Int32 has no visible Marker conformance");
+        let module = parse_module(text);
+        let error = check_module(module.kernel_input(), module.module())
+            .expect_err("Int32 has no visible Marker conformance");
         let diagnostic = conformance_diagnostic(&error, "missing");
         let call_offset = text.find("retain(value)").unwrap();
 
@@ -199,7 +202,8 @@ fn ambiguous_conformance_is_not_reclassified_as_missing_or_source_ordered() {
     let mut messages = Vec::new();
 
     for text in fixtures {
-        let error = check_module(&parse_module(text))
+        let module = parse_module(text);
+        let error = check_module(module.kernel_input(), module.module())
             .expect_err("two equally visible witnesses must be ambiguous");
         let diagnostic = conformance_diagnostic(&error, "ambiguous");
         let rendered = diagnostic_text(diagnostic);
@@ -451,21 +455,11 @@ fn diagnostic_labels_cover(
 }
 
 fn check(text: &str) -> CheckedProgram {
-    check_module(&parse_module(text)).expect("the constrained-generic fixture should check")
+    let module = parse_module(text);
+    check_module(module.kernel_input(), module.module())
+        .expect("the constrained-generic fixture should check")
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("constrained-generic-call-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the source should form one span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("source should parse")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }

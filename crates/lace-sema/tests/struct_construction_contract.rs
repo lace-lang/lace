@@ -12,14 +12,15 @@
 //! which imposed the expected type.
 //!
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 use lace_diagnostics::{Diagnostic, Label, Severity};
-use lace_literate::TokenRange;
 use lace_sema::{
     check_module, CheckedProgram, DeclContentKind, HIRDeclaration, HIRExpression, HIRFunction,
     HIRStatement, NameLookup, SemanticError, StructID, TypeConvertibilityWitness,
 };
-use lace_source::{BytePosition, SourceManager, Span};
-use lace_syntax::ModuleSyntax;
 
 #[test]
 fn alias_and_keyword_labels_preserve_exact_constructor_and_field_identities() {
@@ -283,12 +284,14 @@ fn independently_wrong_field_values_keep_ordered_annotation_evidence() {
 
 fn check(text: &str) -> CheckedProgram {
     let module = parse_module(text);
-    check_module(&module).expect("the valid construction fixture should check")
+    check_module(module.kernel_input(), module.module())
+        .expect("the valid construction fixture should check")
 }
 
 fn check_error(text: &str) -> SemanticError {
     let module = parse_module(text);
-    check_module(&module).expect_err("the invalid construction should be diagnosed")
+    check_module(module.kernel_input(), module.module())
+        .expect_err("the invalid construction should be diagnosed")
 }
 
 fn only_diagnostic(error: &SemanticError) -> &Diagnostic {
@@ -359,17 +362,6 @@ fn assert_label_text(label: &Label, source: &str, expected: &str) {
     assert_eq!(&source[start..end], expected);
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("struct-construction-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span: Span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole test source should form one valid span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("source should parse")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }

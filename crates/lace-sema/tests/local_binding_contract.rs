@@ -7,13 +7,17 @@
 //! annotations and wildcard bindings use the same checked statement
 //! representation; only a named pattern introduces identity-bearing storage.
 
-use lace_literate::{DocumentCodeBlock, TokenRange};
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::{StandardKernelEnvironment, StandardKernelModule};
+use lace_literate::DocumentCodeBlock;
 use lace_sema::{
     check_module, check_module_with_scraps, CheckedProgram, HIRBindingStatement, HIRDeclaration,
     HIRExpression, HIRFunction, HIRLocalBinding, HIRStatement, LocalBindingID,
     TypeConvertibilityWitness,
 };
-use lace_source::{BytePosition, SourceManager, Span};
+use lace_source::{BytePosition, Span};
 use lace_syntax::{
     DeclarationSyntax, ModuleSyntax, ParsedStatementScrapReference, StatementSyntax,
 };
@@ -182,8 +186,14 @@ fn a_scrap_definition_publishes_its_binding_to_following_source() {
                 <<local setup>>=\n\
                     let from_scrap = 5\n";
     let parsed = parse_source_with_scraps(text);
-    let checked = check_module_with_scraps(0, &parsed.module, &[], &parsed.statement_scraps)
-        .expect("a scrap definition should share the reference site's local sequence");
+    let checked = check_module_with_scraps(
+        parsed.environment.kernel_input(),
+        0,
+        &parsed.module,
+        &[],
+        &parsed.statement_scraps,
+    )
+    .expect("a scrap definition should share the reference site's local sequence");
     let main = function_named(&checked, "main");
     let [HIRStatement::ScrapReference(reference), HIRStatement::Return(returned)] =
         main.body().statements()
@@ -216,8 +226,14 @@ fn a_literate_scrap_preserves_mutable_capabilities_at_its_reference_site() {
                 <<mutable setup>>=\n\
                     var from_scrap = 5\n";
     let parsed = parse_source_with_scraps(text);
-    let checked = check_module_with_scraps(0, &parsed.module, &[], &parsed.statement_scraps)
-        .expect("a scrap definition should retain its mutable binding semantics");
+    let checked = check_module_with_scraps(
+        parsed.environment.kernel_input(),
+        0,
+        &parsed.module,
+        &[],
+        &parsed.statement_scraps,
+    )
+    .expect("a scrap definition should retain its mutable binding semantics");
     let main = function_named(&checked, "main");
     let [HIRStatement::ScrapReference(reference), HIRStatement::Return(returned)] =
         main.body().statements()
@@ -287,7 +303,8 @@ fn a_named_binding_rejects_a_type_value_as_non_data() {
                     let local_type = T\n\
                     return 0\n\
                 }\n";
-    let error = check_module(&parse_module(text))
+    let module = parse_module(text);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("a type value cannot become a local place's stored data");
     let [diagnostic] = error.diagnostics() else {
         panic!("the non-data initializer should produce one focused diagnostic");
@@ -313,7 +330,8 @@ fn an_active_local_callee_does_not_fall_through_to_a_same_named_declaration() {
                     let target = 2\n\
                     return target()\n\
                 }\n";
-    let error = check_module(&parse_module(text))
+    let module = parse_module(text);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("an active local should shadow the module-level function completely");
     let [diagnostic] = error.diagnostics() else {
         panic!("the unsupported local call should produce one focused diagnostic");
@@ -446,7 +464,9 @@ fn function_named<'program>(
 }
 
 fn check(text: &str) -> CheckedProgram {
-    check_module(&parse_module(text)).expect("local-binding contract source should check")
+    let module = parse_module(text);
+    check_module(module.kernel_input(), module.module())
+        .expect("local-binding contract source should check")
 }
 
 fn assert_span_offsets(span: Span, expected_start: usize, expected_end: usize) {
@@ -454,30 +474,19 @@ fn assert_span_offsets(span: Span, expected_start: usize, expected_end: usize) {
     assert_eq!(span.end().offset(), expected_end);
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("local-binding-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole test source should form a valid span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk)
-        .expect("local-binding contract fixture should parse")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }
 
 struct ParsedSourceWithScraps {
+    environment: StandardKernelEnvironment,
     module: ModuleSyntax,
     statement_scraps: Vec<ParsedStatementScrapReference>,
 }
 
 fn parse_source_with_scraps(text: &str) -> ParsedSourceWithScraps {
-    let mut sources = SourceManager::new();
+    let mut environment = StandardKernelEnvironment::new();
+    let sources = environment.sources_mut();
     let source_id = sources.add_source("local-binding-scrap-contract.lace", text);
     let source = sources.source(source_id).expect("test source should exist");
     let whole_file_span = source
@@ -510,6 +519,7 @@ fn parse_source_with_scraps(text: &str) -> ParsedSourceWithScraps {
     .expect("the statement scrap reference should parse");
 
     ParsedSourceWithScraps {
+        environment,
         module,
         statement_scraps: vec![statement_scrap],
     }

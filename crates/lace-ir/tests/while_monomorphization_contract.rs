@@ -16,9 +16,10 @@ use lace_ir::{
     MonomorphicLIRInstructionKind, MonomorphicLIRProgram, MonomorphicLIRTerminatorKind,
     MonomorphicLIRType,
 };
-use lace_literate::TokenRange;
-use lace_source::{BytePosition, SourceManager};
-use lace_syntax::ModuleSyntax;
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 
 const CONSTRAINED_LOOP_SOURCE: &str =
     "interface Marker {}\n\
@@ -409,24 +410,13 @@ fn monomorphize(source: &str) -> MonomorphicLIRProgram {
 }
 
 fn lower(source: &str) -> GenericLIRProgram {
-    let checked = lace_sema::check_module(&parse_module(source))
+    let module = parse_module(source);
+    let checked = lace_sema::check_module(module.kernel_input(), module.module())
         .expect("the while specialization source should pass semantic analysis");
     lower_checked_program(&checked)
         .expect("the struct-free loop fixture should lower to generic LIR")
 }
 
-fn parse_module(source: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("while-monomorphization-contract.lace", source);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the complete source should form one span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("source should parse")
+fn parse_module(source: &str) -> StandardKernelModule {
+    StandardKernelModule::parse("while-monomorphization-contract.lace", source)
 }

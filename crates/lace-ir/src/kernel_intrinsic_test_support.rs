@@ -8,10 +8,6 @@
 //! granting test code a separate construction path into sealed LIR.
 //!
 
-use lace_literate::TokenRange;
-use lace_source::{BytePosition, SourceManager};
-use lace_syntax::ModuleSyntax;
-
 use crate::generic_cfg_test_support::executable_binary_int32_kernel_program;
 use crate::type_specialization::{
     materialize_type_specializations, TypeSpecializationDraft, TypeSpecializedFunction,
@@ -124,24 +120,12 @@ fn type_specialized_function_index(draft: &TypeSpecializationDraft<'_>, name: &s
 }
 
 fn lower(text: &str) -> GenericLIRProgram {
-    let module = parse_module(text);
-    let checked = lace_sema::check_module(&module)
-        .expect("the kernel-call specialization fixture should check");
+    let fixture = crate::semantic_test_support::StandardKernelModule::parse(
+        "kernel-call-specialization.lace",
+        text,
+    );
+    let checked = lace_sema::check_module(fixture.kernel_input(), fixture.module())
+        .expect("the kernel-call specialization fixture should pass semantic checking");
     crate::lower_checked_program(&checked)
         .expect("the struct-free intrinsic fixture should lower to generic LIR")
-}
-
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("kernel-call-specialization.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole source should form a valid span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("test source should parse")
 }

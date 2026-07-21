@@ -1205,22 +1205,20 @@ fn concrete_type_terms(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lace_literate::TokenRange;
-    use lace_source::{BytePosition, SourceManager};
+    use lace_source::SourceManager;
 
     use crate::{
-        check_module, ConformanceResolution, ConformanceVisibilityContext,
-        GenericConformanceRequirement, GenericConformanceRequirementRef, ImplementationSignature,
-        NameLookup, NeutralCompileTimeTerm, SemanticProgramID,
+        ConformanceResolution, ConformanceVisibilityContext, GenericConformanceRequirement,
+        GenericConformanceRequirementRef, ImplementationSignature, NameLookup,
+        NeutralCompileTimeTerm, SemanticProgramID,
     };
 
     #[test]
     fn written_prefix_validation_stops_before_the_hidden_suffix() {
-        let module = parse_module(
+        let (checked, _) = check_test_source(
             "interface Marker {}\n\
              func tagged<N: Int32>(value: some Marker) -> Int32 { return 0 }\n",
         );
-        let checked = check_module(&module).expect("the mixed generic fixture should check");
         let generic = unique_declaration_named(&checked, "tagged");
         let signature = generic_signature(&checked, generic);
         assert_eq!(signature.written_parameter_count(), 1);
@@ -1327,12 +1325,11 @@ mod tests {
 
     #[test]
     fn prepared_specialization_rejects_bad_evidence_before_committing_a_frame() {
-        let module = parse_module(
+        let (mut checked, declaration_spans) = check_test_source(
             "interface Marker {}\n\
              implement Marker for Int32 {}\n\
              func value<T: Type>(input: T) -> T { return input }\n",
         );
-        let mut checked = check_module(&module).expect("the foundation fixture should check");
         let generic = unique_declaration_named(&checked, "value");
         let mut signature = generic_signature(&checked, generic).clone();
         let proposition = only_implementation_signature(&checked)
@@ -1341,7 +1338,7 @@ mod tests {
         signature.requirements = vec![GenericConformanceRequirement::new(
             GenericConformanceRequirementRef::new(generic, 0),
             proposition,
-            module.declarations()[2].span(),
+            declaration_spans[2],
         )];
         let terms = CompileTimeTermStore::new();
         let argument =
@@ -1436,14 +1433,13 @@ mod tests {
 
     #[test]
     fn prepared_specialization_rejects_a_witness_for_another_proposition() {
-        let module = parse_module(
+        let (mut checked, declaration_spans) = check_test_source(
             "interface Marker {}\n\
              interface Other {}\n\
              implement Marker for Int32 {}\n\
              implement Other for Int32 {}\n\
              func value<T: Type>(input: T) -> T { return input }\n",
         );
-        let mut checked = check_module(&module).expect("the evidence fixture should check");
         let generic = unique_declaration_named(&checked, "value");
         let mut signature = generic_signature(&checked, generic).clone();
         let marker = implementation_signature(&checked, 0)
@@ -1455,7 +1451,7 @@ mod tests {
         signature.requirements = vec![GenericConformanceRequirement::new(
             GenericConformanceRequirementRef::new(generic, 0),
             marker,
-            module.declarations()[4].span(),
+            declaration_spans[4],
         )];
         let terms = CompileTimeTermStore::new();
         let argument =
@@ -1580,18 +1576,33 @@ mod tests {
         candidate.declaration()
     }
 
-    fn parse_module(text: &str) -> lace_syntax::ModuleSyntax {
+    fn check_test_source(text: &str) -> (crate::CheckedProgram, Vec<lace_source::Span>) {
         let mut sources = SourceManager::new();
-        let source_id = sources.add_source("specialization-evidence-test.lace", text);
-        let source = sources.source(source_id).unwrap();
-        let span = source
-            .span(BytePosition::new(0), source.text().end_position())
-            .unwrap();
-        let lexed = lace_lex::lex_code_block(source, span).unwrap();
-        let chunks = lace_literate::chunk_code_block(&lexed);
-        let module_chunk = chunks
-            .module_chunk()
-            .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-        lace_syntax::parse_module_chunk(&lexed, module_chunk).unwrap()
+        let kernel = lace_frontend_test_support::parse_plain_module(
+            &mut sources,
+            crate::EMBEDDED_KERNEL_SOURCE_NAME,
+            crate::EMBEDDED_KERNEL_SOURCE,
+        )
+        .expect("the standard kernel should parse before the specialization fixture");
+        let module = lace_frontend_test_support::parse_plain_module(
+            &mut sources,
+            "specialization-test.lace",
+            text,
+        )
+        .expect("the specialization fixture should parse in the kernel source manager");
+
+        let declaration_spans = module
+            .module()
+            .declarations()
+            .iter()
+            .map(lace_syntax::DeclarationSyntax::span)
+            .collect();
+        let checked = crate::check_module(
+            crate::KernelSyntaxInput::new(kernel.module()),
+            module.module(),
+        )
+        .expect("the specialization fixture should check");
+
+        (checked, declaration_spans)
     }
 }

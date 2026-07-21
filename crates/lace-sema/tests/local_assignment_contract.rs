@@ -5,7 +5,12 @@
 //! replacement expression. It does not model a second read of the destination
 //! or synthesize storage operations; SSA versioning belongs to later lowering.
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::{parse_standard_kernel, StandardKernelModule};
 use lace_literate::TokenRange;
+use lace_sema::KernelSyntaxInput;
 use lace_sema::{
     check_module, check_modules_with_prelude_and_scraps, dump_hir_program, CheckedProgram,
     HIRAssignmentStatement, HIRCallExpression, HIRDeclaration, HIRExpression, HIRFunction,
@@ -245,7 +250,8 @@ fn unknown_future_and_poisoned_destinations_preserve_focused_recovery() {
                       recovered = also_missing\n\
                       return 0\n\
                   }\n";
-    let error = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("the underconstrained initializer should poison its local meaning");
     let [diagnostic] = error.diagnostics() else {
         panic!("the poisoned destination should suppress a right-hand-side cascade");
@@ -259,7 +265,8 @@ fn unknown_future_and_poisoned_destinations_preserve_focused_recovery() {
 #[test]
 fn assignment_values_are_checked_against_the_exact_stored_type() {
     let source = "func invalid() -> Int32 { var value: Int32 = 0\nvalue = ()\nreturn value }\n";
-    let error = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("Unit cannot replace the Int32 stored value");
     let [diagnostic] = error.diagnostics() else {
         panic!("the mismatched value should produce one focused diagnostic");
@@ -373,7 +380,9 @@ fn assert_diagnostic(
     unique_context: &str,
     extent: usize,
 ) {
-    let error = check_module(&parse_module(source)).expect_err("the assignment should be rejected");
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("the assignment should be rejected");
     let [diagnostic] = error.diagnostics() else {
         panic!("the invalid assignment should produce one focused diagnostic");
     };
@@ -427,13 +436,13 @@ fn generic_function_named<'program>(
 }
 
 fn check(source: &str) -> CheckedProgram {
-    check_module(&parse_module(source)).expect("the local-assignment contract source should check")
+    let module = parse_module(source);
+    check_module(module.kernel_input(), module.module())
+        .expect("the local-assignment contract source should check")
 }
 
-fn parse_module(source: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("local-assignment-contract.lace", source);
-    parse_source(&sources, source_id)
+fn parse_module(source: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), source)
 }
 
 fn parse_source(sources: &SourceManager, source_id: lace_source::SourceID) -> ModuleSyntax {
@@ -451,6 +460,7 @@ fn parse_source(sources: &SourceManager, source_id: lace_source::SourceID) -> Mo
 
 struct PreludeFixture {
     _sources: SourceManager,
+    kernel: lace_frontend_test_support::ParsedPlainModule,
     prelude: ModuleSyntax,
     user: ModuleSyntax,
 }
@@ -458,6 +468,7 @@ struct PreludeFixture {
 impl PreludeFixture {
     fn new(user_source: &str) -> Self {
         let mut sources = SourceManager::new();
+        let kernel = parse_standard_kernel(&mut sources);
         let prelude_source =
             sources.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE);
         let user_source =
@@ -467,6 +478,7 @@ impl PreludeFixture {
 
         Self {
             _sources: sources,
+            kernel,
             prelude,
             user,
         }
@@ -474,6 +486,7 @@ impl PreludeFixture {
 
     fn check(&self) -> Result<CheckedProgram, SemanticError> {
         check_modules_with_prelude_and_scraps(
+            KernelSyntaxInput::new(self.kernel.module()),
             PreludeSyntaxInput::new(&self.prelude),
             &[ModuleSyntaxInput::new(0, &self.user)],
             &[],

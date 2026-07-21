@@ -7,8 +7,13 @@
 //! stop that process before the right-hand side is checked.
 //!
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::{parse_standard_kernel, StandardKernelModule};
 use lace_diagnostics::{Diagnostic, Label};
 use lace_literate::TokenRange;
+use lace_sema::KernelSyntaxInput;
 use lace_sema::{
     check_module, check_modules_with_prelude_and_scraps, CheckedProgram, DeclContentKind, FieldID,
     HIRAssignmentStatement, HIRCallExpression, HIRDeclaration, HIRExpression, HIRFunction,
@@ -324,11 +329,15 @@ fn get_field_named(program: &CheckedProgram, owner: StructID, name: &str) -> Fie
 }
 
 fn check(source: &str) -> CheckedProgram {
-    check_module(&parse_module(source)).expect("the stored-field assignment should check")
+    let module = parse_module(source);
+    check_module(module.kernel_input(), module.module())
+        .expect("the stored-field assignment should check")
 }
 
 fn check_error(source: &str) -> SemanticError {
-    check_module(&parse_module(source)).expect_err("the stored-field assignment should fail")
+    let module = parse_module(source);
+    check_module(module.kernel_input(), module.module())
+        .expect_err("the stored-field assignment should fail")
 }
 
 fn only_diagnostic(error: &SemanticError) -> &Diagnostic {
@@ -351,10 +360,8 @@ fn assert_label_text(label: &Label, source: &str, expected: &str) {
     assert_span_text(label.span(), source, expected);
 }
 
-fn parse_module(source: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("stored-field-assignment-contract.lace", source);
-    parse_source(&sources, source_id)
+fn parse_module(source: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), source)
 }
 
 fn parse_source(sources: &SourceManager, source_id: lace_source::SourceID) -> ModuleSyntax {
@@ -372,6 +379,7 @@ fn parse_source(sources: &SourceManager, source_id: lace_source::SourceID) -> Mo
 
 struct PreludeFixture {
     _sources: SourceManager,
+    kernel: lace_frontend_test_support::ParsedPlainModule,
     prelude: ModuleSyntax,
     user: ModuleSyntax,
 }
@@ -379,6 +387,7 @@ struct PreludeFixture {
 impl PreludeFixture {
     fn new(user_source: &str) -> Self {
         let mut sources = SourceManager::new();
+        let kernel = parse_standard_kernel(&mut sources);
         let prelude_source =
             sources.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE);
         let user_source = sources.add_source("stored-field-conversion-contract.lace", user_source);
@@ -387,6 +396,7 @@ impl PreludeFixture {
 
         Self {
             _sources: sources,
+            kernel,
             prelude,
             user,
         }
@@ -394,6 +404,7 @@ impl PreludeFixture {
 
     fn check(&self) -> Result<CheckedProgram, SemanticError> {
         check_modules_with_prelude_and_scraps(
+            KernelSyntaxInput::new(self.kernel.module()),
             PreludeSyntaxInput::new(&self.prelude),
             &[ModuleSyntaxInput::new(0, &self.user)],
             &[],

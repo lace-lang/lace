@@ -7,14 +7,16 @@
 //! These tests observe those distinctions through semantic checking rather than
 //! private elaboration drafts.
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 use lace_diagnostics::Severity;
-use lace_literate::TokenRange;
 use lace_sema::{
     check_module, dump_hir_program, CheckedProgram, HIRDeclaration, HIRExpression, HIRFunction,
     HIRStatement, TypeConvertibilityWitness,
 };
-use lace_source::{BytePosition, SourceManager, Span};
-use lace_syntax::ModuleSyntax;
+use lace_source::Span;
 
 #[test]
 fn unit_values_and_expression_statements_preserve_checked_source_intent() {
@@ -184,7 +186,8 @@ fn unresolved_expression_statement_context_remains_owned_by_its_inference_root()
 }
 
 fn check(source: &str) -> Result<CheckedProgram, lace_sema::SemanticError> {
-    check_module(&parse_module(source))
+    let module = parse_module(source);
+    check_module(module.kernel_input(), module.module())
 }
 
 fn function_named<'program>(
@@ -208,18 +211,6 @@ fn assert_source_extent(span: Span, expected_start: usize, expected_length: usiz
     assert_eq!(span.end().offset(), expected_start + expected_length);
 }
 
-fn parse_module(source: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("unit-statement-contract.lace", source);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the complete source should form one span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("source should parse")
+fn parse_module(source: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), source)
 }

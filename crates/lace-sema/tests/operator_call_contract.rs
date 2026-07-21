@@ -11,6 +11,12 @@
 #[path = "support/operator_metadata.rs"]
 mod support;
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::parse_standard_kernel;
+use lace_sema::KernelSyntaxInput;
+
 use lace_sema::{
     check_module, CheckedProgram, CheckedTypeTerm, ConformanceEvidence, HIRCallExpression,
     HIRCallSite, HIRDeclaration, HIRExpression, HIRFunction, HIRGenericDeclaration, HIRStatement,
@@ -249,9 +255,11 @@ fn operator_fixture(operator: &str, declarations: &str, use_site: &str) -> Strin
 /// Checks one complete module through the public kernel-only semantic seam.
 fn check(text: &str) -> CheckedProgram {
     let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let module = support::parse_module(&mut sources, "operator-call-contract.lace", text);
 
-    check_module(&module).expect("the operator call fixture should check")
+    check_module(KernelSyntaxInput::new(kernel.module()), &module)
+        .expect("the operator call fixture should check")
 }
 
 /// Returns the one ordinary source function with the requested name.

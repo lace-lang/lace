@@ -98,7 +98,9 @@ fn assert_definition_identity(
                 "prelude structs remain dependencies rather than user module members"
             );
         }
-        GenericLIRBindingOrigin::Synthesized { .. } | GenericLIRBindingOrigin::Kernel => {
+        GenericLIRBindingOrigin::Synthesized { .. }
+        | GenericLIRBindingOrigin::Kernel
+        | GenericLIRBindingOrigin::TransitionalKernelIntrinsic => {
             panic!("nominal struct definitions originate in source or the prelude")
         }
     }
@@ -142,7 +144,9 @@ fn nominal_declaration_coordinate<'program>(
     let domain = match binding.origin() {
         GenericLIRBindingOrigin::Source { .. } => NominalDeclarationDomain::Source,
         GenericLIRBindingOrigin::Prelude { .. } => NominalDeclarationDomain::Prelude,
-        GenericLIRBindingOrigin::Synthesized { .. } | GenericLIRBindingOrigin::Kernel => {
+        GenericLIRBindingOrigin::Synthesized { .. }
+        | GenericLIRBindingOrigin::Kernel
+        | GenericLIRBindingOrigin::TransitionalKernelIntrinsic => {
             unreachable!("published nominal structs originate in source or the prelude")
         }
     };
@@ -334,9 +338,6 @@ fn assert_acyclic_layout(
 
 #[cfg(test)]
 mod tests {
-    use lace_literate::TokenRange;
-    use lace_source::{BytePosition, SourceManager};
-
     use super::*;
     use crate::GenericLIRFieldID;
 
@@ -439,21 +440,12 @@ mod tests {
     }
 
     fn lower(text: &str) -> GenericLIRProgram {
-        let mut sources = SourceManager::new();
-        let source_id = sources.add_source("generic-struct-validation.lace", text);
-        let source = sources.source(source_id).expect("test source should exist");
-        let whole_file_span = source
-            .span(BytePosition::new(0), source.text().end_position())
-            .expect("the complete fixture should form one valid span");
-        let lexed =
-            lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
-        let chunks = lace_literate::chunk_code_block(&lexed);
-        let module_chunk = chunks
-            .module_chunk()
-            .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-        let module = lace_syntax::parse_module_chunk(&lexed, module_chunk)
-            .expect("test source should parse");
-        let checked = lace_sema::check_module(&module).expect("test source should check");
+        let fixture = crate::semantic_test_support::StandardKernelModule::parse(
+            "generic-struct-validation.lace",
+            text,
+        );
+        let checked = lace_sema::check_module(fixture.kernel_input(), fixture.module())
+            .expect("the generic struct validation fixture should pass semantic checking");
 
         crate::lower_checked_program(&checked)
             .expect("the unmodified runtime-ready fixture should lower")

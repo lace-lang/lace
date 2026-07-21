@@ -8,6 +8,9 @@
 //! selected by monomorphization. The companion compiler fixture compiles and
 //! links this same source, then observes process status `120`.
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
 use lace_codegen_llvm::{generate_target_artifact_with_llvm, TargetArtifact, TargetArtifactFormat};
 use lace_ir::{
     dump_type_specialized_lir, lower_checked_program, monomorphize_lir,
@@ -19,9 +22,9 @@ use lace_ir::{
 use lace_literate::TokenRange;
 use lace_sema::{
     check_modules_with_prelude_and_scraps, CheckedProgram, HIRCallExpression, HIRDeclaration,
-    HIRExpression, HIRFunction, HIRStatement, ModuleSyntaxInput, PreludeSyntaxInput,
-    StandardInt32OperatorRole, TypeConvertibilityWitness, EMBEDDED_PRELUDE_SOURCE,
-    EMBEDDED_PRELUDE_SOURCE_NAME,
+    HIRExpression, HIRFunction, HIRStatement, KernelSyntaxInput, ModuleSyntaxInput,
+    PreludeSyntaxInput, StandardInt32OperatorRole, TypeConvertibilityWitness,
+    EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 use lace_source::{BytePosition, SourceID, SourceManager};
 use lace_syntax::ModuleSyntax;
@@ -244,11 +247,13 @@ fn monomorphic_function_calls(function: &MonomorphicLIRFunction) -> Vec<Monomorp
 
 fn checked_factorial() -> CheckedProgram {
     let mut sources = SourceManager::new();
+    let kernel = kernel_environment::parse_standard_kernel(&mut sources);
     let prelude_source = sources.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE);
     let user_source = sources.add_source("recursive-factorial.lace", FACTORIAL_SOURCE);
     let prelude = parse_module(&sources, prelude_source);
     let user = parse_module(&sources, user_source);
     check_modules_with_prelude_and_scraps(
+        KernelSyntaxInput::new(kernel.module()),
         PreludeSyntaxInput::new(&prelude),
         &[ModuleSyntaxInput::new(0, &user)],
         &[],

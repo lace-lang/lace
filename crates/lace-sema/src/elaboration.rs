@@ -1507,8 +1507,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        check_module, CheckedProgram, HIRDeclaration, HIRStatement,
-        TypeConvertibilityClassification, UniverseLevel,
+        CheckedProgram, HIRDeclaration, HIRStatement, TypeConvertibilityClassification,
+        UniverseLevel,
     };
 
     fn test_span(text: &str) -> Span {
@@ -1523,6 +1523,12 @@ mod tests {
 
     fn checked_test_program(text: &str) -> CheckedProgram {
         let mut sources = SourceManager::new();
+        let kernel = lace_frontend_test_support::parse_plain_module(
+            &mut sources,
+            crate::EMBEDDED_KERNEL_SOURCE_NAME,
+            crate::EMBEDDED_KERNEL_SOURCE,
+        )
+        .expect("the standard kernel should parse before the elaboration fixture");
         let source_id = sources.add_source("elaboration-test.lace", text);
         let source = sources.source(source_id).expect("test source should exist");
         let whole_file_span = source
@@ -1534,7 +1540,8 @@ mod tests {
             lace_syntax::parse_module_chunk(&lexed, TokenRange::new(0, lexed.tokens().len()))
                 .expect("test source should parse");
 
-        check_module(&module).expect("test source should check")
+        crate::check_module(crate::KernelSyntaxInput::new(kernel.module()), &module)
+            .expect("test source should check")
     }
 
     fn begin_test_root(checker: &mut SemanticChecker<'_>) -> ActiveInferenceRoot {
@@ -1570,7 +1577,15 @@ mod tests {
 
     #[test]
     fn integer_synthesis_uses_the_documented_default_type() {
-        let mut checker = SemanticChecker::new(&[], &[]);
+        let mut sources = SourceManager::new();
+        let kernel = lace_frontend_test_support::parse_plain_module(
+            &mut sources,
+            crate::EMBEDDED_KERNEL_SOURCE_NAME,
+            crate::EMBEDDED_KERNEL_SOURCE,
+        )
+        .expect("the standard kernel should parse for integer synthesis");
+        let mut checker =
+            SemanticChecker::new(crate::KernelSyntaxInput::new(kernel.module()), &[], &[]);
         let span = test_span("42");
         let expression = PrecheckedExpression::Deferred(DeferredExpression::Integer {
             span,
@@ -1592,7 +1607,15 @@ mod tests {
 
     #[test]
     fn synthesis_passes_an_already_checked_expression_through_unchanged() {
-        let mut checker = SemanticChecker::new(&[], &[]);
+        let mut sources = SourceManager::new();
+        let kernel = lace_frontend_test_support::parse_plain_module(
+            &mut sources,
+            crate::EMBEDDED_KERNEL_SOURCE_NAME,
+            crate::EMBEDDED_KERNEL_SOURCE,
+        )
+        .expect("the standard kernel should parse for checked-expression synthesis");
+        let mut checker =
+            SemanticChecker::new(crate::KernelSyntaxInput::new(kernel.module()), &[], &[]);
         let checked = HIRExpression::IntegerLiteral(HIRIntegerLiteralExpression {
             span: test_span("7"),
             text: "7".to_owned(),
@@ -1611,7 +1634,15 @@ mod tests {
 
     #[test]
     fn coercing_error_typed_hir_changes_only_its_recovery_type() {
-        let mut checker = SemanticChecker::new(&[], &[]);
+        let mut sources = SourceManager::new();
+        let kernel = lace_frontend_test_support::parse_plain_module(
+            &mut sources,
+            crate::EMBEDDED_KERNEL_SOURCE_NAME,
+            crate::EMBEDDED_KERNEL_SOURCE,
+        )
+        .expect("the standard kernel should parse for coercion recovery");
+        let mut checker =
+            SemanticChecker::new(crate::KernelSyntaxInput::new(kernel.module()), &[], &[]);
         let span = test_span("missing");
         let poisoned = HIRExpression::Error(HIRErrorExpression::new(span, checker.types.error()));
         let expected_type = checker.types.int32();
@@ -1687,7 +1718,15 @@ mod tests {
     #[test]
     #[should_panic(expected = "coercion witness source type must match the checked operand type")]
     fn applying_a_witness_to_a_different_operand_type_violates_the_hir_invariant() {
-        let checker = SemanticChecker::new(&[], &[]);
+        let mut sources = SourceManager::new();
+        let kernel = lace_frontend_test_support::parse_plain_module(
+            &mut sources,
+            crate::EMBEDDED_KERNEL_SOURCE_NAME,
+            crate::EMBEDDED_KERNEL_SOURCE,
+        )
+        .expect("the standard kernel should parse for the coercion invariant fixture");
+        let checker =
+            SemanticChecker::new(crate::KernelSyntaxInput::new(kernel.module()), &[], &[]);
         let int32 = checker.types.int32();
         let TypeConvertibilityClassification::Convertible(witness) = checker
             .types

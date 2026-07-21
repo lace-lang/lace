@@ -8,6 +8,11 @@
 //! declaration, while user overloads participate without gaining authority
 //! merely from the `+` spelling.
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::{parse_standard_kernel, StandardKernelModule};
+use lace_sema::KernelSyntaxInput;
 #[path = "support/operator_metadata.rs"]
 mod support;
 
@@ -89,7 +94,8 @@ fn nested_standard_additions_reify_from_their_selected_call_identities() {
 fn kernel_only_checking_does_not_synthesize_standard_addition() {
     let text = "func value<N: Int32>() -> Int32 { return N }\n\
                 func from_sum() -> Int32 { return value<3 + 1>() }\n";
-    let error = check_module(&parse_module(text))
+    let module = parse_module(text);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("kernel-only checking must not invent the standard plus declaration");
     let [diagnostic] = error.diagnostics() else {
         panic!("the missing standard metadata should produce one diagnostic");
@@ -247,6 +253,7 @@ fn runtime_int32_operands_still_fail_the_generic_argument_category_check() {
 
 fn check_with_standard_prelude(text: &str) -> Result<CheckedProgram, SemanticError> {
     let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let prelude = support::parse_module(
         &mut sources,
         EMBEDDED_PRELUDE_SOURCE_NAME,
@@ -259,6 +266,7 @@ fn check_with_standard_prelude(text: &str) -> Result<CheckedProgram, SemanticErr
     );
 
     check_modules_with_prelude_and_scraps(
+        KernelSyntaxInput::new(kernel.module()),
         PreludeSyntaxInput::new(&prelude),
         &[ModuleSyntaxInput::new(0, &module)],
         &[],
@@ -266,13 +274,8 @@ fn check_with_standard_prelude(text: &str) -> Result<CheckedProgram, SemanticErr
     )
 }
 
-fn parse_module(text: &str) -> lace_syntax::ModuleSyntax {
-    let mut sources = SourceManager::new();
-    support::parse_module(
-        &mut sources,
-        "standard-compile-time-operator-contract.lace",
-        text,
-    )
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }
 
 fn function_named<'program>(

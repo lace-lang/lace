@@ -7,13 +7,15 @@
 //! remain source-ordered blocks, while their joined flow belongs to the
 //! conditional statement as a whole.
 
-use lace_literate::TokenRange;
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 use lace_sema::{
     check_module, CheckedProgram, HIRBindingPattern, HIRDeclaration, HIRExpression, HIRFunction,
     HIRFunctionCompletion, HIRStatement, TypeConvertibilityWitness,
 };
-use lace_source::{BytePosition, SourceManager, Span};
-use lace_syntax::ModuleSyntax;
+use lace_source::Span;
 
 #[test]
 fn a_generic_conditional_checks_once_and_retains_both_returning_paths() {
@@ -131,7 +133,8 @@ fn sibling_arm_locals_receive_distinct_function_owned_identities() {
 #[test]
 fn a_non_bool_condition_is_diagnosed_at_the_condition_expression() {
     let source = "func invalid(value: Int32) -> Unit { if value {} }\n";
-    let error = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("an Int32 expression is not an admissible Bool condition");
     let [diagnostic] = error.diagnostics() else {
         panic!("one invalid condition should produce one focused diagnostic");
@@ -156,7 +159,8 @@ fn independent_conditional_arms_continue_checking_after_an_earlier_error() {
                       else if second { let _ = missing_second }\n\
                       else { let _ = missing_else }\n\
                   }\n";
-    let error = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("every independently invalid arm should be diagnosed");
     let messages = error
         .diagnostics()
@@ -222,7 +226,9 @@ fn function_named<'program>(
 }
 
 fn check(source: &str) -> CheckedProgram {
-    check_module(&parse_module(source)).expect("the conditional semantic contract should check")
+    let module = parse_module(source);
+    check_module(module.kernel_input(), module.module())
+        .expect("the conditional semantic contract should check")
 }
 
 fn assert_source_extent(span: Span, expected_start: usize, expected_length: usize) {
@@ -230,18 +236,6 @@ fn assert_source_extent(span: Span, expected_start: usize, expected_length: usiz
     assert_eq!(span.end().offset(), expected_start + expected_length);
 }
 
-fn parse_module(source: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("conditional-semantic-contract.lace", source);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the complete source should form one span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("source should parse")
+fn parse_module(source: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), source)
 }

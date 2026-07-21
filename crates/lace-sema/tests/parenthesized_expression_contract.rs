@@ -7,7 +7,12 @@
 //! the enclosed type, and generic-argument elaboration must preserve the same
 //! canonical specialization term as the unparenthesized source.
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::{parse_standard_kernel, StandardKernelModule};
 use lace_literate::TokenRange;
+use lace_sema::KernelSyntaxInput;
 use lace_sema::{
     check_module, check_modules_with_prelude_and_scraps, CheckedProgram, CompileTimeNormalForm,
     CompileTimeTerm, HIRCallExpression, HIRDeclaration, HIRExpression, HIRFunction, HIRStatement,
@@ -181,11 +186,13 @@ fn unique_declaration_named(program: &CheckedProgram, name: &str) -> lace_sema::
 
 fn check(text: &str) -> CheckedProgram {
     let module = parse_module(text);
-    check_module(&module).expect("parentheses should preserve the enclosed semantic meaning")
+    check_module(module.kernel_input(), module.module())
+        .expect("parentheses should preserve the enclosed semantic meaning")
 }
 
 fn check_with_standard_prelude(text: &str) -> Result<CheckedProgram, lace_sema::SemanticError> {
     let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let prelude = parse_named_module(
         &mut sources,
         EMBEDDED_PRELUDE_SOURCE_NAME,
@@ -194,6 +201,7 @@ fn check_with_standard_prelude(text: &str) -> Result<CheckedProgram, lace_sema::
     let module = parse_named_module(&mut sources, "parenthesized-expression-contract.lace", text);
 
     check_modules_with_prelude_and_scraps(
+        KernelSyntaxInput::new(kernel.module()),
         PreludeSyntaxInput::new(&prelude),
         &[ModuleSyntaxInput::new(0, &module)],
         &[],
@@ -201,9 +209,8 @@ fn check_with_standard_prelude(text: &str) -> Result<CheckedProgram, lace_sema::
     )
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    parse_named_module(&mut sources, "parenthesized-expression-contract.lace", text)
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }
 
 fn parse_named_module(sources: &mut SourceManager, source_name: &str, text: &str) -> ModuleSyntax {

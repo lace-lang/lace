@@ -6,13 +6,14 @@
 //! dependency boundary lets direct and mutual recursion terminate without
 //! forming cycles between checked-function queries.
 
-use lace_literate::TokenRange;
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 use lace_sema::{
     check_module, CheckedProgram, DeclRef, HIRDeclaration, HIRFunction, NameLookup, SemanticFact,
     SemanticFactRecord, SemanticQuery,
 };
-use lace_source::{BytePosition, SourceManager};
-use lace_syntax::ModuleSyntax;
 
 #[test]
 fn program_checking_preserves_one_checked_function_root_for_every_function() {
@@ -27,7 +28,8 @@ fn program_checking_preserves_one_checked_function_root_for_every_function() {
          }\n",
     );
 
-    let checked = check_module(&module).expect("both functions should pass semantic analysis");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("both functions should pass semantic analysis");
     let redeclarations = SemanticQuery::RedeclarationValidation(checked.module_scope());
 
     for name in ["first", "second"] {
@@ -66,7 +68,8 @@ fn program_checking_preserves_one_checked_function_root_for_every_function() {
 #[test]
 fn one_unspecialized_inner_query_owns_a_generic_body_and_depends_on_its_signature() {
     let module = parse_module("func identity<T>(value: T) -> T { return value }\n");
-    let checked = check_module(&module).expect("identity should check under rigid T");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("identity should check under rigid T");
     let outer = unique_declaration_named(&checked, "identity");
     let [HIRDeclaration::Generic(generic)] = checked.modules()[0].declarations() else {
         panic!("identity should have an explicit generic wrapper");
@@ -129,7 +132,8 @@ fn poisoned_parameter_references_do_not_create_return_mismatch_cascades() {
         "func generic<T>(value: T) -> Missing { return value }\n",
     ] {
         let module = parse_module(text);
-        let error = check_module(&module).expect_err("Missing should remain the only root error");
+        let error = check_module(module.kernel_input(), module.module())
+            .expect_err("Missing should remain the only root error");
 
         assert_eq!(error.diagnostics().len(), 1, "source: {text}");
         assert_eq!(error.diagnostics()[0].message(), "unknown type `Missing`");
@@ -153,7 +157,8 @@ fn a_forward_call_depends_on_the_callee_signature_but_not_its_body() {
          }\n",
     );
 
-    let checked = check_module(&module).expect("a call may target a later declaration");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("a call may target a later declaration");
     let caller = unique_declaration_named(&checked, "caller");
     let later = unique_declaration_named(&checked, "later");
     let caller_record = checked_function_record(&checked, "caller");
@@ -184,7 +189,8 @@ fn mutually_recursive_bodies_depend_only_on_each_others_signatures() {
          }\n",
     );
 
-    let checked = check_module(&module).expect("mutually recursive functions should check");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("mutually recursive functions should check");
     let even = unique_declaration_named(&checked, "even");
     let odd = unique_declaration_named(&checked, "odd");
     let redeclarations = SemanticQuery::RedeclarationValidation(checked.module_scope());
@@ -224,7 +230,8 @@ fn direct_recursion_deduplicates_its_own_signature_dependency() {
          }\n",
     );
 
-    let checked = check_module(&module).expect("a directly recursive function should check");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("a directly recursive function should check");
     let recurse = unique_declaration_named(&checked, "recurse");
     let record = checked_function_record(&checked, "recurse");
 
@@ -288,20 +295,6 @@ fn unique_declaration_named(program: &CheckedProgram, name: &str) -> DeclRef {
     candidate.declaration()
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("checked-function-query-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole test source should form a valid span");
-    let lexed_code_block =
-        lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed_code_block);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed_code_block.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed_code_block, module_chunk)
-        .expect("test source should parse as a module")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }

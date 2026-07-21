@@ -1,13 +1,14 @@
 //! Orchestration boundary for complete Lace compilation requests.
 //!
-//! The driver loads explicit inputs and the compiler-owned prelude, advances
-//! them through the requested front-end, IR, backend, and link stages, and
-//! publishes a result only after the full request succeeds. On failure it keeps
-//! the concrete stage error together with the exact source manager that gives
-//! diagnostic spans meaning, leaving human and machine presentation to clients.
-//! Every request selects a compiler-neutral target before source loading; the
-//! driver preserves that identity in successful results and passes it unchanged
-//! to target artifact generation and executable-link failure evidence.
+//! The driver loads explicit inputs and the compiler-owned kernel and prelude,
+//! advances them through the requested front-end, IR, backend, and link stages,
+//! and publishes a result only after the full request succeeds. On failure it
+//! keeps the concrete stage error together with the exact source manager that
+//! gives diagnostic spans meaning, leaving human and machine presentation to
+//! clients. Every request selects a compiler-neutral target before source
+//! loading; the driver preserves that identity in successful results and passes
+//! it unchanged to target artifact generation and executable-link failure
+//! evidence.
 //!
 
 use std::error::Error;
@@ -20,16 +21,19 @@ use lace_codegen_llvm::{
     generate_target_artifact_with_llvm, LLVMCodeGenerationError, LLVMCodeGenerationErrorKind,
     TargetArtifact, TargetArtifactFormat,
 };
-use lace_diagnostics::Diagnostic;
+use lace_diagnostics::{Diagnostic, Label, Severity};
 use lace_ir::{
     GenericLIRLoweringError, GenericLIRProgram, MonomorphicLIRProgram, MonomorphizationError,
 };
 use lace_lex::{LexError, LexedCodeBlock};
-use lace_literate::{CodeBlockChunks, DocumentCodeBlock, ResolvedScrapGraph, ScrapResolutionError};
+use lace_literate::{
+    CodeBlockChunks, DocumentCodeBlock, ResolvedScrapGraph, ScrapResolutionError, TokenRange,
+};
 use lace_markdown::MarkdownParseError;
 use lace_sema::{
-    CheckedProgram, HIRDeclaration, HIRFunction, HIRModule, ModuleSyntaxInput, PreludeSyntaxInput,
-    SemanticError, EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
+    CheckedProgram, HIRDeclaration, HIRFunction, HIRModule, KernelSyntaxInput, ModuleSyntaxInput,
+    PreludeSyntaxInput, SemanticError, EMBEDDED_KERNEL_SOURCE, EMBEDDED_KERNEL_SOURCE_NAME,
+    EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 use lace_source::{BytePosition, SourceID, SourceManager, Span};
 use lace_syntax::{
@@ -74,6 +78,7 @@ pub enum EmitKind {
 pub struct CompileResult {
     target: Target,
     source_manager: SourceManager,
+    embedded_kernel: EmbeddedKernel,
     embedded_prelude: EmbeddedPrelude,
     inputs: Vec<CompileInput>,
     lexed_code_blocks: Vec<LexedCodeBlock>,
@@ -101,6 +106,16 @@ impl CompileResult {
     /// Returns the source manager that owns all loaded source text.
     pub fn source_manager(&self) -> &SourceManager {
         &self.source_manager
+    }
+
+    /// Returns the parsed compiler-supplied Lace kernel dependency.
+    ///
+    /// The kernel belongs to this result's source manager but remains separate
+    /// from the ordinary prelude and explicit-input arrays. That distinction is
+    /// what lets the driver select the trusted semantic input domain without
+    /// treating a virtual filename or source spelling as authority.
+    pub fn embedded_kernel(&self) -> &EmbeddedKernel {
+        &self.embedded_kernel
     }
 
     /// Returns the parsed compiler-supplied Lace prelude dependency.
@@ -219,6 +234,68 @@ impl CompileResult {
     }
 }
 
+/// Source-backed front-end products shared by one typed compiler component.
+///
+/// The kernel and prelude intentionally expose distinct public wrappers even
+/// though both retain this same physical pipeline output. Keeping the shared
+/// storage private prevents callers from interchanging their semantic roles.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct EmbeddedCompilerModule {
+    source_id: SourceID,
+    lexed_code_block: LexedCodeBlock,
+    chunks: CodeBlockChunks,
+    module: ModuleSyntax,
+}
+
+impl EmbeddedCompilerModule {
+    /// Returns the complete source span retained by this component.
+    fn span(&self) -> Span {
+        self.lexed_code_block.span()
+    }
+}
+
+/// Ordinary front-end products retained for the compiler-supplied Lace kernel.
+///
+/// One invocation parses the kernel once in the same source manager as the
+/// prelude and user inputs, then supplies that syntax through the dedicated
+/// trusted semantic input for every input-local program. This type records
+/// source provenance; authority comes from the typed checker argument, never
+/// from the component's display name.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmbeddedKernel {
+    component: EmbeddedCompilerModule,
+}
+
+impl EmbeddedKernel {
+    /// Returns the virtual source file containing the embedded kernel text.
+    pub fn source_id(&self) -> SourceID {
+        self.component.source_id
+    }
+
+    /// Returns the kernel tokens produced by ordinary Lace lexing.
+    pub fn lexed_code_block(&self) -> &LexedCodeBlock {
+        &self.component.lexed_code_block
+    }
+
+    /// Returns the kernel's ordinary literate chunk classification.
+    pub fn chunks(&self) -> &CodeBlockChunks {
+        &self.component.chunks
+    }
+
+    /// Returns the parsed kernel module supplied to semantic analysis.
+    pub fn module(&self) -> &ModuleSyntax {
+        &self.component.module
+    }
+
+    /// Returns the whole source span lexed for the embedded kernel.
+    ///
+    /// The parsed module span may omit trailing trivia, so callers interested
+    /// in the complete virtual file should use this span instead.
+    pub fn span(&self) -> Span {
+        self.component.span()
+    }
+}
+
 /// Ordinary front-end products retained for the compiler-supplied Lace prelude.
 ///
 /// One invocation parses the embedded source once, then supplies that same
@@ -227,31 +304,28 @@ impl CompileResult {
 /// only source and syntax provenance shared across those checks.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EmbeddedPrelude {
-    source_id: SourceID,
-    lexed_code_block: LexedCodeBlock,
-    chunks: CodeBlockChunks,
-    module: ModuleSyntax,
+    component: EmbeddedCompilerModule,
 }
 
 impl EmbeddedPrelude {
     /// Returns the virtual source file containing the embedded prelude text.
     pub fn source_id(&self) -> SourceID {
-        self.source_id
+        self.component.source_id
     }
 
     /// Returns the prelude tokens produced by ordinary Lace lexing.
     pub fn lexed_code_block(&self) -> &LexedCodeBlock {
-        &self.lexed_code_block
+        &self.component.lexed_code_block
     }
 
     /// Returns the prelude's ordinary literate chunk classification.
     pub fn chunks(&self) -> &CodeBlockChunks {
-        &self.chunks
+        &self.component.chunks
     }
 
     /// Returns the parsed prelude module supplied to semantic analysis.
     pub fn module(&self) -> &ModuleSyntax {
-        &self.module
+        &self.component.module
     }
 
     /// Returns the whole source span lexed for the embedded prelude.
@@ -259,7 +333,7 @@ impl EmbeddedPrelude {
     /// The parsed module span may omit trailing trivia, so callers interested
     /// in the complete virtual file should use this span instead.
     pub fn span(&self) -> Span {
-        self.lexed_code_block.span()
+        self.component.span()
     }
 }
 
@@ -902,6 +976,7 @@ impl CompileFailure {
                 LoadSourceError::ReadFailed { .. } => CompileFailureClass::Environment,
                 LoadSourceError::ParseMarkdown { .. } => CompileFailureClass::Internal,
             },
+            InvalidCompilerComponent { .. } => CompileFailureClass::Internal,
             LexSource { source, .. } => match source {
                 LexError::SpanSourceMismatch { .. }
                 | LexError::SpanOutOfBounds { .. }
@@ -939,6 +1014,7 @@ impl CompileFailure {
             CompileError::LoadSource {
                 source: LoadSourceError::ParseMarkdown { .. },
             }
+            | CompileError::InvalidCompilerComponent { .. }
             | CompileError::ResolveScraps { .. } => CompileFailureDomain::LiterateSource,
             CompileError::LoadSource { .. } => CompileFailureDomain::SourceLoading,
             CompileError::LexSource { .. } => CompileFailureDomain::Lexing,
@@ -965,6 +1041,9 @@ impl CompileFailure {
     ///
     pub fn diagnostics(&self) -> &[Diagnostic] {
         match self.error.as_ref() {
+            CompileError::InvalidCompilerComponent { diagnostic, .. } => {
+                std::slice::from_ref(diagnostic.as_ref())
+            }
             CompileError::ResolveScraps { source, .. } => source.diagnostics(),
             CompileError::ParseSource { source, .. } => source.diagnostics(),
             CompileError::CheckSource { source, .. } => source.diagnostics(),
@@ -994,9 +1073,9 @@ impl CompileFailure {
             .error
             .unstructured_source_id()
             .is_some_and(|source_id| self.compiler_owned_source_ids.contains(&source_id));
-        // A secondary label may legitimately point into the prelude while
-        // explaining a user-source error. The primary label establishes which
-        // source owns the failure itself.
+        // A secondary label may legitimately point into a compiler component
+        // while explaining a user-source error. The primary label establishes
+        // which source owns the failure itself.
         let any_diagnostic_primary_is_compiler_owned =
             self.diagnostics().iter().any(|diagnostic| {
                 self.compiler_owned_source_ids
@@ -1149,6 +1228,13 @@ pub enum CompileError {
     MissingExecutableEntryPoint,
     /// An input source file could not be loaded.
     LoadSource { source: LoadSourceError },
+    /// A compiler-owned source violated the plain-module component contract.
+    InvalidCompilerComponent {
+        /// The virtual display name of the rejected compiler component.
+        source_name: String,
+        /// The structured source diagnostic explaining the invalid shape.
+        diagnostic: Box<Diagnostic>,
+    },
     /// A loaded code chunk could not be lexed.
     LexSource {
         source_name: String,
@@ -1225,6 +1311,14 @@ impl fmt::Display for CompileError {
                 )
             }
             CompileError::LoadSource { source } => write!(formatter, "{source}"),
+            CompileError::InvalidCompilerComponent {
+                source_name,
+                diagnostic,
+            } => write!(
+                formatter,
+                "failed to prepare compiler component {source_name}: {}",
+                diagnostic.message()
+            ),
             CompileError::LexSource {
                 source_name,
                 source,
@@ -1318,6 +1412,7 @@ impl Error for CompileError {
             | CompileError::NativeInputsRequireExecutable { .. }
             | CompileError::UnsupportedMultipleInputs { .. }
             | CompileError::MissingExecutableEntryPoint => None,
+            CompileError::InvalidCompilerComponent { .. } => None,
         }
     }
 }
@@ -1344,6 +1439,7 @@ impl CompileError {
             | CompileError::UnsupportedMultipleInputs { .. }
             | CompileError::MissingExecutableEntryPoint
             | CompileError::LoadSource { .. }
+            | CompileError::InvalidCompilerComponent { .. }
             | CompileError::ResolveScraps { .. }
             | CompileError::ParseSource { .. }
             | CompileError::CheckSource { .. }
@@ -1435,15 +1531,16 @@ where
         return Err(CompileFailure::new(source_manager, Vec::new(), error));
     }
 
-    let embedded_prelude_source_id =
-        source_manager.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE);
-    let compiler_owned_source_ids = vec![embedded_prelude_source_id];
-    let compile_attempt = compile_validated_source_files(
-        input_paths,
-        options,
-        &mut source_manager,
-        embedded_prelude_source_id,
-    );
+    // Compiler components enter the request's one source-identity domain in
+    // bootstrap order. The exact IDs, rather than either virtual display name,
+    // are retained as the authority for failure classification.
+    let compiler_sources = CompilerSourceIDs {
+        kernel: source_manager.add_source(EMBEDDED_KERNEL_SOURCE_NAME, EMBEDDED_KERNEL_SOURCE),
+        prelude: source_manager.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE),
+    };
+    let compiler_owned_source_ids = compiler_sources.all().to_vec();
+    let compile_attempt =
+        compile_validated_source_files(input_paths, options, &mut source_manager, compiler_sources);
 
     match compile_attempt {
         Ok(result) => Ok(result),
@@ -1452,6 +1549,25 @@ where
             compiler_owned_source_ids,
             error,
         )),
+    }
+}
+
+/// Manager-local source identities assigned to the compiler environment.
+///
+/// Keeping this pair typed prevents the classification inventory from drifting
+/// away from the components prepared by the compile pipeline. Their numeric
+/// order is stable within one validated request: kernel, then prelude, followed
+/// by any explicit inputs loaded later.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CompilerSourceIDs {
+    kernel: SourceID,
+    prelude: SourceID,
+}
+
+impl CompilerSourceIDs {
+    /// Returns both compiler-owned identities in bootstrap order.
+    fn all(self) -> [SourceID; 2] {
+        [self.kernel, self.prelude]
     }
 }
 
@@ -1469,7 +1585,7 @@ fn compile_validated_source_files(
     input_paths: Vec<PathBuf>,
     options: CompileOptions,
     source_manager: &mut SourceManager,
-    embedded_prelude_source_id: SourceID,
+    compiler_sources: CompilerSourceIDs,
 ) -> Result<CompileResult, CompileError> {
     // Target identity is request context, not a backend default. Reading it
     // from the still-complete options here leaves one authority for every later
@@ -1477,7 +1593,12 @@ fn compile_validated_source_files(
     //
     let target = options.target();
     let emit = options.emit();
-    let embedded_prelude = prepare_embedded_prelude(source_manager, embedded_prelude_source_id)?;
+    let embedded_kernel = EmbeddedKernel {
+        component: prepare_embedded_compiler_module(source_manager, compiler_sources.kernel)?,
+    };
+    let embedded_prelude = EmbeddedPrelude {
+        component: prepare_embedded_compiler_module(source_manager, compiler_sources.prelude)?,
+    };
     let mut inputs = Vec::with_capacity(input_paths.len());
 
     for path in input_paths {
@@ -1506,6 +1627,7 @@ fn compile_validated_source_files(
     )?;
     let checked_programs = check_parsed_modules(
         source_manager,
+        &embedded_kernel,
         &embedded_prelude,
         &inputs,
         &parsed_module_chunks,
@@ -1545,6 +1667,7 @@ fn compile_validated_source_files(
     let compile_result = CompileResult {
         target,
         source_manager: std::mem::take(source_manager),
+        embedded_kernel,
         embedded_prelude,
         inputs,
         lexed_code_blocks,
@@ -1565,38 +1688,59 @@ fn compile_validated_source_files(
     Ok(compile_result)
 }
 
-/// Prepares a registered compiler-supplied prelude through ordinary front-end operations.
+/// Prepares one registered compiler component through ordinary front-end operations.
 ///
-/// The caller registers the virtual source before user inputs so its source
-/// identity is stable and can be recognized on failure. Unlike an explicit
-/// [`CompileInput`], this dependency has exactly one whole-file code block and
-/// cannot define or reference literate scraps.
-fn prepare_embedded_prelude(
-    source_manager: &mut SourceManager,
+/// The caller registers both virtual sources before user inputs so their exact
+/// identities remain stable on success and failure. A compiler component is a
+/// complete plain module: an empty or comment-only component parses as an empty
+/// module so semantic bootstrap can diagnose missing roles, while a literate
+/// scrap definition is rejected instead of silently abandoning its body.
+fn prepare_embedded_compiler_module(
+    source_manager: &SourceManager,
     source_id: SourceID,
-) -> Result<EmbeddedPrelude, CompileError> {
+) -> Result<EmbeddedCompilerModule, CompileError> {
     let source = source_manager
         .source(source_id)
-        .expect("embedded prelude source was just inserted");
+        .expect("embedded compiler source was just inserted");
     let span = source
         .span(BytePosition::new(0), source.text().end_position())
-        .expect("whole-file span should fit the embedded prelude source");
+        .expect("whole-file span should fit the embedded compiler source");
     let code_chunk = CodeChunk { source_id, span };
     let lexed_code_block = lex_code_chunk(source_manager, &code_chunk)?;
     let chunks = lace_literate::chunk_code_block(&lexed_code_block);
-    let mut parsed_modules = parse_module_chunks(
-        source_manager,
-        std::slice::from_ref(&lexed_code_block),
-        std::slice::from_ref(&chunks),
-    )?;
-    let module = parsed_modules
-        .pop()
-        .expect("the non-empty embedded prelude should contain one module chunk")
-        .module;
 
-    debug_assert!(parsed_modules.is_empty());
+    if let Some(first_definition) = chunks.scrap_definitions().first() {
+        let introduction = &lexed_code_block.tokens()[first_definition.introduction_token_index()];
+        let diagnostic = Diagnostic::new(
+            Severity::Error,
+            "compiler component contains a literate scrap definition",
+            Label::new(
+                introduction.raw_token().span(),
+                "compiler components must be complete plain modules",
+            ),
+        );
 
-    Ok(EmbeddedPrelude {
+        return Err(CompileError::InvalidCompilerComponent {
+            source_name: source.name().to_owned(),
+            diagnostic: Box::new(diagnostic),
+        });
+    }
+
+    let module_chunk = chunks
+        .module_chunk()
+        .unwrap_or(TokenRange::new(0, lexed_code_block.tokens().len()));
+    let module =
+        lace_syntax::parse_module_chunk(&lexed_code_block, module_chunk).map_err(|source| {
+            CompileError::ParseSource {
+                source_name: source_name(
+                    source_manager,
+                    source.diagnostic().primary().span().source_id(),
+                ),
+                source,
+            }
+        })?;
+
+    Ok(EmbeddedCompilerModule {
         source_id,
         lexed_code_block,
         chunks,
@@ -2235,6 +2379,7 @@ fn parse_struct_body_scrap_reference(
 
 fn check_parsed_modules(
     source_manager: &SourceManager,
+    embedded_kernel: &EmbeddedKernel,
     embedded_prelude: &EmbeddedPrelude,
     inputs: &[CompileInput],
     parsed_module_chunks: &[ParsedModuleChunk],
@@ -2281,6 +2426,7 @@ fn check_parsed_modules(
             parsed_scrap_references.statements[input_index].references(),
         );
         let input_program = lace_sema::check_modules_with_prelude_and_scrap_input(
+            KernelSyntaxInput::new(embedded_kernel.module()),
             PreludeSyntaxInput::new(embedded_prelude.module()),
             &module_inputs,
             scrap_input,
@@ -3027,7 +3173,7 @@ mod tests {
     }
 
     #[test]
-    fn compile_hir_retains_embedded_prelude_without_exposing_it_as_an_input() {
+    fn compile_hir_retains_compiler_components_before_explicit_inputs() {
         let path = temporary_path("lace");
         fs::write(&path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
 
@@ -3036,20 +3182,52 @@ mod tests {
 
         fs::remove_file(&path).unwrap();
 
+        let embedded_kernel = compiled.embedded_kernel();
+        let kernel_source = compiled
+            .source_manager()
+            .source(embedded_kernel.source_id())
+            .expect("the compile-owned source manager should retain the embedded kernel");
         let embedded_prelude = compiled.embedded_prelude();
         let prelude_source = compiled
             .source_manager()
             .source(embedded_prelude.source_id())
             .expect("the compile-owned source manager should retain the embedded prelude");
 
-        assert_eq!(prelude_source.name(), "<lace-prelude>");
-        assert_eq!(embedded_prelude.source_id().index(), 0);
+        // Registration order is part of the shared provenance contract. The
+        // component wrappers and explicit-input arrays keep their semantic
+        // roles separate even though all spans use this one manager.
+        assert_eq!(kernel_source.name(), EMBEDDED_KERNEL_SOURCE_NAME);
+        assert_eq!(kernel_source.text().as_str(), EMBEDDED_KERNEL_SOURCE);
+        assert_eq!(embedded_kernel.source_id().index(), 0);
+        assert_eq!(prelude_source.name(), EMBEDDED_PRELUDE_SOURCE_NAME);
+        assert_eq!(embedded_prelude.source_id().index(), 1);
+        assert_eq!(compiled.inputs()[0].source_id().index(), 2);
+        assert!(kernel_source
+            .text()
+            .as_str()
+            .contains("kernel(int32_type) type Int32;"));
         assert!(prelude_source
             .text()
             .as_str()
             .contains("interface ImplicitlyConvertibleTo"));
+        assert!(embedded_kernel.chunks().module_chunk().is_some());
+        assert!(embedded_kernel.chunks().scrap_definitions().is_empty());
         assert!(embedded_prelude.chunks().module_chunk().is_some());
         assert!(embedded_prelude.chunks().scrap_definitions().is_empty());
+        assert_eq!(
+            embedded_kernel.span(),
+            embedded_kernel.lexed_code_block().span()
+        );
+        assert_eq!(embedded_kernel.span().source_id(), kernel_source.id());
+        assert_eq!(
+            embedded_kernel.module().span().source_id(),
+            kernel_source.id()
+        );
+        assert_eq!(embedded_kernel.span().start(), BytePosition::new(0));
+        assert_eq!(
+            embedded_kernel.span().end(),
+            kernel_source.text().end_position()
+        );
         assert_eq!(
             embedded_prelude.span(),
             embedded_prelude.lexed_code_block().span()
@@ -3066,6 +3244,10 @@ mod tests {
         );
 
         assert_eq!(compiled.inputs().len(), 1);
+        assert_ne!(
+            compiled.inputs()[0].source_id(),
+            embedded_kernel.source_id()
+        );
         assert_ne!(
             compiled.inputs()[0].source_id(),
             embedded_prelude.source_id()
@@ -3085,7 +3267,83 @@ mod tests {
     }
 
     #[test]
-    fn compile_hir_instantiates_prelude_roles_per_program_without_emitting_prelude_modules() {
+    fn empty_compiler_components_parse_as_empty_modules_for_semantic_bootstrap() {
+        for text in ["", "// component intentionally has no declarations\n"] {
+            let mut source_manager = SourceManager::new();
+            let source_id = source_manager.add_source("<empty-compiler-component>", text);
+
+            let component = prepare_embedded_compiler_module(&source_manager, source_id)
+                .expect("empty component syntax should be available for role validation");
+
+            assert_eq!(component.source_id, source_id);
+            assert!(component.lexed_code_block.tokens().is_empty());
+            assert!(component.chunks.module_chunk().is_none());
+            assert!(component.chunks.scrap_definitions().is_empty());
+            assert!(component.module.declarations().is_empty());
+            assert_eq!(component.module.span().source_id(), source_id);
+        }
+    }
+
+    #[test]
+    fn compiler_component_scrap_definitions_are_structured_internal_failures() {
+        let text = "<<body>>=\nfunc hidden() -> Int32 { return 0 }\n";
+        let mut source_manager = SourceManager::new();
+        let source_id = source_manager.add_source("<compiler-component>", text);
+        let error = prepare_embedded_compiler_module(&source_manager, source_id)
+            .expect_err("compiler components must not silently discard scrap definitions");
+        let failure = CompileFailure::new(source_manager, vec![source_id], error);
+
+        assert_eq!(failure.class(), CompileFailureClass::Internal);
+        assert_eq!(failure.domain(), CompileFailureDomain::LiterateSource);
+        let [diagnostic] = failure.diagnostics() else {
+            panic!("one scrap definition should produce one component diagnostic");
+        };
+        assert_eq!(
+            diagnostic.message(),
+            "compiler component contains a literate scrap definition"
+        );
+        assert_eq!(diagnostic.primary().span().source_id(), source_id);
+        assert_eq!(diagnostic.primary().span().start(), BytePosition::new(0));
+        assert_eq!(
+            diagnostic.primary().message(),
+            "compiler components must be complete plain modules"
+        );
+    }
+
+    #[test]
+    fn user_kernel_claim_remains_ordinary_through_the_compile_driver() {
+        let directory = temporary_directory("kernel-name-spoof");
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("<lace-kernel>.lace");
+        fs::write(&path, "kernel(unit_type) type Unit;\n").unwrap();
+
+        let failure = compile_source_files([&path], Target::Host, EmitKind::HIR).unwrap_err();
+
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&directory).unwrap();
+
+        assert_eq!(failure.class(), CompileFailureClass::Source);
+        assert_eq!(failure.domain(), CompileFailureDomain::SemanticAnalysis);
+        let [diagnostic] = failure.diagnostics() else {
+            panic!("the user kernel claim should produce one authority diagnostic");
+        };
+        assert_eq!(
+            diagnostic.message(),
+            "`kernel` declarations require compiler-owned source"
+        );
+        assert_eq!(diagnostic.primary().span().source_id().index(), 2);
+        assert_eq!(
+            failure
+                .source_manager()
+                .source(diagnostic.primary().span().source_id())
+                .expect("the failure should retain the ordinary user source")
+                .name(),
+            path.display().to_string()
+        );
+    }
+
+    #[test]
+    fn compile_hir_instantiates_environment_roles_per_program_without_emitting_components() {
         let first_path = temporary_path("first.lace");
         let second_path = temporary_path("second.lace");
         fs::write(&first_path, "func first() -> Int32\n{\n    return 0\n}\n").unwrap();
@@ -3109,8 +3367,17 @@ mod tests {
             .expect("the second semantic program should own a checked prelude");
         let first_role = first_prelude.roles().implicit_conversion().constructor();
         let second_role = second_prelude.roles().implicit_conversion().constructor();
+        let first_int32 = compiled.checked_programs()[0]
+            .kernel()
+            .primitive_types()
+            .declaration(lace_sema::KernelPrimitiveTypeRole::Int32);
+        let second_int32 = compiled.checked_programs()[1]
+            .kernel()
+            .primitive_types()
+            .declaration(lace_sema::KernelPrimitiveTypeRole::Int32);
 
         assert_ne!(first_role, second_role);
+        assert_ne!(first_int32, second_int32);
         assert_eq!(compiled.inputs().len(), 2);
         assert_eq!(compiled.parsed_module_chunks().len(), 2);
         assert_eq!(compiled.checked_programs().len(), 2);
@@ -3957,12 +4224,12 @@ mod tests {
     #[test]
     fn compiler_owned_lexer_failure_is_internal() {
         let mut source_manager = SourceManager::new();
-        let source_id = source_manager.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, "\"");
+        let source_id = source_manager.add_source(EMBEDDED_KERNEL_SOURCE_NAME, "\"");
         let span = source_manager
             .span(source_id, BytePosition::new(0), BytePosition::new(1))
             .unwrap();
         let error = CompileError::LexSource {
-            source_name: EMBEDDED_PRELUDE_SOURCE_NAME.to_owned(),
+            source_name: EMBEDDED_KERNEL_SOURCE_NAME.to_owned(),
             source: LexError::UnterminatedStringLiteral { span },
         };
         let failure = CompileFailure::new(source_manager, vec![source_id], error);
@@ -3973,9 +4240,40 @@ mod tests {
     }
 
     #[test]
+    fn a_compiler_display_name_does_not_classify_an_ordinary_source_as_internal() {
+        let mut source_manager = SourceManager::new();
+        let trusted_kernel =
+            source_manager.add_source(EMBEDDED_KERNEL_SOURCE_NAME, EMBEDDED_KERNEL_SOURCE);
+        let ordinary_source = source_manager.add_source(EMBEDDED_KERNEL_SOURCE_NAME, "\"");
+        let span = source_manager
+            .span(ordinary_source, BytePosition::new(0), BytePosition::new(1))
+            .unwrap();
+        let error = CompileError::LexSource {
+            source_name: EMBEDDED_KERNEL_SOURCE_NAME.to_owned(),
+            source: LexError::UnterminatedStringLiteral { span },
+        };
+        let failure = CompileFailure::new(source_manager, vec![trusted_kernel], error);
+
+        assert_eq!(failure.class(), CompileFailureClass::Source);
+        assert_eq!(failure.domain(), CompileFailureDomain::Lexing);
+        let [diagnostic] = failure.diagnostics() else {
+            panic!("the ordinary source should retain its lexer diagnostic");
+        };
+        assert_eq!(diagnostic.primary().span().source_id(), ordinary_source);
+        assert_eq!(
+            failure
+                .source_manager()
+                .source(ordinary_source)
+                .expect("the failure should retain the ordinary source")
+                .name(),
+            EMBEDDED_KERNEL_SOURCE_NAME
+        );
+    }
+
+    #[test]
     fn compiler_owned_parse_failure_is_internal() {
         let mut source_manager = SourceManager::new();
-        let source_id = source_manager.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, "return 0\n");
+        let source_id = source_manager.add_source(EMBEDDED_KERNEL_SOURCE_NAME, "return 0\n");
         let source = source_manager.source(source_id).unwrap();
         let span = source
             .span(BytePosition::new(0), source.text().end_position())
@@ -3990,7 +4288,7 @@ mod tests {
         )
         .unwrap_err();
         let error = CompileError::ParseSource {
-            source_name: EMBEDDED_PRELUDE_SOURCE_NAME.to_owned(),
+            source_name: EMBEDDED_KERNEL_SOURCE_NAME.to_owned(),
             source: parse_error,
         };
         let failure = CompileFailure::new(source_manager, vec![source_id], error);
@@ -4003,6 +4301,10 @@ mod tests {
     #[test]
     fn compiler_owned_generic_lir_capability_failure_is_internal() {
         let mut source_manager = SourceManager::new();
+        let kernel_source_id =
+            source_manager.add_source(EMBEDDED_KERNEL_SOURCE_NAME, EMBEDDED_KERNEL_SOURCE);
+        let embedded_kernel = prepare_embedded_compiler_module(&source_manager, kernel_source_id)
+            .expect("the embedded kernel should parse for the lowering fixture");
         let source_id = source_manager.add_source(
             EMBEDDED_PRELUDE_SOURCE_NAME,
             "struct CompilerValue { let payload: Int }\n",
@@ -4020,14 +4322,16 @@ mod tests {
                 .expect("source should be a module chunk"),
         )
         .unwrap();
-        let checked = lace_sema::check_module(&module).unwrap();
+        let checked =
+            lace_sema::check_module(KernelSyntaxInput::new(&embedded_kernel.module), &module)
+                .unwrap();
         let lowering_error = lace_ir::lower_checked_program(&checked)
             .expect_err("generic LIR does not yet represent an Int field runtime type");
         let error = CompileError::LowerGenericLIR {
             source_name: EMBEDDED_PRELUDE_SOURCE_NAME.to_owned(),
             source: lowering_error,
         };
-        let failure = CompileFailure::new(source_manager, vec![source_id], error);
+        let failure = CompileFailure::new(source_manager, vec![kernel_source_id, source_id], error);
 
         assert_eq!(failure.class(), CompileFailureClass::Internal);
         assert_eq!(failure.domain(), CompileFailureDomain::GenericLIRLowering);

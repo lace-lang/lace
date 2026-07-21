@@ -7,15 +7,16 @@
 //! ordinary constrained-generic machinery protected by the adjacent contract
 //! suites.
 
-use lace_literate::TokenRange;
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 use lace_sema::{
     check_module, CheckedProgram, CompileTimeNormalForm, ConformanceEvidence, DeclOrigin, DeclRef,
     GenericSignature, HIRCallExpression, HIRDeclaration, HIRExpression, HIRFunction,
     HIRGenericDeclaration, HIRStatement, NeutralCompileTimeTerm, SemanticError, SemanticFact,
     SemanticQuery,
 };
-use lace_source::{BytePosition, SourceManager};
-use lace_syntax::ModuleSyntax;
 
 #[test]
 fn some_parameter_has_the_semantic_shape_of_an_explicit_constrained_generic() {
@@ -126,7 +127,7 @@ fn explicit_and_some_forms_are_the_same_redeclaration() {
          func repeated<T: Marker>(value: T) -> Int32 { return 0 }\n\
          func repeated(value: some Marker) -> Int32 { return 0 }\n",
     );
-    let error = check_module(&module)
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("renaming an explicit binder to hidden sugar must not create an overload");
     let [diagnostic] = error.diagnostics() else {
         panic!("the alpha-equivalent declarations should produce one diagnostic");
@@ -275,7 +276,8 @@ fn explicit_syntax_cannot_supply_a_hidden_only_telescope() {
                 implement Marker for Int32 {}\n\
                 func inspect(value: some Marker) -> Int32 { return 0 }\n\
                 func caller(value: Int32) -> Int32 { return inspect<Int32>(value) }\n";
-    let error = check_module(&parse_module(text))
+    let module = parse_module(text);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("explicit source arguments must not name a hidden `some` binder");
     let [diagnostic] = error.diagnostics() else {
         panic!("the forbidden source argument should produce one diagnostic");
@@ -295,7 +297,8 @@ fn overloaded_hidden_inference_failures_never_expose_synthesized_names() {
                 func inspect(value: some LeftMarker) -> Int32 { return 0 }\n\
                 func inspect(value: some RightMarker) -> Int32 { return 0 }\n\
                 func caller() -> Int32 { return inspect([]) }\n";
-    let error = check_module(&parse_module(text))
+    let module = parse_module(text);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("the contextual argument cannot determine either hidden type");
     let [diagnostic] = error.diagnostics() else {
         panic!("the failed overload set should produce one aggregate diagnostic");
@@ -323,7 +326,8 @@ fn overloaded_hidden_inference_failures_never_expose_synthesized_names() {
 fn invalid_body_describes_the_source_parameter_instead_of_its_hidden_binder() {
     let text = "interface Marker {}\n\
                 func bad(value: some Marker) -> Int32 { return value }\n";
-    let error = check_module(&parse_module(text))
+    let module = parse_module(text);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("the rigid hidden type is not convertible to Int32");
     let [diagnostic] = error.diagnostics() else {
         panic!("the invalid return should produce one diagnostic");
@@ -401,8 +405,9 @@ fn missing_conformance_uses_the_ordinary_constrained_call_diagnostic() {
     let text = "interface Marker {}\n\
                 func inspect(value: some Marker) -> Int32 { return 0 }\n\
                 func caller(value: Int32) -> Int32 { return inspect(value) }\n";
-    let error =
-        check_module(&parse_module(text)).expect_err("Int32 has no visible Marker conformance");
+    let module = parse_module(text);
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("Int32 has no visible Marker conformance");
     let diagnostic = conformance_diagnostic(&error, "missing");
     let call_offset = text.find("inspect(value)").unwrap();
 
@@ -428,7 +433,8 @@ fn ambiguous_conformance_is_not_reclassified_as_missing() {
                 implement Marker for Int32 {}\n\
                 func inspect(value: some Marker) -> Int32 { return 0 }\n\
                 func caller(value: Int32) -> Int32 { return inspect(value) }\n";
-    let error = check_module(&parse_module(text))
+    let module = parse_module(text);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("two applicable witnesses should remain ambiguous");
     let diagnostic = conformance_diagnostic(&error, "ambiguous");
 
@@ -447,7 +453,8 @@ fn ambiguous_conformance_is_not_reclassified_as_missing() {
 fn result_position_some_reports_its_precise_capability_boundary() {
     let text = "interface Marker {}\n\
                 func unsupported(value: some Marker) -> some Marker { return value }\n";
-    let error = check_module(&parse_module(text))
+    let module = parse_module(text);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("result-position opaque types remain outside this increment");
     let [diagnostic] = error.diagnostics() else {
         panic!("only the unsupported result should produce a diagnostic");
@@ -466,7 +473,8 @@ fn result_position_some_reports_its_precise_capability_boundary() {
 fn any_interface_type_parses_before_reporting_its_semantic_boundary() {
     let text = "interface Marker {}\n\
                 func inspect(value: any Marker) -> Int32 { return 0 }\n";
-    let error = check_module(&parse_module(text))
+    let module = parse_module(text);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("existential interface types remain outside this increment");
     let [diagnostic] = error.diagnostics() else {
         panic!("the unsupported existential type should produce one diagnostic");
@@ -697,21 +705,11 @@ fn diagnostic_labels_cover(
 }
 
 fn check(text: &str) -> CheckedProgram {
-    check_module(&parse_module(text)).expect("the opaque-parameter fixture should check")
+    let module = parse_module(text);
+    check_module(module.kernel_input(), module.module())
+        .expect("the opaque-parameter fixture should check")
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("opaque-parameter-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the source should form one span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("source should parse")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }

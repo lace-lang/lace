@@ -6,6 +6,9 @@
 //! existing values, without silently selecting addressable storage or memory
 //! traffic.
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
 use lace_codegen_llvm::{generate_target_artifact_with_llvm, TargetArtifact, TargetArtifactFormat};
 use lace_ir::{
     lower_checked_program, monomorphize_lir, GenericLIRFunction, GenericLIRProgram,
@@ -13,8 +16,8 @@ use lace_ir::{
 };
 use lace_literate::TokenRange;
 use lace_sema::{
-    check_modules_with_prelude_and_scraps, ModuleSyntaxInput, PreludeSyntaxInput,
-    EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
+    check_modules_with_prelude_and_scraps, KernelSyntaxInput, ModuleSyntaxInput,
+    PreludeSyntaxInput, EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 use lace_source::{BytePosition, SourceID, SourceManager};
 use lace_syntax::ModuleSyntax;
@@ -162,11 +165,13 @@ fn mutable_local_assignments_remain_register_ssa_through_native_lowering() {
 
 fn checked_program(source: &str, source_name: &str) -> lace_sema::CheckedProgram {
     let mut sources = SourceManager::new();
+    let kernel = kernel_environment::parse_standard_kernel(&mut sources);
     let prelude_source = sources.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE);
     let user_source = sources.add_source(source_name, source);
     let prelude = parse_module(&sources, prelude_source);
     let user = parse_module(&sources, user_source);
     check_modules_with_prelude_and_scraps(
+        KernelSyntaxInput::new(kernel.module()),
         PreludeSyntaxInput::new(&prelude),
         &[ModuleSyntaxInput::new(0, &user)],
         &[],

@@ -7,7 +7,12 @@
 //! the durable semantic identities retained for later lowering; they do not
 //! repeat conversion lookup from declaration spellings.
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::parse_standard_kernel;
 use lace_literate::TokenRange;
+use lace_sema::KernelSyntaxInput;
 use lace_sema::{
     check_modules_with_prelude_and_scraps, CheckedProgram, CompileTimeNormalForm,
     ConformanceWitnessID, DeclContentKind, DeclOrigin, HIRCallExpression, HIRCoercionExpression,
@@ -282,6 +287,7 @@ fn a_bare_return_uses_the_ordinary_user_defined_conversion_path() {
 
 struct Fixture {
     _sources: SourceManager,
+    kernel: lace_frontend_test_support::ParsedPlainModule,
     prelude: ModuleSyntax,
     user: ModuleSyntax,
 }
@@ -289,6 +295,7 @@ struct Fixture {
 impl Fixture {
     fn new(user_text: &str) -> Self {
         let mut sources = SourceManager::new();
+        let kernel = parse_standard_kernel(&mut sources);
         let prelude_source =
             sources.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE);
         let user_source = sources.add_source("implicit-conversion-contract.lace", user_text);
@@ -297,6 +304,7 @@ impl Fixture {
 
         Self {
             _sources: sources,
+            kernel,
             prelude,
             user,
         }
@@ -304,6 +312,7 @@ impl Fixture {
 
     fn check(&self) -> Result<CheckedProgram, SemanticError> {
         check_modules_with_prelude_and_scraps(
+            KernelSyntaxInput::new(self.kernel.module()),
             PreludeSyntaxInput::new(&self.prelude),
             &[ModuleSyntaxInput::new(0, &self.user)],
             &[],
@@ -485,5 +494,5 @@ fn assert_prelude_conversion_calls_widening_intrinsic(
         .expect("the kernel intrinsic should belong to an indexed binding");
 
     assert_eq!(intrinsic.intrinsic(), KernelIntrinsic::WidenInt32ToInt);
-    assert_eq!(binding.origin(), DeclOrigin::Kernel);
+    assert_eq!(binding.origin(), DeclOrigin::TransitionalKernelIntrinsic);
 }

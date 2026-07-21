@@ -12,12 +12,16 @@
 //! that the indexed owner and ordinal remain authoritative in the later facts.
 //!
 
-use lace_literate::{DocumentCodeBlock, TokenRange};
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::{StandardKernelEnvironment, StandardKernelModule};
+use lace_literate::DocumentCodeBlock;
 use lace_sema::{
     check_module, check_modules_with_scrap_input, ModuleSyntaxInput, ParsedScrapSyntaxInput,
     SemanticError, StructRuntimeReadiness,
 };
-use lace_source::{BytePosition, SourceManager, Span};
+use lace_source::{BytePosition, Span};
 use lace_syntax::{
     parse_resolved_struct_body_scrap_reference, DeclarationSyntax, ModuleSyntax,
     ParsedStructBodyScrapReference, StructBodyElementSyntax,
@@ -27,7 +31,8 @@ use lace_syntax::{
 fn a_struct_name_is_available_to_type_lookup_during_signature_checking() {
     let source = "struct Point { let x: Int32 }\n\
                   func preserve(value: Point) -> Point { return value }\n";
-    let checked = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let checked = check_module(module.kernel_input(), module.module())
         .expect("the indexed nominal type should resolve in later annotations");
     let point = checked
         .structs()
@@ -48,7 +53,8 @@ fn a_direct_duplicate_field_points_back_to_the_first_field_without_staging_noise
                       let repeated: Int32\n\
                       var repeated: Bool\n\
                   }\n";
-    let error = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("one struct cannot use the same stored-field name twice");
 
     assert_duplicate_stored_field_diagnostic(
@@ -63,7 +69,8 @@ fn a_direct_duplicate_field_points_back_to_the_first_field_without_staging_noise
 fn equal_field_spellings_in_distinct_structs_do_not_share_an_owner() {
     let source = "struct First { let value: Int32 }\n\
                   struct Second { var value: Bool }\n";
-    let checked = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let checked = check_module(module.kernel_input(), module.module())
         .expect("equal owner-local field names should form valid distinct structs");
     let definitions = checked.structs().definitions().collect::<Vec<_>>();
     let [first, second] = definitions.as_slice() else {
@@ -86,7 +93,8 @@ fn equal_field_spellings_in_distinct_structs_do_not_share_an_owner() {
 #[test]
 fn an_empty_struct_keeps_nominal_identity_without_field_slots() {
     let source = "struct Empty {}\n";
-    let checked = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let checked = check_module(module.kernel_input(), module.module())
         .expect("a zero-field nominal declaration should form a checked signature");
     let definitions = checked.structs().definitions().collect::<Vec<_>>();
     let [empty] = definitions.as_slice() else {
@@ -113,8 +121,11 @@ fn appending_struct_scraps_expand_nested_fields_before_the_next_definition() {
     let parsed = parse_struct_scrap_document(&texts);
     let modules = [ModuleSyntaxInput::new(0, &parsed.module)];
     let scrap_input = ParsedScrapSyntaxInput::new(&[], &parsed.struct_body_scraps, &[]);
-    let error = check_modules_with_scrap_input(&modules, scrap_input)
-        .expect_err("the y field in the later appending definition should duplicate nested tail.y");
+    let error =
+        check_modules_with_scrap_input(parsed.environment.kernel_input(), &modules, scrap_input)
+            .expect_err(
+                "the y field in the later appending definition should duplicate nested tail.y",
+            );
 
     assert_duplicate_stored_field_diagnostic(
         &error,
@@ -188,30 +199,20 @@ impl ExpectedLabel {
     }
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("struct-identity-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the test source should form one code block");
-    let lexed = lace_lex::lex_code_block(source, span).expect("test source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("test source should parse")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }
 
 struct ParsedStructScrapDocument {
+    environment: StandardKernelEnvironment,
     lexed_code_blocks: Vec<lace_lex::LexedCodeBlock>,
     module: ModuleSyntax,
     struct_body_scraps: Vec<ParsedStructBodyScrapReference>,
 }
 
 fn parse_struct_scrap_document(texts: &[&str]) -> ParsedStructScrapDocument {
-    let mut sources = SourceManager::new();
+    let mut environment = StandardKernelEnvironment::new();
+    let sources = environment.sources_mut();
     let lexed_code_blocks = texts
         .iter()
         .enumerate()
@@ -275,6 +276,7 @@ fn parse_struct_scrap_document(texts: &[&str]) -> ParsedStructScrapDocument {
     .expect("the nested tail definition should parse as struct fields");
 
     ParsedStructScrapDocument {
+        environment,
         lexed_code_blocks,
         module,
         struct_body_scraps: vec![coordinates, tail],

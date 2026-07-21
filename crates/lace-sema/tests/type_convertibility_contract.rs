@@ -4,6 +4,12 @@
 //! subtyping therefore remain distinguishable even though both satisfy the
 //! relation, while unrelated and poisoned terms produce no fabricated witness.
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::parse_standard_kernel;
+use lace_sema::KernelSyntaxInput;
+
 use lace_literate::TokenRange;
 use lace_sema::{
     check_module, CheckedProgram, TypeConvertibilityClassification, TypeConvertibilityWitness,
@@ -104,6 +110,7 @@ fn convertibility_rejects_type_terms_owned_by_another_checked_program() {
 
 fn check(text: &str) -> CheckedProgram {
     let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let source_id = sources.add_source("type-convertibility-contract.lace", text);
     let source = sources.source(source_id).expect("test source should exist");
     let whole_file_span = source
@@ -118,5 +125,6 @@ fn check(text: &str) -> CheckedProgram {
     let module = lace_syntax::parse_module_chunk(&lexed_code_block, module_chunk)
         .expect("test source should parse as a module");
 
-    check_module(&module).expect("the contract fixture should check")
+    check_module(KernelSyntaxInput::new(kernel.module()), &module)
+        .expect("the contract fixture should check")
 }

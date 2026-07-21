@@ -5,14 +5,15 @@
 //! stable alias declaration references and dependency records, while checked
 //! function signatures contain the canonical type reached through the alias.
 
-use lace_literate::TokenRange;
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 use lace_sema::{
     check_module, CheckedProgram, CheckedTypeTerm, DeclContentKind, DeclOrigin, DeclRef,
     HIRDeclaration, IndexedSyntaxKind, NameLookup, SemanticFact, SemanticQuery,
     SemanticQueryCyclePolicy,
 };
-use lace_source::{BytePosition, SourceManager};
-use lace_syntax::ModuleSyntax;
 
 #[test]
 fn forward_alias_chains_canonicalize_function_signatures() {
@@ -25,7 +26,8 @@ fn forward_alias_chains_canonicalize_function_signatures() {
          alias BackingNumber = Int32\n",
     );
 
-    let checked = check_module(&module).expect("forward aliases should resolve by identity");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("forward aliases should resolve by identity");
     let public_number = unique_declaration_named(&checked, "PublicNumber");
     let backing_number = unique_declaration_named(&checked, "BackingNumber");
     let accept = unique_declaration_named(&checked, "accept");
@@ -108,7 +110,8 @@ fn an_unused_alias_is_still_a_semantic_root() {
          alias Unused = Int32\n",
     );
 
-    let checked = check_module(&module).expect("the unused valid alias should check");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("the unused valid alias should check");
     let unused = unique_declaration_named(&checked, "Unused");
     let record = checked
         .semantic_database()
@@ -126,7 +129,8 @@ fn recursive_aliases_produce_one_deterministic_closed_path() {
          alias Second = First\n",
     );
 
-    let error = check_module(&module).expect_err("transparent aliases cannot be recursive");
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("transparent aliases cannot be recursive");
     let [diagnostic] = error.diagnostics() else {
         panic!("one alias cycle should produce exactly one diagnostic");
     };
@@ -143,7 +147,8 @@ fn recursive_aliases_produce_one_deterministic_closed_path() {
 fn a_missing_alias_target_is_not_reported_as_a_cycle() {
     let module = parse_module("alias Result = Missing\n");
 
-    let error = check_module(&module).expect_err("the target should be declared");
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("the target should be declared");
     let [diagnostic] = error.diagnostics() else {
         panic!("one missing target should produce exactly one diagnostic");
     };
@@ -165,7 +170,8 @@ fn a_resolved_function_cannot_be_used_as_an_alias_type_value() {
          alias Wrong = helper\n",
     );
 
-    let error = check_module(&module).expect_err("a function is not a type value");
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("a function is not a type value");
     let [diagnostic] = error.diagnostics() else {
         panic!("one category error should produce exactly one diagnostic");
     };
@@ -181,7 +187,7 @@ fn a_resolved_function_cannot_be_used_as_an_alias_type_value() {
 fn unsupported_alias_expressions_are_rejected_after_parsing() {
     let module = parse_module("alias Number = make_type()\n");
 
-    let error = check_module(&module)
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("the current evaluator should reject an unsupported call expression");
     let [diagnostic] = error.diagnostics() else {
         panic!("one unsupported expression should produce exactly one diagnostic");
@@ -201,7 +207,7 @@ fn unsupported_alias_expressions_are_rejected_after_parsing() {
 fn alias_annotations_wait_for_contextual_compile_time_checking() {
     let module = parse_module("alias Number: Type = Int32\n");
 
-    let error = check_module(&module)
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("the first evaluator should reject contextual annotations explicitly");
     let [diagnostic] = error.diagnostics() else {
         panic!("one unsupported annotation should produce exactly one diagnostic");
@@ -221,7 +227,7 @@ fn transparent_aliases_do_not_hide_duplicate_callable_signatures() {
          func choose(value: Int32) -> Int32 { return 1 }\n",
     );
 
-    let error = check_module(&module)
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("alias and underlying types should form the same callable signature");
     let [diagnostic] = error.diagnostics() else {
         panic!("one transparent duplicate should produce exactly one diagnostic");
@@ -235,7 +241,8 @@ fn duplicate_aliases_are_diagnosed_at_the_later_binding() {
     let text = "alias Shared = Int32\nalias Shared = Int32\n";
     let module = parse_module(text);
 
-    let error = check_module(&module).expect_err("aliases cannot overload one another");
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("aliases cannot overload one another");
     let [diagnostic] = error.diagnostics() else {
         panic!("one same-name declaration pair should produce one diagnostic")
     };
@@ -280,7 +287,7 @@ fn references_to_invalid_name_groups_do_not_add_use_site_diagnostics() {
          func use(value: Shared) -> Int32 { return 0 }\n",
     ] {
         let module = parse_module(text);
-        let error = check_module(&module)
+        let error = check_module(module.kernel_input(), module.module())
             .expect_err("a declaration collision should poison dependent name resolution");
         let [diagnostic] = error.diagnostics() else {
             panic!("the declaration-owned collision should suppress dependent diagnostics")
@@ -301,7 +308,7 @@ fn valid_overload_names_in_signatures_are_diagnosed_without_query_cycles() {
          func Choice(value: Int32) -> Int32 { return value }\n",
     ] {
         let module = parse_module(text);
-        let error = check_module(&module)
+        let error = check_module(module.kernel_input(), module.module())
             .expect_err("a function overload set does not denote one signature type");
         let [diagnostic] = error.diagnostics() else {
             panic!("the valid overload set should produce one use-site diagnostic")
@@ -322,7 +329,7 @@ fn valid_overload_names_in_where_constraints_retain_their_interface_diagnostic()
          func Choice() -> Int32 { return 0 }\n",
     ] {
         let module = parse_module(text);
-        let error = check_module(&module)
+        let error = check_module(module.kernel_input(), module.module())
             .expect_err("a function overload set does not denote an interface constructor");
         let [diagnostic] = error.diagnostics() else {
             panic!("the valid overload set should produce one interface-use diagnostic")
@@ -341,7 +348,7 @@ fn alias_uses_of_valid_overloads_are_diagnosed_without_query_cycles() {
          func use(value: Wrong) -> Int32 { return 0 }\n",
     );
 
-    let error = check_module(&module)
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("a function overload set cannot initialize a compile-time type alias");
     let [diagnostic] = error.diagnostics() else {
         panic!("the alias should retain one independent overload-use diagnostic")
@@ -361,7 +368,7 @@ fn invalid_name_groups_do_not_cascade_through_generic_annotation_classification(
          func use<T: Shared>() -> Int32 { return 0 }\n",
     );
 
-    let error = check_module(&module)
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("an invalid declaration group cannot classify a generic annotation");
     let [diagnostic] = error.diagnostics() else {
         panic!("the declaration collision should own the only diagnostic")
@@ -377,7 +384,7 @@ fn alias_and_function_collisions_do_not_depend_on_declaration_order() {
         "func Shared() -> Int32 { return 0 }\nalias Shared = Int32\n",
     ] {
         let module = parse_module(text);
-        let error = check_module(&module)
+        let error = check_module(module.kernel_input(), module.module())
             .expect_err("a non-callable cannot participate in a function overload set");
         let [diagnostic] = error.diagnostics() else {
             panic!("one mixed declaration pair should produce one diagnostic")
@@ -403,7 +410,8 @@ fn structural_collision_diagnostics_follow_declaration_order_not_name_order() {
                 func Alpha() -> Int32 { return 0 }\n";
     let module = parse_module(text);
 
-    let error = check_module(&module).expect_err("both mixed name groups should be invalid");
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("both mixed name groups should be invalid");
     let messages = error
         .diagnostics()
         .iter()
@@ -426,7 +434,7 @@ fn interfaces_share_the_non_overloadable_declaration_namespace() {
         "alias Shared = Int32\ninterface Shared {}\n",
     ] {
         let module = parse_module(text);
-        let error = check_module(&module)
+        let error = check_module(module.kernel_input(), module.module())
             .expect_err("interfaces and aliases should not form an overload set");
         let [diagnostic] = error.diagnostics() else {
             panic!("one interface/alias collision should produce one diagnostic")
@@ -454,20 +462,6 @@ fn unique_declaration_named(program: &CheckedProgram, name: &str) -> DeclRef {
     candidate.declaration()
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("alias-query-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole test source should form a valid span");
-    let lexed_code_block =
-        lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed_code_block);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed_code_block.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed_code_block, module_chunk)
-        .expect("test source should parse as a module")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }

@@ -7,7 +7,12 @@
 //! facts behind, while the winner retains the same canonical specialization
 //! identity as a direct generic call.
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::{parse_standard_kernel, StandardKernelModule};
 use lace_literate::TokenRange;
+use lace_sema::KernelSyntaxInput;
 use lace_sema::{
     check_module, check_modules_with_prelude_and_scraps, CheckedProgram, HIRCallExpression,
     HIRDeclaration, HIRExpression, HIRFunction, HIRGenericDeclaration, HIRStatement,
@@ -139,13 +144,14 @@ fn ambiguous_explicit_generic_calls_do_not_use_declaration_order() {
         "func choose<T>(value: Int32) -> Int32 { return value }\n\
          func choose<T>(value: Int32) -> Int { return 0 }\n",
     ] {
-        let error = check_module(&parse_module(&format!(
+        let module = parse_module(&format!(
             "{declarations}func caller(value: Int32) -> Int32 {{\n\
                  let _ = choose<Int32>(value)\n\
                  return value\n\
              }}\n"
-        )))
-        .expect_err("equally applicable explicit generic candidates should remain ambiguous");
+        ));
+        let error = check_module(module.kernel_input(), module.module())
+            .expect_err("equally applicable explicit generic candidates should remain ambiguous");
         let [diagnostic] = error.diagnostics() else {
             panic!("an ambiguous explicit application should produce one call-site diagnostic");
         };
@@ -164,7 +170,8 @@ fn no_match_diagnostics_retain_candidate_specific_generic_argument_spans() {
     let text = "func choose<T: Type>() -> Int32 { return 0 }\n\
                 func choose<T: Type, U: Type>() -> Int32 { return 0 }\n\
                 func caller() -> Int32 { return choose<4>() }\n";
-    let error = check_module(&parse_module(text))
+    let module = parse_module(text);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("no generic telescope should accept the explicit argument clause");
     let [diagnostic] = error.diagnostics() else {
         panic!("candidate-specific specialization failures should aggregate once");
@@ -193,7 +200,8 @@ fn a_poisoned_generic_argument_does_not_add_an_overload_diagnostic() {
          func choose<T: Type, U: Type>() -> Int32 { return 0 }\n\
          func caller() -> Int32 { return choose<Broken>() }\n",
     );
-    let error = check_module(&module).expect_err("the alias has no meaningful compile-time value");
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("the alias has no meaningful compile-time value");
     let [diagnostic] = error.diagnostics() else {
         panic!("poisoned specialization should retain only its originating diagnostic");
     };
@@ -209,11 +217,14 @@ fn a_poisoned_generic_argument_does_not_add_an_overload_diagnostic() {
 }
 
 fn check(text: &str) -> CheckedProgram {
-    check_module(&parse_module(text)).expect("the explicit generic overload fixture should check")
+    let module = parse_module(text);
+    check_module(module.kernel_input(), module.module())
+        .expect("the explicit generic overload fixture should check")
 }
 
 fn check_with_standard_prelude(text: &str) -> Result<CheckedProgram, lace_sema::SemanticError> {
     let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let prelude = parse_named_module(
         &mut sources,
         EMBEDDED_PRELUDE_SOURCE_NAME,
@@ -226,6 +237,7 @@ fn check_with_standard_prelude(text: &str) -> Result<CheckedProgram, lace_sema::
     );
 
     check_modules_with_prelude_and_scraps(
+        KernelSyntaxInput::new(kernel.module()),
         PreludeSyntaxInput::new(&prelude),
         &[ModuleSyntaxInput::new(0, &module)],
         &[],
@@ -311,13 +323,8 @@ fn returned_call(function: &HIRFunction) -> &HIRCallExpression {
     call
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    parse_named_module(
-        &mut sources,
-        "explicit-generic-overload-contract.lace",
-        text,
-    )
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }
 
 fn parse_named_module(sources: &mut SourceManager, source_name: &str, text: &str) -> ModuleSyntax {

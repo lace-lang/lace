@@ -7,7 +7,12 @@
 //! selected requirement implementation; rejected and ambiguous candidates
 //! publish neither constraints nor conformance witnesses.
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::parse_standard_kernel;
 use lace_literate::TokenRange;
+use lace_sema::KernelSyntaxInput;
 use lace_sema::{
     check_modules_with_prelude_and_scraps, CheckedProgram, CheckedTypeTerm, CompileTimeNormalForm,
     ConformanceWitnessID, DeclOrigin, HIRCallExpression, HIRCoercionExpression, HIRDeclaration,
@@ -400,6 +405,7 @@ fn ordinary_functions_named<'program>(
 
 struct Fixture {
     _sources: SourceManager,
+    kernel: lace_frontend_test_support::ParsedPlainModule,
     prelude: ModuleSyntax,
     user: ModuleSyntax,
 }
@@ -407,6 +413,7 @@ struct Fixture {
 impl Fixture {
     fn new(user_text: &str) -> Self {
         let mut sources = SourceManager::new();
+        let kernel = parse_standard_kernel(&mut sources);
         let prelude_source =
             sources.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE);
         let user_source =
@@ -416,6 +423,7 @@ impl Fixture {
 
         Self {
             _sources: sources,
+            kernel,
             prelude,
             user,
         }
@@ -423,6 +431,7 @@ impl Fixture {
 
     fn check(&self) -> Result<CheckedProgram, SemanticError> {
         check_modules_with_prelude_and_scraps(
+            KernelSyntaxInput::new(self.kernel.module()),
             PreludeSyntaxInput::new(&self.prelude),
             &[ModuleSyntaxInput::new(0, &self.user)],
             &[],

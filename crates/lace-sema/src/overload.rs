@@ -3244,18 +3244,31 @@ impl<'syntax> SemanticChecker<'syntax> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lace_literate::TokenRange;
-    use lace_source::{BytePosition, SourceManager};
+    use lace_source::SourceManager;
 
     #[test]
     fn uninferred_hidden_parameter_is_diagnosed_through_its_call_argument() {
-        let module = parse_module(
-            "interface Marker {}\n\
+        let source = "interface Marker {}\n\
              func inspect(value: some Marker) -> Int32 { return 0 }\n\
-             func caller() -> Int32 { return inspect([]) }\n",
-        );
-        let error = crate::check_module(&module)
-            .expect_err("a context-free empty array cannot determine the hidden type");
+             func caller() -> Int32 { return inspect([]) }\n";
+        let mut sources = SourceManager::new();
+        let kernel = lace_frontend_test_support::parse_plain_module(
+            &mut sources,
+            crate::EMBEDDED_KERNEL_SOURCE_NAME,
+            crate::EMBEDDED_KERNEL_SOURCE,
+        )
+        .expect("the standard kernel should parse before the overload fixture");
+        let module = lace_frontend_test_support::parse_plain_module(
+            &mut sources,
+            "overload-test.lace",
+            source,
+        )
+        .expect("the overload fixture should parse in the kernel source manager");
+        let error = crate::check_module(
+            crate::KernelSyntaxInput::new(kernel.module()),
+            module.module(),
+        )
+        .expect_err("a context-free empty array cannot determine the hidden type");
         let diagnostic = error
             .diagnostics()
             .iter()
@@ -3489,20 +3502,5 @@ mod tests {
             universal_dominator_index(&[&weakest, &universal, &intermediate]),
             Some(1)
         );
-    }
-
-    fn parse_module(text: &str) -> lace_syntax::ModuleSyntax {
-        let mut sources = SourceManager::new();
-        let source_id = sources.add_source("overload-test.lace", text);
-        let source = sources.source(source_id).unwrap();
-        let span = source
-            .span(BytePosition::new(0), source.text().end_position())
-            .unwrap();
-        let lexed = lace_lex::lex_code_block(source, span).unwrap();
-        let chunks = lace_literate::chunk_code_block(&lexed);
-        let module_chunk = chunks
-            .module_chunk()
-            .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-        lace_syntax::parse_module_chunk(&lexed, module_chunk).unwrap()
     }
 }

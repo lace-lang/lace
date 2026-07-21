@@ -6,13 +6,14 @@
 //! checked program so semantic owners never leak across compilation requests.
 //!
 
-use lace_literate::TokenRange;
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 use lace_sema::{
     check_module, BuiltinType, CheckedProgram, DeclContentKind, DeclOrigin, KernelIntrinsic,
     NameLookup,
 };
-use lace_source::{BytePosition, SourceManager};
-use lace_syntax::ModuleSyntax;
 
 #[test]
 fn the_intrinsic_identity_owns_its_hidden_name_and_builtin_signature() {
@@ -123,7 +124,7 @@ fn kernel_declarations_derive_the_same_contract_and_remain_prelude_only() {
             .types()
             .instantiate_kernel_intrinsic_signature(intrinsic.signature());
 
-        assert_eq!(binding.origin(), DeclOrigin::Kernel);
+        assert_eq!(binding.origin(), DeclOrigin::TransitionalKernelIntrinsic);
         assert_eq!(binding.name().text(), Some(intrinsic.declaration_name()));
         assert_eq!(declaration.intrinsic(), *intrinsic);
         assert_eq!(checked_signature, expected);
@@ -142,7 +143,8 @@ fn ordinary_user_source_cannot_name_any_kernel_intrinsic() {
             "func escape(left: Int32, right: Int32) -> Int32 {{ return {}(left, right) }}\n",
             intrinsic.declaration_name()
         );
-        let error = check_module(&parse_module(&source))
+        let module = parse_module(&source);
+        let error = check_module(module.kernel_input(), module.module())
             .expect_err("kernel declarations must not enter ordinary user lookup");
         assert_eq!(error.diagnostics().len(), 1, "{intrinsic:?}");
         assert_eq!(
@@ -154,21 +156,11 @@ fn ordinary_user_source_cannot_name_any_kernel_intrinsic() {
 }
 
 fn check(text: &str) -> CheckedProgram {
-    check_module(&parse_module(text)).expect("the kernel contract fixture should check")
+    let module = parse_module(text);
+    check_module(module.kernel_input(), module.module())
+        .expect("the kernel contract fixture should check")
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("kernel-intrinsic-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole test source should form a valid span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("test source should parse")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }

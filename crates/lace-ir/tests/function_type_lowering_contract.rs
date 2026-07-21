@@ -14,9 +14,10 @@ use lace_ir::{
     GenericLIRConcreteValue, GenericLIRFunction, GenericLIRInstructionKind, GenericLIRProgram,
     GenericLIRSubstitutionEnvironmentKind,
 };
-use lace_literate::TokenRange;
-use lace_source::{BytePosition, SourceManager};
-use lace_syntax::ModuleSyntax;
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 
 #[test]
 fn compile_time_function_type_arguments_survive_generic_lir_and_monomorphization() {
@@ -197,7 +198,7 @@ fn assert_builtin_type(
 ///
 fn lower(text: &str) -> GenericLIRProgram {
     let module = parse_module(text);
-    let checked = lace_sema::check_module(&module)
+    let checked = lace_sema::check_module(module.kernel_input(), module.module())
         .expect("the function-type lowering contract source should pass semantic analysis");
     lower_checked_program(&checked)
         .expect("the struct-free function-type fixture should lower to generic LIR")
@@ -205,22 +206,6 @@ fn lower(text: &str) -> GenericLIRProgram {
 
 /// Parses one ordinary module chunk for the lowering contracts.
 ///
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("function-type-lowering-contract.lace", text);
-    let source = sources
-        .source(source_id)
-        .expect("the contract source should remain registered");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole contract source should form one span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span)
-        .expect("the function-type lowering contract should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk)
-        .expect("the function-type lowering contract should parse")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse("function-type-lowering-contract.lace", text)
 }

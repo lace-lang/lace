@@ -249,13 +249,21 @@ impl HIRControlFlowSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DeclarationIndex, NameLookup, SemanticProgramID, TypeStore};
+    use crate::{NameLookup, SemanticChecker};
 
     fn targets() -> (HIRControlTransferTargetID, HIRControlTransferTargetID) {
-        let program = SemanticProgramID::fresh();
-        let types = TypeStore::new(program);
-        let declarations = DeclarationIndex::new(program, &types);
-        let NameLookup::Unique(unit) = declarations.lookup(declarations.kernel_scope(), "Unit")
+        let mut sources = lace_source::SourceManager::new();
+        let kernel = lace_frontend_test_support::parse_plain_module(
+            &mut sources,
+            crate::EMBEDDED_KERNEL_SOURCE_NAME,
+            crate::EMBEDDED_KERNEL_SOURCE,
+        )
+        .expect("the standard kernel should parse for control-flow identities");
+        let checker =
+            SemanticChecker::new(crate::KernelSyntaxInput::new(kernel.module()), &[], &[]);
+        let NameLookup::Unique(unit) = checker
+            .declarations
+            .lookup(checker.declarations.kernel_scope(), "Unit")
         else {
             panic!("the kernel should define exactly one Unit declaration")
         };

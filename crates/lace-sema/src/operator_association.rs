@@ -459,7 +459,7 @@ mod tests {
     use lace_syntax::{DeclarationSyntax, ExpressionSyntax, ModuleSyntax, OperatorFixity};
 
     use super::*;
-    use crate::{check_module, CheckedProgram};
+    use crate::CheckedProgram;
 
     enum NestedSide {
         Left,
@@ -679,8 +679,24 @@ mod tests {
     }
 
     fn checked_metadata(text: &str) -> CheckedProgram {
-        let module = parse_module(text);
-        check_module(&module).unwrap_or_else(|error| {
+        let mut sources = SourceManager::new();
+        let kernel = lace_frontend_test_support::parse_plain_module(
+            &mut sources,
+            crate::EMBEDDED_KERNEL_SOURCE_NAME,
+            crate::EMBEDDED_KERNEL_SOURCE,
+        )
+        .expect("the standard kernel should parse before the metadata fixture");
+        let module = lace_frontend_test_support::parse_plain_module(
+            &mut sources,
+            "operator-association-unit.lace",
+            text,
+        )
+        .expect("the metadata fixture should parse in the kernel source manager");
+        crate::check_module(
+            crate::KernelSyntaxInput::new(kernel.module()),
+            module.module(),
+        )
+        .unwrap_or_else(|error| {
             panic!(
                 "operator metadata fixture should check: {:?}",
                 error

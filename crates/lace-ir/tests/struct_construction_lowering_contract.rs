@@ -12,10 +12,12 @@ use lace_ir::{
     GenericLIRInstruction, GenericLIRInstructionKind, GenericLIRProgram,
     GenericLIRStructDefinition,
 };
-use lace_literate::TokenRange;
 use lace_sema::{check_module, CheckedProgram};
-use lace_source::{BytePosition, SourceManager, Span};
-use lace_syntax::ModuleSyntax;
+
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 
 #[test]
 fn construction_preserves_nominal_fields_unit_and_left_to_right_evaluation() {
@@ -220,20 +222,10 @@ fn lower(text: &str) -> GenericLIRProgram {
 
 fn checked_program(text: &str) -> CheckedProgram {
     let module = parse_module(text);
-    check_module(&module).expect("the construction fixture should check")
+    check_module(module.kernel_input(), module.module())
+        .expect("the construction fixture should check")
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("struct-construction-lowering-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span: Span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole test source should form one valid span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("source should parse")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse("struct-construction-lowering-contract.lace", text)
 }

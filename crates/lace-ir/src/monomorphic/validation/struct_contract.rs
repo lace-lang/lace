@@ -7,9 +7,6 @@
 
 use super::super::*;
 
-use lace_literate::TokenRange;
-use lace_source::{BytePosition, SourceManager};
-
 const SOURCE: &str = "struct Left { var value: Int32\n var marker: Unit }\n\
      struct Right { var value: Int32\n var marker: Unit }\n\
      struct Fixed { let value: Int32 }\n\
@@ -308,22 +305,12 @@ fn function_named_mut<'program>(
 }
 
 fn fixture() -> MonomorphicLIRProgram {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("monomorphic-struct-validation.lace", SOURCE);
-    let source = sources
-        .source(source_id)
-        .expect("fixture source should exist");
-    let span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the complete fixture should form one span");
-    let lexed = lace_lex::lex_code_block(source, span).expect("fixture should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-    let module =
-        lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("fixture should parse");
-    let checked = lace_sema::check_module(&module).expect("fixture should check");
+    let fixture = crate::semantic_test_support::StandardKernelModule::parse(
+        "monomorphic-struct-validation.lace",
+        SOURCE,
+    );
+    let checked = lace_sema::check_module(fixture.kernel_input(), fixture.module())
+        .expect("the monomorphic struct fixture should pass semantic checking");
     let generic = crate::lower_checked_program(&checked).expect("fixture should reach generic LIR");
     crate::monomorphize_lir(&generic).expect("fixture should seal as monomorphic LIR")
 }

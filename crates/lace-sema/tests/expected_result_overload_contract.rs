@@ -6,13 +6,14 @@
 //! selected result conversion remains explicit in checked HIR; removing that
 //! context restores ambiguity rather than selecting by declaration order.
 
-use lace_literate::TokenRange;
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 use lace_sema::{
     check_module, CheckedProgram, HIRCallExpression, HIRDeclaration, HIRExpression, HIRFunction,
     HIRStatement, TypeConvertibilityWitness,
 };
-use lace_source::{BytePosition, SourceManager};
-use lace_syntax::ModuleSyntax;
 
 #[test]
 fn expected_result_selects_the_only_compatible_overload_in_either_source_order() {
@@ -47,15 +48,16 @@ fn expected_result_selects_the_only_compatible_overload_in_either_source_order()
 
 #[test]
 fn removing_expected_result_context_restores_ambiguity() {
-    let error = check_module(&parse_module(
+    let module = parse_module(
         "func choose(value: Int32) -> Int { return 0 }\n\
          func choose(value: Int32) -> Int32 { return value }\n\
          func caller(value: Int32) -> Int32 {\n\
              let _ = choose(value)\n\
              return 0\n\
          }\n",
-    ))
-    .expect_err("a discarded call has no result context to distinguish the overloads");
+    );
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("a discarded call has no result context to distinguish the overloads");
     let [diagnostic] = error.diagnostics() else {
         panic!("the context-free call should produce one ambiguity diagnostic");
     };
@@ -114,12 +116,13 @@ fn a_unique_outer_parameter_propagates_its_expected_type_to_a_nested_call() {
 
 #[test]
 fn incompatible_results_explain_why_no_overload_matches_the_context() {
-    let error = check_module(&parse_module(
+    let module = parse_module(
         "func choose(value: Int32, kind: Type) -> Int { return 0 }\n\
          func choose(value: Int32, kind: Type) -> Type { return kind }\n\
          func caller(value: Int32, kind: Type) -> Int32 { return choose(value, kind) }\n",
-    ))
-    .expect_err("neither native result is convertible to the required Int32 result");
+    );
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("neither native result is convertible to the required Int32 result");
     let [diagnostic] = error.diagnostics() else {
         panic!("result rejection should produce one explanatory call-site diagnostic");
     };
@@ -139,7 +142,9 @@ fn incompatible_results_explain_why_no_overload_matches_the_context() {
 }
 
 fn check(text: &str) -> CheckedProgram {
-    check_module(&parse_module(text)).expect("the expected-result fixture should check")
+    let module = parse_module(text);
+    check_module(module.kernel_input(), module.module())
+        .expect("the expected-result fixture should check")
 }
 
 fn unique_function_named<'program>(
@@ -197,18 +202,6 @@ fn coercion_operand_as_call(expression: &HIRExpression) -> &HIRCallExpression {
     call
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("expected-result-overload-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole test source should form a valid span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("source should parse")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }

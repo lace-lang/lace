@@ -6,6 +6,12 @@
 //! checked program owns those inputs and publishes focused read-only queries;
 //! downstream crates need not decode the semantic query database themselves.
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::parse_standard_kernel;
+use lace_sema::KernelSyntaxInput;
+
 use lace_literate::TokenRange;
 use lace_sema::{
     check_module, check_modules_with_prelude_and_scraps, CheckedProgram, CompileTimeIntrinsic,
@@ -211,14 +217,17 @@ fn unique_in_scope(program: &CheckedProgram, scope: lace_sema::ScopeID, name: &s
 
 fn check(text: &str) -> CheckedProgram {
     let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let source_id = sources.add_source("downstream-semantic-inputs-contract.lace", text);
     let module = parse_module(&sources, source_id);
 
-    check_module(&module).expect("the semantic-input fixture should check")
+    check_module(KernelSyntaxInput::new(kernel.module()), &module)
+        .expect("the semantic-input fixture should check")
 }
 
 struct Fixture {
     _sources: SourceManager,
+    kernel: lace_frontend_test_support::ParsedPlainModule,
     prelude: ModuleSyntax,
     user: ModuleSyntax,
 }
@@ -226,6 +235,7 @@ struct Fixture {
 impl Fixture {
     fn new(user_text: &str) -> Self {
         let mut sources = SourceManager::new();
+        let kernel = parse_standard_kernel(&mut sources);
         let prelude_text =
             format!("{EMBEDDED_PRELUDE_SOURCE}\nfunc prelude_value() -> Int32 {{ return 1 }}\n");
         let prelude_source = sources.add_source("<test-prelude>", prelude_text);
@@ -235,6 +245,7 @@ impl Fixture {
 
         Self {
             _sources: sources,
+            kernel,
             prelude,
             user,
         }
@@ -242,6 +253,7 @@ impl Fixture {
 
     fn check(&self) -> Result<CheckedProgram, SemanticError> {
         check_modules_with_prelude_and_scraps(
+            KernelSyntaxInput::new(self.kernel.module()),
             PreludeSyntaxInput::new(&self.prelude),
             &[ModuleSyntaxInput::new(0, &self.user)],
             &[],

@@ -6,14 +6,15 @@
 //! that contract through kernel lookup, checked HIR, local inference, calls,
 //! diagnostics, and deterministic HIR rendering.
 
-use lace_literate::TokenRange;
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 use lace_sema::{
     check_module, dump_hir_program, BuiltinType, CheckedProgram, DeclContentKind,
     HIRBindingPattern, HIRDeclaration, HIRExpression, HIRFunction, HIRStatement, NameLookup,
     TypeConvertibilityWitness, TypeData,
 };
-use lace_source::{BytePosition, SourceManager};
-use lace_syntax::ModuleSyntax;
 
 #[test]
 fn bool_is_one_kernel_declared_data_type_per_checked_program() {
@@ -147,7 +148,8 @@ fn both_literals_have_deterministic_checked_hir_rendering() {
 #[test]
 fn a_boolean_literal_does_not_adopt_an_unrelated_expected_type() {
     let source = "func invalid() -> Int32 { return true }\n";
-    let error = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("a fixed Bool literal cannot satisfy an Int32 result");
     let [diagnostic] = error.diagnostics() else {
         panic!("one mismatched literal should produce one diagnostic");
@@ -200,21 +202,11 @@ fn function_named<'program>(
 }
 
 fn check(source: &str) -> CheckedProgram {
-    check_module(&parse_module(source)).expect("the Boolean semantic contract should check")
+    let module = parse_module(source);
+    check_module(module.kernel_input(), module.module())
+        .expect("the Boolean semantic contract should check")
 }
 
-fn parse_module(source: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("boolean-value-contract.lace", source);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole test source should form a valid span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("source should parse")
+fn parse_module(source: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), source)
 }

@@ -3253,8 +3253,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        check_module, CompileTimeIntrinsic, CompileTimeNormalizationError, CompileTimeTermStore,
-        ConcreteValue, DeclContentID, DeclRef, SemanticFact, SemanticProgramID, SemanticQuery,
+        CompileTimeIntrinsic, CompileTimeNormalizationError, CompileTimeTermStore, ConcreteValue,
+        DeclContentID, DeclRef, SemanticFact, SemanticProgramID, SemanticQuery,
         SubstitutionEnvironmentID, UniverseLevel,
     };
 
@@ -3398,6 +3398,12 @@ mod tests {
 
     fn checked_program(text: &str) -> crate::CheckedProgram {
         let mut sources = SourceManager::new();
+        let kernel = lace_frontend_test_support::parse_plain_module(
+            &mut sources,
+            crate::EMBEDDED_KERNEL_SOURCE_NAME,
+            crate::EMBEDDED_KERNEL_SOURCE,
+        )
+        .expect("the standard kernel should parse before the solver fixture");
         let source_id = sources.add_source("solver-candidate-import-test.lace", text);
         let source = sources.source(source_id).expect("test source should exist");
         let span = source
@@ -3411,7 +3417,8 @@ mod tests {
         let module = lace_syntax::parse_module_chunk(&lexed, module_chunk)
             .expect("test source should parse");
 
-        check_module(&module).expect("candidate-import fixture should check")
+        crate::check_module(crate::KernelSyntaxInput::new(kernel.module()), &module)
+            .expect("candidate-import fixture should check")
     }
 
     #[test]

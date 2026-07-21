@@ -9,6 +9,9 @@
 // sealed program in the current runtime vocabulary must materialize in either
 // artifact format.
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
 use std::collections::HashSet;
 
 use lace_codegen_llvm::{
@@ -664,30 +667,34 @@ fn generate_object(program: &MonomorphicLIRProgram) -> Result<Vec<u8>, LLVMCodeG
 }
 
 fn monomorphic_program(text: &str) -> MonomorphicLIRProgram {
-    use lace_sema::check_module;
+    use lace_sema::{check_module, KernelSyntaxInput};
     use lace_source::SourceManager;
 
     let mut sources = SourceManager::new();
+    let kernel = kernel_environment::parse_standard_kernel(&mut sources);
     let source_id = sources.add_source("llvm-code-generation-contract.lace", text);
     let syntax = parse_module(&sources, source_id);
-    let checked = check_module(&syntax).expect("test source should pass semantic analysis");
+    let checked = check_module(KernelSyntaxInput::new(kernel.module()), &syntax)
+        .expect("test source should pass semantic analysis");
     monomorphize_checked_program(&checked)
 }
 
 /// Checks ordinary standard-library source before sealing it for LLVM.
 fn monomorphic_program_with_prelude(text: &str) -> MonomorphicLIRProgram {
     use lace_sema::{
-        check_modules_with_prelude_and_scraps, ModuleSyntaxInput, PreludeSyntaxInput,
-        EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
+        check_modules_with_prelude_and_scraps, KernelSyntaxInput, ModuleSyntaxInput,
+        PreludeSyntaxInput, EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
     };
     use lace_source::SourceManager;
 
     let mut sources = SourceManager::new();
+    let kernel = kernel_environment::parse_standard_kernel(&mut sources);
     let prelude_source = sources.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE);
     let user_source = sources.add_source("llvm-standard-int32-contract.lace", text);
     let prelude = parse_module(&sources, prelude_source);
     let user = parse_module(&sources, user_source);
     let checked = check_modules_with_prelude_and_scraps(
+        KernelSyntaxInput::new(kernel.module()),
         PreludeSyntaxInput::new(&prelude),
         &[ModuleSyntaxInput::new(0, &user)],
         &[],

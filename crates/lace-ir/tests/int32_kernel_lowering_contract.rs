@@ -9,17 +9,23 @@
 use lace_ir::{
     dump_monomorphic_lir, dump_monomorphization_plan, dump_type_specialized_lir,
     lower_checked_program, monomorphize_lir, plan_monomorphic_specializations,
-    GenericLIRCallableReference, GenericLIRFunction, GenericLIRInstructionKind,
-    GenericLIRKernelIntrinsic, GenericLIRProgram, MonomorphicLIRCallable, MonomorphicLIRFunction,
-    MonomorphicLIRInstructionKind, MonomorphicLIRKernelIntrinsic,
+    GenericLIRBindingOrigin, GenericLIRCallableReference, GenericLIRFunction,
+    GenericLIRInstructionKind, GenericLIRKernelIntrinsic, GenericLIRProgram,
+    MonomorphicLIRCallable, MonomorphicLIRFunction, MonomorphicLIRInstructionKind,
+    MonomorphicLIRKernelIntrinsic,
 };
 use lace_literate::TokenRange;
 use lace_sema::{
-    check_modules_with_prelude_and_scraps, ModuleSyntaxInput, PreludeSyntaxInput,
-    EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
+    check_modules_with_prelude_and_scraps, KernelSyntaxInput, ModuleSyntaxInput,
+    PreludeSyntaxInput, EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 use lace_source::{BytePosition, SourceID, SourceManager};
 use lace_syntax::ModuleSyntax;
+
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::parse_standard_kernel;
 
 #[test]
 fn standard_int32_operators_preserve_wrapper_and_kernel_identities_through_every_lir() {
@@ -54,6 +60,20 @@ fn standard_int32_operators_preserve_wrapper_and_kernel_identities_through_every
             "signed_less_than_int32",
         ),
     ];
+
+    for name in [
+        "__lace_widen_int32_to_int",
+        "__lace_checked_add_int32",
+        "__lace_checked_subtract_int32",
+        "__lace_checked_multiply_int32",
+        "__lace_signed_less_than_int32",
+    ] {
+        assert_eq!(
+            generic_binding_origin_named(&generic, name),
+            GenericLIRBindingOrigin::TransitionalKernelIntrinsic,
+            "`{name}` must advertise the exact bridge that later implementation removes",
+        );
+    }
 
     for (user_name, wrapper_name, expected_kernel, _, _) in cases {
         let wrapper = generic_function_named(&generic, wrapper_name);
@@ -153,6 +173,7 @@ fn assert_generic_kernel_wrapper(
 
 fn standard_int32_operator_program() -> GenericLIRProgram {
     let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let user_text = "func add(left: Int32, right: Int32) -> Int32 { return left + right }\n\
                      func subtract(left: Int32, right: Int32) -> Int32 { return left - right }\n\
                      func multiply(left: Int32, right: Int32) -> Int32 { return left * right }\n\
@@ -162,6 +183,7 @@ fn standard_int32_operator_program() -> GenericLIRProgram {
     let prelude = parse_module(&sources, prelude_source);
     let user = parse_module(&sources, user_source);
     let checked = check_modules_with_prelude_and_scraps(
+        KernelSyntaxInput::new(kernel.module()),
         PreludeSyntaxInput::new(&prelude),
         &[ModuleSyntaxInput::new(0, &user)],
         &[],
@@ -170,6 +192,18 @@ fn standard_int32_operator_program() -> GenericLIRProgram {
     .expect("the embedded prelude should install every standard Int32 operator");
     lower_checked_program(&checked)
         .expect("the struct-free kernel fixture should lower to generic LIR")
+}
+
+fn generic_binding_origin_named(
+    program: &GenericLIRProgram,
+    name: &str,
+) -> GenericLIRBindingOrigin {
+    program
+        .bindings()
+        .iter()
+        .find(|binding| binding.name().text() == Some(name))
+        .unwrap_or_else(|| panic!("`{name}` should lower as a logical binding"))
+        .origin()
 }
 
 fn generic_function_named<'program>(

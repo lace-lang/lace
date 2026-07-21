@@ -16,9 +16,14 @@ use lace_ir::{
     GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID,
 };
 use lace_literate::TokenRange;
-use lace_sema::ModuleSyntaxInput;
+use lace_sema::{KernelSyntaxInput, ModuleSyntaxInput};
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
+
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::{parse_standard_kernel, StandardKernelModule};
 
 #[test]
 fn parameter_passthrough_uses_one_function_local_value() {
@@ -404,32 +409,46 @@ fn assert_int32_type(program: &GenericLIRProgram, type_: GenericLIRType) {
 
 fn lower(text: &str) -> GenericLIRProgram {
     let module = parse_module(text);
-    let checked = lace_sema::check_module(&module).expect("the direct-call fixture should check");
+    let checked = lace_sema::check_module(module.kernel_input(), module.module())
+        .expect("the direct-call fixture should check");
 
     lace_ir::lower_checked_program(&checked)
         .expect("the struct-free direct-call fixture should lower to generic LIR")
 }
 
 fn lower_modules(texts: &[&str]) -> GenericLIRProgram {
+    let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let modules = texts
         .iter()
-        .map(|text| parse_module(text))
+        .enumerate()
+        .map(|(index, text)| {
+            let source_id = sources.add_source(format!("direct-call-{index}.lace"), *text);
+            parse_source(&sources, source_id)
+        })
         .collect::<Vec<_>>();
     let inputs = modules
         .iter()
         .enumerate()
         .map(|(index, module)| ModuleSyntaxInput::new(index, module))
         .collect::<Vec<_>>();
-    let checked = lace_sema::check_modules_with_scraps(&inputs, &[], &[])
-        .expect("the multi-module direct-call fixture should check");
+    let checked = lace_sema::check_modules_with_scraps(
+        KernelSyntaxInput::new(kernel.module()),
+        &inputs,
+        &[],
+        &[],
+    )
+    .expect("the multi-module direct-call fixture should check");
 
     lace_ir::lower_checked_program(&checked)
         .expect("the struct-free module fixture should lower to generic LIR")
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("direct-call-lowering-contract.lace", text);
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse("direct-call-lowering-contract.lace", text)
+}
+
+fn parse_source(sources: &SourceManager, source_id: lace_source::SourceID) -> ModuleSyntax {
     let source = sources.source(source_id).expect("test source should exist");
     let whole_file_span = source
         .span(BytePosition::new(0), source.text().end_position())

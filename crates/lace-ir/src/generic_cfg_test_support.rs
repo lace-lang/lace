@@ -9,10 +9,6 @@
 //! consumer therefore observes the same sealed generic representation rather
 //! than maintaining a phase-specific imitation of it.
 
-use lace_literate::TokenRange;
-use lace_source::{BytePosition, SourceManager};
-use lace_syntax::ModuleSyntax;
-
 use crate::generic_cfg_builder::GenericLIRFunctionBuilder;
 #[cfg(test)]
 use crate::GenericLIRBlock;
@@ -452,26 +448,14 @@ fn apply_presentation(function: &mut GenericLIRFunction, presentation: BlockPres
 
 /// Lowers semantically valid source for representation-level test setup.
 pub(crate) fn lower_program(text: &str) -> GenericLIRProgram {
-    let module = parse_module(text);
-    let checked = lace_sema::check_module(&module)
-        .expect("the shared generic-CFG fixture should pass semantic analysis");
+    let fixture = crate::semantic_test_support::StandardKernelModule::parse(
+        "post-generic-cfg-contract.lace",
+        text,
+    );
+    let checked = lace_sema::check_module(fixture.kernel_input(), fixture.module())
+        .expect("the post-generic CFG fixture should pass semantic checking");
     crate::lower_checked_program(&checked)
         .expect("the struct-free CFG fixture should lower to generic LIR")
-}
-
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("post-generic-cfg-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole test source should form a valid span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("test source should parse")
 }
 
 #[cfg(test)]

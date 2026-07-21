@@ -7,6 +7,9 @@
 //! carriers, erases Unit positions without shifting later values, and never
 //! introduces stack storage for source mutation.
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
 use lace_codegen_llvm::{
     generate_target_artifact_with_llvm, LLVMCodeGenerationError, TargetArtifact,
     TargetArtifactFormat,
@@ -176,6 +179,7 @@ fn specialized_unit_carrier_erases_without_shifting_material_loop_phis() {
 
 fn monomorphic_program(source: &str) -> MonomorphicLIRProgram {
     let mut sources = SourceManager::new();
+    let kernel = kernel_environment::parse_standard_kernel(&mut sources);
     let source_id = sources.add_source("source-while-cfg-contract.lace", source);
     let source = sources.source(source_id).expect("test source should exist");
     let whole_file_span = source
@@ -188,8 +192,9 @@ fn monomorphic_program(source: &str) -> MonomorphicLIRProgram {
         .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
     let syntax =
         lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("source should parse");
-    let checked = lace_sema::check_module(&syntax)
-        .expect("the source while CFG contract should pass semantic analysis");
+    let checked =
+        lace_sema::check_module(lace_sema::KernelSyntaxInput::new(kernel.module()), &syntax)
+            .expect("the source while CFG contract should pass semantic analysis");
     let generic = lace_ir::lower_checked_program(&checked)
         .expect("the struct-free loop fixture should lower to generic LIR");
     lace_ir::monomorphize_lir(&generic).unwrap_or_else(|error| {

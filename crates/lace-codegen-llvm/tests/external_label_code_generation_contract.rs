@@ -8,6 +8,9 @@
 //! generated linkage names.
 //!
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
 use lace_codegen_llvm::{generate_target_artifact_with_llvm, TargetArtifact, TargetArtifactFormat};
 use lace_ir::{lower_checked_program, monomorphize_lir, MonomorphicLIRFunction};
 use lace_literate::TokenRange;
@@ -131,6 +134,7 @@ fn i32_llvm_function_definition<'ir>(llvm: &'ir str, linkage: &str) -> &'ir str 
 ///
 fn check(text: &str) -> lace_sema::CheckedProgram {
     let mut sources = SourceManager::new();
+    let kernel = kernel_environment::parse_standard_kernel(&mut sources);
     let source_id = sources.add_source("external-label-code-generation-contract.lace", text);
     let source = sources.source(source_id).expect("test source should exist");
     let whole_file_span = source
@@ -144,5 +148,6 @@ fn check(text: &str) -> lace_sema::CheckedProgram {
     let module =
         lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("test source should parse");
 
-    lace_sema::check_module(&module).expect("the label-selected runtime fixture should check")
+    lace_sema::check_module(lace_sema::KernelSyntaxInput::new(kernel.module()), &module)
+        .expect("the label-selected runtime fixture should check")
 }

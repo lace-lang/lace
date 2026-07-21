@@ -7,13 +7,17 @@
 //! Statement scraps remain visible HIR wrappers but compose flow in their
 //! effective definition order.
 
-use lace_literate::{DocumentCodeBlock, TokenRange};
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::{StandardKernelEnvironment, StandardKernelModule};
+use lace_literate::DocumentCodeBlock;
 use lace_sema::{
     check_module, check_module_with_scraps, CheckedProgram, HIRControlFlowSummary,
     HIRControlTransferKind, HIRDeclaration, HIRExpression, HIRFunction, HIRFunctionCompletion,
     HIRStatement, SemanticError,
 };
-use lace_source::{BytePosition, SourceManager, Span};
+use lace_source::{BytePosition, Span};
 use lace_syntax::{
     DeclarationSyntax, ModuleSyntax, ParsedStatementScrapReference, StatementSyntax,
 };
@@ -433,12 +437,19 @@ fn assert_single_return_transfer(
 }
 
 fn check(source: &str) -> Result<CheckedProgram, SemanticError> {
-    check_module(&parse_module(source))
+    let module = parse_module(source);
+    check_module(module.kernel_input(), module.module())
 }
 
 fn check_with_scraps(source: &str) -> Result<CheckedProgram, SemanticError> {
     let parsed = parse_source_with_scraps(source);
-    check_module_with_scraps(0, &parsed.module, &[], &parsed.statement_scraps)
+    check_module_with_scraps(
+        parsed.environment.kernel_input(),
+        0,
+        &parsed.module,
+        &[],
+        &parsed.statement_scraps,
+    )
 }
 
 fn function_named<'program>(
@@ -462,29 +473,19 @@ fn assert_source_extent(span: Span, expected_start: usize, expected_length: usiz
     assert_eq!(span.end().offset(), expected_start + expected_length);
 }
 
-fn parse_module(source: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("control-flow-contract.lace", source);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the complete source should form one span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("source should parse")
+fn parse_module(source: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), source)
 }
 
 struct ParsedSourceWithScraps {
+    environment: StandardKernelEnvironment,
     module: ModuleSyntax,
     statement_scraps: Vec<ParsedStatementScrapReference>,
 }
 
 fn parse_source_with_scraps(source: &str) -> ParsedSourceWithScraps {
-    let mut sources = SourceManager::new();
+    let mut environment = StandardKernelEnvironment::new();
+    let sources = environment.sources_mut();
     let source_id = sources.add_source("control-flow-scrap-contract.lace", source);
     let source = sources.source(source_id).expect("test source should exist");
     let whole_file_span = source
@@ -523,6 +524,7 @@ fn parse_source_with_scraps(source: &str) -> ParsedSourceWithScraps {
     }
 
     ParsedSourceWithScraps {
+        environment,
         module,
         statement_scraps,
     }

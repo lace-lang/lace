@@ -8,17 +8,18 @@
 //! implementation details.
 //!
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 use std::ops::Range;
 
 use lace_diagnostics::{Diagnostic, Label};
-use lace_literate::TokenRange;
 use lace_sema::{
     check_module, CheckedProgram, ConformanceTemplate, DeclContentKind, DeclRef,
     ImplementationSignature, NameLookup, ProtocolConstructorID, ProtocolPropositionID,
     ProtocolSignature, SemanticError, SemanticFact, SemanticQuery, SpecializedProtocolSignature,
 };
-use lace_source::{BytePosition, SourceManager};
-use lace_syntax::ModuleSyntax;
 
 #[test]
 fn marker_interface_builds_empty_protocol_and_conformance_facts() {
@@ -893,7 +894,7 @@ fn checked_parameter_types(
 
 fn check(text: &str) -> CheckedProgram {
     let module = parse_module(text);
-    check_module(&module).unwrap_or_else(|error| {
+    check_module(module.kernel_input(), module.module()).unwrap_or_else(|error| {
         panic!(
             "source should pass semantic analysis: {:?}",
             error
@@ -913,21 +914,10 @@ fn check(text: &str) -> CheckedProgram {
 
 fn check_error(text: &str) -> SemanticError {
     let module = parse_module(text);
-    check_module(&module).expect_err("source should fail semantic analysis")
+    check_module(module.kernel_input(), module.module())
+        .expect_err("source should fail semantic analysis")
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("protocol-signature-contract.lace", text);
-    let source = sources.source(source_id).expect("source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the source should form one span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("source should parse")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }

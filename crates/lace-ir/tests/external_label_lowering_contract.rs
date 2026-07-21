@@ -19,13 +19,16 @@ use lace_ir::{
     MonomorphicLIRInstruction, MonomorphicLIRInstructionKind, MonomorphicLIRProgram,
     MonomorphicLIRValueID,
 };
-use lace_literate::TokenRange;
 use lace_sema::{
     check_module, CheckedProgram, HIRCallExpression, HIRDeclaration, HIRExpression, HIRFunction,
     HIRStatement, TypeConvertibilityWitness,
 };
-use lace_source::{BytePosition, SourceManager, Span};
-use lace_syntax::ModuleSyntax;
+use lace_source::Span;
+
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 
 const SOURCE: &str =
     include_str!("../../../tests/fixtures/compiler/executable/label-distinguished-overload.lace");
@@ -417,19 +420,7 @@ fn monomorphic_function_call(
 /// Parses and checks one self-contained kernel-only source fixture.
 ///
 fn check(text: &str) -> CheckedProgram {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("external-label-lowering-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the complete fixture should form a source span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-    let module: ModuleSyntax =
-        lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("test source should parse");
-
-    check_module(&module).expect("the label-selected runtime fixture should check")
+    let module = StandardKernelModule::parse("external-label-lowering-contract.lace", text);
+    check_module(module.kernel_input(), module.module())
+        .expect("the label-selected runtime fixture should check")
 }

@@ -10,6 +10,12 @@
 #[path = "support/operator_metadata.rs"]
 mod support;
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::parse_standard_kernel;
+use lace_sema::KernelSyntaxInput;
+
 use lace_sema::{
     check_module, check_modules_with_prelude_and_scraps, ModuleSyntaxInput, PreludeSyntaxInput,
     SemanticError, EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
@@ -149,15 +155,18 @@ fn an_inapplicable_precedence_mandated_tree_is_never_reassociated() {
 /// Checks a kernel-only fixture that is expected to fail semantically.
 fn check_error(text: &str) -> SemanticError {
     let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let module =
         support::parse_module(&mut sources, "operator-call-diagnostic-contract.lace", text);
 
-    check_module(&module).expect_err("the operator diagnostic fixture should be rejected")
+    check_module(KernelSyntaxInput::new(kernel.module()), &module)
+        .expect_err("the operator diagnostic fixture should be rejected")
 }
 
 /// Supplies the production prelude so ordinary user conversions are visible.
 fn check_error_with_embedded_prelude(text: &str) -> SemanticError {
     let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let prelude = support::parse_module(
         &mut sources,
         EMBEDDED_PRELUDE_SOURCE_NAME,
@@ -170,6 +179,7 @@ fn check_error_with_embedded_prelude(text: &str) -> SemanticError {
     );
 
     check_modules_with_prelude_and_scraps(
+        KernelSyntaxInput::new(kernel.module()),
         PreludeSyntaxInput::new(&prelude),
         &[ModuleSyntaxInput::new(0, &module)],
         &[],

@@ -5,13 +5,17 @@
 //! checked declared type. These tests exercise that architecture through the
 //! public checked-program and semantic-query APIs.
 
-use lace_literate::{DocumentCodeBlock, TokenRange};
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::{StandardKernelEnvironment, StandardKernelModule};
+use lace_literate::DocumentCodeBlock;
 use lace_sema::{
     check_module, check_module_with_scraps, CheckedProgram, CompileTimeTerm, DeclContentKind,
     DeclOrigin, DeclRef, HIRDeclaration, HIRExpression, HIRStatement, IndexedSyntaxKind,
     NameLookup, SemanticFact, SemanticQuery, TypeConvertibilityWitness, TypeData,
 };
-use lace_source::{BytePosition, SourceManager};
+use lace_source::BytePosition;
 use lace_syntax::{
     DeclarationSyntax, ModuleSyntax, ParsedStatementScrapReference, StatementSyntax,
 };
@@ -19,7 +23,8 @@ use lace_syntax::{
 #[test]
 fn source_generic_function_has_one_binding_with_generic_outer_and_function_inner() {
     let module = parse_module("func identity<T>(value: T) -> T { return value }\n");
-    let checked = check_module(&module).expect("a generic signature should check");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("a generic signature should check");
     let generic_declaration = unique_declaration_named(&checked, "identity");
     let declarations = checked.declarations();
     let generic_content = declarations
@@ -138,7 +143,8 @@ fn source_generic_function_has_one_binding_with_generic_outer_and_function_inner
 #[test]
 fn mixed_type_and_value_parameters_survive_in_hir_and_value_binders_are_expressions() {
     let module = parse_module("func select<T, N: Int, V: T>(value: T) -> Int { return N }\n");
-    let checked = check_module(&module).expect("the mixed generic body should check once");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("the mixed generic body should check once");
     let declaration = unique_declaration_named(&checked, "select");
     let signature = generic_signature(&checked, declaration);
     let [HIRDeclaration::Generic(generic)] = checked.modules()[0].declarations() else {
@@ -193,7 +199,8 @@ fn mixed_type_and_value_parameters_survive_in_hir_and_value_binders_are_expressi
 #[test]
 fn a_type_valued_generic_parameter_is_also_an_ordinary_body_expression() {
     let module = parse_module("func selected_type<T>() -> Type { return T }\n");
-    let checked = check_module(&module).expect("T is a compile-time value of type Type");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("T is a compile-time value of type Type");
     let [HIRDeclaration::Generic(generic)] = checked.modules()[0].declarations() else {
         panic!("selected_type should remain generic HIR");
     };
@@ -221,7 +228,7 @@ fn a_type_valued_generic_parameter_is_also_an_ordinary_body_expression() {
 fn an_invalid_generic_body_is_diagnosed_without_waiting_for_specialization() {
     let text = "func invalid<T>() -> T { return 0 }\n";
     let module = parse_module(text);
-    let error = check_module(&module)
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("an integer literal cannot inhabit every possible rigid T");
 
     assert_eq!(error.diagnostics().len(), 1);
@@ -242,7 +249,8 @@ fn an_invalid_generic_body_is_diagnosed_without_waiting_for_specialization() {
 #[test]
 fn hir_dump_exposes_the_generic_wrapper_binder_and_symbolic_parameter_reference() {
     let module = parse_module("func identity<T>(value: T) -> T { return value }\n");
-    let checked = check_module(&module).expect("identity should check parametrically");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("identity should check parametrically");
 
     assert_eq!(
         lace_sema::dump_hir_program(&checked),
@@ -264,7 +272,8 @@ fn an_ordinary_runtime_parameter_shadows_a_module_function_in_body_lookup() {
         "func value() -> Int32 { return 0 }\n\
          func choose(value: Int32) -> Int32 { return value }\n",
     );
-    let checked = check_module(&module).expect("the body-local parameter should resolve");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("the body-local parameter should resolve");
     let [HIRDeclaration::Function(_), HIRDeclaration::Function(choose)] =
         checked.modules()[0].declarations()
     else {
@@ -297,7 +306,8 @@ fn hir_module_preserves_mixed_declaration_kinds_in_source_order() {
          func identity<T>(value: T) -> T { return value }\n\
          func after() -> Int32 { return 1 }\n",
     );
-    let checked = check_module(&module).expect("all three declarations should check");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("all three declarations should check");
     let [HIRDeclaration::Function(before), HIRDeclaration::Generic(identity), HIRDeclaration::Function(after)] =
         checked.modules()[0].declarations()
     else {
@@ -315,7 +325,7 @@ fn hir_module_preserves_mixed_declaration_kinds_in_source_order() {
 
 #[test]
 fn scrap_defined_generic_body_uses_the_enclosing_parameter_environment() {
-    let (module, statement_scraps) = parse_module_with_statement_scrap(
+    let parsed = parse_module_with_statement_scrap(
         "func identity<T>(value: T) -> T\n\
          {\n\
              <<identity body>>\n\
@@ -323,8 +333,14 @@ fn scrap_defined_generic_body_uses_the_enclosing_parameter_environment() {
          <<identity body>>=\n\
              return value\n",
     );
-    let checked = check_module_with_scraps(0, &module, &[], &statement_scraps)
-        .expect("the scrap definition should inherit identity's body environment");
+    let checked = check_module_with_scraps(
+        parsed.environment.kernel_input(),
+        0,
+        &parsed.module,
+        &[],
+        &parsed.statement_scraps,
+    )
+    .expect("the scrap definition should inherit identity's body environment");
     let [HIRDeclaration::Generic(generic)] = checked.modules()[0].declarations() else {
         panic!("identity should remain an explicit generic declaration");
     };
@@ -363,7 +379,8 @@ fn scrap_defined_generic_body_uses_the_enclosing_parameter_environment() {
 fn typed_parameters_form_one_ordered_dependent_telescope() {
     let module =
         parse_module("func dependent<T: Type, N: Int, V: T>(value: T) -> T { return value }\n");
-    let checked = check_module(&module).expect("the dependent signature should check");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("the dependent signature should check");
     let generic_declaration = unique_declaration_named(&checked, "dependent");
     let signature = generic_signature(&checked, generic_declaration);
     let [type_parameter, integer_parameter, dependent_value] = signature.parameters() else {
@@ -422,7 +439,8 @@ fn omitted_annotation_elaborates_to_type_without_merging_parameter_identity() {
         "func implicit<T>(value: T) -> T { return value }\n\
          func explicit<U: Type>(value: U) -> U { return value }\n",
     );
-    let checked = check_module(&module).expect("both generic signatures should check");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("both generic signatures should check");
     let implicit = generic_signature(&checked, unique_declaration_named(&checked, "implicit"));
     let explicit = generic_signature(&checked, unique_declaration_named(&checked, "explicit"));
     let implicit_parameter = &implicit.parameters()[0];
@@ -454,7 +472,8 @@ fn generic_annotation_lookup_is_independent_of_module_source_order() {
         "alias Count = Int\nfunc sized<N: Count>() -> Int32 { return 0 }\n",
     ] {
         let module = parse_module(text);
-        let checked = check_module(&module).expect("a later alias should be visible");
+        let checked = check_module(module.kernel_input(), module.module())
+            .expect("a later alias should be visible");
         let generic = unique_declaration_named(&checked, "sized");
         let count = unique_declaration_named(&checked, "Count");
         let query = SemanticQuery::GenericSignature(generic);
@@ -484,7 +503,7 @@ fn redeclaration_comparison_is_alpha_equivalent_across_generic_parameter_names()
         "func same<T>(value: T) -> T { return value }\n\
          func same<U>(value: U) -> U { return value }\n",
     );
-    let error = check_module(&module)
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("renaming a generic parameter must not create a distinct overload");
 
     assert_eq!(error.diagnostics().len(), 1);
@@ -546,7 +565,8 @@ fn telescope_names_do_not_fall_through_to_same_named_outer_declarations() {
 fn poisoned_earlier_parameter_does_not_cascade_into_a_category_error() {
     let text = "func bad<T: Mystery, U: T>() -> Int32 { return 0 }\n";
     let module = parse_module(text);
-    let error = check_module(&module).expect_err("the unknown type should poison T");
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("the unknown type should poison T");
 
     assert_eq!(error.diagnostics().len(), 1);
     assert_eq!(error.diagnostics()[0].message(), "unknown type `Mystery`");
@@ -560,8 +580,10 @@ fn poisoned_earlier_parameter_does_not_cascade_into_a_category_error() {
 fn generic_parameter_identities_cannot_resolve_in_another_program_owner() {
     let first_module = parse_module("func first<T>(value: T) -> T { return value }\n");
     let second_module = parse_module("func second<U>(value: U) -> U { return value }\n");
-    let first = check_module(&first_module).expect("the first generic should check");
-    let second = check_module(&second_module).expect("the second generic should check");
+    let first = check_module(first_module.kernel_input(), first_module.module())
+        .expect("the first generic should check");
+    let second = check_module(second_module.kernel_input(), second_module.module())
+        .expect("the second generic should check");
     let second_signature = generic_signature(&second, unique_declaration_named(&second, "second"));
     let foreign_parameter = &second_signature.parameters()[0];
     let foreign_content = foreign_parameter.declaration().content();
@@ -645,7 +667,8 @@ fn assert_single_telescope_error(
     secondary_offset: usize,
 ) {
     let module = parse_module(text);
-    let error = check_module(&module).expect_err("the invalid telescope should be rejected");
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("the invalid telescope should be rejected");
 
     assert_eq!(error.diagnostics().len(), 1);
     assert_eq!(error.diagnostics()[0].message(), message);
@@ -665,27 +688,19 @@ fn assert_single_telescope_error(
     );
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("generic-declaration-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole test source should form a valid span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk)
-        .expect("test source should parse as a module")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }
 
-fn parse_module_with_statement_scrap(
-    text: &str,
-) -> (ModuleSyntax, Vec<ParsedStatementScrapReference>) {
-    let mut sources = SourceManager::new();
+struct ParsedModuleWithStatementScrap {
+    environment: StandardKernelEnvironment,
+    module: ModuleSyntax,
+    statement_scraps: Vec<ParsedStatementScrapReference>,
+}
+
+fn parse_module_with_statement_scrap(text: &str) -> ParsedModuleWithStatementScrap {
+    let mut environment = StandardKernelEnvironment::new();
+    let sources = environment.sources_mut();
     let source_id = sources.add_source("generic-statement-scrap-contract.lace", text);
     let source = sources.source(source_id).expect("test source should exist");
     let whole_file_span = source
@@ -717,5 +732,9 @@ fn parse_module_with_statement_scrap(
     )
     .expect("the statement scrap definition should parse");
 
-    (module, vec![statement_scrap])
+    ParsedModuleWithStatementScrap {
+        environment,
+        module,
+        statement_scraps: vec![statement_scrap],
+    }
 }

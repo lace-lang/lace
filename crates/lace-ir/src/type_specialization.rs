@@ -1633,7 +1633,8 @@ impl LinkageEncoder<'_> {
             crate::GenericLIRBindingOrigin::Source { .. } => "source",
             crate::GenericLIRBindingOrigin::Prelude { .. } => "prelude",
             crate::GenericLIRBindingOrigin::Synthesized { .. }
-            | crate::GenericLIRBindingOrigin::Kernel => {
+            | crate::GenericLIRBindingOrigin::Kernel
+            | crate::GenericLIRBindingOrigin::TransitionalKernelIntrinsic => {
                 unreachable!("published nominal structs originate in source or the prelude")
             }
         };
@@ -1719,7 +1720,8 @@ fn builtin_type_code(type_: crate::GenericLIRBuiltinType) -> &'static str {
 mod tests {
     use lace_literate::TokenRange;
     use lace_sema::{
-        check_modules_with_prelude_and_scraps, ModuleSyntaxInput, PreludeSyntaxInput,
+        check_modules_with_prelude_and_scraps, KernelSyntaxInput, ModuleSyntaxInput,
+        PreludeSyntaxInput, EMBEDDED_KERNEL_SOURCE, EMBEDDED_KERNEL_SOURCE_NAME,
         EMBEDDED_PRELUDE_SOURCE,
     };
     use lace_source::{BytePosition, SourceID, SourceManager};
@@ -2114,7 +2116,8 @@ mod tests {
                 crate::GenericLIRBindingOrigin::Prelude { .. } => prelude = Some(definition.id()),
                 crate::GenericLIRBindingOrigin::Source { .. } => user = Some(definition.id()),
                 crate::GenericLIRBindingOrigin::Synthesized { .. }
-                | crate::GenericLIRBindingOrigin::Kernel => {
+                | crate::GenericLIRBindingOrigin::Kernel
+                | crate::GenericLIRBindingOrigin::TransitionalKernelIntrinsic => {
                     panic!("the fixture should contain only source-authored structs")
                 }
             }
@@ -2151,27 +2154,30 @@ mod tests {
     }
 
     fn lower(text: &str) -> GenericLIRProgram {
-        let module = parse_module(text);
-        let checked = lace_sema::check_module(&module)
-            .expect("the type-specialization unit fixture should check");
+        let fixture = crate::semantic_test_support::StandardKernelModule::parse(
+            "type-specialization-unit.lace",
+            text,
+        );
+        let checked = lace_sema::check_module(fixture.kernel_input(), fixture.module())
+            .expect("the type-specialization fixture should pass semantic checking");
         crate::lower_checked_program(&checked)
             .expect("the struct-free specialization fixture should lower to generic LIR")
     }
 
-    fn parse_module(text: &str) -> ModuleSyntax {
-        let mut sources = SourceManager::new();
-        let source_id = sources.add_source("type-specialization-unit.lace", text);
-        parse_source(&sources, source_id)
-    }
-
     fn lower_with_custom_prelude(prelude_text: &str, user_text: &str) -> GenericLIRProgram {
         let mut sources = SourceManager::new();
+        let kernel = crate::semantic_test_support::parse_plain_module(
+            &mut sources,
+            EMBEDDED_KERNEL_SOURCE_NAME,
+            EMBEDDED_KERNEL_SOURCE,
+        );
         let complete_prelude = format!("{EMBEDDED_PRELUDE_SOURCE}\n{prelude_text}");
         let prelude_id = sources.add_source("<type-specialization-prelude>", complete_prelude);
         let user_id = sources.add_source("type-specialization-user.lace", user_text);
         let prelude = parse_source(&sources, prelude_id);
         let user = parse_source(&sources, user_id);
         let checked = check_modules_with_prelude_and_scraps(
+            KernelSyntaxInput::new(&kernel),
             PreludeSyntaxInput::new(&prelude),
             &[ModuleSyntaxInput::new(0, &user)],
             &[],

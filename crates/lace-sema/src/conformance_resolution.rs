@@ -2431,7 +2431,6 @@ mod tests {
     use lace_source::{BytePosition, SourceManager};
 
     use super::*;
-    use crate::check_module;
 
     #[test]
     fn ground_preparation_allocates_nothing_and_repeated_commit_is_canonical() {
@@ -3318,6 +3317,12 @@ mod tests {
     #[test]
     fn semantic_checker_demands_visible_facts_before_structural_probing() {
         let mut sources = SourceManager::new();
+        let kernel = lace_frontend_test_support::parse_plain_module(
+            &mut sources,
+            crate::EMBEDDED_KERNEL_SOURCE_NAME,
+            crate::EMBEDDED_KERNEL_SOURCE,
+        )
+        .expect("the standard kernel should parse before the checker fixture");
         let source_id = sources.add_source(
             "checker-conformance-provider-test.lace",
             "implement<T: Type> Marker for T {}\n\
@@ -3334,7 +3339,8 @@ mod tests {
             .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
         let module = lace_syntax::parse_module_chunk(&lexed, module_chunk)
             .expect("test source should parse");
-        let mut checker = SemanticChecker::new(&[], &[]);
+        let mut checker =
+            SemanticChecker::new(crate::KernelSyntaxInput::new(kernel.module()), &[], &[]);
         checker.index_declarations(0, 0, module.declarations());
 
         let constructor = checker.indexed_interfaces[0].constructor;
@@ -3401,6 +3407,12 @@ mod tests {
     #[test]
     fn preflight_makes_ordered_and_rejected_structural_probes_inventory_inert() {
         let mut sources = SourceManager::new();
+        let kernel = lace_frontend_test_support::parse_plain_module(
+            &mut sources,
+            crate::EMBEDDED_KERNEL_SOURCE_NAME,
+            crate::EMBEDDED_KERNEL_SOURCE,
+        )
+        .expect("the standard kernel should parse before the preflight fixture");
         let source_id = sources.add_source(
             "cold-conversion-preflight-test.lace",
             "implement ConvertsTo<Int> for Int32 {}\n\
@@ -3418,7 +3430,8 @@ mod tests {
             .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
         let module = lace_syntax::parse_module_chunk(&lexed, module_chunk)
             .expect("test source should parse");
-        let mut checker = SemanticChecker::new(&[], &[]);
+        let mut checker =
+            SemanticChecker::new(crate::KernelSyntaxInput::new(kernel.module()), &[], &[]);
         checker.index_declarations(0, 0, module.declarations());
 
         let constructor = checker.indexed_interfaces[0].constructor;
@@ -3650,6 +3663,12 @@ mod tests {
 
     fn check(text: &str) -> CheckedProgram {
         let mut sources = SourceManager::new();
+        let kernel = lace_frontend_test_support::parse_plain_module(
+            &mut sources,
+            crate::EMBEDDED_KERNEL_SOURCE_NAME,
+            crate::EMBEDDED_KERNEL_SOURCE,
+        )
+        .expect("the standard kernel should parse before the conformance fixture");
         let source_id = sources.add_source("conformance-provider-test.lace", text);
         let source = sources.source(source_id).expect("test source should exist");
         let span = source
@@ -3663,6 +3682,7 @@ mod tests {
         let module = lace_syntax::parse_module_chunk(&lexed, module_chunk)
             .expect("test source should parse");
 
-        check_module(&module).expect("the conformance provider fixture should check")
+        crate::check_module(crate::KernelSyntaxInput::new(kernel.module()), &module)
+            .expect("the conformance provider fixture should check")
     }
 }

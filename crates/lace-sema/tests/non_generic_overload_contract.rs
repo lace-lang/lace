@@ -6,13 +6,14 @@
 //! rejection and ambiguity produce one
 //! call-site diagnostic without exposing speculative candidate failures.
 
-use lace_literate::TokenRange;
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 use lace_sema::{
     check_module, CheckedProgram, HIRCallExpression, HIRDeclaration, HIRExpression, HIRFunction,
     HIRStatement,
 };
-use lace_source::{BytePosition, SourceManager};
-use lace_syntax::ModuleSyntax;
 
 #[test]
 fn checked_argument_type_selects_the_only_applicable_overload() {
@@ -59,12 +60,13 @@ fn exact_arity_can_select_one_overload() {
 
 #[test]
 fn no_applicable_overload_reports_one_call_site_diagnostic_with_candidate_details() {
-    let error = check_module(&parse_module(
+    let module = parse_module(
         "func choose(value: Int) -> Int32 { return 0 }\n\
          func choose(value: Int32) -> Int32 { return value }\n\
          func caller(value: Type) -> Int32 { return choose(value) }\n",
-    ))
-    .expect_err("a Type-valued argument satisfies neither integer parameter");
+    );
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("a Type-valued argument satisfies neither integer parameter");
     let [diagnostic] = error.diagnostics() else {
         panic!("the rejected candidate set should produce one call-site diagnostic");
     };
@@ -86,12 +88,13 @@ fn no_applicable_overload_reports_one_call_site_diagnostic_with_candidate_detail
 
 #[test]
 fn wrong_arity_rejection_recovers_an_unexamined_empty_array_argument() {
-    let error = check_module(&parse_module(
+    let module = parse_module(
         "func choose() -> Int32 { return 0 }\n\
          func choose(first: Int32, second: Int32) -> Int32 { return first }\n\
          func caller() -> Int32 { return choose([]) }\n",
-    ))
-    .expect_err("both candidates reject the call before inspecting its argument");
+    );
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("both candidates reject the call before inspecting its argument");
     let [diagnostic] = error.diagnostics() else {
         panic!("wrong arity and deferred recovery should produce one overload diagnostic");
     };
@@ -109,12 +112,13 @@ fn wrong_arity_rejection_recovers_an_unexamined_empty_array_argument() {
 
 #[test]
 fn early_argument_rejection_recovers_a_later_empty_array_question() {
-    let error = check_module(&parse_module(
+    let module = parse_module(
         "func choose(first: Type, second: Int) -> Int32 { return 0 }\n\
          func choose(first: Type, second: Int32) -> Int32 { return 0 }\n\
          func caller(value: Int32) -> Int32 { return choose(value, []) }\n",
-    ))
-    .expect_err("both candidates reject the first argument before reaching the second");
+    );
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("both candidates reject the first argument before reaching the second");
     let [diagnostic] = error.diagnostics() else {
         panic!("early rejection should still discharge every deferred argument question");
     };
@@ -132,12 +136,13 @@ fn early_argument_rejection_recovers_a_later_empty_array_question() {
 
 #[test]
 fn indeterminate_selection_recovers_its_empty_array_question() {
-    let error = check_module(&parse_module(
+    let module = parse_module(
         "func choose(value: Int) -> Int32 { return 0 }\n\
          func choose(value: Int32) -> Int32 { return value }\n\
          func caller() -> Int32 { return choose([]) }\n",
-    ))
-    .expect_err("the empty array cannot determine either overload");
+    );
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("the empty array cannot determine either overload");
     let [diagnostic] = error.diagnostics() else {
         panic!("indeterminate selection should not leak an unsolved-question diagnostic");
     };
@@ -164,12 +169,13 @@ fn equally_applicable_contextual_literal_overloads_are_ambiguous() {
 
 #[test]
 fn invalid_expected_type_suppresses_an_otherwise_ambiguous_call() {
-    let error = check_module(&parse_module(
+    let module = parse_module(
         "func choose(value: Int) -> Int32 { return 0 }\n\
          func choose(value: Int32) -> Int32 { return value }\n\
          func caller() -> Missing { return choose(0) }\n",
-    ))
-    .expect_err("the unknown result type should own contextual recovery");
+    );
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("the unknown result type should own contextual recovery");
     let [diagnostic] = error.diagnostics() else {
         panic!("invalid expected-type recovery should suppress overload cascades");
     };
@@ -179,12 +185,13 @@ fn invalid_expected_type_suppresses_an_otherwise_ambiguous_call() {
 
 #[test]
 fn invalid_expected_type_recovers_questions_nested_in_deferred_calls() {
-    let error = check_module(&parse_module(
+    let module = parse_module(
         "func choose(value: Int) -> Int32 { return 0 }\n\
          func choose(value: Int32) -> Int32 { return value }\n\
          func caller() -> Missing { return choose(choose([])) }\n",
-    ))
-    .expect_err("recovery should recursively discharge the empty-array question");
+    );
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("recovery should recursively discharge the empty-array question");
     let [diagnostic] = error.diagnostics() else {
         panic!("nested deferred recovery should retain only the unknown type");
     };
@@ -194,12 +201,13 @@ fn invalid_expected_type_recovers_questions_nested_in_deferred_calls() {
 
 #[test]
 fn a_poisoned_argument_does_not_add_an_overload_diagnostic() {
-    let error = check_module(&parse_module(
+    let module = parse_module(
         "func choose(first: Int, second: Int) -> Int32 { return 0 }\n\
          func choose(first: Int32, second: Int32) -> Int32 { return first }\n\
          func caller() -> Int32 { return choose(missing, []) }\n",
-    ))
-    .expect_err("the unknown first argument should poison comparison before the empty array");
+    );
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("the unknown first argument should poison comparison before the empty array");
     let [diagnostic] = error.diagnostics() else {
         panic!("poisoned comparison should recover later questions without a cascade");
     };
@@ -209,15 +217,16 @@ fn a_poisoned_argument_does_not_add_an_overload_diagnostic() {
 
 #[test]
 fn duplicate_overloads_suppress_bare_reference_ambiguity() {
-    let error = check_module(&parse_module(
+    let module = parse_module(
         "func repeated(value: Int32) -> Int32 { return value }\n\
          func repeated(value: Int32) -> Int32 { return value }\n\
          func caller() -> Int32 {\n\
              let _ = repeated\n\
              return 0\n\
          }\n",
-    ))
-    .expect_err("the duplicate signature should own the only diagnostic");
+    );
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("the duplicate signature should own the only diagnostic");
     let [diagnostic] = error.diagnostics() else {
         panic!("a bare reference must not add ambiguity to a duplicate declaration");
     };
@@ -235,7 +244,8 @@ fn an_unsolved_generic_candidate_does_not_mask_a_nongeneric_selection() {
 }
 
 fn assert_contextual_literal_ambiguity(text: &str) {
-    let error = check_module(&parse_module(text))
+    let module = parse_module(text);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("an integer literal can materialize at either parameter type");
     let [diagnostic] = error.diagnostics() else {
         panic!("the tied candidates should produce one ambiguity diagnostic");
@@ -254,7 +264,8 @@ fn assert_contextual_literal_ambiguity(text: &str) {
 }
 
 fn check(text: &str) -> CheckedProgram {
-    check_module(&parse_module(text)).expect("the overload fixture should check")
+    let module = parse_module(text);
+    check_module(module.kernel_input(), module.module()).expect("the overload fixture should check")
 }
 
 fn unique_function_named<'program>(
@@ -330,18 +341,6 @@ fn identity_coercion_operand(expression: &HIRExpression) -> &HIRExpression {
     }
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("non-generic-overload-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole test source should form a valid span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("source should parse")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }

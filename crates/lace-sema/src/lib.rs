@@ -18,10 +18,11 @@
 //! `lace-source`, and reports failures as structured `lace-diagnostics` values.
 //! It has no dependency on Lace LIR, LLVM, linking, the command-line interface,
 //! or driver policy. The production driver is responsible for parsing and for
-//! supplying the prelude and document-local literate scrap inventories. The LIR
-//! lowerer is the principal production consumer of a successful checked program;
-//! semantic tests and inspection tools also use the focused kernel-only entry
-//! points and [`dump_hir_program`].
+//! supplying the explicitly trusted kernel, the ordinary prelude, and
+//! document-local literate scrap inventories. The LIR lowerer is the principal
+//! production consumer of a successful checked program; semantic tests and
+//! inspection tools also use the focused kernel-only entry points and
+//! [`dump_hir_program`].
 //!
 //! # Ownership and invariants
 //!
@@ -45,17 +46,20 @@
 //!
 //! Semantic checking is one atomic request:
 //!
-//! 1. A checker allocates a fresh program owner and its type, declaration,
-//!    struct, protocol, query, and compile-time-term stores. The declaration
-//!    index installs the compiler kernel before source lookup can begin.
-//! 2. All supplied declaration chunks and literate declaration definitions are
+//! 1. The complete trusted [`KernelSyntaxInput`] is validated before a checker
+//!    or semantic-program owner exists. A malformed kernel therefore returns
+//!    only kernel-source diagnostics and cannot publish partial semantic state.
+//! 2. A checker allocates a fresh program owner and empty stores, then binds the
+//!    validated primitive declarations to the owner's canonical type terms and
+//!    publishes one complete kernel registry before later source lookup.
+//! 3. All supplied declaration chunks and literate declaration definitions are
 //!    indexed before bodies are checked, making forward references independent
 //!    of source order.
-//! 3. Whole-scope metadata and redeclarations are sealed, then memoized semantic
+//! 4. Whole-scope metadata and redeclarations are sealed, then memoized semantic
 //!    queries compute signatures, generic and protocol facts, struct closures,
 //!    and function bodies. The inference solver may create checker-local drafts;
 //!    only solved, owner-consistent facts become HIR.
-//! 4. The checker publishes [`CheckedProgram`] only after inference is quiescent,
+//! 5. The checker publishes [`CheckedProgram`] only after inference is quiescent,
 //!    required definitions are complete, and no diagnostic was emitted. Failure
 //!    returns [`SemanticError`] and never exposes a partially checked program.
 //!
@@ -149,7 +153,11 @@ pub use identity::{
     PrecedenceGroupID, ProtocolConstructorID, ProtocolPropositionID, ScopeID, SemanticProgramID,
     StructConstructorID, StructID, SubstitutionEnvironmentID, SyntaxID, TypeID,
 };
-pub use kernel::{CheckedKernelIntrinsicSignature, KernelIntrinsic, KernelIntrinsicSignature};
+pub use kernel::{
+    CheckedKernel, CheckedKernelIntrinsicSignature, KernelIntrinsic, KernelIntrinsicSignature,
+    KernelPrimitiveTypeRole, KernelPrimitiveTypeRoles, KernelSyntaxInput, EMBEDDED_KERNEL_SOURCE,
+    EMBEDDED_KERNEL_SOURCE_NAME,
+};
 pub use locals::{
     HIRAssignmentStatement, HIRBindingPattern, HIRBindingStatement, HIRLocalBinding, HIRLocalPlace,
     HIRPlace, HIRPlaceCapabilities, HIRPlaceReadExpression, HIRStoredFieldPlace,
@@ -245,6 +253,12 @@ use lace_syntax::{
 /// This focused seam intentionally does not inject the standard Lace prelude;
 /// the production driver uses [`check_modules_with_prelude_and_scrap_input`]. It is
 /// retained for semantic tests and tools that need to isolate kernel behavior.
+/// `kernel` is the explicit trust boundary: callers must parse it in the same
+/// source-identity domain as `module` and deliberately construct
+/// [`KernelSyntaxInput`]. Its complete role inventory is validated before a
+/// semantic-program owner exists, so malformed kernel input returns only
+/// kernel-source diagnostics and `module` is not inspected.
+///
 /// The current semantic surface supports exact external-label matching for
 /// unique functions, ordinary overloads, and inferred or explicit generic
 /// applications. Operator notation supplies labeled parameters positionally
@@ -271,10 +285,13 @@ use lace_syntax::{
 /// indexed eagerly across the complete input, while their ordinary function
 /// overloads and interface requirements retain exact metadata identities.
 ///
-pub fn check_module(module: &ModuleSyntax) -> Result<CheckedProgram, SemanticError> {
+pub fn check_module(
+    kernel: KernelSyntaxInput<'_>,
+    module: &ModuleSyntax,
+) -> Result<CheckedProgram, SemanticError> {
     let input = ModuleSyntaxInput::new(0, module);
 
-    check_modules_with_scraps(&[input], &[], &[])
+    check_modules_with_scraps(kernel, &[input], &[], &[])
 }
 
 /// Checks one parsed module and its declaration- and statement-position scraps.
@@ -284,7 +301,11 @@ pub fn check_module(module: &ModuleSyntax) -> Result<CheckedProgram, SemanticErr
 /// first-slice scope. Call [`check_module_with_scrap_input`] when the module may
 /// also contain struct-body references.
 ///
+/// `kernel` has the explicit trust and pre-state failure contract described by
+/// [`check_module`].
+///
 pub fn check_module_with_scraps(
+    kernel: KernelSyntaxInput<'_>,
     module_code_block_index: usize,
     module: &ModuleSyntax,
     declaration_scrap_references: &[ParsedDeclarationScrapReference],
@@ -293,6 +314,7 @@ pub fn check_module_with_scraps(
     let input = ModuleSyntaxInput::new(module_code_block_index, module);
 
     check_modules_with_scraps(
+        kernel,
         &[input],
         declaration_scrap_references,
         statement_scrap_references,
@@ -304,12 +326,17 @@ pub fn check_module_with_scraps(
 /// `module_code_block_index` and every coordinate in `scraps` must be local to
 /// the same source document.
 ///
+/// `kernel` has the explicit trust and pre-state failure contract described by
+/// [`check_module`].
+///
 pub fn check_module_with_scrap_input(
+    kernel: KernelSyntaxInput<'_>,
     module_code_block_index: usize,
     module: &ModuleSyntax,
     scraps: ParsedScrapSyntaxInput<'_>,
 ) -> Result<CheckedProgram, SemanticError> {
     check_modules_with_scrap_input(
+        kernel,
         &[ModuleSyntaxInput::new(module_code_block_index, module)],
         scraps,
     )
@@ -327,12 +354,17 @@ pub fn check_module_with_scrap_input(
 /// same-name groups and canonical same-signature function redeclarations are
 /// diagnosed before bodies.
 ///
+/// `kernel` has the explicit trust and pre-state failure contract described by
+/// [`check_module`].
+///
 pub fn check_modules_with_scraps(
+    kernel: KernelSyntaxInput<'_>,
     modules: &[ModuleSyntaxInput<'_>],
     declaration_scrap_references: &[ParsedDeclarationScrapReference],
     statement_scrap_references: &[ParsedStatementScrapReference],
 ) -> Result<CheckedProgram, SemanticError> {
     check_modules_with_scrap_input(
+        kernel,
         modules,
         ParsedScrapSyntaxInput::new(
             declaration_scrap_references,
@@ -349,11 +381,18 @@ pub fn check_modules_with_scraps(
 /// grammars. Every reference and module chunk must use code-block indexes local
 /// to the same source document.
 ///
+/// `kernel` has the explicit trust and pre-state failure contract described by
+/// [`check_module`].
+///
 pub fn check_modules_with_scrap_input(
+    kernel: KernelSyntaxInput<'_>,
     modules: &[ModuleSyntaxInput<'_>],
     scraps: ParsedScrapSyntaxInput<'_>,
 ) -> Result<CheckedProgram, SemanticError> {
-    SemanticChecker::new_with_scrap_input(scraps).check_modules(None, modules)
+    let validated_kernel = kernel::ValidatedKernelSyntax::validate(kernel)?;
+    let mut checker = SemanticChecker::new_with_scrap_input(scraps);
+    checker.bootstrap_kernel(validated_kernel);
+    checker.check_modules(None, modules)
 }
 
 /// Checks user modules with one explicit parsed Lace-prelude dependency.
@@ -365,13 +404,18 @@ pub fn check_modules_with_scrap_input(
 /// compatibility seam omits struct-body scraps; use
 /// [`check_modules_with_prelude_and_scrap_input`] when those may occur.
 ///
+/// `kernel` has the explicit trust and pre-state failure contract described by
+/// [`check_module`].
+///
 pub fn check_modules_with_prelude_and_scraps(
+    kernel: KernelSyntaxInput<'_>,
     prelude: PreludeSyntaxInput<'_>,
     modules: &[ModuleSyntaxInput<'_>],
     declaration_scrap_references: &[ParsedDeclarationScrapReference],
     statement_scrap_references: &[ParsedStatementScrapReference],
 ) -> Result<CheckedProgram, SemanticError> {
     check_modules_with_prelude_and_scrap_input(
+        kernel,
         prelude,
         modules,
         ParsedScrapSyntaxInput::new(
@@ -387,12 +431,20 @@ pub fn check_modules_with_prelude_and_scraps(
 /// The prelude remains a separate dependency domain; `scraps` describes only
 /// the one source document represented by `modules`.
 ///
+/// `kernel` has the explicit trust and pre-state failure contract described by
+/// [`check_module`]; kernel validation finishes before either the prelude or
+/// user modules are inspected.
+///
 pub fn check_modules_with_prelude_and_scrap_input(
+    kernel: KernelSyntaxInput<'_>,
     prelude: PreludeSyntaxInput<'_>,
     modules: &[ModuleSyntaxInput<'_>],
     scraps: ParsedScrapSyntaxInput<'_>,
 ) -> Result<CheckedProgram, SemanticError> {
-    SemanticChecker::new_with_scrap_input(scraps).check_modules(Some(prelude), modules)
+    let validated_kernel = kernel::ValidatedKernelSyntax::validate(kernel)?;
+    let mut checker = SemanticChecker::new_with_scrap_input(scraps);
+    checker.bootstrap_kernel(validated_kernel);
+    checker.check_modules(Some(prelude), modules)
 }
 
 /// Successful semantic output and the identity tables that give its HIR meaning.
@@ -419,6 +471,7 @@ pub struct CheckedProgram {
     protocols: ProtocolStore,
     semantic_database: SemanticDatabase,
     compile_time_terms: CompileTimeTermStore,
+    kernel: CheckedKernel,
     prelude: Option<CheckedPrelude>,
     modules: Vec<HIRModule>,
 }
@@ -583,6 +636,11 @@ impl CheckedProgram {
     /// Returns the unordered declaration scope shared by the program's chunks.
     pub fn module_scope(&self) -> ScopeID {
         self.declarations.module_scope()
+    }
+
+    /// Returns the atomically validated compiler-kernel dependency.
+    pub fn kernel(&self) -> &CheckedKernel {
+        &self.kernel
     }
 
     /// Returns the atomically checked prelude dependency, when one was supplied.
@@ -3025,6 +3083,8 @@ struct SemanticChecker<'syntax> {
     protocols: ProtocolStore,
     semantic_database: SemanticDatabase,
     compile_time_terms: CompileTimeTermStore,
+    /// Complete source-backed kernel knowledge established before indexing.
+    checked_kernel: Option<CheckedKernel>,
     /// Compiler-bound prelude identities available to source elaboration.
     ///
     /// Role validation precedes implementation and function checking. Keeping
@@ -3252,14 +3312,19 @@ impl<'syntax> SemanticChecker<'syntax> {
     ///
     #[cfg(test)]
     fn new(
+        kernel: KernelSyntaxInput<'_>,
         declaration_scrap_references: &'syntax [ParsedDeclarationScrapReference],
         statement_scrap_references: &'syntax [ParsedStatementScrapReference],
     ) -> Self {
-        Self::new_with_scrap_input(ParsedScrapSyntaxInput::new(
+        let validated_kernel = kernel::ValidatedKernelSyntax::validate(kernel)
+            .expect("a white-box checker requires an explicitly valid kernel input");
+        let mut checker = Self::new_with_scrap_input(ParsedScrapSyntaxInput::new(
             declaration_scrap_references,
             &[],
             statement_scrap_references,
-        ))
+        ));
+        checker.bootstrap_kernel(validated_kernel);
+        checker
     }
 
     /// Creates a semantic checker with every parsed literate grammar context.
@@ -3268,7 +3333,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let program = SemanticProgramID::fresh();
         let types = TypeStore::new(program);
         let solver = solver::Solver::new(&types);
-        let declarations = DeclarationIndex::new(program, &types);
+        let declarations = DeclarationIndex::new(program);
         let structs = StructStore::new(program);
         let protocols = ProtocolStore::new(program);
         Self {
@@ -3281,6 +3346,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             protocols,
             semantic_database: SemanticDatabase::new(),
             compile_time_terms: CompileTimeTermStore::new(),
+            checked_kernel: None,
             compiler_prelude_roles: None,
             implicit_conversion_graphs: HashMap::new(),
             implicit_conversion_search: ImplicitConversionSearchSession::new(),
@@ -3300,6 +3366,38 @@ impl<'syntax> SemanticChecker<'syntax> {
             struct_body_scrap_references: scraps.struct_body_references(),
             statement_scrap_references: scraps.statement_references(),
         }
+    }
+
+    /// Commits a completely validated kernel into otherwise empty semantic state.
+    ///
+    /// Validation occurs before this checker is constructed. Binding is
+    /// therefore infallible and cannot expose a partial registry. Transitional
+    /// callables are installed only after the complete source-backed primitive
+    /// product exists, making the temporary exception mechanically visible.
+    fn bootstrap_kernel(&mut self, validated: kernel::ValidatedKernelSyntax<'_>) {
+        assert!(
+            self.checked_kernel.is_none(),
+            "one semantic checker bootstraps its kernel exactly once"
+        );
+        let primitive_declarations = std::array::from_fn(|index| {
+            let role = KernelPrimitiveTypeRole::ALL[index];
+            let claim = validated.claim(role);
+            self.declarations.bind_kernel_primitive_type(
+                role,
+                claim.declaration(),
+                claim.type_declaration(),
+                role.checked_type(&self.types),
+            )
+        });
+        let primitive_types = KernelPrimitiveTypeRoles::new(primitive_declarations);
+        self.checked_kernel = Some(CheckedKernel::new(
+            validated.component_span(),
+            self.declarations.kernel_scope(),
+            primitive_types,
+        ));
+
+        self.declarations
+            .install_transitional_kernel_intrinsic_bindings(&primitive_types);
     }
 
     fn specialization_context(&self) -> specialization::SpecializationContext<'_> {
@@ -6464,6 +6562,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                 protocols: self.protocols,
                 semantic_database: self.semantic_database,
                 compile_time_terms: self.compile_time_terms,
+                kernel: self
+                    .checked_kernel
+                    .expect("a successful semantic check requires a complete kernel"),
                 prelude,
                 modules,
             })
@@ -10171,13 +10272,17 @@ impl<'program> HIRTreeDumper<'program> {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Deref;
+
     use super::*;
-    use lace_literate::{DocumentCodeBlock, TokenRange};
+    use lace_frontend_test_support::{parse_plain_module, ParsedPlainModule};
+    use lace_literate::DocumentCodeBlock;
     use lace_source::{BytePosition, SourceManager};
 
     #[test]
     fn checked_program_retains_the_term_store_that_gives_its_compound_handles_meaning() {
-        let mut checker = SemanticChecker::new(&[], &[]);
+        let kernel = parse_module("");
+        let mut checker = SemanticChecker::new(kernel.kernel_input(), &[], &[]);
         let one = CompileTimeTerm::Concrete(checker.types.int32_value(1));
         let three = CompileTimeTerm::Concrete(checker.types.int32_value(3));
         let sum = checker
@@ -10215,7 +10320,8 @@ mod tests {
                  infix func +(this, right: This) -> This\n\
              }\n",
         );
-        let checked = check_module(&module).expect("the operator requirement should check");
+        let checked = check_module(module.kernel_input(), &module)
+            .expect("the operator requirement should check");
         let NameLookup::Unique(interface) = checked
             .declarations()
             .lookup(checked.module_scope(), "Addable")
@@ -10325,7 +10431,8 @@ mod tests {
     fn check_module_builds_hir_for_return_zero() {
         let module = parse_module("func main() -> Int32\n{\n    return 0\n}\n");
 
-        let checked = check_module(&module).expect("module should pass semantic analysis");
+        let checked = check_module(module.kernel_input(), &module)
+            .expect("module should pass semantic analysis");
         let hir_module = &checked.modules()[0];
 
         assert_eq!(hir_module.declarations().len(), 1);
@@ -10357,7 +10464,8 @@ mod tests {
              }\n",
         );
 
-        let checked = check_module(&module).expect("module should pass semantic analysis");
+        let checked = check_module(module.kernel_input(), &module)
+            .expect("module should pass semantic analysis");
         let function = first_ordinary_function(&checked.modules()[0]);
 
         assert_eq!(function.parameters().len(), 1);
@@ -10377,7 +10485,8 @@ mod tests {
              }\n",
         );
 
-        let error = check_module(&module).expect_err("unknown parameter type should fail");
+        let error = check_module(module.kernel_input(), &module)
+            .expect_err("unknown parameter type should fail");
 
         assert_eq!(error.diagnostics().len(), 1);
         assert_eq!(error.diagnostics()[0].message(), "unknown type `Mystery`");
@@ -10400,7 +10509,8 @@ mod tests {
              }\n",
         );
 
-        let error = check_module(&module).expect_err("duplicate functions should fail");
+        let error = check_module(module.kernel_input(), &module)
+            .expect_err("duplicate functions should fail");
 
         assert_eq!(error.diagnostics().len(), 1);
         assert_eq!(
@@ -10429,7 +10539,7 @@ mod tests {
                  return unknown\n\
              }\n",
         );
-        let mut checker = SemanticChecker::new(&[], &[]);
+        let mut checker = SemanticChecker::new(module.kernel_input(), &[], &[]);
 
         checker.index_declarations(0, 0, module.declarations());
         let first = checker.indexed_functions[0].function_content;
@@ -10467,7 +10577,7 @@ mod tests {
             "alias Shared = Int32\n\
              func Shared() -> Int32 { return unknown }\n",
         );
-        let mut checker = SemanticChecker::new(&[], &[]);
+        let mut checker = SemanticChecker::new(module.kernel_input(), &[], &[]);
         checker.index_declarations(0, 0, module.declarations());
         let alias = checker.indexed_aliases[0].content;
         let function = checker.indexed_functions[0];
@@ -10521,7 +10631,8 @@ mod tests {
     #[test]
     fn omitted_return_type_defaults_to_unit() {
         let module = parse_module("func main() {}\n");
-        let checked = check_module(&module).expect("an omitted result type denotes Unit");
+        let checked = check_module(module.kernel_input(), &module)
+            .expect("an omitted result type denotes Unit");
         let [HIRDeclaration::Function(main)] = checked.modules()[0].declarations() else {
             panic!("the fixture should produce one ordinary function");
         };
@@ -10533,7 +10644,8 @@ mod tests {
     fn rejects_unknown_return_type() {
         let module = parse_module("func main() -> Number\n{\n    return 0\n}\n");
 
-        let error = check_module(&module).expect_err("unknown return type should fail");
+        let error = check_module(module.kernel_input(), &module)
+            .expect_err("unknown return type should fail");
 
         assert_eq!(error.diagnostics().len(), 1);
         assert_eq!(error.diagnostics()[0].message(), "unknown type `Number`");
@@ -10547,7 +10659,8 @@ mod tests {
     fn unknown_return_type_does_not_suppress_independent_body_diagnostics() {
         let module = parse_module("func main() -> Number\n{\n    return answer\n}\n");
 
-        let error = check_module(&module).expect_err("unknown return type and name should fail");
+        let error = check_module(module.kernel_input(), &module)
+            .expect_err("unknown return type and name should fail");
 
         assert_eq!(error.diagnostics().len(), 2);
         assert_eq!(error.diagnostics()[0].message(), "unknown type `Number`");
@@ -10558,7 +10671,7 @@ mod tests {
     fn poisoned_return_type_does_not_add_a_closing_brace_completion_cascade() {
         let module = parse_module("func main() -> Mystery\n{\n}\n");
 
-        let error = check_module(&module)
+        let error = check_module(module.kernel_input(), &module)
             .expect_err("the unknown result type should remain the only source failure");
 
         let [diagnostic] = error.diagnostics() else {
@@ -10575,7 +10688,7 @@ mod tests {
                  return answer\n\
              }\n",
         );
-        let mut checker = SemanticChecker::new(&[], &[]);
+        let mut checker = SemanticChecker::new(module.kernel_input(), &[], &[]);
 
         checker.index_declarations(0, 0, module.declarations());
         let content = checker.indexed_functions[0].function_content;
@@ -10618,7 +10731,7 @@ mod tests {
             "alias First = Second\n\
              alias Second = First\n",
         );
-        let mut checker = SemanticChecker::new(&[], &[]);
+        let mut checker = SemanticChecker::new(module.kernel_input(), &[], &[]);
         checker.index_declarations(0, 0, module.declarations());
         let first = checker
             .declarations
@@ -10648,7 +10761,7 @@ mod tests {
     #[test]
     fn an_error_checked_type_makes_otherwise_clean_expression_hir_invalid() {
         let module = parse_module("func callee() -> Int32 { return 0 }\n");
-        let mut checker = SemanticChecker::new(&[], &[]);
+        let mut checker = SemanticChecker::new(module.kernel_input(), &[], &[]);
         checker.index_declarations(0, 0, module.declarations());
         let indexed = checker.indexed_functions[0];
         let callee = checker
@@ -10678,7 +10791,7 @@ mod tests {
                  return 0\n\
              }\n",
         );
-        let mut checker = SemanticChecker::new(&[], &[]);
+        let mut checker = SemanticChecker::new(module.kernel_input(), &[], &[]);
         checker.index_declarations(0, 0, module.declarations());
         let caller = checker.indexed_functions[1].function_content;
 
@@ -10697,7 +10810,7 @@ mod tests {
     #[test]
     fn poisoned_generic_parameters_withhold_checked_function_hir() {
         let module = parse_module("func generic<T: Missing>() -> Int32 { return T }\n");
-        let mut checker = SemanticChecker::new(&[], &[]);
+        let mut checker = SemanticChecker::new(module.kernel_input(), &[], &[]);
 
         checker.index_declarations(0, 0, module.declarations());
         let indexed = checker.indexed_functions[0];
@@ -10736,7 +10849,7 @@ mod tests {
     fn generic_telescope_and_callable_queries_own_distinct_diagnostics() {
         let module =
             parse_module("func generic<T: Missing>(value: Other) -> Result { return value }\n");
-        let mut checker = SemanticChecker::new(&[], &[]);
+        let mut checker = SemanticChecker::new(module.kernel_input(), &[], &[]);
 
         checker.index_declarations(0, 0, module.declarations());
         let indexed = checker.indexed_functions[0];
@@ -10796,7 +10909,8 @@ mod tests {
     fn poisoned_return_type_suppresses_expression_mismatch_cascade() {
         let module = parse_module("func main() -> Number\n{\n    return \"hello\"\n}\n");
 
-        let error = check_module(&module).expect_err("unknown return type should fail");
+        let error = check_module(module.kernel_input(), &module)
+            .expect_err("unknown return type should fail");
 
         assert_eq!(error.diagnostics().len(), 1);
         assert_eq!(error.diagnostics()[0].message(), "unknown type `Number`");
@@ -10806,7 +10920,8 @@ mod tests {
     fn implicit_unit_result_does_not_suppress_independent_body_diagnostics() {
         let module = parse_module("func main()\n{\n    return answer\n}\n");
 
-        let error = check_module(&module).expect_err("the unknown name should fail");
+        let error =
+            check_module(module.kernel_input(), &module).expect_err("the unknown name should fail");
 
         assert_eq!(error.diagnostics().len(), 1);
         assert_eq!(error.diagnostics()[0].message(), "unknown name `answer`");
@@ -10816,7 +10931,8 @@ mod tests {
     fn implicit_unit_result_rejects_a_returned_string() {
         let module = parse_module("func main()\n{\n    return \"hello\"\n}\n");
 
-        let error = check_module(&module).expect_err("a string does not inhabit Unit");
+        let error = check_module(module.kernel_input(), &module)
+            .expect_err("a string does not inhabit Unit");
 
         assert_eq!(error.diagnostics().len(), 1);
         assert_eq!(
@@ -10829,7 +10945,8 @@ mod tests {
     fn bare_return_rejects_unit_when_result_requires_int32() {
         let module = parse_module("func main() -> Int32\n{\n    return\n}\n");
 
-        let error = check_module(&module).expect_err("Unit cannot convert to Int32");
+        let error =
+            check_module(module.kernel_input(), &module).expect_err("Unit cannot convert to Int32");
 
         assert_eq!(error.diagnostics().len(), 1);
         assert_eq!(
@@ -10852,8 +10969,8 @@ mod tests {
              }\n",
         );
 
-        let error =
-            check_module(&module).expect_err("Unit conversion and unknown name should fail");
+        let error = check_module(module.kernel_input(), &module)
+            .expect_err("Unit conversion and unknown name should fail");
 
         assert_eq!(error.diagnostics().len(), 2);
         assert_eq!(
@@ -10867,7 +10984,7 @@ mod tests {
     fn failed_bare_return_coercion_recovers_as_error_expression() {
         let module = parse_module("func main() -> Int32\n{\n    return\n}\n");
         let statement = first_return_statement(&module);
-        let mut checker = SemanticChecker::new(&[], &[]);
+        let mut checker = SemanticChecker::new(module.kernel_input(), &[], &[]);
         let int32 = checker.types.int32();
         let mut environment = empty_body_environment(checker.declarations.module_scope());
         let NameLookup::Unique(unit_declaration) = checker
@@ -10905,7 +11022,8 @@ mod tests {
     fn rejects_unknown_identifier_return_expression() {
         let module = parse_module("func main() -> Int32\n{\n    return answer\n}\n");
 
-        let error = check_module(&module).expect_err("unknown return name should fail");
+        let error = check_module(module.kernel_input(), &module)
+            .expect_err("unknown return name should fail");
 
         assert_eq!(error.diagnostics().len(), 1);
         assert_eq!(error.diagnostics()[0].message(), "unknown name `answer`");
@@ -10919,7 +11037,7 @@ mod tests {
     fn unknown_identifier_expression_recovers_as_expected_type() {
         let module = parse_module("func main() -> Int32\n{\n    return answer\n}\n");
         let expression = first_return_expression(&module);
-        let mut checker = SemanticChecker::new(&[], &[]);
+        let mut checker = SemanticChecker::new(module.kernel_input(), &[], &[]);
         let int32 = checker.types.int32();
         let environment = empty_body_environment(checker.declarations.module_scope());
         let root = begin_test_statement_root(&mut checker, expression.span());
@@ -10942,7 +11060,7 @@ mod tests {
     fn mismatched_expression_recovers_as_expected_type() {
         let module = parse_module("func main() -> Int32\n{\n    return \"hello\"\n}\n");
         let expression = first_return_expression(&module);
-        let mut checker = SemanticChecker::new(&[], &[]);
+        let mut checker = SemanticChecker::new(module.kernel_input(), &[], &[]);
         let int32 = checker.types.int32();
         let environment = empty_body_environment(checker.declarations.module_scope());
         let root = begin_test_statement_root(&mut checker, expression.span());
@@ -10966,7 +11084,8 @@ mod tests {
 
     #[test]
     fn checked_types_format_through_their_owning_store() {
-        let checker = SemanticChecker::new(&[], &[]);
+        let kernel = parse_module("");
+        let checker = SemanticChecker::new(kernel.kernel_input(), &[], &[]);
 
         assert_eq!(
             format_diagnostic_display(&checker.types.display(checker.types.error())),
@@ -10983,7 +11102,8 @@ mod tests {
         expected = "semantic checking cannot finish with an active or suspended inference root"
     )]
     fn semantic_checker_cannot_finish_successfully_with_an_active_inference_root() {
-        let mut checker = SemanticChecker::new(&[], &[]);
+        let kernel = parse_module("");
+        let mut checker = SemanticChecker::new(kernel.kernel_input(), &[], &[]);
         let _root = checker
             .solver
             .begin_inference_root(
@@ -11001,7 +11121,8 @@ mod tests {
         expected = "semantic checking cannot finish with an active or suspended inference root"
     )]
     fn semantic_checker_cannot_finish_with_nested_inference_roots() {
-        let mut checker = SemanticChecker::new(&[], &[]);
+        let kernel = parse_module("");
+        let mut checker = SemanticChecker::new(kernel.kernel_input(), &[], &[]);
         let mut sources = SourceManager::new();
         let source = sources.add_source("unfinished-root.lace", "already erroneous");
         let span = sources
@@ -11035,7 +11156,8 @@ mod tests {
     #[test]
     fn dumps_direct_return_hir_tree() {
         let module = parse_module("func main() -> Int32\n{\n    return 0\n}\n");
-        let checked = check_module(&module).expect("module should pass semantic analysis");
+        let checked = check_module(module.kernel_input(), &module)
+            .expect("module should pass semantic analysis");
 
         assert_eq!(
             dump_hir_program(&checked),
@@ -11055,6 +11177,7 @@ mod tests {
         );
 
         let checked = check_module_with_scraps(
+            parsed.kernel_input(),
             0,
             &parsed.module,
             &parsed.declaration_scraps,
@@ -11089,6 +11212,7 @@ mod tests {
         );
 
         let checked = check_module_with_scraps(
+            parsed.kernel_input(),
             0,
             &parsed.module,
             &parsed.declaration_scraps,
@@ -11132,6 +11256,7 @@ mod tests {
                  return identity<Int32>(1)\n",
         );
         let checked = check_module_with_scraps(
+            parsed.kernel_input(),
             0,
             &parsed.module,
             &parsed.declaration_scraps,
@@ -11183,6 +11308,7 @@ mod tests {
                  return 0\n",
         );
         let checked = check_module_with_scraps(
+            parsed.kernel_input(),
             0,
             &parsed.module,
             &parsed.declaration_scraps,
@@ -11196,20 +11322,42 @@ mod tests {
         );
     }
 
-    fn parse_module(text: &str) -> ModuleSyntax {
-        let mut sources = SourceManager::new();
-        let source_id = sources.add_source("test.lace", text);
-        let source = sources.source(source_id).unwrap();
-        let whole_file_span = source
-            .span(BytePosition::new(0), source.text().end_position())
-            .unwrap();
-        let lexed_code_block = lace_lex::lex_code_block(source, whole_file_span).unwrap();
-        let chunks = lace_literate::chunk_code_block(&lexed_code_block);
-        let module_chunk = chunks
-            .module_chunk()
-            .unwrap_or(TokenRange::new(0, lexed_code_block.tokens().len()));
+    struct StandardKernelModule {
+        _sources: SourceManager,
+        kernel: ParsedPlainModule,
+        module: ParsedPlainModule,
+    }
 
-        lace_syntax::parse_module_chunk(&lexed_code_block, module_chunk).unwrap()
+    impl StandardKernelModule {
+        fn kernel_input(&self) -> KernelSyntaxInput<'_> {
+            KernelSyntaxInput::new(self.kernel.module())
+        }
+    }
+
+    impl Deref for StandardKernelModule {
+        type Target = ModuleSyntax;
+
+        fn deref(&self) -> &Self::Target {
+            self.module.module()
+        }
+    }
+
+    fn parse_module(text: &str) -> StandardKernelModule {
+        let mut sources = SourceManager::new();
+        let kernel = parse_plain_module(
+            &mut sources,
+            EMBEDDED_KERNEL_SOURCE_NAME,
+            EMBEDDED_KERNEL_SOURCE,
+        )
+        .expect("the standard kernel should parse before each unit-test module");
+        let module = parse_plain_module(&mut sources, "test.lace", text)
+            .expect("the unit-test module should parse as plain Lace source");
+
+        StandardKernelModule {
+            _sources: sources,
+            kernel,
+            module,
+        }
     }
 
     fn first_return_expression(module: &ModuleSyntax) -> &ExpressionSyntax {
@@ -11242,13 +11390,27 @@ mod tests {
     }
 
     struct ParsedSourceWithScraps {
+        _sources: SourceManager,
+        kernel: ParsedPlainModule,
         module: ModuleSyntax,
         declaration_scraps: Vec<ParsedDeclarationScrapReference>,
         statement_scraps: Vec<ParsedStatementScrapReference>,
     }
 
+    impl ParsedSourceWithScraps {
+        fn kernel_input(&self) -> KernelSyntaxInput<'_> {
+            KernelSyntaxInput::new(self.kernel.module())
+        }
+    }
+
     fn parse_source_with_scraps(text: &str) -> ParsedSourceWithScraps {
         let mut sources = SourceManager::new();
+        let kernel = parse_plain_module(
+            &mut sources,
+            EMBEDDED_KERNEL_SOURCE_NAME,
+            EMBEDDED_KERNEL_SOURCE,
+        )
+        .expect("the standard kernel should parse before the literate test source");
         let source_id = sources.add_source("test.lace", text);
         let source = sources.source(source_id).unwrap();
         let whole_file_span = source
@@ -11308,6 +11470,8 @@ mod tests {
         }
 
         ParsedSourceWithScraps {
+            _sources: sources,
+            kernel,
             module,
             declaration_scraps,
             statement_scraps,

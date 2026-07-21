@@ -6,14 +6,18 @@
 //! retaining access to writable outer locals. Flow remains conservative: every
 //! normally evaluated condition may be false, even when its body returns.
 
-use lace_literate::{DocumentCodeBlock, TokenRange};
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::{StandardKernelEnvironment, StandardKernelModule};
+use lace_literate::DocumentCodeBlock;
 use lace_sema::{
     check_module, check_module_with_scraps, CheckedProgram, HIRBindingPattern,
     HIRControlTransferKind, HIRDeclaration, HIRExpression, HIRFunction, HIRStatement,
     TypeConvertibilityWitness,
 };
-use lace_source::{BytePosition, SourceManager, Span};
-use lace_syntax::{DeclarationSyntax, ModuleSyntax, StatementSyntax};
+use lace_source::{BytePosition, Span};
+use lace_syntax::{DeclarationSyntax, StatementSyntax};
 
 #[test]
 fn checked_while_retains_structure_target_bool_evidence_and_conservative_flow() {
@@ -97,7 +101,8 @@ fn while_body_scope_allows_outer_writes_and_shadowing_without_leaking() {
                       while condition { let body_only = value }\n\
                       return body_only\n\
                   }\n";
-    let error = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("a binding introduced in a loop body must not escape");
     let [diagnostic] = error.diagnostics() else {
         panic!("the escaping body name should produce one focused diagnostic");
@@ -113,7 +118,8 @@ fn while_body_scope_allows_outer_writes_and_shadowing_without_leaking() {
 #[test]
 fn a_non_bool_while_condition_is_diagnosed_at_the_condition_expression() {
     let source = "func invalid(value: Int32) -> Unit { while value {} }\n";
-    let error = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("an Int32 expression is not an admissible Bool condition");
     let [diagnostic] = error.diagnostics() else {
         panic!("one invalid condition should produce one focused diagnostic");
@@ -189,8 +195,9 @@ fn a_returning_body_does_not_eliminate_the_condition_false_completion() {
     let source = "func invalid(condition: Bool) -> Int32 {\n\
                       while condition { return 1 }\n\
                   }\n";
-    let error =
-        check_module(&parse_module(source)).expect_err("the loop condition may initially be false");
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("the loop condition may initially be false");
     let [diagnostic] = error.diagnostics() else {
         panic!("one reachable closing brace should produce one diagnostic");
     };
@@ -259,11 +266,14 @@ fn function_named<'program>(
 }
 
 fn check(source: &str) -> CheckedProgram {
-    check_module(&parse_module(source)).expect("the while semantic contract should check")
+    let module = parse_module(source);
+    check_module(module.kernel_input(), module.module())
+        .expect("the while semantic contract should check")
 }
 
 fn check_with_scraps(source: &str) -> CheckedProgram {
-    let mut sources = SourceManager::new();
+    let mut environment = StandardKernelEnvironment::new();
+    let sources = environment.sources_mut();
     let source_id = sources.add_source("while-semantic-scrap-contract.lace", source);
     let source_file = sources.source(source_id).expect("test source should exist");
     let whole_file_span = source_file
@@ -305,8 +315,14 @@ fn check_with_scraps(source: &str) -> CheckedProgram {
     )
     .expect("the nested-loop scrap definition should parse");
 
-    check_module_with_scraps(0, &module, &[], std::slice::from_ref(&parsed_reference))
-        .expect("the resolved scrap loop should pass semantic analysis")
+    check_module_with_scraps(
+        environment.kernel_input(),
+        0,
+        &module,
+        &[],
+        std::slice::from_ref(&parsed_reference),
+    )
+    .expect("the resolved scrap loop should pass semantic analysis")
 }
 
 fn assert_source_extent(span: Span, expected_start: usize, expected_length: usize) {
@@ -314,18 +330,6 @@ fn assert_source_extent(span: Span, expected_start: usize, expected_length: usiz
     assert_eq!(span.end().offset(), expected_start + expected_length);
 }
 
-fn parse_module(source: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("while-semantic-contract.lace", source);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the complete source should form one span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("source should parse")
+fn parse_module(source: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), source)
 }

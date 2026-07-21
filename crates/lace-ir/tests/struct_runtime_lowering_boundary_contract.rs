@@ -13,10 +13,12 @@
 //!
 
 use lace_ir::{lower_checked_program, GenericLIRDeclarationKind};
-use lace_literate::TokenRange;
 use lace_sema::{check_module, CheckedProgram};
-use lace_source::{BytePosition, SourceManager};
-use lace_syntax::ModuleSyntax;
+
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 
 #[test]
 fn a_runtime_ready_struct_publishes_one_complete_nominal_definition() {
@@ -97,21 +99,10 @@ fn struct_named<'program>(
 
 fn checked_program(text: &str) -> CheckedProgram {
     let module = parse_module(text);
-    check_module(&module).expect("the struct fixture should pass semantic analysis")
+    check_module(module.kernel_input(), module.module())
+        .expect("the struct fixture should pass semantic analysis")
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("struct-runtime-lowering-boundary.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole test source should form one valid span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("test source should parse")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse("struct-runtime-lowering-boundary.lace", text)
 }

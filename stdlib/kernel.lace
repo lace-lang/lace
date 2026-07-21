@@ -1,0 +1,12 @@
+// Compiler-owned declarations for Lace's named primitive types.
+//
+// This file is ordinary source input to the compiler front end, but the
+// `kernel(role)` claims below acquire authority only when the driver supplies
+// this parsed module through the dedicated kernel input. Copying the text or
+// its virtual filename into a prelude or user module grants no privilege.
+
+kernel(type_type) type Type;
+kernel(unit_type) type Unit;
+kernel(bool_type) type Bool;
+kernel(int_type) type Int;
+kernel(int32_type) type Int32;

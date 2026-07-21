@@ -7,8 +7,7 @@
 //! API. Constructors and propositions use the same generic-plus-protocol
 //! declaration shape produced for source interfaces.
 
-use lace_literate::TokenRange;
-use lace_source::{BytePosition, SourceManager};
+use lace_source::SourceManager;
 use lace_syntax::{
     DeclarationSyntax, FunctionDeclarationSyntax, InterfaceDeclarationSyntax, ModuleSyntax,
 };
@@ -34,7 +33,7 @@ impl ProtocolFixture {
     fn new() -> Self {
         let program = SemanticProgramID::fresh();
         let types = TypeStore::new(program);
-        let declarations = DeclarationIndex::new(program, &types);
+        let declarations = DeclarationIndex::new(program);
         let protocols = ProtocolStore::new(program);
 
         Self {
@@ -1338,9 +1337,9 @@ fn constructor_and_witness_values_normalize_with_their_distinct_semantic_types()
 }
 
 fn index_semantic_module<'syntax>(
-    module: &'syntax ModuleSyntax,
+    module: &'syntax StandardKernelModule,
 ) -> crate::SemanticChecker<'syntax> {
-    let mut checker = crate::SemanticChecker::new(&[], &[]);
+    let mut checker = crate::SemanticChecker::new(module.kernel_input(), &[], &[]);
     checker.index_declarations(0, 0, module.declarations());
     checker
 }
@@ -1415,20 +1414,44 @@ fn parse_interface(text: &str) -> InterfaceDeclarationSyntax {
     interface.as_ref().clone()
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("protocol-contract-test.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole test source should form a valid span");
-    let lexed_code_block =
-        lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed_code_block);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed_code_block.tokens().len()));
+struct StandardKernelModule {
+    _sources: SourceManager,
+    kernel: lace_frontend_test_support::ParsedPlainModule,
+    module: lace_frontend_test_support::ParsedPlainModule,
+}
 
-    lace_syntax::parse_module_chunk(&lexed_code_block, module_chunk)
-        .expect("test source should parse as a module")
+impl StandardKernelModule {
+    fn kernel_input(&self) -> crate::KernelSyntaxInput<'_> {
+        crate::KernelSyntaxInput::new(self.kernel.module())
+    }
+}
+
+impl std::ops::Deref for StandardKernelModule {
+    type Target = ModuleSyntax;
+
+    fn deref(&self) -> &Self::Target {
+        self.module.module()
+    }
+}
+
+fn parse_module(text: &str) -> StandardKernelModule {
+    let mut sources = SourceManager::new();
+    let kernel = lace_frontend_test_support::parse_plain_module(
+        &mut sources,
+        crate::EMBEDDED_KERNEL_SOURCE_NAME,
+        crate::EMBEDDED_KERNEL_SOURCE,
+    )
+    .expect("the standard kernel should parse before the protocol fixture");
+    let module = lace_frontend_test_support::parse_plain_module(
+        &mut sources,
+        "protocol-contract-test.lace",
+        text,
+    )
+    .expect("the protocol fixture should parse in the kernel source manager");
+
+    StandardKernelModule {
+        _sources: sources,
+        kernel,
+        module,
+    }
 }

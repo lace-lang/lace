@@ -7,6 +7,12 @@
 #[path = "support/operator_metadata.rs"]
 mod support;
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::parse_standard_kernel;
+use lace_sema::KernelSyntaxInput;
+
 use lace_sema::{check_module, SemanticError};
 use lace_source::SourceManager;
 
@@ -192,10 +198,12 @@ fn assert_messages(text: &str, expected: &[&str]) {
 
 fn check_error(text: &str) -> SemanticError {
     let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let module = support::parse_module(
         &mut sources,
         "operator-metadata-diagnostic-contract.lace",
         text,
     );
-    check_module(&module).expect_err("invalid operator metadata should fail semantic checking")
+    check_module(KernelSyntaxInput::new(kernel.module()), &module)
+        .expect_err("invalid operator metadata should fail semantic checking")
 }

@@ -7,10 +7,12 @@
 //! even though the current LLVM ordinary subset cannot emit it, so this
 //! boundary preserves the wildcard computation instead of rejecting it.
 
-use lace_literate::TokenRange;
 use lace_sema::{HIRBindingPattern, HIRDeclaration, HIRExpression, HIRStatement};
-use lace_source::{BytePosition, SourceManager};
-use lace_syntax::ModuleSyntax;
+
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 
 #[test]
 fn wildcard_binding_lowering_preserves_the_checked_int_computation() {
@@ -19,7 +21,7 @@ fn wildcard_binding_lowering_preserves_the_checked_int_computation() {
         .find('7')
         .expect("the fixture should contain its discarded integer literal");
     let module = parse_module(text);
-    let checked = lace_sema::check_module(&module)
+    let checked = lace_sema::check_module(module.kernel_input(), module.module())
         .expect("a wildcard discard with a synthesizable initializer should check");
     let [checked_module] = checked.modules() else {
         panic!("the source should produce exactly one checked module");
@@ -76,14 +78,15 @@ fn wildcard_binding_lowering_preserves_the_checked_int_computation() {
 
 #[test]
 fn wildcard_binding_evaluates_a_call_once_without_publishing_an_alias() {
-    let checked = lace_sema::check_module(&parse_module(
+    let module = parse_module(
         "func observe(value: Int32) -> Int32 { return value }\n\
          func main() -> Int32 {\n\
              let _ = observe(7)\n\
              return 9\n\
          }\n",
-    ))
-    .expect("discarding a call result should pass semantic analysis");
+    );
+    let checked = lace_sema::check_module(module.kernel_input(), module.module())
+        .expect("discarding a call result should pass semantic analysis");
     let lir = lace_ir::lower_checked_program(&checked)
         .expect("the struct-free call fixture should lower to generic LIR");
     let observe = lir
@@ -138,19 +141,6 @@ fn function_name<'program>(
         .and_then(|binding| binding.name().text())
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("discard-lowering-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole test source should form a valid span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk)
-        .expect("test source should parse as a module")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse("discard-lowering-contract.lace", text)
 }

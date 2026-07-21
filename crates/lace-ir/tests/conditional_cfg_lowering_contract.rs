@@ -17,10 +17,15 @@ use lace_ir::{
     GenericLIRInstructionKind, GenericLIRProgram, GenericLIRSubstitutionEnvironmentKind,
     GenericLIRTerminatorKind, GenericLIRValueID,
 };
-use lace_literate::{DocumentCodeBlock, TokenRange};
-use lace_sema::CheckedProgram;
+use lace_literate::DocumentCodeBlock;
+use lace_sema::{CheckedProgram, KernelSyntaxInput};
 use lace_source::{BytePosition, SourceManager, Span};
-use lace_syntax::{DeclarationSyntax, ModuleSyntax, StatementSyntax};
+use lace_syntax::{DeclarationSyntax, StatementSyntax};
+
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::{parse_standard_kernel, StandardKernelModule};
 
 #[test]
 fn all_return_generic_choose_has_two_arm_blocks_and_no_synthetic_join() {
@@ -619,7 +624,7 @@ fn function_named<'program>(
 
 fn lower(source: &str) -> GenericLIRProgram {
     let module = parse_module(source);
-    let checked = lace_sema::check_module(&module)
+    let checked = lace_sema::check_module(module.kernel_input(), module.module())
         .expect("the source conditional contract should pass semantic analysis");
     lace_ir::lower_checked_program(&checked)
         .expect("the struct-free conditional fixture should lower to generic LIR")
@@ -627,6 +632,7 @@ fn lower(source: &str) -> GenericLIRProgram {
 
 fn lower_scrap_conditional(source: &str) -> (GenericLIRProgram, Span, Span) {
     let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let source_id = sources.add_source("conditional-scrap-lowering-contract.lace", source);
     let source_file = sources.source(source_id).expect("test source should exist");
     let whole_file_span = source_file
@@ -676,6 +682,7 @@ fn lower_scrap_conditional(source: &str) -> (GenericLIRProgram, Span, Span) {
         .body()
         .span();
     let checked: CheckedProgram = lace_sema::check_module_with_scraps(
+        KernelSyntaxInput::new(kernel.module()),
         0,
         &module,
         &[],
@@ -691,19 +698,6 @@ fn lower_scrap_conditional(source: &str) -> (GenericLIRProgram, Span, Span) {
     )
 }
 
-fn parse_module(source: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("conditional-lowering-contract.lace", source);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole test source should form one valid span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk)
-        .expect("the source conditional lowering contract should parse")
+fn parse_module(source: &str) -> StandardKernelModule {
+    StandardKernelModule::parse("conditional-lowering-contract.lace", source)
 }

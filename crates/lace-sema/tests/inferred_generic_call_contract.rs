@@ -6,14 +6,15 @@
 //! from argument and result evidence in isolation. Only the selected ground
 //! specialization receives durable declaration identity.
 
-use lace_literate::TokenRange;
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 use lace_sema::{
     check_module, CheckedProgram, CompileTimeNormalForm, HIRCallExpression, HIRDeclaration,
     HIRExpression, HIRFunction, HIRGenericDeclaration, HIRStatement, NeutralCompileTimeTerm,
     SemanticQuery, TypeConvertibilityWitness,
 };
-use lace_source::{BytePosition, SourceManager};
-use lace_syntax::ModuleSyntax;
 
 #[test]
 fn checked_argument_alone_infers_a_unique_generic_type_argument() {
@@ -119,13 +120,14 @@ fn generic_status_never_replaces_argument_or_result_evidence() {
         "func choose<T>(value: T) -> T { return value }\n\
          func choose(value: Int32) -> Int32 { return value }\n",
     ] {
-        let error = check_module(&parse_module(&format!(
+        let module = parse_module(&format!(
             "{declarations}func caller(value: Int32) -> Int32 {{\n\
                  let _ = choose(value)\n\
                  return value\n\
              }}\n"
-        )))
-        .expect_err("an exact generic/ordinary evidence tie should remain ambiguous");
+        ));
+        let error = check_module(module.kernel_input(), module.module())
+            .expect_err("an exact generic/ordinary evidence tie should remain ambiguous");
         let [diagnostic] = error.diagnostics() else {
             panic!("one tied call should produce one diagnostic");
         };
@@ -167,7 +169,8 @@ fn a_lone_unsolved_parameter_names_the_missing_argument_and_its_binder() {
                     let _ = choose(value)\n\
                     return value\n\
                 }\n";
-    let error = check_module(&parse_module(text))
+    let module = parse_module(text);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("the call contains no evidence from which T can be inferred");
     let [diagnostic] = error.diagnostics() else {
         panic!("one underconstrained call should produce one diagnostic");
@@ -200,13 +203,14 @@ fn tied_inferred_generic_candidates_remain_ambiguous_in_either_order() {
         "func choose<T>(left: Int32, right: T) -> Int32 { return left }\n\
          func choose<T>(left: T, right: Int32) -> Int32 { return right }\n",
     ] {
-        let error = check_module(&parse_module(&format!(
+        let module = parse_module(&format!(
             "{declarations}func caller(left: Int32, right: Int32) -> Int32 {{\n\
                  let _ = choose(left, right)\n\
                  return left\n\
              }}\n"
-        )))
-        .expect_err("equally applicable inferred generic candidates should be ambiguous");
+        ));
+        let error = check_module(module.kernel_input(), module.module())
+            .expect_err("equally applicable inferred generic candidates should be ambiguous");
         let [diagnostic] = error.diagnostics() else {
             panic!("one tied inferred call should produce one diagnostic");
         };
@@ -240,7 +244,9 @@ fn inferred_and_explicit_calls_share_the_canonical_selected_specialization() {
 }
 
 fn check(text: &str) -> CheckedProgram {
-    check_module(&parse_module(text)).expect("the inferred generic call fixture should check")
+    let module = parse_module(text);
+    check_module(module.kernel_input(), module.module())
+        .expect("the inferred generic call fixture should check")
 }
 
 fn function_named<'program>(
@@ -337,18 +343,6 @@ fn assert_concrete_type_argument(
     assert_eq!(value.as_type_value(), Some(expected_type));
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("inferred-generic-call-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole test source should form a valid span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("source should parse")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }

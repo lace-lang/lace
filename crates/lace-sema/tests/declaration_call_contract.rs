@@ -5,13 +5,14 @@
 //! [`lace_sema::DeclRef`] so later compiler layers do not have to repeat lookup
 //! or mistake a declaration's spelling for its identity.
 
-use lace_literate::TokenRange;
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 use lace_sema::{
     check_module, CheckedProgram, HIRCallExpression, HIRDeclaration, HIRExpression, HIRFunction,
     HIRStatement, TypeConvertibilityWitness,
 };
-use lace_source::{BytePosition, SourceManager};
-use lace_syntax::ModuleSyntax;
 
 #[test]
 fn a_forward_call_refers_to_the_later_declaration_content() {
@@ -26,7 +27,8 @@ fn a_forward_call_refers_to_the_later_declaration_content() {
          }\n",
     );
 
-    let checked = check_module(&module).expect("a call may target a later declaration");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("a call may target a later declaration");
     let caller = function_named(&checked, "caller");
     let later = function_named(&checked, "later");
 
@@ -49,7 +51,8 @@ fn mutually_recursive_calls_refer_to_each_others_declarations() {
          }\n",
     );
 
-    let checked = check_module(&module).expect("mutually recursive declarations should check");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("mutually recursive declarations should check");
     let even = function_named(&checked, "even");
     let odd = function_named(&checked, "odd");
 
@@ -80,7 +83,8 @@ fn repeated_calls_to_one_later_declaration_preserve_one_decl_ref() {
          }\n",
     );
 
-    let checked = check_module(&module).expect("both forward calls should check");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("both forward calls should check");
     let first_call = returned_call(function_named(&checked, "first_caller"));
     let second_call = returned_call(function_named(&checked, "second_caller"));
     let target = function_named(&checked, "target");
@@ -102,7 +106,8 @@ fn a_checked_call_preserves_its_checked_literal_argument() {
          }\n",
     );
 
-    let checked = check_module(&module).expect("the literal argument should match `Int32`");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("the literal argument should match `Int32`");
     let call = returned_call(function_named(&checked, "caller"));
 
     assert_eq!(call.checked_type(), checked.types().int32());
@@ -127,8 +132,8 @@ fn a_runtime_parameter_reference_can_flow_into_a_call_argument() {
          }\n",
     );
 
-    let checked =
-        check_module(&module).expect("the caller parameter should type-check as an argument");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("the caller parameter should type-check as an argument");
     let caller = function_named(&checked, "caller");
     let [caller_parameter] = caller.parameters() else {
         panic!("caller should retain its parameter");
@@ -162,7 +167,8 @@ fn nested_calls_preserve_each_selected_declaration() {
          }\n",
     );
 
-    let checked = check_module(&module).expect("both nested calls should check");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("both nested calls should check");
     let outer_call = returned_call(function_named(&checked, "caller"));
     let HIRExpression::Call(inner_call) = identity_coercion_operand(&outer_call.arguments()[0])
     else {
@@ -224,20 +230,6 @@ fn identity_coercion_operand(expression: &HIRExpression) -> &HIRExpression {
     coercion.operand()
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("declaration-call-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole test source should form a valid span");
-    let lexed_code_block =
-        lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed_code_block);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed_code_block.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed_code_block, module_chunk)
-        .expect("test source should parse as a module")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }

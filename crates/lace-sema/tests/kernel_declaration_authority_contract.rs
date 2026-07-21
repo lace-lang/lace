@@ -4,10 +4,14 @@
 //! any module-shaped source. Semantic checking must not confuse that ability to
 //! parse a claim with permission to define compiler-owned primitive meaning.
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::parse_standard_kernel;
 use lace_frontend_test_support::parse_plain_module;
 use lace_sema::{
-    check_module, check_modules_with_prelude_and_scraps, ModuleSyntaxInput, PreludeSyntaxInput,
-    EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
+    check_module, check_modules_with_prelude_and_scraps, KernelSyntaxInput, ModuleSyntaxInput,
+    PreludeSyntaxInput, EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 use lace_source::{SourceID, SourceManager};
 
@@ -19,10 +23,12 @@ fn user_source_cannot_claim_kernel_type_or_callable_authority() {
     let source = "kernel(int32_type) type Int32;\n\
                   kernel(checked_add_int32) func __lace_checked_add_int32(left: Int32, right: Int32) -> Int32;\n";
     let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let user = parse_plain_module(&mut sources, "user-kernel-claim.lace", source)
         .expect("the user kernel claim should parse structurally");
     let source_id = user.source_id();
-    let error = check_module(user.module()).expect_err("user kernel claims must be rejected");
+    let error = check_module(KernelSyntaxInput::new(kernel.module()), user.module())
+        .expect_err("user kernel claims must be rejected");
 
     assert_eq!(error.diagnostics().len(), 2);
     assert_kernel_authority_diagnostic(
@@ -46,10 +52,11 @@ fn user_source_cannot_claim_kernel_type_or_callable_authority() {
 fn a_kernel_display_filename_does_not_upgrade_ordinary_user_source() {
     let source = "kernel(unit_type) type Unit;\n";
     let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let user = parse_plain_module(&mut sources, "<lace-kernel>", source)
         .expect("the forged display name should still parse structurally");
     let source_id = user.source_id();
-    let error = check_module(user.module())
+    let error = check_module(KernelSyntaxInput::new(kernel.module()), user.module())
         .expect_err("a display filename must not grant compiler-owned source authority");
     let [diagnostic] = error.diagnostics() else {
         panic!("the forged filename should produce one focused authority diagnostic");
@@ -64,6 +71,7 @@ fn ordinary_prelude_source_cannot_gain_authority_by_copying_a_kernel_spelling() 
         "kernel(checked_add_int32) func __lace_checked_add_int32(left: Int32, right: Int32) -> Int32;\n";
     let prelude_source = format!("{EMBEDDED_PRELUDE_SOURCE}\n{copied_claim}");
     let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let prelude = parse_plain_module(
         &mut sources,
         EMBEDDED_PRELUDE_SOURCE_NAME,
@@ -79,6 +87,7 @@ fn ordinary_prelude_source_cannot_gain_authority_by_copying_a_kernel_spelling() 
     .expect("the user module should parse in the shared source manager");
 
     let error = check_modules_with_prelude_and_scraps(
+        KernelSyntaxInput::new(kernel.module()),
         PreludeSyntaxInput::new(prelude.module()),
         &[ModuleSyntaxInput::new(0, user.module())],
         &[],

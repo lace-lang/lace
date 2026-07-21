@@ -5,13 +5,14 @@
 //! including the exact declaration reference used as its key, the facts it
 //! depended on, and diagnostics owned by that query.
 
-use lace_literate::TokenRange;
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 use lace_sema::{
     check_module, CheckedProgram, DeclRef, HIRDeclaration, HIRExpression, HIRStatement, NameLookup,
     SemanticFact, SemanticQuery, TypeConvertibilityWitness,
 };
-use lace_source::{BytePosition, SourceManager};
-use lace_syntax::ModuleSyntax;
 
 #[test]
 fn checked_program_preserves_one_callable_signature_record_per_declaration() {
@@ -26,7 +27,8 @@ fn checked_program_preserves_one_callable_signature_record_per_declaration() {
          }\n",
     );
 
-    let checked = check_module(&module).expect("both functions should pass semantic analysis");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("both functions should pass semantic analysis");
     let zero = unique_declaration_named(&checked, "zero");
     let identity = unique_declaration_named(&checked, "identity");
     let database = checked.semantic_database();
@@ -77,7 +79,8 @@ fn callable_signature_records_use_the_complete_declaration_reference_as_their_ke
          }\n",
     );
 
-    let checked = check_module(&module).expect("the function should pass semantic analysis");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("the function should pass semantic analysis");
     let declaration = unique_declaration_named(&checked, "answer");
     let record = checked
         .semantic_database()
@@ -98,7 +101,8 @@ fn callable_signature_records_use_the_complete_declaration_reference_as_their_ke
 #[test]
 fn generic_telescope_and_inner_callable_are_separate_semantic_facts() {
     let module = parse_module("func identity<T>(value: T) -> T { return value }\n");
-    let checked = check_module(&module).expect("identity should check under its rigid parameter");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("identity should check under its rigid parameter");
     let outer = unique_declaration_named(&checked, "identity");
     let [HIRDeclaration::Generic(generic)] = checked.modules()[0].declarations() else {
         panic!("identity should retain one generic HIR wrapper");
@@ -150,7 +154,8 @@ fn specialized_callable_signature_instantiates_one_parametric_body() {
         "func identity<T>(value: T) -> T { return value }\n\
          func main() -> Int32 { return identity<Int32>(0) }\n",
     );
-    let checked = check_module(&module).expect("the explicit generic call should check");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("the explicit generic call should check");
     let identity = unique_declaration_named(&checked, "identity");
     let [HIRDeclaration::Generic(generic), HIRDeclaration::Function(main)] =
         checked.modules()[0].declarations()
@@ -237,7 +242,8 @@ fn a_cold_signature_query_inside_one_statement_restores_later_statement_inferenc
              return identity<Int32>(1)\n\
          }\n",
     );
-    let checked = check_module(&module).expect("both statement islands should close");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("both statement islands should close");
     let identity = unique_declaration_named(&checked, "identity");
     let main = unique_declaration_named(&checked, "main");
     let [HIRDeclaration::Generic(generic), HIRDeclaration::Function(main_hir)] =
@@ -311,7 +317,8 @@ fn redeclaration_validation_depends_on_same_scope_signatures_in_indexing_order()
          }\n",
     );
 
-    let checked = check_module(&module).expect("distinct overloads should not be redeclarations");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("distinct overloads should not be redeclarations");
     let before = unique_declaration_named(&checked, "before");
     let choose = overloaded_declarations_named(&checked, "choose");
     let after = unique_declaration_named(&checked, "after");
@@ -385,20 +392,6 @@ fn overloaded_declarations_named(program: &CheckedProgram, name: &str) -> Vec<De
         .collect()
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("semantic-query-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole test source should form a valid span");
-    let lexed_code_block =
-        lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed_code_block);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed_code_block.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed_code_block, module_chunk)
-        .expect("test source should parse as a module")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }

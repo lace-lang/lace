@@ -6,15 +6,16 @@
 //! compile-time arguments, append one canonical substitution frame, and return
 //! the generic declaration's wrapped content under that environment.
 
-use lace_literate::TokenRange;
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 use lace_sema::{
     check_module, CheckedProgram, CompileTimeIntrinsic, CompileTimeNormalForm,
     CompileTimeNormalizationError, CompileTimeTerm, CompileTimeTermStore, DeclRef,
     GenericSpecializationError, HIRDeclaration, HIRGenericDeclaration, NeutralCompileTimeTerm,
     SpecializationArgument,
 };
-use lace_source::{BytePosition, SourceManager};
-use lace_syntax::ModuleSyntax;
 
 #[test]
 fn mixed_type_and_value_arguments_specialize_one_dependent_telescope() {
@@ -654,23 +655,10 @@ fn assert_environment_count(program: &CheckedProgram, expected: usize) {
 
 fn check(text: &str) -> CheckedProgram {
     let module = parse_module(text);
-    check_module(&module).expect("the specialization fixture should check parametrically")
+    check_module(module.kernel_input(), module.module())
+        .expect("the specialization fixture should check parametrically")
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("generic-specialization-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole test source should form a valid span");
-    let lexed_code_block =
-        lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed_code_block);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed_code_block.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed_code_block, module_chunk)
-        .expect("test source should parse as a module")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }

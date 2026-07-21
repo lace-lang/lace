@@ -14,15 +14,16 @@
 //! order.
 //!
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 use lace_diagnostics::{Diagnostic, Label, Severity};
-use lace_literate::TokenRange;
 use lace_sema::{
     check_module, CheckedProgram, CompileTimeNormalForm, ConformanceEvidence, HIRCallExpression,
     HIRDeclaration, HIRExpression, HIRFunction, HIRGenericDeclaration, HIRStatement, SemanticError,
     TypeConvertibilityWitness,
 };
-use lace_source::{BytePosition, SourceManager, Span};
-use lace_syntax::ModuleSyntax;
 
 // ## Label Viability Selects Named Overloads
 //
@@ -533,13 +534,17 @@ fn a_unique_operator_contextualizes_a_deferred_labeled_operand() {
 /// Checks one source fixture through the public kernel-only semantic boundary.
 ///
 fn check(text: &str) -> CheckedProgram {
-    check_module(&parse_module(text)).expect("the overloaded label fixture should check")
+    let module = parse_module(text);
+    check_module(module.kernel_input(), module.module())
+        .expect("the overloaded label fixture should check")
 }
 
 /// Returns the semantic failure produced by one invalid source fixture.
 ///
 fn check_error(text: &str) -> SemanticError {
-    check_module(&parse_module(text)).expect_err("the invalid overloaded call should be diagnosed")
+    let module = parse_module(text);
+    check_module(module.kernel_input(), module.module())
+        .expect_err("the invalid overloaded call should be diagnosed")
 }
 
 /// Returns the only diagnostic from a fixture designed around one call defect.
@@ -803,18 +808,6 @@ fn assert_concrete_int32_type_argument(
 
 /// Parses one focused source string through the public syntax boundary.
 ///
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("overloaded-call-label-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span: Span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole test source should form one valid span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("source should parse")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }

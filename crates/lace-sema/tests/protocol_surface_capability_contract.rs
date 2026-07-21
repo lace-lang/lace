@@ -7,15 +7,17 @@
 //! fail at their precise boundary rather than reviving a declaration-wide
 //! capability diagnostic.
 
-use lace_literate::TokenRange;
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 use lace_sema::check_module;
-use lace_source::{BytePosition, SourceManager};
-use lace_syntax::ModuleSyntax;
 
 #[test]
 fn an_interface_is_checked_without_requiring_a_conformance() {
     let interface = parse_module("interface Printable { func print(this) }\n");
-    let checked = check_module(&interface).expect("the protocol signature should be checked");
+    let checked = check_module(interface.kernel_input(), interface.module())
+        .expect("the protocol signature should be checked");
 
     assert_eq!(checked.protocols().constructor_count(), 1);
     assert_eq!(checked.protocols().proposition_count(), 0);
@@ -30,7 +32,7 @@ fn a_conformance_implementation_checks_its_header_requirement_and_body() {
              func print(this) -> Int32 { return 0 }\n\
          }\n",
     );
-    let checked = check_module(&implementation)
+    let checked = check_module(implementation.kernel_input(), implementation.module())
         .expect("the exact direct member should complete the conformance template");
 
     assert_eq!(checked.protocols().constructor_count(), 1);
@@ -45,7 +47,7 @@ fn a_plain_implementation_is_a_supported_semantic_root() {
              func identity(this) -> Int32 { return this }\n\
          }\n",
     );
-    let checked = check_module(&implementation)
+    let checked = check_module(implementation.kernel_input(), implementation.module())
         .expect("a plain implementation should check without conformance evidence");
 
     assert_eq!(checked.protocols().constructor_count(), 0);
@@ -62,7 +64,7 @@ fn plain_implementation_member_namespaces_reject_duplicate_interfaces() {
          }\n",
     );
 
-    let error = check_module(&module)
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("every implementation member namespace should be validated");
     let [diagnostic] = error.diagnostics() else {
         panic!("the duplicate nested interfaces should produce one declaration diagnostic")
@@ -80,7 +82,7 @@ fn invalid_member_groups_are_quarantined_before_nested_interface_checking() {
          }\n",
     );
 
-    let error = check_module(&module)
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("the mixed member group should fail before its declarations are checked");
     let [diagnostic] = error.diagnostics() else {
         panic!("the declaration collision should suppress the nested annotation cascade")
@@ -94,7 +96,7 @@ fn an_implementation_owned_alias_reports_its_capability_boundary() {
     let text = "implement Int32 { alias Broken = Missing }\n";
     let implementation = parse_module(text);
 
-    let error = check_module(&implementation)
+    let error = check_module(implementation.kernel_input(), implementation.module())
         .expect_err("implementation-owned aliases are not checked yet");
     let [diagnostic] = error.diagnostics() else {
         panic!("the unsupported alias should produce one focused diagnostic");
@@ -120,7 +122,7 @@ fn a_checked_interface_cannot_enter_a_function_only_signature_query() {
          func main() -> Int32 { return Printable() }\n",
     );
 
-    let error = check_module(&module)
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("an interface constructor is not an ordinary callable generic");
     let [diagnostic] = error.diagnostics() else {
         panic!("the checked interface should leave only the invalid call diagnostic");
@@ -139,7 +141,8 @@ fn a_requirement_cannot_shadow_the_synthesized_interface_subject() {
          }\n",
     );
 
-    let error = check_module(&module).expect_err("`This` is reserved throughout an interface");
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("`This` is reserved throughout an interface");
     let [diagnostic] = error.diagnostics() else {
         panic!("reserved `This` should produce one focused diagnostic");
     };
@@ -158,7 +161,8 @@ fn result_position_some_reports_a_semantic_capability_boundary() {
          }\n",
     );
 
-    let error = check_module(&module).expect_err("opaque result types are not checked yet");
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("opaque result types are not checked yet");
     assert!(error
         .diagnostics()
         .iter()
@@ -174,7 +178,7 @@ fn elided_this_is_not_silently_accepted_when_a_generic_where_clause_is_valid() {
          { return 0 }\n",
     );
 
-    let error = check_module(&module)
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("an elided this parameter still requires a contextual declaration");
     assert!(error.diagnostics().iter().any(|diagnostic| {
         diagnostic.message()
@@ -185,18 +189,6 @@ fn elided_this_is_not_silently_accepted_when_a_generic_where_clause_is_valid() {
     }));
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("protocol-capability.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the source should form one span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("source should parse")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }

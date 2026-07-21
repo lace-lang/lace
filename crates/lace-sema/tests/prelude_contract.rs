@@ -5,7 +5,12 @@
 //! modules. Compiler-known behavior is bound to validated declaration
 //! identities published atomically with that checked prelude.
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::parse_standard_kernel;
 use lace_literate::TokenRange;
+use lace_sema::KernelSyntaxInput;
 use lace_sema::{
     check_modules_with_prelude_and_scraps, CheckedProgram, DeclContentKind, DeclOrigin, DeclRef,
     HIRCallExpression, HIRDeclaration, HIRExpression, HIRFunction, HIRStatement, KernelIntrinsic,
@@ -529,6 +534,7 @@ fn checked_prelude_roles_are_owned_by_their_checked_program() {
 
 struct Fixture {
     sources: SourceManager,
+    kernel: lace_frontend_test_support::ParsedPlainModule,
     prelude_source: SourceID,
     user_source: SourceID,
     prelude: ModuleSyntax,
@@ -538,6 +544,7 @@ struct Fixture {
 impl Fixture {
     fn new(prelude_text: &str, user_text: &str) -> Self {
         let mut sources = SourceManager::new();
+        let kernel = parse_standard_kernel(&mut sources);
         let prelude_source = sources.add_source(PRELUDE_NAME, prelude_text);
         let user_source = sources.add_source("user.lace", user_text);
         let prelude = parse_module(&sources, prelude_source);
@@ -545,6 +552,7 @@ impl Fixture {
 
         Self {
             sources,
+            kernel,
             prelude_source,
             user_source,
             prelude,
@@ -554,6 +562,7 @@ impl Fixture {
 
     fn check(&self) -> Result<CheckedProgram, SemanticError> {
         check_modules_with_prelude_and_scraps(
+            KernelSyntaxInput::new(self.kernel.module()),
             PreludeSyntaxInput::new(&self.prelude),
             &[ModuleSyntaxInput::new(0, &self.user)],
             &[],

@@ -12,7 +12,12 @@
 //! declaration-backed type expressions remain the separate capability tracked
 //! by later implementation.
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::{parse_standard_kernel, StandardKernelModule};
 use lace_literate::TokenRange;
+use lace_sema::KernelSyntaxInput;
 use lace_sema::{
     check_module, check_modules_with_prelude_and_scraps, dump_hir_program, CheckedProgram,
     HIRBindingPattern, HIRBindingStatement, HIRCallExpression, HIRDeclaration, HIRExpression,
@@ -178,7 +183,8 @@ fn named_and_wildcard_ascriptions_reject_non_data_destinations() {
                       let _: Type = T\n\
                       return 0\n\
                   }\n";
-    let error = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("a binding annotation cannot choose the non-data Type classifier");
     let [named, wildcard] = error.diagnostics() else {
         panic!("each non-data destination should produce one focused diagnostic");
@@ -206,7 +212,8 @@ fn a_valid_ascription_publishes_typed_recovery_without_name_or_type_cascades() {
                       let _ = recovered\n\
                       return recovered\n\
                   }\n";
-    let error = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("the missing initializer should remain the only source error");
     let [diagnostic] = error.diagnostics() else {
         panic!("typed recovery should prevent cascades from later uses of `recovered`");
@@ -232,7 +239,8 @@ fn a_valid_ascription_survives_an_underconstrained_initializer_without_cascades(
                       let _: Int32 = recovered\n\
                       return recovered\n\
                   }\n";
-    let error = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("the call provides no evidence for its generic type argument");
     let [diagnostic] = error.diagnostics() else {
         panic!("typed initializer-error recovery should prevent later name or type cascades");
@@ -260,7 +268,8 @@ fn an_active_local_shadows_a_same_named_type_during_annotation_lookup() {
                       let value: Int32 = 2\n\
                       return value\n\
                   }\n";
-    let error = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("the active local must prevent fallback to the builtin Int32 declaration");
     let [diagnostic] = error.diagnostics() else {
         panic!("the local category error should own recovery for the later binding");
@@ -492,7 +501,9 @@ fn unique_generic_named<'program>(
 }
 
 fn check(source: &str) -> CheckedProgram {
-    check_module(&parse_module(source)).expect("the binding contract source should check")
+    let module = parse_module(source);
+    check_module(module.kernel_input(), module.module())
+        .expect("the binding contract source should check")
 }
 
 fn assert_source_extent(span: Span, expected_start: usize, expected_len: usize) {
@@ -500,10 +511,8 @@ fn assert_source_extent(span: Span, expected_start: usize, expected_len: usize) 
     assert_eq!(span.len(), expected_len);
 }
 
-fn parse_module(source: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("ascribed-binding-contract.lace", source);
-    parse_source(&sources, source_id)
+fn parse_module(source: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), source)
 }
 
 fn parse_source(sources: &SourceManager, source_id: SourceID) -> ModuleSyntax {
@@ -523,6 +532,7 @@ fn parse_source(sources: &SourceManager, source_id: SourceID) -> ModuleSyntax {
 
 struct PreludeFixture {
     _sources: SourceManager,
+    kernel: lace_frontend_test_support::ParsedPlainModule,
     prelude: ModuleSyntax,
     user: ModuleSyntax,
 }
@@ -530,6 +540,7 @@ struct PreludeFixture {
 impl PreludeFixture {
     fn new(user_source: &str) -> Self {
         let mut sources = SourceManager::new();
+        let kernel = parse_standard_kernel(&mut sources);
         let prelude_source =
             sources.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE);
         let user_source =
@@ -539,6 +550,7 @@ impl PreludeFixture {
 
         Self {
             _sources: sources,
+            kernel,
             prelude,
             user,
         }
@@ -546,6 +558,7 @@ impl PreludeFixture {
 
     fn check(&self) -> Result<CheckedProgram, SemanticError> {
         check_modules_with_prelude_and_scraps(
+            KernelSyntaxInput::new(self.kernel.module()),
             PreludeSyntaxInput::new(&self.prelude),
             &[ModuleSyntaxInput::new(0, &self.user)],
             &[],

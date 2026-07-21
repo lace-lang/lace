@@ -8,6 +8,12 @@
 #[path = "support/operator_metadata.rs"]
 mod support;
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::parse_standard_kernel;
+use lace_sema::KernelSyntaxInput;
+
 use lace_sema::{
     check_module, NameLookup, OperatorCallableRole, OperatorMetadataLookupError,
     PrecedenceAssociativity, PrecedenceComparison, SemanticFact, SemanticQuery,
@@ -316,8 +322,9 @@ fn metadata_handles_are_rejected_by_a_different_program_owner() {
 
 fn check(text: &str) -> lace_sema::CheckedProgram {
     let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let module = support::parse_module(&mut sources, "operator-metadata-contract.lace", text);
-    check_module(&module).unwrap_or_else(|error| {
+    check_module(KernelSyntaxInput::new(kernel.module()), &module).unwrap_or_else(|error| {
         panic!(
             "operator metadata fixture should check: {:?}",
             error

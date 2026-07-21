@@ -13,9 +13,10 @@ use lace_ir::{
     GenericLIRCallableReference, GenericLIRFunction, GenericLIRInstruction,
     GenericLIRInstructionKind, GenericLIRProgram, GenericLIRTerminatorKind, GenericLIRValueID,
 };
-use lace_literate::TokenRange;
-use lace_source::{BytePosition, SourceManager};
-use lace_syntax::ModuleSyntax;
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 
 #[test]
 fn inferred_and_ascribed_locals_reuse_initializer_values_in_calls_and_returns() {
@@ -257,25 +258,13 @@ fn assert_return(block: &lace_ir::GenericLIRBlock, expected: GenericLIRValueID) 
 }
 
 fn lower(text: &str) -> GenericLIRProgram {
-    let checked = lace_sema::check_module(&parse_module(text))
+    let module = parse_module(text);
+    let checked = lace_sema::check_module(module.kernel_input(), module.module())
         .expect("the local-lowering contract should pass semantic analysis");
     lace_ir::lower_checked_program(&checked)
         .expect("the struct-free local fixture should lower to generic LIR")
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("local-lowering-boundary-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole test source should form one valid span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk)
-        .expect("the immutable-local lowering contract should parse")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse("local-lowering-boundary-contract.lace", text)
 }

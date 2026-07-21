@@ -11,12 +11,16 @@
 //! specify lexical flow through definitions, not the independent
 //! document-provenance rules that govern module-declaration visibility.
 
-use lace_literate::{DocumentCodeBlock, TokenRange};
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::{StandardKernelEnvironment, StandardKernelModule};
+use lace_literate::DocumentCodeBlock;
 use lace_sema::{
     check_module, check_module_with_scraps, check_modules_with_scraps, CheckedProgram,
     HIRDeclaration, HIRExpression, HIRFunction, HIRStatement, ModuleSyntaxInput, SemanticError,
 };
-use lace_source::{BytePosition, SourceManager, Span};
+use lace_source::{BytePosition, Span};
 use lace_syntax::{
     DeclarationSyntax, ModuleSyntax, ParsedStatementScrapReference, StatementSyntax,
 };
@@ -28,7 +32,8 @@ fn a_body_local_may_shadow_its_parameter_without_changing_its_initializer() {
                       return value\n\
                   }\n";
 
-    check_module(&parse_module(source))
+    let module = parse_module(source);
+    check_module(module.kernel_input(), module.module())
         .expect("a function body is a nested scope relative to its parameters");
 }
 
@@ -49,7 +54,8 @@ fn nested_conditional_arms_see_outer_prefixes_and_may_shadow_them() {
                       }\n\
                   }\n";
 
-    check_module(&parse_module(source)).expect(
+    let module = parse_module(source);
+    check_module(module.kernel_input(), module.module()).expect(
         "each nested arm should inherit the active outer prefix and add its own shadowing scope",
     );
 }
@@ -64,7 +70,8 @@ fn duplicates_remain_confined_to_one_nested_arm_scope() {
                           }\n\
                       }\n\
                   }\n";
-    let error = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("one arm scope cannot introduce the same local twice");
 
     assert_one_duplicate_diagnostic(
@@ -85,7 +92,8 @@ fn use_before_binding_lookahead_stays_inside_the_current_arm() {
                           }\n\
                       }\n\
                   }\n";
-    let error = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("a later binding in the same nested arm is not yet active");
 
     assert_one_use_before_binding_diagnostic(
@@ -108,7 +116,8 @@ fn arm_bindings_escape_to_neither_siblings_nor_the_continuation() {
                       let _ = true_only\n\
                       let _ = false_only\n\
                   }\n";
-    let error = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("branch-local names must not leak across the alternative join");
     let messages = error
         .diagnostics()
@@ -140,7 +149,8 @@ fn a_direct_duplicate_points_from_the_later_name_to_the_first_binding() {
                       let value = 1\n\
                       return value\n\
                   }\n";
-    let error = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("one sequential statement scope cannot bind `value` twice");
 
     assert_one_duplicate_diagnostic(
@@ -163,7 +173,8 @@ fn an_unresolved_earlier_use_points_to_its_later_binding() {
                       let answer = 42\n\
                       return answer\n\
                   }\n";
-    let error = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("the first statement uses `answer` before it enters scope");
     assert_one_use_before_binding_diagnostic(
         &error,
@@ -179,7 +190,8 @@ fn a_binding_is_future_during_its_own_initializer() {
                       let recursive = recursive\n\
                       return 0\n\
                   }\n";
-    let error = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("a binding cannot resolve its own initializer retroactively");
     let introduction_start = source.find("recursive =").unwrap();
     let use_start = source.rfind("recursive").unwrap();
@@ -193,7 +205,8 @@ fn direct_and_explicit_generic_callees_observe_future_bindings() {
         "func invalid() -> Int { let _ = callable()\nlet callable = 1\nreturn 0 }\n",
         "func invalid() -> Int { let _ = callable<Int>()\nlet callable = 1\nreturn 0 }\n",
     ] {
-        let error = check_module(&parse_module(source))
+        let module = parse_module(source);
+        let error = check_module(module.kernel_input(), module.module())
             .expect_err("a future local callee should not fall through to unknown-function lookup");
         assert_one_use_before_binding_diagnostic(
             &error,
@@ -212,7 +225,8 @@ fn a_compile_time_generic_argument_observes_a_future_binding() {
                       let later = 1\n\
                       return 0\n\
                   }\n";
-    let error = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("compile-time argument lookup should diagnose its future local");
     assert_one_use_before_binding_diagnostic(
         &error,
@@ -230,7 +244,8 @@ fn a_future_local_does_not_change_a_use_that_already_resolves_to_a_parameter() {
                       return 0\n\
                   }\n";
 
-    check_module(&parse_module(source)).expect(
+    let module = parse_module(source);
+    check_module(module.kernel_input(), module.module()).expect(
         "use-before-binding lookahead must run only after ordinary lexical lookup has failed",
     );
 }
@@ -244,7 +259,8 @@ fn a_future_local_does_not_change_a_call_that_already_resolves_to_a_declaration(
                       return 0\n\
                   }\n";
 
-    check_module(&parse_module(source)).expect(
+    let module = parse_module(source);
+    check_module(module.kernel_input(), module.module()).expect(
         "future-local lookahead must not replace an ordinary declaration resolved at the use",
     );
 }
@@ -257,7 +273,8 @@ fn a_local_never_escapes_into_an_unrelated_function() {
                   func unrelated() -> Unit {\n\
                       let _ = private_to_owner\n\
                   }\n";
-    let error = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("an unrelated function cannot observe another function's local environment");
     let [diagnostic] = error.diagnostics() else {
         panic!("the unrelated use should produce one ordinary unknown-name diagnostic");
@@ -284,7 +301,8 @@ fn an_inference_failure_publishes_a_poisoned_local_for_following_recovery() {
                       let _ = recovered\n\
                       return 0\n\
                   }\n";
-    let error = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("the empty array has no element-type context");
     let [diagnostic] = error.diagnostics() else {
         panic!("the failed initializer should not turn the following use into an unknown name");
@@ -308,7 +326,8 @@ fn a_solved_non_data_failure_publishes_recovery_for_following_uses() {
                       let _ = recovered_type\n\
                       return 0\n\
                   }\n";
-    let error = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("a type value cannot initialize a named data place");
     let [diagnostic] = error.diagnostics() else {
         panic!("the non-data failure should not cascade into an unknown local");
@@ -333,7 +352,8 @@ fn an_unreachable_binding_still_enters_lexical_recovery() {
                       let after_return = 1\n\
                       let _ = after_return\n\
                   }\n";
-    let error = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("the unreachable suffix should still receive its one flow diagnostic");
     let [diagnostic] = error.diagnostics() else {
         panic!("a resolved recovery use should not add an unknown-name cascade");
@@ -461,7 +481,8 @@ fn colliding_document_local_scrap_coordinates_remain_source_specific() {
                          <<body>>=\n\
                              let selected = 2\n\
                              return selected\n";
-    let mut sources = SourceManager::new();
+    let mut environment = StandardKernelEnvironment::new();
+    let sources = environment.sources_mut();
     let first_source_id = sources.add_source("first-scrap.lace", first_source);
     let second_source_id = sources.add_source("second-scrap.lace", second_source);
     let parse = |source_id| {
@@ -501,8 +522,13 @@ fn colliding_document_local_scrap_coordinates_remain_source_specific() {
         ModuleSyntaxInput::new(0, &first_module),
         ModuleSyntaxInput::new(0, &second_module),
     ];
-    let checked = check_modules_with_scraps(&modules, &[], &[first_scrap, second_scrap])
-        .expect("source identity should disambiguate colliding local coordinates");
+    let checked = check_modules_with_scraps(
+        environment.kernel_input(),
+        &modules,
+        &[],
+        &[first_scrap, second_scrap],
+    )
+    .expect("source identity should disambiguate colliding local coordinates");
 
     assert_scrap_initializer(function_named(&checked, "first"), "1", first_source_id);
     assert_scrap_initializer(function_named(&checked, "second"), "2", second_source_id);
@@ -611,32 +637,28 @@ fn assert_source_extent(span: Span, expected_start: usize, expected_length: usiz
 
 fn check_with_scraps(source: &str) -> Result<lace_sema::CheckedProgram, SemanticError> {
     let parsed = parse_source_with_scraps(source);
-    check_module_with_scraps(0, &parsed.module, &[], &parsed.statement_scraps)
+    check_module_with_scraps(
+        parsed.environment.kernel_input(),
+        0,
+        &parsed.module,
+        &[],
+        &parsed.statement_scraps,
+    )
 }
 
-fn parse_module(source: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("local-scope-contract.lace", source);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the complete source should form one span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("source should parse")
+fn parse_module(source: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), source)
 }
 
 struct ParsedSourceWithScraps {
+    environment: StandardKernelEnvironment,
     module: ModuleSyntax,
     statement_scraps: Vec<ParsedStatementScrapReference>,
 }
 
 fn parse_source_with_scraps(source: &str) -> ParsedSourceWithScraps {
-    let mut sources = SourceManager::new();
+    let mut environment = StandardKernelEnvironment::new();
+    let sources = environment.sources_mut();
     let source_id = sources.add_source("local-scope-scrap-contract.lace", source);
     let source = sources.source(source_id).expect("test source should exist");
     let whole_file_span = source
@@ -675,6 +697,7 @@ fn parse_source_with_scraps(source: &str) -> ParsedSourceWithScraps {
     }
 
     ParsedSourceWithScraps {
+        environment,
         module,
         statement_scraps,
     }

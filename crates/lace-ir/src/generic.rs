@@ -1400,7 +1400,17 @@ pub enum GenericLIRBindingOrigin {
         role: GenericLIRSynthesizedBindingRole,
         diagnostic_anchor: Option<Span>,
     },
+    /// A declaration bound from exact trusted kernel syntax.
+    ///
+    /// Primitive declarations do not enter the executable closure today. Issue
+    /// later implementation extends this provenance when source-backed callables make it
+    /// observable in generic LIR.
     Kernel,
+    /// A kernel callable that remains synthesized until its source migration.
+    ///
+    /// later implementation removes this deliberately conspicuous bridge after written
+    /// callable signatures become authoritative.
+    TransitionalKernelIntrinsic,
 }
 
 /// One logical declaration, distinct from each of its content layers.

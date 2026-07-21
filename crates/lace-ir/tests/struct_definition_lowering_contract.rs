@@ -6,6 +6,7 @@
 //! survive translation before construction or projection instructions exist.
 //!
 
+use lace_frontend_test_support::ParsedPlainModule;
 use lace_ir::{
     dump_lir_program, GenericLIRBindingOrigin, GenericLIRBuiltinType,
     GenericLIRCompileTimeTermKind, GenericLIRConcreteValue, GenericLIRDeclarationKind,
@@ -14,10 +15,15 @@ use lace_ir::{
 use lace_literate::{DocumentCodeBlock, TokenRange};
 use lace_sema::{
     check_module, check_module_with_scraps, check_modules_with_prelude_and_scraps, CheckedProgram,
-    ModuleSyntaxInput, PreludeSyntaxInput, EMBEDDED_PRELUDE_SOURCE,
+    KernelSyntaxInput, ModuleSyntaxInput, PreludeSyntaxInput, EMBEDDED_PRELUDE_SOURCE,
 };
 use lace_source::{BytePosition, SourceID, SourceManager};
 use lace_syntax::{DeclarationSyntax, ModuleSyntax, ParsedDeclarationScrapReference};
+
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::{parse_standard_kernel, StandardKernelModule};
 
 #[test]
 fn ready_definitions_preserve_forward_nominal_fields_and_logical_order() {
@@ -238,8 +244,14 @@ fn a_declaration_scrap_keeps_reference_module_membership_not_definition_span_own
                   <<product declarations>>=\n\
                   struct FromScrap { let value: Int32 }\n";
     let parsed = parse_source_with_declaration_scrap(source);
-    let checked = check_module_with_scraps(0, &parsed.module, &parsed.declaration_scraps, &[])
-        .expect("the declaration scrap should contribute one valid struct");
+    let checked = check_module_with_scraps(
+        KernelSyntaxInput::new(parsed.kernel.module()),
+        0,
+        &parsed.module,
+        &parsed.declaration_scraps,
+        &[],
+    )
+    .expect("the declaration scrap should contribute one valid struct");
     let [semantic_structure] = checked.modules()[0].nominal_structs() else {
         panic!("the referencing module should own the scrap-contributed struct");
     };
@@ -345,23 +357,24 @@ fn lower(text: &str) -> GenericLIRProgram {
 
 fn checked_program(text: &str) -> CheckedProgram {
     let module = parse_module(text);
-    check_module(&module).expect("the struct fixture should pass semantic analysis")
+    check_module(module.kernel_input(), module.module())
+        .expect("the struct fixture should pass semantic analysis")
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("struct-definition-lowering-contract.lace", text);
-    parse_source(&sources, source_id)
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse("struct-definition-lowering-contract.lace", text)
 }
 
 fn lower_with_prelude(prelude_text: &str, user_text: &str) -> GenericLIRProgram {
     let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let complete_prelude = format!("{EMBEDDED_PRELUDE_SOURCE}\n{prelude_text}");
     let prelude_id = sources.add_source("<struct-definition-prelude>", complete_prelude);
     let user_id = sources.add_source("struct-definition-user.lace", user_text);
     let prelude = parse_source(&sources, prelude_id);
     let user = parse_source(&sources, user_id);
     let checked = check_modules_with_prelude_and_scraps(
+        KernelSyntaxInput::new(kernel.module()),
         PreludeSyntaxInput::new(&prelude),
         &[ModuleSyntaxInput::new(0, &user)],
         &[],
@@ -388,12 +401,14 @@ fn parse_source(sources: &SourceManager, source_id: SourceID) -> ModuleSyntax {
 }
 
 struct ParsedSourceWithDeclarationScrap {
+    kernel: ParsedPlainModule,
     module: ModuleSyntax,
     declaration_scraps: Vec<ParsedDeclarationScrapReference>,
 }
 
 fn parse_source_with_declaration_scrap(text: &str) -> ParsedSourceWithDeclarationScrap {
     let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let source_id = sources.add_source("struct-definition-scrap-contract.lace.md", text);
     let source = sources.source(source_id).expect("test source should exist");
     let whole_file_span = source
@@ -417,6 +432,7 @@ fn parse_source_with_declaration_scrap(text: &str) -> ParsedSourceWithDeclaratio
             .expect("the resolved declaration definition should parse");
 
     ParsedSourceWithDeclarationScrap {
+        kernel,
         module,
         declaration_scraps: vec![declaration_scrap],
     }

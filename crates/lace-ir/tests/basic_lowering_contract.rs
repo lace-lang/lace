@@ -4,18 +4,24 @@
 //! program-owned generic representation. Private constructors and phase-
 //! invariant panics remain implementation details rather than integration API.
 
+use lace_frontend_test_support::ParsedPlainModule;
 use lace_ir::{
     dump_lir_program, GenericLIRBuiltinType, GenericLIRCompileTimeTermKind,
     GenericLIRConcreteValue, GenericLIRDeclarationKind, GenericLIRFunction,
     GenericLIRInstructionKind, GenericLIRProgram, GenericLIRTerminatorKind, GenericLIRType,
 };
-use lace_literate::{DocumentCodeBlock, TokenRange};
-use lace_sema::{check_module, check_module_with_scraps, CheckedProgram};
+use lace_literate::DocumentCodeBlock;
+use lace_sema::{check_module, check_module_with_scraps, CheckedProgram, KernelSyntaxInput};
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::{
     DeclarationSyntax, ModuleSyntax, ParsedDeclarationScrapReference,
     ParsedStatementScrapReference, StatementSyntax,
 };
+
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::{parse_standard_kernel, StandardKernelModule};
 
 #[test]
 fn lowers_a_constant_return_and_dumps_the_public_tree() {
@@ -221,12 +227,14 @@ fn lower(text: &str) -> GenericLIRProgram {
 
 fn checked_program(text: &str) -> CheckedProgram {
     let module = parse_module(text);
-    check_module(&module).expect("source should pass semantic analysis")
+    check_module(module.kernel_input(), module.module())
+        .expect("source should pass semantic analysis")
 }
 
 fn checked_program_with_scraps(text: &str) -> CheckedProgram {
     let parsed = parse_source_with_scraps(text);
     check_module_with_scraps(
+        KernelSyntaxInput::new(parsed.kernel.module()),
         0,
         &parsed.module,
         &parsed.declaration_scraps,
@@ -235,23 +243,12 @@ fn checked_program_with_scraps(text: &str) -> CheckedProgram {
     .expect("source should pass semantic analysis")
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("basic-lowering-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole test source should form a valid span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("test source should parse")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse("basic-lowering-contract.lace", text)
 }
 
 struct ParsedSourceWithScraps {
+    kernel: ParsedPlainModule,
     module: ModuleSyntax,
     declaration_scraps: Vec<ParsedDeclarationScrapReference>,
     statement_scraps: Vec<ParsedStatementScrapReference>,
@@ -259,6 +256,7 @@ struct ParsedSourceWithScraps {
 
 fn parse_source_with_scraps(text: &str) -> ParsedSourceWithScraps {
     let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let source_id = sources.add_source("basic-lowering-contract.lace", text);
     let source = sources.source(source_id).expect("test source should exist");
     let whole_file_span = source
@@ -316,6 +314,7 @@ fn parse_source_with_scraps(text: &str) -> ParsedSourceWithScraps {
     }
 
     ParsedSourceWithScraps {
+        kernel,
         module,
         declaration_scraps,
         statement_scraps,

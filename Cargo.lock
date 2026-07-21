@@ -526,6 +526,7 @@ name = "lace-codegen-llvm"
 version = "0.1.0"
 dependencies = [
  "inkwell",
+ "lace-frontend-test-support",
  "lace-ir",
  "lace-lex",
  "lace-literate",
@@ -575,6 +576,7 @@ name = "lace-ir"
 version = "0.1.0"
 dependencies = [
  "lace-diagnostics",
+ "lace-frontend-test-support",
  "lace-lex",
  "lace-literate",
  "lace-sema",

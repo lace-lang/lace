@@ -894,7 +894,10 @@ impl<'program> GenericLIRTreeDumper<'program> {
             },
             GenericLIRBindingOrigin::Source { .. }
             | GenericLIRBindingOrigin::Prelude { .. }
-            | GenericLIRBindingOrigin::Kernel => format!("binding#{}", id.index()),
+            | GenericLIRBindingOrigin::Kernel
+            | GenericLIRBindingOrigin::TransitionalKernelIntrinsic => {
+                format!("binding#{}", id.index())
+            }
         }
     }
 

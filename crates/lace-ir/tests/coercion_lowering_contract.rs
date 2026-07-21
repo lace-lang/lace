@@ -9,11 +9,16 @@ use lace_ir::GenericLIRTerminatorKind;
 use lace_literate::TokenRange;
 use lace_sema::{
     check_modules_with_prelude_and_scraps, HIRDeclaration, HIRExpression, HIRStatement,
-    ModuleSyntaxInput, PreludeSyntaxInput, TypeConvertibilityWitness, EMBEDDED_PRELUDE_SOURCE,
-    EMBEDDED_PRELUDE_SOURCE_NAME,
+    KernelSyntaxInput, ModuleSyntaxInput, PreludeSyntaxInput, TypeConvertibilityWitness,
+    EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 use lace_source::{BytePosition, SourceID, SourceManager};
 use lace_syntax::ModuleSyntax;
+
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::{parse_standard_kernel, StandardKernelModule};
 
 #[test]
 fn identity_coercion_lowering_preserves_the_parameter_value() {
@@ -22,7 +27,7 @@ fn identity_coercion_lowering_preserves_the_parameter_value() {
         .rfind("value")
         .expect("the fixture should contain its returned parameter reference");
     let module = parse_module(text);
-    let checked = lace_sema::check_module(&module)
+    let checked = lace_sema::check_module(module.kernel_input(), module.module())
         .expect("a parameter returned under its declared type should check");
     let [checked_module] = checked.modules() else {
         panic!("the source should produce exactly one checked module");
@@ -221,12 +226,14 @@ fn function_name<'program>(
 
 fn check_with_embedded_prelude(text: &str) -> lace_sema::CheckedProgram {
     let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let prelude_source = sources.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE);
     let user_source = sources.add_source("coercion-lowering-contract.lace", text);
     let prelude = parse_source(&sources, prelude_source);
     let user = parse_source(&sources, user_source);
 
     check_modules_with_prelude_and_scraps(
+        KernelSyntaxInput::new(kernel.module()),
         PreludeSyntaxInput::new(&prelude),
         &[ModuleSyntaxInput::new(0, &user)],
         &[],
@@ -235,10 +242,8 @@ fn check_with_embedded_prelude(text: &str) -> lace_sema::CheckedProgram {
     .expect("the embedded prelude and conversion fixture should check")
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("coercion-lowering-contract.lace", text);
-    parse_source(&sources, source_id)
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse("coercion-lowering-contract.lace", text)
 }
 
 fn parse_source(sources: &SourceManager, source_id: SourceID) -> ModuleSyntax {

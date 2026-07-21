@@ -5,13 +5,14 @@
 //! may denote several declarations) and the stable declaration references that
 //! checked HIR uses to identify one declaration.
 
-use lace_literate::TokenRange;
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 use lace_sema::{
     check_module, CompileTimeTermStore, DeclOrigin, HIRDeclaration, HIRFunction, NameLookup,
     SpecializationArgument,
 };
-use lace_source::{BytePosition, SourceManager};
-use lace_syntax::ModuleSyntax;
 
 #[test]
 fn overloaded_lookup_preserves_distinct_declaration_identities() {
@@ -26,7 +27,8 @@ fn overloaded_lookup_preserves_distinct_declaration_identities() {
          }\n",
     );
 
-    let checked = check_module(&module).expect("both overloads should pass semantic analysis");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("both overloads should pass semantic analysis");
     let declarations = checked.declarations();
     let NameLookup::Overloaded(overloads) = declarations.lookup(checked.module_scope(), "choose")
     else {
@@ -74,7 +76,8 @@ fn unique_lookup_returns_a_structured_candidate() {
          }\n",
     );
 
-    let checked = check_module(&module).expect("the function should pass semantic analysis");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("the function should pass semantic analysis");
     let NameLookup::Unique(candidate) = checked
         .declarations()
         .lookup(checked.module_scope(), "identity")
@@ -111,7 +114,8 @@ fn hir_functions_refer_to_the_same_declarations_as_lookup() {
          }\n",
     );
 
-    let checked = check_module(&module).expect("the functions should pass semantic analysis");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("the functions should pass semantic analysis");
     let declarations = checked.declarations();
     let functions = checked.modules()[0]
         .declarations()
@@ -152,8 +156,10 @@ fn hir_functions_refer_to_the_same_declarations_as_lookup() {
 fn declaration_ids_cannot_resolve_in_a_different_program_owner() {
     let first_module = parse_module("func first() -> Int32 { return 0 }\n");
     let second_module = parse_module("func second() -> Int32 { return 0 }\n");
-    let first = check_module(&first_module).expect("the first program should check");
-    let second = check_module(&second_module).expect("the second program should check");
+    let first = check_module(first_module.kernel_input(), first_module.module())
+        .expect("the first program should check");
+    let second = check_module(second_module.kernel_input(), second_module.module())
+        .expect("the second program should check");
     let foreign_content = first_ordinary_function(&second).declaration_content();
 
     assert!(first.declarations().content(foreign_content).is_none());
@@ -162,7 +168,8 @@ fn declaration_ids_cannot_resolve_in_a_different_program_owner() {
 #[test]
 fn source_bindings_authoritatively_recover_names_locations_and_provenance() {
     let module = parse_module("func identity(value: Int32) -> Int32 { return value }\n");
-    let checked = check_module(&module).expect("the source function should check");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("the source function should check");
     let function = first_ordinary_function(&checked);
     let declarations = checked.declarations();
     let binding_id = declarations
@@ -199,9 +206,10 @@ fn source_bindings_authoritatively_recover_names_locations_and_provenance() {
 }
 
 #[test]
-fn kernel_bindings_are_named_without_written_spans_and_enclose_user_scopes() {
+fn source_backed_kernel_bindings_retain_written_provenance_and_enclose_user_scopes() {
     let module = parse_module("func main() -> Int32 { return 0 }\n");
-    let checked = check_module(&module).expect("kernel types should be visible to source code");
+    let checked = check_module(module.kernel_input(), module.module())
+        .expect("kernel types should be visible to source code");
     let declarations = checked.declarations();
     let NameLookup::Unique(candidate) = declarations.lookup(checked.module_scope(), "Int32") else {
         panic!("the module should inherit the kernel `Int32` declaration");
@@ -215,11 +223,29 @@ fn kernel_bindings_are_named_without_written_spans_and_enclose_user_scopes() {
         .binding();
 
     assert_eq!(binding.name().text(), Some("Int32"));
-    assert_eq!(binding.name().written_span(), None);
-    assert_eq!(binding.origin(), DeclOrigin::Kernel);
+    let DeclOrigin::Kernel(kernel_syntax) = binding.origin() else {
+        panic!("the primitive binding should retain its trusted kernel syntax identity");
+    };
+    let written_name = binding
+        .name()
+        .written_span()
+        .expect("the source-backed kernel name should retain its written span");
+
+    assert_eq!(
+        declarations
+            .syntax(kernel_syntax)
+            .expect("the kernel origin should resolve its indexed syntax")
+            .origin()
+            .span(),
+        declarations
+            .declaration_span_for_binding(binding_id)
+            .expect("the source-backed primitive should retain its declaration span")
+    );
     assert_eq!(binding.containing_scope(), declarations.kernel_scope());
-    assert_eq!(declarations.declaration_span_for_binding(binding_id), None);
-    assert_eq!(declarations.diagnostic_span_for_binding(binding_id), None);
+    assert_eq!(
+        declarations.diagnostic_span_for_binding(binding_id),
+        Some(written_name)
+    );
     assert_eq!(
         declarations
             .scope(declarations.prelude_scope())
@@ -239,7 +265,8 @@ fn kernel_bindings_are_named_without_written_spans_and_enclose_user_scopes() {
 #[test]
 fn specialization_changes_content_selection_without_changing_binding_provenance() {
     let module = parse_module("func identity<T>(value: T) -> T { return value }\n");
-    let mut checked = check_module(&module).expect("the generic function should check");
+    let mut checked = check_module(module.kernel_input(), module.module())
+        .expect("the generic function should check");
     let Some(HIRDeclaration::Generic(generic)) = checked.modules()[0].declarations().first() else {
         panic!("identity should retain an explicit generic wrapper");
     };
@@ -287,7 +314,8 @@ fn specialization_changes_content_selection_without_changing_binding_provenance(
 fn duplicate_runtime_parameter_names_are_diagnosed_at_their_bindings() {
     let text = "func invalid(value: Int32, value: Int32) -> Int32 { return value }\n";
     let module = parse_module(text);
-    let error = check_module(&module).expect_err("runtime parameter names must be unique");
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("runtime parameter names must be unique");
     let first_offset = text.find("value").unwrap();
     let second_offset = text.rfind("value: Int32").unwrap();
 
@@ -319,20 +347,6 @@ fn first_ordinary_function(program: &lace_sema::CheckedProgram) -> &HIRFunction 
     function
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("declaration-index-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole test source should form a valid span");
-    let lexed_code_block =
-        lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed_code_block);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed_code_block.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed_code_block, module_chunk)
-        .expect("test source should parse as a module")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }

@@ -13,11 +13,16 @@ use lace_ir::{
 };
 use lace_literate::TokenRange;
 use lace_sema::{
-    check_modules_with_prelude_and_scraps, ModuleSyntaxInput, PreludeSyntaxInput,
-    EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
+    check_modules_with_prelude_and_scraps, KernelSyntaxInput, ModuleSyntaxInput,
+    PreludeSyntaxInput, EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 use lace_source::{BytePosition, SourceID, SourceManager};
 use lace_syntax::ModuleSyntax;
+
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::{parse_standard_kernel, StandardKernelModule};
 
 #[test]
 fn reachability_and_identical_requests_do_not_depend_on_declaration_order() {
@@ -390,16 +395,14 @@ fn plan(program: &GenericLIRProgram) -> MonomorphizationPlan {
 
 fn lower(text: &str) -> GenericLIRProgram {
     let module = parse_module(text);
-    let checked = lace_sema::check_module(&module)
+    let checked = lace_sema::check_module(module.kernel_input(), module.module())
         .expect("the specialization-planning contract source should pass semantic analysis");
     lace_ir::lower_checked_program(&checked)
         .expect("the struct-free planning fixture should lower to generic LIR")
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("specialization-planning-contract.lace", text);
-    parse_source(&sources, source_id)
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse("specialization-planning-contract.lace", text)
 }
 
 /// Checks source-level operator use through the compiler driver's embedded prelude.
@@ -409,11 +412,13 @@ fn parse_module(text: &str) -> ModuleSyntax {
 /// contracts continue to use `lower` so their reachable inventories stay local.
 fn lower_with_prelude(text: &str) -> GenericLIRProgram {
     let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
     let prelude_id = sources.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE);
     let user_id = sources.add_source("specialization-planning-contract.lace", text);
     let prelude = parse_source(&sources, prelude_id);
     let user = parse_source(&sources, user_id);
     let checked = check_modules_with_prelude_and_scraps(
+        KernelSyntaxInput::new(kernel.module()),
         PreludeSyntaxInput::new(&prelude),
         &[ModuleSyntaxInput::new(0, &user)],
         &[],

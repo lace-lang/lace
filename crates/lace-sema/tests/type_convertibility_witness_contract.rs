@@ -6,13 +6,15 @@
 //! literal follows a different path: its expected type materializes the literal
 //! directly rather than converting a previously checked value.
 
-use lace_literate::TokenRange;
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 use lace_sema::{
     check_module, dump_hir_program, CheckedProgram, HIRDeclaration, HIRExpression, HIRFunction,
     HIRStatement, TypeConvertibilityWitness,
 };
-use lace_source::{BytePosition, SourceManager, Span};
-use lace_syntax::ModuleSyntax;
+use lace_source::Span;
 
 #[test]
 fn same_typed_parameter_return_preserves_identity_evidence_and_operand_identity() {
@@ -125,7 +127,8 @@ fn contextual_integer_literals_materialize_without_coercion_wrappers() {
 
 fn check(text: &str) -> CheckedProgram {
     let module = parse_module(text);
-    check_module(&module).expect("the convertibility-witness fixture should check")
+    check_module(module.kernel_input(), module.module())
+        .expect("the convertibility-witness fixture should check")
 }
 
 fn function_named<'program>(
@@ -158,19 +161,6 @@ fn assert_span_offsets(span: Span, expected_start: usize, expected_end: usize) {
     assert_eq!(span.end().offset(), expected_end);
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("type-convertibility-witness-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole test source should form a valid span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk)
-        .expect("type-convertibility witness fixture should parse")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }

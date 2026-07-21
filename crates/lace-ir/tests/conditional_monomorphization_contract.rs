@@ -17,9 +17,10 @@ use lace_ir::{
     MonomorphicLIRBranchDestination, MonomorphicLIRFunction, MonomorphicLIRProgram,
     MonomorphicLIRTerminatorKind, MonomorphicLIRType,
 };
-use lace_literate::TokenRange;
-use lace_source::{BytePosition, SourceManager};
-use lace_syntax::ModuleSyntax;
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 
 #[test]
 fn generic_choose_preserves_its_all_return_graph_without_a_synthetic_join() {
@@ -298,7 +299,7 @@ fn function_named_with_return_type<'program>(
 
 fn monomorphize(source: &str) -> MonomorphicLIRProgram {
     let syntax = parse_module(source);
-    let checked = lace_sema::check_module(&syntax)
+    let checked = lace_sema::check_module(syntax.kernel_input(), syntax.module())
         .expect("the conditional monomorphization source should pass semantic analysis");
     let generic = lower_checked_program(&checked)
         .expect("the struct-free conditional fixture should lower to generic LIR");
@@ -310,18 +311,6 @@ fn monomorphize(source: &str) -> MonomorphicLIRProgram {
     })
 }
 
-fn parse_module(source: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("conditional-monomorphization-contract.lace", source);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the complete source should form one span");
-    let lexed = lace_lex::lex_code_block(source, whole_file_span).expect("source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("source should parse")
+fn parse_module(source: &str) -> StandardKernelModule {
+    StandardKernelModule::parse("conditional-monomorphization-contract.lace", source)
 }

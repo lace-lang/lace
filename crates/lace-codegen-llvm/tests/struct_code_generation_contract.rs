@@ -7,14 +7,17 @@
 //! zero-sized storage position rather than becoming an illegal `void` field or
 //! disappearing and shifting later ordinals.
 
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
 use lace_codegen_llvm::{generate_target_artifact_with_llvm, TargetArtifact, TargetArtifactFormat};
 use lace_ir::{
     lower_checked_program, monomorphize_lir, MonomorphicLIRFunction, MonomorphicLIRProgram,
 };
 use lace_literate::TokenRange;
 use lace_sema::{
-    check_module, check_modules_with_prelude_and_scraps, ModuleSyntaxInput, PreludeSyntaxInput,
-    EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
+    check_module, check_modules_with_prelude_and_scraps, KernelSyntaxInput, ModuleSyntaxInput,
+    PreludeSyntaxInput, EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 use lace_source::{BytePosition, SourceID, SourceManager};
 use lace_syntax::ModuleSyntax;
@@ -375,19 +378,23 @@ fn identified_type_body<'ir>(module: &'ir str, type_name: &str) -> &'ir str {
 
 fn monomorphic_program(source: &str) -> MonomorphicLIRProgram {
     let mut sources = SourceManager::new();
+    let kernel = kernel_environment::parse_standard_kernel(&mut sources);
     let source_id = sources.add_source("struct-code-generation-contract.lace", source);
     let syntax = parse_module(&sources, source_id);
-    let checked = check_module(&syntax).expect("nominal code-generation source should check");
+    let checked = check_module(KernelSyntaxInput::new(kernel.module()), &syntax)
+        .expect("nominal code-generation source should check");
     monomorphize_checked_program(&checked)
 }
 
 fn monomorphic_program_with_prelude(source: &str) -> MonomorphicLIRProgram {
     let mut sources = SourceManager::new();
+    let kernel = kernel_environment::parse_standard_kernel(&mut sources);
     let prelude_source = sources.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE);
     let user_source = sources.add_source("struct-hosted-code-generation-contract.lace", source);
     let prelude = parse_module(&sources, prelude_source);
     let user = parse_module(&sources, user_source);
     let checked = check_modules_with_prelude_and_scraps(
+        KernelSyntaxInput::new(kernel.module()),
         PreludeSyntaxInput::new(&prelude),
         &[ModuleSyntaxInput::new(0, &user)],
         &[],

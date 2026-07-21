@@ -422,32 +422,32 @@ impl TypeStore {
 
     /// Returns the built-in `Type` classifier as a checked type term.
     pub fn type_classifier(&self) -> CheckedTypeTerm {
-        self.builtin(BuiltinType::Type)
+        self.checked_builtin_type(BuiltinType::Type)
     }
 
     /// Returns the kernel-only classifier for protocol propositions.
     pub fn protocol_classifier(&self) -> CheckedTypeTerm {
-        self.builtin(BuiltinType::Protocol)
+        self.checked_builtin_type(BuiltinType::Protocol)
     }
 
     /// Returns the built-in `Unit` type as a checked type term.
     pub fn unit(&self) -> CheckedTypeTerm {
-        self.builtin(BuiltinType::Unit)
+        self.checked_builtin_type(BuiltinType::Unit)
     }
 
     /// Returns the built-in `Bool` type as a checked type term.
     pub fn bool_type(&self) -> CheckedTypeTerm {
-        self.builtin(BuiltinType::Bool)
+        self.checked_builtin_type(BuiltinType::Bool)
     }
 
     /// Returns the built-in `Int` type as a checked type term.
     pub fn int(&self) -> CheckedTypeTerm {
-        self.builtin(BuiltinType::Int)
+        self.checked_builtin_type(BuiltinType::Int)
     }
 
     /// Returns the built-in `Int32` type as a checked type term.
     pub fn int32(&self) -> CheckedTypeTerm {
-        self.builtin(BuiltinType::Int32)
+        self.checked_builtin_type(BuiltinType::Int32)
     }
 
     /// Returns one concrete signed 32-bit integer owned by this program.
@@ -813,7 +813,12 @@ impl TypeStore {
         }
     }
 
-    fn builtin(&self, builtin: BuiltinType) -> CheckedTypeTerm {
+    /// Returns one built-in descriptor as this program's canonical checked term.
+    ///
+    /// Compiler-role and intrinsic registries use this common operation so
+    /// their exhaustive `BuiltinType` mappings cannot drift from the public
+    /// convenience accessors above.
+    pub(crate) fn checked_builtin_type(&self, builtin: BuiltinType) -> CheckedTypeTerm {
         self.checked_type(self.type_id(TypeAddress::Builtin(builtin)))
     }
 

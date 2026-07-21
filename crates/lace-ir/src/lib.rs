@@ -46,6 +46,8 @@ mod kernel_intrinsic_test_support;
 mod monomorphic;
 mod monomorphic_dump;
 mod monomorphization_error;
+#[cfg(any(test, feature = "cfg-test-support"))]
+mod semantic_test_support;
 mod specialization_plan;
 mod specialization_plan_dump;
 mod type_specialization;

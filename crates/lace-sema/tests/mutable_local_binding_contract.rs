@@ -6,14 +6,15 @@
 //! binding's initializer is its first value, and every current use is still an
 //! explicit read of that writable place.
 
-use lace_literate::TokenRange;
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 use lace_sema::{
     check_module, dump_hir_program, CheckedProgram, HIRBindingPattern, HIRBindingStatement,
     HIRDeclaration, HIRExpression, HIRFunction, HIRStatement, LocalBindingMutability,
     TypeConvertibilityWitness,
 };
-use lace_source::{BytePosition, SourceManager};
-use lace_syntax::ModuleSyntax;
 
 #[test]
 fn inferred_ascribed_and_generic_var_bindings_retain_mutable_places() {
@@ -102,7 +103,8 @@ fn var_uses_the_existing_sequential_shadowing_and_recovery_rules() {
                          var repeated = 2\n\
                          return repeated\n\
                      }\n";
-    let error = check_module(&parse_module(duplicate))
+    let module = parse_module(duplicate);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("a mutable binding must share ordinary duplicate-name rules");
     assert_eq!(error.diagnostics().len(), 1);
     assert_eq!(
@@ -114,7 +116,8 @@ fn var_uses_the_existing_sequential_shadowing_and_recovery_rules() {
                         var recursive = recursive\n\
                         return 0\n\
                     }\n";
-    let error = check_module(&parse_module(self_use))
+    let module = parse_module(self_use);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("a var initializer cannot see its own prospective binding");
     assert_eq!(error.diagnostics().len(), 1);
     assert_eq!(
@@ -130,7 +133,8 @@ fn a_failed_var_initializer_publishes_one_recovery_name_without_cascades() {
                       var _ = recovered\n\
                       return 0\n\
                   }\n";
-    let error = check_module(&parse_module(source))
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
         .expect_err("the empty array has no element-type context");
     let [diagnostic] = error.diagnostics() else {
         panic!("failed mutable meaning should prevent an unknown-name cascade");
@@ -229,20 +233,11 @@ fn generic_function_named<'program>(
 }
 
 fn check(source: &str) -> CheckedProgram {
-    check_module(&parse_module(source)).expect("mutable-local contract source should check")
+    let module = parse_module(source);
+    check_module(module.kernel_input(), module.module())
+        .expect("mutable-local contract source should check")
 }
 
-fn parse_module(source: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("mutable-local-binding-contract.lace", source);
-    let source = sources.source(source_id).expect("test source should exist");
-    let span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the complete source should form a valid span");
-    let lexed = lace_lex::lex_code_block(source, span).expect("test source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed);
-    let module = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
-    lace_syntax::parse_module_chunk(&lexed, module).expect("test source should parse")
+fn parse_module(source: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), source)
 }

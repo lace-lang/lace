@@ -7,13 +7,14 @@
 //! declaration identities survive checking, contextual literals materialize
 //! with the expected type, and a checked mismatch is diagnosed at its source.
 
-use lace_literate::TokenRange;
+#[path = "support/kernel_environment.rs"]
+mod kernel_environment;
+
+use kernel_environment::StandardKernelModule;
 use lace_sema::{
     check_module, CheckedProgram, HIRDeclaration, HIRExpression, HIRFunction, HIRStatement,
     TypeConvertibilityWitness,
 };
-use lace_source::{BytePosition, SourceManager};
-use lace_syntax::ModuleSyntax;
 
 #[test]
 fn a_parameter_reference_retains_its_checked_identity_under_the_same_expected_type() {
@@ -127,7 +128,8 @@ fn int32_literal_materialization_checks_representability_before_hir_publication(
             "999999999999999999999999999999999999999999",
         ),
     ] {
-        let error = check_module(&parse_module(text))
+        let module = parse_module(text);
+        let error = check_module(module.kernel_input(), module.module())
             .expect_err("an out-of-range Int32 literal must not enter checked HIR");
         let [diagnostic] = error.diagnostics() else {
             panic!("one invalid literal should produce one diagnostic");
@@ -153,7 +155,8 @@ fn int32_literal_materialization_checks_representability_before_hir_publication(
 fn a_checked_int32_returned_as_type_produces_one_precise_mismatch() {
     let text = "func impossible(value: Int32) -> Type { return value }\n";
     let module = parse_module(text);
-    let error = check_module(&module).expect_err("an Int32 value is not a type value");
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("an Int32 value is not a type value");
     let [diagnostic] = error.diagnostics() else {
         panic!("one checked type mismatch should produce exactly one diagnostic");
     };
@@ -178,7 +181,8 @@ fn an_already_diagnosed_call_error_does_not_cascade_through_contextual_completio
     let text = "func impossible() -> Type { return needs_argument() }\n\
                 func needs_argument(value: Int32) -> Int32 { return value }\n";
     let module = parse_module(text);
-    let error = check_module(&module).expect_err("the call omits its required argument");
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("the call omits its required argument");
     let [diagnostic] = error.diagnostics() else {
         panic!("an invalid call should retain exactly its originating diagnostic");
     };
@@ -195,7 +199,8 @@ fn an_already_diagnosed_call_error_does_not_cascade_through_contextual_completio
 
 fn check(text: &str) -> CheckedProgram {
     let module = parse_module(text);
-    check_module(&module).expect("the contextual-elaboration fixture should check")
+    check_module(module.kernel_input(), module.module())
+        .expect("the contextual-elaboration fixture should check")
 }
 
 fn function_named<'program>(
@@ -241,20 +246,6 @@ fn identity_coercion_operand(expression: &HIRExpression) -> &HIRExpression {
     coercion.operand()
 }
 
-fn parse_module(text: &str) -> ModuleSyntax {
-    let mut sources = SourceManager::new();
-    let source_id = sources.add_source("contextual-elaboration-contract.lace", text);
-    let source = sources.source(source_id).expect("test source should exist");
-    let whole_file_span = source
-        .span(BytePosition::new(0), source.text().end_position())
-        .expect("the whole test source should form a valid span");
-    let lexed_code_block =
-        lace_lex::lex_code_block(source, whole_file_span).expect("test source should lex");
-    let chunks = lace_literate::chunk_code_block(&lexed_code_block);
-    let module_chunk = chunks
-        .module_chunk()
-        .unwrap_or(TokenRange::new(0, lexed_code_block.tokens().len()));
-
-    lace_syntax::parse_module_chunk(&lexed_code_block, module_chunk)
-        .expect("test source should parse as a module")
+fn parse_module(text: &str) -> StandardKernelModule {
+    StandardKernelModule::parse(file!(), text)
 }
