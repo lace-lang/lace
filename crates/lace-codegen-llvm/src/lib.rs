@@ -8,10 +8,11 @@
 //! This crate consumes one sealed, program-owned monomorphic LIR graph and
 //! produces target artifacts through LLVM. Generic readiness is established
 //! before this boundary, so backend code cannot observe or reinterpret symbolic
-//! substitutions, evidence, or compile-time materialization.
-//! The sealed vocabulary can nevertheless grow ahead of this particular
-//! backend. A lightweight readiness check therefore rejects valid-but-unlowered
-//! LIR before an LLVM context, module, or target machine is created.
+//! substitutions, evidence, or compile-time materialization. The current sealed
+//! value vocabulary—Bool, Int32, erased direct Unit, and closed nominal
+//! structs—has a complete physical lowering here. Future vocabulary may still
+//! introduce explicit unsupported-capability failures rather than being
+//! mistaken for malformed LIR.
 //!
 
 // # Generating Target Artifacts With LLVM
@@ -41,13 +42,6 @@ pub fn generate_target_artifact_with_llvm(
     target: Target,
     target_artifact_format: TargetArtifactFormat,
 ) -> Result<TargetArtifact, LLVMCodeGenerationError> {
-    // A valid monomorphic program can intentionally contain runtime forms whose
-    // LLVM representation belongs to a later compiler increment. Keep that
-    // capability boundary distinct from malformed LIR and LLVM failures, and
-    // check it before allocating any LLVM-owned state.
-    //
-    lir_backend_readiness::validate_llvm_lir_readiness(lir_program)?;
-
     // We can decompose generation of the requested artifact into two steps:
     //
     // - Generating a module of LLVM IR from the sealed LIR program, using LLVM
@@ -65,7 +59,6 @@ pub fn generate_target_artifact_with_llvm(
 // The two steps are implemented as separate submodules so their contracts
 // remain explicit at the orchestration boundary:
 
-mod lir_backend_readiness;
 mod lower_lir_to_llvm;
 mod target_artifact;
 pub use target_artifact::{Target, TargetArtifact, TargetArtifactFormat};

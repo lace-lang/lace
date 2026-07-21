@@ -4,16 +4,16 @@
 // Each source fixture passes through checking, generic LIR, and explicit
 // monomorphization before LLVM can observe it. These tests therefore state the
 // backend's contract in Lace terms while acknowledging a narrower LLVM value
-// model: Bool and Int32 stay first-class, Unit-producing and Unit-consuming
-// positions are erased consistently, and the newer nominal-aggregate vocabulary
-// stops at an explicit unsupported-capability boundary. Every program admitted
-// by that boundary must materialize in either artifact format.
+// model: Bool, Int32, and closed nominal structs stay first-class, while direct
+// Unit-producing and Unit-consuming positions are erased consistently. Every
+// sealed program in the current runtime vocabulary must materialize in either
+// artifact format.
 
 use std::collections::HashSet;
 
 use lace_codegen_llvm::{
-    generate_target_artifact_with_llvm, LLVMCodeGenerationError, LLVMCodeGenerationErrorKind,
-    Target, TargetArtifact, TargetArtifactFormat,
+    generate_target_artifact_with_llvm, LLVMCodeGenerationError, Target, TargetArtifact,
+    TargetArtifactFormat,
 };
 use lace_ir::{
     MonomorphicLIRCallable, MonomorphicLIRFunction, MonomorphicLIRInstructionKind,
@@ -21,20 +21,18 @@ use lace_ir::{
 };
 
 #[test]
-fn nominal_structs_stop_at_a_deliberate_backend_capability_boundary() {
+fn nominal_structs_generate_identified_aggregate_values() {
     let program = monomorphic_program(
         "struct Point { let x: Int32 }\n\
          func make() -> Point { return Point(x: 1) }\n",
     );
 
-    let error = generate_llvm_ir(&program)
-        .expect_err("aggregate LLVM lowering remains owned by the following increment");
+    let llvm_ir = generate_llvm_ir(&program).expect("closed nominal aggregates should generate");
+    let object = generate_object(&program).expect("closed nominal aggregates should form objects");
 
-    assert_eq!(error.kind(), LLVMCodeGenerationErrorKind::UnsupportedLIR);
-    assert_eq!(
-        error.to_string(),
-        "LLVM code generation does not support nominal structs or aggregate operations yet"
-    );
+    assert!(llvm_ir.contains("%lace.struct.0 = type { i32 }"));
+    assert!(llvm_ir.contains("ret %lace.struct.0 { i32 1 }"));
+    assert!(!object.is_empty());
 }
 
 #[test]

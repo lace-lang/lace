@@ -1,0 +1,15 @@
+// RUN: not %{lace} compile %s --emit hir 2>&1 | %{filecheck} %s
+
+struct Left
+{
+    let right: Right
+}
+
+struct Right
+{
+    let left: Left
+}
+
+// CHECK: error: recursive by-value struct containment
+// CHECK: this field completes a by-value containment cycle
+// CHECK: containment cycle: Left -> Right -> Left

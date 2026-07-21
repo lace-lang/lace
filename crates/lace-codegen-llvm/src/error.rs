@@ -47,15 +47,6 @@ impl LLVMCodeGenerationError {
         self.kind
     }
 
-    /// Records a deliberate capability boundary in the LLVM lowerer's input
-    /// vocabulary.
-    pub(crate) fn unsupported_lir(message: impl Into<String>) -> Self {
-        Self {
-            kind: LLVMCodeGenerationErrorKind::UnsupportedLIR,
-            message: message.into(),
-        }
-    }
-
     /// Records failure to initialize or construct the requested target machine.
     pub(crate) fn target_unavailable(message: impl Into<String>) -> Self {
         Self {

@@ -3128,7 +3128,7 @@ mod tests {
     }
 
     #[test]
-    fn compile_llvm_ir_classifies_unlowered_aggregate_lir_as_unsupported_codegen() {
+    fn compile_llvm_ir_lowers_closed_nominal_aggregates() {
         let path = temporary_path("lace");
         fs::write(
             &path,
@@ -3137,26 +3137,15 @@ mod tests {
         )
         .unwrap();
 
-        let error = compile_source_files(vec![path.clone()], EmitKind::LLVMIR).unwrap_err();
+        let compiled = compile_source_files(vec![path.clone()], EmitKind::LLVMIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
-        assert_eq!(error.class(), CompileFailureClass::Unsupported);
-        assert_eq!(error.domain(), CompileFailureDomain::LLVMCodeGeneration);
-        assert!(error.diagnostics().is_empty());
-        let CompileError::GenerateLLVMTargetArtifact {
-            source_name,
-            source,
-        } = error.error()
-        else {
-            panic!("sealed aggregate LIR should stop at LLVM backend readiness")
-        };
-        assert_eq!(source_name, &path.display().to_string());
-        assert_eq!(source.kind(), LLVMCodeGenerationErrorKind::UnsupportedLIR);
-        assert_eq!(
-            source.to_string(),
-            "LLVM code generation does not support nominal structs or aggregate operations yet"
-        );
+        let llvm_ir = compiled
+            .llvm_ir()
+            .expect("LLVM IR emit should lower the sealed nominal program");
+        assert!(llvm_ir.contains("%lace.struct.0 = type { i32 }"));
+        assert!(llvm_ir.contains("ret %lace.struct.0 { i32 1 }"));
     }
 
     #[test]

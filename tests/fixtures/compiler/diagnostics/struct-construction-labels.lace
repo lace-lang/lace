@@ -6,11 +6,42 @@ struct Point
     let y: Int32
 }
 
-func invalid() -> Point
+func missingLabel() -> Point
+{
+    return Point(1, y: 2)
+}
+
+func missingField() -> Point
+{
+    return Point(x: 1)
+}
+
+func duplicateLabel() -> Point
+{
+    return Point(x: 1, x: 2)
+}
+
+func unknownLabel() -> Point
+{
+    return Point(z: 1, y: 2)
+}
+
+func outOfOrderLabels() -> Point
 {
     return Point(y: missing, x: unknown)
 }
 
+// CHECK: error: missing argument label `x`
+// CHECK: this argument must be labeled `x`
+// CHECK: required stored field declared here
+// CHECK: error: memberwise constructor `Point` expects 2 arguments, but 1 was provided
+// CHECK: construction is missing required fields
+// CHECK: required stored field declared here
+// CHECK: error: duplicate written label `x`
+// CHECK: first written here
+// CHECK: error: unexpected argument label `z`
+// CHECK: this argument must use label `x`
+// CHECK: required stored field declared here
 // CHECK: error: argument labels are out of declaration order
 // CHECK: label `y` appears before required label `x`
 // CHECK: required stored field declared here

@@ -1,0 +1,104 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --emit executable -o %{artifact}
+// RUN: exit 0 -- %{artifact}
+
+// This fixture crosses every hosted aggregate boundary with one coherent value
+// flow. The two empty types are nominally distinct despite equal physical
+// shape, while Unit remains a logical field that can be projected and replaced
+// even though it carries no runtime information.
+
+struct EmptyLeft {}
+struct EmptyRight {}
+
+struct Payload
+{
+    var value: Int32
+    var marker: Unit
+}
+
+struct Package
+{
+    var payload: Payload
+    var marker: Unit
+    let left: EmptyLeft
+    let right: EmptyRight
+}
+
+func make(value: Int32) -> Package
+{
+    return Package(
+        payload: Payload(value: value, marker: ()),
+        marker: (),
+        left: EmptyLeft(),
+        right: EmptyRight()
+    )
+}
+
+// Passing and returning the complete product exercises the same closed
+// signature on both sides of a hosted call.
+func relay(value: Package) -> Package
+{
+    return value
+}
+
+func relay_left(value: EmptyLeft) -> EmptyLeft
+{
+    return value
+}
+
+func relay_right(value: EmptyRight) -> EmptyRight
+{
+    return value
+}
+
+func read(value: Package) -> Int32
+{
+    return value.payload.value
+}
+
+func observe_payload_marker(value: Package) -> Unit
+{
+    return value.payload.marker
+}
+
+func observe_marker(value: Package) -> Unit
+{
+    return value.marker
+}
+
+func replace(value: Package, replacement: Int32) -> Package
+{
+    var copy = value
+    copy.payload.value = replacement
+    copy.payload.marker = ()
+    copy.marker = ()
+    return copy
+}
+
+func equal(left: Int32, right: Int32) -> Bool
+{
+    if left < right { return false }
+    if right < left { return false }
+    return true
+}
+
+func main() -> Int32
+{
+    let original = relay(make(7))
+    let changed = relay(replace(original, 42))
+
+    // These calls ensure both empty nominal values survive construction,
+    // projection, parameter passing, and return independently.
+    let _ = relay_left(original.left)
+    let _ = relay_right(original.right)
+
+    // Unit projection and update are semantic operations even though the
+    // hosted LLVM representation erases their value payloads.
+    observe_payload_marker(changed)
+    observe_marker(changed)
+
+    // Updating `changed` must not mutate the independently bound `original`.
+    if equal(read(original), 7) {} else { return 1 }
+    if equal(read(changed), 42) {} else { return 2 }
+    return 0
+}

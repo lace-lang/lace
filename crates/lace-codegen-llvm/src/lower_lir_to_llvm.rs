@@ -21,11 +21,12 @@
 //! producing LLVM SSA values. That value-level convention does not decide how
 //! future addressable Unit storage or pointers to Unit are represented.
 //!
-//! Nominal struct values are currently stopped by the crate-level LIR readiness
-//! preflight. Consequently every `Struct` type or aggregate instruction below
-//! is an unreachable internal state, not an alternate user-facing error path.
-//! Keeping those cases explicit makes this lowerer's admitted vocabulary
-//! auditable until aggregate representation is implemented.
+//! Nominal structs cross this boundary as identified LLVM struct types. Every
+//! identity is predeclared before any body or function signature is formed, so
+//! forward acyclic containment does not depend on declaration order. Aggregate
+//! operations remain SSA value operations: construction and functional update
+//! produce fresh aggregate values, while projection reads an exact ordinal.
+//! Unit fields use zero-sized storage even though direct Unit values erase.
 //!
 //! Bool carries one bit of runtime information and maps to LLVM `i1` throughout
 //! this generated module. That backend representation is not a promise about a
@@ -44,14 +45,18 @@ use inkwell::values::{
 };
 use lace_ir::{
     MonomorphicLIRBlock, MonomorphicLIRBlockID, MonomorphicLIRBranchDestination,
-    MonomorphicLIRCallable, MonomorphicLIRFunction, MonomorphicLIRFunctionID,
-    MonomorphicLIRInstruction, MonomorphicLIRInstructionKind, MonomorphicLIRKernelIntrinsic,
-    MonomorphicLIRProgram, MonomorphicLIRTerminator, MonomorphicLIRTerminatorKind,
+    MonomorphicLIRCallable, MonomorphicLIRFieldID, MonomorphicLIRFunction,
+    MonomorphicLIRFunctionID, MonomorphicLIRInstruction, MonomorphicLIRInstructionKind,
+    MonomorphicLIRKernelIntrinsic, MonomorphicLIRProgram, MonomorphicLIRStructConstructorID,
+    MonomorphicLIRStructFieldInitializer, MonomorphicLIRTerminator, MonomorphicLIRTerminatorKind,
     MonomorphicLIRType, MonomorphicLIRValueID,
 };
 
 mod checked_int32_arithmetic;
+mod nominal_structs;
 mod signed_int32_comparison;
+
+use nominal_structs::LLVMNominalStructLayouts;
 
 /// Emits an LLVM module from one structurally valid sealed program.
 pub(super) fn lower_lir_to_llvm<'ctx>(
@@ -60,7 +65,8 @@ pub(super) fn lower_lir_to_llvm<'ctx>(
 ) -> Module<'ctx> {
     let llvm_module = context.create_module("lace");
     let builder = context.create_builder();
-    let mut lowerer = LLVMModuleLowerer::new(context, &llvm_module, &builder);
+    let structs = LLVMNominalStructLayouts::lower(context, program);
+    let mut lowerer = LLVMModuleLowerer::new(context, &llvm_module, &builder, structs);
 
     lowerer.predeclare_functions(program);
     lowerer.lower_function_bodies(program);
@@ -77,6 +83,7 @@ struct LLVMModuleLowerer<'ctx, 'request> {
     context: &'ctx Context,
     module: &'request Module<'ctx>,
     builder: &'request Builder<'ctx>,
+    structs: LLVMNominalStructLayouts<'ctx>,
     functions: HashMap<MonomorphicLIRFunctionID, FunctionValue<'ctx>>,
 }
 
@@ -198,11 +205,13 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         context: &'ctx Context,
         module: &'request Module<'ctx>,
         builder: &'request Builder<'ctx>,
+        structs: LLVMNominalStructLayouts<'ctx>,
     ) -> Self {
         Self {
             context,
             module,
             builder,
+            structs,
             functions: HashMap::new(),
         }
     }
@@ -409,8 +418,8 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             MonomorphicLIRType::Unit => None,
             MonomorphicLIRType::Bool => Some(self.context.bool_type().into()),
             MonomorphicLIRType::Int32 => Some(self.context.i32_type().into()),
-            MonomorphicLIRType::Struct(_) => {
-                unreachable!("LLVM LIR readiness rejects nominal struct types before lowering")
+            MonomorphicLIRType::Struct(structure) => {
+                Some(self.structs.struct_type(structure).into())
             }
         }
     }
@@ -439,17 +448,14 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         );
         let mut llvm_parameters = llvm_function.get_param_iter();
         for parameter in function.parameters() {
-            let lowered = match parameter.type_() {
-                MonomorphicLIRType::Unit => LoweredRuntimeValue::ErasedUnit,
-                MonomorphicLIRType::Bool | MonomorphicLIRType::Int32 => {
+            let lowered = match self.llvm_materialized_type(parameter.type_()) {
+                None => LoweredRuntimeValue::ErasedUnit,
+                Some(_) => {
                     let llvm_parameter = llvm_parameters
                         .next()
                         .expect("every materialized parameter was predeclared");
                     llvm_parameter.set_name(parameter.name());
                     LoweredRuntimeValue::Materialized(llvm_parameter)
-                }
-                MonomorphicLIRType::Struct(_) => {
-                    unreachable!("LLVM LIR readiness rejects struct parameters before lowering")
                 }
             };
             assert!(
@@ -524,10 +530,20 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                         .as_basic_value_enum(),
                 )
             }
-            MonomorphicLIRInstructionKind::ConstructStruct { .. }
-            | MonomorphicLIRInstructionKind::ProjectField { .. }
-            | MonomorphicLIRInstructionKind::UpdateField { .. } => {
-                unreachable!("LLVM LIR readiness rejects aggregate operations before lowering")
+            MonomorphicLIRInstructionKind::ConstructStruct {
+                constructor,
+                initializers,
+            } => self.lower_struct_construction(
+                instruction,
+                *constructor,
+                initializers,
+                values_by_id,
+            ),
+            MonomorphicLIRInstructionKind::ProjectField { base, field } => {
+                self.lower_field_projection(instruction, *base, *field, values_by_id)
+            }
+            MonomorphicLIRInstructionKind::UpdateField { base, field, value } => {
+                self.lower_field_update(instruction, *base, *field, *value, values_by_id)
             }
             MonomorphicLIRInstructionKind::Call {
                 callable,
@@ -544,6 +560,157 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     values_by_id,
                 ),
             },
+        }
+    }
+
+    /// Builds one complete aggregate by exact owner-qualified field ordinal.
+    ///
+    /// Starting from a zero aggregate gives skipped Unit and empty-product
+    /// components a total physical value. Sealing proves that every meaningful
+    /// materialized field is subsequently overwritten exactly once.
+    fn lower_struct_construction(
+        &self,
+        instruction: &MonomorphicLIRInstruction,
+        constructor: MonomorphicLIRStructConstructorID,
+        initializers: &[MonomorphicLIRStructFieldInitializer],
+        values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
+    ) -> LoweredRuntimeValue<'ctx> {
+        let structure = constructor.structure();
+        assert_eq!(
+            instruction.result_type(),
+            MonomorphicLIRType::Struct(structure),
+            "a sealed constructor result has its exact nominal type"
+        );
+        let mut aggregate = self.structs.struct_type(structure).const_zero();
+
+        for initializer in initializers {
+            let field = self.structs.stored_field(initializer.field());
+            assert_eq!(
+                initializer.field().structure(),
+                structure,
+                "a sealed constructor initializer belongs to its result structure"
+            );
+            let value = *values_by_id
+                .get(&initializer.value())
+                .expect("a sealed constructor operand is already defined");
+            match (field.logical_type(), value) {
+                (MonomorphicLIRType::Unit, LoweredRuntimeValue::ErasedUnit) => {}
+                (
+                    MonomorphicLIRType::Bool
+                    | MonomorphicLIRType::Int32
+                    | MonomorphicLIRType::Struct(_),
+                    LoweredRuntimeValue::Materialized(value),
+                ) => {
+                    let name = format!(
+                        "lace.value.{}.field.{}",
+                        instruction.result().index(),
+                        field.ordinal()
+                    );
+                    aggregate = expect_llvm_builder_result(
+                        "struct field insertion",
+                        self.builder
+                            .build_insert_value(aggregate, value, field.ordinal(), &name),
+                    )
+                    .into_struct_value();
+                }
+                _ => panic!(
+                    "sealed constructor typing and LLVM Unit erasure classify each field alike"
+                ),
+            }
+        }
+
+        LoweredRuntimeValue::Materialized(aggregate.as_basic_value_enum())
+    }
+
+    /// Extracts one materialized field or recreates the erased Unit singleton.
+    fn lower_field_projection(
+        &self,
+        instruction: &MonomorphicLIRInstruction,
+        base: MonomorphicLIRValueID,
+        field: MonomorphicLIRFieldID,
+        values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
+    ) -> LoweredRuntimeValue<'ctx> {
+        let layout = self.structs.stored_field(field);
+        assert_eq!(
+            instruction.result_type(),
+            layout.logical_type(),
+            "a sealed projection result has the selected field type"
+        );
+        let LoweredRuntimeValue::Materialized(base) = values_by_id
+            .get(&base)
+            .copied()
+            .expect("a sealed projection base is already defined")
+        else {
+            panic!("a sealed field projection base is a materialized nominal value")
+        };
+
+        if layout.logical_type() == MonomorphicLIRType::Unit {
+            return LoweredRuntimeValue::ErasedUnit;
+        }
+
+        let name = format!("lace.value.{}", instruction.result().index());
+        let projected = expect_llvm_builder_result(
+            "struct field projection",
+            self.builder
+                .build_extract_value(base.into_struct_value(), layout.ordinal(), &name),
+        );
+        LoweredRuntimeValue::Materialized(projected)
+    }
+
+    /// Returns a new aggregate with one materialized field replaced.
+    ///
+    /// LLVM `insertvalue` is functional, so the original aggregate SSA value is
+    /// not modified. Replacing Unit is observably the identity operation and
+    /// reuses the exact base value without emitting an instruction.
+    fn lower_field_update(
+        &self,
+        instruction: &MonomorphicLIRInstruction,
+        base: MonomorphicLIRValueID,
+        field: MonomorphicLIRFieldID,
+        replacement: MonomorphicLIRValueID,
+        values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
+    ) -> LoweredRuntimeValue<'ctx> {
+        let layout = self.structs.stored_field(field);
+        assert_eq!(
+            instruction.result_type(),
+            MonomorphicLIRType::Struct(field.structure()),
+            "a sealed field update preserves the exact nominal base type"
+        );
+        let base = values_by_id
+            .get(&base)
+            .copied()
+            .expect("a sealed update base is already defined");
+        let value = values_by_id
+            .get(&replacement)
+            .copied()
+            .expect("a sealed update replacement is already defined");
+
+        match (layout.logical_type(), base, value) {
+            (
+                MonomorphicLIRType::Unit,
+                materialized_base @ LoweredRuntimeValue::Materialized(_),
+                LoweredRuntimeValue::ErasedUnit,
+            ) => materialized_base,
+            (
+                MonomorphicLIRType::Bool
+                | MonomorphicLIRType::Int32
+                | MonomorphicLIRType::Struct(_),
+                LoweredRuntimeValue::Materialized(base),
+                LoweredRuntimeValue::Materialized(value),
+            ) => {
+                let name = format!("lace.value.{}", instruction.result().index());
+                let updated = expect_llvm_builder_result(
+                    "struct field update",
+                    self.builder.build_insert_value(
+                        base.into_struct_value(),
+                        value,
+                        layout.ordinal(),
+                        &name,
+                    ),
+                );
+                LoweredRuntimeValue::Materialized(updated.as_basic_value_enum())
+            }
+            _ => panic!("sealed update typing and LLVM Unit erasure classify all values alike"),
         }
     }
 
@@ -580,11 +747,10 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         // result still enters the LIR value ledger below.
         let result_name = match instruction.result_type() {
             MonomorphicLIRType::Unit => String::new(),
-            MonomorphicLIRType::Bool | MonomorphicLIRType::Int32 => {
+            MonomorphicLIRType::Bool
+            | MonomorphicLIRType::Int32
+            | MonomorphicLIRType::Struct(_) => {
                 format!("lace.value.{}", instruction.result().index())
-            }
-            MonomorphicLIRType::Struct(_) => {
-                unreachable!("LLVM LIR readiness rejects struct call results before lowering")
             }
         };
         let call = expect_llvm_builder_result(
@@ -600,15 +766,12 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 );
                 LoweredRuntimeValue::ErasedUnit
             }
-            MonomorphicLIRType::Bool | MonomorphicLIRType::Int32 => {
-                LoweredRuntimeValue::Materialized(
-                    call.try_as_basic_value()
-                        .expect_basic("a materialized LIR call returns an LLVM value"),
-                )
-            }
-            MonomorphicLIRType::Struct(_) => {
-                unreachable!("LLVM LIR readiness rejects struct call results before lowering")
-            }
+            MonomorphicLIRType::Bool
+            | MonomorphicLIRType::Int32
+            | MonomorphicLIRType::Struct(_) => LoweredRuntimeValue::Materialized(
+                call.try_as_basic_value()
+                    .expect_basic("a materialized LIR call returns an LLVM value"),
+            ),
         }
     }
 
@@ -787,17 +950,17 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                         MonomorphicLIRType::Int32,
                         LoweredRuntimeValue::Materialized(_),
                         LoweredRuntimeValue::Materialized(incoming),
+                    )
+                    | (
+                        MonomorphicLIRType::Struct(_),
+                        LoweredRuntimeValue::Materialized(_),
+                        LoweredRuntimeValue::Materialized(incoming),
                     ) => {
                         let phi = *state
                             .phis_by_parameter
                             .get(&parameter.value())
                             .expect("every materialized block parameter owns an LLVM phi");
                         phi.add_incoming(&[(&incoming, edge.predecessor)]);
-                    }
-                    (MonomorphicLIRType::Struct(_), _, _) => {
-                        unreachable!(
-                            "LLVM LIR readiness rejects struct block parameters before lowering"
-                        )
                     }
                     _ => panic!(
                         "sealed edge typing and LLVM Unit erasure must classify both sides alike"
