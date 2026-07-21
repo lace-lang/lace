@@ -93,7 +93,8 @@ Environment Profiles
 
 An **environment profile** is an explicit build contract that selects:
 
-* the compilation target and its data-layout and calling-convention facts;
+* which independently selected compilation targets it admits and which
+  target-specific provider facts apply after compatibility is established;
 * the kernel, prelude, core, platform, and foreign components available to
   source;
 * which available modules, if any, are imported automatically;
@@ -102,17 +103,33 @@ An **environment profile** is an explicit build contract that selects:
 * the native inputs that the profile contributes independently of inputs named
   by the artifact itself.
 
-Selecting a profile does not change the meaning of a declaration that exists
-in more than one profile. It changes which declarations and providers are
-available and which build dependencies are authorized. A diagnostic for a
-missing facility should therefore distinguish an unavailable source component,
-an unsupported target capability, a missing runtime provider, and a missing
-native link input.
+Selecting a profile does not change the meaning of a declaration that exists in more than one profile.
+It changes which declarations and providers are available and which build dependencies are authorized.
+A diagnostic for a missing facility should therefore distinguish an unavailable source component, an unsupported target capability, a missing runtime provider, and a missing native link input.
+
+The build request selects its compilation target and environment profile as independent inputs.
+Environment resolution validates the profile against that already-selected target; it does not replace the target, derive one from the requested artifact kind, or become a competing source of target identity.
+
+Prototype Test Profiles
+-----------------------
+
+The prototype represents two deliberately test-scoped profiles.
+Both admit only the compiler-neutral `host` target, supply the compiler-owned Lace kernel source for later semantic authentication, and supply the ordinary Lace prelude.
+Their current optional-module, automatic-import, runtime-contract, runtime-provider, profile-prefix-native-input, and profile-suffix-native-input inventories are all empty.
+
+The `minimal-host-test` profile has no executable-link provider.
+It can compile language-only HIR, LIR, LLVM IR, and object artifacts, but a request for an executable fails as a missing environment capability before source loading or native linking.
+
+The `hosted-native-test` profile additionally selects the prototype's audited host compiler-driver executable provider.
+That provider may use the toolchain's ordinary startup and system-library defaults, but it contributes no typed native input and creates no source-level C or libc dependency.
+
+`C` and `POSIX` are not yet members of either resolved module inventory.
+Environment-module integration owns contributing their real identities and compiler-distributed source components to `hosted-native-test`; merely naming that intended work does not make either module available now.
 
 The prototype's `hosted-native-test` profile is an implementation and test
 profile, not the definition of Lace execution. Its currently audited host
 startup and linker behavior is recorded in the [compiler and development-
-environment principles](../../.agents/compiler-and-environment-design-principles.md#current-hosted-native-test-profile).
+environment principles](../../.agents/compiler-and-environment-design-principles.md#current-test-profiles-and-hosted-native-contract).
 Neither that convenience profile nor a future hosted profile makes libc a
 language-level dependency.
 

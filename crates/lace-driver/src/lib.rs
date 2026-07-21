@@ -6,10 +6,13 @@
 //! keeps the concrete stage error together with the exact source manager that
 //! gives diagnostic spans meaning, leaving human and machine presentation to
 //! clients. Every request selects a compiler-neutral target before source
-//! loading; the driver preserves that identity in successful results and passes
-//! it unchanged to target artifact generation and executable-link failure
-//! evidence.
+//! loading and an environment profile that is resolved against that target.
+//! The driver preserves both identities in successful results, keeps them in
+//! every failure, and passes the target unchanged to target artifact generation
+//! and executable-link failure evidence.
 //!
+
+mod environment;
 
 use std::error::Error;
 use std::fmt;
@@ -43,6 +46,12 @@ use lace_syntax::{
 };
 use lace_target::Target;
 
+pub use environment::{
+    EnvironmentCapability, EnvironmentModule, EnvironmentProfile, EnvironmentProfileTargetError,
+    ExecutableLinkProvider, KernelEnvironmentComponent, PreludeEnvironmentComponent,
+    ResolvedEnvironment, RuntimeContract, RuntimeProviderSelection,
+};
+
 /// Typed native request and failure evidence exposed at the compiler boundary.
 pub use lace_link::{
     CompilerDriverFlavor, LinkError, LinkErrorKind, LinkExecutableRequest, LinkerProcessFailure,
@@ -71,12 +80,13 @@ pub enum EmitKind {
 
 /// Products and source context retained after one compile request succeeds.
 ///
-/// A result retains the target selected by its request even when compilation
-/// stops before native code generation.
+/// A result retains the complete resolved environment, including the target and
+/// profile selected by its request, even when compilation stops before native
+/// code generation.
 ///
 #[derive(Debug)]
 pub struct CompileResult {
-    target: Target,
+    resolved_environment: ResolvedEnvironment,
     source_manager: SourceManager,
     embedded_kernel: EmbeddedKernel,
     embedded_prelude: EmbeddedPrelude,
@@ -100,7 +110,19 @@ impl CompileResult {
     /// Returns the compilation target selected by the successful request.
     ///
     pub fn target(&self) -> Target {
-        self.target
+        self.resolved_environment.target()
+    }
+
+    /// Returns the environment profile selected by the successful request.
+    ///
+    pub fn environment_profile(&self) -> EnvironmentProfile {
+        self.resolved_environment.profile()
+    }
+
+    /// Returns every environment dependency resolved for the successful request.
+    ///
+    pub fn resolved_environment(&self) -> &ResolvedEnvironment {
+        &self.resolved_environment
     }
 
     /// Returns the source manager that owns all loaded source text.
@@ -339,14 +361,15 @@ impl EmbeddedPrelude {
 
 /// Client-selected options for one complete compile-driver request.
 ///
-/// Construction requires both the compiler-neutral target and the output stage
-/// so neither can be inferred from the process environment inside the driver.
-/// Builder methods add optional output and linking details without changing
-/// those two request-wide choices.
+/// Construction requires the compiler-neutral target, environment profile, and
+/// output stage so none can be inferred from another request property or from
+/// the compiler process. Builder methods add optional output and linking
+/// details without changing those three request-wide choices.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CompileOptions {
     target: Target,
+    environment_profile: EnvironmentProfile,
     emit: EmitKind,
     output_path: Option<PathBuf>,
     artifact_native_inputs: Vec<NativeLinkInput>,
@@ -393,11 +416,12 @@ impl NativeSymbolName {
 }
 
 impl CompileOptions {
-    /// Creates options for compiling the selected target through the requested stage.
+    /// Creates options for one explicit target, environment, and output stage.
     ///
-    pub fn new(target: Target, emit: EmitKind) -> Self {
+    pub fn new(target: Target, environment_profile: EnvironmentProfile, emit: EmitKind) -> Self {
         Self {
             target,
+            environment_profile,
             emit,
             output_path: None,
             artifact_native_inputs: Vec::new(),
@@ -430,6 +454,12 @@ impl CompileOptions {
     ///
     pub fn target(&self) -> Target {
         self.target
+    }
+
+    /// Returns the environment profile selected for this request.
+    ///
+    pub fn environment_profile(&self) -> EnvironmentProfile {
+        self.environment_profile
     }
 
     /// Returns the requested compiler output stage.
@@ -869,6 +899,9 @@ pub enum CompileFailureDomain {
     /// Validation of the requested inputs, output, or emit stage.
     ///
     Invocation,
+    /// Resolving an explicit environment profile and its required capabilities.
+    ///
+    EnvironmentResolution,
     /// Loading an explicit source file from its requested path.
     ///
     SourceLoading,
@@ -901,17 +934,21 @@ pub enum CompileFailureDomain {
     Linking,
 }
 
-/// A failed compilation together with the source context needed to report it.
+/// A failed compilation together with its request and source context.
 ///
-/// The failure borrows no pipeline state: it owns every source loaded before
-/// the failure and the concrete [`CompileError`] that stopped compilation.
-/// Structured diagnostics already owned by a compiler stage remain there and
-/// are exposed by reference. A stage error that retains only a source span is
-/// converted once when the failure is formed. Neither path flattens labels,
-/// ranges, or notes before a client chooses a renderer.
+/// The selected target and profile remain available even when validation stops
+/// before environment resolution or source loading. The failure borrows no
+/// pipeline state: it owns every source loaded before the failure and the
+/// concrete [`CompileError`] that stopped compilation. Structured diagnostics
+/// already owned by a compiler stage remain there and are exposed by reference.
+/// A stage error that retains only a source span is converted once when the
+/// failure is formed. Neither path flattens labels, ranges, or notes before a
+/// client chooses a renderer.
 ///
 #[derive(Debug)]
 pub struct CompileFailure {
+    target: Target,
+    environment_profile: EnvironmentProfile,
     source_manager: SourceManager,
     compiler_owned_source_ids: Vec<SourceID>,
     materialized_diagnostics: Vec<Diagnostic>,
@@ -920,6 +957,8 @@ pub struct CompileFailure {
 
 impl CompileFailure {
     fn new(
+        target: Target,
+        environment_profile: EnvironmentProfile,
         source_manager: SourceManager,
         compiler_owned_source_ids: Vec<SourceID>,
         error: CompileError,
@@ -933,11 +972,25 @@ impl CompileFailure {
         };
 
         Self {
+            target,
+            environment_profile,
             source_manager,
             compiler_owned_source_ids,
             materialized_diagnostics,
             error: Box::new(error),
         }
+    }
+
+    /// Returns the compilation target selected by the failed request.
+    ///
+    pub fn target(&self) -> Target {
+        self.target
+    }
+
+    /// Returns the environment profile selected by the failed request.
+    ///
+    pub fn environment_profile(&self) -> EnvironmentProfile {
+        self.environment_profile
     }
 
     /// Returns the source manager that resolves diagnostic source IDs and spans.
@@ -969,7 +1022,9 @@ impl CompileFailure {
             NoInputs | MissingOutput { .. } | NativeInputsRequireExecutable { .. } => {
                 CompileFailureClass::Invocation
             }
-            UnsupportedMultipleInputs { .. } => CompileFailureClass::Unsupported,
+            UnsupportedMultipleInputs { .. }
+            | ResolveEnvironment { .. }
+            | MissingEnvironmentCapability { .. } => CompileFailureClass::Unsupported,
             MissingExecutableEntryPoint => CompileFailureClass::Source,
             LoadSource { source } => match source {
                 LoadSourceError::UnsupportedInput { .. } => CompileFailureClass::Invocation,
@@ -1011,6 +1066,10 @@ impl CompileFailure {
             | CompileError::MissingOutput { .. }
             | CompileError::NativeInputsRequireExecutable { .. }
             | CompileError::UnsupportedMultipleInputs { .. } => CompileFailureDomain::Invocation,
+            CompileError::ResolveEnvironment { .. }
+            | CompileError::MissingEnvironmentCapability { .. } => {
+                CompileFailureDomain::EnvironmentResolution
+            }
             CompileError::LoadSource {
                 source: LoadSourceError::ParseMarkdown { .. },
             }
@@ -1054,6 +1113,8 @@ impl CompileFailure {
             | CompileError::MissingOutput { .. }
             | CompileError::NativeInputsRequireExecutable { .. }
             | CompileError::UnsupportedMultipleInputs { .. }
+            | CompileError::ResolveEnvironment { .. }
+            | CompileError::MissingEnvironmentCapability { .. }
             | CompileError::MissingExecutableEntryPoint
             | CompileError::LoadSource { .. }
             | CompileError::GenerateLLVMTargetArtifact { .. }
@@ -1224,6 +1285,15 @@ pub enum CompileError {
     NativeInputsRequireExecutable { emit: EmitKind },
     /// The requested emit stage only supports one source-file input for now.
     UnsupportedMultipleInputs { emit: EmitKind, input_count: usize },
+    /// The selected environment profile is incompatible with the selected target.
+    ResolveEnvironment {
+        source: EnvironmentProfileTargetError,
+    },
+    /// The selected environment does not provide a capability required by the request.
+    MissingEnvironmentCapability {
+        profile: EnvironmentProfile,
+        capability: EnvironmentCapability,
+    },
     /// Executable linking requires a supported entry point function.
     MissingExecutableEntryPoint,
     /// An input source file could not be loaded.
@@ -1304,6 +1374,16 @@ impl fmt::Display for CompileError {
                     emit.name()
                 )
             }
+            CompileError::ResolveEnvironment { source } => write!(formatter, "{source}"),
+            CompileError::MissingEnvironmentCapability {
+                profile,
+                capability,
+            } => write!(
+                formatter,
+                "environment profile `{}` does not provide required capability `{}`",
+                profile.name(),
+                capability.name()
+            ),
             CompileError::MissingExecutableEntryPoint => {
                 write!(
                     formatter,
@@ -1397,6 +1477,7 @@ impl Error for CompileError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             CompileError::LoadSource { source } => Some(source),
+            CompileError::ResolveEnvironment { source } => Some(source),
             CompileError::LexSource { source, .. } => Some(source),
             CompileError::ResolveScraps { source, .. } => Some(source),
             CompileError::ParseSource { source, .. } => Some(source),
@@ -1411,6 +1492,7 @@ impl Error for CompileError {
             | CompileError::MissingOutput { .. }
             | CompileError::NativeInputsRequireExecutable { .. }
             | CompileError::UnsupportedMultipleInputs { .. }
+            | CompileError::MissingEnvironmentCapability { .. }
             | CompileError::MissingExecutableEntryPoint => None,
             CompileError::InvalidCompilerComponent { .. } => None,
         }
@@ -1437,6 +1519,8 @@ impl CompileError {
             | CompileError::MissingOutput { .. }
             | CompileError::NativeInputsRequireExecutable { .. }
             | CompileError::UnsupportedMultipleInputs { .. }
+            | CompileError::ResolveEnvironment { .. }
+            | CompileError::MissingEnvironmentCapability { .. }
             | CompileError::MissingExecutableEntryPoint
             | CompileError::LoadSource { .. }
             | CompileError::InvalidCompilerComponent { .. }
@@ -1478,25 +1562,30 @@ pub fn load_plain_source_file(
     })
 }
 
-/// Compiles explicit source-file inputs for a target through the requested stage.
+/// Compiles explicit source-file inputs under one target and environment profile.
 ///
 /// A failed request returns its concrete driver error together with every
 /// source loaded before that error, so clients can render structured diagnostic
 /// spans through [`CompileFailure::source_manager`].
 ///
-/// The caller must select the target explicitly; the driver does not derive it
-/// from the compiler process or requested output stage.
+/// The caller must select both the target and environment profile explicitly;
+/// the driver derives neither choice from the compiler process or requested
+/// output stage.
 ///
 pub fn compile_source_files<I, P>(
     input_paths: I,
     target: Target,
+    environment_profile: EnvironmentProfile,
     emit: EmitKind,
 ) -> Result<CompileResult, CompileFailure>
 where
     I: IntoIterator<Item = P>,
     P: AsRef<Path>,
 {
-    compile_source_files_with_options(input_paths, CompileOptions::new(target, emit))
+    compile_source_files_with_options(
+        input_paths,
+        CompileOptions::new(target, environment_profile, emit),
+    )
 }
 
 /// Compiles explicit source-file inputs with the given driver options.
@@ -1513,6 +1602,8 @@ where
     I: IntoIterator<Item = P>,
     P: AsRef<Path>,
 {
+    let target = options.target();
+    let environment_profile = options.environment_profile();
     let input_paths = input_paths
         .into_iter()
         .map(|path| path.as_ref().to_path_buf())
@@ -1521,6 +1612,8 @@ where
 
     if input_paths.is_empty() {
         return Err(CompileFailure::new(
+            target,
+            environment_profile,
             source_manager,
             Vec::new(),
             CompileError::NoInputs,
@@ -1528,23 +1621,61 @@ where
     }
 
     if let Err(error) = validate_emit_request(input_paths.len(), &options) {
-        return Err(CompileFailure::new(source_manager, Vec::new(), error));
+        return Err(CompileFailure::new(
+            target,
+            environment_profile,
+            source_manager,
+            Vec::new(),
+            error,
+        ));
+    }
+
+    // Profile resolution is independent of the requested stopping stage. It
+    // only validates the target already chosen by the client and derives the
+    // environment's typed dependency inventories.
+    let resolved_environment = match environment_profile.resolve_for_target(target) {
+        Ok(resolved_environment) => resolved_environment,
+        Err(source) => {
+            return Err(CompileFailure::new(
+                target,
+                environment_profile,
+                source_manager,
+                Vec::new(),
+                CompileError::ResolveEnvironment { source },
+            ));
+        }
+    };
+
+    // Artifact capability is checked only after structural invocation errors
+    // have won, but before any compiler-owned or user source is registered.
+    if let Err(error) = validate_environment_capabilities(&options, &resolved_environment) {
+        return Err(CompileFailure::new(
+            target,
+            environment_profile,
+            source_manager,
+            Vec::new(),
+            error,
+        ));
     }
 
     // Compiler components enter the request's one source-identity domain in
     // bootstrap order. The exact IDs, rather than either virtual display name,
     // are retained as the authority for failure classification.
-    let compiler_sources = CompilerSourceIDs {
-        kernel: source_manager.add_source(EMBEDDED_KERNEL_SOURCE_NAME, EMBEDDED_KERNEL_SOURCE),
-        prelude: source_manager.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE),
-    };
+    let compiler_sources = register_compiler_sources(&mut source_manager, &resolved_environment);
     let compiler_owned_source_ids = compiler_sources.all().to_vec();
-    let compile_attempt =
-        compile_validated_source_files(input_paths, options, &mut source_manager, compiler_sources);
+    let compile_attempt = compile_validated_source_files(
+        input_paths,
+        options,
+        resolved_environment,
+        &mut source_manager,
+        compiler_sources,
+    );
 
     match compile_attempt {
         Ok(result) => Ok(result),
         Err(error) => Err(CompileFailure::new(
+            target,
+            environment_profile,
             source_manager,
             compiler_owned_source_ids,
             error,
@@ -1558,10 +1689,36 @@ where
 /// away from the components prepared by the compile pipeline. Their numeric
 /// order is stable within one validated request: kernel, then prelude, followed
 /// by any explicit inputs loaded later.
+///
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct CompilerSourceIDs {
     kernel: SourceID,
     prelude: SourceID,
+}
+
+/// Registers the compiler-owned source components selected by the environment.
+///
+/// Environment resolution chooses component identities but grants no semantic
+/// authority. Registering their source here gives the later semantic bootstrap
+/// exact provenance with which to authenticate kernel declarations and check
+/// the ordinary prelude.
+///
+fn register_compiler_sources(
+    source_manager: &mut SourceManager,
+    resolved_environment: &ResolvedEnvironment,
+) -> CompilerSourceIDs {
+    let kernel = match resolved_environment.kernel_component() {
+        KernelEnvironmentComponent::LaceKernel => {
+            source_manager.add_source(EMBEDDED_KERNEL_SOURCE_NAME, EMBEDDED_KERNEL_SOURCE)
+        }
+    };
+    let prelude = match resolved_environment.prelude_component() {
+        PreludeEnvironmentComponent::OrdinaryLacePrelude => {
+            source_manager.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE)
+        }
+    };
+
+    CompilerSourceIDs { kernel, prelude }
 }
 
 impl CompilerSourceIDs {
@@ -1576,22 +1733,28 @@ impl CompilerSourceIDs {
 /// This routine borrows the source manager throughout the fallible pipeline. It
 /// transfers that manager into [`CompileResult`] only after every requested
 /// stage succeeds, so any early return leaves the complete source context
-/// available for [`CompileFailure`]. It reads the one target identity carried by
-/// `options` before preparing compiler-owned or user source, then carries that
-/// value unchanged into native emission, link orchestration, and the successful
-/// result.
+/// available for [`CompileFailure`]. The already-resolved environment
+/// accompanies the request through source preparation, native emission, link
+/// orchestration, and successful result construction. Its accepted target and
+/// originating profile must equal the choices still carried by `options`;
+/// neither representation can silently replace the client's request.
 ///
 fn compile_validated_source_files(
     input_paths: Vec<PathBuf>,
     options: CompileOptions,
+    resolved_environment: ResolvedEnvironment,
     source_manager: &mut SourceManager,
     compiler_sources: CompilerSourceIDs,
 ) -> Result<CompileResult, CompileError> {
-    // Target identity is request context, not a backend default. Reading it
-    // from the still-complete options here leaves one authority for every later
-    // stage and every successful result.
-    //
+    // Target identity is request context, not a backend default. The resolved
+    // environment repeats the accepted value as evidence, so disagreement here
+    // would mean driver orchestration violated its own construction path.
     let target = options.target();
+    debug_assert_eq!(target, resolved_environment.target());
+    debug_assert_eq!(
+        options.environment_profile(),
+        resolved_environment.profile()
+    );
     let emit = options.emit();
     let embedded_kernel = EmbeddedKernel {
         component: prepare_embedded_compiler_module(source_manager, compiler_sources.kernel)?,
@@ -1655,6 +1818,7 @@ fn compile_validated_source_files(
     let executable_path = link_executable(
         emit,
         target,
+        &resolved_environment,
         object.as_deref(),
         options.output_path(),
         options.artifact_native_inputs(),
@@ -1665,7 +1829,7 @@ fn compile_validated_source_files(
         None
     };
     let compile_result = CompileResult {
-        target,
+        resolved_environment,
         source_manager: std::mem::take(source_manager),
         embedded_kernel,
         embedded_prelude,
@@ -1776,6 +1940,29 @@ fn validate_emit_request(input_count: usize, options: &CompileOptions) -> Result
             Ok(())
         }
     }
+}
+
+/// Validates capabilities only after the request shape and profile are valid.
+///
+/// Separating this check from structural invocation validation preserves useful
+/// precedence: a malformed request reports its missing output or misplaced
+/// native input before asking whether its otherwise-valid artifact can be
+/// provided by the selected environment.
+///
+fn validate_environment_capabilities(
+    options: &CompileOptions,
+    resolved_environment: &ResolvedEnvironment,
+) -> Result<(), CompileError> {
+    if options.emit() != EmitKind::Executable
+        || resolved_environment.executable_link_provider().is_some()
+    {
+        return Ok(());
+    }
+
+    Err(CompileError::MissingEnvironmentCapability {
+        profile: resolved_environment.profile(),
+        capability: EnvironmentCapability::ExecutableLinkProvider,
+    })
 }
 
 /// Discovers package, artifact, and module configuration from filesystem conventions.
@@ -2613,9 +2800,18 @@ fn direct_hir_functions(module: &HIRModule) -> impl Iterator<Item = &HIRFunction
         })
 }
 
+/// Links an executable through the provider selected by the environment.
+///
+/// Request validation guarantees that executable emission has both a provider
+/// and output path before code generation begins. This final stage composes
+/// the environment's native-input prefix and suffix around the artifact layer,
+/// then delegates provider-specific process execution without inventing a
+/// default provider here.
+///
 fn link_executable(
     emit: EmitKind,
     target: Target,
+    resolved_environment: &ResolvedEnvironment,
     object: Option<&[u8]>,
     output_path: Option<&Path>,
     artifact_native_inputs: &[NativeLinkInput],
@@ -2624,6 +2820,9 @@ fn link_executable(
         return Ok(None);
     }
 
+    let executable_link_provider = resolved_environment
+        .executable_link_provider()
+        .expect("validated executable emit should have a link provider");
     let object = object.expect("executable emit should generate a temporary object first");
     let output_path = output_path.expect("executable emit should require an output path");
     let temporary_directory = tempfile::tempdir()
@@ -2636,16 +2835,15 @@ fn link_executable(
         source,
     })?;
 
-    // The current hosted-native-test profile contributes no explicit typed
-    // inputs; the compiler driver still owns its implicit startup and default
-    // library policy. Retaining both empty profile layers distinguishes that
-    // policy from artifact inputs and makes prefix/artifact/suffix order exact.
+    // Environment resolution keeps profile inputs separate even when both
+    // inventories are empty. The artifact layer can therefore grow without
+    // inheriting startup or runtime dependencies from an implicit default.
     let native_input_layers = NativeLinkInputLayers {
-        profile_prefix: Vec::new(),
+        profile_prefix: resolved_environment.profile_prefix_native_inputs().to_vec(),
         artifact: std::iter::once(NativeLinkInput::ObjectFile(generated_object_path))
             .chain(artifact_native_inputs.iter().cloned())
             .collect(),
-        profile_suffix: Vec::new(),
+        profile_suffix: resolved_environment.profile_suffix_native_inputs().to_vec(),
     };
     let native_input_layer_layout = native_input_layers.layout();
     let request = native_input_layers.into_ordered_inputs().fold(
@@ -2653,9 +2851,15 @@ fn link_executable(
         LinkExecutableRequest::with_native_input,
     );
 
-    lace_link::link_executable(&request).map_err(|source| CompileError::LinkExecutable {
-        source: ExecutableLinkFailure::new(target, native_input_layer_layout, source),
-    })?;
+    match executable_link_provider {
+        ExecutableLinkProvider::HostedCompilerDriver => {
+            lace_link::link_executable(&request).map_err(|source| {
+                CompileError::LinkExecutable {
+                    source: ExecutableLinkFailure::new(target, native_input_layer_layout, source),
+                }
+            })?;
+        }
+    }
 
     Ok(Some(output_path.to_path_buf()))
 }
@@ -2969,6 +3173,30 @@ mod tests {
     use lace_syntax::{DeclarationSyntax, StatementSyntax};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    /// Compiles a driver unit-test input under the hosted test environment.
+    ///
+    /// Most tests in this module specify pipeline behavior unrelated to
+    /// environment selection. Naming their shared profile policy once keeps
+    /// that choice explicit without obscuring each test's actual contract. The
+    /// dedicated public environment-profile tests call the compile API directly
+    /// when profile selection is itself under test.
+    ///
+    fn compile_source_files_for_hosted_test<I, P>(
+        input_paths: I,
+        emit: EmitKind,
+    ) -> Result<CompileResult, CompileFailure>
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        compile_source_files(
+            input_paths,
+            Target::Host,
+            EnvironmentProfile::HostedNativeTest,
+            emit,
+        )
+    }
+
     #[test]
     fn loads_plain_lace_file_as_one_compile_input() {
         let path = temporary_path("lace");
@@ -3021,9 +3249,8 @@ mod tests {
         fs::write(&first_path, "func first() -> Int32\n{\n    return 0\n}\n").unwrap();
         fs::write(&second_path, "func second() -> Int32\n{\n    return 0\n}\n").unwrap();
 
-        let compiled = compile_source_files(
+        let compiled = compile_source_files_for_hosted_test(
             vec![first_path.clone(), second_path.clone()],
-            Target::Host,
             EmitKind::HIR,
         )
         .unwrap();
@@ -3178,7 +3405,7 @@ mod tests {
         fs::write(&path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
 
         let compiled =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::HIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -3291,7 +3518,13 @@ mod tests {
         let source_id = source_manager.add_source("<compiler-component>", text);
         let error = prepare_embedded_compiler_module(&source_manager, source_id)
             .expect_err("compiler components must not silently discard scrap definitions");
-        let failure = CompileFailure::new(source_manager, vec![source_id], error);
+        let failure = CompileFailure::new(
+            Target::Host,
+            EnvironmentProfile::HostedNativeTest,
+            source_manager,
+            vec![source_id],
+            error,
+        );
 
         assert_eq!(failure.class(), CompileFailureClass::Internal);
         assert_eq!(failure.domain(), CompileFailureDomain::LiterateSource);
@@ -3321,7 +3554,7 @@ mod tests {
         )
         .unwrap();
 
-        let failure = compile_source_files([&path], Target::Host, EmitKind::HIR).unwrap_err();
+        let failure = compile_source_files_for_hosted_test([&path], EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
         fs::remove_dir(&directory).unwrap();
@@ -3512,9 +3745,8 @@ mod tests {
         fs::write(&first_path, "func first() -> Int32\n{\n    return 0\n}\n").unwrap();
         fs::write(&second_path, "func second() -> Int32\n{\n    return 0\n}\n").unwrap();
 
-        let compiled = compile_source_files(
+        let compiled = compile_source_files_for_hosted_test(
             vec![first_path.clone(), second_path.clone()],
-            Target::Host,
             EmitKind::HIR,
         )
         .unwrap();
@@ -3561,9 +3793,8 @@ mod tests {
         fs::write(&first_path, "func first() -> Int32\n{\n    return 0\n}\n").unwrap();
         fs::write(&second_path, "func second() -> Int32\n{\n    return 0\n}\n").unwrap();
 
-        let compiled = compile_source_files(
+        let compiled = compile_source_files_for_hosted_test(
             vec![first_path.clone(), second_path.clone()],
-            Target::Host,
             EmitKind::HIR,
         )
         .unwrap();
@@ -3585,9 +3816,8 @@ mod tests {
         fs::write(&first_path, "func first() -> Int32\n{\n    return 0\n}\n").unwrap();
         fs::write(&second_path, "func second() -> Int32\n{\n    return 0\n}\n").unwrap();
 
-        let compiled = compile_source_files(
+        let compiled = compile_source_files_for_hosted_test(
             vec![first_path.clone(), second_path.clone()],
-            Target::Host,
             EmitKind::LIR,
         )
         .unwrap();
@@ -3661,7 +3891,7 @@ mod tests {
         fs::write(&path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
 
         let compiled =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::LLVMIR).unwrap();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::LLVMIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -3686,7 +3916,7 @@ mod tests {
         .unwrap();
 
         let compiled =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::LLVMIR).unwrap();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::LLVMIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -3710,7 +3940,7 @@ mod tests {
         .unwrap();
 
         let compiled =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::LLVMIR).unwrap();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::LLVMIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -3731,9 +3961,10 @@ mod tests {
         fs::write(&second_path, "func second() -> Int32 { return 2 }\n").unwrap();
 
         let first =
-            compile_source_files(vec![first_path.clone()], Target::Host, EmitKind::LLVMIR).unwrap();
+            compile_source_files_for_hosted_test(vec![first_path.clone()], EmitKind::LLVMIR)
+                .unwrap();
         let second =
-            compile_source_files(vec![second_path.clone()], Target::Host, EmitKind::LLVMIR)
+            compile_source_files_for_hosted_test(vec![second_path.clone()], EmitKind::LLVMIR)
                 .unwrap();
 
         fs::remove_file(&first_path).unwrap();
@@ -3771,7 +4002,7 @@ mod tests {
         );
 
         let compiled =
-            compile_source_files(vec![source_path], Target::Host, EmitKind::LLVMIR).unwrap();
+            compile_source_files_for_hosted_test(vec![source_path], EmitKind::LLVMIR).unwrap();
         let generic_dump = compiled
             .lir_dump()
             .expect("native emission should retain generic LIR");
@@ -3882,7 +4113,7 @@ mod tests {
         fs::write(&path, "func keep(value: Int) -> Int { return value }\n").unwrap();
 
         let error =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::LLVMIR).unwrap_err();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::LLVMIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -3921,7 +4152,7 @@ mod tests {
         .unwrap();
 
         let compiled =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::LLVMIR).unwrap();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::LLVMIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -3939,9 +4170,8 @@ mod tests {
         fs::write(&first_path, "func first() -> Int32\n{\n    return 0\n}\n").unwrap();
         fs::write(&second_path, "func second() -> Int32\n{\n    return 0\n}\n").unwrap();
 
-        let error = compile_source_files(
+        let error = compile_source_files_for_hosted_test(
             vec![first_path.clone(), second_path.clone()],
-            Target::Host,
             EmitKind::LLVMIR,
         )
         .unwrap_err();
@@ -3969,7 +4199,7 @@ mod tests {
         fs::write(&path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
 
         let compiled =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::Object).unwrap();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::Object).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -3989,9 +4219,8 @@ mod tests {
         fs::write(&first_path, "func first() -> Int32\n{\n    return 0\n}\n").unwrap();
         fs::write(&second_path, "func second() -> Int32\n{\n    return 0\n}\n").unwrap();
 
-        let error = compile_source_files(
+        let error = compile_source_files_for_hosted_test(
             vec![first_path.clone(), second_path.clone()],
-            Target::Host,
             EmitKind::Object,
         )
         .unwrap_err();
@@ -4017,7 +4246,7 @@ mod tests {
         let path = temporary_path("lace");
         fs::write(&path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
 
-        let error = compile_source_files(vec![path.clone()], Target::Host, EmitKind::Executable)
+        let error = compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::Executable)
             .unwrap_err();
 
         fs::remove_file(&path).unwrap();
@@ -4086,8 +4315,12 @@ mod tests {
 
         let error = compile_source_files_with_options(
             vec![first_path.clone(), second_path.clone()],
-            CompileOptions::new(Target::Host, EmitKind::Executable)
-                .with_output_path(output_path.clone()),
+            CompileOptions::new(
+                Target::Host,
+                EnvironmentProfile::HostedNativeTest,
+                EmitKind::Executable,
+            )
+            .with_output_path(output_path.clone()),
         )
         .unwrap_err();
 
@@ -4116,8 +4349,12 @@ mod tests {
 
         let error = compile_source_files_with_options(
             vec![path.clone()],
-            CompileOptions::new(Target::Host, EmitKind::Executable)
-                .with_output_path(output_path.clone()),
+            CompileOptions::new(
+                Target::Host,
+                EnvironmentProfile::HostedNativeTest,
+                EmitKind::Executable,
+            )
+            .with_output_path(output_path.clone()),
         )
         .unwrap_err();
 
@@ -4146,8 +4383,12 @@ mod tests {
 
         let error = compile_source_files_with_options(
             vec![path.clone()],
-            CompileOptions::new(Target::Host, EmitKind::Executable)
-                .with_output_path(output_path.clone()),
+            CompileOptions::new(
+                Target::Host,
+                EnvironmentProfile::HostedNativeTest,
+                EmitKind::Executable,
+            )
+            .with_output_path(output_path.clone()),
         )
         .unwrap_err();
 
@@ -4171,8 +4412,12 @@ mod tests {
 
         let compiled = compile_source_files_with_options(
             vec![source_path],
-            CompileOptions::new(Target::Host, EmitKind::Executable)
-                .with_output_path(output_path.clone()),
+            CompileOptions::new(
+                Target::Host,
+                EnvironmentProfile::HostedNativeTest,
+                EmitKind::Executable,
+            )
+            .with_output_path(output_path.clone()),
         )
         .unwrap();
 
@@ -4195,8 +4440,12 @@ mod tests {
 
         let compiled = compile_source_files_with_options(
             vec![source_path],
-            CompileOptions::new(Target::Host, EmitKind::Executable)
-                .with_output_path(output_path.clone()),
+            CompileOptions::new(
+                Target::Host,
+                EnvironmentProfile::HostedNativeTest,
+                EmitKind::Executable,
+            )
+            .with_output_path(output_path.clone()),
         )
         .unwrap();
 
@@ -4223,7 +4472,7 @@ mod tests {
         .unwrap();
 
         let compiled =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::HIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -4294,7 +4543,7 @@ mod tests {
         fs::write(&path, "# Notes\n\nThis document has no Lace code.\n").unwrap();
 
         let compiled =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::HIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -4325,7 +4574,7 @@ mod tests {
     #[test]
     fn compile_requires_at_least_one_source_file() {
         let error =
-            compile_source_files(Vec::<PathBuf>::new(), Target::Host, EmitKind::HIR).unwrap_err();
+            compile_source_files_for_hosted_test(Vec::<PathBuf>::new(), EmitKind::HIR).unwrap_err();
 
         assert!(matches!(error.error(), CompileError::NoInputs));
         assert_eq!(error.class(), CompileFailureClass::Invocation);
@@ -4337,7 +4586,7 @@ mod tests {
     fn compile_failure_classifies_unreadable_source_as_environmental() {
         let path = temporary_path("missing.lace");
 
-        let error = compile_source_files(vec![path], Target::Host, EmitKind::HIR).unwrap_err();
+        let error = compile_source_files_for_hosted_test(vec![path], EmitKind::HIR).unwrap_err();
 
         assert!(matches!(
             error.error(),
@@ -4360,7 +4609,7 @@ mod tests {
         .unwrap();
 
         let error =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap_err();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -4397,7 +4646,13 @@ mod tests {
             source_name: EMBEDDED_KERNEL_SOURCE_NAME.to_owned(),
             source: LexError::UnterminatedStringLiteral { span },
         };
-        let failure = CompileFailure::new(source_manager, vec![trusted_kernel], error);
+        let failure = CompileFailure::new(
+            Target::Host,
+            EnvironmentProfile::HostedNativeTest,
+            source_manager,
+            vec![trusted_kernel],
+            error,
+        );
 
         assert_eq!(failure.class(), CompileFailureClass::Source);
         assert_eq!(failure.domain(), CompileFailureDomain::Lexing);
@@ -4448,7 +4703,13 @@ mod tests {
             source_name: EMBEDDED_PRELUDE_SOURCE_NAME.to_owned(),
             source: lowering_error,
         };
-        let failure = CompileFailure::new(source_manager, vec![kernel_source_id, source_id], error);
+        let failure = CompileFailure::new(
+            Target::Host,
+            EnvironmentProfile::HostedNativeTest,
+            source_manager,
+            vec![kernel_source_id, source_id],
+            error,
+        );
 
         assert_eq!(failure.class(), CompileFailureClass::Internal);
         assert_eq!(failure.domain(), CompileFailureDomain::GenericLIRLowering);
@@ -4461,7 +4722,7 @@ mod tests {
         fs::write(&path, "return 0\n").unwrap();
 
         let error =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap_err();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -4487,7 +4748,7 @@ mod tests {
         fs::write(&path, "<<missing>>\n").unwrap();
 
         let error =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap_err();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -4513,7 +4774,7 @@ mod tests {
         fs::write(&path, "func main() -> Number\n{\n    return 0\n}\n").unwrap();
 
         let error =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap_err();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -4553,7 +4814,7 @@ mod tests {
         fs::write(&path, "func main() -> Int32\n{\n}\n").unwrap();
 
         let error =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap_err();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -4580,7 +4841,7 @@ mod tests {
         let path = temporary_path("lace");
         fs::write(&path, "struct Point { let x: Int32 }\n").unwrap();
 
-        let compiled = compile_source_files(vec![path.clone()], Target::Host, EmitKind::LIR)
+        let compiled = compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::LIR)
             .expect("generic LIR should publish a runtime-ready nominal definition");
 
         fs::remove_file(&path).unwrap();
@@ -4598,7 +4859,7 @@ mod tests {
         let path = temporary_path("lace");
         fs::write(&path, "struct Payload { let value: Int }\n").unwrap();
 
-        let failure = compile_source_files(vec![path.clone()], Target::Host, EmitKind::LIR)
+        let failure = compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::LIR)
             .expect_err("an unsupported field runtime type must not publish generic LIR");
 
         fs::remove_file(&path).unwrap();
@@ -4627,7 +4888,7 @@ mod tests {
         fs::write(&path, "func main() -> Unit\n{\n}\n").unwrap();
 
         let compiled =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::LIR).unwrap();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::LIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -4645,7 +4906,7 @@ mod tests {
         fs::write(&path, "func main() -> Unit\n{\n}\n").unwrap();
 
         let compiled =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::LLVMIR).unwrap();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::LLVMIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -4679,7 +4940,7 @@ mod tests {
         .unwrap();
 
         let error =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap_err();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -4715,8 +4976,8 @@ mod tests {
             let text = format!("# Collision\n\n```lace\n{first}\n```\n\n```lace\n{second}\n```\n");
             fs::write(&path, &text).unwrap();
 
-            let error =
-                compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap_err();
+            let error = compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::HIR)
+                .unwrap_err();
 
             fs::remove_file(&path).unwrap();
 
@@ -4764,7 +5025,7 @@ mod tests {
         .unwrap();
 
         let compiled =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::HIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -4796,7 +5057,7 @@ mod tests {
         .unwrap();
 
         let error =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap_err();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -4838,7 +5099,7 @@ mod tests {
         .unwrap();
 
         let error =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap_err();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -4876,7 +5137,7 @@ mod tests {
         .unwrap();
 
         let error =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap_err();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -4909,7 +5170,7 @@ mod tests {
         )
         .unwrap();
 
-        let compiled = compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR)
+        let compiled = compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::HIR)
             .expect("valid nested field scraps should reach checked semantic output");
 
         fs::remove_file(&path).unwrap();
@@ -4962,7 +5223,7 @@ mod tests {
         .unwrap();
 
         let error =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap_err();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -4999,7 +5260,7 @@ mod tests {
         .unwrap();
 
         let compiled =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::HIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -5052,7 +5313,7 @@ mod tests {
         .unwrap();
 
         let error =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap_err();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -5089,7 +5350,7 @@ mod tests {
         .unwrap();
 
         let compiled =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::HIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -5153,7 +5414,7 @@ mod tests {
         .unwrap();
 
         let compiled =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::HIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -5307,7 +5568,7 @@ mod tests {
         .unwrap();
 
         let compiled =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::HIR).unwrap();
 
         fs::remove_file(&path).unwrap();
 
@@ -5351,7 +5612,7 @@ mod tests {
         .unwrap();
 
         let error =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap_err();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -5389,7 +5650,7 @@ mod tests {
         .unwrap();
 
         let error =
-            compile_source_files(vec![path.clone()], Target::Host, EmitKind::HIR).unwrap_err();
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::HIR).unwrap_err();
 
         fs::remove_file(&path).unwrap();
 
@@ -5413,9 +5674,8 @@ mod tests {
         fs::write(&defining_path, "<<shared>>\n<<shared>>=\n    first\n").unwrap();
         fs::write(&missing_path, "<<shared>>\n").unwrap();
 
-        let error = compile_source_files(
+        let error = compile_source_files_for_hosted_test(
             vec![defining_path.clone(), missing_path.clone()],
-            Target::Host,
             EmitKind::HIR,
         )
         .unwrap_err();
@@ -5444,7 +5704,7 @@ mod tests {
         let source_path = workspace_path("examples/hello/src/hello/hello.lace.md");
 
         let compiled =
-            compile_source_files(vec![source_path], Target::Host, EmitKind::HIR).unwrap();
+            compile_source_files_for_hosted_test(vec![source_path], EmitKind::HIR).unwrap();
 
         assert_eq!(compiled.inputs().len(), 1);
         assert_eq!(compiled.lexed_code_blocks().len(), 2);
@@ -5705,7 +5965,14 @@ mod tests {
         };
         let compile_attempt = compile_validated_source_files(
             vec![path.clone()],
-            CompileOptions::new(Target::Host, EmitKind::HIR),
+            CompileOptions::new(
+                Target::Host,
+                EnvironmentProfile::HostedNativeTest,
+                EmitKind::HIR,
+            ),
+            EnvironmentProfile::HostedNativeTest
+                .resolve_for_target(Target::Host)
+                .expect("the hosted test environment should admit the host target"),
             &mut source_manager,
             compiler_sources,
         );
@@ -5716,7 +5983,13 @@ mod tests {
             .expect_err("the substituted compiler environment should fail compilation");
 
         (
-            CompileFailure::new(source_manager, compiler_sources.all().to_vec(), error),
+            CompileFailure::new(
+                Target::Host,
+                EnvironmentProfile::HostedNativeTest,
+                source_manager,
+                compiler_sources.all().to_vec(),
+                error,
+            ),
             compiler_sources,
         )
     }

@@ -164,17 +164,22 @@ impl CompileCommand {
             }
         };
 
-        // The prototype exposes no target-selection syntax yet, but the CLI
-        // still makes this boundary decision instead of asking a later
-        // compiler stage to infer the host target.
+        // The prototype exposes neither target nor environment selection at
+        // this command boundary yet. The CLI still makes both decisions
+        // explicitly for its driver request; the follow-up profile CLI
+        // contract replaces this temporary hosted choice with user input.
+        let target = Target::Host;
+        let environment_profile = lace_driver::EnvironmentProfile::HostedNativeTest;
         let driver_options = match emit {
             EmitKind::Executable => match output.as_ref() {
-                Some(output_path) => lace_driver::CompileOptions::new(Target::Host, emit.into())
-                    .with_output_path(output_path.clone()),
-                None => lace_driver::CompileOptions::new(Target::Host, emit.into()),
+                Some(output_path) => {
+                    lace_driver::CompileOptions::new(target, environment_profile, emit.into())
+                        .with_output_path(output_path.clone())
+                }
+                None => lace_driver::CompileOptions::new(target, environment_profile, emit.into()),
             },
             EmitKind::HIR | EmitKind::LIR | EmitKind::LLVMIR | EmitKind::Object => {
-                lace_driver::CompileOptions::new(Target::Host, emit.into())
+                lace_driver::CompileOptions::new(target, environment_profile, emit.into())
             }
         };
         let driver_options = native_inputs.into_iter().fold(

@@ -921,6 +921,7 @@ fn severity_name(severity: Severity) -> &'static str {
 fn failure_domain_name(domain: CompileFailureDomain) -> &'static str {
     match domain {
         CompileFailureDomain::Invocation => "invocation",
+        CompileFailureDomain::EnvironmentResolution => "environment",
         CompileFailureDomain::SourceLoading => "input",
         CompileFailureDomain::LiterateSource => "literate",
         CompileFailureDomain::Lexing => "lex",
@@ -945,6 +946,14 @@ mod tests {
     use lace_diagnostics::{Diagnostic, Label, Severity};
     use lace_source::BytePosition;
     use serde_json::json;
+
+    #[test]
+    fn environment_resolution_has_a_stable_wire_domain_name() {
+        assert_eq!(
+            failure_domain_name(CompileFailureDomain::EnvironmentResolution),
+            "environment"
+        );
+    }
 
     #[test]
     fn human_internal_failures_are_explicit_with_or_without_source_diagnostics() {
