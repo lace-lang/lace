@@ -28,7 +28,8 @@ use lace_codegen_llvm::{
 };
 use lace_diagnostics::{Diagnostic, Label, Severity};
 use lace_ir::{
-    GenericLIRLoweringError, GenericLIRProgram, MonomorphicLIRProgram, MonomorphizationError,
+    GenericLIRLoweringError, GenericLIRProgram, LIRForeignSymbolName, MonomorphicLIRProgram,
+    MonomorphizationError,
 };
 use lace_lex::{LexError, LexedCodeBlock};
 use lace_literate::{
@@ -111,6 +112,7 @@ pub struct CompileResult {
     checked_programs: Vec<CheckedProgram>,
     lowered_programs: Option<Vec<GenericLIRProgram>>,
     monomorphic_programs: Option<Vec<MonomorphicLIRProgram>>,
+    reachable_foreign_symbols: Vec<NativeSymbolName>,
     llvm_ir: Option<String>,
     object: Option<Vec<u8>>,
     executable_path: Option<PathBuf>,
@@ -238,6 +240,18 @@ impl CompileResult {
     /// not need to repeat generic selection or semantic lookup.
     pub fn monomorphic_programs(&self) -> Option<&[MonomorphicLIRProgram]> {
         self.monomorphic_programs.as_deref()
+    }
+
+    /// Returns exact symbol names projected from reachable foreign contracts.
+    ///
+    /// The inventory preserves first-reachability order and contains each
+    /// compatible exact symbol once. It is empty when the requested stage did
+    /// not seal a monomorphic program or when that program retains no reachable
+    /// foreign contract. Merely declaring a foreign function therefore does
+    /// not publish a native dependency.
+    ///
+    pub fn reachable_foreign_symbols(&self) -> &[NativeSymbolName] {
+        &self.reachable_foreign_symbols
     }
 
     /// Formats checked HIR modules as the textual `--emit hir` dump.
@@ -483,15 +497,23 @@ impl NativeLinkInputLayer {
 /// Exact bytes of one native symbol name in a link unit.
 ///
 /// Native symbol identity is byte-oriented and does not require Unicode. The
-/// current compiler publishes an empty reachable-symbol inventory; foreign
-/// lowering will construct these values when it begins emitting external
-/// references.
+/// driver constructs this projection only from a sealed program's canonical
+/// foreign-symbol contracts, never from source spelling or linker prose.
+///
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct NativeSymbolName {
     bytes: Box<[u8]>,
 }
 
 impl NativeSymbolName {
+    /// Retains one exact symbol already validated and canonicalized by LIR.
+    ///
+    fn from_sealed_lir_symbol(symbol: &LIRForeignSymbolName) -> Self {
+        Self {
+            bytes: symbol.as_bytes().into(),
+        }
+    }
+
     /// Returns the exact emitted symbol bytes.
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
@@ -1283,6 +1305,7 @@ impl ExecutableLinkFailure {
     fn new(
         resolved_environment: &ResolvedEnvironment,
         native_input_layers: NativeLinkInputLayerLayout,
+        reachable_foreign_symbols: &[NativeSymbolName],
         source: LinkError,
     ) -> Self {
         let executable_link_provider_selection = resolved_environment
@@ -1303,7 +1326,7 @@ impl ExecutableLinkFailure {
             executable_link_provider: executable_link_provider_selection.provider(),
             target: resolved_environment.target(),
             native_input_layers,
-            reachable_foreign_symbols: Vec::new(),
+            reachable_foreign_symbols: reachable_foreign_symbols.to_vec(),
             identified_unresolved_symbol: None,
             source,
         }
@@ -1355,10 +1378,12 @@ impl ExecutableLinkFailure {
         &self.link_request().native_inputs()[self.native_input_layers.artifact_end..]
     }
 
-    /// Returns exact symbols referenced by reachable foreign calls.
+    /// Returns exact symbol names projected from reachable foreign contracts.
     ///
-    /// This inventory is empty until foreign-call lowering begins publishing
-    /// external symbol references; emptiness is still explicit evidence.
+    /// Evidence-only reachability may retain a contract even when native code
+    /// emits no call or relocation for it. The inventory therefore describes
+    /// compiler-authored reachability evidence, not a linker inspection.
+    ///
     pub fn reachable_foreign_symbols(&self) -> &[NativeSymbolName] {
         &self.reachable_foreign_symbols
     }
@@ -2034,6 +2059,8 @@ fn compile_validated_source_files(
         lower_checked_programs(source_manager, &inputs, emit, &checked_programs)?;
     let monomorphic_programs =
         monomorphize_lowered_programs(source_manager, &inputs, emit, lowered_programs.as_deref())?;
+    let reachable_foreign_symbols =
+        collect_reachable_foreign_symbols(monomorphic_programs.as_deref());
     let llvm_ir = emit_llvm_ir(
         source_manager,
         &inputs,
@@ -2053,6 +2080,7 @@ fn compile_validated_source_files(
         object.as_deref(),
         options.output_path(),
         options.artifact_native_inputs(),
+        &reachable_foreign_symbols,
     )?;
     let object = if emit == EmitKind::Object {
         object
@@ -2076,6 +2104,7 @@ fn compile_validated_source_files(
         checked_programs,
         lowered_programs,
         monomorphic_programs,
+        reachable_foreign_symbols,
         llvm_ir,
         object,
         executable_path,
@@ -3138,6 +3167,32 @@ fn monomorphize_lowered_programs(
     Ok(Some(monomorphic_programs))
 }
 
+/// Projects sealed exact-symbol contracts into driver-owned build evidence.
+///
+/// A monomorphic program already checks compatibility, canonicalizes equal
+/// exact symbols, and orders the surviving contracts by first reachability.
+/// Native stages currently accept exactly one input program. A future
+/// multi-object build must define and validate cross-program ABI compatibility
+/// before joining inventories; byte-only deduplication here would conceal a
+/// conflict instead of checking it.
+///
+fn collect_reachable_foreign_symbols(
+    monomorphic_programs: Option<&[MonomorphicLIRProgram]>,
+) -> Vec<NativeSymbolName> {
+    let Some(monomorphic_programs) = monomorphic_programs else {
+        return Vec::new();
+    };
+    let [program] = monomorphic_programs else {
+        unreachable!("native emit validation admits exactly one input program")
+    };
+
+    program
+        .reachable_foreign_symbol_contracts()
+        .iter()
+        .map(|contract| NativeSymbolName::from_sealed_lir_symbol(contract.symbol()))
+        .collect()
+}
+
 fn validate_executable_entry_point(
     emit: EmitKind,
     checked_programs: &[CheckedProgram],
@@ -3191,6 +3246,7 @@ fn link_executable(
     object: Option<&[u8]>,
     output_path: Option<&Path>,
     artifact_native_inputs: &[NativeLinkInput],
+    reachable_foreign_symbols: &[NativeSymbolName],
 ) -> Result<Option<PathBuf>, CompileError> {
     if emit != EmitKind::Executable {
         return Ok(None);
@@ -3245,6 +3301,7 @@ fn link_executable(
                     source: ExecutableLinkFailure::new(
                         resolved_environment,
                         native_input_layer_layout,
+                        reachable_foreign_symbols,
                         source,
                     ),
                 }

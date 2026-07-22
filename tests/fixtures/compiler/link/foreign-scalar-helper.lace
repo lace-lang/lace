@@ -1,0 +1,50 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input}
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 0 -- %{artifact}
+// STDOUT: ""
+// STDERR: ""
+
+// The helper transports every initial scalar carrier across an explicitly
+// linked C boundary. record_scalar additionally surrounds its materialized
+// parameter with logical Unit slots and returns Unit: LLVM must omit those
+// arguments and use a C void result without suppressing the Lace call.
+
+import C
+import POSIX
+
+foreign("C", symbol: "lace_fixture_scalar_width")
+unsafe func scalar_width() -> C.Size;
+
+foreign("C", symbol: "lace_fixture_adjust_scalar")
+unsafe func adjust_scalar(
+    value input: C.Int,
+    width count: C.Size
+) -> POSIX.SSize;
+
+foreign("C", symbol: "lace_fixture_record_scalar")
+unsafe func record_scalar(
+    before erased_before: Unit,
+    result value: POSIX.SSize,
+    after erased_after: Unit
+);
+
+foreign("C", symbol: "lace_fixture_scalar_status")
+unsafe func scalar_status() -> C.Int;
+
+func main() -> Int32
+{
+    let count = unsafe scalar_width()
+    let result = unsafe adjust_scalar(value: 23, width: count)
+    unsafe record_scalar(before: (), result: result, after: ())
+
+    if C.equal(left: unsafe scalar_status(), right: 0) { return 0 }
+    return 1
+}

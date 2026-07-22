@@ -1,0 +1,32 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: compiler-failure -- %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --diagnostic-format json | %{filecheck-json-stderr} %s
+
+// CHECK: "failure_class":"environment"
+// CHECK: "domain":"link"
+// CHECK: "reason":"linker-exit"
+// CHECK: "reachable_foreign_symbols":[{"utf8":"lace_fixture_missing_first"},{"utf8":"lace_fixture_missing_second"}]
+// CHECK-NOT: "identified_unresolved_symbol"
+
+// Two compatible logical declarations prove exact-symbol deduplication. The
+// second distinct symbol proves that the failure inventory preserves the
+// sealed program's first-reachability order without parsing linker prose.
+
+foreign("C", symbol: "lace_fixture_missing_first")
+unsafe func missing_first(payload: Unit);
+
+foreign("C", symbol: "lace_fixture_missing_first")
+unsafe func missing_first_alias();
+
+foreign("C", symbol: "lace_fixture_missing_second")
+unsafe func missing_second();
+
+func main() -> Int32
+{
+    unsafe missing_first(())
+    unsafe missing_first_alias()
+    unsafe missing_second()
+    return 0
+}

@@ -1,0 +1,19 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 19 -- %{artifact}
+// STDOUT: ""
+// STDERR: ""
+
+// A checked but unreachable declaration is generic metadata only. It must not
+// produce a monomorphic symbol contract, LLVM declaration, native input, or
+// executable dependency.
+
+foreign("C", symbol: "lace_fixture_dormant_must_not_link")
+unsafe func dormant(payload: Unit);
+
+func main() -> Int32
+{
+    return 19
+}

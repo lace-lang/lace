@@ -1,0 +1,24 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: compiler-failure -- %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} 2>&1 | %{filecheck} %s
+
+// CHECK: link evidence:
+// CHECK: reason: linker-exit
+// CHECK: reachable foreign symbols:
+// CHECK-NEXT: - b"lace_fixture_missing_first"
+// CHECK-NOT: identified unresolved symbol:
+
+foreign("C", symbol: "lace_fixture_missing_first")
+unsafe func missing_first(payload: Unit);
+
+foreign("C", symbol: "lace_fixture_missing_first")
+unsafe func missing_first_alias();
+
+func main() -> Int32
+{
+    unsafe missing_first(())
+    unsafe missing_first_alias()
+    return 0
+}
