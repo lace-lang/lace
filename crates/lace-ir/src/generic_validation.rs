@@ -1295,6 +1295,9 @@ mod cfg_contract;
 mod external_call_contract;
 
 #[cfg(test)]
+mod external_witness_contract;
+
+#[cfg(test)]
 mod tests {
     use std::any::Any;
     use std::panic::{catch_unwind, AssertUnwindSafe};

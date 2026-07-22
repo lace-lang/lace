@@ -1482,6 +1482,12 @@ impl LinkageEncoder<'_> {
                         self.environment(environment),
                     ],
                 ),
+                CanonicalRequirementImplementationReference::ForeignFunction(_)
+                | CanonicalRequirementImplementationReference::TargetOperation(_) => {
+                    unreachable!(
+                        "specialization planning rejects external witness targets before publishing a monomorphization plan"
+                    )
+                }
                 CanonicalRequirementImplementationReference::KernelIntrinsic(intrinsic) => {
                     fields("x", [intrinsic.stable_code().to_owned()])
                 }

@@ -1661,13 +1661,6 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .lookup_direct(implementation.member_scope, &name),
         );
         if let Some(selected) = self.exact_requirement_match(&direct, expected) {
-            if !self.validate_requirement_implementation_capability(
-                inference_root,
-                requirement,
-                selected,
-            ) {
-                return None;
-            }
             return Some(SelectedRequirementImplementation {
                 declaration: selected,
                 provenance: RequirementImplementationProvenance::DirectMember,
@@ -1684,19 +1677,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .lookup(implementation.telescope_scope, &name),
         );
         match self.exact_requirement_match(&visible, expected) {
-            Some(selected) => {
-                if !self.validate_requirement_implementation_capability(
-                    inference_root,
-                    requirement,
-                    selected,
-                ) {
-                    return None;
-                }
-                Some(SelectedRequirementImplementation {
-                    declaration: selected,
-                    provenance: RequirementImplementationProvenance::LexicalFallback,
-                })
-            }
+            Some(selected) => Some(SelectedRequirementImplementation {
+                declaration: selected,
+                provenance: RequirementImplementationProvenance::LexicalFallback,
+            }),
             None => {
                 // A poisoned candidate's signature query already diagnosed the
                 // root semantic failure. Otherwise report one conformance error,
@@ -1743,62 +1727,6 @@ impl<'syntax> SemanticChecker<'syntax> {
             "a validated namespace cannot contain two signatures equivalent to one requirement"
         );
         selected
-    }
-
-    /// Stops exact callable matches that generic LIR cannot retain as evidence.
-    ///
-    /// Foreign functions and target operations remain ordinary direct callables
-    /// and therefore participate fully in exact requirement matching. Current
-    /// generic LIR has no witness-table representation for either kind, however.
-    /// Rejecting the already-selected candidate here prevents publication of a
-    /// conformance template that would later violate lowering invariants. Issue
-    /// later implementation owns removing this compiler capability boundary; it is not a Lace
-    /// language restriction.
-    fn validate_requirement_implementation_capability(
-        &mut self,
-        inference_root: &ActiveInferenceRoot,
-        requirement: &ProtocolRequirementSignature,
-        selected: DeclRef,
-    ) -> bool {
-        let content = self
-            .declarations
-            .content(selected.content())
-            .expect("an exact requirement match retains indexed content");
-        let (kind, candidate_label) = match content.kind() {
-            DeclContentKind::ForeignFunction(_) => (
-                "foreign function",
-                "this exact requirement match is a foreign function",
-            ),
-            DeclContentKind::TargetOperation(_) => (
-                "target operation",
-                "this exact requirement match is a target operation",
-            ),
-            _ => return true,
-        };
-        let selected_span = self
-            .diagnostic_name_span_for_declaration(selected)
-            .unwrap_or_else(|| self.declaration_span(selected));
-        let requirement = requirement.contract().exposed_declaration();
-        let requirement_span = self
-            .diagnostic_name_span_for_declaration(requirement)
-            .unwrap_or_else(|| self.declaration_span(requirement));
-        self.emit_inference_diagnostic(
-            inference_root,
-            Diagnostic::new(
-                Severity::Error,
-                format!("generic LIR cannot retain {kind} requirement implementations yet"),
-                Label::new(selected_span, candidate_label),
-            )
-            .with_secondary_label(Label::new(
-                requirement_span,
-                "selected to satisfy this interface requirement",
-            ))
-            .with_note(
-                "direct calls remain supported; generic LIR cannot retain this callable in conformance evidence yet",
-            )
-            .with_note("later implementation owns foreign and target-operation generic-LIR representation"),
-        );
-        false
     }
 
     fn requirement_candidates(

@@ -1094,6 +1094,20 @@ impl<'program> GenericLIRTreeDumper<'program> {
                     .unwrap_or_else(|| format!("generic#{}", reference.generic().index()));
                 self.render_under_environment(name, reference.environment())
             }
+            GenericLIRRequirementImplementationReference::ForeignFunction(foreign) => {
+                let foreign = self
+                    .program
+                    .foreign_function_declaration(foreign)
+                    .expect("foreign witness targets resolve in the same program");
+                format!("foreign {}", self.declaration_name(foreign.declaration()))
+            }
+            GenericLIRRequirementImplementationReference::TargetOperation(operation) => {
+                let operation = self
+                    .program
+                    .target_operation_declaration(operation)
+                    .expect("target-operation witness targets resolve in the same program");
+                format!("target {}", operation.kind().qualified_name())
+            }
             GenericLIRRequirementImplementationReference::KernelIntrinsic(intrinsic) => {
                 kernel_intrinsic_name(intrinsic).to_owned()
             }

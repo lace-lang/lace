@@ -2304,40 +2304,14 @@ impl<'program> Lowerer<'program> {
                 ))
             }
             DeclContentKind::ForeignFunction(foreign) => {
-                let checked = self
-                    .program
-                    .foreign_function(foreign.foreign_function())
-                    .expect("foreign content resolves through its checked declaration store");
-                assert_eq!(
-                    checked.declaration().content(),
-                    reference.content(),
-                    "a foreign call selects the declaration stored with its linkage contract",
-                );
-                // Occurrence substitutions may retain a generic caller's
-                // context. The initial foreign signature has no binders of its
-                // own, so that context does not distinguish callable identity.
-                let id = *self
-                    .foreign_function_declaration_ids
-                    .get(&foreign.foreign_function())
-                    .expect("every checked foreign callable has a reserved generic-LIR identity");
-                GenericLIRCallableReference::ForeignFunction(id)
+                GenericLIRCallableReference::ForeignFunction(
+                    self.lower_foreign_function_identity(reference, foreign.foreign_function()),
+                )
             }
             DeclContentKind::TargetOperation(operation) => {
-                let operation = operation.operation();
-                assert_eq!(
-                    operation.declaration().content(),
-                    reference.content(),
-                    "a target-operation call selects its authenticated declaration",
-                );
-                // Target operations likewise own closed logical signatures;
-                // caller-context substitutions are not part of their identity.
-                let id = *self
-                    .target_operation_declaration_ids
-                    .get(&operation)
-                    .expect(
-                        "every authenticated target callable has a reserved generic-LIR identity",
-                    );
-                GenericLIRCallableReference::TargetOperation(id)
+                GenericLIRCallableReference::TargetOperation(
+                    self.lower_target_operation_identity(reference, operation.operation()),
+                )
             }
             DeclContentKind::KernelIntrinsic(intrinsic) => {
                 self.ensure_reference(reference);
@@ -2347,31 +2321,96 @@ impl<'program> Lowerer<'program> {
         }
     }
 
+    /// Resolves one selected foreign occurrence to its reserved closed identity.
+    ///
+    /// A use may inherit substitutions from its generic caller, but foreign
+    /// declarations currently own no binders. Their checked declaration and
+    /// linkage record therefore define identity independently of the use-site
+    /// environment.
+    fn lower_foreign_function_identity(
+        &self,
+        reference: DeclRef,
+        foreign: ForeignFunctionID,
+    ) -> GenericLIRForeignFunctionDeclarationID {
+        let checked = self
+            .program
+            .foreign_function(foreign)
+            .expect("foreign content resolves through its checked declaration store");
+        assert_eq!(
+            checked.declaration().content(),
+            reference.content(),
+            "a selected foreign callable retains the declaration stored with its linkage contract",
+        );
+        *self
+            .foreign_function_declaration_ids
+            .get(&foreign)
+            .expect("every checked foreign callable has a reserved generic-LIR identity")
+    }
+
+    /// Resolves one selected target operation to its authenticated inventory ID.
+    ///
+    /// Target operations have closed logical signatures and no caller-owned
+    /// substitutions. The semantic declaration equality check prevents a
+    /// selected occurrence from being paired with unrelated target metadata.
+    fn lower_target_operation_identity(
+        &self,
+        reference: DeclRef,
+        operation: TargetOperationID,
+    ) -> GenericLIRTargetOperationDeclarationID {
+        assert_eq!(
+            operation.declaration().content(),
+            reference.content(),
+            "a selected target operation retains its authenticated declaration",
+        );
+        *self
+            .target_operation_declaration_ids
+            .get(&operation)
+            .expect("every authenticated target callable has a reserved generic-LIR identity")
+    }
+
     /// Preserves a selected witness-table entry at its declaration boundary.
     ///
     /// Generic protocol requirements are satisfied by generic declaration
-    /// wrappers, not by a function that can already be invoked. Runtime calls
-    /// never take this path; their semantic callee is necessarily the inner
-    /// function under a complete substitution environment.
+    /// wrappers, not by functions that can already be invoked. Foreign and
+    /// target providers instead retain the same closed inventory identities as
+    /// direct calls. Runtime calls never take this path: their semantic callee
+    /// is already the executable inner declaration selected under a complete
+    /// substitution environment.
     fn lower_requirement_implementation(
         &mut self,
         reference: DeclRef,
     ) -> GenericLIRRequirementImplementationReference {
-        self.ensure_reference(reference);
         match self.content(reference.content()).kind().clone() {
-            DeclContentKind::Function(_) => GenericLIRRequirementImplementationReference::Function(
-                GenericLIRFunctionReference::new(
-                    self.ensure_function(reference.content()),
-                    self.ensure_environment(reference.substitutions()),
-                ),
-            ),
-            DeclContentKind::Generic(_) => GenericLIRRequirementImplementationReference::Generic(
-                GenericLIRGenericReference::new(
-                    self.ensure_generic(reference.content()),
-                    self.ensure_environment(reference.substitutions()),
-                ),
-            ),
+            DeclContentKind::Function(_) => {
+                self.ensure_reference(reference);
+                GenericLIRRequirementImplementationReference::Function(
+                    GenericLIRFunctionReference::new(
+                        self.ensure_function(reference.content()),
+                        self.ensure_environment(reference.substitutions()),
+                    ),
+                )
+            }
+            DeclContentKind::Generic(_) => {
+                self.ensure_reference(reference);
+                GenericLIRRequirementImplementationReference::Generic(
+                    GenericLIRGenericReference::new(
+                        self.ensure_generic(reference.content()),
+                        self.ensure_environment(reference.substitutions()),
+                    ),
+                )
+            }
+            DeclContentKind::ForeignFunction(foreign) => {
+                GenericLIRRequirementImplementationReference::ForeignFunction(
+                    self.lower_foreign_function_identity(reference, foreign.foreign_function()),
+                )
+            }
+            DeclContentKind::TargetOperation(operation) => {
+                GenericLIRRequirementImplementationReference::TargetOperation(
+                    self.lower_target_operation_identity(reference, operation.operation()),
+                )
+            }
             DeclContentKind::KernelIntrinsic(intrinsic) => {
+                self.ensure_reference(reference);
                 GenericLIRRequirementImplementationReference::KernelIntrinsic(lower_kernel(
                     intrinsic.intrinsic(),
                 ))

@@ -20,12 +20,13 @@
 //! values without choosing physical ABI layouts. Checked foreign declarations
 //! likewise retain distinct Lace identity, source provenance, logical
 //! signature, exact symbol contract, and both checked ABI views as inert
-//! metadata. Direct calls name foreign declarations and authenticated target
-//! operations without turning either into an ordinary function template;
-//! later specialization still decides whether those callable kinds can enter a
-//! monomorphic program. Logical types that lack a monomorphic runtime
-//! representation stop at that later publication seal. Neither boundary
-//! escapes a partial or silently incomplete program.
+//! metadata. Direct calls and selected protocol-witness entries name foreign
+//! declarations and authenticated target operations without turning either
+//! into an ordinary function template; later specialization still decides
+//! whether those callable kinds can enter a monomorphic program. Logical types
+//! that lack a monomorphic runtime representation stop at that later
+//! publication seal. Neither boundary escapes a partial or silently incomplete
+//! program.
 //!
 //! Lowering is intentionally distinct from monomorphization. A generic body is
 //! translated once under rigid binders; calls retain a template identity plus

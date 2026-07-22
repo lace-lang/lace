@@ -414,6 +414,32 @@ impl GenericLIRProgram {
         self.assert_structural_invariants();
     }
 
+    /// Replaces one selected witness target and repeats the publication seal.
+    ///
+    /// The requirement identity, position, proposition, and conformance
+    /// implementation remain untouched. This test-only hook therefore exposes
+    /// exactly the ownership axis needed to prove that a phase-owned external
+    /// callable cannot be transplanted from another generic-LIR program.
+    #[cfg(test)]
+    pub(crate) fn replace_test_witness_requirement_implementation(
+        &mut self,
+        witness: GenericLIRConformanceWitnessID,
+        requirement_ordinal: usize,
+        implementation: GenericLIRRequirementImplementationReference,
+    ) {
+        assert_eq!(
+            witness.owner, self.id,
+            "a replacement witness belongs to this program",
+        );
+        let mapping = self
+            .conformance_witnesses
+            .get_mut(witness.index())
+            .and_then(|witness| witness.requirements.get_mut(requirement_ordinal))
+            .expect("a replacement names an existing witness requirement");
+        mapping.implementation = implementation;
+        self.assert_structural_invariants();
+    }
+
     /// Replaces one nominal definition without resealing it for validator tests.
     ///
     /// Malformed-definition contracts need to present deliberately inconsistent
@@ -1578,45 +1604,37 @@ impl GenericLIRProgram {
             );
             self.environment(mapping.requirement().environment())
                 .expect("specialized requirement environments belong to their program");
+
+            // Semantic checking has already selected this exact declaration
+            // under the implementation's two-tier visibility rules. Generic
+            // LIR proves only that the copied identity and any substitution
+            // environment resolve in this program; re-deriving direct-member
+            // or lexical-fallback provenance here would create a competing
+            // conformance-selection algorithm.
             match mapping.implementation() {
                 GenericLIRRequirementImplementationReference::Function(reference) => {
-                    let function = self
-                        .function(reference.template())
+                    self.function(reference.template())
                         .expect("witness callables belong to their generic LIR program");
                     self.environment(reference.environment())
                         .expect("witness callable environments belong to their program");
-                    assert!(
-                        implementation.direct_members().iter().any(|member| {
-                            self.declaration_is_content_of(function.declaration(), *member)
-                        }),
-                        "a function witness names a direct member of its implementation"
-                    );
                 }
                 GenericLIRRequirementImplementationReference::Generic(reference) => {
-                    let generic = self
-                        .generic(reference.generic())
+                    self.generic(reference.generic())
                         .expect("generic witnesses belong to their generic LIR program");
                     self.environment(reference.environment())
                         .expect("generic witness environments belong to their program");
-                    assert!(
-                        implementation.direct_members().iter().any(|member| {
-                            self.declaration_is_content_of(generic.declaration(), *member)
-                        }),
-                        "a generic witness names a direct member of its implementation"
+                }
+                GenericLIRRequirementImplementationReference::ForeignFunction(foreign) => {
+                    self.foreign_function_declaration(foreign).expect(
+                        "foreign requirement implementations belong to their generic LIR program",
                     );
                 }
-                GenericLIRRequirementImplementationReference::KernelIntrinsic(intrinsic) => {
-                    assert!(
-                        implementation.direct_members().iter().any(|member| {
-                            matches!(
-                                self.declaration(*member).map(GenericLIRDeclaration::kind),
-                                Some(GenericLIRDeclarationKind::KernelIntrinsic(member_intrinsic))
-                                    if member_intrinsic == intrinsic
-                            )
-                        }),
-                        "a kernel witness names a matching direct implementation member"
+                GenericLIRRequirementImplementationReference::TargetOperation(operation) => {
+                    self.target_operation_declaration(operation).expect(
+                        "target-operation requirement implementations belong to their generic LIR program",
                     );
                 }
+                GenericLIRRequirementImplementationReference::KernelIntrinsic(_) => {}
             }
         }
     }
@@ -3293,18 +3311,22 @@ pub enum GenericLIRCallableReference {
     KernelIntrinsic(GenericLIRKernelIntrinsic),
 }
 
-/// An exact declaration selected for one protocol requirement.
+/// An exact callable declaration selected for one protocol requirement.
 ///
 /// Runtime calls always identify an already-applied function template through
 /// [`GenericLIRCallableReference`]. A protocol requirement may itself be
 /// generic, however, in which case its witness table must retain the selected
 /// generic wrapper so later specialization can apply the requirement's local
-/// arguments parametrically. Keeping that case distinct prevents an
-/// unspecialized generic from masquerading as an invocable runtime function.
+/// arguments parametrically. Bodyless foreign declarations and authenticated
+/// target operations instead carry their closed, program-owned inventory
+/// identities. Keeping all five cases distinct prevents an unspecialized
+/// generic or an external callable from masquerading as a defined function.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum GenericLIRRequirementImplementationReference {
     Function(GenericLIRFunctionReference),
     Generic(GenericLIRGenericReference),
+    ForeignFunction(GenericLIRForeignFunctionDeclarationID),
+    TargetOperation(GenericLIRTargetOperationDeclarationID),
     KernelIntrinsic(GenericLIRKernelIntrinsic),
 }
 

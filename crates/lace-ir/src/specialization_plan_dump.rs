@@ -336,6 +336,22 @@ pub(crate) fn format_witness(
                     generic_name(program, generic),
                     format_environment(program, plan, environment)
                 ),
+                CanonicalRequirementImplementationReference::ForeignFunction(foreign) => {
+                    let foreign = program
+                        .foreign_function_declaration(foreign)
+                        .expect("a closed foreign witness target belongs to its source program");
+                    format!(
+                        "foreign {} [symbol: `{}`]",
+                        declaration_name(program, foreign.declaration()),
+                        foreign.linkage().symbol(),
+                    )
+                }
+                CanonicalRequirementImplementationReference::TargetOperation(operation) => {
+                    let operation = program
+                        .target_operation_declaration(operation)
+                        .expect("a closed target-operation witness belongs to its source program");
+                    format!("target {}", operation.kind().qualified_name())
+                }
                 CanonicalRequirementImplementationReference::KernelIntrinsic(intrinsic) => {
                     format!("kernel::{}", intrinsic.stable_code())
                 }

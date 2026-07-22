@@ -22,9 +22,11 @@
 //!
 //! Reachability discovery precedes runtime-type closure. It follows ordinary
 //! calls and selected evidence edges while inventorying unsupported bodyless
-//! calls in generic-LIR evaluation order. If any are reachable, planning
-//! returns the complete capability-diagnostic batch before attempting target
-//! representation closure or publishing any part of a plan.
+//! calls in generic-LIR evaluation order. Direct source calls contribute a
+//! complete capability-diagnostic batch. A bodyless callable selected through
+//! a protocol witness instead stops when its exact positional requirement
+//! target becomes reachable. Both paths diagnose before target representation
+//! closure or publication of any part of a plan.
 //! Branch arguments need no redundant type record: each argument names a
 //! definition whose closed type is already recorded in the same function
 //! closure, while the destination parameter records the required closed type.
@@ -543,6 +545,13 @@ impl CanonicalDeclarationReference {
 }
 
 /// A selected witness implementation after substitution closure.
+///
+/// Function and generic references carry the canonical environments that close
+/// their enclosing binders. Foreign declarations and target operations have
+/// closed logical signatures already, so their program-owned identities cross
+/// this boundary without an invented substitution frame. They remain distinct
+/// here even though the current planner rejects them before constructing a
+/// [`PlannedCallable`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum CanonicalRequirementImplementationReference {
     Function {
@@ -553,6 +562,8 @@ pub enum CanonicalRequirementImplementationReference {
         generic: GenericLIRGenericID,
         environment: CanonicalSpecializationEnvironmentID,
     },
+    ForeignFunction(GenericLIRForeignFunctionDeclarationID),
+    TargetOperation(GenericLIRTargetOperationDeclarationID),
     KernelIntrinsic(GenericLIRKernelIntrinsic),
 }
 
@@ -1026,8 +1037,9 @@ impl<'program> Planner<'program> {
         let context = self.context_for_environment(key.environment);
         let declaration_span = function.source_span();
 
+        let evidence_source_span = self.evidence_reachability_span(instance_id, declaration_span);
         let evidence =
-            self.plan_conformance_evidence(instance_id, key.environment, declaration_span)?;
+            self.plan_conformance_evidence(instance_id, key.environment, evidence_source_span)?;
         self.instances[instance_id.index].evidence = evidence;
         if let Some(recursive_span) = self.changing_key_path_span() {
             return Err(self.diagnostic(
@@ -1105,6 +1117,28 @@ impl<'program> Planner<'program> {
         }
         self.instances[instance_id.index].calls = calls;
         Ok(())
+    }
+
+    /// Returns the source edge that made an instance's conformance evidence reachable.
+    ///
+    /// A call-origin instance uses that call, and a requirement implementation
+    /// inherits the source edge already carried by its evidence origin. Thus a
+    /// nested witness is blamed on the nearest source edge that introduced its
+    /// concrete evidence, rather than on the reached template declaration.
+    /// Roots have no incoming edge, so their declaration is the only anchor.
+    fn evidence_reachability_span(
+        &self,
+        instance: PlannedFunctionInstanceID,
+        declaration_span: Option<Span>,
+    ) -> Option<Span> {
+        let origin = self.instances[instance.index].origin;
+        match origin {
+            PlannedFunctionOrigin::Root { source_span, .. }
+            | PlannedFunctionOrigin::Call { source_span, .. }
+            | PlannedFunctionOrigin::Evidence { source_span, .. } => {
+                source_span.or(declaration_span)
+            }
+        }
     }
 
     /// Closes runtime definition types after call-kind capability validation.
@@ -1333,6 +1367,17 @@ impl<'program> Planner<'program> {
                     "native specialization cannot seal a generic protocol requirement implementation",
                     generic_span,
                     "this selected implementation still requires call-site generic arguments",
+                ));
+            }
+            CanonicalRequirementImplementationReference::ForeignFunction(foreign) => {
+                return Err(
+                    self.foreign_requirement_implementation_diagnostic(foreign, source_span)
+                );
+            }
+            CanonicalRequirementImplementationReference::TargetOperation(operation) => {
+                return Err(self.target_operation_requirement_implementation_diagnostic(
+                    operation,
+                    source_span,
                 ));
             }
             CanonicalRequirementImplementationReference::KernelIntrinsic(intrinsic) => {
@@ -1852,6 +1897,12 @@ impl<'program> Planner<'program> {
                         environment,
                     }
                 }
+                GenericLIRRequirementImplementationReference::ForeignFunction(foreign) => {
+                    CanonicalRequirementImplementationReference::ForeignFunction(foreign)
+                }
+                GenericLIRRequirementImplementationReference::TargetOperation(operation) => {
+                    CanonicalRequirementImplementationReference::TargetOperation(operation)
+                }
                 GenericLIRRequirementImplementationReference::KernelIntrinsic(intrinsic) => {
                     CanonicalRequirementImplementationReference::KernelIntrinsic(intrinsic)
                 }
@@ -1938,16 +1989,20 @@ impl<'program> Planner<'program> {
         }
     }
 
-    /// Builds the deferred-lowering diagnostic for one reachable foreign call.
-    fn foreign_function_call_diagnostic(
+    /// Formats the two namespaces that identify one foreign callable to a reader.
+    ///
+    /// The Lace binding explains which declaration semantic checking selected;
+    /// the exact external symbol explains which native entity that declaration
+    /// will eventually invoke. Keeping this resolution in one place makes
+    /// direct-call and witness-target diagnostics describe the same identity.
+    fn foreign_function_diagnostic_identity(
         &self,
         foreign: GenericLIRForeignFunctionDeclarationID,
-        source_span: Option<Span>,
-    ) -> Diagnostic {
+    ) -> String {
         let foreign = self
             .program
             .foreign_function_declaration(foreign)
-            .expect("a reachable foreign call belongs to its generic LIR program");
+            .expect("a reachable foreign callable belongs to its generic LIR program");
         let declaration = self
             .program
             .declaration(foreign.declaration())
@@ -1961,19 +2016,47 @@ impl<'program> Planner<'program> {
             .text()
             .expect("a foreign function has a source-level binding name");
         let symbol = foreign.linkage().symbol();
-        let span = source_span.expect("reachable source generic LIR has a diagnostic anchor");
+        format!("foreign function `{name}` (symbol `{symbol}`)")
+    }
 
-        Diagnostic::new(
-            Severity::Error,
+    /// Returns the authenticated qualified name of one reachable target operation.
+    fn target_operation_diagnostic_name(
+        &self,
+        operation: GenericLIRTargetOperationDeclarationID,
+    ) -> &'static str {
+        self.program
+            .target_operation_declaration(operation)
+            .expect("a reachable target operation belongs to its generic LIR program")
+            .kind()
+            .qualified_name()
+    }
+
+    /// Builds one source-anchored diagnostic for the deferred later implementation boundary.
+    fn external_call_capability_diagnostic(
+        &self,
+        message: &str,
+        source_span: Option<Span>,
+        label: String,
+    ) -> Diagnostic {
+        let span = source_span.expect("reachable source generic LIR has a diagnostic anchor");
+        Diagnostic::new(Severity::Error, message, Label::new(span, label))
+            .with_note("monomorphic external-call sealing is deferred to later implementation")
+    }
+
+    /// Builds the deferred-lowering diagnostic for one reachable foreign call.
+    fn foreign_function_call_diagnostic(
+        &self,
+        foreign: GenericLIRForeignFunctionDeclarationID,
+        source_span: Option<Span>,
+    ) -> Diagnostic {
+        let identity = self.foreign_function_diagnostic_identity(foreign);
+        self.external_call_capability_diagnostic(
             "native specialization cannot seal foreign function calls yet",
-            Label::new(
-                span,
-                format!(
-                    "this reachable call to foreign function `{name}` (symbol `{symbol}`) requires monomorphic external-call lowering"
-                ),
+            source_span,
+            format!(
+                "this reachable call to {identity} requires monomorphic external-call lowering"
             ),
         )
-        .with_note("monomorphic external-call sealing is deferred to later implementation")
     }
 
     /// Builds the deferred-lowering diagnostic for one target operation call.
@@ -1982,24 +2065,50 @@ impl<'program> Planner<'program> {
         operation: GenericLIRTargetOperationDeclarationID,
         source_span: Option<Span>,
     ) -> Diagnostic {
-        let operation = self
-            .program
-            .target_operation_declaration(operation)
-            .expect("a reachable target-operation call belongs to its generic LIR program");
-        let name = operation.kind().qualified_name();
-        let span = source_span.expect("reachable source generic LIR has a diagnostic anchor");
-
-        Diagnostic::new(
-            Severity::Error,
+        let name = self.target_operation_diagnostic_name(operation);
+        self.external_call_capability_diagnostic(
             "native specialization cannot seal target-operation calls yet",
-            Label::new(
-                span,
-                format!(
-                    "this reachable call to `{name}` requires monomorphic target-operation lowering"
-                ),
+            source_span,
+            format!(
+                "this reachable call to `{name}` requires monomorphic target-operation lowering"
             ),
         )
-        .with_note("monomorphic external-call sealing is deferred to later implementation")
+    }
+
+    /// Diagnoses a reachable witness entry whose selected target is foreign.
+    fn foreign_requirement_implementation_diagnostic(
+        &self,
+        foreign: GenericLIRForeignFunctionDeclarationID,
+        source_span: Option<Span>,
+    ) -> MonomorphizationPlanningError {
+        let identity = self.foreign_function_diagnostic_identity(foreign);
+        MonomorphizationPlanningError {
+            diagnostics: vec![self.external_call_capability_diagnostic(
+                "native specialization cannot seal a foreign-function protocol requirement implementation",
+                source_span,
+                format!(
+                    "this call makes conformance evidence selecting {identity} reachable"
+                ),
+            )],
+        }
+    }
+
+    /// Diagnoses a reachable witness entry whose selected target is target-provided.
+    fn target_operation_requirement_implementation_diagnostic(
+        &self,
+        operation: GenericLIRTargetOperationDeclarationID,
+        source_span: Option<Span>,
+    ) -> MonomorphizationPlanningError {
+        let name = self.target_operation_diagnostic_name(operation);
+        MonomorphizationPlanningError {
+            diagnostics: vec![self.external_call_capability_diagnostic(
+                "native specialization cannot seal a target-operation protocol requirement implementation",
+                source_span,
+                format!(
+                    "this call makes conformance evidence selecting target operation `{name}` reachable"
+                ),
+            )],
+        }
     }
 }
 

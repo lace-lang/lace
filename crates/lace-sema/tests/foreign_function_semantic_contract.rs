@@ -17,14 +17,14 @@ use lace_frontend_test_support::parse_plain_module;
 use lace_literate::DocumentCodeBlock;
 use lace_sema::{
     check_module, check_modules_with_prelude_and_scraps, check_modules_with_scrap_input,
-    check_semantic_program, dump_hir_program, CallableEffects, CheckedProgram, DeclContentKind,
-    EnvironmentModuleRole, EnvironmentModuleSyntaxInput, ForeignABICompatibilitySignature,
-    ForeignABILoweringSignature, ForeignABIResult, ForeignABIValueType, ForeignFunctionID,
-    ForeignFunctionStore, HIRCallAuthorization, HIRCallExpression, HIRDeclaration, HIRExpression,
-    HIRFunction, HIRStatement, KernelSyntaxInput, KnownEnvironmentModule, LogicalModuleSyntaxInput,
-    ModuleSyntaxInput, ParsedScrapSyntaxInput, PreludeSyntaxInput, SemanticError,
-    SemanticProgramCheckError, SemanticProgramInput, TargetCarrier, TypeConvertibilityWitness,
-    EMBEDDED_PRELUDE_SOURCE,
+    check_semantic_program, dump_hir_program, CallableEffects, CheckedProgram, ConformanceEvidence,
+    DeclContentKind, EnvironmentModuleRole, EnvironmentModuleSyntaxInput,
+    ForeignABICompatibilitySignature, ForeignABILoweringSignature, ForeignABIResult,
+    ForeignABIValueType, ForeignFunctionID, ForeignFunctionStore, HIRCallAuthorization,
+    HIRCallExpression, HIRDeclaration, HIRExpression, HIRFunction, HIRStatement, KernelSyntaxInput,
+    KnownEnvironmentModule, LogicalModuleSyntaxInput, ModuleSyntaxInput, ParsedScrapSyntaxInput,
+    PreludeSyntaxInput, SemanticError, SemanticProgramCheckError, SemanticProgramInput,
+    TargetCarrier, TargetOperation, TypeConvertibilityWitness, EMBEDDED_PRELUDE_SOURCE,
 };
 use lace_source::{BytePosition, SourceID, SourceManager, Span};
 use lace_syntax::{parse_resolved_declaration_scrap_reference, DeclarationSyntax};
@@ -640,40 +640,48 @@ fn effect_authorization_partitions_ordinary_and_foreign_overloads() {
 }
 
 #[test]
-fn an_exact_foreign_requirement_match_stops_at_the_generic_lir_capability_boundary() {
+fn an_exact_foreign_requirement_match_enters_checked_conformance_evidence() {
     if !host_supports_c_foreign_calls() {
         return;
     }
     let source = "foreign(\"C\", symbol: \"release_symbol\") unsafe func release();\n\
                   interface Resource { unsafe func release() -> Unit }\n\
-                  implement Resource for Int32 {}\n";
-    let error = check_plain_error(source);
+                  implement Resource for Int32 {}\n\
+                  func retain<T: Resource>(value: T) -> T { return value }\n\
+                  func use(value: Int32) -> Int32 { return retain(value) }\n";
+    let checked = check_plain(source);
+    let foreign = only_foreign(&checked);
+    let call = returned_call(function_named(&checked, "use"));
+    let [ConformanceEvidence::Concrete(witness)] = call.evidence_arguments() else {
+        panic!("the concrete Resource application should retain one selected witness");
+    };
+    let witness = checked
+        .protocols()
+        .witness(*witness)
+        .expect("checked HIR evidence should resolve through the protocol store");
+    let [mapping] = witness.requirement_implementations() else {
+        panic!("Resource evidence should map its sole requirement");
+    };
 
     assert_eq!(
-        only_diagnostic(&error).message(),
-        "generic LIR cannot retain foreign function requirement implementations yet",
-        "the exact match should stop at its explicit lowering capability boundary",
+        mapping.implementation(),
+        foreign.declaration(),
+        "the witness must retain the exact selected foreign declaration",
     );
-    let diagnostic = only_diagnostic(&error);
-    assert_span_matches(diagnostic.primary().span(), source, "release", 1);
-    assert_span_matches(
-        diagnostic.secondary_labels()[0].span(),
-        source,
-        "release",
-        2,
-    );
-    assert!(diagnostic
-        .notes()
-        .iter()
-        .any(|note| note.message().contains("direct calls remain supported")));
-    assert!(diagnostic
-        .notes()
-        .iter()
-        .any(|note| note.message().contains("later implementation")));
+    let content = checked
+        .declarations()
+        .content(mapping.implementation().content())
+        .expect("the selected foreign declaration should remain indexed");
+    let DeclContentKind::ForeignFunction(selected) = content.kind() else {
+        panic!("the witness target should remain a distinct foreign callable");
+    };
+    assert_eq!(selected.foreign_function(), foreign.id());
+    assert_eq!(foreign.signature().effects(), CallableEffects::UNSAFE);
+    assert_eq!(foreign.linkage().symbol().as_bytes(), b"release_symbol");
 }
 
 #[test]
-fn an_exact_target_operation_requirement_match_stops_at_the_same_capability_boundary() {
+fn an_exact_target_operation_requirement_match_enters_checked_conformance_evidence() {
     if !host_supports_c_foreign_calls() {
         return;
     }
@@ -682,31 +690,46 @@ fn an_exact_target_operation_requirement_match_stops_at_the_same_capability_boun
          interface TargetEquality {{\n\
              func equal(left lhs: Int, right rhs: Int) -> Bool\n\
          }}\n\
-         implement TargetEquality for Unit {{}}\n"
+         implement TargetEquality for Unit {{}}\n\
+         func retain<T: TargetEquality>(value: T) -> T {{ return value }}\n"
     );
-    let error = match check_program_with_environment_sources(&c_source, POSIX_SOURCE, "import C\n")
-        .expect_err("target operations cannot enter generic-LIR witness tables yet")
-    {
-        SemanticProgramCheckError::Semantic(error) => error,
-        other => panic!("the target-operation fixture expected source diagnostics, found {other}"),
+    let checked = check_program_with_environment_sources(
+        &c_source,
+        POSIX_SOURCE,
+        "import C\n\
+         func use(value: Unit) -> Unit { return C.retain(value) }\n",
+    )
+    .expect("an authenticated target operation may satisfy an exact callable requirement");
+    let call = returned_call(function_named(&checked, "use"));
+    let [ConformanceEvidence::Concrete(witness)] = call.evidence_arguments() else {
+        panic!("the concrete TargetEquality application should retain one selected witness");
     };
-    let diagnostic = only_diagnostic(&error);
+    let witness = checked
+        .protocols()
+        .witness(*witness)
+        .expect("checked HIR evidence should resolve through the protocol store");
+    let [mapping] = witness.requirement_implementations() else {
+        panic!("TargetEquality evidence should map its sole requirement");
+    };
+    let operation = checked
+        .target_facilities()
+        .operation(TargetOperation::CEqual)
+        .expect("the C environment should authenticate C.equal");
 
     assert_eq!(
-        diagnostic.message(),
-        "generic LIR cannot retain target operation requirement implementations yet",
+        mapping.implementation(),
+        operation.declaration(),
+        "the witness must retain the exact authenticated target operation",
     );
-    assert_span_matches(diagnostic.primary().span(), &c_source, "equal", 1);
-    assert_span_matches(
-        diagnostic.secondary_labels()[0].span(),
-        &c_source,
-        "equal",
-        2,
-    );
-    assert!(diagnostic
-        .notes()
-        .iter()
-        .any(|note| note.message().contains("later implementation")));
+    let content = checked
+        .declarations()
+        .content(mapping.implementation().content())
+        .expect("the selected target operation should remain indexed");
+    let DeclContentKind::TargetOperation(selected) = content.kind() else {
+        panic!("the witness target should remain a distinct target operation");
+    };
+    assert_eq!(selected.operation(), operation.id());
+    assert_eq!(operation.signature().effects(), CallableEffects::SAFE);
 }
 
 #[test]
