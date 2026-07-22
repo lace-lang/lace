@@ -20,13 +20,12 @@
 //!
 //! # Approach
 //!
-//! [`lower_checked_program`] first diagnoses direct foreign and target-operation
-//! calls whose executable lowering belongs to later capabilities. It also
-//! consults semantic struct readiness for logical leaves still outside this
-//! representation; target carriers and pointers are admitted here and stop at
-//! the later monomorphic boundary instead. Admitted structs then enter a
-//! two-phase translation: every nominal identity is reserved before any checked
-//! field type is lowered, and complete definitions are populated afterward.
+//! [`lower_checked_program`] first consults semantic struct readiness for
+//! logical leaves still outside this representation; target carriers and
+//! pointers are admitted here and stop at the later monomorphic boundary
+//! instead. Admitted structs then enter a two-phase translation: every nominal
+//! identity is reserved before any checked field type is lowered, and complete
+//! definitions are populated afterward.
 //!
 //! Once preflight succeeds, [`Lowerer::lower`] makes inventory and graph
 //! dependencies explicit as an atomic sequence:
@@ -109,32 +108,16 @@ pub fn lower_checked_program(
     Ok(Lowerer::new(program).lower())
 }
 
-/// Returns diagnostics for checked constructs generic LIR cannot represent or execute.
+/// Returns diagnostics for checked constructs generic LIR cannot represent.
 ///
-/// Direct external calls are executable operations outside this phase's current
-/// capability. Struct readiness also remains transitive: several enclosing
-/// structs may report the same unsupported terminal field. The terminal
-/// [`lace_sema::FieldID`] is the source fact that needs a remedy, so
-/// deduplicating that identity produces one diagnostic without discarding its
-/// exact annotation or checked type.
+/// Struct readiness remains transitive: several enclosing structs may report
+/// the same unsupported terminal field. The terminal [`lace_sema::FieldID`] is
+/// the source fact that needs a remedy, so deduplicating that identity produces
+/// one diagnostic without discarding its exact annotation or checked type.
 ///
 fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic> {
     let mut diagnosed_terminal_fields = HashSet::new();
     let mut diagnostics = Vec::new();
-
-    // Target types and values now cross this logical boundary. Calls to foreign
-    // symbols and compiler-provided target operations remain distinct missing
-    // execution capabilities, so walk every body that generic lowering can
-    // discover and diagnose only those call occurrences.
-    for module in program.module_inventory().iter() {
-        let Some(hir) = module.hir() else {
-            continue;
-        };
-        for declaration in hir.declarations() {
-            diagnose_unsupported_calls_in_declaration(program, declaration, &mut diagnostics);
-        }
-    }
-    diagnose_unsupported_implementation_member_calls(program, &mut diagnostics);
 
     for definition in program.structs().definitions() {
         let readiness = program
@@ -197,234 +180,6 @@ fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic
     }
 
     diagnostics
-}
-
-/// Checks executable members omitted from kind-local module HIR presentation.
-///
-/// Implementation members retain checked function bodies in the semantic
-/// database and enter generic LIR through the program-wide implementation
-/// inventory. Their bodies therefore require the same direct-call capability
-/// walk as functions presented by an [`lace_sema::HIRModule`].
-fn diagnose_unsupported_implementation_member_calls(
-    program: &CheckedProgram,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    for implementation_binding in program.declarations().implementation_bindings() {
-        let implementation_binding = program
-            .declarations()
-            .binding(*implementation_binding)
-            .expect("an implementation inventory entry retains its binding");
-        let implementation_content =
-            concrete_content_under_generic(program, implementation_binding.outermost_content());
-        let DeclContentKind::Implementation(implementation) = program
-            .declarations()
-            .content(implementation_content)
-            .expect("an implementation binding retains its concrete content")
-            .kind()
-        else {
-            unreachable!("the implementation inventory contains implementation bindings")
-        };
-
-        for member_binding in implementation.direct_members() {
-            let member_binding = program
-                .declarations()
-                .binding(*member_binding)
-                .expect("a direct implementation member retains its binding");
-            let member_content =
-                concrete_content_under_generic(program, member_binding.outermost_content());
-            if !matches!(
-                program
-                    .declarations()
-                    .content(member_content)
-                    .expect("a direct implementation member retains its content")
-                    .kind(),
-                DeclContentKind::Function(_)
-            ) {
-                continue;
-            }
-            let function = program
-                .function_definition(member_content)
-                .expect("a checked implementation function retains its body fact");
-            diagnose_unsupported_calls_in_function(program, function, diagnostics);
-        }
-    }
-}
-
-/// Removes the optional generic wrapper from one indexed declaration.
-fn concrete_content_under_generic(
-    program: &CheckedProgram,
-    content: DeclContentID,
-) -> DeclContentID {
-    match program
-        .declarations()
-        .content(content)
-        .expect("an indexed binding retains its outermost content")
-        .kind()
-    {
-        DeclContentKind::Generic(generic) => generic.inner_content(),
-        _ => content,
-    }
-}
-
-/// Diagnoses unsupported direct calls beneath one executable declaration.
-fn diagnose_unsupported_calls_in_declaration(
-    program: &CheckedProgram,
-    declaration: &HIRDeclaration,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    let function = match declaration {
-        HIRDeclaration::Function(function) => function,
-        HIRDeclaration::Generic(generic) => {
-            return diagnose_unsupported_calls_in_declaration(
-                program,
-                generic.inner_declaration(),
-                diagnostics,
-            );
-        }
-    };
-
-    diagnose_unsupported_calls_in_function(program, function, diagnostics);
-}
-
-/// Diagnoses unsupported direct calls in one parametrically checked function.
-fn diagnose_unsupported_calls_in_function(
-    program: &CheckedProgram,
-    function: &HIRFunction,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    diagnose_unsupported_calls_in_block(program, function.body(), diagnostics);
-    if let HIRFunctionCompletion::ImplicitUnitReturn(completion) = function.completion() {
-        diagnose_unsupported_calls_in_expression(program, completion.expression(), diagnostics);
-    }
-}
-
-/// Traverses executable statements and reports unsupported direct calls.
-fn diagnose_unsupported_calls_in_block(
-    program: &CheckedProgram,
-    block: &HIRBlock,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    for statement in block.statements() {
-        match statement {
-            HIRStatement::Expression(statement) => diagnose_unsupported_calls_in_expression(
-                program,
-                statement.expression(),
-                diagnostics,
-            ),
-            HIRStatement::Binding(binding) => diagnose_unsupported_calls_in_expression(
-                program,
-                binding.initializer(),
-                diagnostics,
-            ),
-            HIRStatement::Assignment(assignment) => {
-                diagnose_unsupported_calls_in_expression(program, assignment.value(), diagnostics);
-            }
-            HIRStatement::Conditional(conditional) => {
-                for arm in conditional.arms() {
-                    diagnose_unsupported_calls_in_expression(program, arm.condition(), diagnostics);
-                    diagnose_unsupported_calls_in_block(program, arm.body(), diagnostics);
-                }
-                if let Some(else_block) = conditional.else_block() {
-                    diagnose_unsupported_calls_in_block(program, else_block, diagnostics);
-                }
-            }
-            HIRStatement::While(loop_statement) => {
-                diagnose_unsupported_calls_in_expression(
-                    program,
-                    loop_statement.condition(),
-                    diagnostics,
-                );
-                diagnose_unsupported_calls_in_block(program, loop_statement.body(), diagnostics);
-            }
-            HIRStatement::Return(returned) => diagnose_unsupported_calls_in_expression(
-                program,
-                returned.expression(),
-                diagnostics,
-            ),
-            HIRStatement::ScrapReference(scrap) => {
-                for body in scrap.definition_bodies() {
-                    diagnose_unsupported_calls_in_block(program, body, diagnostics);
-                }
-            }
-        }
-    }
-}
-
-/// Traverses one executable expression and reports unsupported direct calls.
-fn diagnose_unsupported_calls_in_expression(
-    program: &CheckedProgram,
-    expression: &HIRExpression,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    match expression {
-        HIRExpression::Error(_)
-        | HIRExpression::Unit(_)
-        | HIRExpression::BooleanLiteral(_)
-        | HIRExpression::ParameterReference(_)
-        | HIRExpression::PlaceRead(_) => {}
-        HIRExpression::IntegerLiteral(_) => {}
-        HIRExpression::Call(call) => {
-            let callee_content = program
-                .declarations()
-                .content(call.callee().content())
-                .expect("a checked call retains indexed callee content");
-            if let DeclContentKind::ForeignFunction(foreign) = callee_content.kind() {
-                let checked = program
-                    .foreign_function(foreign.foreign_function())
-                    .expect("foreign declaration content resolves through its checked store");
-                diagnostics.push(
-                    Diagnostic::new(
-                        Severity::Error,
-                        "generic LIR cannot lower foreign function calls yet",
-                        Label::new(
-                            call.span(),
-                            format!(
-                                "this call to foreign function `{}` (symbol `{}`) requires foreign-call lowering",
-                                call.callee_name(),
-                                checked.linkage().symbol(),
-                            ),
-                        ),
-                    )
-                    .with_note("foreign-call lowering is deferred to later implementation"),
-                );
-                for argument in call.arguments() {
-                    diagnose_unsupported_calls_in_expression(program, argument, diagnostics);
-                }
-                return;
-            }
-            if let DeclContentKind::TargetOperation(operation) = callee_content.kind() {
-                diagnostics.push(Diagnostic::new(
-                    Severity::Error,
-                    "generic LIR cannot lower target operations yet",
-                    Label::new(
-                        call.span(),
-                        format!(
-                            "this call to `{}` requires target-operation lowering",
-                            operation.operation().qualified_name(),
-                        ),
-                    ),
-                ));
-                for argument in call.arguments() {
-                    diagnose_unsupported_calls_in_expression(program, argument, diagnostics);
-                }
-                return;
-            }
-            for argument in call.arguments() {
-                diagnose_unsupported_calls_in_expression(program, argument, diagnostics);
-            }
-        }
-        HIRExpression::StructConstruction(construction) => {
-            for initializer in construction.initializers() {
-                diagnose_unsupported_calls_in_expression(program, initializer.value(), diagnostics);
-            }
-        }
-        HIRExpression::StoredFieldProjection(projection) => {
-            diagnose_unsupported_calls_in_expression(program, projection.base(), diagnostics);
-        }
-        HIRExpression::Coercion(coercion) => {
-            diagnose_unsupported_calls_in_expression(program, coercion.operand(), diagnostics);
-        }
-    }
 }
 
 type RequirementKey = (DeclContentID, usize);
@@ -531,6 +286,8 @@ struct Lowerer<'program> {
         TargetPointerConstructorID,
         GenericLIRTargetPointerConstructorDeclarationID,
     )>,
+    target_operation_declaration_ids:
+        HashMap<TargetOperationID, GenericLIRTargetOperationDeclarationID>,
     target_operation_declaration_keys: Vec<(
         EnvironmentModuleRole,
         TargetOperationID,
@@ -610,6 +367,7 @@ impl<'program> Lowerer<'program> {
             target_carrier_declaration_keys: Vec::new(),
             target_pointer_constructor_ids: HashMap::new(),
             target_pointer_constructor_declaration_keys: Vec::new(),
+            target_operation_declaration_ids: HashMap::new(),
             target_operation_declaration_keys: Vec::new(),
             foreign_function_declaration_ids: HashMap::new(),
             foreign_function_declaration_keys: Vec::new(),
@@ -738,6 +496,12 @@ impl<'program> Lowerer<'program> {
                 let id = GenericLIRTargetOperationDeclarationID::new(
                     self.owner,
                     self.target_operation_declarations.len(),
+                );
+                assert!(
+                    self.target_operation_declaration_ids
+                        .insert(operation, id)
+                        .is_none(),
+                    "checked HIR presents each target operation exactly once",
                 );
                 self.target_operation_declaration_keys
                     .push((role, operation, id));
@@ -2522,20 +2286,64 @@ impl<'program> Lowerer<'program> {
         id
     }
 
+    /// Rehomes one already-selected direct callable without conflating providers.
+    ///
+    /// Ordinary functions retain a substitution-bearing template reference.
+    /// Foreign functions and target operations instead resolve the dedicated
+    /// metadata identities reserved from their complete checked inventories;
+    /// neither is forced through ordinary executable-declaration reachability.
+    /// Kernel intrinsics keep their closed compiler identity.
     fn lower_callable(&mut self, reference: DeclRef) -> GenericLIRCallableReference {
-        self.ensure_reference(reference);
         let kind = self.content(reference.content()).kind().clone();
         match kind {
             DeclContentKind::Function(_) => {
+                self.ensure_reference(reference);
                 GenericLIRCallableReference::Function(GenericLIRFunctionReference::new(
                     self.ensure_function(reference.content()),
                     self.ensure_environment(reference.substitutions()),
                 ))
             }
+            DeclContentKind::ForeignFunction(foreign) => {
+                let checked = self
+                    .program
+                    .foreign_function(foreign.foreign_function())
+                    .expect("foreign content resolves through its checked declaration store");
+                assert_eq!(
+                    checked.declaration().content(),
+                    reference.content(),
+                    "a foreign call selects the declaration stored with its linkage contract",
+                );
+                // Occurrence substitutions may retain a generic caller's
+                // context. The initial foreign signature has no binders of its
+                // own, so that context does not distinguish callable identity.
+                let id = *self
+                    .foreign_function_declaration_ids
+                    .get(&foreign.foreign_function())
+                    .expect("every checked foreign callable has a reserved generic-LIR identity");
+                GenericLIRCallableReference::ForeignFunction(id)
+            }
+            DeclContentKind::TargetOperation(operation) => {
+                let operation = operation.operation();
+                assert_eq!(
+                    operation.declaration().content(),
+                    reference.content(),
+                    "a target-operation call selects its authenticated declaration",
+                );
+                // Target operations likewise own closed logical signatures;
+                // caller-context substitutions are not part of their identity.
+                let id = *self
+                    .target_operation_declaration_ids
+                    .get(&operation)
+                    .expect(
+                        "every authenticated target callable has a reserved generic-LIR identity",
+                    );
+                GenericLIRCallableReference::TargetOperation(id)
+            }
             DeclContentKind::KernelIntrinsic(intrinsic) => {
+                self.ensure_reference(reference);
                 GenericLIRCallableReference::KernelIntrinsic(lower_kernel(intrinsic.intrinsic()))
             }
-            _ => panic!("checked executable selection denotes a function or kernel intrinsic"),
+            _ => panic!("checked executable selection denotes an invocable callable"),
         }
     }
 

@@ -210,6 +210,15 @@ fn generic_function_calls(function: &GenericLIRFunction) -> Vec<GenericLIRFuncti
                 "ordinary `{}` source must call a prelude wrapper, not `{intrinsic:?}` directly",
                 function.linkage_stem()
             ),
+            GenericLIRInstructionKind::Call {
+                callable:
+                    GenericLIRCallableReference::ForeignFunction(_)
+                    | GenericLIRCallableReference::TargetOperation(_),
+                ..
+            } => panic!(
+                "ordinary `{}` source must not contain an external call",
+                function.linkage_stem()
+            ),
         })
         .collect()
 }

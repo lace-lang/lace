@@ -19,11 +19,17 @@
 //! align those facts with generic LIR. The resulting graph lets materialization
 //! copy nominal definitions and control flow mechanically without depending on
 //! presentation order or repeating substitution closure.
+//!
+//! Reachability discovery precedes runtime-type closure. It follows ordinary
+//! calls and selected evidence edges while inventorying unsupported bodyless
+//! calls in generic-LIR evaluation order. If any are reachable, planning
+//! returns the complete capability-diagnostic batch before attempting target
+//! representation closure or publishing any part of a plan.
 //! Branch arguments need no redundant type record: each argument names a
 //! definition whose closed type is already recorded in the same function
 //! closure, while the destination parameter records the required closed type.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lace_diagnostics::{Diagnostic, Label, Severity};
@@ -34,12 +40,13 @@ use crate::{
     GenericLIRCompileTimeIntrinsic, GenericLIRCompileTimeTermID, GenericLIRCompileTimeTermKind,
     GenericLIRCompileTimeTermType, GenericLIRConcreteValue, GenericLIRConformanceRequirementID,
     GenericLIRConformanceWitnessID, GenericLIRDeclarationID, GenericLIRDeclarationKind,
-    GenericLIREvidence, GenericLIRFieldID, GenericLIRFunctionID, GenericLIRGenericID,
-    GenericLIRImplementationID, GenericLIRInstructionKind, GenericLIRKernelIntrinsic,
-    GenericLIRProgram, GenericLIRProtocolConstructorID,
-    GenericLIRRequirementImplementationReference, GenericLIRStructID,
-    GenericLIRSubstitutionEnvironmentID, GenericLIRSubstitutionEnvironmentKind, GenericLIRValueID,
-    LIRCallableEffects, MonomorphizationPlanningError,
+    GenericLIREvidence, GenericLIRFieldID, GenericLIRForeignFunctionDeclarationID,
+    GenericLIRFunctionID, GenericLIRGenericID, GenericLIRImplementationID,
+    GenericLIRInstructionKind, GenericLIRKernelIntrinsic, GenericLIRProgram,
+    GenericLIRProtocolConstructorID, GenericLIRRequirementImplementationReference,
+    GenericLIRStructID, GenericLIRSubstitutionEnvironmentID, GenericLIRSubstitutionEnvironmentKind,
+    GenericLIRTargetOperationDeclarationID, GenericLIRValueID, LIRCallableEffects,
+    MonomorphizationPlanningError,
 };
 
 static NEXT_MONOMORPHIZATION_PLAN_ID: AtomicU64 = AtomicU64::new(1);
@@ -780,10 +787,29 @@ impl<'program> Planner<'program> {
     fn run(mut self) -> Result<MonomorphizationPlan, MonomorphizationPlanningError> {
         self.reserve_roots();
 
+        // Discover the complete callable graph before asking whether its
+        // runtime types are representable. Bodyless call kinds are a missing
+        // specialization capability, not a target-carrier layout failure, so
+        // their complete source-ordered diagnostic batch takes precedence.
+        let mut external_call_diagnostics = Vec::new();
+        let mut diagnosed_source_calls = HashSet::new();
         let mut next = 0;
         while next < self.instances.len() {
-            self.traverse_instance(PlannedFunctionInstanceID::new(self.id, next))?;
+            self.discover_instance_reachability(
+                PlannedFunctionInstanceID::new(self.id, next),
+                &mut external_call_diagnostics,
+                &mut diagnosed_source_calls,
+            )?;
             next += 1;
+        }
+        if !external_call_diagnostics.is_empty() {
+            return Err(MonomorphizationPlanningError {
+                diagnostics: external_call_diagnostics,
+            });
+        }
+
+        for index in 0..self.instances.len() {
+            self.close_instance_runtime(PlannedFunctionInstanceID::new(self.id, index))?;
         }
 
         // Nominal closure is a second worklist because closing one field type
@@ -978,9 +1004,19 @@ impl<'program> Planner<'program> {
         Ok(self.reserve_struct_instance(source, type_))
     }
 
-    fn traverse_instance(
+    /// Follows callable and evidence edges without closing runtime carriers.
+    ///
+    /// This first planning phase is deliberately narrower than native
+    /// representation closure. It can therefore report every reachable
+    /// foreign or target-operation call even when an operand's target carrier
+    /// is itself not yet representable. A source instruction is diagnosed only
+    /// at its first reachable specialization; subsequent instances still have
+    /// their ordinary call edges followed so downstream reachability is exact.
+    fn discover_instance_reachability(
         &mut self,
         instance_id: PlannedFunctionInstanceID,
+        external_call_diagnostics: &mut Vec<Diagnostic>,
+        diagnosed_source_calls: &mut HashSet<GenericLIRValueID>,
     ) -> Result<(), MonomorphizationPlanningError> {
         let key = self.instances[instance_id.index].key;
         let function = self
@@ -1001,6 +1037,93 @@ impl<'program> Planner<'program> {
             ));
         }
 
+        let mut calls = Vec::new();
+        for block in function.blocks() {
+            for instruction in block.instructions() {
+                let GenericLIRInstructionKind::Call { callable, .. } = instruction.kind() else {
+                    continue;
+                };
+                let target = match callable {
+                    GenericLIRCallableReference::KernelIntrinsic(intrinsic) => {
+                        Some(PlannedCallable::KernelIntrinsic(*intrinsic))
+                    }
+                    GenericLIRCallableReference::Function(reference) => {
+                        let (environment, _) = self.close_environment(
+                            reference.environment(),
+                            &context,
+                            instruction.source_span().or(declaration_span),
+                        )?;
+                        let requested_key = MonomorphicSpecializationKey {
+                            template: reference.template(),
+                            environment,
+                        };
+                        let target = self.request_call_target(
+                            instance_id,
+                            requested_key,
+                            instruction.result(),
+                            instruction.source_span(),
+                        );
+                        self.edges[instance_id.index].push(PlanningEdge {
+                            target,
+                            source_span: instruction.source_span(),
+                        });
+                        if let Some(recursive_span) = self.changing_key_path_span() {
+                            return Err(self.diagnostic(
+                                "recursive generic call expands to a different specialization",
+                                Some(recursive_span),
+                                "this recursive call changes the active specialization key",
+                            ));
+                        }
+                        Some(PlannedCallable::Function(target))
+                    }
+                    GenericLIRCallableReference::ForeignFunction(foreign) => {
+                        if diagnosed_source_calls.insert(instruction.result()) {
+                            external_call_diagnostics.push(self.foreign_function_call_diagnostic(
+                                *foreign,
+                                instruction.source_span(),
+                            ));
+                        }
+                        None
+                    }
+                    GenericLIRCallableReference::TargetOperation(operation) => {
+                        if diagnosed_source_calls.insert(instruction.result()) {
+                            external_call_diagnostics.push(self.target_operation_call_diagnostic(
+                                *operation,
+                                instruction.source_span(),
+                            ));
+                        }
+                        None
+                    }
+                };
+                if let Some(target) = target {
+                    calls.push(PlannedCall {
+                        instruction: instruction.result(),
+                        target,
+                    });
+                }
+            }
+        }
+        self.instances[instance_id.index].calls = calls;
+        Ok(())
+    }
+
+    /// Closes runtime definition types after call-kind capability validation.
+    ///
+    /// Reachability discovery has already recorded all supported call targets,
+    /// so this phase is a mechanical closure of body representation. Keeping it
+    /// separate is what prevents an unsupported target carrier from obscuring
+    /// the more useful unsupported-call diagnostic.
+    fn close_instance_runtime(
+        &mut self,
+        instance_id: PlannedFunctionInstanceID,
+    ) -> Result<(), MonomorphizationPlanningError> {
+        let key = self.instances[instance_id.index].key;
+        let function = self
+            .program
+            .function(key.template)
+            .expect("planned template belongs to its generic LIR program");
+        let context = self.context_for_environment(key.environment);
+        let declaration_span = function.source_span();
         let parameter_types = function
             .parameters()
             .iter()
@@ -1015,8 +1138,6 @@ impl<'program> Planner<'program> {
         // exact source identity. Blocks retain presentation for deterministic
         // materialization, while the IDs make that alignment explicit rather
         // than positional by convention.
-        //
-        let mut calls = Vec::new();
         let mut closed_blocks = Vec::with_capacity(function.blocks().len());
         for block in function.blocks() {
             let closed_parameters = block
@@ -1046,7 +1167,8 @@ impl<'program> Planner<'program> {
                 match instruction.kind() {
                     GenericLIRInstructionKind::UnitConstant
                     | GenericLIRInstructionKind::BooleanConstant(_)
-                    | GenericLIRInstructionKind::IntegerConstant(_) => {}
+                    | GenericLIRInstructionKind::IntegerConstant(_)
+                    | GenericLIRInstructionKind::Call { .. } => {}
                     GenericLIRInstructionKind::ConstructStruct {
                         structure,
                         initializers,
@@ -1083,46 +1205,6 @@ impl<'program> Planner<'program> {
                             field: *field,
                         });
                     }
-                    GenericLIRInstructionKind::Call { callable, .. } => {
-                        let target = match callable {
-                            GenericLIRCallableReference::KernelIntrinsic(intrinsic) => {
-                                PlannedCallable::KernelIntrinsic(*intrinsic)
-                            }
-                            GenericLIRCallableReference::Function(reference) => {
-                                let (environment, _) = self.close_environment(
-                                    reference.environment(),
-                                    &context,
-                                    instruction.source_span().or(declaration_span),
-                                )?;
-                                let requested_key = MonomorphicSpecializationKey {
-                                    template: reference.template(),
-                                    environment,
-                                };
-                                let target = self.request_call_target(
-                                    instance_id,
-                                    requested_key,
-                                    instruction.result(),
-                                    instruction.source_span(),
-                                );
-                                self.edges[instance_id.index].push(PlanningEdge {
-                                    target,
-                                    source_span: instruction.source_span(),
-                                });
-                                if let Some(recursive_span) = self.changing_key_path_span() {
-                                    return Err(self.diagnostic(
-                                        "recursive generic call expands to a different specialization",
-                                        Some(recursive_span),
-                                        "this recursive call changes the active specialization key",
-                                    ));
-                                }
-                                PlannedCallable::Function(target)
-                            }
-                        };
-                        calls.push(PlannedCall {
-                            instruction: instruction.result(),
-                            target,
-                        });
-                    }
                     GenericLIRInstructionKind::MaterializeCompileTimeTerm { term } => {
                         let term = self.close_term(
                             *term,
@@ -1149,7 +1231,6 @@ impl<'program> Planner<'program> {
                 instructions: closed_instructions,
             });
         }
-        self.instances[instance_id.index].calls = calls;
         self.instances[instance_id.index].closure = Some(PlannedFunctionClosure {
             parameter_types,
             return_type,
@@ -1856,6 +1937,70 @@ impl<'program> Planner<'program> {
             )],
         }
     }
+
+    /// Builds the deferred-lowering diagnostic for one reachable foreign call.
+    fn foreign_function_call_diagnostic(
+        &self,
+        foreign: GenericLIRForeignFunctionDeclarationID,
+        source_span: Option<Span>,
+    ) -> Diagnostic {
+        let foreign = self
+            .program
+            .foreign_function_declaration(foreign)
+            .expect("a reachable foreign call belongs to its generic LIR program");
+        let declaration = self
+            .program
+            .declaration(foreign.declaration())
+            .expect("a foreign declaration record retains its declaration content");
+        let binding = self
+            .program
+            .binding(declaration.binding())
+            .expect("foreign declaration content retains its logical binding");
+        let name = binding
+            .name()
+            .text()
+            .expect("a foreign function has a source-level binding name");
+        let symbol = foreign.linkage().symbol();
+        let span = source_span.expect("reachable source generic LIR has a diagnostic anchor");
+
+        Diagnostic::new(
+            Severity::Error,
+            "native specialization cannot seal foreign function calls yet",
+            Label::new(
+                span,
+                format!(
+                    "this reachable call to foreign function `{name}` (symbol `{symbol}`) requires monomorphic external-call lowering"
+                ),
+            ),
+        )
+        .with_note("monomorphic external-call sealing is deferred to later implementation")
+    }
+
+    /// Builds the deferred-lowering diagnostic for one target operation call.
+    fn target_operation_call_diagnostic(
+        &self,
+        operation: GenericLIRTargetOperationDeclarationID,
+        source_span: Option<Span>,
+    ) -> Diagnostic {
+        let operation = self
+            .program
+            .target_operation_declaration(operation)
+            .expect("a reachable target-operation call belongs to its generic LIR program");
+        let name = operation.kind().qualified_name();
+        let span = source_span.expect("reachable source generic LIR has a diagnostic anchor");
+
+        Diagnostic::new(
+            Severity::Error,
+            "native specialization cannot seal target-operation calls yet",
+            Label::new(
+                span,
+                format!(
+                    "this reachable call to `{name}` requires monomorphic target-operation lowering"
+                ),
+            ),
+        )
+        .with_note("monomorphic external-call sealing is deferred to later implementation")
+    }
 }
 
 impl MonomorphizationPlan {
@@ -2066,10 +2211,156 @@ fn signed_value_fits(value: i128, bit_width: u16) -> bool {
 mod tests {
     use std::collections::HashSet;
 
+    use lace_frontend_test_support::parse_plain_module;
+    use lace_sema::{
+        check_semantic_program, EnvironmentModuleRole, EnvironmentModuleSyntaxInput,
+        KernelSyntaxInput, KnownEnvironmentModule, LogicalModuleSyntaxInput, ModuleSyntaxInput,
+        ParsedScrapSyntaxInput, SemanticProgramInput, EMBEDDED_KERNEL_SOURCE,
+        EMBEDDED_KERNEL_SOURCE_NAME,
+    };
+    use lace_source::SourceManager;
+    use lace_target::{resolve_target, ForeignCallingConvention, Target};
+
     use super::*;
     use crate::generic_cfg_test_support::{
         block_named, function_named, generic_diamond_program, BlockPresentation,
     };
+
+    const C_SOURCE: &str = "target(c_int) type Int;\n\
+                            target(c_size) type Size;\n\
+                            target(c_raw_pointer) type RawPtr;\n\
+                            target(c_pointer) type Ptr<T>;\n\
+                            target(c_equal) func equal(left lhs: Int, right rhs: Int) -> Bool;\n";
+
+    #[test]
+    fn reachable_bodyless_calls_form_one_evaluation_order_diagnostic_batch() {
+        let Some(program) = lower_with_c(
+            "import C\n\
+             foreign(\"C\", symbol: \"inner_symbol\") unsafe func inner();\n\
+             foreign(\"C\", symbol: \"outer_symbol\") unsafe func outer(value: Unit);\n\
+             foreign(\"C\", symbol: \"consume_symbol\") unsafe func consume(value: C.Int);\n\
+             func nested() -> Unit {\n\
+                 return unsafe outer(unsafe inner())\n\
+             }\n\
+             func main() -> Int32 {\n\
+                 unsafe consume(0)\n\
+                 let _ = C.equal(left: 0, right: 0)\n\
+                 return 0\n\
+             }\n",
+        ) else {
+            return;
+        };
+
+        let error = plan_monomorphic_specializations(&program)
+            .expect_err("the atomic plan should stop at its bodyless-call capability boundary");
+        let diagnostics = error.diagnostics();
+        assert_eq!(
+            diagnostics.len(),
+            4,
+            "planning should report every reachable source call before returning"
+        );
+        let expected = [
+            (
+                "native specialization cannot seal foreign function calls yet",
+                "this reachable call to foreign function `inner` (symbol `inner_symbol`) requires monomorphic external-call lowering",
+            ),
+            (
+                "native specialization cannot seal foreign function calls yet",
+                "this reachable call to foreign function `outer` (symbol `outer_symbol`) requires monomorphic external-call lowering",
+            ),
+            (
+                "native specialization cannot seal foreign function calls yet",
+                "this reachable call to foreign function `consume` (symbol `consume_symbol`) requires monomorphic external-call lowering",
+            ),
+            (
+                "native specialization cannot seal target-operation calls yet",
+                "this reachable call to `C.equal` requires monomorphic target-operation lowering",
+            ),
+        ];
+        for (diagnostic, (message, label)) in diagnostics.iter().zip(expected) {
+            assert_eq!(diagnostic.message(), message);
+            assert_eq!(diagnostic.primary().message(), label);
+            assert_eq!(
+                diagnostic
+                    .notes()
+                    .iter()
+                    .map(|note| note.message())
+                    .collect::<Vec<_>>(),
+                ["monomorphic external-call sealing is deferred to later implementation"]
+            );
+        }
+        let starts = diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.primary().span().start().offset())
+            .collect::<Vec<_>>();
+        assert!(
+            starts[0] > starts[1],
+            "the nested inner call should be diagnosed before its enclosing call even though its token starts later"
+        );
+        assert!(
+            starts[1] < starts[2] && starts[2] < starts[3],
+            "independent calls should otherwise retain source instruction order"
+        );
+    }
+
+    #[test]
+    fn an_unreached_generic_bodyless_call_does_not_block_planning() {
+        let Some(program) = lower_with_c(
+            "import C\n\
+             foreign(\"C\", symbol: \"dormant_symbol\") unsafe func dormant_call();\n\
+             func dormant<T>(value: T) -> Unit {\n\
+                 unsafe dormant_call()\n\
+                 return ()\n\
+             }\n\
+             func main() -> Int32 { return 0 }\n",
+        ) else {
+            return;
+        };
+
+        let plan = plan_monomorphic_specializations(&program)
+            .expect("an unreached generic body must not participate in capability validation");
+        assert!(plan.instances().iter().all(|instance| {
+            let function = program
+                .function(instance.key().template())
+                .expect("planned templates belong to the source program");
+            let declaration = program
+                .declaration(function.declaration())
+                .expect("function content belongs to the source program");
+            program
+                .binding(declaration.binding())
+                .and_then(|binding| binding.name().text())
+                != Some("dormant")
+        }));
+    }
+
+    #[test]
+    fn one_source_call_is_diagnosed_once_across_reachable_specializations() {
+        let Some(program) = lower_with_c(
+            "import C\n\
+             foreign(\"C\", symbol: \"shared_symbol\") unsafe func shared_call();\n\
+             func relay<T>(value: T) -> T {\n\
+                 unsafe shared_call()\n\
+                 return value\n\
+             }\n\
+             func main() -> Int32 {\n\
+                 let _ = relay<Unit>(())\n\
+                 let _ = relay<Bool>(true)\n\
+                 return 0\n\
+             }\n",
+        ) else {
+            return;
+        };
+
+        let error = plan_monomorphic_specializations(&program)
+            .expect_err("both relay instances reach the same unsupported source call");
+        let [diagnostic] = error.diagnostics() else {
+            panic!("specialization multiplicity must not duplicate a source-call diagnostic")
+        };
+        assert_eq!(
+            diagnostic.primary().message(),
+            "this reachable call to foreign function `shared_call` (symbol `shared_symbol`) requires monomorphic external-call lowering"
+        );
+    }
 
     #[test]
     fn block_parameter_closure_retains_exact_source_identity_and_concrete_type() {
@@ -2332,5 +2623,58 @@ mod tests {
             .expect("the specialization-planning fixture should pass semantic checking");
         crate::lower_checked_program(&checked)
             .expect("the struct-free planning fixture should lower to generic LIR")
+    }
+
+    /// Lowers a primary module against the authenticated hosted C component.
+    ///
+    /// These planner contracts need both external callable kinds in one source
+    /// program. Unsupported hosts skip the fixture at the same target gate that
+    /// prevents those declarations from entering checked source in production.
+    fn lower_with_c(text: &str) -> Option<GenericLIRProgram> {
+        let target = resolve_target(Target::Host);
+        if target.c_abi().is_none()
+            || !target
+                .supported_foreign_calling_conventions()
+                .contains(&ForeignCallingConvention::C)
+        {
+            return None;
+        }
+
+        let mut sources = SourceManager::new();
+        let kernel = parse_plain_module(
+            &mut sources,
+            EMBEDDED_KERNEL_SOURCE_NAME,
+            EMBEDDED_KERNEL_SOURCE,
+        )
+        .expect("the checked-in kernel should parse");
+        let c = parse_plain_module(&mut sources, "specialization-plan-c.lace", C_SOURCE)
+            .expect("the complete C target component should parse");
+        let primary = parse_plain_module(&mut sources, "specialization-plan-primary.lace", text)
+            .expect("the specialization-planning source should parse");
+        let c_chunks = [ModuleSyntaxInput::new(0, c.module())];
+        let primary_chunks = [ModuleSyntaxInput::new(1, primary.module())];
+        let environment_modules = [EnvironmentModuleSyntaxInput::new(
+            EnvironmentModuleRole::C,
+            LogicalModuleSyntaxInput::new("C", &c_chunks),
+        )];
+        let known_modules = [KnownEnvironmentModule::new(EnvironmentModuleRole::C, "C")];
+        let available_modules = [EnvironmentModuleRole::C];
+        let checked = check_semantic_program(
+            KernelSyntaxInput::new(kernel.module()),
+            SemanticProgramInput::new(
+                None,
+                &environment_modules,
+                LogicalModuleSyntaxInput::new("application", &primary_chunks),
+                ParsedScrapSyntaxInput::empty(),
+            )
+            .with_known_environment_modules(&known_modules)
+            .with_available_environment_modules(&available_modules),
+        )
+        .expect("the external-call planning fixture should pass semantic checking");
+
+        Some(
+            crate::lower_checked_program(&checked)
+                .expect("the external-call planning fixture should lower to generic LIR"),
+        )
     }
 }

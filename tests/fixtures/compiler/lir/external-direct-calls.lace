@@ -1,0 +1,29 @@
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit lir | %{filecheck} %s
+
+import C
+
+foreign("C", symbol: "lace_dispatch") unsafe func dispatch(
+    in first: Unit,
+    number value: C.Int,
+    last third: Unit
+);
+
+func main() -> Int32
+{
+    unsafe dispatch(in: (), number: 0, last: ())
+    let _ = C.equal(left: 0, right: 0)
+    return 0
+}
+
+// CHECK: unsafe foreign function dispatch [c symbol: "lace_dispatch"]
+// CHECK-LABEL: function main -> Int32
+// CHECK: = unit : Unit
+// CHECK: = integer 0 : C.Int
+// CHECK: = unit : Unit
+// CHECK: = unsafe call foreign dispatch(
+// CHECK: = integer 0 : C.Int
+// CHECK: = integer 0 : C.Int
+// CHECK: = call target C.equal(
+// CHECK: = integer 0 : Int32
+// CHECK: return
+// PROFILE: hosted-native-test

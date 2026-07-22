@@ -220,9 +220,11 @@ startup and system-library defaults. Both profiles automatically import the
 ordinary TestCore module and contribute no runtime contracts, runtime providers,
 or typed native inputs. `hosted-native-test` additionally makes the C and POSIX
 modules available for explicit import. Those modules declare authenticated
-target-carrier type identities but no foreign callable or platform operation;
-importing their metadata adds no native symbol, link input, libc dependency, or
-POSIX native/system-library dependency.
+target-carrier identities and compiler-provided operations such as `C.equal`,
+but importing their metadata adds no foreign symbol, link input, libc
+dependency, or POSIX native/system-library dependency. A source `foreign`
+declaration likewise remains inert until reachable native call lowering names
+its external symbol.
 
 Profiles do not replace fixture capabilities. `REQUIRES: target=host` still
 states that auxiliary native artifacts share the compiler target, and

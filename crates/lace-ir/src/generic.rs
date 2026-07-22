@@ -2621,11 +2621,12 @@ impl GenericLIRTargetPointerConstructorDeclaration {
     }
 }
 
-/// Inert generic-LIR metadata for one authenticated target-provided callable.
+/// Generic-LIR metadata for one authenticated target-provided callable.
 ///
-/// The logical signature is phase-owned and self-contained. Retaining it does
-/// not make the operation executable: operation declarations never enter
-/// generic-LIR modules, roots, bodies, call edges, or native symbol sets.
+/// The logical signature is phase-owned and self-contained. A call instruction
+/// may name this record directly, but the declaration itself never masquerades
+/// as a function template or foreign symbol: it enters no module, root, body,
+/// or native-symbol inventory.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GenericLIRTargetOperationDeclaration {
     pub(crate) id: GenericLIRTargetOperationDeclarationID,
@@ -3282,7 +3283,13 @@ impl GenericLIRFunctionReference {
 /// Any operation that generic LIR can invoke without semantic name lookup.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum GenericLIRCallableReference {
+    /// One ordinary function template under its exact substitutions.
     Function(GenericLIRFunctionReference),
+    /// One bodyless foreign declaration with separately retained ABI evidence.
+    ForeignFunction(GenericLIRForeignFunctionDeclarationID),
+    /// One authenticated target-provided operation with no external symbol.
+    TargetOperation(GenericLIRTargetOperationDeclarationID),
+    /// One irreducible compiler-kernel operation.
     KernelIntrinsic(GenericLIRKernelIntrinsic),
 }
 

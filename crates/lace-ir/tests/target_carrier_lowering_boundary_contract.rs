@@ -19,10 +19,10 @@ use kernel_environment::parse_standard_kernel;
 use lace_frontend_test_support::parse_plain_module;
 use lace_ir::{
     dump_lir_program, lower_checked_program, monomorphize_lir, plan_monomorphic_specializations,
-    GenericLIRBuiltinType, GenericLIRCompileTimeTermKind, GenericLIRConcreteValue,
-    GenericLIRFunction, GenericLIRInstructionKind, GenericLIRProgram, GenericLIRTargetCarrier,
-    GenericLIRTargetOperationKind, GenericLIRTargetPointerConstructorKind, GenericLIRType,
-    LIRCallableEffects,
+    GenericLIRBuiltinType, GenericLIRCallableReference, GenericLIRCompileTimeTermKind,
+    GenericLIRConcreteValue, GenericLIRFunction, GenericLIRInstructionKind, GenericLIRProgram,
+    GenericLIRTargetCarrier, GenericLIRTargetOperationKind, GenericLIRTargetPointerConstructorKind,
+    GenericLIRType, LIRCallAuthorization, LIRCallableEffects,
 };
 use lace_sema::{
     check_semantic_program, CheckedProgram, EnvironmentModuleRole, EnvironmentModuleSyntaxInput,
@@ -397,33 +397,75 @@ fn reachable_typed_pointer_runtime_use_stops_at_the_monomorphic_boundary() {
     );
 }
 
-// Target operations remain a distinct callable kind. Preserving their metadata
-// does not grant generic LIR the separate call instruction requested by later implementation.
+// A target operation is neither a Lace function nor a kernel intrinsic. Its
+// call identity resolves the authenticated target inventory directly, while
+// the ordinary call instruction retains its evaluated logical operands. Native
+// specialization remains the deliberate boundary until later implementation can seal that
+// external operation.
 //
 #[test]
-fn a_reachable_target_operation_keeps_its_focused_direct_call_diagnostic() {
-    let checked = check(
-        "import C\n\
+fn a_reachable_target_operation_retains_its_distinct_call_and_planning_boundary() {
+    let source = "import C\n\
          func main() -> Int32 {\n\
              let _ = C.equal(left: 0, right: 0)\n\
              return 0\n\
-         }\n",
-        TargetModules::C,
+         }\n";
+    let lowered = lower_checked_program(&check(source, TargetModules::C))
+        .expect("generic LIR should retain an authenticated target-operation call");
+    let [operation] = lowered.target_operation_declarations() else {
+        panic!("the C environment should contribute exactly C.equal");
+    };
+    let main = function_named(&lowered, "main");
+    let [left, right, call, _zero] = main.blocks()[0].instructions() else {
+        panic!("main should evaluate two operands before the target-operation call");
+    };
+    let GenericLIRInstructionKind::Call {
+        callable: GenericLIRCallableReference::TargetOperation(callable),
+        arguments,
+        authorization,
+    } = call.kind()
+    else {
+        panic!("C.equal should retain the distinct target-operation identity");
+    };
+
+    assert_eq!(*callable, operation.id());
+    assert_eq!(
+        lowered
+            .target_operation_declaration(*callable)
+            .expect("the call identity should resolve in its owning target inventory"),
+        operation,
     );
-    let error = lower_checked_program(&checked)
-        .expect_err("target-operation calls belong to the dedicated later implementation increment");
+    assert_eq!(arguments, &[left.result(), right.result()]);
+    assert_eq!(*authorization, LIRCallAuthorization::Unmarked);
+    assert_builtin_type(&lowered, call.result_type(), GenericLIRBuiltinType::Bool);
+    assert!(dump_lir_program(&lowered).contains("call target C.equal(%0, %1) : Bool"));
+
+    let error = plan_monomorphic_specializations(&lowered)
+        .expect_err("native specialization cannot seal target-operation calls until later implementation");
     let [diagnostic] = error.diagnostics() else {
-        panic!("the operation call should suppress duplicate child-literal diagnostics");
+        panic!("one reachable target operation should produce one focused diagnostic");
     };
 
     assert_eq!(
         diagnostic.message(),
-        "generic LIR cannot lower target operations yet",
+        "native specialization cannot seal target-operation calls yet",
     );
     assert_eq!(
         diagnostic.primary().message(),
-        "this call to `C.equal` requires target-operation lowering",
+        "this reachable call to `C.equal` requires monomorphic target-operation lowering",
     );
+    let call_source = "C.equal(left: 0, right: 0)";
+    assert_eq!(
+        diagnostic.primary().span().start().offset(),
+        source
+            .find(call_source)
+            .expect("fixture should contain its call"),
+    );
+    assert_eq!(diagnostic.primary().span().len(), call_source.len());
+    assert!(diagnostic
+        .notes()
+        .iter()
+        .any(|note| note.message().contains("later implementation")));
 }
 
 fn assert_target_carrier_type(

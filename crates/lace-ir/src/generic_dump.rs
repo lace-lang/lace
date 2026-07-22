@@ -849,6 +849,26 @@ impl<'program> GenericLIRTreeDumper<'program> {
             GenericLIRCallableReference::Function(function) => {
                 self.render_function_reference(function)
             }
+            GenericLIRCallableReference::ForeignFunction(foreign) => {
+                let foreign = self
+                    .program
+                    .foreign_function_declaration(foreign)
+                    .expect("foreign callable references resolve in the same program");
+                (
+                    format!("foreign {}", self.declaration_name(foreign.declaration())),
+                    None,
+                )
+            }
+            GenericLIRCallableReference::TargetOperation(operation) => {
+                let operation = self
+                    .program
+                    .target_operation_declaration(operation)
+                    .expect("target callable references resolve in the same program");
+                (
+                    format!("target {}", operation.kind().qualified_name()),
+                    None,
+                )
+            }
             GenericLIRCallableReference::KernelIntrinsic(intrinsic) => {
                 (kernel_intrinsic_name(intrinsic).to_owned(), None)
             }

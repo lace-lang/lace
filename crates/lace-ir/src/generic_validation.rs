@@ -539,7 +539,98 @@ impl<'program> FunctionValidator<'program> {
                     use_location,
                 )
             }
+            GenericLIRCallableReference::ForeignFunction(foreign) => {
+                let declaration = self
+                    .program
+                    .foreign_function_declaration(foreign)
+                    .expect("called foreign functions belong to their generic LIR program");
+                let signature = declaration.signature();
+                self.validate_phase_owned_call(
+                    result_type,
+                    PhaseOwnedCallableContract {
+                        parameter_types: signature
+                            .parameters()
+                            .iter()
+                            .map(|parameter| parameter.type_())
+                            .collect(),
+                        effects: signature.effects(),
+                        result_type: signature.result_type(),
+                        kind: "foreign-function",
+                    },
+                    arguments,
+                    authorization,
+                    use_location,
+                );
+            }
+            GenericLIRCallableReference::TargetOperation(operation) => {
+                let declaration = self
+                    .program
+                    .target_operation_declaration(operation)
+                    .expect("called target operations belong to their generic LIR program");
+                self.validate_phase_owned_call(
+                    result_type,
+                    PhaseOwnedCallableContract {
+                        parameter_types: declaration
+                            .parameters()
+                            .iter()
+                            .map(|parameter| parameter.type_())
+                            .collect(),
+                        effects: declaration.effects(),
+                        result_type: declaration.result_type(),
+                        kind: "target-operation",
+                    },
+                    arguments,
+                    authorization,
+                    use_location,
+                );
+            }
         }
+    }
+
+    /// Validates a call whose complete logical contract is already phase-owned.
+    ///
+    /// Foreign functions and authenticated target operations are bodyless, but
+    /// that does not make their calls less strongly typed. Their program-owned
+    /// declaration records retain the logical signature before ABI lowering;
+    /// notably, a `Unit` parameter still consumes one SSA operand here even if
+    /// native lowering will erase its physical argument slot.
+    fn validate_phase_owned_call(
+        &self,
+        result_type: GenericLIRType,
+        contract: PhaseOwnedCallableContract,
+        arguments: &[GenericLIRValueID],
+        authorization: LIRCallAuthorization,
+        use_location: ValueUseLocation,
+    ) {
+        let callable_kind = contract.kind;
+        assert_eq!(
+            authorization.is_explicit(),
+            contract.effects.requires_unsafe_authorization(),
+            "a generic LIR {callable_kind} call authorization matches its selected callable effects"
+        );
+        assert_eq!(
+            arguments.len(),
+            contract.parameter_types.len(),
+            "a generic LIR {callable_kind} call supplies exactly one operand per logical parameter"
+        );
+
+        for (argument, expected_type) in arguments.iter().zip(contract.parameter_types) {
+            let actual_type = self.require_available_value(*argument, use_location);
+            self.assert_same_type(
+                actual_type,
+                expected_type,
+                &format!(
+                    "a generic LIR {callable_kind} call operand has its logical parameter type"
+                ),
+            );
+        }
+        self.assert_same_type(
+            result_type,
+            contract.result_type,
+            &format!(
+                "a generic LIR {callable_kind} call result has its logical callable result type"
+            ),
+        );
     }
 
     /// Validates a call after instantiating its exact function occurrence.
@@ -881,6 +972,18 @@ struct CallableSignature {
     effects: LIRCallableEffects,
 }
 
+/// Complete logical contract copied into a bodyless callable inventory.
+///
+/// These types already belong to the generic-LIR program, so validation needs
+/// no substitution environment. Keeping the callable category beside the
+/// contract also gives invariant failures an exact provider-specific subject.
+struct PhaseOwnedCallableContract {
+    parameter_types: Vec<GenericLIRType>,
+    effects: LIRCallableEffects,
+    result_type: GenericLIRType,
+    kind: &'static str,
+}
+
 /// A structural runtime type after applying an exact substitution environment.
 ///
 /// Canonical term IDs are an interning optimization, not the definition of
@@ -1187,6 +1290,9 @@ impl<'program, 'substitutions> TermInstantiator<'program, 'substitutions> {
 
 #[cfg(test)]
 mod cfg_contract;
+
+#[cfg(test)]
+mod external_call_contract;
 
 #[cfg(test)]
 mod tests {
