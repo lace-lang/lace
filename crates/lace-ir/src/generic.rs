@@ -22,9 +22,9 @@
 //! give those terms meaning live in separate, inert program inventories. A
 //! symbolic runtime type may therefore close to a target-owned type without
 //! losing its selected-target context. The later monomorphic seal admits the
-//! initial C and POSIX integer identities while retaining that exact target
-//! description; raw and recursively typed pointers remain a focused readiness
-//! failure until pointer transport is defined.
+//! initial C and POSIX integer identities together with opaque raw and
+//! recursively typed pointer values, while retaining that exact target
+//! description as the sole authority for their eventual ABI layout.
 //!
 //! Foreign functions require two identities at this boundary. Their ordinary
 //! binding and declaration identities preserve the Lace callable selected by

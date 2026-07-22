@@ -25,7 +25,9 @@
 //! or constructor bindings to declaration lookup. Whole-program runtime and
 //! copyable closures then classify the transitive product graph separately:
 //! source validity remains independent from the backend's current runtime
-//! vocabulary and from the smaller set whose copy behavior is already proved.
+//! vocabulary and from the set whose copy behavior is already proved. Target
+//! integers and opaque target pointers close both properties directly; a
+//! pointer's pointee is not a by-value containment edge.
 //!
 //! Visibility remains a use-site policy over original declaration syntax.
 //! [`DeclarationVisibility`] supplies that policy, while the store applies it
@@ -1048,9 +1050,10 @@ impl StructRuntimeClosure {
 ///
 /// This is proof-boundary information, not a claim that the type can never be
 /// copied. The initial copyable closure deliberately admits only the types for
-/// which the current compiler has established value-copy behavior. The path
-/// retains enough owner-qualified evidence for diagnostics and later closure
-/// expansion without conflating that limitation with runtime representation.
+/// which the current compiler has established value-copy behavior, including
+/// authenticated target integers and opaque pointer carriers. The path retains
+/// enough owner-qualified evidence for diagnostics and later closure expansion
+/// without conflating that limitation with runtime representation.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StructCopyableClosureGap {

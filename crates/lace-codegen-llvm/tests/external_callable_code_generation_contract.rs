@@ -4,11 +4,9 @@
 //! target operations before LLVM lowering. The backend consumes both identities
 //! directly: target operations expand inline, while compatible logical foreign
 //! functions share canonical external declarations and preserve their own ABI
-//! argument projections.
-//!
-//! Pointer-shaped foreign calls are different: they still lack a monomorphic
-//! runtime transport. They must therefore stop at the earlier implementation seal
-//! instead of being mislabeled as an LLVM external-call limitation.
+//! argument projections. Raw and recursively typed pointers preserve distinct
+//! logical identities through that pipeline, then share LLVM 18's opaque `ptr`
+//! carrier without acquiring pointer operations or inferred attributes.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
@@ -19,8 +17,9 @@ use lace_codegen_llvm::{
 };
 use lace_frontend_test_support::parse_plain_module;
 use lace_ir::{
-    lower_checked_program, monomorphize_lir, GenericLIRProgram, MonomorphicLIRExternalCallable,
-    MonomorphicLIRTargetOperationKind,
+    lower_checked_program, monomorphize_lir, GenericLIRProgram, LIRForeignABIResult,
+    LIRForeignABIValueType, MonomorphicLIRExternalCallable, MonomorphicLIRFunction,
+    MonomorphicLIRProgram, MonomorphicLIRTargetOperationKind, MonomorphicLIRType,
 };
 use lace_sema::{
     check_semantic_program, EnvironmentModuleRole, EnvironmentModuleSyntaxInput, KernelSyntaxInput,
@@ -348,6 +347,83 @@ fn an_evidence_only_foreign_provider_emits_a_declaration_without_a_call() {
     assert!(!object.is_empty());
 }
 
+// A pointer-shaped provider can be selected solely as protocol evidence. The
+// conformance and generic specialization make that provider reachable without
+// introducing an executable requirement call; LLVM must retain the exact
+// opaque-pointer declaration and no relocation-producing call instruction.
+#[test]
+fn pointer_shaped_external_witness_emits_an_evidence_only_declaration() {
+    if !host_supports_c_foreign_calls() {
+        return;
+    }
+    let generic = lower_with_target_components(
+        "",
+        "import C\n\
+         foreign(\"C\", symbol: \"pointer_evidence_provider\")\n\
+         unsafe func external_relay(value: C.RawPtr) -> C.RawPtr;\n\
+         interface ExternalPointerRelay {\n\
+             unsafe func external_relay(value: C.RawPtr) -> C.RawPtr\n\
+         }\n\
+         implement ExternalPointerRelay for C.RawPtr {}\n\
+         func retain<T: ExternalPointerRelay>(value: T) -> T { return value }\n\
+         func main(value: C.RawPtr) -> C.RawPtr {\n\
+             return retain<C.RawPtr>(value)\n\
+         }\n",
+    );
+    let monomorphic = monomorphize_lir(&generic)
+        .expect("pointer-shaped external requirement evidence should seal");
+    let [foreign] = monomorphic.foreign_functions() else {
+        panic!("the selected witness should retain one bodyless pointer provider")
+    };
+    let [parameter] = foreign.signature().parameters() else {
+        panic!("the pointer provider should retain one logical parameter")
+    };
+    assert_eq!(pointer_name_or_unit(parameter.type_()), "C.RawPtr");
+    assert_eq!(
+        pointer_name_or_unit(foreign.signature().result_type()),
+        "C.RawPtr",
+    );
+    let pointer_layout = monomorphic
+        .target_description()
+        .c_abi()
+        .expect("the selected host exposes C ABI facts")
+        .pointer();
+    let [slot] = foreign.abi_lowering_signature().parameters() else {
+        panic!("the pointer provider should retain one materialized ABI slot")
+    };
+    assert_eq!(
+        slot.abi_type(),
+        LIRForeignABIValueType::Pointer(pointer_layout),
+    );
+    assert_eq!(
+        foreign.abi_lowering_signature().result(),
+        LIRForeignABIResult::Direct(LIRForeignABIValueType::Pointer(pointer_layout)),
+    );
+
+    let artifact =
+        generate_target_artifact_with_llvm(&monomorphic, TargetArtifactFormat::TextualLLVMIR)
+            .expect("evidence-only pointer providers should produce verified LLVM IR");
+    let TargetArtifact::TextualLLVMIR(llvm) = artifact else {
+        panic!("a textual LLVM request should not return object bytes")
+    };
+    assert!(
+        llvm.contains("declare ptr @pointer_evidence_provider(ptr)"),
+        "the selected pointer provider should retain its exact opaque declaration:\n{llvm}",
+    );
+    assert!(
+        !llvm.contains("call ptr @pointer_evidence_provider"),
+        "evidence reachability must not invent an executable provider call:\n{llvm}",
+    );
+
+    let artifact =
+        generate_target_artifact_with_llvm(&monomorphic, TargetArtifactFormat::ObjectCode)
+            .expect("an evidence-only pointer declaration should permit object emission");
+    let TargetArtifact::ObjectCode(object) = artifact else {
+        panic!("an object request should not return textual LLVM IR")
+    };
+    assert!(!object.is_empty());
+}
+
 // Source metadata alone creates no native dependency. This pointer-shaped
 // declaration is intentionally uncalled: it never reaches monomorphic LIR, so
 // the earlier implementation transport boundary is irrelevant and LLVM sees no symbol.
@@ -442,39 +518,325 @@ fn an_llvm_reserved_foreign_symbol_is_a_structured_failure() {
     );
 }
 
-// A pointer-shaped call cannot produce sealed monomorphic LIR yet. This check
-// protects the phase boundary itself: later implementation must not suppress the focused later implementation
-// diagnostic merely because the pointer occurs in a foreign signature.
-//
+// One source program crosses every currently admitted pointer transport path.
+// Logical raw, typed, and nested typed identities remain visible in the sealed
+// foreign signature, while ordinary calls, a loop-carried phi, and nominal
+// construction/projection/update all use the same LLVM opaque `ptr`. Unit on
+// either side of pointer parameters proves erasure stays positional rather than
+// shifting a later pointer into the wrong slot.
 #[test]
-fn a_pointer_shaped_foreign_call_remains_at_the_issue_80_seal() {
+fn opaque_pointers_cross_ordinary_cfg_nominal_and_exact_foreign_boundaries() {
     if !host_supports_c_foreign_calls() {
         return;
     }
     let generic = lower_with_target_components(
         "",
         "import C\n\
-         foreign(\"C\", symbol: \"pointer_foreign\") unsafe func release(pointer: C.RawPtr);\n\
-         func main(pointer: C.RawPtr) -> Unit { return unsafe release(pointer) }\n",
+         interface PointerMarker {}\n\
+         implement PointerMarker for C.RawPtr {}\n\
+         func evidence_relay<T: PointerMarker>(value: T) -> T { return value }\n\
+         struct PointerBundle {\n\
+             var raw: C.RawPtr\n\
+             var typed: C.Ptr<C.Int>\n\
+             var nested: C.Ptr<C.Ptr<C.Size>>\n\
+             var marker: Unit\n\
+         }\n\
+         foreign(\"C\", symbol: \"lace_pointer_transport\")\n\
+         unsafe func transport(\n\
+             before ignored_before: Unit,\n\
+             raw raw_value: C.RawPtr,\n\
+             typed typed_value: C.Ptr<C.Int>,\n\
+             nested nested_value: C.Ptr<C.Ptr<C.Size>>,\n\
+             after ignored_after: Unit\n\
+         ) -> C.Ptr<C.Ptr<C.Size>>;\n\
+         func relay_raw(\n\
+             before ignored_before: Unit,\n\
+             value: C.RawPtr,\n\
+             after ignored_after: Unit\n\
+         ) -> C.RawPtr { return evidence_relay<C.RawPtr>(value) }\n\
+         func choose_typed(\n\
+             condition: Bool,\n\
+             old: C.Ptr<C.Int>,\n\
+             replacement: C.Ptr<C.Int>\n\
+         ) -> C.Ptr<C.Int> {\n\
+             var current = old\n\
+             var running = condition\n\
+             while running {\n\
+                 current = replacement\n\
+                 running = false\n\
+             }\n\
+             return current\n\
+         }\n\
+         func make_bundle(\n\
+             raw: C.RawPtr,\n\
+             typed: C.Ptr<C.Int>,\n\
+             nested: C.Ptr<C.Ptr<C.Size>>\n\
+         ) -> PointerBundle {\n\
+             return PointerBundle(\n\
+                 raw: raw,\n\
+                 typed: typed,\n\
+                 nested: nested,\n\
+                 marker: ()\n\
+             )\n\
+         }\n\
+         func replace_raw(\n\
+             bundle: PointerBundle,\n\
+             replacement: C.RawPtr\n\
+         ) -> PointerBundle {\n\
+             var copy = bundle\n\
+             copy.raw = replacement\n\
+             return copy\n\
+         }\n\
+         func invoke(\n\
+             condition: Bool,\n\
+             bundle_raw: C.RawPtr,\n\
+             replacement_raw: C.RawPtr,\n\
+             bundle_typed: C.Ptr<C.Int>,\n\
+             replacement_typed: C.Ptr<C.Int>,\n\
+             nested: C.Ptr<C.Ptr<C.Size>>\n\
+         ) -> C.Ptr<C.Ptr<C.Size>> {\n\
+             let original = make_bundle(bundle_raw, bundle_typed, nested)\n\
+             let updated = replace_raw(\n\
+                 original,\n\
+                 relay_raw(before: (), replacement_raw, after: ())\n\
+             )\n\
+             return unsafe transport(\n\
+                 before: (),\n\
+                 raw: updated.raw,\n\
+                 typed: choose_typed(condition, updated.typed, replacement_typed),\n\
+                 nested: updated.nested,\n\
+                 after: ()\n\
+             )\n\
+         }\n",
+    );
+    let monomorphic = monomorphize_lir(&generic)
+        .expect("all admitted pointer identities should seal without losing logical structure");
+    let [foreign] = monomorphic.foreign_functions() else {
+        panic!("the source should retain one exact foreign pointer callable")
+    };
+    let logical_parameter_names = foreign
+        .signature()
+        .parameters()
+        .iter()
+        .map(|parameter| pointer_name_or_unit(parameter.type_()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        logical_parameter_names,
+        [
+            "Unit",
+            "C.RawPtr",
+            "C.Ptr<C.Int>",
+            "C.Ptr<C.Ptr<C.Size>>",
+            "Unit",
+        ],
+    );
+    assert_eq!(
+        pointer_name_or_unit(foreign.signature().result_type()),
+        "C.Ptr<C.Ptr<C.Size>>",
     );
 
-    let error = monomorphize_lir(&generic)
-        .expect_err("pointer transport must remain the later implementation monomorphic boundary");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("one reachable raw-pointer signature should produce one diagnostic")
+    let artifact =
+        generate_target_artifact_with_llvm(&monomorphic, TargetArtifactFormat::TextualLLVMIR)
+            .expect("pointer transport should produce verified textual LLVM IR");
+    let TargetArtifact::TextualLLVMIR(llvm) = artifact else {
+        panic!("a textual LLVM request should not return object bytes")
     };
-
-    assert_eq!(
-        diagnostic.message(),
-        "monomorphic LIR cannot represent target-pointer runtime values yet",
+    assert!(
+        llvm.contains("%lace.struct.0 = type { ptr, ptr, ptr, {} }"),
+        "all pointer fields should share opaque storage while Unit keeps its slot:\n{llvm}",
     );
     assert!(
-        diagnostic
-            .notes()
-            .iter()
-            .any(|note| note.message().contains("later implementation")),
-        "the pointer diagnostic should remain assigned to later implementation",
+        llvm.contains("declare ptr @lace_pointer_transport(ptr, ptr, ptr)"),
+        "the exact foreign declaration should erase neighboring Unit slots:\n{llvm}",
     );
+    assert!(
+        llvm.lines().any(|line| {
+            line.contains("call ptr @lace_pointer_transport(ptr")
+                && line.matches("ptr").count() == 4
+        }),
+        "the exact foreign call should supply three opaque pointers and return one:\n{llvm}",
+    );
+
+    let relay = llvm_function_definition(&llvm, function_named(&monomorphic, "relay_raw"));
+    assert!(relay.starts_with("define ptr "), "{relay}");
+    assert!(relay.contains("(ptr %value)"), "{relay}");
+    assert!(
+        relay.lines().any(|line| line.contains("call ptr ")),
+        "{relay}"
+    );
+    assert!(relay
+        .lines()
+        .any(|line| line.trim_start().starts_with("ret ptr ")));
+    let evidence_relay =
+        llvm_function_definition(&llvm, function_named(&monomorphic, "evidence_relay"));
+    assert!(
+        evidence_relay.starts_with("define ptr "),
+        "{evidence_relay}"
+    );
+    assert!(
+        evidence_relay
+            .lines()
+            .any(|line| line.trim() == "ret ptr %value"),
+        "protocol evidence should specialize and transport C.RawPtr unchanged:\n{evidence_relay}",
+    );
+
+    let choose = llvm_function_definition(&llvm, function_named(&monomorphic, "choose_typed"));
+    assert!(choose.contains(" = phi ptr "), "{choose}");
+    assert!(
+        choose.lines().any(|line| line.contains(" = phi ptr ")
+            && line.contains("%old")
+            && line.contains("%replacement")),
+        "the loop-carried typed pointer should merge old and replacement values:\n{choose}",
+    );
+
+    let make = llvm_function_definition(&llvm, function_named(&monomorphic, "make_bundle"));
+    assert!(
+        make.lines()
+            .filter(|line| line.contains("insertvalue") && line.contains("ptr %"))
+            .count()
+            >= 3,
+        "constructing the bundle should insert every pointer field:\n{make}",
+    );
+    let replace = llvm_function_definition(&llvm, function_named(&monomorphic, "replace_raw"));
+    assert!(
+        replace
+            .lines()
+            .any(|line| line.contains("insertvalue") && line.contains("ptr %replacement")),
+        "updating a pointer field should remain a functional aggregate update:\n{replace}",
+    );
+    let invoke = llvm_function_definition(&llvm, function_named(&monomorphic, "invoke"));
+    assert!(
+        invoke
+            .lines()
+            .filter(|line| line.contains("extractvalue"))
+            .count()
+            >= 3,
+        "foreign arguments should project raw, typed, and nested pointer fields:\n{invoke}",
+    );
+
+    for unsupported in [
+        "alloca ",
+        "load ",
+        "store ",
+        "getelementptr ",
+        "bitcast ",
+        "ptrtoint ",
+        "inttoptr ",
+        " nonnull",
+        " noalias",
+        " nocapture",
+        " noundef",
+        " dereferenceable(",
+        " dereferenceable_or_null(",
+        " align ",
+        " byval(",
+        " sret(",
+        " readonly",
+        " writeonly",
+        " readnone",
+        " inreg",
+        " inbounds ",
+        "icmp ptr",
+        "addrspace(",
+        "i8*",
+        "i32*",
+    ] {
+        assert!(
+            !llvm.contains(unsupported),
+            "transport-only lowering must not infer `{unsupported}` behavior:\n{llvm}",
+        );
+    }
+
+    let context = inkwell::context::Context::create();
+    let mut nul_terminated_llvm = llvm.as_bytes().to_vec();
+    nul_terminated_llvm.push(0);
+    let memory = inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(
+        &nul_terminated_llvm,
+        "opaque-pointer-transport",
+    );
+    let reparsed = context
+        .create_module_from_ir(memory)
+        .expect("generated opaque-pointer LLVM should round-trip through its parser");
+    let declaration = reparsed
+        .get_function("lace_pointer_transport")
+        .expect("the exact foreign pointer symbol should remain declared");
+    assert_eq!(declaration.count_params(), 3);
+    assert!(declaration
+        .get_type()
+        .get_return_type()
+        .expect("the foreign function returns one pointer")
+        .into_pointer_type()
+        .is_opaque(),);
+    assert!(declaration
+        .get_param_iter()
+        .all(|parameter| parameter.into_pointer_value().get_type().is_opaque()));
+
+    let artifact =
+        generate_target_artifact_with_llvm(&monomorphic, TargetArtifactFormat::ObjectCode)
+            .expect("unresolved opaque-pointer declarations should permit object emission");
+    let TargetArtifact::ObjectCode(object) = artifact else {
+        panic!("an object request should not return textual LLVM IR")
+    };
+    assert!(!object.is_empty());
+}
+
+/// Returns the retained pointer spelling while admitting direct Unit neighbors.
+fn pointer_name_or_unit(type_: MonomorphicLIRType) -> String {
+    match type_ {
+        MonomorphicLIRType::Unit => "Unit".to_owned(),
+        MonomorphicLIRType::TargetPointer(pointer) => pointer.qualified_name(),
+        _ => panic!("the pointer transport contract found unexpected type {type_:#?}"),
+    }
+}
+
+/// Resolves one source-level function without depending on monomorphic order.
+fn function_named<'program>(
+    program: &'program MonomorphicLIRProgram,
+    name: &str,
+) -> &'program MonomorphicLIRFunction {
+    let matches = program
+        .functions()
+        .iter()
+        .filter(|function| function.display_name() == name)
+        .collect::<Vec<_>>();
+    let [function] = matches.as_slice() else {
+        panic!("expected one monomorphic function named `{name}`, found {matches:#?}")
+    };
+    function
+}
+
+/// Extracts one complete LLVM function definition by exact native linkage.
+fn llvm_function_definition<'text>(
+    llvm: &'text str,
+    function: &MonomorphicLIRFunction,
+) -> &'text str {
+    let linkage_marker = format!("@{}(", function.linkage_name());
+    let start = llvm
+        .match_indices("define ")
+        .find_map(|(start, _)| {
+            let remainder = &llvm[start..];
+            remainder
+                .lines()
+                .next()
+                .filter(|header| header.contains(&linkage_marker))
+                .map(|_| start)
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "missing LLVM definition `{}`:\n{llvm}",
+                function.linkage_name()
+            )
+        });
+    let end = llvm[start..]
+        .find("\n}\n")
+        .map(|offset| start + offset + "\n}\n".len())
+        .unwrap_or_else(|| {
+            panic!(
+                "unterminated LLVM definition `{}`:\n{llvm}",
+                function.linkage_name()
+            )
+        });
+    &llvm[start..end]
 }
 
 /// Checks and lowers one primary source against authenticated target components.

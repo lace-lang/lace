@@ -13,7 +13,9 @@
 //! A shared literal empty struct supplies zero-sized storage for each Unit
 //! field. Keeping that placeholder in the physical field sequence preserves
 //! exact logical ordinals; construction, projection, and update can then omit
-//! all meaningful value work for the slot.
+//! all meaningful value work for the slot. Target pointers instead use the
+//! same opaque carrier as direct values; their pointee relationships do not
+//! create by-value containment edges or alter nominal layout completion.
 
 use std::collections::HashMap;
 
@@ -180,6 +182,7 @@ impl<'ctx> LLVMNominalStructLayouts<'ctx> {
             MonomorphicLIRType::Bool => context.bool_type().into(),
             MonomorphicLIRType::Int32 => context.i32_type().into(),
             MonomorphicLIRType::TargetInteger(type_) => backend_target.integer_type(type_).into(),
+            MonomorphicLIRType::TargetPointer(type_) => backend_target.pointer_type(type_).into(),
             MonomorphicLIRType::Struct(structure) => self.struct_type(structure).into(),
         }
     }

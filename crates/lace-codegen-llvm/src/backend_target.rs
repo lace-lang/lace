@@ -1,22 +1,27 @@
-//! One LLVM target adapter for checked scalar layout and artifact emission.
+//! One LLVM target adapter for checked value layout and artifact emission.
 //!
 //! The compiler-neutral [`TargetDescription`] retained by monomorphic LIR is
 //! the only target authority after semantic checking. This adapter consumes it
 //! once, creates the corresponding LLVM target machine, and owns every
 //! backend-specific consequence: module triple and data layout, target integer
-//! types and constants, and the machine used to emit object code. Keeping these
-//! choices together prevents LLVM lowering and artifact materialization from
-//! silently selecting different targets.
+//! and pointer types, integer constants, and the machine used to emit object
+//! code. Keeping these choices together prevents LLVM lowering and artifact
+//! materialization from silently selecting different targets.
 
 use std::num::NonZeroU32;
 
 use inkwell::context::Context;
 use inkwell::module::Module;
 use inkwell::targets::TargetMachine;
-use inkwell::types::{BasicTypeEnum, IntType};
+use inkwell::types::{BasicTypeEnum, IntType, PointerType};
 use inkwell::values::{CallSiteValue, FunctionValue, IntValue};
-use lace_ir::{LIRForeignABIValueType, MonomorphicLIRTargetIntegerType};
-use lace_target::{ABIIntegerLayout, ForeignCallingConvention, TargetDescription};
+use inkwell::AddressSpace;
+use lace_ir::{
+    LIRForeignABIValueType, MonomorphicLIRTargetIntegerType, MonomorphicLIRTargetPointerType,
+};
+use lace_target::{
+    ABIIntegerLayout, ABIPointerLayout, ForeignCallingConvention, TargetDescription,
+};
 
 use crate::LLVMCodeGenerationError;
 
@@ -119,9 +124,7 @@ impl<'ctx> LLVMBackendTarget<'ctx> {
     ) -> BasicTypeEnum<'ctx> {
         match type_ {
             LIRForeignABIValueType::Integer(layout) => self.integer_type_for_layout(layout).into(),
-            LIRForeignABIValueType::Pointer(_) => unreachable!(
-                "reachable target-pointer transport stops at monomorphic later implementation readiness"
-            ),
+            LIRForeignABIValueType::Pointer(layout) => self.pointer_type_for_layout(layout).into(),
         }
     }
 
@@ -130,7 +133,28 @@ impl<'ctx> LLVMBackendTarget<'ctx> {
     /// The width and alignment checks make the compiler-neutral ABI evidence
     /// and LLVM's selected data layout agree at their first shared boundary.
     pub(super) fn integer_type(&self, type_: MonomorphicLIRTargetIntegerType) -> IntType<'ctx> {
-        self.integer_type_for_layout(self.layout(type_))
+        self.integer_type_for_layout(self.integer_layout(type_))
+    }
+
+    /// Returns LLVM's opaque default-address-space pointer for one logical type.
+    ///
+    /// Raw, typed, and recursively typed C pointers remain distinct in
+    /// monomorphic LIR. LLVM 18 intentionally erases that pointee distinction:
+    /// all initial C object pointers use the selected target's one audited C
+    /// pointer layout and the ordinary address space. This transport mapping
+    /// grants no dereference behavior, nullability fact, or parameter attribute.
+    pub(super) fn pointer_type(&self, type_: MonomorphicLIRTargetPointerType) -> PointerType<'ctx> {
+        let layout = self
+            .description
+            .c_abi()
+            .map(|abi| abi.pointer())
+            .unwrap_or_else(|| {
+                panic!(
+                    "sealed target pointer `{}` has selected C ABI evidence",
+                    type_.qualified_name()
+                )
+            });
+        self.pointer_type_for_layout(layout)
     }
 
     /// Constructs and validates the LLVM integer for one retained ABI layout.
@@ -155,6 +179,49 @@ impl<'ctx> LLVMBackendTarget<'ctx> {
         llvm_type
     }
 
+    /// Constructs the sole LLVM pointer carrier and validates retained evidence.
+    ///
+    /// Both ordinary logical pointers and foreign ABI slots enter through this
+    /// routine. Requiring the supplied layout to equal the selected C ABI fact
+    /// prevents a stale or independently manufactured foreign signature from
+    /// being accepted merely because it happens to fit LLVM's data layout.
+    fn pointer_type_for_layout(&self, layout: ABIPointerLayout) -> PointerType<'ctx> {
+        let selected_layout = self
+            .description
+            .c_abi()
+            .expect("sealed target-pointer transport has selected C ABI evidence")
+            .pointer();
+        assert_eq!(
+            layout, selected_layout,
+            "a retained pointer layout equals the backend request's selected C ABI evidence",
+        );
+
+        let address_space = AddressSpace::default();
+        let llvm_type = self.context.ptr_type(address_space);
+        assert!(
+            llvm_type.is_opaque(),
+            "LLVM 18 target-pointer transport uses opaque pointers",
+        );
+        assert_eq!(
+            llvm_type.get_address_space(),
+            address_space,
+            "initial C object pointers use LLVM's default address space",
+        );
+
+        let llvm_data = self.machine.get_target_data();
+        assert_eq!(
+            u64::from(llvm_data.get_pointer_byte_size(Some(address_space))) * u64::from(u8::BITS),
+            u64::from(layout.bit_width()),
+            "LLVM pointer width agrees with retained target ABI evidence",
+        );
+        assert_eq!(
+            llvm_data.get_abi_alignment(&llvm_type),
+            u32::from(layout.alignment_in_bytes()),
+            "LLVM pointer alignment agrees with retained target ABI evidence",
+        );
+        llvm_type
+    }
+
     /// Encodes one checked mathematical value at its selected target width.
     ///
     /// LLVM consumes little-endian 64-bit words and truncates the final word to
@@ -166,7 +233,7 @@ impl<'ctx> LLVMBackendTarget<'ctx> {
         type_: MonomorphicLIRTargetIntegerType,
         value: i128,
     ) -> IntValue<'ctx> {
-        let layout = self.layout(type_);
+        let layout = self.integer_layout(type_);
         assert!(
             layout.contains_i128(value),
             "sealed target integer constants fit their selected ABI carrier"
@@ -185,7 +252,7 @@ impl<'ctx> LLVMBackendTarget<'ctx> {
     }
 
     /// Resolves the audited ABI layout for one sealed logical identity.
-    fn layout(&self, type_: MonomorphicLIRTargetIntegerType) -> ABIIntegerLayout {
+    fn integer_layout(&self, type_: MonomorphicLIRTargetIntegerType) -> ABIIntegerLayout {
         let layout = match type_ {
             MonomorphicLIRTargetIntegerType::CInt => self.description.c_abi().map(|abi| abi.int()),
             MonomorphicLIRTargetIntegerType::CSize => {
@@ -207,7 +274,9 @@ impl<'ctx> LLVMBackendTarget<'ctx> {
 #[cfg(test)]
 mod tests {
     use inkwell::context::Context;
-    use lace_ir::MonomorphicLIRTargetIntegerType;
+    use lace_ir::{
+        LIRForeignABIValueType, MonomorphicLIRTargetIntegerType, MonomorphicLIRTargetPointerType,
+    };
     use lace_target::{resolve_target, Target};
 
     use super::{LLVMBackendTarget, LLVMForeignCallingConvention};
@@ -229,6 +298,17 @@ mod tests {
         ] {
             target.integer_type(type_);
         }
+        let logical_pointer = target.pointer_type(MonomorphicLIRTargetPointerType::CRawPointer);
+        let foreign_pointer = target
+            .foreign_abi_value_type(LIRForeignABIValueType::Pointer(
+                description
+                    .c_abi()
+                    .expect("this host exposes C ABI facts")
+                    .pointer(),
+            ))
+            .into_pointer_type();
+        assert_eq!(logical_pointer, foreign_pointer);
+        assert!(logical_pointer.is_opaque());
     }
 
     #[test]

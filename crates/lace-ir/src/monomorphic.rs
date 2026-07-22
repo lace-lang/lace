@@ -25,20 +25,23 @@
 //! block and value identities before it translates any body, so forward edges,
 //! backedges, and reordered block vectors all use the same exact mapping.
 //!
-//! Target-owned integer values retain their logical `C.Int`, `C.Size`, or
-//! `POSIX.SSize` identity in this graph. The program owns the exact target
-//! description selected before semantic checking, and validation consults that
-//! one authority for range and ABI facts instead of copying physical layouts
-//! into types or inferring them from Rust. Raw and recursively typed pointers
-//! remain outside this sealed vocabulary until pointer transport is defined.
+//! Target-owned values retain their logical C or POSIX identity in this graph.
+//! The program owns the exact target description selected before semantic
+//! checking, and validation consults that one authority for integer ranges and
+//! ABI layouts instead of copying physical facts into types or inferring them
+//! from Rust. Integers therefore name their exact carrier, while opaque C
+//! pointers retain the distinction between `C.RawPtr` and every closed
+//! `C.Ptr<...>` application chain. Pointer types record only logical structure;
+//! pointee access and physical representation remain backend concerns.
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lace_diagnostics::{Diagnostic, Label, Severity};
 use lace_sema::EnvironmentModuleRole;
 use lace_source::Span;
-use lace_target::{ABIIntegerLayout, TargetDescription};
+use lace_target::{ABIIntegerLayout, ABIPointerLayout, TargetDescription};
 
 use crate::specialization_plan_dump::format_witness;
 use crate::type_specialization::{
@@ -685,6 +688,30 @@ impl MonomorphicLIRProgram {
         }
     }
 
+    /// Resolves the selected ABI layout for one sealed target pointer.
+    ///
+    /// A `C.Ptr` chain is structurally valid only when its base carrier remains
+    /// available in the same description. The base type never changes the
+    /// pointer transport layout, but checking it here proves the complete
+    /// logical type still belongs to this program's selected target rather than
+    /// merely observing that some C pointer layout exists.
+    ///
+    pub(crate) fn target_pointer_layout(
+        &self,
+        type_: MonomorphicLIRTargetPointerType,
+    ) -> Option<ABIPointerLayout> {
+        let pointer_layout = self.target_description.c_abi()?.pointer();
+        if let MonomorphicLIRTargetPointerType::CPtr(pointer) = type_ {
+            match pointer.base_type() {
+                MonomorphicLIRCPointerBaseType::TargetInteger(type_) => {
+                    self.target_integer_layout(type_)?;
+                }
+                MonomorphicLIRCPointerBaseType::CRawPointer => {}
+            }
+        }
+        Some(pointer_layout)
+    }
+
     /// Returns the concrete entry roots selected by the generic-LIR root policy.
     pub fn roots(&self) -> &[MonomorphicLIRFunctionID] {
         &self.roots
@@ -1007,16 +1034,14 @@ pub enum MonomorphicLIRType {
     Int32,
     /// A target-owned C or POSIX integer with layout facts in the program.
     TargetInteger(MonomorphicLIRTargetIntegerType),
+    /// An opaque target-owned C pointer with layout facts in the program.
+    ///
+    TargetPointer(MonomorphicLIRTargetPointerType),
     /// One exact program-owned nominal product instance.
     Struct(MonomorphicLIRStructID),
 }
 
 /// Logical identities of target-owned integers admitted by monomorphic LIR.
-///
-/// This vocabulary intentionally excludes `C.RawPtr`. Although generic LIR
-/// classifies that declaration beside scalar carriers, pointer-shaped runtime
-/// values need a distinct transport representation that remains assigned to
-/// the pointer-lowering increment.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum MonomorphicLIRTargetIntegerType {
     /// The target's C `int` carrier.
@@ -1034,6 +1059,133 @@ impl MonomorphicLIRTargetIntegerType {
             Self::CInt => "C.Int",
             Self::CSize => "C.Size",
             Self::POSIXSSize => "POSIX.SSize",
+        }
+    }
+}
+
+/// Logical identities of opaque target-owned C pointers in monomorphic LIR.
+///
+/// `C.RawPtr` is one direct carrier identity. `C.Ptr<T>` is instead a
+/// structural type constructor, so its case retains the complete closed
+/// application chain in [`MonomorphicLIRCPointerType`]. Both cases deliberately
+/// omit physical layout, nullability promises, access rights, and pointee
+/// storage behavior.
+///
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum MonomorphicLIRTargetPointerType {
+    /// The opaque C `void*` carrier `C.RawPtr`.
+    ///
+    CRawPointer,
+    /// One or more applications of the authenticated `C.Ptr<T>` constructor.
+    ///
+    CPtr(MonomorphicLIRCPointerType),
+}
+
+impl MonomorphicLIRTargetPointerType {
+    /// Returns the complete qualified Lace spelling of this logical type.
+    ///
+    pub fn qualified_name(self) -> String {
+        match self {
+            Self::CRawPointer => "C.RawPtr".to_owned(),
+            Self::CPtr(pointer) => pointer.qualified_name(),
+        }
+    }
+}
+
+/// The closed structural identity of one `C.Ptr<...>` application chain.
+///
+/// The initial foreign-object subset admits only target-owned integer carriers,
+/// `C.RawPtr`, and recursive `C.Ptr` applications. A nonzero constructor count
+/// plus the chain's base type therefore preserves every admitted shape without
+/// retaining specialization-plan IDs or allocating a recursive public type.
+/// The count describes logical constructor applications; it does not grant
+/// dereference operations or promise a particular address model.
+///
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct MonomorphicLIRCPointerType {
+    constructor_application_count: NonZeroUsize,
+    base_type: MonomorphicLIRCPointerBaseType,
+}
+
+impl MonomorphicLIRCPointerType {
+    /// Creates the innermost `C.Ptr<Base>` application during publication.
+    ///
+    fn from_base_type(base_type: MonomorphicLIRCPointerBaseType) -> Self {
+        Self {
+            constructor_application_count: NonZeroUsize::MIN,
+            base_type,
+        }
+    }
+
+    /// Wraps this closed chain in one additional outer `C.Ptr<...>` application.
+    ///
+    fn with_outer_application(self) -> Self {
+        let count = self
+            .constructor_application_count
+            .get()
+            .checked_add(1)
+            .expect("closed C.Ptr application depth fits in usize");
+        Self {
+            constructor_application_count: NonZeroUsize::new(count)
+                .expect("adding one to a nonzero application count remains nonzero"),
+            ..self
+        }
+    }
+
+    /// Returns the number of nested logical `C.Ptr<...>` applications.
+    ///
+    pub const fn constructor_application_count(self) -> NonZeroUsize {
+        self.constructor_application_count
+    }
+
+    /// Returns the base type beneath every `C.Ptr` application in this chain.
+    ///
+    pub const fn base_type(self) -> MonomorphicLIRCPointerBaseType {
+        self.base_type
+    }
+
+    /// Returns the complete qualified Lace spelling of this logical type.
+    ///
+    pub fn qualified_name(self) -> String {
+        let application_count = self.constructor_application_count.get();
+        let base_name = self.base_type.qualified_name();
+        let mut name = String::with_capacity(
+            application_count * ("C.Ptr<".len() + ">".len()) + base_name.len(),
+        );
+        for _ in 0..application_count {
+            name.push_str("C.Ptr<");
+        }
+        name.push_str(base_name);
+        for _ in 0..application_count {
+            name.push('>');
+        }
+        name
+    }
+}
+
+/// The **base type** is the innermost non-`C.Ptr` pointee in a C pointer chain.
+///
+/// This base is exactly the authenticated foreign-object carrier subset.
+/// Ordinary Lace types and `Unit` cannot inhabit the representation because
+/// semantic checking rejects them before generic LIR is published.
+///
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum MonomorphicLIRCPointerBaseType {
+    /// One exact target-owned C or POSIX integer carrier.
+    ///
+    TargetInteger(MonomorphicLIRTargetIntegerType),
+    /// The opaque `C.RawPtr` carrier used as a pointer's pointee object type.
+    ///
+    CRawPointer,
+}
+
+impl MonomorphicLIRCPointerBaseType {
+    /// Returns the qualified Lace spelling of this base foreign-object type.
+    ///
+    pub const fn qualified_name(self) -> &'static str {
+        match self {
+            Self::TargetInteger(type_) => type_.qualified_name(),
+            Self::CRawPointer => "C.RawPtr",
         }
     }
 }
@@ -2208,10 +2360,12 @@ fn seal_origin(
 /// Seals one closed logical type into the monomorphic runtime vocabulary.
 ///
 /// A generic template may validly use a symbolic runtime type. This boundary
-/// turns the three supported target-integer carriers into distinct logical
-/// types without choosing their physical layout. A raw or recursive pointer
-/// instead receives a focused capability diagnostic before a
-/// [`MonomorphicLIRProgram`] can be published.
+/// turns the supported target carriers and recursive pointer applications into
+/// closed logical types without choosing their physical layout. Semantic
+/// checking has already restricted `C.Ptr<T>` to the inductive foreign-object
+/// subset, so publication can flatten that closed chain as a structural
+/// invariant rather than performing another user-language validity check.
+///
 fn seal_type(
     draft: &TypeSpecializationDraft<'_>,
     struct_identities: &MonomorphicStructIdentityMap,
@@ -2246,27 +2400,20 @@ fn seal_type(
                     MonomorphicLIRTargetIntegerType::POSIXSSize,
                 ),
             ),
-            crate::GenericLIRTargetCarrier::CRawPointer => Err(target_pointer_readiness_error(
-                carrier.qualified_name(),
-                span,
-            )),
+            crate::GenericLIRTargetCarrier::CRawPointer => Ok(
+                MonomorphicLIRType::TargetPointer(MonomorphicLIRTargetPointerType::CRawPointer),
+            ),
         },
         CanonicalSpecializationTermKind::TargetPointerType {
             constructor,
             pointee,
-        } => {
-            let constructor = draft
-                .source
-                .target_pointer_constructor_declaration(*constructor)
-                .expect("closed target pointers retain authenticated source metadata");
-            let pointee = format_closed_target_type(draft, *pointee).expect(
-                "an authenticated closed C.Ptr pointee is recursively a target-owned type",
-            );
-            Err(target_pointer_readiness_error(
-                format!("{}<{pointee}>", constructor.kind().qualified_name()),
-                span,
-            ))
-        }
+        } => Ok(MonomorphicLIRType::TargetPointer(
+            MonomorphicLIRTargetPointerType::CPtr(seal_c_pointer_type(
+                draft,
+                *constructor,
+                *pointee,
+            )),
+        )),
         CanonicalSpecializationTermKind::Concrete(
             CanonicalSpecializationValue::NominalStructType(source),
         ) => {
@@ -2293,51 +2440,66 @@ fn seal_type(
     }
 }
 
-/// Reports the shared later implementation boundary for raw and recursively typed C pointers.
-fn target_pointer_readiness_error(
-    qualified_type: impl std::fmt::Display,
-    span: Option<Span>,
-) -> MonomorphizationError {
-    let qualified_type = qualified_type.to_string();
-    MonomorphizationError {
-        diagnostics: vec![Diagnostic::new(
-            Severity::Error,
-            "monomorphic LIR cannot represent target-pointer runtime values yet",
-            Label::new(
-                span.expect("reachable monomorphic LIR has a diagnostic anchor"),
-                format!(
-                    "specialized runtime type `{qualified_type}` requires target-pointer lowering"
-                ),
-            ),
-        )
-        .with_note("target-pointer runtime transport is described outside the source")],
-    }
-}
-
-/// Renders the closed recursive target-type subset for readiness diagnostics.
-fn format_closed_target_type(
+/// Seals one authenticated `C.Ptr<T>` term as a compact structural chain.
+///
+/// Each recursive step consumes exactly one authenticated constructor
+/// application. The final case must be one of the foreign-object carriers that
+/// semantic checking admitted as a pointee. Reaching any other canonical term
+/// would mean an earlier compiler phase published invalid checked meaning, so
+/// those cases are structural invariant failures rather than source
+/// diagnostics.
+///
+fn seal_c_pointer_type(
     draft: &TypeSpecializationDraft<'_>,
-    type_: CanonicalSpecializationTermID,
-) -> Option<String> {
-    let term = draft.plan.term(type_)?;
-    match term.kind() {
+    constructor: crate::GenericLIRTargetPointerConstructorDeclarationID,
+    pointee: CanonicalSpecializationTermID,
+) -> MonomorphicLIRCPointerType {
+    let constructor = draft
+        .source
+        .target_pointer_constructor_declaration(constructor)
+        .expect("closed target pointers retain authenticated source metadata");
+    assert_eq!(
+        constructor.kind(),
+        crate::GenericLIRTargetPointerConstructorKind::CPtr,
+        "the sealed target-pointer subset contains only authenticated C.Ptr applications",
+    );
+
+    let pointee = draft
+        .plan
+        .term(pointee)
+        .expect("a closed C.Ptr pointee belongs to its specialization plan");
+    match pointee.kind() {
         CanonicalSpecializationTermKind::Concrete(
             CanonicalSpecializationValue::TargetCarrierType(carrier),
-        ) => Some(carrier.qualified_name().to_owned()),
+        ) => MonomorphicLIRCPointerType::from_base_type(monomorphic_c_pointer_base_type(*carrier)),
         CanonicalSpecializationTermKind::TargetPointerType {
             constructor,
             pointee,
-        } => {
-            let constructor = draft
-                .source
-                .target_pointer_constructor_declaration(*constructor)?;
-            Some(format!(
-                "{}<{}>",
-                constructor.kind().qualified_name(),
-                format_closed_target_type(draft, *pointee)?,
-            ))
+        } => seal_c_pointer_type(draft, *constructor, *pointee).with_outer_application(),
+        _ => panic!(
+            "an authenticated closed C.Ptr pointee is recursively a target-owned foreign object"
+        ),
+    }
+}
+
+/// Maps one terminal target carrier into the exact C pointer-pointee subset.
+///
+fn monomorphic_c_pointer_base_type(
+    carrier: crate::GenericLIRTargetCarrier,
+) -> MonomorphicLIRCPointerBaseType {
+    match carrier {
+        crate::GenericLIRTargetCarrier::CInt => {
+            MonomorphicLIRCPointerBaseType::TargetInteger(MonomorphicLIRTargetIntegerType::CInt)
         }
-        _ => None,
+        crate::GenericLIRTargetCarrier::CSize => {
+            MonomorphicLIRCPointerBaseType::TargetInteger(MonomorphicLIRTargetIntegerType::CSize)
+        }
+        crate::GenericLIRTargetCarrier::POSIXSSize => {
+            MonomorphicLIRCPointerBaseType::TargetInteger(
+                MonomorphicLIRTargetIntegerType::POSIXSSize,
+            )
+        }
+        crate::GenericLIRTargetCarrier::CRawPointer => MonomorphicLIRCPointerBaseType::CRawPointer,
     }
 }
 

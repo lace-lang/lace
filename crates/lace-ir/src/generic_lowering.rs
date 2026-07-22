@@ -21,11 +21,11 @@
 //! # Approach
 //!
 //! [`lower_checked_program`] first consults semantic struct readiness for
-//! logical leaves still outside this representation; target carriers and
-//! pointers are admitted here and stop at the later monomorphic boundary
-//! instead. Admitted structs then enter a two-phase translation: every nominal
-//! identity is reserved before any checked field type is lowered, and complete
-//! definitions are populated afterward.
+//! logical leaves still outside this representation. Target carriers and
+//! pointers instead enter generic LIR losslessly so monomorphic publication can
+//! close them without consulting semantic arenas. Admitted structs then enter a
+//! two-phase translation: every nominal identity is reserved before any checked
+//! field type is lowered, and complete definitions are populated afterward.
 //!
 //! Once preflight succeeds, [`Lowerer::lower`] makes inventory and graph
 //! dependencies explicit as an atomic sequence:
@@ -136,16 +136,6 @@ fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic
                     .field_path()
                     .last()
                     .expect("an unsupported struct runtime path must end at one field");
-                // Target-owned carrier and pointer leaves are valid logical
-                // generic-LIR runtime types. Semantic readiness still marks
-                // them physically unsupported for the current native slice;
-                // that narrower limitation belongs at the monomorphic seal.
-                if matches!(
-                    program.types().data(gap.unsupported_type().type_id()),
-                    Some(TypeData::TargetCarrier(_) | TypeData::TargetPointer(_))
-                ) {
-                    continue;
-                }
                 if !diagnosed_terminal_fields.insert(terminal_field) {
                     continue;
                 }

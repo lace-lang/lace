@@ -63,7 +63,7 @@ struct LLVMForeignParameter<'ctx> {
 enum LLVMForeignResult<'ctx> {
     /// Direct logical Unit lowers to native `void`.
     Void,
-    /// A direct scalar result produces one value of the retained ABI type.
+    /// A direct materialized result produces one value of the retained ABI type.
     Direct(BasicTypeEnum<'ctx>),
 }
 

@@ -587,11 +587,11 @@ fn classify_runtime_structure(
     let mut first_gap = None;
     let mut has_poisoned_dependency = signature.contains_error();
 
-    // Next, inspect fields in declaration order. Primitive carrier types close
-    // immediately. A nominal child contributes its transitive result; only the
-    // first unsupported path is retained so diagnostics remain deterministic.
-    // Every other valid data type is a checked source type outside the current
-    // runtime-ready closure.
+    // Next, inspect fields in declaration order. Built-in and authenticated
+    // target carrier values close immediately. A nominal child contributes its
+    // transitive result; only the first unsupported path is retained so
+    // diagnostics remain deterministic. Every other valid data type is a
+    // checked source type outside the current runtime-ready closure.
     //
     for field in signature.fields() {
         let checked_type = field.checked_type();
@@ -607,6 +607,12 @@ fn classify_runtime_structure(
         }
 
         match types.data(checked_type.type_id()) {
+            Some(TypeData::TargetCarrier(_) | TypeData::TargetPointer(_)) => {
+                // Authenticated target carriers now belong to the executable
+                // runtime closure. Pointer pointees are type evidence rather
+                // than by-value containment edges, so the pointer value closes
+                // this field without traversing its pointee.
+            }
             Some(TypeData::Struct(child)) => {
                 match classify_runtime_structure(
                     child.index(),
@@ -706,10 +712,11 @@ fn classify_copyable_structure(
     let mut first_gap = None;
     let mut has_poisoned_dependency = signature.contains_error();
 
-    // Traverse fields in their stable declaration order. Initial primitive
-    // members close immediately; nominal members contribute their transitive
-    // proof. Retaining only the first outside path makes the proof boundary
-    // deterministic without claiming that later fields belong to the closure.
+    // Traverse fields in their stable declaration order. Initial built-ins and
+    // authenticated target carriers close immediately; nominal members
+    // contribute their transitive proof. Retaining only the first outside path
+    // makes the proof boundary deterministic without claiming that later
+    // fields belong to the closure.
     //
     for field in signature.fields() {
         let checked_type = field.checked_type();
@@ -725,6 +732,11 @@ fn classify_copyable_structure(
         }
 
         match types.data(checked_type.type_id()) {
+            Some(TypeData::TargetCarrier(_) | TypeData::TargetPointer(_)) => {
+                // Target integers and opaque pointer carrier values are
+                // copyable. Copying a pointer does not recursively copy or
+                // otherwise classify its foreign pointee.
+            }
             Some(TypeData::Struct(child)) => {
                 match classify_copyable_structure(
                     child.index(),

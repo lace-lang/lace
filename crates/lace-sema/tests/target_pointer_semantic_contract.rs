@@ -16,7 +16,8 @@ use lace_sema::{
     HIRBindingPattern, HIRDeclaration, HIRFunction, HIRStatement, KernelSyntaxInput,
     KnownEnvironmentModule, LogicalModuleSyntaxInput, ModuleSyntaxInput, NameLookup,
     ParsedScrapSyntaxInput, SemanticFact, SemanticProgramCheckError, SemanticProgramInput,
-    SemanticQuery, TargetCarrier, TypeData, TypeStoreError,
+    SemanticQuery, StructCopyableClosureMembership, StructRuntimeReadiness, TargetCarrier,
+    TypeData, TypeStoreError,
 };
 use lace_source::SourceManager;
 
@@ -79,7 +80,15 @@ fn pointer_applications_preserve_canonical_constructor_and_pointee_identity() {
          func posix(value: C.Ptr<POSIX.SSize>) -> C.Ptr<POSIX.SSize> { return value }\n\
          func nested(value: C.Ptr<C.Ptr<C.Int>>) -> C.Ptr<C.Ptr<C.Int>> { return value }\n\
          func nested_posix(value: C.Ptr<C.Ptr<POSIX.SSize>>) -> C.Ptr<C.Ptr<POSIX.SSize>> { return value }\n\
-         struct PointerBox { let value: C.Ptr<C.Int> }\n\
+         struct PointerBox {\n\
+             let integer: C.Int\n\
+             let size: C.Size\n\
+             let raw: C.RawPtr\n\
+             let value: C.Ptr<C.Int>\n\
+             let nested: C.Ptr<C.Ptr<C.Int>>\n\
+             let posix: POSIX.SSize\n\
+         }\n\
+         struct NestedPointerBox { let inner: PointerBox }\n\
          func preserve(value: C.Ptr<C.Int>) -> Unit {\n\
              let local: C.Ptr<C.Int> = value\n\
              return\n\
@@ -137,13 +146,46 @@ fn pointer_applications_preserve_canonical_constructor_and_pointee_identity() {
     let Some(TypeData::Struct(pointer_box)) = checked.types().data(pointer_box.type_id()) else {
         panic!("PointerBox should retain nominal struct identity");
     };
-    let field = checked
+    let fields = checked
         .struct_signature(pointer_box)
         .expect("PointerBox should retain its checked signature")
-        .fields()
-        .first()
-        .expect("PointerBox should have one stored field");
-    assert_eq!(field.checked_type(), int_pointer);
+        .fields();
+    assert_eq!(fields.len(), 6);
+    assert_eq!(fields[0].checked_type(), c_int);
+    assert_eq!(fields[1].checked_type(), c_size);
+    assert_eq!(fields[2].checked_type(), raw);
+    assert_eq!(fields[3].checked_type(), int_pointer);
+    assert_eq!(fields[4].checked_type(), nested_pointer);
+    assert_eq!(
+        checked.types().data(fields[5].checked_type().type_id()),
+        Some(TypeData::TargetCarrier(TargetCarrier::POSIXSSize)),
+    );
+    assert_eq!(
+        checked.struct_runtime_readiness(pointer_box),
+        Some(&StructRuntimeReadiness::Ready),
+        "all authenticated target carriers have executable value transport",
+    );
+    assert_eq!(
+        checked.struct_copyable_closure_membership(pointer_box),
+        Some(&StructCopyableClosureMembership::Member),
+        "copying opaque pointer fields duplicates carriers, not pointees",
+    );
+    let nested_pointer_box = struct_type(&checked, "NestedPointerBox");
+    let Some(TypeData::Struct(nested_pointer_box)) =
+        checked.types().data(nested_pointer_box.type_id())
+    else {
+        panic!("NestedPointerBox should retain nominal struct identity");
+    };
+    assert_eq!(
+        checked.struct_runtime_readiness(nested_pointer_box),
+        Some(&StructRuntimeReadiness::Ready),
+        "target-carrier readiness closes transitively through nominal fields",
+    );
+    assert_eq!(
+        checked.struct_copyable_closure_membership(nested_pointer_box),
+        Some(&StructCopyableClosureMembership::Member),
+        "target-carrier copyability closes transitively through nominal fields",
+    );
 
     let preserve = function_named(&checked, "preserve");
     let HIRStatement::Binding(binding) = &preserve.body().statements()[0] else {
@@ -177,6 +219,42 @@ fn pointer_applications_preserve_canonical_constructor_and_pointee_identity() {
         pointer_witness.representation(),
         ForeignObjectRepresentation::TargetPointer(_),
     ));
+}
+
+#[test]
+fn target_carriers_do_not_mask_a_later_struct_closure_gap() {
+    let checked = check_target_program(
+        "import C\n\
+         struct MixedClosure {\n\
+             let admitted: C.RawPtr\n\
+             let unsupported: Int\n\
+         }\n",
+    );
+    let mixed = struct_type(&checked, "MixedClosure");
+    let Some(TypeData::Struct(mixed)) = checked.types().data(mixed.type_id()) else {
+        panic!("MixedClosure should retain nominal struct identity");
+    };
+    let unsupported_field = checked
+        .struct_signature(mixed)
+        .expect("MixedClosure should retain its checked signature")
+        .fields()[1]
+        .field();
+
+    let Some(StructRuntimeReadiness::Unsupported(runtime_gap)) =
+        checked.struct_runtime_readiness(mixed)
+    else {
+        panic!("the later Int field should remain outside runtime readiness");
+    };
+    assert_eq!(runtime_gap.field_path(), &[unsupported_field]);
+    assert_eq!(runtime_gap.unsupported_type(), checked.types().int());
+
+    let Some(StructCopyableClosureMembership::Outside(copyable_gap)) =
+        checked.struct_copyable_closure_membership(mixed)
+    else {
+        panic!("the later Int field should remain outside copyability");
+    };
+    assert_eq!(copyable_gap.field_path(), &[unsupported_field]);
+    assert_eq!(copyable_gap.outside_type(), checked.types().int());
 }
 
 #[test]

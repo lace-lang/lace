@@ -32,6 +32,12 @@
 //! this generated module. That backend representation is not a promise about a
 //! stable Lace ABI, C `_Bool`, argument extension attributes, or storage layout.
 //!
+//! Raw and recursively typed target pointers retain distinct logical identities
+//! through monomorphic LIR, then share LLVM 18's opaque default-address-space
+//! `ptr` carrier here. The mapping is transport only: this increment introduces
+//! no dereference instructions, address-space variants, pointer constants, or
+//! inferred parameter attributes.
+//!
 //! Reachable foreign callables retain separate logical and native identities.
 //! Canonical exact-symbol contracts form bodyless LLVM declarations before any
 //! Lace body is emitted; distinct compatible Lace declarations then share that
@@ -471,6 +477,9 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             MonomorphicLIRType::TargetInteger(type_) => {
                 Some(self.backend_target.integer_type(type_).into())
             }
+            MonomorphicLIRType::TargetPointer(type_) => {
+                Some(self.backend_target.pointer_type(type_).into())
+            }
             MonomorphicLIRType::Struct(structure) => {
                 Some(self.structs.struct_type(structure).into())
             }
@@ -586,6 +595,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     }
                     MonomorphicLIRType::Unit
                     | MonomorphicLIRType::Bool
+                    | MonomorphicLIRType::TargetPointer(_)
                     | MonomorphicLIRType::Struct(_) => {
                         panic!("a sealed integer constant has an integer result type")
                     }
@@ -670,6 +680,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     MonomorphicLIRType::Bool
                     | MonomorphicLIRType::Int32
                     | MonomorphicLIRType::TargetInteger(_)
+                    | MonomorphicLIRType::TargetPointer(_)
                     | MonomorphicLIRType::Struct(_),
                     LoweredRuntimeValue::Materialized(value),
                 ) => {
@@ -767,6 +778,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 MonomorphicLIRType::Bool
                 | MonomorphicLIRType::Int32
                 | MonomorphicLIRType::TargetInteger(_)
+                | MonomorphicLIRType::TargetPointer(_)
                 | MonomorphicLIRType::Struct(_),
                 LoweredRuntimeValue::Materialized(base),
                 LoweredRuntimeValue::Materialized(value),
@@ -823,6 +835,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             MonomorphicLIRType::Bool
             | MonomorphicLIRType::Int32
             | MonomorphicLIRType::TargetInteger(_)
+            | MonomorphicLIRType::TargetPointer(_)
             | MonomorphicLIRType::Struct(_) => {
                 format!("lace.value.{}", instruction.result().index())
             }
@@ -843,6 +856,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             MonomorphicLIRType::Bool
             | MonomorphicLIRType::Int32
             | MonomorphicLIRType::TargetInteger(_)
+            | MonomorphicLIRType::TargetPointer(_)
             | MonomorphicLIRType::Struct(_) => LoweredRuntimeValue::Materialized(
                 call.try_as_basic_value()
                     .expect_basic("a materialized LIR call returns an LLVM value"),
@@ -1050,6 +1064,11 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     )
                     | (
                         MonomorphicLIRType::TargetInteger(_),
+                        LoweredRuntimeValue::Materialized(_),
+                        LoweredRuntimeValue::Materialized(incoming),
+                    )
+                    | (
+                        MonomorphicLIRType::TargetPointer(_),
                         LoweredRuntimeValue::Materialized(_),
                         LoweredRuntimeValue::Materialized(incoming),
                     )

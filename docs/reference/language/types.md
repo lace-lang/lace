@@ -824,9 +824,15 @@ func demonstrate_copy_independence() -> Int32
 }
 ```
 
-The initial *copyable-type closure* contains `Unit`, `Bool`, `Int32`, and every
-struct whose fields all recursively belong to that closure. When a
-value-required local initializer, assignment right-hand side, ordinary
+The initial *copyable-type closure* contains `Unit`, `Bool`, `Int32`, the
+authenticated target-integer carriers `C.Int`, `C.Size`, and `POSIX.SSize`, the
+opaque C pointer carriers `C.RawPtr` and every admitted `C.Ptr<T>`, and every
+struct whose fields all recursively belong to that closure. Pointer
+copyability is independent of `T`: copying an opaque pointer duplicates only
+the carrier value, not the foreign object it designates, and grants no
+ownership, lifetime, aliasing, nullability, or access guarantee.
+
+When a value-required local initializer, assignment right-hand side, ordinary
 by-value argument, or by-value return uses a readable place containing one of
 these types, that context copies the value and leaves the source place
 initialized and usable. Thus `var copied = original` in the example performs a
@@ -854,9 +860,12 @@ behavior, and value semantics.
 #### Current Executable Struct Closure
 
 The current executable compiler subset materializes a struct only when every
-field belongs to the recursive runtime closure of `Unit`, `Bool`, `Int32`, and
+field belongs to the recursive runtime closure of `Unit`, `Bool`, `Int32`, the
+authenticated target integers and opaque C pointer carriers listed above, and
 acyclic non-generic structs over those types. This is a prototype capability
-boundary, not the definition of a valid Lace struct or data type.
+boundary, not the definition of a valid Lace struct or data type. In
+particular, storing those carriers in a Lace struct does not give that struct a
+C aggregate layout.
 
 For example, `Never` remains a valid data type and may make a struct
 uninhabited, but it is outside this executable closure. The compiler reports an

@@ -6,7 +6,9 @@
 //! a fresh owner-qualified identity, a closed logical signature, and no
 //! fictitious Lace body. Foreign declarations additionally retain the checked
 //! ordinal ABI map and share one canonical exact-symbol contract when their ABI
-//! compatibility views are equal.
+//! compatibility views are equal. Opaque pointer callables preserve their raw
+//! or recursively typed logical signatures even though every admitted pointer
+//! maps to the selected target's one C pointer ABI layout.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
@@ -16,9 +18,10 @@ mod target_program;
 use lace_ir::{
     dump_monomorphic_lir, dump_type_specialized_lir, lower_checked_program, monomorphize_lir,
     plan_monomorphic_specializations, GenericLIRProgram, LIRCallAuthorization, LIRForeignABIResult,
-    LIRForeignABIValueType, MonomorphicLIRCallable, MonomorphicLIRExternalCallable,
-    MonomorphicLIRInstructionKind, MonomorphicLIRProgram, MonomorphicLIRTargetIntegerType,
-    MonomorphicLIRTargetOperationKind, MonomorphicLIRType, PlannedExternalCallable,
+    LIRForeignABIValueType, MonomorphicLIRCPointerBaseType, MonomorphicLIRCallable,
+    MonomorphicLIRExternalCallable, MonomorphicLIRInstructionKind, MonomorphicLIRProgram,
+    MonomorphicLIRTargetIntegerType, MonomorphicLIRTargetOperationKind,
+    MonomorphicLIRTargetPointerType, MonomorphicLIRType, PlannedExternalCallable,
 };
 use lace_target::{resolve_target, ForeignCallingConvention, Target};
 use target_program::{check_target_program, TargetModules};
@@ -286,43 +289,137 @@ fn mixed_external_ledger_preserves_global_first_reachability() {
     );
 }
 
-// Dormant pointer metadata is already lossless in generic LIR. Once a call
-// makes pointer transport executable, later implementation remains the single honest boundary;
-// supporting bodyless callable identities must not disguise pointers as
-// scalars or regress to the superseded later implementation diagnostic.
+// Pointer publication keeps two views deliberately separate. Logical callable
+// signatures distinguish raw, typed, and nested typed pointers. The checked
+// ABI projection maps all three to the target's one pointer layout, without
+// changing their Lace type equality or retaining specialization-plan IDs.
+//
 #[test]
-fn reachable_pointer_shaped_foreign_calls_remain_at_the_issue_80_boundary() {
+fn reachable_pointer_foreign_calls_publish_distinct_logical_and_shared_abi_shapes() {
     if !host_supports_c_foreign_calls() {
         return;
     }
-    for pointer in ["C.RawPtr", "C.Ptr<C.Ptr<C.Int>>"] {
-        let source = format!(
-            "import C\n\
-             foreign(\"C\", symbol: \"consume_pointer\") unsafe func consume(value: {pointer});\n\
-             func invoke(value: {pointer}) -> Unit {{ return unsafe consume(value) }}\n"
-        );
-        let generic = lower(&source);
-        let plan = plan_monomorphic_specializations(&generic)
-            .expect("planning should preserve pointer-shaped signatures losslessly");
-        assert_eq!(plan.foreign_functions().len(), 1);
-        let error = monomorphize_lir(&generic)
-            .expect_err("monomorphic pointer transport remains unsupported until later implementation");
-        let [diagnostic] = error.diagnostics() else {
-            panic!("one reachable `{pointer}` parameter should produce one diagnostic")
-        };
-        assert_eq!(
-            diagnostic.message(),
-            "monomorphic LIR cannot represent target-pointer runtime values yet",
-        );
-        assert!(diagnostic
-            .notes()
-            .iter()
-            .any(|note| note.message().contains("later implementation")));
-        assert!(!diagnostic
-            .notes()
-            .iter()
-            .any(|note| note.message().contains("later implementation")));
+    let source = "import C\n\
+         foreign(\"C\", symbol: \"round_trip_raw\")\n\
+         unsafe func round_trip_raw(value: C.RawPtr) -> C.RawPtr;\n\
+         foreign(\"C\", symbol: \"round_trip_raw_pointee\")\n\
+         unsafe func round_trip_raw_pointee(value: C.Ptr<C.RawPtr>) -> C.Ptr<C.RawPtr>;\n\
+         foreign(\"C\", symbol: \"round_trip_nested\")\n\
+         unsafe func round_trip_nested(\n\
+             value: C.Ptr<C.Ptr<C.Int>>\n\
+         ) -> C.Ptr<C.Ptr<C.Int>>;\n\
+         func invoke_raw(value: C.RawPtr) -> C.RawPtr {\n\
+             return unsafe round_trip_raw(value)\n\
+         }\n\
+         func invoke_raw_pointee(value: C.Ptr<C.RawPtr>) -> C.Ptr<C.RawPtr> {\n\
+             return unsafe round_trip_raw_pointee(value)\n\
+         }\n\
+         func invoke_nested(\n\
+             value: C.Ptr<C.Ptr<C.Int>>\n\
+         ) -> C.Ptr<C.Ptr<C.Int>> {\n\
+             return unsafe round_trip_nested(value)\n\
+         }\n";
+    let generic = lower(source);
+    let plan = plan_monomorphic_specializations(&generic)
+        .expect("planning should preserve pointer-shaped signatures losslessly");
+    assert_eq!(plan.foreign_functions().len(), 3);
+    let sealed = monomorphize_lir(&generic)
+        .expect("raw and recursive target-pointer calls should publish atomically");
+    let [raw, raw_pointee, nested] = sealed.foreign_functions() else {
+        panic!("the sealed program should retain three pointer callables")
+    };
+
+    let raw_type = raw.signature().parameters()[0].type_();
+    assert_eq!(
+        raw_type,
+        MonomorphicLIRType::TargetPointer(MonomorphicLIRTargetPointerType::CRawPointer),
+    );
+    assert_pointer_foreign_contract(&sealed, raw, raw_type);
+
+    let raw_pointee_type = raw_pointee.signature().parameters()[0].type_();
+    assert_c_pointer_type(
+        raw_pointee_type,
+        1,
+        MonomorphicLIRCPointerBaseType::CRawPointer,
+        "C.Ptr<C.RawPtr>",
+    );
+    assert_pointer_foreign_contract(&sealed, raw_pointee, raw_pointee_type);
+
+    let nested_type = nested.signature().parameters()[0].type_();
+    assert_c_pointer_type(
+        nested_type,
+        2,
+        MonomorphicLIRCPointerBaseType::TargetInteger(MonomorphicLIRTargetIntegerType::CInt),
+        "C.Ptr<C.Ptr<C.Int>>",
+    );
+    assert_pointer_foreign_contract(&sealed, nested, nested_type);
+
+    assert_ne!(raw_type, raw_pointee_type);
+    assert_ne!(raw_pointee_type, nested_type);
+    let dump = dump_monomorphic_lir(&sealed);
+    for name in ["C.RawPtr", "C.Ptr<C.RawPtr>", "C.Ptr<C.Ptr<C.Int>>"] {
+        assert!(dump.contains(name), "missing `{name}`:\n{dump}");
     }
+}
+
+fn assert_pointer_foreign_contract(
+    program: &MonomorphicLIRProgram,
+    foreign: &lace_ir::MonomorphicLIRForeignFunction,
+    expected_logical_type: MonomorphicLIRType,
+) {
+    let [parameter] = foreign.signature().parameters() else {
+        panic!("a pointer round trip should have one logical parameter")
+    };
+    assert_eq!(parameter.type_(), expected_logical_type);
+    assert_eq!(foreign.signature().result_type(), expected_logical_type);
+
+    let pointer_layout = program
+        .target_description()
+        .c_abi()
+        .expect("the pointer contract requires selected C ABI facts")
+        .pointer();
+    let [slot] = foreign.abi_lowering_signature().parameters() else {
+        panic!("a pointer round trip should have one ABI parameter")
+    };
+    assert_eq!(slot.logical_parameter_ordinal(), 0);
+    assert_eq!(
+        slot.abi_type(),
+        LIRForeignABIValueType::Pointer(pointer_layout),
+    );
+    assert_eq!(
+        foreign.abi_lowering_signature().result(),
+        LIRForeignABIResult::Direct(LIRForeignABIValueType::Pointer(pointer_layout)),
+    );
+
+    let contract = program
+        .foreign_symbol_contract(foreign.linkage().symbol_contract())
+        .expect("a sealed foreign pointer callable retains its symbol contract");
+    assert_eq!(
+        contract.compatibility_signature().parameter_types(),
+        &[LIRForeignABIValueType::Pointer(pointer_layout)],
+    );
+    assert_eq!(
+        contract.compatibility_signature().result(),
+        LIRForeignABIResult::Direct(LIRForeignABIValueType::Pointer(pointer_layout)),
+    );
+}
+
+fn assert_c_pointer_type(
+    type_: MonomorphicLIRType,
+    expected_application_count: usize,
+    expected_base_type: MonomorphicLIRCPointerBaseType,
+    expected_qualified_name: &str,
+) {
+    let MonomorphicLIRType::TargetPointer(MonomorphicLIRTargetPointerType::CPtr(pointer)) = type_
+    else {
+        panic!("expected a closed C.Ptr type, found {type_:#?}")
+    };
+    assert_eq!(
+        pointer.constructor_application_count().get(),
+        expected_application_count,
+    );
+    assert_eq!(pointer.base_type(), expected_base_type);
+    assert_eq!(pointer.qualified_name(), expected_qualified_name);
 }
 
 fn function_named<'program>(

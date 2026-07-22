@@ -25,10 +25,10 @@
 //! into an ordinary function template; later specialization still decides
 //! whether those callable kinds can enter a monomorphic program. The sealed
 //! vocabulary admits distinct `C.Int`, `C.Size`, and `POSIX.SSize` logical
-//! integers while retaining the selected target description as their sole ABI
-//! authority. Raw and recursively typed C pointers still stop at that
-//! publication seal. Neither boundary escapes a partial or silently incomplete
-//! program.
+//! integers together with structurally distinct `C.RawPtr` and recursive
+//! `C.Ptr<T>` values. The selected target description remains their sole ABI
+//! authority; no logical type copies physical width, alignment, or LLVM state.
+//! Neither boundary escapes a partial or silently incomplete program.
 //!
 //! Lowering is intentionally distinct from monomorphization. A generic body is
 //! translated once under rigid binders; calls retain a template identity plus

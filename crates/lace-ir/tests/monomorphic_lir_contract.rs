@@ -485,6 +485,7 @@ fn assert_runtime_type(type_: MonomorphicLIRType) {
         MonomorphicLIRType::Unit => {}
         MonomorphicLIRType::Int32 => {}
         MonomorphicLIRType::TargetInteger(_) => {}
+        MonomorphicLIRType::TargetPointer(_) => {}
         MonomorphicLIRType::Struct(_) => {}
     }
 }

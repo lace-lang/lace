@@ -154,7 +154,9 @@ The argument also cannot be a borrow type, memory-reference type, or access
 qualifier. The initial type is an opaque carrier: Lace can receive it from one
 foreign call and pass it to another, but cannot construct an arbitrary address,
 dereference, index, compare, offset, or infer ownership, lifetime, aliasing,
-nullability, or access guarantees from it.
+nullability, or access guarantees from it. The carrier itself is copyable:
+copying it duplicates only the opaque pointer value, never the pointee or an
+ownership interest in that pointee.
 
 `C.RawPtr` represents C `void*`; it is not shorthand for `C.Ptr<Unit>`.
 `Unit` has no C object representation and is not an admissible `C.Ptr<T>`

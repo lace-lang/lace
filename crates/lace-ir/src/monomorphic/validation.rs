@@ -306,6 +306,10 @@ impl MonomorphicLIRProgram {
                 self.target_integer_layout(type_)
                     .expect("a foreign target integer has selected ABI facts"),
             )),
+            MonomorphicLIRType::TargetPointer(type_) => Some(LIRForeignABIValueType::Pointer(
+                self.target_pointer_layout(type_)
+                    .expect("a foreign target pointer has selected C ABI facts"),
+            )),
             MonomorphicLIRType::Bool
             | MonomorphicLIRType::Int32
             | MonomorphicLIRType::Struct(_) => {
@@ -320,6 +324,10 @@ impl MonomorphicLIRProgram {
             MonomorphicLIRType::TargetInteger(type_) => {
                 self.target_integer_layout(type_)
                     .expect("a sealed target integer has ABI facts in its selected target");
+            }
+            MonomorphicLIRType::TargetPointer(type_) => {
+                self.target_pointer_layout(type_)
+                    .expect("a sealed target pointer has ABI facts in its selected target");
             }
             MonomorphicLIRType::Struct(structure) => {
                 self.struct_definition(structure)
@@ -671,6 +679,7 @@ impl<'program> FunctionValidator<'program> {
                     ),
                     MonomorphicLIRType::Bool
                     | MonomorphicLIRType::Unit
+                    | MonomorphicLIRType::TargetPointer(_)
                     | MonomorphicLIRType::Struct(_) => {
                         panic!("a sealed integer constant has an integer result type")
                     }

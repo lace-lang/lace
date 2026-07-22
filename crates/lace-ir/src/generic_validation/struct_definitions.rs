@@ -6,9 +6,10 @@
 //! terms must point back to their exact nominal definition, fields must match
 //! their owner-local positions, and every logical layout path must end in an
 //! admitted logical leaf without a by-value containment cycle. `Unit`, `Bool`,
-//! `Int32`, and authenticated target integers can enter sealed monomorphic LIR.
-//! Raw and recursively typed target pointers remain preserved logical leaves
-//! whose runtime transport belongs to a later phase.
+//! `Int32`, authenticated target integers, and opaque raw or recursively typed
+//! target pointers can enter sealed monomorphic LIR. Pointer pointees are not
+//! by-value containment edges: this validator preserves their authenticated
+//! recursive type terms without treating them as stored nominal children.
 //!
 //! Readiness is proved from the retained definitions rather than copied as a
 //! boolean. That keeps this boundary capable of detecting a lowering bug that

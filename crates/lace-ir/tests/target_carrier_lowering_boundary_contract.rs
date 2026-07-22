@@ -6,9 +6,9 @@
 //! therefore observe three independent promises: every program retains its
 //! selected target and admitted facility inventory; target carrier and pointer
 //! types are structural generic terms; and target integer literals become
-//! ordinary typed SSA constants. Scalar target integers can proceed to the
-//! sealed logical runtime vocabulary, while raw and typed pointers still stop
-//! at their narrower monomorphic-readiness boundary.
+//! ordinary typed SSA constants. Monomorphic publication closes scalar target
+//! integers and opaque raw or typed pointers without copying their physical ABI
+//! layouts.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
@@ -23,8 +23,9 @@ use lace_ir::{
     GenericLIRCallableReference, GenericLIRCompileTimeTermKind, GenericLIRConcreteValue,
     GenericLIRFunction, GenericLIRInstructionKind, GenericLIRProgram, GenericLIRTargetCarrier,
     GenericLIRTargetOperationKind, GenericLIRTargetPointerConstructorKind, GenericLIRType,
-    LIRCallAuthorization, LIRCallableEffects, MonomorphicLIRCallable,
-    MonomorphicLIRInstructionKind, MonomorphicLIRTargetIntegerType, MonomorphicLIRType,
+    LIRCallAuthorization, LIRCallableEffects, MonomorphicLIRCPointerBaseType,
+    MonomorphicLIRCallable, MonomorphicLIRInstructionKind, MonomorphicLIRProgram,
+    MonomorphicLIRTargetIntegerType, MonomorphicLIRTargetPointerType, MonomorphicLIRType,
     PlannedCallable,
 };
 use lace_sema::EnvironmentModuleRole;
@@ -352,41 +353,120 @@ fn unused_target_pointer_storage_is_metadata_not_a_runtime_root() {
     assert!(monomorphic.struct_definitions().is_empty());
 }
 
-// Pointer-shaped types remain valid generic metadata but intentionally lack a
-// sealed runtime transport in this epoch. Raw and recursively typed pointers
-// meet the same boundary: their different generic encodings must not cause the
-// raw carrier to slip through scalar-target sealing.
+// Semantic runtime readiness now admits target carriers directly. A carrier
+// field must therefore not act as a skippable first gap that hides a genuinely
+// unsupported later field from generic-LIR publication.
 //
 #[test]
-fn reachable_raw_and_recursive_pointer_values_stop_at_one_monomorphic_boundary() {
-    for pointer_type in ["C.RawPtr", "C.Ptr<C.Ptr<C.Int>>"] {
-        let source =
-            format!("import C\nfunc consume(value: {pointer_type}) -> Int32 {{ return 0 }}\n");
-        let checked = check_target_program(&source, TargetModules::C);
-        let lowered = lower_checked_program(&checked)
-            .expect("generic LIR should preserve a pointer-shaped runtime parameter");
-        let error = monomorphize_lir(&lowered)
-            .expect_err("reachable pointer transport remains the focused later implementation boundary");
-        let [diagnostic] = error.diagnostics() else {
-            panic!("one reachable `{pointer_type}` parameter should produce one diagnostic");
-        };
+fn a_target_pointer_before_an_unsupported_field_preserves_the_real_gap() {
+    let checked = check_target_program(
+        "import C\n\
+         struct MixedClosure {\n\
+             let admitted: C.RawPtr\n\
+             let unsupported: Int\n\
+         }\n",
+        TargetModules::C,
+    );
+    let error = lower_checked_program(&checked)
+        .expect_err("the later Int field must prevent generic-LIR publication");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("one unsupported terminal field should produce one diagnostic");
+    };
+    assert_eq!(
+        diagnostic.message(),
+        "generic LIR cannot represent a struct field's runtime type",
+    );
+    assert_eq!(
+        diagnostic.primary().message(),
+        "field type `Int` is outside the current generic-LIR runtime vocabulary",
+    );
+}
 
-        assert_eq!(
-            diagnostic.message(),
-            "monomorphic LIR cannot represent target-pointer runtime values yet",
-        );
-        assert_eq!(
-            diagnostic.primary().message(),
-            format!("specialized runtime type `{pointer_type}` requires target-pointer lowering"),
-        );
-        assert!(
-            diagnostic
-                .notes()
-                .iter()
-                .any(|note| note.message().contains("later implementation")),
-            "the readiness diagnostic should identify the pointer-transport follow-up",
-        );
+// The monomorphic vocabulary preserves every distinction in the initial closed
+// pointer subset while remaining independent of specialization-plan IDs. The
+// nested forms exercise both possible terminal categories: a target integer
+// and C.RawPtr as a foreign object in its own right. Pointer-valued nominal
+// fields prove that a pointee relationship is not mistaken for by-value
+// nominal containment.
+//
+#[test]
+fn reachable_raw_and_recursive_pointer_values_publish_distinct_closed_types() {
+    let source = "import C\n\
+                  import POSIX\n\
+                  struct PointerBox {\n\
+                      let raw: C.RawPtr\n\
+                      let raw_pointee: C.Ptr<C.RawPtr>\n\
+                      let size: C.Ptr<C.Size>\n\
+                      let nested_integer: C.Ptr<C.Ptr<C.Int>>\n\
+                      let nested_posix: C.Ptr<C.Ptr<POSIX.SSize>>\n\
+                  }\n\
+                  func keep(value: PointerBox) -> PointerBox { return value }\n";
+    let first = lower_checked_program(&check_target_program(source, TargetModules::CAndPOSIX))
+        .expect("generic LIR should preserve pointer-shaped runtime fields");
+    let first = monomorphize_lir(&first)
+        .expect("the complete authenticated target-pointer subset should publish");
+
+    let [definition] = first.struct_definitions() else {
+        panic!("PointerBox should publish one nominal definition")
+    };
+    let [raw, raw_pointee, size, nested_integer, nested_posix] = definition.fields() else {
+        panic!("PointerBox should retain its five pointer-shaped fields")
+    };
+    assert_eq!(
+        raw.type_(),
+        MonomorphicLIRType::TargetPointer(MonomorphicLIRTargetPointerType::CRawPointer),
+    );
+    assert_c_pointer_type(
+        raw_pointee.type_(),
+        1,
+        MonomorphicLIRCPointerBaseType::CRawPointer,
+        "C.Ptr<C.RawPtr>",
+    );
+    assert_c_pointer_type(
+        size.type_(),
+        1,
+        MonomorphicLIRCPointerBaseType::TargetInteger(MonomorphicLIRTargetIntegerType::CSize),
+        "C.Ptr<C.Size>",
+    );
+    assert_c_pointer_type(
+        nested_integer.type_(),
+        2,
+        MonomorphicLIRCPointerBaseType::TargetInteger(MonomorphicLIRTargetIntegerType::CInt),
+        "C.Ptr<C.Ptr<C.Int>>",
+    );
+    assert_c_pointer_type(
+        nested_posix.type_(),
+        2,
+        MonomorphicLIRCPointerBaseType::TargetInteger(MonomorphicLIRTargetIntegerType::POSIXSSize),
+        "C.Ptr<C.Ptr<POSIX.SSize>>",
+    );
+
+    let keep = monomorphic_function_named(&first, "keep");
+    let [parameter] = keep.parameters() else {
+        panic!("keep should retain one nominal parameter")
+    };
+    assert_eq!(parameter.type_(), definition.type_());
+    assert_eq!(keep.return_type(), definition.type_());
+
+    let first_dump = dump_monomorphic_lir(&first);
+    for name in [
+        "C.RawPtr",
+        "C.Ptr<C.RawPtr>",
+        "C.Ptr<C.Size>",
+        "C.Ptr<C.Ptr<C.Int>>",
+        "C.Ptr<C.Ptr<POSIX.SSize>>",
+    ] {
+        assert!(first_dump.contains(name), "missing `{name}`:\n{first_dump}");
     }
+    let second = lower_checked_program(&check_target_program(source, TargetModules::CAndPOSIX))
+        .expect("an independent pointer-shaped program should lower");
+    let second =
+        monomorphize_lir(&second).expect("an independent pointer-shaped program should publish");
+    assert_eq!(
+        first_dump,
+        dump_monomorphic_lir(&second),
+        "closed structural pointer types must not expose plan or program-owner IDs",
+    );
 }
 
 // A target operation is neither a Lace function nor a kernel intrinsic. Its
@@ -603,6 +683,35 @@ fn specialized_token_linkages(program: &GenericLIRProgram) -> Vec<String> {
         .collect::<Vec<_>>();
     linkages.sort();
     linkages
+}
+
+fn assert_c_pointer_type(
+    type_: MonomorphicLIRType,
+    expected_application_count: usize,
+    expected_base_type: MonomorphicLIRCPointerBaseType,
+    expected_qualified_name: &str,
+) {
+    let MonomorphicLIRType::TargetPointer(MonomorphicLIRTargetPointerType::CPtr(pointer)) = type_
+    else {
+        panic!("expected a closed C.Ptr type, found {type_:#?}")
+    };
+    assert_eq!(
+        pointer.constructor_application_count().get(),
+        expected_application_count,
+    );
+    assert_eq!(pointer.base_type(), expected_base_type);
+    assert_eq!(pointer.qualified_name(), expected_qualified_name);
+}
+
+fn monomorphic_function_named<'program>(
+    program: &'program MonomorphicLIRProgram,
+    expected_name: &str,
+) -> &'program lace_ir::MonomorphicLIRFunction {
+    program
+        .functions()
+        .iter()
+        .find(|function| function.display_name() == expected_name)
+        .unwrap_or_else(|| panic!("expected a monomorphic function named `{expected_name}`"))
 }
 
 fn function_named<'program>(
