@@ -539,18 +539,22 @@ fn diagnose_unsupported_target_uses_in_block(
                         diagnosed_storage = true;
                     }
                 }
-                // A named binding's storage site is the primary unsupported
-                // operation. Do not also blame an initializer that merely
-                // produces the same target value: lowering stops before
-                // either operation, and the duplicate would not identify a
-                // second user action.
-                if !diagnosed_storage {
-                    diagnose_unsupported_target_uses_in_expression(
-                        program,
-                        binding.initializer(),
-                        diagnostics,
-                    );
-                }
+                // A named binding's storage site owns representation failures
+                // of the value it stores. Its initializer can still contain an
+                // independently unsupported foreign or target-operation call,
+                // so retain call-capability traversal while suppressing the
+                // duplicate carrier/pointer consequence.
+                let initializer_scope = if diagnosed_storage {
+                    TargetUseDiagnosticScope::CallCapabilitiesOnly
+                } else {
+                    TargetUseDiagnosticScope::Complete
+                };
+                diagnose_unsupported_target_uses_in_expression_with_scope(
+                    program,
+                    binding.initializer(),
+                    diagnostics,
+                    initializer_scope,
+                );
             }
             HIRStatement::Assignment(assignment) => {
                 diagnose_unsupported_target_uses_in_expression(
@@ -598,11 +602,39 @@ fn diagnose_unsupported_target_uses_in_block(
     }
 }
 
-/// Traverses one executable expression in source evaluation order.
+/// Which unsupported facts remain useful beneath an already-unsupported call.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TargetUseDiagnosticScope {
+    /// Diagnose call capabilities and independently materialized target values.
+    Complete,
+    /// Diagnose nested call capabilities but suppress representation consequences.
+    CallCapabilitiesOnly,
+}
+
+/// Traverses one executable expression and reports unsupported target facts.
+///
+/// A foreign or target-operation call owns the missing runtime representation
+/// of its direct carrier operands. Nested foreign and target-operation calls
+/// remain independent missing capabilities, however, so the traversal keeps
+/// descending in [`TargetUseDiagnosticScope::CallCapabilitiesOnly`] mode.
 fn diagnose_unsupported_target_uses_in_expression(
     program: &CheckedProgram,
     expression: &HIRExpression,
     diagnostics: &mut Vec<Diagnostic>,
+) {
+    diagnose_unsupported_target_uses_in_expression_with_scope(
+        program,
+        expression,
+        diagnostics,
+        TargetUseDiagnosticScope::Complete,
+    );
+}
+
+fn diagnose_unsupported_target_uses_in_expression_with_scope(
+    program: &CheckedProgram,
+    expression: &HIRExpression,
+    diagnostics: &mut Vec<Diagnostic>,
+    scope: TargetUseDiagnosticScope,
 ) {
     match expression {
         HIRExpression::Error(_)
@@ -611,20 +643,22 @@ fn diagnose_unsupported_target_uses_in_expression(
         | HIRExpression::ParameterReference(_)
         | HIRExpression::PlaceRead(_) => {}
         HIRExpression::IntegerLiteral(literal) => {
-            if let Some(TypeData::TargetCarrier(carrier)) =
-                program.types().data(literal.checked_type().type_id())
-            {
-                diagnostics.push(Diagnostic::new(
-                    Severity::Error,
-                    "generic LIR cannot represent target-carrier integer literals yet",
-                    Label::new(
-                        literal.span(),
-                        format!(
-                            "this `{}` literal requires target-carrier lowering",
-                            carrier.qualified_name(),
+            if scope == TargetUseDiagnosticScope::Complete {
+                if let Some(TypeData::TargetCarrier(carrier)) =
+                    program.types().data(literal.checked_type().type_id())
+                {
+                    diagnostics.push(Diagnostic::new(
+                        Severity::Error,
+                        "generic LIR cannot represent target-carrier integer literals yet",
+                        Label::new(
+                            literal.span(),
+                            format!(
+                                "this `{}` literal requires target-carrier lowering",
+                                carrier.qualified_name(),
+                            ),
                         ),
-                    ),
-                ));
+                    ));
+                }
             }
         }
         HIRExpression::Call(call) => {
@@ -632,6 +666,35 @@ fn diagnose_unsupported_target_uses_in_expression(
                 .declarations()
                 .content(call.callee().content())
                 .expect("a checked call retains indexed callee content");
+            if let DeclContentKind::ForeignFunction(foreign) = callee_content.kind() {
+                let checked = program
+                    .foreign_function(foreign.foreign_function())
+                    .expect("foreign declaration content resolves through its checked store");
+                diagnostics.push(
+                    Diagnostic::new(
+                        Severity::Error,
+                        "generic LIR cannot lower foreign function calls yet",
+                        Label::new(
+                            call.span(),
+                            format!(
+                                "this call to foreign function `{}` (symbol `{}`) requires foreign-call lowering",
+                                call.callee_name(),
+                                checked.linkage().symbol(),
+                            ),
+                        ),
+                    )
+                    .with_note("foreign-call lowering is deferred to later implementation"),
+                );
+                for argument in call.arguments() {
+                    diagnose_unsupported_target_uses_in_expression_with_scope(
+                        program,
+                        argument,
+                        diagnostics,
+                        TargetUseDiagnosticScope::CallCapabilitiesOnly,
+                    );
+                }
+                return;
+            }
             if let DeclContentKind::TargetOperation(operation) = callee_content.kind() {
                 diagnostics.push(Diagnostic::new(
                     Severity::Error,
@@ -644,44 +707,66 @@ fn diagnose_unsupported_target_uses_in_expression(
                         ),
                     ),
                 ));
+                for argument in call.arguments() {
+                    diagnose_unsupported_target_uses_in_expression_with_scope(
+                        program,
+                        argument,
+                        diagnostics,
+                        TargetUseDiagnosticScope::CallCapabilitiesOnly,
+                    );
+                }
                 return;
             }
-            if let Some(pointer) =
-                target_pointer_in_environment(program, call.callee().substitutions())
-            {
-                diagnostics.push(Diagnostic::new(
-                    Severity::Error,
-                    "generic LIR cannot preserve target-pointer type arguments yet",
-                    Label::new(
-                        call.span(),
-                        format!(
-                            "this executable specialization uses `{}`",
-                            format_foreign_type_id(program, pointer),
+            if scope == TargetUseDiagnosticScope::Complete {
+                if let Some(pointer) =
+                    target_pointer_in_environment(program, call.callee().substitutions())
+                {
+                    diagnostics.push(Diagnostic::new(
+                        Severity::Error,
+                        "generic LIR cannot preserve target-pointer type arguments yet",
+                        Label::new(
+                            call.span(),
+                            format!(
+                                "this executable specialization uses `{}`",
+                                format_foreign_type_id(program, pointer),
+                            ),
                         ),
-                    ),
-                ));
+                    ));
+                }
             }
             for argument in call.arguments() {
-                diagnose_unsupported_target_uses_in_expression(program, argument, diagnostics);
+                diagnose_unsupported_target_uses_in_expression_with_scope(
+                    program,
+                    argument,
+                    diagnostics,
+                    scope,
+                );
             }
         }
         HIRExpression::StructConstruction(construction) => {
             for initializer in construction.initializers() {
-                diagnose_unsupported_target_uses_in_expression(
+                diagnose_unsupported_target_uses_in_expression_with_scope(
                     program,
                     initializer.value(),
                     diagnostics,
+                    scope,
                 );
             }
         }
         HIRExpression::StoredFieldProjection(projection) => {
-            diagnose_unsupported_target_uses_in_expression(program, projection.base(), diagnostics);
+            diagnose_unsupported_target_uses_in_expression_with_scope(
+                program,
+                projection.base(),
+                diagnostics,
+                scope,
+            );
         }
         HIRExpression::Coercion(coercion) => {
-            diagnose_unsupported_target_uses_in_expression(
+            diagnose_unsupported_target_uses_in_expression_with_scope(
                 program,
                 coercion.operand(),
                 diagnostics,
+                scope,
             );
         }
     }
@@ -1015,6 +1100,10 @@ impl<'program> Lowerer<'program> {
             DeclContentKind::Alias(_)
             | DeclContentKind::BuiltinType(_)
             | DeclContentKind::KernelIntrinsic(_) => {}
+            DeclContentKind::ForeignFunction(foreign) => panic!(
+                "foreign function #{} entered executable generic-LIR reachability",
+                foreign.foreign_function().index(),
+            ),
             DeclContentKind::TargetCarrier(carrier) => panic!(
                 "target carrier {} entered executable generic-LIR reachability",
                 carrier.carrier().qualified_name(),
@@ -1450,6 +1539,9 @@ impl<'program> Lowerer<'program> {
                 ),
                 DeclContentKind::KernelIntrinsic(intrinsic) => {
                     GenericLIRDeclarationKind::KernelIntrinsic(lower_kernel(intrinsic.intrinsic()))
+                }
+                DeclContentKind::ForeignFunction(_) => {
+                    unreachable!("foreign declarations are checked-HIR metadata only")
                 }
                 DeclContentKind::TargetCarrier(_) => {
                     unreachable!("target-carrier declarations are checked-HIR metadata only")

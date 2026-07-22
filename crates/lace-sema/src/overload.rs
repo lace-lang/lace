@@ -1410,6 +1410,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .expect("lookup candidates resolve in the declaration index");
         match content.kind() {
             DeclContentKind::Function(_)
+            | DeclContentKind::ForeignFunction(_)
             | DeclContentKind::KernelIntrinsic(_)
             | DeclContentKind::TargetOperation(_) => {
                 let signature = self.query_callable_signature(Some(inference_root), declaration);

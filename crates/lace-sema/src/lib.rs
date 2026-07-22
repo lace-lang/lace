@@ -59,11 +59,14 @@
 //! 3. All supplied declaration chunks and literate declaration definitions are
 //!    indexed before bodies are checked, making forward references independent
 //!    of source order.
-//! 4. Whole-scope metadata and redeclarations are sealed, then memoized semantic
+//! 4. After target facilities and imports are known, foreign declarations pass
+//!    one identity-free validation batch. Only a completely healthy batch is
+//!    bound into ordinary lookup and the program-owned foreign store.
+//! 5. Whole-scope metadata and redeclarations are sealed, then memoized semantic
 //!    queries compute signatures, generic and protocol facts, struct closures,
 //!    and function bodies. The inference solver may create checker-local drafts;
 //!    only solved, owner-consistent facts become HIR.
-//! 5. The checker publishes [`CheckedProgram`] only after inference is quiescent,
+//! 6. The checker publishes [`CheckedProgram`] only after inference is quiescent,
 //!    required definitions are complete, and no diagnostic was emitted. Failure
 //!    returns [`SemanticError`] and never exposes a partially checked program.
 //!
@@ -77,11 +80,11 @@
 //! Start with the checking entry points and [`CheckedProgram`] below, then read
 //! the HIR definitions beginning at [`HIRModule`]. For the identities behind
 //! those nodes, continue with [`DeclarationIndex`], [`TypeStore`],
-//! [`SemanticDatabase`], [`StructStore`], and [`ProtocolStore`] in their focused
-//! modules. Read the checker implementation and its elaboration, solver,
-//! overload, protocol, and control-flow helpers last: those are construction
-//! algorithms for the public checked representation, not alternate semantic
-//! models.
+//! [`SemanticDatabase`], [`StructStore`], [`ProtocolStore`], and
+//! [`ForeignFunctionStore`] in their focused modules. Read the checker
+//! implementation and its foreign, elaboration, solver, overload, protocol,
+//! and control-flow helpers last: those are construction algorithms for the
+//! public checked representation, not alternate semantic models.
 
 mod argument_matching;
 mod assignment_checking;
@@ -92,6 +95,8 @@ mod control_flow;
 mod convertibility;
 mod declarations;
 mod elaboration;
+mod foreign_checking;
+mod foreign_functions;
 mod generic_constraints;
 mod identity;
 mod implicit_conversions;
@@ -140,8 +145,8 @@ pub use convertibility::{
 };
 pub use declarations::{
     AliasDeclContent, BuiltinTypeDeclContent, DeclBinding, DeclContent, DeclContentKind, DeclName,
-    DeclOrigin, DeclRef, DeclarationIndex, DeclarationSelectionError, FunctionDeclContent,
-    FunctionParameterDeclContent, FunctionRequirementDeclContent,
+    DeclOrigin, DeclRef, DeclarationIndex, DeclarationSelectionError, ForeignFunctionDeclContent,
+    FunctionDeclContent, FunctionParameterDeclContent, FunctionRequirementDeclContent,
     FunctionRequirementParameterDeclContent, GenericDeclContent, GenericParameterDeclContent,
     ImplementationDeclContent, ImplementationKind, ImplementationMemberError, IndexedSyntax,
     IndexedSyntaxKind, KernelIntrinsicDeclContent, LookupCandidate, NameLookup, NamedDeclName,
@@ -149,6 +154,13 @@ pub use declarations::{
     StructDeclContent, SubstitutionEnvironment, SubstitutionEnvironmentError,
     SynthesizedDeclOrigin, SynthesizedDeclRole, TargetCarrierDeclContent,
     TargetOperationDeclContent, TargetPointerConstructorDeclContent,
+};
+use foreign_checking::IndexedForeignFunction;
+pub use foreign_functions::{
+    CheckedForeignFunction, CheckedForeignLinkage, ForeignABICompatibilitySignature,
+    ForeignABILoweringSignature, ForeignABIParameterSlot, ForeignABIResult, ForeignABIValueType,
+    ForeignFunctionID, ForeignFunctionParameter, ForeignFunctionStore, ForeignSymbolName,
+    HIRForeignFunction,
 };
 pub use generic_constraints::{
     ConformanceEvidence, GenericConformanceRequirement, GenericConformanceRequirementRef,
@@ -573,6 +585,7 @@ pub struct CheckedProgram {
     compile_time_terms: CompileTimeTermStore,
     kernel: CheckedKernel,
     target_facilities: CheckedTargetFacilityRegistry,
+    foreign_functions: ForeignFunctionStore,
     prelude: Option<CheckedPrelude>,
     module_inventory: CheckedModuleInventory,
 }
@@ -590,6 +603,16 @@ impl CheckedProgram {
     /// Returns complete authenticated facility knowledge for activated target modules.
     pub fn target_facilities(&self) -> &CheckedTargetFacilityRegistry {
         &self.target_facilities
+    }
+
+    /// Returns every atomically admitted foreign declaration in this program.
+    pub fn foreign_functions(&self) -> &ForeignFunctionStore {
+        &self.foreign_functions
+    }
+
+    /// Returns one same-program checked foreign function.
+    pub fn foreign_function(&self, id: ForeignFunctionID) -> Option<&CheckedForeignFunction> {
+        self.foreign_functions.get(id)
     }
 
     /// Returns direct-literal evidence for one exact authenticated target integer.
@@ -948,11 +971,12 @@ impl<'syntax> ParsedScrapSyntaxInput<'syntax> {
 /// Checked presentation membership for one logical module.
 ///
 /// Nominal structs, authenticated target carriers, target constructors,
-/// target operations, and executable declarations remain separate semantic
-/// kinds. This module therefore retains five stable, kind-local inventories
-/// without inventing a cross-kind source order. Struct membership records the
-/// module selected by indexing across all of its physical chunks, including
-/// literate declaration syntax defined in a separate scrap block.
+/// target operations, foreign declarations, and executable declarations
+/// remain separate semantic kinds. This module therefore retains six stable,
+/// kind-local inventories without inventing a cross-kind source order. Struct
+/// membership records the module selected by indexing across all of its
+/// physical chunks, including literate declaration syntax defined in a
+/// separate scrap block.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRModule {
@@ -961,6 +985,7 @@ pub struct HIRModule {
     target_carriers: Vec<DeclRef>,
     target_pointer_constructors: Vec<TargetPointerConstructorID>,
     target_operations: Vec<HIRTargetOperationDeclaration>,
+    foreign_functions: Vec<HIRForeignFunction>,
     declarations: Vec<HIRDeclaration>,
 }
 
@@ -1009,6 +1034,16 @@ impl HIRModule {
     /// source functions, kernel intrinsics, or foreign symbols.
     pub fn target_operations(&self) -> &[HIRTargetOperationDeclaration] {
         &self.target_operations
+    }
+
+    /// Returns checked foreign functions in kind-local source discovery order.
+    ///
+    /// These declarations participate in ordinary lookup and calls but remain
+    /// metadata inventory rather than executable Lace definitions. Executable
+    /// call occurrences are rejected at the current native-lowering capability
+    /// boundary.
+    pub fn foreign_functions(&self) -> &[HIRForeignFunction] {
+        &self.foreign_functions
     }
 
     /// Returns checked declarations in source order.
@@ -3540,6 +3575,8 @@ struct SemanticChecker<'syntax> {
     checked_kernel: Option<CheckedKernel>,
     /// Complete target-type knowledge published only after component authentication.
     target_facilities: CheckedTargetFacilityRegistry,
+    /// Foreign declarations published only after their whole batch validates.
+    foreign_functions: ForeignFunctionStore,
     /// Compiler-bound prelude identities available to source elaboration.
     ///
     /// Role validation precedes implementation and function checking. Keeping
@@ -3591,6 +3628,15 @@ struct SemanticChecker<'syntax> {
     indexed_requirements: Vec<IndexedRequirement<'syntax>>,
     indexed_implementations: Vec<IndexedImplementation<'syntax>>,
     indexed_imports: Vec<IndexedImport<'syntax>>,
+    /// Module-root foreign occurrences reserved for atomic semantic admission.
+    indexed_foreign_functions: Vec<IndexedForeignFunction<'syntax>>,
+    /// Whether discovery rejected a foreign occurrence that cannot join the batch.
+    ///
+    /// Invalid nested or prelude syntax is diagnosed at its actual expansion
+    /// site and deliberately not retained as a draft. This poison bit prevents
+    /// the healthy occurrences from being committed as a misleading partial
+    /// namespace after that rejected occurrence has been discarded.
+    invalid_foreign_placement: bool,
     /// Stable syntax identity for each leaf stored-field occurrence.
     ///
     /// One literate definition may be expanded into more than one owner. Its
@@ -3830,6 +3876,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             compile_time_terms: CompileTimeTermStore::new(),
             checked_kernel: None,
             target_facilities: CheckedTargetFacilityRegistry::empty(),
+            foreign_functions: ForeignFunctionStore::new(program),
             compiler_prelude_roles: None,
             implicit_conversion_graphs: HashMap::new(),
             diagnosed_implicit_conversion_cycles: HashSet::new(),
@@ -3844,6 +3891,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             indexed_requirements: Vec::new(),
             indexed_implementations: Vec::new(),
             indexed_imports: Vec::new(),
+            indexed_foreign_functions: Vec::new(),
+            invalid_foreign_placement: false,
             indexed_stored_field_syntaxes: HashMap::new(),
             claimed_declaration_spans: HashSet::new(),
             diagnostics: Vec::new(),
@@ -4277,6 +4326,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 target_carriers: Vec::new(),
                 target_pointer_constructors: Vec::new(),
                 target_operations: Vec::new(),
+                foreign_functions: Vec::new(),
                 declarations: Vec::new(),
             });
         };
@@ -5220,6 +5270,39 @@ impl<'syntax> SemanticChecker<'syntax> {
             environment_modules.iter().map(|module| module.role()),
         );
 
+        let foreign_drafts = match self.check_foreign_function_batch() {
+            Ok(drafts) => drafts,
+            Err(()) => {
+                self.diagnostics
+                    .extend(self.semantic_database.aggregate_diagnostics());
+                return Err(SemanticError {
+                    diagnostics: self.diagnostics,
+                });
+            }
+        };
+        let committed_foreign_functions = {
+            let declarations = &mut self.declarations;
+            self.foreign_functions
+                .commit_validated_batch(foreign_drafts, |id, draft| {
+                    declarations.bind_foreign_function(id, draft)
+                })
+        };
+        for checked in committed_foreign_functions {
+            let content = self
+                .declarations
+                .content(checked.declaration().content())
+                .expect("a committed foreign declaration resolves through its index");
+            let DeclContentKind::ForeignFunction(link) = content.kind() else {
+                unreachable!("the foreign batch binder creates dedicated content")
+            };
+            assert_eq!(link.foreign_function(), checked.id());
+            hir_modules[checked.module().index()]
+                .as_mut()
+                .expect("a foreign declaration's module retains one HIR owner")
+                .foreign_functions
+                .push(HIRForeignFunction::from_checked(&checked));
+        }
+
         self.seal_operator_metadata();
         let redeclaration_validations =
             self.validate_declaration_namespaces(prelude.is_some(), primary_scope);
@@ -5530,7 +5613,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     self.index_function(context, function);
                 }
                 DeclarationSyntax::Foreign(foreign) => {
-                    self.reject_unchecked_foreign_declaration(context, foreign);
+                    self.index_foreign_function(context, foreign);
                 }
                 DeclarationSyntax::Import(import) => {
                     self.index_import_declaration(context, import);
@@ -5614,7 +5697,6 @@ impl<'syntax> SemanticChecker<'syntax> {
             self.diagnose_import_declaration_outside_module(syntax);
             return;
         }
-
         let module = self
             .declarations
             .scope(context.declaration_scope)
@@ -5641,31 +5723,6 @@ impl<'syntax> SemanticChecker<'syntax> {
             Label::new(
                 syntax.import_token().span(),
                 "move this import to the surrounding module",
-            ),
-        ));
-    }
-
-    /// Rejects parsed foreign syntax before it can allocate semantic identity.
-    ///
-    /// The syntax layer deliberately recognizes the complete source form before
-    /// target-aware signature checking exists. Until that checking publishes a
-    /// distinct foreign declaration and normalized ABI evidence, accepting or
-    /// silently discarding this node would violate the checked-HIR boundary.
-    fn reject_unchecked_foreign_declaration(
-        &mut self,
-        context: DeclarationIndexingContext,
-        syntax: &ForeignFunctionDeclarationSyntax,
-    ) {
-        if !self.claim_declaration_span(context.declaration_scope, syntax.span()) {
-            return;
-        }
-
-        self.emit_diagnostic(Diagnostic::new(
-            Severity::Error,
-            "foreign function semantic checking is not implemented yet",
-            Label::new(
-                syntax.linkage().foreign_token().span(),
-                "parsing preserves this declaration, but it cannot enter checked HIR yet",
             ),
         ));
     }
@@ -6463,6 +6520,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
             DeclContentKind::Alias(_) => self.query_alias_value(Some(inference_root), declaration),
             DeclContentKind::Function(_)
+            | DeclContentKind::ForeignFunction(_)
             | DeclContentKind::KernelIntrinsic(_)
             | DeclContentKind::TargetOperation(_)
             | DeclContentKind::TargetPointerConstructor(_)
@@ -7266,6 +7324,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     && parameter.type_term().is_some()
             }),
             DeclContentKind::Function(_)
+            | DeclContentKind::ForeignFunction(_)
             | DeclContentKind::KernelIntrinsic(_)
             | DeclContentKind::TargetOperation(_)
             | DeclContentKind::Generic(_)
@@ -7433,6 +7492,14 @@ impl<'syntax> SemanticChecker<'syntax> {
     ) -> CallableSignature {
         if declaration.substitutions() != self.declarations.empty_substitutions() {
             return self.compute_specialized_callable_signature(inference_root, declaration);
+        }
+
+        if let Some(DeclContentKind::ForeignFunction(foreign)) = self
+            .declarations
+            .content(declaration.content())
+            .map(DeclContent::kind)
+        {
+            return foreign.signature().clone();
         }
 
         if let Some(DeclContentKind::TargetOperation(operation)) = self
@@ -8352,6 +8419,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .or_else(|| value.contains_error().then(|| self.types.error()))
             }
             DeclContentKind::Function(_)
+            | DeclContentKind::ForeignFunction(_)
             | DeclContentKind::KernelIntrinsic(_)
             | DeclContentKind::TargetOperation(_)
             | DeclContentKind::TargetPointerConstructor(_)
@@ -8555,11 +8623,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .iter()
                     .copied()
                     .find(|function| function.binding == binding_id);
-                let target_operation = matches!(
+                let direct_nongeneric_callable = matches!(
                     self.declarations
                         .content(binding.outermost_content())
                         .map(DeclContent::kind),
-                    Some(DeclContentKind::TargetOperation(_))
+                    Some(DeclContentKind::TargetOperation(_) | DeclContentKind::ForeignFunction(_))
                 );
 
                 (
@@ -8567,15 +8635,15 @@ impl<'syntax> SemanticChecker<'syntax> {
                     name_span,
                     binding.outermost_content(),
                     function,
-                    target_operation,
+                    direct_nongeneric_callable,
                 )
             })
             .collect::<Vec<_>>();
         let mut group_shapes = HashMap::<String, (usize, bool)>::new();
-        for (name, _, _, function, target_operation) in &declarations {
+        for (name, _, _, function, direct_nongeneric_callable) in &declarations {
             let shape = group_shapes.entry(name.clone()).or_insert((0, true));
             shape.0 += 1;
-            shape.1 &= function.is_some() || *target_operation;
+            shape.1 &= function.is_some() || *direct_nongeneric_callable;
         }
         let structurally_invalid_names = group_shapes
             .into_iter()
@@ -8587,7 +8655,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let mut prior_functions = HashMap::<String, Vec<(DeclarationSignature, Span)>>::new();
         let mut duplicate_contents = Vec::new();
 
-        for (name, name_span, content, function, target_operation) in declarations {
+        for (name, name_span, content, function, direct_nongeneric_callable) in declarations {
             if structurally_invalid_names.contains(&name) {
                 duplicate_contents.push(content);
                 if let Some(first_span) = first_structural_declarations.get(&name) {
@@ -8608,7 +8676,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
             let signature = if let Some(function) = function {
                 self.query_declaration_signature(inference_root, function)
-            } else if target_operation {
+            } else if direct_nongeneric_callable {
                 let declaration = self.declarations.reference_to_content(content);
                 DeclarationSignature::Ordinary(
                     self.query_callable_signature(Some(inference_root), declaration),
@@ -8913,6 +8981,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .checked_kernel
                     .expect("a successful semantic check requires a complete kernel"),
                 target_facilities: self.target_facilities,
+                foreign_functions: self.foreign_functions,
                 prelude,
                 module_inventory,
             })
@@ -8956,6 +9025,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     target_carriers: Vec::new(),
                     target_pointer_constructors: Vec::new(),
                     target_operations: Vec::new(),
+                    foreign_functions: Vec::new(),
                     declarations: Vec::new(),
                 }),
             ),
@@ -10587,6 +10657,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .expect("body lookup candidates should resolve in the declaration index");
         let denotes_function_declaration = match content.kind() {
             DeclContentKind::Function(_)
+            | DeclContentKind::ForeignFunction(_)
             | DeclContentKind::KernelIntrinsic(_)
             | DeclContentKind::TargetOperation(_) => true,
             DeclContentKind::Generic(generic) => self
@@ -10694,6 +10765,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::TargetCarrier(_)
             | DeclContentKind::TargetPointerConstructor(_)
             | DeclContentKind::Function(_)
+            | DeclContentKind::ForeignFunction(_)
             | DeclContentKind::KernelIntrinsic(_)
             | DeclContentKind::TargetOperation(_)
             | DeclContentKind::Generic(_)
@@ -10727,13 +10799,13 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .indexed_functions
                 .iter()
                 .any(|function| function.binding == binding);
-            let is_target_operation = matches!(
+            let is_direct_nongeneric_callable = matches!(
                 self.declarations
                     .content(candidate.declaration().content())
                     .map(DeclContent::kind),
-                Some(DeclContentKind::TargetOperation(_))
+                Some(DeclContentKind::TargetOperation(_) | DeclContentKind::ForeignFunction(_))
             );
-            !is_indexed_function && !is_target_operation
+            !is_indexed_function && !is_direct_nongeneric_callable
         }) {
             return OverloadCandidateValidation::Invalid;
         }
@@ -11274,6 +11346,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         if !matches!(
             content_kind,
             DeclContentKind::Function(_)
+                | DeclContentKind::ForeignFunction(_)
                 | DeclContentKind::KernelIntrinsic(_)
                 | DeclContentKind::TargetOperation(_)
         ) {
@@ -12117,6 +12190,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 })
             }
             DeclContentKind::Function(_)
+            | DeclContentKind::ForeignFunction(_)
             | DeclContentKind::KernelIntrinsic(_)
             | DeclContentKind::TargetOperation(_)
             | DeclContentKind::Generic(_)
@@ -12470,6 +12544,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         match content.kind() {
             DeclContentKind::Function(_)
+            | DeclContentKind::ForeignFunction(_)
             | DeclContentKind::KernelIntrinsic(_)
             | DeclContentKind::TargetOperation(_) => {}
             DeclContentKind::Alias(_)
@@ -12625,6 +12700,9 @@ impl<'program> HIRTreeDumper<'program> {
             for operation in module.target_operations() {
                 dumper.dump_target_operation(operation);
             }
+            for foreign in module.foreign_functions() {
+                dumper.dump_foreign_function(foreign);
+            }
             for declaration in module.declarations() {
                 dumper.dump_declaration(declaration);
             }
@@ -12650,6 +12728,46 @@ impl<'program> HIRTreeDumper<'program> {
         self.line(format_args!(
             "target operation {}({parameters}) -> {result}",
             operation.operation().qualified_name(),
+        ));
+    }
+
+    fn dump_foreign_function(&mut self, foreign: &HIRForeignFunction) {
+        let name = self
+            .declarations
+            .binding_for_reference(foreign.declaration())
+            .and_then(|binding| binding.name().text())
+            .expect("foreign HIR declarations retain a written lookup name");
+        let symbol = foreign.linkage().symbol();
+        let parameters = foreign
+            .parameters()
+            .iter()
+            .zip(foreign.signature().parameters())
+            .map(|(source, logical)| {
+                let source_names = source.external_label().map_or_else(
+                    || source.internal_name().to_owned(),
+                    |label| format!("{label} {}", source.internal_name()),
+                );
+                format!(
+                    "{source_names}: {}",
+                    format_diagnostic_display(&self.types.display(logical.checked_type()))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let result =
+            format_diagnostic_display(&self.types.display(foreign.signature().return_type()));
+        let introducer = if foreign
+            .signature()
+            .effects()
+            .requires_unsafe_authorization()
+        {
+            "unsafe foreign function"
+        } else {
+            "foreign function"
+        };
+        self.line(format_args!(
+            "{introducer} {name} [{} symbol: \"{symbol}\"]({parameters}) -> {result}",
+            foreign.linkage().calling_convention().name(),
         ));
     }
 

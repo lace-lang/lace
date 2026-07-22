@@ -582,6 +582,7 @@ dependencies = [
  "lace-sema",
  "lace-source",
  "lace-syntax",
+ "lace-target",
 ]
 
 [[package]]

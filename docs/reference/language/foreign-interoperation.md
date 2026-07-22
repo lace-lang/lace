@@ -63,9 +63,10 @@ let count = unsafe read(in: descriptor, into: storage, 4)
 
 Internal names and external labels do not become C parameter names and do not
 affect the foreign ABI. The checked foreign declaration additionally retains
-its calling convention, exact symbol bytes, target, and ABI-normalized
-signature. It is a foreign callable, not a Lace function with a missing body
-and not a compiler intrinsic.
+its calling convention, exact symbol bytes, target, the ordinal-bearing ABI
+lowering signature, and the ordinal-free ABI compatibility signature. It is a
+foreign callable, not a Lace function with a missing body and not a compiler
+intrinsic.
 
 Unsafe Callable Contracts And Calls
 -----------------------------------
@@ -223,39 +224,56 @@ signatures.
 ABI Normalization And Symbol Identity
 -------------------------------------
 
-The semantic checker derives an **ABI-normalized signature** from the checked
-Lace signature and selected target. Normalization maps every admitted scalar
-and pointer carrier to its target C ABI type, maps a Unit result to `void`, and
-removes Unit parameter slots. It never inserts an ordinary Lace conversion.
-The logical signature and its normalized view are retained separately; the
-normalized view cannot replace the source callable type or its operands in
-HIR or either LIR.
+The semantic checker derives two related **ABI-normalized signatures** from the
+checked Lace signature and selected target. The lowering signature maps each
+materialized ABI parameter slot back to its logical parameter ordinal. That
+mapping lets lowering evaluate every logical argument in source order and then
+omit only the payload of a Unit argument. The compatibility signature removes
+those source ordinals and retains only the ABI parameter sequence and result;
+it is the view used to decide whether two declarations describe the same
+external symbol contract.
+
+Both views map every admitted scalar and pointer carrier to its target C ABI
+type, map a Unit result to `void`, and remove Unit parameter slots. Neither
+inserts an ordinary Lace conversion. The logical signature and both normalized
+views are retained separately; an ABI view cannot replace the source callable
+type or its logical operands in HIR or either LIR. In particular, two logical
+signatures can have different numbers or positions of Unit parameters while
+sharing one compatibility signature.
 
 Within one artifact/link unit, the foreign symbol key is the exact emitted
 symbol bytes. Every declaration with the same key is compatible only when both
-its calling convention and ABI-normalized signature are identical. This check
-covers declarations contributing to the link unit even when ordinary source
-lookup does not make them mutually visible. Compatible declarations retain
-distinct Lace identities and callable types even when labels or erased Unit
-parameters differ; lowering may share one external LLVM declaration. A
+its calling convention and ABI compatibility signature are identical. This
+check covers declarations contributing to the link unit even when ordinary
+source lookup does not make them mutually visible. Compatible declarations
+retain distinct Lace identities and callable types even when labels or erased
+Unit parameters differ; lowering may share one external LLVM declaration. A
 different calling convention, normalized result, parameter sequence, or target
-ABI is a symbol-contract conflict diagnosed before lowering.
+ABI is a symbol-contract conflict diagnosed before native declaration emission.
 
-External labels and internal parameter names do not enter the normalized
-signature. Source declaration order does not resolve a conflict. The checker
-must report both declaration locations and the incompatible ABI facts rather
-than waiting for LLVM or the linker to reject the module.
+External labels, internal parameter names, and erased logical ordinals do not
+enter the compatibility signature. Source declaration order does not resolve a
+conflict. The compiler must report both declaration locations and the
+incompatible ABI facts rather than waiting for LLVM or the linker to reject the
+module.
 
 Environment And Link Dependencies
 ---------------------------------
 
 A foreign declaration describes a callable contract; it does not find or link
-its implementation. The selected [environment
-profile](../environment.md#environment-profiles) determines whether the C ABI
-and any platform modules are available. The artifact build request separately
-names native object files, libraries, and search paths. A reachable foreign
-call may therefore leave an external symbol for the native linker, but neither
-the `"C"` convention nor the `C` module silently contributes libc.
+its implementation. The selected target description determines which calling
+conventions and target ABI facts are available, including whether the target
+supports the C convention. The [environment
+profile](../environment.md#environment-profiles) and its module catalog instead
+determine whether source modules such as `C` or `POSIX` are available for
+activation. They may also establish explicit runtime and executable-link
+policy. These are independent axes: a Unit-only `"C"` declaration can be valid
+for a C-capable target under a minimal profile that exposes no `C` module.
+
+The artifact build request separately names native object files, libraries, and
+search paths. A reachable foreign call may therefore leave an external symbol
+for the native linker, but neither the `"C"` convention nor the `C` module
+silently contributes libc.
 
 This separation applies equally to a repository-owned C helper, a user's
 private library, libc, and a POSIX provider. A hosted profile may contribute

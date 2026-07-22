@@ -34,6 +34,7 @@ use lace_syntax::{
     StoredFieldDeclarationSyntax, StructDeclarationSyntax,
 };
 
+use crate::foreign_functions::{ForeignFunctionID, ValidatedForeignFunctionDraft};
 use crate::kernel::{CheckedKernelIntrinsicClaim, ValidatedKernelTypeClaim};
 use crate::modules::SemanticModuleLayout;
 use crate::target_facilities::{
@@ -90,6 +91,8 @@ pub enum IndexedSyntaxKind {
     TargetPointerConstructorDeclaration,
     /// An authenticated target-owned callable operation occurrence.
     TargetOperationDeclaration,
+    /// An ordinary source declaration implemented by an external symbol.
+    ForeignFunctionDeclaration,
     /// An alias declaration occurrence.
     AliasDeclaration,
     /// A function declaration occurrence.
@@ -383,6 +386,8 @@ pub enum DeclContentKind {
     Alias(AliasDeclContent),
     /// A function declaration's concrete callable content.
     Function(FunctionDeclContent),
+    /// A bodyless ordinary-source function backed by checked foreign linkage.
+    ForeignFunction(ForeignFunctionDeclContent),
     /// A nominal struct declaration's type-denoting content.
     ///
     Struct(StructDeclContent),
@@ -411,6 +416,29 @@ pub enum DeclContentKind {
     TargetPointerConstructor(TargetPointerConstructorDeclContent),
     /// A target-owned safe callable authenticated from its environment component.
     TargetOperation(TargetOperationDeclContent),
+}
+
+/// Declaration content for one checked foreign callable.
+///
+/// The content keeps only the facts required by ordinary declaration and call
+/// seams. Target linkage, source metadata, and ABI views remain authoritative
+/// in [`crate::ForeignFunctionStore`], selected by `foreign_function`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ForeignFunctionDeclContent {
+    foreign_function: ForeignFunctionID,
+    signature: crate::CallableSignature,
+}
+
+impl ForeignFunctionDeclContent {
+    /// Returns the exact foreign-function store identity.
+    pub fn foreign_function(&self) -> ForeignFunctionID {
+        self.foreign_function
+    }
+
+    /// Returns the logical signature consumed by ordinary call checking.
+    pub fn signature(&self) -> &crate::CallableSignature {
+        &self.signature
+    }
 }
 
 /// Concrete content for a transparent compile-time alias.
@@ -3627,6 +3655,66 @@ impl DeclarationIndex {
         });
         self.insert_binding_into_scope(binding_id);
         operation
+    }
+
+    /// Binds one member of a fully checked foreign-declaration batch.
+    ///
+    /// The caller allocates `foreign_function` from the same program-owned
+    /// store and invokes this operation only after every foreign declaration
+    /// has passed surface, linkage, logical-signature, and ABI validation. This
+    /// mutating seam therefore cannot turn a merely parsed linkage claim into
+    /// declaration authority.
+    pub(crate) fn bind_foreign_function(
+        &mut self,
+        foreign_function: ForeignFunctionID,
+        draft: &ValidatedForeignFunctionDraft,
+    ) -> DeclRef {
+        assert!(
+            foreign_function.belongs_to_program(self.program),
+            "foreign declaration identity and declaration index share one owner",
+        );
+        let containing_scope = self
+            .module_scope_for(draft.module())
+            .expect("a checked foreign module retains its root scope");
+        assert_eq!(
+            containing_scope,
+            draft.declaration_scope(),
+            "a validated foreign draft retains its exact module-root scope",
+        );
+        let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+        self.syntaxes.push(IndexedSyntax {
+            origin: SourceSyntaxOrigin {
+                code_block_index: draft.code_block_index(),
+                span: draft.declaration_span(),
+            },
+            kind: IndexedSyntaxKind::ForeignFunctionDeclaration,
+        });
+        let binding_id = DeclBindingID::new(self.program, self.bindings.len());
+        let content_id = DeclContentID::new(self.program, self.contents.len());
+        let declaration = self.reference_to_content(content_id);
+
+        self.bindings.push(DeclBinding {
+            origin: SyntaxDeclarationSite::new(
+                draft.domain(),
+                draft.code_block_index(),
+                containing_scope,
+            )
+            .origin(syntax_id),
+            module: draft.module(),
+            name: DeclName::named(draft.name(), Some(draft.name_span())),
+            containing_scope,
+            outermost_content: content_id,
+        });
+        self.contents.push(DeclContent {
+            binding: binding_id,
+            outer_content: None,
+            kind: DeclContentKind::ForeignFunction(ForeignFunctionDeclContent {
+                foreign_function,
+                signature: draft.signature().clone(),
+            }),
+        });
+        self.insert_binding_into_scope(binding_id);
+        declaration
     }
 
     /// Binds one validated intrinsic claim and its checked source signature.

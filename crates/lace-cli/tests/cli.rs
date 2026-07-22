@@ -450,15 +450,24 @@ fn json_semantic_failure_preserves_secondary_labels_and_notes() {
 }
 
 #[test]
-fn parsed_foreign_declarations_fail_at_the_semantic_capability_boundary() {
+fn parsed_foreign_declarations_reach_checked_hir() {
+    let target = lace_target::resolve_target(lace_target::Target::Host);
+    if target.c_abi().is_none()
+        || !target
+            .supported_foreign_calling_conventions()
+            .contains(&lace_target::ForeignCallingConvention::C)
+    {
+        return;
+    }
+
     let path = temporary_path("lace");
     fs::write(
         &path,
-        "foreign(\"C\", symbol: \"read\") unsafe func read(in descriptor: Int32) -> Int32;\n",
+        "foreign(\"C\", symbol: \"lace_tick\") unsafe func tick();\n",
     )
     .unwrap();
 
-    let output = lace()
+    lace()
         .args([
             "compile",
             "--environment-profile",
@@ -469,34 +478,12 @@ fn parsed_foreign_declarations_fail_at_the_semantic_capability_boundary() {
             "--diagnostic-format",
             "json",
         ])
-        .output()
-        .unwrap();
-
-    assert_diagnostics_only_failure(&output);
-    let failure = parse_json_failure(&output);
-    assert_json_failure_identity(&failure, "source", "semantic");
-    let [diagnostic] = failure["diagnostics"]
-        .as_array()
-        .expect("semantic diagnostics should be an array")
-        .as_slice()
-    else {
-        panic!("one parsed foreign declaration should produce one capability diagnostic");
-    };
-    assert_eq!(
-        diagnostic["message"],
-        "foreign function semantic checking is not implemented yet"
-    );
-    assert_eq!(
-        diagnostic["primary"],
-        json!({
-            "message": "parsing preserves this declaration, but it cannot enter checked HIR yet",
-            "source": { "name": path.display().to_string() },
-            "range": {
-                "start": { "byte_offset": 0, "line": 1, "byte_column": 1 },
-                "end": { "byte_offset": 7, "line": 1, "byte_column": 8 }
-            }
-        })
-    );
+        .assert()
+        .success()
+        .stderr("")
+        .stdout(predicate::str::contains(
+            "unsafe foreign function tick [c symbol: \"lace_tick\"]() -> Unit",
+        ));
 
     fs::remove_file(path).unwrap();
 }

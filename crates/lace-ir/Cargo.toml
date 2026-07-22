@@ -22,3 +22,4 @@ lace-frontend-test-support = { path = "../lace-frontend-test-support" }
 lace-lex = { path = "../lace-lex" }
 lace-literate = { path = "../lace-literate" }
 lace-syntax = { path = "../lace-syntax" }
+lace-target = { path = "../lace-target" }
