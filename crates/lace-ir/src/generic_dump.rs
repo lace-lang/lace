@@ -30,12 +30,15 @@ use crate::{
 
 /// Formats one complete generic LIR program as a deterministic debug tree.
 ///
-/// Only modules explicitly present in the program become top-level dump nodes.
-/// Referenced prelude, synthesized, and kernel declarations are still resolved
-/// for names, types, call targets, propositions, and evidence.
+/// Activated target declarations appear first as inert kind-local metadata
+/// sections, followed by modules explicitly presented by the program. Referenced
+/// prelude, synthesized, and kernel declarations are still resolved for names,
+/// types, call targets, propositions, and evidence without gaining top-level
+/// presentation membership.
 pub fn dump_lir_program(program: &GenericLIRProgram) -> String {
     let mut dumper = GenericLIRTreeDumper::new(program);
 
+    dumper.dump_target_metadata();
     for module in program.modules() {
         dumper.dump_module(module);
     }
@@ -60,6 +63,63 @@ impl<'program> GenericLIRTreeDumper<'program> {
 
     fn finish(self) -> String {
         self.output
+    }
+
+    /// Writes only activated target inventories, keeping ordinary dumps stable.
+    fn dump_target_metadata(&mut self) {
+        if !self.program.target_carrier_declarations().is_empty() {
+            self.line("target carriers");
+            self.indented(|dumper| {
+                for declaration in dumper.program.target_carrier_declarations() {
+                    dumper.line(declaration.carrier().qualified_name());
+                }
+            });
+        }
+        if !self
+            .program
+            .target_pointer_constructor_declarations()
+            .is_empty()
+        {
+            self.line("target pointer constructors");
+            self.indented(|dumper| {
+                for declaration in dumper.program.target_pointer_constructor_declarations() {
+                    dumper.line(format_args!(
+                        "{}<{}: {}>",
+                        declaration.kind().qualified_name(),
+                        declaration.parameter_name(),
+                        dumper.render_type(declaration.parameter_type()),
+                    ));
+                }
+            });
+        }
+        if !self.program.target_operation_declarations().is_empty() {
+            self.line("target operations");
+            self.indented(|dumper| {
+                for declaration in dumper.program.target_operation_declarations() {
+                    let parameters = declaration
+                        .parameters()
+                        .iter()
+                        .map(|parameter| {
+                            let type_ = dumper.render_type(parameter.type_());
+                            parameter
+                                .external_label()
+                                .map_or(type_.clone(), |label| format!("{label}: {type_}"))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let effect = if declaration.effects().requires_unsafe_authorization() {
+                        " unsafe"
+                    } else {
+                        ""
+                    };
+                    dumper.line(format_args!(
+                        "{}({parameters}){effect} -> {}",
+                        declaration.kind().qualified_name(),
+                        dumper.render_type(declaration.result_type()),
+                    ));
+                }
+            });
+        }
     }
 
     fn dump_module(&mut self, module: &GenericLIRModule) {
@@ -522,6 +582,20 @@ impl<'program> GenericLIRTreeDumper<'program> {
                     .binder(reference.binder())
                     .expect("binder terms resolve their binder in the same program");
                 self.render_under_environment(self.binder_name(binder), reference.environment())
+            }
+            GenericLIRCompileTimeTermKind::TargetPointerType {
+                constructor,
+                pointee,
+            } => {
+                let constructor = self
+                    .program
+                    .target_pointer_constructor_declaration(*constructor)
+                    .expect("target pointer terms resolve authenticated constructor metadata");
+                format!(
+                    "{}<{}>",
+                    constructor.kind().qualified_name(),
+                    self.render_type(*pointee),
+                )
             }
             GenericLIRCompileTimeTermKind::IntrinsicApplication {
                 intrinsic: GenericLIRCompileTimeIntrinsic::AddInteger,

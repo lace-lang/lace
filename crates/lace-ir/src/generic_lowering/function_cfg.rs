@@ -1022,9 +1022,11 @@ impl CheckedFunctionCFGLowerer {
     /// Emits one checked integer literal using its decoded HIR value.
     ///
     /// Semantic checking retains source spelling only for presentation. It has
-    /// established the language-level bound for `Int32`, or the prototype
-    /// `i128` carrier bound for the currently unsealed `Int`. Lowering therefore
-    /// performs no source parsing or representability check.
+    /// established the language-level bound for `Int32`, the prototype `i128`
+    /// carrier bound for the currently unsealed `Int`, or the selected ABI
+    /// carrier's exact range for a target integer. Lowering therefore performs
+    /// no source parsing or second representability check; it preserves the
+    /// checked value together with its exact logical result type.
     ///
     fn lower_integer(
         &mut self,

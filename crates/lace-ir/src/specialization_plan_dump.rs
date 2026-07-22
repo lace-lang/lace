@@ -208,6 +208,19 @@ pub(crate) fn format_term(
                 format!("witness#{}", witness.index())
             }
         },
+        CanonicalSpecializationTermKind::TargetPointerType {
+            constructor,
+            pointee,
+        } => {
+            let constructor = program
+                .target_pointer_constructor_declaration(*constructor)
+                .expect("canonical target pointers retain authenticated source metadata");
+            format!(
+                "{}<{}>",
+                constructor.kind().qualified_name(),
+                format_term(program, plan, *pointee),
+            )
+        }
         CanonicalSpecializationTermKind::IntrinsicApplication {
             intrinsic,
             arguments,

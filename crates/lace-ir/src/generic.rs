@@ -16,12 +16,14 @@
 //! preserves their ordered, label-sensitive identity through specialization
 //! without claiming that executable function values, indirect calls, or a
 //! native function-value ABI are available.
-//! Target-carrier type identities follow the same metadata/runtime split:
-//! compile-time terms can preserve `C.Int` or `POSIX.SSize` as specialization
-//! arguments. Semantic-to-LIR preflight rejects directly carrier-typed function
-//! signatures and stored fields. A symbolic runtime type may remain valid in a
-//! generic template, but closing it to a carrier stops at the monomorphic seal
-//! with a focused capability diagnostic.
+//! Target-owned type identities follow the same metadata/runtime split.
+//! Generic LIR preserves carriers and recursive `C.Ptr<T>` applications as
+//! structural compile-time terms, while the authenticated declarations that
+//! give those terms meaning live in separate, inert program inventories. A
+//! symbolic runtime type may therefore close to a target-owned type without
+//! losing its selected-target context; the later monomorphic seal remains the
+//! focused boundary that rejects physical runtime representations it cannot
+//! yet provide.
 //!
 //! Nominal structs follow the opposite identity rule: their arena identity, not
 //! their field shape, determines type equality. Complete ordered definitions
@@ -41,8 +43,8 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lace_sema::EnvironmentModuleRole;
-
 use lace_source::Span;
+use lace_target::TargetDescription;
 
 use crate::{
     GenericLIRFieldID, GenericLIRStoredField, GenericLIRStructDefinition,
@@ -138,6 +140,18 @@ macro_rules! define_arena_id {
 define_arena_id!(
     /// Identifies a source module represented in generic LIR.
     GenericLIRModuleID
+);
+define_arena_id!(
+    /// Identifies one authenticated target-carrier declaration retained as metadata.
+    GenericLIRTargetCarrierDeclarationID
+);
+define_arena_id!(
+    /// Identifies one authenticated target-pointer-constructor declaration retained as metadata.
+    GenericLIRTargetPointerConstructorDeclarationID
+);
+define_arena_id!(
+    /// Identifies one authenticated target-operation declaration retained as metadata.
+    GenericLIRTargetOperationDeclarationID
 );
 define_arena_id!(
     /// Identifies one logical named or anonymous declaration binding.
@@ -253,7 +267,11 @@ impl GenericLIRBlockID {
 #[derive(Debug)]
 pub struct GenericLIRProgram {
     id: GenericLIRProgramID,
+    target_description: TargetDescription,
     empty_environment: GenericLIRSubstitutionEnvironmentID,
+    target_carrier_declarations: Vec<GenericLIRTargetCarrierDeclaration>,
+    target_pointer_constructor_declarations: Vec<GenericLIRTargetPointerConstructorDeclaration>,
+    target_operation_declarations: Vec<GenericLIRTargetOperationDeclaration>,
     modules: Vec<GenericLIRModule>,
     bindings: Vec<GenericLIRBinding>,
     declarations: Vec<GenericLIRDeclaration>,
@@ -274,7 +292,12 @@ pub struct GenericLIRProgram {
 /// Arena contents passed across the crate-private construction boundary.
 #[derive(Debug)]
 pub(crate) struct GenericLIRProgramParts {
+    pub(crate) target_description: TargetDescription,
     pub(crate) empty_environment: GenericLIRSubstitutionEnvironmentID,
+    pub(crate) target_carrier_declarations: Vec<GenericLIRTargetCarrierDeclaration>,
+    pub(crate) target_pointer_constructor_declarations:
+        Vec<GenericLIRTargetPointerConstructorDeclaration>,
+    pub(crate) target_operation_declarations: Vec<GenericLIRTargetOperationDeclaration>,
     pub(crate) modules: Vec<GenericLIRModule>,
     pub(crate) bindings: Vec<GenericLIRBinding>,
     pub(crate) declarations: Vec<GenericLIRDeclaration>,
@@ -308,7 +331,11 @@ impl GenericLIRProgram {
     pub(crate) fn from_parts(id: GenericLIRProgramID, parts: GenericLIRProgramParts) -> Self {
         let program = Self {
             id,
+            target_description: parts.target_description,
             empty_environment: parts.empty_environment,
+            target_carrier_declarations: parts.target_carrier_declarations,
+            target_pointer_constructor_declarations: parts.target_pointer_constructor_declarations,
+            target_operation_declarations: parts.target_operation_declarations,
             modules: parts.modules,
             bindings: parts.bindings,
             declarations: parts.declarations,
@@ -400,6 +427,7 @@ impl GenericLIRProgram {
     /// be published as an apparently successful generic LIR program.
     fn assert_structural_invariants(&self) {
         self.assert_arena_identity_invariants();
+        self.assert_target_metadata_invariants();
 
         let empty_environments = self
             .environments
@@ -529,6 +557,21 @@ impl GenericLIRProgram {
         }
 
         assert_arena_ids!(self.modules, GenericLIRModuleID, "module");
+        assert_arena_ids!(
+            self.target_carrier_declarations,
+            GenericLIRTargetCarrierDeclarationID,
+            "target carrier"
+        );
+        assert_arena_ids!(
+            self.target_pointer_constructor_declarations,
+            GenericLIRTargetPointerConstructorDeclarationID,
+            "target pointer constructor"
+        );
+        assert_arena_ids!(
+            self.target_operation_declarations,
+            GenericLIRTargetOperationDeclarationID,
+            "target operation"
+        );
         assert_arena_ids!(self.bindings, GenericLIRBindingID, "binding");
         assert_arena_ids!(self.declarations, GenericLIRDeclarationID, "declaration");
         assert_arena_ids!(
@@ -574,6 +617,180 @@ impl GenericLIRProgram {
             self.implementations,
             GenericLIRImplementationID,
             "implementation"
+        );
+    }
+
+    /// Proves that inert target metadata is complete enough to authenticate
+    /// every structural reference without entering executable inventories.
+    fn assert_target_metadata_invariants(&self) {
+        let contains_span = |outer: Span, inner: Span| {
+            outer.source_id() == inner.source_id()
+                && outer.start() <= inner.start()
+                && inner.end() <= outer.end()
+        };
+        let is_builtin = |type_: GenericLIRType, expected: GenericLIRBuiltinType| {
+            matches!(
+                self.term(type_.term())
+                    .expect("validated target metadata types resolve in-program")
+                    .kind(),
+                GenericLIRCompileTimeTermKind::Concrete(
+                    GenericLIRConcreteValue::BuiltinType(actual)
+                ) if *actual == expected
+            )
+        };
+        let is_carrier = |type_: GenericLIRType, expected: GenericLIRTargetCarrier| {
+            matches!(
+                self.term(type_.term())
+                    .expect("validated target metadata types resolve in-program")
+                    .kind(),
+                GenericLIRCompileTimeTermKind::Concrete(
+                    GenericLIRConcreteValue::TargetCarrierType(actual)
+                ) if *actual == expected
+            )
+        };
+
+        let mut carriers = HashSet::new();
+        for declaration in &self.target_carrier_declarations {
+            assert!(
+                carriers.insert(declaration.carrier()),
+                "one target carrier appears at most once in generic LIR",
+            );
+            assert_eq!(
+                declaration.environment_module_role(),
+                declaration.carrier().environment_module_role(),
+                "target carrier metadata retains its authenticated environment owner",
+            );
+            assert!(
+                contains_span(declaration.declaration_span(), declaration.name_span()),
+                "a target carrier declaration contains its written name",
+            );
+            self.term(declaration.declared_type().term())
+                .expect("target carrier declared types belong to their generic LIR program");
+            assert!(matches!(
+                self.term(declaration.declared_type().term())
+                    .expect("a target carrier declared type resolves")
+                    .kind(),
+                GenericLIRCompileTimeTermKind::Concrete(
+                    GenericLIRConcreteValue::TargetCarrierType(carrier)
+                ) if *carrier == declaration.carrier()
+            ));
+        }
+
+        let mut pointer_kinds = HashSet::new();
+        for declaration in &self.target_pointer_constructor_declarations {
+            assert!(
+                pointer_kinds.insert(declaration.kind()),
+                "one target pointer constructor kind appears at most once in generic LIR",
+            );
+            assert_eq!(
+                declaration.environment_module_role(),
+                declaration.kind().environment_module_role(),
+                "target pointer metadata retains its authenticated environment owner",
+            );
+            assert!(
+                contains_span(declaration.declaration_span(), declaration.name_span()),
+                "a target pointer declaration contains its written name",
+            );
+            assert!(
+                contains_span(declaration.declaration_span(), declaration.parameter_span()),
+                "a target pointer declaration contains its written binder",
+            );
+            if let Some(annotation_span) = declaration.annotation_span() {
+                assert!(
+                    contains_span(declaration.declaration_span(), annotation_span),
+                    "a target pointer declaration contains its classifier annotation",
+                );
+            }
+            self.term(declaration.parameter_type().term())
+                .expect("target pointer binder classifiers belong to their generic LIR program");
+            assert!(
+                is_builtin(declaration.parameter_type(), GenericLIRBuiltinType::Type),
+                "the copied C.Ptr binder classifier is exactly Type",
+            );
+        }
+
+        let mut operation_kinds = HashSet::new();
+        for declaration in &self.target_operation_declarations {
+            assert!(
+                operation_kinds.insert(declaration.kind()),
+                "one target operation kind appears at most once in generic LIR",
+            );
+            assert_eq!(
+                declaration.environment_module_role(),
+                declaration.kind().environment_module_role(),
+                "target operation metadata retains its authenticated environment owner",
+            );
+            assert!(
+                contains_span(declaration.declaration_span(), declaration.name_span()),
+                "a target operation declaration contains its written name",
+            );
+            assert!(
+                contains_span(declaration.declaration_span(), declaration.signature_span()),
+                "a target operation declaration contains its callable signature",
+            );
+            for parameter in declaration.parameters() {
+                self.term(parameter.type_().term())
+                    .expect("target operation parameter types belong to generic LIR");
+            }
+            self.term(declaration.result_type().term())
+                .expect("target operation result types belong to generic LIR");
+            match declaration.kind() {
+                GenericLIRTargetOperationKind::CEqual => {
+                    let [left, right] = declaration.parameters() else {
+                        panic!("the copied C.equal signature has exactly two parameters")
+                    };
+                    assert_eq!(left.external_label(), Some("left"));
+                    assert_eq!(right.external_label(), Some("right"));
+                    assert!(is_carrier(left.type_(), GenericLIRTargetCarrier::CInt));
+                    assert!(is_carrier(right.type_(), GenericLIRTargetCarrier::CInt));
+                    assert_eq!(declaration.effects(), LIRCallableEffects::SAFE);
+                    assert!(is_builtin(
+                        declaration.result_type(),
+                        GenericLIRBuiltinType::Bool,
+                    ));
+                }
+            }
+        }
+
+        let has_c_metadata = carriers
+            .iter()
+            .any(|carrier| carrier.environment_module_role() == EnvironmentModuleRole::C)
+            || !self.target_pointer_constructor_declarations.is_empty()
+            || !self.target_operation_declarations.is_empty();
+        assert_eq!(
+            carriers.contains(&GenericLIRTargetCarrier::CInt),
+            has_c_metadata,
+            "the C metadata component contains C.Int exactly when activated",
+        );
+        assert_eq!(
+            carriers.contains(&GenericLIRTargetCarrier::CSize),
+            has_c_metadata,
+            "the C metadata component contains C.Size exactly when activated",
+        );
+        assert_eq!(
+            carriers.contains(&GenericLIRTargetCarrier::CRawPointer),
+            has_c_metadata,
+            "the C metadata component contains C.RawPtr exactly when activated",
+        );
+        assert_eq!(
+            self.target_pointer_constructor_declarations.len(),
+            usize::from(has_c_metadata),
+            "the C metadata component contains exactly one C.Ptr constructor",
+        );
+        assert_eq!(
+            self.target_operation_declarations.len(),
+            usize::from(has_c_metadata),
+            "the C metadata component contains exactly one C.equal operation",
+        );
+        assert!(
+            !has_c_metadata || self.target_description.c_abi().is_some(),
+            "activated C target metadata requires retained C ABI support",
+        );
+
+        let has_posix_metadata = carriers.contains(&GenericLIRTargetCarrier::POSIXSSize);
+        assert!(
+            !has_posix_metadata || self.target_description.posix_abi().is_some(),
+            "activated POSIX target metadata requires retained POSIX ABI support",
         );
     }
 
@@ -962,6 +1179,15 @@ impl GenericLIRProgram {
                 self.environment(reference.environment())
                     .expect("binder-term environments belong to their generic LIR program");
             }
+            GenericLIRCompileTimeTermKind::TargetPointerType {
+                constructor,
+                pointee,
+            } => {
+                self.target_pointer_constructor_declaration(*constructor)
+                    .expect("target pointer terms name same-program authenticated constructors");
+                self.term(pointee.term())
+                    .expect("target pointer pointees belong to their generic LIR program");
+            }
             GenericLIRCompileTimeTermKind::IntrinsicApplication { arguments, .. } => {
                 for argument in arguments {
                     self.term(*argument).expect(
@@ -1025,6 +1251,9 @@ impl GenericLIRProgram {
                 type_,
                 ..
             }) => self.assert_term_is_acyclic(type_.term(), states),
+            GenericLIRCompileTimeTermKind::TargetPointerType { pointee, .. } => {
+                self.assert_term_is_acyclic(pointee.term(), states)
+            }
             GenericLIRCompileTimeTermKind::IntrinsicApplication { arguments, .. }
             | GenericLIRCompileTimeTermKind::Specialization { arguments, .. } => {
                 for argument in arguments {
@@ -1243,6 +1472,42 @@ impl GenericLIRProgram {
         (owner == self.id).then(|| arena.get(index)).flatten()
     }
 
+    /// Returns the exact target description selected before semantic checking.
+    ///
+    /// Target-aware phases must consume this retained authority rather than
+    /// resolve a second description or infer physical facts from carrier names.
+    pub const fn target_description(&self) -> TargetDescription {
+        self.target_description
+    }
+
+    /// Resolves a target-carrier metadata declaration owned by this program.
+    pub fn target_carrier_declaration(
+        &self,
+        id: GenericLIRTargetCarrierDeclarationID,
+    ) -> Option<&GenericLIRTargetCarrierDeclaration> {
+        self.resolve(id.owner, id.index, &self.target_carrier_declarations)
+    }
+
+    /// Resolves a target-pointer-constructor metadata declaration owned by this program.
+    pub fn target_pointer_constructor_declaration(
+        &self,
+        id: GenericLIRTargetPointerConstructorDeclarationID,
+    ) -> Option<&GenericLIRTargetPointerConstructorDeclaration> {
+        self.resolve(
+            id.owner,
+            id.index,
+            &self.target_pointer_constructor_declarations,
+        )
+    }
+
+    /// Resolves a target-operation metadata declaration owned by this program.
+    pub fn target_operation_declaration(
+        &self,
+        id: GenericLIRTargetOperationDeclarationID,
+    ) -> Option<&GenericLIRTargetOperationDeclaration> {
+        self.resolve(id.owner, id.index, &self.target_operation_declarations)
+    }
+
     /// Resolves a module owned by this program.
     pub fn module(&self, id: GenericLIRModuleID) -> Option<&GenericLIRModule> {
         self.resolve(id.owner, id.index, &self.modules)
@@ -1358,6 +1623,23 @@ impl GenericLIRProgram {
     /// inventory remains the complete inventory of logical module membership.
     pub fn modules(&self) -> &[GenericLIRModule] {
         &self.modules
+    }
+
+    /// Returns authenticated target-carrier declarations in checked module/HIR kind-local order.
+    pub fn target_carrier_declarations(&self) -> &[GenericLIRTargetCarrierDeclaration] {
+        &self.target_carrier_declarations
+    }
+
+    /// Returns authenticated pointer-constructor declarations in checked module/HIR kind-local order.
+    pub fn target_pointer_constructor_declarations(
+        &self,
+    ) -> &[GenericLIRTargetPointerConstructorDeclaration] {
+        &self.target_pointer_constructor_declarations
+    }
+
+    /// Returns authenticated target-operation declarations in checked module/HIR kind-local order.
+    pub fn target_operation_declarations(&self) -> &[GenericLIRTargetOperationDeclaration] {
+        &self.target_operation_declarations
     }
 
     /// Returns all logical bindings in stable arena order.
@@ -1747,6 +2029,15 @@ impl GenericLIRFunctionTypeParameter {
 pub enum GenericLIRCompileTimeTermKind {
     Concrete(GenericLIRConcreteValue),
     Binder(GenericLIRBinderReference),
+    /// A structural application of an authenticated target-pointer constructor.
+    ///
+    /// Unlike a concrete value, the recursive pointee may retain rigid binders
+    /// that ordinary specialization must close. The constructor ID resolves
+    /// through inert same-program metadata rather than semantic state.
+    TargetPointerType {
+        constructor: GenericLIRTargetPointerConstructorDeclarationID,
+        pointee: GenericLIRType,
+    },
     IntrinsicApplication {
         intrinsic: GenericLIRCompileTimeIntrinsic,
         arguments: Vec<GenericLIRCompileTimeTermID>,
@@ -1780,9 +2071,9 @@ pub enum GenericLIRConcreteValue {
     BuiltinType(GenericLIRBuiltinType),
     /// The compile-time type value for one target-owned carrier identity.
     ///
-    /// This metadata does not assert that generic LIR can represent runtime
-    /// values of the type. Runtime signatures and storage are rejected by the
-    /// lowering preflight until target-aware physical lowering exists.
+    /// This logical identity deliberately contains no physical ABI layout.
+    /// Generic LIR can transport values with this type, while monomorphic and
+    /// native lowering remain responsible for deciding physical support.
     TargetCarrierType(GenericLIRTargetCarrier),
     /// The canonical compile-time value denoting one nominal runtime type.
     ///
@@ -1817,6 +2108,14 @@ pub enum GenericLIRTargetCarrier {
 }
 
 impl GenericLIRTargetCarrier {
+    /// Returns the authenticated environment role that owns this carrier.
+    pub const fn environment_module_role(self) -> EnvironmentModuleRole {
+        match self {
+            Self::CInt | Self::CSize | Self::CRawPointer => EnvironmentModuleRole::C,
+            Self::POSIXSSize => EnvironmentModuleRole::POSIX,
+        }
+    }
+
     /// Returns the unambiguous Lace spelling used by debug presentations.
     pub const fn qualified_name(self) -> &'static str {
         match self {
@@ -1825,6 +2124,254 @@ impl GenericLIRTargetCarrier {
             Self::CRawPointer => "C.RawPtr",
             Self::POSIXSSize => "POSIX.SSize",
         }
+    }
+}
+
+/// Closed compiler identity of an authenticated target-pointer constructor.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum GenericLIRTargetPointerConstructorKind {
+    /// The C environment's typed object-pointer constructor `C.Ptr<T>`.
+    CPtr,
+}
+
+impl GenericLIRTargetPointerConstructorKind {
+    /// Returns the authenticated environment role that owns this constructor.
+    pub const fn environment_module_role(self) -> EnvironmentModuleRole {
+        match self {
+            Self::CPtr => EnvironmentModuleRole::C,
+        }
+    }
+
+    /// Returns the unambiguous Lace spelling used by debug presentations.
+    pub const fn qualified_name(self) -> &'static str {
+        match self {
+            Self::CPtr => "C.Ptr",
+        }
+    }
+}
+
+/// Closed compiler identity of an authenticated target-provided operation.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum GenericLIRTargetOperationKind {
+    /// Equality over two values of the selected target's C `int` carrier.
+    CEqual,
+}
+
+impl GenericLIRTargetOperationKind {
+    /// Returns the authenticated environment role that owns this operation.
+    pub const fn environment_module_role(self) -> EnvironmentModuleRole {
+        match self {
+            Self::CEqual => EnvironmentModuleRole::C,
+        }
+    }
+
+    /// Returns the unambiguous Lace spelling used by debug presentations.
+    pub const fn qualified_name(self) -> &'static str {
+        match self {
+            Self::CEqual => "C.equal",
+        }
+    }
+}
+
+/// Inert generic-LIR metadata for one authenticated target carrier.
+///
+/// The record deliberately contains no semantic declaration or module ID.
+/// `environment_module_role` retains trusted ownership, while `declared_type`
+/// points at the structural program-owned term used by signatures and values.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenericLIRTargetCarrierDeclaration {
+    pub(crate) id: GenericLIRTargetCarrierDeclarationID,
+    pub(crate) environment_module_role: EnvironmentModuleRole,
+    pub(crate) carrier: GenericLIRTargetCarrier,
+    pub(crate) declaration_span: Span,
+    pub(crate) name_span: Span,
+    pub(crate) declared_type: GenericLIRType,
+}
+
+impl GenericLIRTargetCarrierDeclaration {
+    /// Returns this declaration's identity in the owning generic-LIR program.
+    pub const fn id(&self) -> GenericLIRTargetCarrierDeclarationID {
+        self.id
+    }
+
+    /// Returns the authenticated environment role that supplied the declaration.
+    pub const fn environment_module_role(&self) -> EnvironmentModuleRole {
+        self.environment_module_role
+    }
+
+    /// Returns the closed compiler identity of the declared carrier.
+    pub const fn carrier(&self) -> GenericLIRTargetCarrier {
+        self.carrier
+    }
+
+    /// Returns the exact source extent of the authenticated declaration.
+    pub const fn declaration_span(&self) -> Span {
+        self.declaration_span
+    }
+
+    /// Returns the exact source span of the authenticated carrier name.
+    pub const fn name_span(&self) -> Span {
+        self.name_span
+    }
+
+    /// Returns the structural type value introduced by this declaration.
+    pub const fn declared_type(&self) -> GenericLIRType {
+        self.declared_type
+    }
+}
+
+/// Inert generic-LIR metadata for one authenticated target-pointer constructor.
+///
+/// Binder presentation is retained because it belongs to the checked target
+/// declaration contract. Pointer type terms refer to this record by ID rather
+/// than copying its kind, so validation can prove that every application has
+/// same-program authentication evidence.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenericLIRTargetPointerConstructorDeclaration {
+    pub(crate) id: GenericLIRTargetPointerConstructorDeclarationID,
+    pub(crate) environment_module_role: EnvironmentModuleRole,
+    pub(crate) kind: GenericLIRTargetPointerConstructorKind,
+    pub(crate) declaration_span: Span,
+    pub(crate) name_span: Span,
+    pub(crate) parameter_name: String,
+    pub(crate) parameter_span: Span,
+    pub(crate) annotation_span: Option<Span>,
+    pub(crate) parameter_type: GenericLIRType,
+}
+
+impl GenericLIRTargetPointerConstructorDeclaration {
+    /// Returns this declaration's identity in the owning generic-LIR program.
+    pub const fn id(&self) -> GenericLIRTargetPointerConstructorDeclarationID {
+        self.id
+    }
+
+    /// Returns the authenticated environment role that supplied the declaration.
+    pub const fn environment_module_role(&self) -> EnvironmentModuleRole {
+        self.environment_module_role
+    }
+
+    /// Returns the closed compiler identity of the constructor.
+    pub const fn kind(&self) -> GenericLIRTargetPointerConstructorKind {
+        self.kind
+    }
+
+    /// Returns the exact source extent of the authenticated declaration.
+    pub const fn declaration_span(&self) -> Span {
+        self.declaration_span
+    }
+
+    /// Returns the exact source span of the authenticated declaration name.
+    pub const fn name_span(&self) -> Span {
+        self.name_span
+    }
+
+    /// Returns the written name of the constructor's sole type binder.
+    pub fn parameter_name(&self) -> &str {
+        &self.parameter_name
+    }
+
+    /// Returns the exact source span of the constructor's sole binder.
+    pub const fn parameter_span(&self) -> Span {
+        self.parameter_span
+    }
+
+    /// Returns the written classifier annotation span, if one was present.
+    pub const fn annotation_span(&self) -> Option<Span> {
+        self.annotation_span
+    }
+
+    /// Returns the effective classifier of the constructor's sole binder.
+    pub const fn parameter_type(&self) -> GenericLIRType {
+        self.parameter_type
+    }
+}
+
+/// Inert generic-LIR metadata for one authenticated target-provided callable.
+///
+/// The logical signature is phase-owned and self-contained. Retaining it does
+/// not make the operation executable: operation declarations never enter
+/// generic-LIR modules, roots, bodies, call edges, or native symbol sets.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenericLIRTargetOperationDeclaration {
+    pub(crate) id: GenericLIRTargetOperationDeclarationID,
+    pub(crate) environment_module_role: EnvironmentModuleRole,
+    pub(crate) kind: GenericLIRTargetOperationKind,
+    pub(crate) declaration_span: Span,
+    pub(crate) name_span: Span,
+    pub(crate) signature_span: Span,
+    pub(crate) parameters: Vec<GenericLIRTargetOperationParameter>,
+    pub(crate) effects: LIRCallableEffects,
+    pub(crate) result_type: GenericLIRType,
+}
+
+impl GenericLIRTargetOperationDeclaration {
+    /// Returns this declaration's identity in the owning generic-LIR program.
+    pub const fn id(&self) -> GenericLIRTargetOperationDeclarationID {
+        self.id
+    }
+
+    /// Returns the authenticated environment role that supplied the declaration.
+    pub const fn environment_module_role(&self) -> EnvironmentModuleRole {
+        self.environment_module_role
+    }
+
+    /// Returns the closed compiler identity of the target operation.
+    pub const fn kind(&self) -> GenericLIRTargetOperationKind {
+        self.kind
+    }
+
+    /// Returns the exact source extent of the authenticated declaration.
+    pub const fn declaration_span(&self) -> Span {
+        self.declaration_span
+    }
+
+    /// Returns the exact source span of the authenticated operation name.
+    pub const fn name_span(&self) -> Span {
+        self.name_span
+    }
+
+    /// Returns the source extent of the written callable signature.
+    pub const fn signature_span(&self) -> Span {
+        self.signature_span
+    }
+
+    /// Returns logical parameter contracts in declaration order.
+    pub fn parameters(&self) -> &[GenericLIRTargetOperationParameter] {
+        &self.parameters
+    }
+
+    /// Returns the logical invocation effects carried by the operation.
+    pub const fn effects(&self) -> LIRCallableEffects {
+        self.effects
+    }
+
+    /// Returns the structural logical result type of the operation.
+    pub const fn result_type(&self) -> GenericLIRType {
+        self.result_type
+    }
+}
+
+/// One ordered logical parameter of an authenticated target operation.
+///
+/// External labels and structural types are callable identity. Internal source
+/// parameter spellings do not participate in that identity, and no body exists
+/// to consume them, so they are intentionally absent from this phase-owned
+/// signature metadata.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenericLIRTargetOperationParameter {
+    pub(crate) external_label: Option<String>,
+    pub(crate) type_: GenericLIRType,
+}
+
+impl GenericLIRTargetOperationParameter {
+    /// Returns the exact external label required at a call site.
+    pub fn external_label(&self) -> Option<&str> {
+        self.external_label.as_deref()
+    }
+
+    /// Returns the structural logical type of this parameter.
+    pub const fn type_(&self) -> GenericLIRType {
+        self.type_
     }
 }
 

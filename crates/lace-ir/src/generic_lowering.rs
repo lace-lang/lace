@@ -19,12 +19,13 @@
 //!
 //! # Approach
 //!
-//! [`lower_checked_program`] first preflights function signatures and every
-//! nominal struct against the semantic runtime-readiness closure. This check
-//! keeps valid but unsupported source constructs out of the implementation
-//! lowerer while preserving exact source provenance. Runtime-ready structs then enter a two-phase
-//! translation: every nominal identity is reserved before any checked field
-//! type is lowered, and complete definitions are populated afterward.
+//! [`lower_checked_program`] first diagnoses direct foreign and target-operation
+//! calls whose executable lowering belongs to later capabilities. It also
+//! consults semantic struct readiness for logical leaves still outside this
+//! representation; target carriers and pointers are admitted here and stop at
+//! the later monomorphic boundary instead. Admitted structs then enter a
+//! two-phase translation: every nominal identity is reserved before any checked
+//! field type is lowered, and complete definitions are populated afterward.
 //!
 //! Once preflight succeeds, [`Lowerer::lower`] makes graph dependencies
 //! explicit as an atomic sequence:
@@ -53,13 +54,14 @@ use lace_sema::{
     BuiltinType, CallableEffects, CheckedModuleProvenance, CheckedProgram, CheckedTypeTerm,
     CompileTimeIntrinsic, CompileTimeNormalForm, ConcreteValue, ConformanceEvidence,
     ConformanceWitnessID, DeclBindingID, DeclContentID, DeclContentKind, DeclName, DeclOrigin,
-    DeclRef, FieldID, GenericConformanceRequirement, GenericParameterSignature, HIRBindingPattern,
-    HIRBlock, HIRDeclaration, HIRExpression, HIRFunction, HIRFunctionCompletion, HIRPlace,
-    HIRStatement, ImplementationKind, KernelIntrinsic, NeutralCompileTimeTerm,
-    NormalizationEnvironment, ProtocolConstructorID, ProtocolPropositionID, ProtocolSignature,
-    SemanticFact, SemanticQuery, StoredFieldMutability, StructDefinition, StructID,
-    StructRuntimeReadiness, StructSignature, SubstitutionEnvironment, SubstitutionEnvironmentID,
-    SynthesizedDeclRole, TargetCarrier, TypeConvertibilityWitness, TypeData, TypeID,
+    DeclRef, EnvironmentModuleRole, FieldID, GenericConformanceRequirement,
+    GenericParameterSignature, HIRBlock, HIRDeclaration, HIRExpression, HIRFunction,
+    HIRFunctionCompletion, HIRPlace, HIRStatement, ImplementationKind, KernelIntrinsic,
+    NeutralCompileTimeTerm, NormalizationEnvironment, ProtocolConstructorID, ProtocolPropositionID,
+    ProtocolSignature, SemanticFact, SemanticQuery, StoredFieldMutability, StructDefinition,
+    StructID, StructRuntimeReadiness, StructSignature, SubstitutionEnvironment,
+    SubstitutionEnvironmentID, SynthesizedDeclRole, TargetCarrier, TargetOperation,
+    TargetOperationID, TargetPointerConstructorID, TypeConvertibilityWitness, TypeData, TypeID,
 };
 use lace_source::Span;
 
@@ -98,17 +100,11 @@ pub fn lower_checked_program(
     Ok(Lowerer::new(program).lower())
 }
 
-/// Returns diagnostics for checked runtime types that generic LIR cannot preserve.
+/// Returns diagnostics for checked constructs generic LIR cannot represent or execute.
 ///
-/// Direct target-owned signatures and executable target values are checked
-/// across module-presented functions and the separate implementation-member
-/// inventory. This is intentionally a use-site walk: importing target metadata
-/// or defining an unused target-type alias does not block an otherwise ordinary
-/// executable. Reachable literals, calls, storage, and pointer specializations
-/// stop at the narrow source fact whose representation is still missing.
-///
-/// Semantic struct readiness is transitive: several enclosing structs may
-/// report the same unsupported terminal field. The terminal
+/// Direct external calls are executable operations outside this phase's current
+/// capability. Struct readiness also remains transitive: several enclosing
+/// structs may report the same unsupported terminal field. The terminal
 /// [`lace_sema::FieldID`] is the source fact that needs a remedy, so
 /// deduplicating that identity produces one diagnostic without discarding its
 /// exact annotation or checked type.
@@ -117,24 +113,19 @@ fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic
     let mut diagnosed_terminal_fields = HashSet::new();
     let mut diagnostics = Vec::new();
 
-    // Merely activating or importing a compiler environment publishes metadata,
-    // not runtime values. Module HIR covers module-, prelude-, and environment-
-    // owned executable signatures; the following dedicated pass covers members
-    // kept only in the implementation inventory. Carrier declarations themselves
-    // deliberately remain outside both walks.
+    // Target types and values now cross this logical boundary. Calls to foreign
+    // symbols and compiler-provided target operations remain distinct missing
+    // execution capabilities, so walk every body that generic lowering can
+    // discover and diagnose only those call occurrences.
     for module in program.module_inventory().iter() {
         let Some(hir) = module.hir() else {
             continue;
         };
         for declaration in hir.declarations() {
-            diagnose_unsupported_target_types_in_declaration(
-                program,
-                declaration,
-                &mut diagnostics,
-            );
+            diagnose_unsupported_calls_in_declaration(program, declaration, &mut diagnostics);
         }
     }
-    diagnose_unsupported_implementation_member_target_types(program, &mut diagnostics);
+    diagnose_unsupported_implementation_member_calls(program, &mut diagnostics);
 
     for definition in program.structs().definitions() {
         let readiness = program
@@ -153,6 +144,16 @@ fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic
                     .field_path()
                     .last()
                     .expect("an unsupported struct runtime path must end at one field");
+                // Target-owned carrier and pointer leaves are valid logical
+                // generic-LIR runtime types. Semantic readiness still marks
+                // them physically unsupported for the current native slice;
+                // that narrower limitation belongs at the monomorphic seal.
+                if matches!(
+                    program.types().data(gap.unsupported_type().type_id()),
+                    Some(TypeData::TargetCarrier(_) | TypeData::TargetPointer(_))
+                ) {
+                    continue;
+                }
                 if !diagnosed_terminal_fields.insert(terminal_field) {
                     continue;
                 }
@@ -163,49 +164,19 @@ fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic
                     .expect("a runtime-readiness path must name a checked stored field");
                 let unsupported_type =
                     format_diagnostic_display(&program.types().display(gap.unsupported_type()));
-                if matches!(
-                    program.types().data(gap.unsupported_type().type_id()),
-                    Some(TypeData::TargetCarrier(_))
-                ) {
-                    diagnostics.push(Diagnostic::new(
-                        Severity::Error,
-                        "generic LIR cannot represent target-carrier runtime values yet",
-                        Label::new(
-                            field.annotation_span(),
-                            format!(
-                                "stored field type `{unsupported_type}` requires target-carrier lowering"
-                            ),
+                diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    "generic LIR cannot represent a struct field's runtime type",
+                    Label::new(
+                        field.annotation_span(),
+                        format!(
+                            "field type `{unsupported_type}` is outside the current generic-LIR runtime vocabulary"
                         ),
-                    ));
-                } else if matches!(
-                    program.types().data(gap.unsupported_type().type_id()),
-                    Some(TypeData::TargetPointer(_))
-                ) {
-                    diagnostics.push(Diagnostic::new(
-                        Severity::Error,
-                        "generic LIR cannot represent target-pointer runtime values yet",
-                        Label::new(
-                            field.annotation_span(),
-                            format!(
-                                "stored field type `{unsupported_type}` requires target-pointer lowering"
-                            ),
-                        ),
-                    ));
-                } else {
-                    diagnostics.push(Diagnostic::new(
-                        Severity::Error,
-                        "generic LIR cannot represent a struct field's runtime type",
-                        Label::new(
-                            field.annotation_span(),
-                            format!(
-                                "field type `{unsupported_type}` is outside the current generic-LIR runtime vocabulary"
-                            ),
-                        ),
-                    )
-                    .with_note(
-                        "semantic checking accepted this type; this is a compiler capability limitation",
-                    ));
-                }
+                    ),
+                )
+                .with_note(
+                    "semantic checking accepted this type; this is a compiler capability limitation",
+                ));
             }
             StructRuntimeReadiness::Poisoned => {
                 unreachable!(
@@ -223,9 +194,9 @@ fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic
 ///
 /// Implementation members retain checked function bodies in the semantic
 /// database and enter generic LIR through the program-wide implementation
-/// inventory. They therefore require the same signature gate as functions
-/// presented directly by an [`lace_sema::HIRModule`].
-fn diagnose_unsupported_implementation_member_target_types(
+/// inventory. Their bodies therefore require the same direct-call capability
+/// walk as functions presented by an [`lace_sema::HIRModule`].
+fn diagnose_unsupported_implementation_member_calls(
     program: &CheckedProgram,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -265,7 +236,7 @@ fn diagnose_unsupported_implementation_member_target_types(
             let function = program
                 .function_definition(member_content)
                 .expect("a checked implementation function retains its body fact");
-            diagnose_unsupported_target_types_in_function(program, function, diagnostics);
+            diagnose_unsupported_calls_in_function(program, function, diagnostics);
         }
     }
 }
@@ -286,8 +257,8 @@ fn concrete_content_under_generic(
     }
 }
 
-/// Diagnoses target-owned types where one executable declaration needs them.
-fn diagnose_unsupported_target_types_in_declaration(
+/// Diagnoses unsupported direct calls beneath one executable declaration.
+fn diagnose_unsupported_calls_in_declaration(
     program: &CheckedProgram,
     declaration: &HIRDeclaration,
     diagnostics: &mut Vec<Diagnostic>,
@@ -295,7 +266,7 @@ fn diagnose_unsupported_target_types_in_declaration(
     let function = match declaration {
         HIRDeclaration::Function(function) => function,
         HIRDeclaration::Generic(generic) => {
-            return diagnose_unsupported_target_types_in_declaration(
+            return diagnose_unsupported_calls_in_declaration(
                 program,
                 generic.inner_declaration(),
                 diagnostics,
@@ -303,338 +274,78 @@ fn diagnose_unsupported_target_types_in_declaration(
         }
     };
 
-    diagnose_unsupported_target_types_in_function(program, function, diagnostics);
+    diagnose_unsupported_calls_in_function(program, function, diagnostics);
 }
 
-/// Diagnoses target-owned values in one parametrically checked function.
-///
-/// Pointer type arguments are also rejected when they occur in an executable
-/// call's retained substitution environment. Alias facts and target-module
-/// declarations are absent from this walk, which is what keeps metadata-only
-/// pointer use independent from the current generic-LIR capability boundary.
-fn diagnose_unsupported_target_types_in_function(
+/// Diagnoses unsupported direct calls in one parametrically checked function.
+fn diagnose_unsupported_calls_in_function(
     program: &CheckedProgram,
     function: &HIRFunction,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    for parameter in function.parameters() {
-        if matches!(
-            program.types().data(parameter.checked_type().type_id()),
-            Some(TypeData::TargetCarrier(_))
-        ) {
-            let type_name =
-                format_diagnostic_display(&program.types().display(parameter.checked_type()));
-            diagnostics.push(Diagnostic::new(
-                Severity::Error,
-                "generic LIR cannot represent target-carrier runtime values yet",
-                Label::new(
-                    parameter.span(),
-                    format!(
-                        "runtime parameter type `{type_name}` requires target-carrier lowering"
-                    ),
-                ),
-            ));
-        } else if type_contains_target_pointer(program, parameter.checked_type()) {
-            let type_name =
-                format_diagnostic_display(&program.types().display(parameter.checked_type()));
-            diagnostics.push(Diagnostic::new(
-                Severity::Error,
-                "generic LIR cannot represent target-pointer runtime values yet",
-                Label::new(
-                    parameter.span(),
-                    format!(
-                        "runtime parameter type `{type_name}` requires target-pointer lowering"
-                    ),
-                ),
-            ));
-        }
-    }
-
-    if matches!(
-        program.types().data(function.return_type().type_id()),
-        Some(TypeData::TargetCarrier(_))
-    ) {
-        let type_name = format_diagnostic_display(&program.types().display(function.return_type()));
-        diagnostics.push(Diagnostic::new(
-            Severity::Error,
-            "generic LIR cannot represent target-carrier runtime values yet",
-            Label::new(
-                function.name_span(),
-                format!("runtime result type `{type_name}` requires target-carrier lowering"),
-            ),
-        ));
-    } else if type_contains_target_pointer(program, function.return_type()) {
-        let type_name = format_diagnostic_display(&program.types().display(function.return_type()));
-        diagnostics.push(Diagnostic::new(
-            Severity::Error,
-            "generic LIR cannot represent target-pointer runtime values yet",
-            Label::new(
-                function.name_span(),
-                format!("runtime result type `{type_name}` requires target-pointer lowering"),
-            ),
-        ));
-    }
-
-    diagnose_unsupported_target_uses_in_block(program, function.body(), diagnostics);
+    diagnose_unsupported_calls_in_block(program, function.body(), diagnostics);
     if let HIRFunctionCompletion::ImplicitUnitReturn(completion) = function.completion() {
-        diagnose_unsupported_target_uses_in_expression(
-            program,
-            completion.expression(),
-            diagnostics,
-        );
+        diagnose_unsupported_calls_in_expression(program, completion.expression(), diagnostics);
     }
 }
 
-/// Reports target pointers nested in the runtime-relevant portion of a type.
-///
-/// Nominal struct containment has its own cycle-safe whole-program closure.
-/// Function types are structural and acyclic, so their parameter and result
-/// types can be inspected directly here.
-fn type_contains_target_pointer(program: &CheckedProgram, checked: CheckedTypeTerm) -> bool {
-    target_pointer_within_type_id(program, checked.type_id()).is_some()
-}
-
-/// Returns the first pointer identity nested in one structural type.
-fn target_pointer_within_type_id(program: &CheckedProgram, type_id: TypeID) -> Option<TypeID> {
-    match program.types().data(type_id) {
-        Some(TypeData::TargetPointer(_)) => Some(type_id),
-        Some(TypeData::Function(function)) => {
-            let function = program
-                .types()
-                .function_type(function)
-                .expect("checked function-type data belongs to its program");
-            function
-                .parameters()
-                .iter()
-                .find_map(|parameter| {
-                    target_pointer_within_type_id(program, parameter.checked_type().type_id())
-                })
-                .or_else(|| {
-                    target_pointer_within_type_id(program, function.result_type().type_id())
-                })
-        }
-        Some(
-            TypeData::Error
-            | TypeData::Builtin(_)
-            | TypeData::Universe(_)
-            | TypeData::ProtocolProposition(_)
-            | TypeData::Struct(_)
-            | TypeData::TargetCarrier(_)
-            | TypeData::RigidParameterType(_),
-        ) => None,
-        None => unreachable!("checked type identities belong to their checked program"),
-    }
-}
-
-/// Finds the first target pointer embedded in one normalized compile-time term.
-fn target_pointer_in_normal_form(
-    program: &CheckedProgram,
-    normal: &CompileTimeNormalForm,
-) -> Option<TypeID> {
-    match normal {
-        CompileTimeNormalForm::Concrete(value) => value
-            .as_type_value()
-            .and_then(|type_id| target_pointer_within_type_id(program, type_id)),
-        CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(_))
-        | CompileTimeNormalForm::Poisoned { .. } => None,
-        CompileTimeNormalForm::Neutral(
-            NeutralCompileTimeTerm::IntrinsicApplication { arguments, .. }
-            | NeutralCompileTimeTerm::Specialization { arguments, .. },
-        ) => arguments
-            .iter()
-            .find_map(|argument| target_pointer_in_normal_form(program, argument)),
-    }
-}
-
-/// Finds pointer arguments retained by one executable declaration reference.
-fn target_pointer_in_environment(
-    program: &CheckedProgram,
-    mut environment: SubstitutionEnvironmentID,
-) -> Option<TypeID> {
-    loop {
-        let frame = program
-            .declarations()
-            .substitution_environment(environment)
-            .expect("checked declaration references retain valid environments");
-        let SubstitutionEnvironment::Frame {
-            parent, arguments, ..
-        } = frame
-        else {
-            return None;
-        };
-        if let Some(pointer) = arguments
-            .iter()
-            .find_map(|argument| target_pointer_in_normal_form(program, argument))
-        {
-            return Some(pointer);
-        }
-        environment = *parent;
-    }
-}
-
-/// Renders an authenticated foreign type without fabricating a checked term.
-///
-/// The evidence gate permits only carriers and recursively formed pointers, so
-/// this deliberately closed formatter cannot encounter an ordinary Lace type.
-fn format_foreign_type_id(program: &CheckedProgram, type_id: TypeID) -> String {
-    match program.types().data(type_id) {
-        Some(TypeData::TargetCarrier(carrier)) => carrier.qualified_name().to_owned(),
-        Some(TypeData::TargetPointer(pointer)) => format!(
-            "{}<{}>",
-            pointer.constructor().qualified_name(),
-            format_foreign_type_id(program, pointer.pointee()),
-        ),
-        _ => unreachable!("authenticated pointer pointees carry foreign-object evidence"),
-    }
-}
-
-/// Traverses executable statements and reports target values LIR cannot retain.
-fn diagnose_unsupported_target_uses_in_block(
+/// Traverses executable statements and reports unsupported direct calls.
+fn diagnose_unsupported_calls_in_block(
     program: &CheckedProgram,
     block: &HIRBlock,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     for statement in block.statements() {
         match statement {
-            HIRStatement::Expression(statement) => diagnose_unsupported_target_uses_in_expression(
+            HIRStatement::Expression(statement) => diagnose_unsupported_calls_in_expression(
                 program,
                 statement.expression(),
                 diagnostics,
             ),
-            HIRStatement::Binding(binding) => {
-                let mut diagnosed_storage = false;
-                if let HIRBindingPattern::Named(local) = binding.pattern() {
-                    if matches!(
-                        program.types().data(local.stored_type().type_id()),
-                        Some(TypeData::TargetCarrier(_))
-                    ) {
-                        let type_name = format_diagnostic_display(
-                            &program.types().display(local.stored_type()),
-                        );
-                        diagnostics.push(Diagnostic::new(
-                            Severity::Error,
-                            "generic LIR cannot represent target-carrier runtime values yet",
-                            Label::new(
-                                local.name_span(),
-                                format!(
-                                    "local storage type `{type_name}` requires target-carrier lowering"
-                                ),
-                            ),
-                        ));
-                        diagnosed_storage = true;
-                    } else if type_contains_target_pointer(program, local.stored_type()) {
-                        let type_name = format_diagnostic_display(
-                            &program.types().display(local.stored_type()),
-                        );
-                        diagnostics.push(Diagnostic::new(
-                            Severity::Error,
-                            "generic LIR cannot represent target-pointer runtime values yet",
-                            Label::new(
-                                local.name_span(),
-                                format!(
-                                    "local storage type `{type_name}` requires target-pointer lowering"
-                                ),
-                            ),
-                        ));
-                        diagnosed_storage = true;
-                    }
-                }
-                // A named binding's storage site owns representation failures
-                // of the value it stores. Its initializer can still contain an
-                // independently unsupported foreign or target-operation call,
-                // so retain call-capability traversal while suppressing the
-                // duplicate carrier/pointer consequence.
-                let initializer_scope = if diagnosed_storage {
-                    TargetUseDiagnosticScope::CallCapabilitiesOnly
-                } else {
-                    TargetUseDiagnosticScope::Complete
-                };
-                diagnose_unsupported_target_uses_in_expression_with_scope(
-                    program,
-                    binding.initializer(),
-                    diagnostics,
-                    initializer_scope,
-                );
-            }
+            HIRStatement::Binding(binding) => diagnose_unsupported_calls_in_expression(
+                program,
+                binding.initializer(),
+                diagnostics,
+            ),
             HIRStatement::Assignment(assignment) => {
-                diagnose_unsupported_target_uses_in_expression(
-                    program,
-                    assignment.value(),
-                    diagnostics,
-                );
+                diagnose_unsupported_calls_in_expression(program, assignment.value(), diagnostics);
             }
             HIRStatement::Conditional(conditional) => {
                 for arm in conditional.arms() {
-                    diagnose_unsupported_target_uses_in_expression(
-                        program,
-                        arm.condition(),
-                        diagnostics,
-                    );
-                    diagnose_unsupported_target_uses_in_block(program, arm.body(), diagnostics);
+                    diagnose_unsupported_calls_in_expression(program, arm.condition(), diagnostics);
+                    diagnose_unsupported_calls_in_block(program, arm.body(), diagnostics);
                 }
                 if let Some(else_block) = conditional.else_block() {
-                    diagnose_unsupported_target_uses_in_block(program, else_block, diagnostics);
+                    diagnose_unsupported_calls_in_block(program, else_block, diagnostics);
                 }
             }
             HIRStatement::While(loop_statement) => {
-                diagnose_unsupported_target_uses_in_expression(
+                diagnose_unsupported_calls_in_expression(
                     program,
                     loop_statement.condition(),
                     diagnostics,
                 );
-                diagnose_unsupported_target_uses_in_block(
-                    program,
-                    loop_statement.body(),
-                    diagnostics,
-                );
+                diagnose_unsupported_calls_in_block(program, loop_statement.body(), diagnostics);
             }
-            HIRStatement::Return(returned) => diagnose_unsupported_target_uses_in_expression(
+            HIRStatement::Return(returned) => diagnose_unsupported_calls_in_expression(
                 program,
                 returned.expression(),
                 diagnostics,
             ),
             HIRStatement::ScrapReference(scrap) => {
                 for body in scrap.definition_bodies() {
-                    diagnose_unsupported_target_uses_in_block(program, body, diagnostics);
+                    diagnose_unsupported_calls_in_block(program, body, diagnostics);
                 }
             }
         }
     }
 }
 
-/// Which unsupported facts remain useful beneath an already-unsupported call.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TargetUseDiagnosticScope {
-    /// Diagnose call capabilities and independently materialized target values.
-    Complete,
-    /// Diagnose nested call capabilities but suppress representation consequences.
-    CallCapabilitiesOnly,
-}
-
-/// Traverses one executable expression and reports unsupported target facts.
-///
-/// A foreign or target-operation call owns the missing runtime representation
-/// of its direct carrier operands. Nested foreign and target-operation calls
-/// remain independent missing capabilities, however, so the traversal keeps
-/// descending in [`TargetUseDiagnosticScope::CallCapabilitiesOnly`] mode.
-fn diagnose_unsupported_target_uses_in_expression(
+/// Traverses one executable expression and reports unsupported direct calls.
+fn diagnose_unsupported_calls_in_expression(
     program: &CheckedProgram,
     expression: &HIRExpression,
     diagnostics: &mut Vec<Diagnostic>,
-) {
-    diagnose_unsupported_target_uses_in_expression_with_scope(
-        program,
-        expression,
-        diagnostics,
-        TargetUseDiagnosticScope::Complete,
-    );
-}
-
-fn diagnose_unsupported_target_uses_in_expression_with_scope(
-    program: &CheckedProgram,
-    expression: &HIRExpression,
-    diagnostics: &mut Vec<Diagnostic>,
-    scope: TargetUseDiagnosticScope,
 ) {
     match expression {
         HIRExpression::Error(_)
@@ -642,25 +353,7 @@ fn diagnose_unsupported_target_uses_in_expression_with_scope(
         | HIRExpression::BooleanLiteral(_)
         | HIRExpression::ParameterReference(_)
         | HIRExpression::PlaceRead(_) => {}
-        HIRExpression::IntegerLiteral(literal) => {
-            if scope == TargetUseDiagnosticScope::Complete {
-                if let Some(TypeData::TargetCarrier(carrier)) =
-                    program.types().data(literal.checked_type().type_id())
-                {
-                    diagnostics.push(Diagnostic::new(
-                        Severity::Error,
-                        "generic LIR cannot represent target-carrier integer literals yet",
-                        Label::new(
-                            literal.span(),
-                            format!(
-                                "this `{}` literal requires target-carrier lowering",
-                                carrier.qualified_name(),
-                            ),
-                        ),
-                    ));
-                }
-            }
-        }
+        HIRExpression::IntegerLiteral(_) => {}
         HIRExpression::Call(call) => {
             let callee_content = program
                 .declarations()
@@ -686,12 +379,7 @@ fn diagnose_unsupported_target_uses_in_expression_with_scope(
                     .with_note("foreign-call lowering is deferred to later implementation"),
                 );
                 for argument in call.arguments() {
-                    diagnose_unsupported_target_uses_in_expression_with_scope(
-                        program,
-                        argument,
-                        diagnostics,
-                        TargetUseDiagnosticScope::CallCapabilitiesOnly,
-                    );
+                    diagnose_unsupported_calls_in_expression(program, argument, diagnostics);
                 }
                 return;
             }
@@ -708,66 +396,24 @@ fn diagnose_unsupported_target_uses_in_expression_with_scope(
                     ),
                 ));
                 for argument in call.arguments() {
-                    diagnose_unsupported_target_uses_in_expression_with_scope(
-                        program,
-                        argument,
-                        diagnostics,
-                        TargetUseDiagnosticScope::CallCapabilitiesOnly,
-                    );
+                    diagnose_unsupported_calls_in_expression(program, argument, diagnostics);
                 }
                 return;
             }
-            if scope == TargetUseDiagnosticScope::Complete {
-                if let Some(pointer) =
-                    target_pointer_in_environment(program, call.callee().substitutions())
-                {
-                    diagnostics.push(Diagnostic::new(
-                        Severity::Error,
-                        "generic LIR cannot preserve target-pointer type arguments yet",
-                        Label::new(
-                            call.span(),
-                            format!(
-                                "this executable specialization uses `{}`",
-                                format_foreign_type_id(program, pointer),
-                            ),
-                        ),
-                    ));
-                }
-            }
             for argument in call.arguments() {
-                diagnose_unsupported_target_uses_in_expression_with_scope(
-                    program,
-                    argument,
-                    diagnostics,
-                    scope,
-                );
+                diagnose_unsupported_calls_in_expression(program, argument, diagnostics);
             }
         }
         HIRExpression::StructConstruction(construction) => {
             for initializer in construction.initializers() {
-                diagnose_unsupported_target_uses_in_expression_with_scope(
-                    program,
-                    initializer.value(),
-                    diagnostics,
-                    scope,
-                );
+                diagnose_unsupported_calls_in_expression(program, initializer.value(), diagnostics);
             }
         }
         HIRExpression::StoredFieldProjection(projection) => {
-            diagnose_unsupported_target_uses_in_expression_with_scope(
-                program,
-                projection.base(),
-                diagnostics,
-                scope,
-            );
+            diagnose_unsupported_calls_in_expression(program, projection.base(), diagnostics);
         }
         HIRExpression::Coercion(coercion) => {
-            diagnose_unsupported_target_uses_in_expression_with_scope(
-                program,
-                coercion.operand(),
-                diagnostics,
-                scope,
-            );
+            diagnose_unsupported_calls_in_expression(program, coercion.operand(), diagnostics);
         }
     }
 }
@@ -816,6 +462,10 @@ struct Lowerer<'program> {
 
     // Program-owned output arenas. Declaration-shaped arenas use reserved
     // `Option` slots; structural arenas are appended only after construction.
+    target_carrier_declarations: Vec<Option<GenericLIRTargetCarrierDeclaration>>,
+    target_pointer_constructor_declarations:
+        Vec<Option<GenericLIRTargetPointerConstructorDeclaration>>,
+    target_operation_declarations: Vec<Option<GenericLIRTargetOperationDeclaration>>,
     modules: Vec<GenericLIRModule>,
     bindings: Vec<Option<GenericLIRBinding>>,
     declarations: Vec<Option<GenericLIRDeclaration>>,
@@ -859,6 +509,23 @@ struct Lowerer<'program> {
     constructor_keys: Vec<ProtocolConstructorID>,
     implementation_ids: HashMap<DeclContentID, GenericLIRImplementationID>,
     implementation_keys: Vec<DeclContentID>,
+    target_carrier_declaration_keys: Vec<(
+        EnvironmentModuleRole,
+        DeclRef,
+        GenericLIRTargetCarrierDeclarationID,
+    )>,
+    target_pointer_constructor_ids:
+        HashMap<TargetPointerConstructorID, GenericLIRTargetPointerConstructorDeclarationID>,
+    target_pointer_constructor_declaration_keys: Vec<(
+        EnvironmentModuleRole,
+        TargetPointerConstructorID,
+        GenericLIRTargetPointerConstructorDeclarationID,
+    )>,
+    target_operation_declaration_keys: Vec<(
+        EnvironmentModuleRole,
+        TargetOperationID,
+        GenericLIRTargetOperationDeclarationID,
+    )>,
 
     // Occurrence and structural interning tables. These make equal normalized
     // substitutions and evidence converge without consulting semantic state in
@@ -883,6 +550,9 @@ impl<'program> Lowerer<'program> {
             program,
             owner,
             empty,
+            target_carrier_declarations: Vec::new(),
+            target_pointer_constructor_declarations: Vec::new(),
+            target_operation_declarations: Vec::new(),
             modules: Vec::new(),
             bindings: Vec::new(),
             declarations: Vec::new(),
@@ -922,6 +592,10 @@ impl<'program> Lowerer<'program> {
             constructor_keys: Vec::new(),
             implementation_ids: HashMap::new(),
             implementation_keys: Vec::new(),
+            target_carrier_declaration_keys: Vec::new(),
+            target_pointer_constructor_ids: HashMap::new(),
+            target_pointer_constructor_declaration_keys: Vec::new(),
+            target_operation_declaration_keys: Vec::new(),
             semantic_environments: HashMap::from([(semantic_empty, empty)]),
             term_ids: HashMap::new(),
             environment_ids: HashMap::from([(empty_kind, empty)]),
@@ -945,7 +619,20 @@ impl<'program> Lowerer<'program> {
         GenericLIRProgram::from_parts(
             self.owner,
             GenericLIRProgramParts {
+                target_description: self.program.target_description(),
                 empty_environment: self.empty,
+                target_carrier_declarations: complete(
+                    self.target_carrier_declarations,
+                    "target carrier declaration",
+                ),
+                target_pointer_constructor_declarations: complete(
+                    self.target_pointer_constructor_declarations,
+                    "target pointer constructor",
+                ),
+                target_operation_declarations: complete(
+                    self.target_operation_declarations,
+                    "target operation declaration",
+                ),
                 modules: self.modules,
                 bindings: complete(self.bindings, "binding"),
                 declarations: complete(self.declarations, "declaration"),
@@ -965,6 +652,195 @@ impl<'program> Lowerer<'program> {
         )
     }
 
+    /// Reserves every target-metadata identity before lowering any metadata type.
+    ///
+    /// Checked modules and each HIR kind already carry the only truthful order.
+    /// Flattening that order independently for carriers, pointer constructors,
+    /// and operations preserves it without inventing cross-kind source order.
+    /// Reserving all pointer and operation slots up front also lets a recursive
+    /// structural type refer to authenticated metadata that has not yet been
+    /// populated, just as nominal declarations are reserved before fields.
+    fn reserve_target_metadata(&mut self) {
+        let modules = self
+            .program
+            .module_inventory()
+            .iter()
+            .filter_map(|module| {
+                let CheckedModuleProvenance::Environment(role) = module.provenance() else {
+                    return None;
+                };
+                let hir = module
+                    .hir()
+                    .expect("ordinary environment modules retain checked HIR");
+                Some((
+                    role,
+                    hir.target_carriers().to_vec(),
+                    hir.target_pointer_constructors().to_vec(),
+                    hir.target_operations()
+                        .iter()
+                        .map(|operation| operation.operation())
+                        .collect::<Vec<_>>(),
+                ))
+            })
+            .collect::<Vec<_>>();
+
+        for (role, carriers, _, _) in &modules {
+            for declaration in carriers {
+                let id = GenericLIRTargetCarrierDeclarationID::new(
+                    self.owner,
+                    self.target_carrier_declarations.len(),
+                );
+                self.target_carrier_declaration_keys
+                    .push((*role, *declaration, id));
+                self.target_carrier_declarations.push(None);
+            }
+        }
+        for (role, _, constructors, _) in &modules {
+            for constructor in constructors {
+                let id = GenericLIRTargetPointerConstructorDeclarationID::new(
+                    self.owner,
+                    self.target_pointer_constructor_declarations.len(),
+                );
+                assert!(
+                    self.target_pointer_constructor_ids
+                        .insert(*constructor, id)
+                        .is_none(),
+                    "checked HIR presents each target pointer constructor once",
+                );
+                self.target_pointer_constructor_declaration_keys
+                    .push((*role, *constructor, id));
+                self.target_pointer_constructor_declarations.push(None);
+            }
+        }
+        for (role, _, _, operations) in modules {
+            for operation in operations {
+                let id = GenericLIRTargetOperationDeclarationID::new(
+                    self.owner,
+                    self.target_operation_declarations.len(),
+                );
+                self.target_operation_declaration_keys
+                    .push((role, operation, id));
+                self.target_operation_declarations.push(None);
+            }
+        }
+    }
+
+    /// Copies checked target declarations into phase-owned, non-executable records.
+    fn populate_target_metadata(&mut self) {
+        for (index, (role, declaration, id)) in self
+            .target_carrier_declaration_keys
+            .clone()
+            .into_iter()
+            .enumerate()
+        {
+            let content = self.content(declaration.content()).clone();
+            let DeclContentKind::TargetCarrier(carrier) = content.kind() else {
+                unreachable!("target-carrier HIR membership names target-carrier content")
+            };
+            let binding = self
+                .program
+                .declarations()
+                .binding(content.binding())
+                .expect("target carrier content retains its declaration binding");
+            let declaration_span = self
+                .program
+                .declarations()
+                .declaration_span_for_binding(content.binding())
+                .expect("authenticated target carriers retain declaration spans");
+            let name_span = binding
+                .name()
+                .written_span()
+                .expect("authenticated target carriers retain written names");
+            let carrier_kind = lower_target_carrier(carrier.carrier());
+            let checked_type = carrier.checked_type();
+            self.target_carrier_declarations[index] = Some(GenericLIRTargetCarrierDeclaration {
+                id,
+                environment_module_role: role,
+                carrier: carrier_kind,
+                declaration_span,
+                name_span,
+                declared_type: GenericLIRType::new(self.lower_type_value(checked_type.type_id())),
+            });
+        }
+
+        for (index, (role, constructor_id, id)) in self
+            .target_pointer_constructor_declaration_keys
+            .clone()
+            .into_iter()
+            .enumerate()
+        {
+            let constructor = self
+                .program
+                .target_facilities()
+                .pointer_constructor()
+                .filter(|constructor| constructor.id() == constructor_id)
+                .expect("target-pointer HIR membership resolves authenticated evidence")
+                .clone();
+            let constructor_content = self.content(constructor.declaration().content());
+            let declaration_span = self
+                .program
+                .declarations()
+                .declaration_span_for_binding(constructor_content.binding())
+                .expect("authenticated target pointers retain declaration spans");
+            let parameter_type = constructor.parameter_type();
+            self.target_pointer_constructor_declarations[index] =
+                Some(GenericLIRTargetPointerConstructorDeclaration {
+                    id,
+                    environment_module_role: role,
+                    kind: GenericLIRTargetPointerConstructorKind::CPtr,
+                    declaration_span,
+                    name_span: constructor.name_span(),
+                    parameter_name: constructor.parameter_name().to_owned(),
+                    parameter_span: constructor.parameter_span(),
+                    annotation_span: constructor.annotation_span(),
+                    parameter_type: GenericLIRType::new(
+                        self.lower_type_value(parameter_type.type_id()),
+                    ),
+                });
+        }
+
+        for (index, (role, operation_id, id)) in self
+            .target_operation_declaration_keys
+            .clone()
+            .into_iter()
+            .enumerate()
+        {
+            let operation = self
+                .program
+                .target_facilities()
+                .operation(operation_id.operation())
+                .filter(|operation| operation.id() == operation_id)
+                .expect("target-operation HIR membership resolves authenticated evidence")
+                .clone();
+            let parameters = operation
+                .signature()
+                .parameters()
+                .iter()
+                .map(|parameter| GenericLIRTargetOperationParameter {
+                    external_label: parameter.external_label().map(str::to_owned),
+                    type_: GenericLIRType::new(
+                        self.lower_type_value(parameter.checked_type().type_id()),
+                    ),
+                })
+                .collect();
+            let result_type = GenericLIRType::new(
+                self.lower_type_value(operation.signature().return_type().type_id()),
+            );
+            self.target_operation_declarations[index] =
+                Some(GenericLIRTargetOperationDeclaration {
+                    id,
+                    environment_module_role: role,
+                    kind: lower_target_operation(operation_id.operation()),
+                    declaration_span: operation.declaration_span(),
+                    name_span: operation.name_span(),
+                    signature_span: operation.signature_span(),
+                    parameters,
+                    effects: lower_callable_effects(operation.signature().effects()),
+                    result_type,
+                });
+        }
+    }
+
     /// Preindexes nominal and declaration identities with exact module membership.
     ///
     /// Hidden and dependency declarations enter the same arenas only when
@@ -973,6 +849,9 @@ impl<'program> Lowerer<'program> {
     /// steal ownership from their referencing module.
     ///
     fn preindex(&mut self) {
+        self.reserve_target_metadata();
+        self.populate_target_metadata();
+
         // Nominal identities precede every declaration and type traversal.
         // Forward field containment then resolves an already reserved target
         // without recursively demanding the target's definition.
@@ -2089,10 +1968,23 @@ impl<'program> Lowerer<'program> {
                     },
                 )
             }
-            TypeData::TargetPointer(pointer) => unreachable!(
-                "generic-LIR readiness rejects every executable use of {} before type lowering",
-                pointer.constructor().qualified_name(),
-            ),
+            TypeData::TargetPointer(pointer) => {
+                let constructor = *self
+                    .target_pointer_constructor_ids
+                    .get(&pointer.constructor())
+                    .expect("target pointer types retain authenticated generic-LIR metadata");
+                let pointee = GenericLIRType::new(self.lower_type_value(pointer.pointee()));
+                let descriptor = GenericLIRCompileTimeTermType::Known(GenericLIRType::new(
+                    self.builtin_term(GenericLIRBuiltinType::Type),
+                ));
+                self.intern_term(
+                    descriptor,
+                    GenericLIRCompileTimeTermKind::TargetPointerType {
+                        constructor,
+                        pointee,
+                    },
+                )
+            }
             TypeData::RigidParameterType(reference) => {
                 let reference = self.lower_binder_reference(reference);
                 let descriptor = GenericLIRCompileTimeTermType::Known(GenericLIRType::new(
@@ -2209,9 +2101,14 @@ impl<'program> Lowerer<'program> {
             value.as_type_value().is_none(),
             "concrete type values use the type lowering path"
         );
-        if let Some((_, bit_width, value)) = value.as_signed_integer() {
+        if let Some((logical_type, bit_width, value)) = value.as_signed_integer() {
+            let logical_type = GenericLIRType::new(self.lower_type_value(logical_type));
+            assert_eq!(
+                logical_type, expected_type,
+                "a normalized signed integer retains its exact logical checked type",
+            );
             return GenericLIRConcreteValue::SignedInteger {
-                type_: expected_type,
+                type_: logical_type,
                 bit_width,
                 value,
             };
@@ -2778,6 +2675,13 @@ fn lower_target_carrier(carrier: TargetCarrier) -> GenericLIRTargetCarrier {
         TargetCarrier::CSize => GenericLIRTargetCarrier::CSize,
         TargetCarrier::CRawPointer => GenericLIRTargetCarrier::CRawPointer,
         TargetCarrier::POSIXSSize => GenericLIRTargetCarrier::POSIXSSize,
+    }
+}
+
+/// Rehomes target-operation identity without retaining semantic declaration IDs.
+fn lower_target_operation(operation: TargetOperation) -> GenericLIRTargetOperationKind {
+    match operation {
+        TargetOperation::CEqual => GenericLIRTargetOperationKind::CEqual,
     }
 }
 

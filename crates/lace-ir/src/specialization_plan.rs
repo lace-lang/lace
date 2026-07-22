@@ -438,6 +438,11 @@ impl CanonicalFunctionTypeParameter {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum CanonicalSpecializationTermKind {
     Concrete(CanonicalSpecializationValue),
+    /// A closed recursive target-pointer type retaining authenticated source identity.
+    TargetPointerType {
+        constructor: crate::GenericLIRTargetPointerConstructorDeclarationID,
+        pointee: CanonicalSpecializationTermID,
+    },
     IntrinsicApplication {
         intrinsic: GenericLIRCompileTimeIntrinsic,
         arguments: Vec<CanonicalSpecializationTermID>,
@@ -1539,6 +1544,13 @@ impl<'program> Planner<'program> {
                         }
                     }
                 }
+                GenericLIRCompileTimeTermKind::TargetPointerType {
+                    constructor,
+                    pointee,
+                } => CanonicalSpecializationTermKind::TargetPointerType {
+                    constructor: *constructor,
+                    pointee: self.close_term(pointee.term(), context, span)?,
+                },
                 GenericLIRCompileTimeTermKind::FunctionType {
                     parameters,
                     effects,

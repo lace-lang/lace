@@ -223,7 +223,7 @@ fn a_nested_foreign_argument_retains_its_own_call_capability_diagnostic() {
 }
 
 #[test]
-fn target_carrier_storage_does_not_hide_its_foreign_initializer_call() {
+fn representable_target_carrier_storage_leaves_only_the_foreign_call_diagnostic() {
     if !host_supports_c_foreign_calls() {
         return;
     }
@@ -237,18 +237,16 @@ fn target_carrier_storage_does_not_hide_its_foreign_initializer_call() {
         true,
     );
     let error = lower_checked_program(&checked)
-        .expect_err("storage and its foreign initializer are distinct missing capabilities");
+        .expect_err("foreign-call lowering remains a distinct later implementation capability");
 
-    assert_eq!(error.diagnostics().len(), 2);
+    let [diagnostic] = error.diagnostics() else {
+        panic!("representable carrier storage should leave one foreign-call diagnostic");
+    };
     assert_eq!(
-        error.diagnostics()[0].message(),
-        "generic LIR cannot represent target-carrier runtime values yet",
-    );
-    assert_eq!(
-        error.diagnostics()[1].message(),
+        diagnostic.message(),
         "generic LIR cannot lower foreign function calls yet",
     );
-    assert!(error.diagnostics()[1]
+    assert!(diagnostic
         .primary()
         .message()
         .contains("`produce` (symbol `produce_symbol`)"));

@@ -15,13 +15,13 @@
 //! Function templates carry typed control-flow graphs whose stable block IDs,
 //! block parameters, and branch arguments make SSA merging explicit without
 //! giving presentation order or display names semantic meaning.
-//! Before publishing that graph, lowering checks direct function signatures and
-//! every semantic struct for runtime meaning the current LIR vocabulary can
-//! preserve. Ready structs retain nominal identities and complete logical
-//! fields. Valid but unsupported direct types return
-//! [`GenericLIRLoweringError`] diagnostics; types that become unsupported only
-//! through specialization stop before monomorphic-LIR publication. Neither case
-//! escapes as a partial or silently incomplete program at its owning boundary.
+//! Before publishing that graph, lowering preserves selected-target evidence,
+//! authenticated target declarations, and target-owned logical types and
+//! values without choosing physical ABI layouts. Direct foreign and target
+//! operation calls still return [`GenericLIRLoweringError`] diagnostics because
+//! their execution semantics belong to later increments. Logical types that
+//! lack a monomorphic runtime representation stop at that later publication
+//! seal. Neither boundary escapes a partial or silently incomplete program.
 //!
 //! Lowering is intentionally distinct from monomorphization. A generic body is
 //! translated once under rigid binders; calls retain a template identity plus

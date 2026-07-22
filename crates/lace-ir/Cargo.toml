@@ -16,6 +16,7 @@ lace-literate = { path = "../lace-literate", optional = true }
 lace-sema = { path = "../lace-sema" }
 lace-source = { path = "../lace-source" }
 lace-syntax = { path = "../lace-syntax", optional = true }
+lace-target = { path = "../lace-target" }
 
 [dev-dependencies]
 lace-frontend-test-support = { path = "../lace-frontend-test-support" }

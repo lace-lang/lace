@@ -4,8 +4,11 @@
 //! generic lowering constructs new owner-qualified identities and terms. This
 //! validator independently seals that translated graph: declarations and type
 //! terms must point back to their exact nominal definition, fields must match
-//! their owner-local positions, and every logical layout path must end in a
-//! supported primitive without a by-value containment cycle.
+//! their owner-local positions, and every logical layout path must end in an
+//! admitted logical leaf without a by-value containment cycle. `Unit`, `Bool`,
+//! and `Int32` are executable leaves today; authenticated target carriers and
+//! pointers are preserved logical leaves whose physical lowering belongs to a
+//! later phase.
 //!
 //! Readiness is proved from the retained definitions rather than copied as a
 //! boolean. That keeps this boundary capable of detecting a lowering bug that
@@ -274,6 +277,8 @@ enum RuntimeCarrier {
     Unit,
     Bool,
     Int32,
+    /// A target-owned logical leaf with no nominal by-value containment edge.
+    TargetOwned,
     Struct(GenericLIRStructID),
 }
 
@@ -312,8 +317,12 @@ fn runtime_carrier(program: &GenericLIRProgram, type_: GenericLIRType) -> Runtim
         GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::NominalStructType(
             structure,
         )) => RuntimeCarrier::Struct(*structure),
+        GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::TargetCarrierType(_))
+        | GenericLIRCompileTimeTermKind::TargetPointerType { .. } => RuntimeCarrier::TargetOwned,
         _ => {
-            panic!("stored-field types are alias-normalized Unit, Bool, Int32, or nominal structs")
+            panic!(
+                "stored-field types are alias-normalized Unit, Bool, Int32, authenticated target carriers or pointers, or nominal structs"
+            )
         }
     }
 }
@@ -442,7 +451,7 @@ mod tests {
 
     #[test]
     #[should_panic(
-        expected = "stored-field types are alias-normalized Unit, Bool, Int32, or nominal structs"
+        expected = "stored-field types are alias-normalized Unit, Bool, Int32, authenticated target carriers or pointers, or nominal structs"
     )]
     fn publication_rejects_an_unsupported_field_that_bypasses_semantic_preflight() {
         let mut program = lower(

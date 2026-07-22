@@ -1365,6 +1365,22 @@ impl LinkageEncoder<'_> {
                 ),
                 CanonicalSpecializationValue::ConformanceWitness(witness) => self.witness(*witness),
             },
+            CanonicalSpecializationTermKind::TargetPointerType {
+                constructor,
+                pointee,
+            } => {
+                let constructor = self
+                    .source
+                    .target_pointer_constructor_declaration(*constructor)
+                    .expect("mangled target pointers retain authenticated source metadata");
+                fields(
+                    "target_pointer",
+                    [
+                        target_pointer_constructor_code(constructor.kind()).to_owned(),
+                        self.term(*pointee),
+                    ],
+                )
+            }
             CanonicalSpecializationTermKind::IntrinsicApplication {
                 intrinsic: GenericLIRCompileTimeIntrinsic::AddInteger,
                 arguments,
@@ -1745,6 +1761,14 @@ fn target_carrier_code(carrier: crate::GenericLIRTargetCarrier) -> &'static str 
         crate::GenericLIRTargetCarrier::CSize => "c-size",
         crate::GenericLIRTargetCarrier::CRawPointer => "c-raw-pointer",
         crate::GenericLIRTargetCarrier::POSIXSSize => "posix-ssize",
+    }
+}
+
+fn target_pointer_constructor_code(
+    constructor: crate::GenericLIRTargetPointerConstructorKind,
+) -> &'static str {
+    match constructor {
+        crate::GenericLIRTargetPointerConstructorKind::CPtr => "c_ptr",
     }
 }
 

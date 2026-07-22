@@ -342,8 +342,8 @@ impl<'program> FunctionValidator<'program> {
                 "a Boolean constant has the canonical Bool type"
             ),
             GenericLIRInstructionKind::IntegerConstant(_) => assert!(
-                result_type.is_builtin_integer(),
-                "an integer constant has a built-in integer type"
+                result_type.is_integer_carrier(),
+                "an integer constant has a language or target integer-carrier type"
             ),
             GenericLIRInstructionKind::ConstructStruct {
                 structure,
@@ -894,11 +894,16 @@ impl RuntimeType {
         Self(TermShape::Concrete(ConcreteShape::BuiltinType(type_)))
     }
 
-    fn is_builtin_integer(&self) -> bool {
+    /// Reports whether this logical type admits a checked integer constant.
+    fn is_integer_carrier(&self) -> bool {
         matches!(
             self,
             Self(TermShape::Concrete(ConcreteShape::BuiltinType(
                 GenericLIRBuiltinType::Int | GenericLIRBuiltinType::Int32
+            ))) | Self(TermShape::Concrete(ConcreteShape::TargetCarrierType(
+                crate::GenericLIRTargetCarrier::CInt
+                    | crate::GenericLIRTargetCarrier::CSize
+                    | crate::GenericLIRTargetCarrier::POSIXSSize
             )))
         )
     }
@@ -908,6 +913,10 @@ impl RuntimeType {
 enum TermShape {
     Concrete(ConcreteShape),
     Binder(GenericLIRBinderID),
+    TargetPointerType {
+        constructor: crate::GenericLIRTargetPointerConstructorDeclarationID,
+        pointee: Box<TermShape>,
+    },
     IntrinsicApplication {
         intrinsic: GenericLIRCompileTimeIntrinsic,
         arguments: Vec<TermShape>,
@@ -1054,6 +1063,13 @@ impl<'program, 'substitutions> TermInstantiator<'program, 'substitutions> {
                 self.resolving_binders.remove(&binder);
                 result
             }
+            GenericLIRCompileTimeTermKind::TargetPointerType {
+                constructor,
+                pointee,
+            } => TermShape::TargetPointerType {
+                constructor: *constructor,
+                pointee: Box::new(self.instantiate(pointee.term())),
+            },
             GenericLIRCompileTimeTermKind::IntrinsicApplication {
                 intrinsic,
                 arguments,

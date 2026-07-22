@@ -41,9 +41,9 @@ use crate::type_specialization::{
     TypeSpecializedTerminatorKind, TypeSpecializedType, TypeSpecializedValueID,
 };
 use crate::{
-    plan_monomorphic_specializations, CanonicalSpecializationTermKind,
-    CanonicalSpecializationValue, GenericLIRBuiltinType, GenericLIRProgram,
-    GenericLIRStoredFieldMutability, LIRCallAuthorization, LIRCallableEffects,
+    plan_monomorphic_specializations, CanonicalSpecializationTermID,
+    CanonicalSpecializationTermKind, CanonicalSpecializationValue, GenericLIRBuiltinType,
+    GenericLIRProgram, GenericLIRStoredFieldMutability, LIRCallAuthorization, LIRCallableEffects,
     MonomorphizationError, PlannedCallable, PlannedFunctionOrigin,
 };
 
@@ -1420,9 +1420,10 @@ fn seal_planned_callable(
 /// Seals one closed logical type into the monomorphic runtime vocabulary.
 ///
 /// A generic template may validly use a symbolic runtime type. If planning
-/// closes that symbol to a target carrier, this is the first phase that can
-/// prove the runtime mismatch; it returns a focused capability diagnostic
-/// before a [`MonomorphicLIRProgram`] can be published.
+/// closes that symbol to a target-owned carrier or recursive pointer, this is
+/// the first phase that can prove the physical runtime representation is not
+/// yet available; it returns a focused capability diagnostic before a
+/// [`MonomorphicLIRProgram`] can be published.
 fn seal_type(
     draft: &TypeSpecializationDraft<'_>,
     struct_identities: &MonomorphicStructIdentityMap,
@@ -1453,6 +1454,26 @@ fn seal_type(
             ),
             span,
         )),
+        CanonicalSpecializationTermKind::TargetPointerType {
+            constructor,
+            pointee,
+        } => {
+            let constructor = draft
+                .source
+                .target_pointer_constructor_declaration(*constructor)
+                .expect("closed target pointers retain authenticated source metadata");
+            let pointee = format_closed_target_type(draft, *pointee).expect(
+                "an authenticated closed C.Ptr pointee is recursively a target-owned type",
+            );
+            Err(readiness_error(
+                "monomorphic LIR cannot represent target-pointer runtime values yet",
+                format!(
+                    "specialized runtime type `{}<{pointee}>` requires target-pointer lowering",
+                    constructor.kind().qualified_name(),
+                ),
+                span,
+            ))
+        }
         CanonicalSpecializationTermKind::Concrete(
             CanonicalSpecializationValue::NominalStructType(source),
         ) => {
@@ -1476,6 +1497,33 @@ fn seal_type(
             "this runtime type is outside the sealed logical runtime subset",
             span,
         )),
+    }
+}
+
+/// Renders the closed recursive target-type subset for readiness diagnostics.
+fn format_closed_target_type(
+    draft: &TypeSpecializationDraft<'_>,
+    type_: CanonicalSpecializationTermID,
+) -> Option<String> {
+    let term = draft.plan.term(type_)?;
+    match term.kind() {
+        CanonicalSpecializationTermKind::Concrete(
+            CanonicalSpecializationValue::TargetCarrierType(carrier),
+        ) => Some(carrier.qualified_name().to_owned()),
+        CanonicalSpecializationTermKind::TargetPointerType {
+            constructor,
+            pointee,
+        } => {
+            let constructor = draft
+                .source
+                .target_pointer_constructor_declaration(*constructor)?;
+            Some(format!(
+                "{}<{}>",
+                constructor.kind().qualified_name(),
+                format_closed_target_type(draft, *pointee)?,
+            ))
+        }
+        _ => None,
     }
 }
 
