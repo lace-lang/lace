@@ -28,7 +28,6 @@ use lace_sema::{
 };
 use lace_source::{BytePosition, SourceID, SourceManager};
 use lace_syntax::ModuleSyntax;
-use lace_target::Target;
 
 const FACTORIAL_SOURCE: &str =
     include_str!("../../../tests/fixtures/compiler/executable/recursive-factorial.lace");
@@ -354,12 +353,8 @@ fn specialized_linkage<'dump>(dump: &'dump str, name: &str) -> &'dump str {
 }
 
 fn generate_llvm_ir(program: &MonomorphicLIRProgram) -> String {
-    let artifact = generate_target_artifact_with_llvm(
-        program,
-        Target::Host,
-        TargetArtifactFormat::TextualLLVMIR,
-    )
-    .expect("recursive factorial should generate textual LLVM IR");
+    let artifact = generate_target_artifact_with_llvm(program, TargetArtifactFormat::TextualLLVMIR)
+        .expect("recursive factorial should generate textual LLVM IR");
     let TargetArtifact::TextualLLVMIR(llvm) = artifact else {
         unreachable!("LLVM IR target artifact request returned object code")
     };
@@ -367,9 +362,8 @@ fn generate_llvm_ir(program: &MonomorphicLIRProgram) -> String {
 }
 
 fn generate_object(program: &MonomorphicLIRProgram) -> Vec<u8> {
-    let artifact =
-        generate_target_artifact_with_llvm(program, Target::Host, TargetArtifactFormat::ObjectCode)
-            .expect("recursive factorial should generate a host object");
+    let artifact = generate_target_artifact_with_llvm(program, TargetArtifactFormat::ObjectCode)
+        .expect("recursive factorial should generate a host object");
     let TargetArtifact::ObjectCode(object) = artifact else {
         unreachable!("object target artifact request returned LLVM IR")
     };

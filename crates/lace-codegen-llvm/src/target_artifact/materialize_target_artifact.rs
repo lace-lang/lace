@@ -1,23 +1,17 @@
 // # Materializing Target Artifacts (`materialize_target_artifact.rs`)
 
-// This module receives an LLVM module that has already been lowered from LIR,
-// configures it for the selected target, and materializes the requested textual
-// or binary artifact representation:
+// This module receives an LLVM module already configured and lowered through
+// the request's single backend target adapter. It verifies that module and
+// materializes the requested textual or binary representation with the exact
+// target machine that supplied its data layout:
 
 /// Materialize a target artifact from an LLVM module.
 ///
 pub(crate) fn materialize_target_artifact(
     llvm_module: &Module<'_>,
-    target: Target,
+    llvm_target_machine: &TargetMachine,
     format: TargetArtifactFormat,
 ) -> Result<TargetArtifact, LLVMCodeGenerationError> {
-    // Resolve the selected Lace target exactly once for this artifact request.
-    // Both textual IR and object code must describe the same LLVM target
-    // machine, even though only object emission asks that machine to produce
-    // native bytes.
-    let llvm_target_machine = create_llvm_target_machine(target)?;
-    configure_module_for_target_machine(llvm_module, &llvm_target_machine);
-
     // As a sanity check, we verify the LLVM module before proceeding
     // with materialization.
     //
@@ -33,18 +27,16 @@ pub(crate) fn materialize_target_artifact(
             Ok(TargetArtifact::TextualLLVMIR(llvm_ir))
         }
         TargetArtifactFormat::ObjectCode => {
-            materialize_object_code_for_target_machine(llvm_module, &llvm_target_machine)
+            materialize_object_code_for_target_machine(llvm_module, llvm_target_machine)
                 .map(TargetArtifact::ObjectCode)
         }
     }
 }
 
 fn verify_llvm_module(module: &Module<'_>) {
-    // TODO: Hi agent. Why in the world is the verification failure
-    // being handled via a panic! here, rather than by just having
-    // `materialize_target_artifact` calling `module.verify()` directly
-    // and returning an error `Result` if verification fails?
-
+    // Sealed LIR plus complete private lowering must always form valid LLVM IR.
+    // Verification failure therefore reports an internal compiler invariant,
+    // not an unsupported source program or unavailable target environment.
     if let Err(message) = module.verify() {
         panic!(
             "internal compiler error: generated LLVM IR failed verification: {}",
@@ -53,17 +45,16 @@ fn verify_llvm_module(module: &Module<'_>) {
     }
 }
 
-// Every materialization operation depends on an LLVM module, LLVM target
-// services for resolving and installing the selected target, and the crate's
-// code-generation error type for failures that are not compiler invariants.
+// Every materialization operation depends on an already-configured LLVM module,
+// its request-owned target machine for object emission, and the crate's error
+// type for failures that are not compiler invariants.
 
 use inkwell::module::Module;
 use inkwell::targets::{FileType, TargetMachine};
 
 use crate::LLVMCodeGenerationError;
 
-use super::target::create_llvm_target_machine;
-use super::{Target, TargetArtifact, TargetArtifactFormat};
+use super::{TargetArtifact, TargetArtifactFormat};
 
 // ## Textual LLVM IR
 //
@@ -110,31 +101,24 @@ fn materialize_object_code_for_target_machine(
     Ok(object.as_slice().to_vec())
 }
 
-fn configure_module_for_target_machine(module: &Module<'_>, target_machine: &TargetMachine) {
-    // In order for an LLVM module to be suitable for generating code for a particular
-    // target machine, it needs to be configured with a target triple and data layout.
-    //
-    // Note that this code is a candidate for refactoring, since it would be preferable to
-    // bind an LLVM module to a chosen target at creation time, rather than as part of
-    // the materialization process.
-
-    module.set_triple(&target_machine.get_triple());
-    module.set_data_layout(&target_machine.get_target_data().get_data_layout());
-}
-
 #[cfg(test)]
 mod tests {
     use inkwell::context::Context;
+    use lace_target::{resolve_target, Target};
 
     use super::*;
+    use crate::backend_target::LLVMBackendTarget;
 
     #[test]
     fn host_identity_configures_textual_and_object_artifacts_through_the_same_adapter_contract() {
         let context = Context::create();
+        let target = LLVMBackendTarget::new(&context, resolve_target(Target::Host))
+            .expect("the LLVM build used by backend tests should support its host");
         let textual_module = context.create_module("textual-target-contract");
+        target.configure_module(&textual_module);
         let textual = materialize_target_artifact(
             &textual_module,
-            Target::Host,
+            target.target_machine(),
             TargetArtifactFormat::TextualLLVMIR,
         )
         .expect("the LLVM build used by backend tests should support its host");
@@ -159,9 +143,10 @@ mod tests {
         );
 
         let object_module = context.create_module("object-target-contract");
+        target.configure_module(&object_module);
         let object = materialize_target_artifact(
             &object_module,
-            Target::Host,
+            target.target_machine(),
             TargetArtifactFormat::ObjectCode,
         )
         .expect("the same host adapter should support object materialization");

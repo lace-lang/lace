@@ -23,6 +23,8 @@ use lace_ir::{
     MonomorphicLIRFieldID, MonomorphicLIRProgram, MonomorphicLIRStructID, MonomorphicLIRType,
 };
 
+use crate::backend_target::LLVMBackendTarget;
+
 /// The complete physical layout inventory for one sealed LIR program.
 pub(super) struct LLVMNominalStructLayouts<'ctx> {
     unit_storage_type: StructType<'ctx>,
@@ -57,7 +59,11 @@ impl LLVMStoredFieldLayout {
 
 impl<'ctx> LLVMNominalStructLayouts<'ctx> {
     /// Predeclares every identity, then defines every ordered physical body.
-    pub(super) fn lower(context: &'ctx Context, program: &MonomorphicLIRProgram) -> Self {
+    pub(super) fn lower(
+        context: &'ctx Context,
+        program: &MonomorphicLIRProgram,
+        backend_target: &LLVMBackendTarget<'ctx>,
+    ) -> Self {
         let unit_storage_type = context.struct_type(&[], false);
         let mut structs = HashMap::with_capacity(program.struct_definitions().len());
 
@@ -85,7 +91,7 @@ impl<'ctx> LLVMNominalStructLayouts<'ctx> {
             unit_storage_type,
             structs,
         };
-        layouts.define_bodies(context, program);
+        layouts.define_bodies(context, program, backend_target);
         layouts
     }
 
@@ -110,7 +116,12 @@ impl<'ctx> LLVMNominalStructLayouts<'ctx> {
     }
 
     /// Completes predeclared types after every referenced identity is available.
-    fn define_bodies(&mut self, context: &'ctx Context, program: &MonomorphicLIRProgram) {
+    fn define_bodies(
+        &mut self,
+        context: &'ctx Context,
+        program: &MonomorphicLIRProgram,
+        backend_target: &LLVMBackendTarget<'ctx>,
+    ) {
         for definition in program.struct_definitions() {
             let fields = definition
                 .fields()
@@ -124,7 +135,7 @@ impl<'ctx> LLVMNominalStructLayouts<'ctx> {
                 .collect::<Vec<_>>();
             let physical_types = fields
                 .iter()
-                .map(|field| self.stored_value_type(context, field.logical_type))
+                .map(|field| self.stored_value_type(context, backend_target, field.logical_type))
                 .collect::<Vec<_>>();
 
             let layout = self
@@ -161,16 +172,14 @@ impl<'ctx> LLVMNominalStructLayouts<'ctx> {
     fn stored_value_type(
         &self,
         context: &'ctx Context,
+        backend_target: &LLVMBackendTarget<'ctx>,
         type_: MonomorphicLIRType,
     ) -> BasicTypeEnum<'ctx> {
         match type_ {
             MonomorphicLIRType::Unit => self.unit_storage_type.into(),
             MonomorphicLIRType::Bool => context.bool_type().into(),
             MonomorphicLIRType::Int32 => context.i32_type().into(),
-            MonomorphicLIRType::TargetInteger(type_) => unreachable!(
-                "LLVM backend readiness rejects `{}` before nominal layout",
-                type_.qualified_name(),
-            ),
+            MonomorphicLIRType::TargetInteger(type_) => backend_target.integer_type(type_).into(),
             MonomorphicLIRType::Struct(structure) => self.struct_type(structure).into(),
         }
     }

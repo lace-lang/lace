@@ -18,7 +18,6 @@ use lace_codegen_llvm::{
 use lace_ir::{MonomorphicLIRFunction, MonomorphicLIRProgram, MonomorphicLIRType};
 use lace_literate::TokenRange;
 use lace_source::{BytePosition, SourceManager};
-use lace_target::Target;
 
 #[test]
 fn generic_choose_emits_a_deterministic_verified_llvm_branch() {
@@ -221,11 +220,8 @@ fn llvm_function_definition(llvm_ir: &str, function: &MonomorphicLIRFunction) ->
 }
 
 fn generate_llvm_ir(program: &MonomorphicLIRProgram) -> Result<String, LLVMCodeGenerationError> {
-    let artifact = generate_target_artifact_with_llvm(
-        program,
-        Target::Host,
-        TargetArtifactFormat::TextualLLVMIR,
-    )?;
+    let artifact =
+        generate_target_artifact_with_llvm(program, TargetArtifactFormat::TextualLLVMIR)?;
     let TargetArtifact::TextualLLVMIR(llvm_ir) = artifact else {
         unreachable!("LLVM IR target artifact request returned object code")
     };
@@ -233,11 +229,7 @@ fn generate_llvm_ir(program: &MonomorphicLIRProgram) -> Result<String, LLVMCodeG
 }
 
 fn generate_object(program: &MonomorphicLIRProgram) -> Result<Vec<u8>, LLVMCodeGenerationError> {
-    let artifact = generate_target_artifact_with_llvm(
-        program,
-        Target::Host,
-        TargetArtifactFormat::ObjectCode,
-    )?;
+    let artifact = generate_target_artifact_with_llvm(program, TargetArtifactFormat::ObjectCode)?;
     let TargetArtifact::ObjectCode(object) = artifact else {
         unreachable!("object target artifact request returned LLVM IR")
     };

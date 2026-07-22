@@ -1,11 +1,9 @@
 //! LLVM readiness contracts for sealed bodyless callables.
 //!
-//! Monomorphic LIR deliberately learns how to identify reachable foreign
-//! functions and authenticated target operations before LLVM learns how to
-//! implement either call kind. The public backend boundary must reject those
-//! otherwise-valid programs before an LLVM context or module exists. These
-//! contracts isolate that handoff with Unit-only functions, so target-integer
-//! readiness cannot accidentally hide a missing external-call check.
+//! Monomorphic LIR identifies reachable foreign functions and authenticated
+//! target operations before LLVM lowering. The backend now accepts target
+//! operations, including evidence-only reachability that emits no instruction,
+//! while retaining the explicit later implementation boundary for foreign calls.
 //!
 //! Pointer-shaped foreign calls are different: they still lack a monomorphic
 //! runtime transport. They must therefore stop at the earlier implementation seal
@@ -15,10 +13,14 @@
 mod kernel_environment;
 
 use lace_codegen_llvm::{
-    generate_target_artifact_with_llvm, LLVMCodeGenerationErrorKind, TargetArtifactFormat,
+    generate_target_artifact_with_llvm, LLVMCodeGenerationErrorKind, TargetArtifact,
+    TargetArtifactFormat,
 };
 use lace_frontend_test_support::parse_plain_module;
-use lace_ir::{lower_checked_program, monomorphize_lir, GenericLIRProgram};
+use lace_ir::{
+    lower_checked_program, monomorphize_lir, GenericLIRProgram, MonomorphicLIRExternalCallable,
+    MonomorphicLIRTargetOperationKind,
+};
 use lace_sema::{
     check_semantic_program, EnvironmentModuleRole, EnvironmentModuleSyntaxInput, KernelSyntaxInput,
     KnownEnvironmentModule, LogicalModuleSyntaxInput, ModuleSyntaxInput, ParsedScrapSyntaxInput,
@@ -33,10 +35,10 @@ const C_SOURCE: &str = "target(c_int) type Int;\n\
                         target(c_pointer) type Ptr<T>;\n\
                         target(c_equal) func equal(left lhs: Int, right rhs: Int) -> Bool;\n";
 
-// A foreign declaration whose complete logical signature is Unit has no
-// target-owned scalar to trigger the existing later implementation type check. Reaching
-// this call therefore proves that readiness recognizes the callable identity
-// itself and assigns the missing physical call lowering to later implementation.
+// A foreign declaration whose complete logical signature is Unit needs no
+// target-owned scalar representation. Reaching this call therefore proves that
+// readiness recognizes the callable identity itself and assigns the missing
+// physical call lowering to later implementation.
 //
 #[test]
 fn a_unit_only_foreign_call_stops_before_private_llvm_lowering() {
@@ -51,12 +53,9 @@ fn a_unit_only_foreign_call_stops_before_private_llvm_lowering() {
     let monomorphic = monomorphize_lir(&generic)
         .expect("later implementation should seal a reachable Unit-only foreign callable");
 
-    let error = generate_target_artifact_with_llvm(
-        &monomorphic,
-        Target::Host,
-        TargetArtifactFormat::TextualLLVMIR,
-    )
-    .expect_err("later implementation must implement foreign LLVM declarations and calls");
+    let error =
+        generate_target_artifact_with_llvm(&monomorphic, TargetArtifactFormat::TextualLLVMIR)
+            .expect_err("later implementation must implement foreign LLVM declarations and calls");
 
     assert_eq!(error.kind(), LLVMCodeGenerationErrorKind::UnsupportedLIR);
     assert_eq!(
@@ -65,14 +64,47 @@ fn a_unit_only_foreign_call_stops_before_private_llvm_lowering() {
     );
 }
 
-// The call below invokes only an ordinary generic Lace function. Its closed
-// conformance evidence selects C.equal, so no executable instruction directly
-// names the target operation. Readiness must nevertheless inspect the sealed
-// evidence-reachable inventory and assign that authenticated operation to the
-// later implementation target adapter instead of letting it enter private LLVM lowering.
+// A supported operation may appear before an unsupported foreign call in the
+// unified first-reachability ledger. Readiness must continue scanning instead
+// of treating the first supported entry as proof that all external calls lower.
 //
 #[test]
-fn an_evidence_only_target_operation_stops_before_private_llvm_lowering() {
+fn an_earlier_target_operation_does_not_hide_a_later_foreign_call() {
+    if !host_supports_c_foreign_calls() {
+        return;
+    }
+    let generic = lower_with_c(
+        "",
+        "import C\n\
+         foreign(\"C\", symbol: \"unit_after_equal\") unsafe func notify(payload: Unit);\n\
+         func compare() -> Bool { return C.equal(left: 1, right: 1) }\n\
+         func invoke() -> Unit { return unsafe notify(()) }\n",
+    );
+    let monomorphic = monomorphize_lir(&generic)
+        .expect("both scalar target and Unit-only foreign calls should seal");
+    let [MonomorphicLIRExternalCallable::TargetOperation(_), MonomorphicLIRExternalCallable::ForeignFunction(_)] =
+        monomorphic.reachable_external_callables()
+    else {
+        panic!("target operation should precede the foreign call in one ordered ledger")
+    };
+
+    let error =
+        generate_target_artifact_with_llvm(&monomorphic, TargetArtifactFormat::TextualLLVMIR)
+            .expect_err("the later implementation call must still stop LLVM lowering");
+    assert_eq!(error.kind(), LLVMCodeGenerationErrorKind::UnsupportedLIR);
+    assert_eq!(
+        error.to_string(),
+        "LLVM code generation cannot lower reachable foreign callable `notify` (symbol `unit_after_equal`) yet; external C ABI calls are described outside the source",
+    );
+}
+
+// The call below invokes only an ordinary generic Lace function. Its closed
+// conformance evidence selects C.equal, so no executable instruction directly
+// names the target operation. The sealed inventory still retains the operation,
+// while code generation emits no comparison, declaration, or native dependency.
+//
+#[test]
+fn an_evidence_only_target_operation_emits_no_llvm_entity() {
     if !host_supports_c_foreign_calls() {
         return;
     }
@@ -88,19 +120,29 @@ fn an_evidence_only_target_operation_stops_before_private_llvm_lowering() {
     );
     let monomorphic = monomorphize_lir(&generic)
         .expect("later implementation should seal an evidence-only target operation");
+    let [operation] = monomorphic.target_operations() else {
+        panic!("the closed evidence should retain exactly one target operation")
+    };
+    assert_eq!(operation.kind(), MonomorphicLIRTargetOperationKind::CEqual);
+    assert!(monomorphic.foreign_functions().is_empty());
+    assert!(monomorphic.reachable_foreign_symbol_contracts().is_empty());
 
-    let error = generate_target_artifact_with_llvm(
-        &monomorphic,
-        Target::Host,
-        TargetArtifactFormat::TextualLLVMIR,
-    )
-    .expect_err("later implementation must implement authenticated target operations in LLVM");
+    let artifact =
+        generate_target_artifact_with_llvm(&monomorphic, TargetArtifactFormat::TextualLLVMIR)
+            .expect("evidence-only target reachability should generate verified LLVM IR");
+    let TargetArtifact::TextualLLVMIR(llvm) = artifact else {
+        panic!("a textual LLVM request should not return object bytes")
+    };
+    assert!(!llvm.contains("icmp eq"));
+    assert!(!llvm.contains("declare "));
 
-    assert_eq!(error.kind(), LLVMCodeGenerationErrorKind::UnsupportedLIR);
-    assert_eq!(
-        error.to_string(),
-        "LLVM code generation cannot lower reachable target operation `C.equal` yet; target-operation LLVM lowering is described outside the source",
-    );
+    let artifact =
+        generate_target_artifact_with_llvm(&monomorphic, TargetArtifactFormat::ObjectCode)
+            .expect("evidence-only target reachability should produce object code");
+    let TargetArtifact::ObjectCode(object) = artifact else {
+        panic!("an object request should not return textual LLVM IR")
+    };
+    assert!(!object.is_empty());
 }
 
 // A pointer-shaped call cannot produce sealed monomorphic LIR yet. This check

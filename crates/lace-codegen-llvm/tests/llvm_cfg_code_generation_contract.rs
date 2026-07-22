@@ -36,7 +36,6 @@ use lace_ir::cfg_test_support::{
     generic_diamond_in_reversed_presentation,
 };
 use lace_ir::{MonomorphicLIRFunction, MonomorphicLIRProgram, MonomorphicLIRType};
-use lace_target::Target;
 
 #[test]
 fn reversed_forward_graph_emits_a_dominating_definition_before_its_successor_use() {
@@ -277,11 +276,8 @@ fn llvm_function_definition(llvm_ir: &str, function: &MonomorphicLIRFunction) ->
 }
 
 fn generate_llvm_ir(program: &MonomorphicLIRProgram) -> Result<String, LLVMCodeGenerationError> {
-    let artifact = generate_target_artifact_with_llvm(
-        program,
-        Target::Host,
-        TargetArtifactFormat::TextualLLVMIR,
-    )?;
+    let artifact =
+        generate_target_artifact_with_llvm(program, TargetArtifactFormat::TextualLLVMIR)?;
     let TargetArtifact::TextualLLVMIR(llvm_ir) = artifact else {
         unreachable!("LLVM IR target artifact request returned object code")
     };
@@ -289,11 +285,7 @@ fn generate_llvm_ir(program: &MonomorphicLIRProgram) -> Result<String, LLVMCodeG
 }
 
 fn generate_object(program: &MonomorphicLIRProgram) -> Result<Vec<u8>, LLVMCodeGenerationError> {
-    let artifact = generate_target_artifact_with_llvm(
-        program,
-        Target::Host,
-        TargetArtifactFormat::ObjectCode,
-    )?;
+    let artifact = generate_target_artifact_with_llvm(program, TargetArtifactFormat::ObjectCode)?;
     let TargetArtifact::ObjectCode(object) = artifact else {
         unreachable!("object target artifact request returned LLVM IR")
     };

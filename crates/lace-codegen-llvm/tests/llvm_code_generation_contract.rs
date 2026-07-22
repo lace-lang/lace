@@ -22,7 +22,6 @@ use lace_ir::{
     MonomorphicLIRCallable, MonomorphicLIRFunction, MonomorphicLIRInstructionKind,
     MonomorphicLIRKernelIntrinsic, MonomorphicLIRProgram,
 };
-use lace_target::Target;
 
 #[test]
 fn nominal_structs_generate_identified_aggregate_values() {
@@ -643,11 +642,8 @@ fn signed_int32_less_than_evaluates_negative_equal_and_ordered_constant_operands
 }
 
 fn generate_llvm_ir(program: &MonomorphicLIRProgram) -> Result<String, LLVMCodeGenerationError> {
-    let artifact = generate_target_artifact_with_llvm(
-        program,
-        Target::Host,
-        TargetArtifactFormat::TextualLLVMIR,
-    )?;
+    let artifact =
+        generate_target_artifact_with_llvm(program, TargetArtifactFormat::TextualLLVMIR)?;
     let TargetArtifact::TextualLLVMIR(llvm_ir) = artifact else {
         unreachable!("LLVM IR target artifact request returned object code")
     };
@@ -655,11 +651,7 @@ fn generate_llvm_ir(program: &MonomorphicLIRProgram) -> Result<String, LLVMCodeG
 }
 
 fn generate_object(program: &MonomorphicLIRProgram) -> Result<Vec<u8>, LLVMCodeGenerationError> {
-    let artifact = generate_target_artifact_with_llvm(
-        program,
-        Target::Host,
-        TargetArtifactFormat::ObjectCode,
-    )?;
+    let artifact = generate_target_artifact_with_llvm(program, TargetArtifactFormat::ObjectCode)?;
     let TargetArtifact::ObjectCode(object) = artifact else {
         unreachable!("object target artifact request returned LLVM IR")
     };

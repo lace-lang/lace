@@ -9,12 +9,11 @@
 //! produces target artifacts through LLVM. Generic readiness is established
 //! before this boundary, so backend code cannot observe or reinterpret symbolic
 //! substitutions, evidence, or compile-time materialization. The current sealed
-//! value vocabulary—Bool, Int32, erased direct Unit, and closed nominal
-//! structs—has a complete physical lowering here. Monomorphic LIR also admits
-//! target-owned integer identities before their LLVM representation is chosen.
-//! A whole-program readiness check rejects those values explicitly, before any
-//! LLVM object exists, rather than mistaking valid sealed LIR for malformed IR
-//! or inferring a representation from an unrelated host-language type.
+//! value vocabulary—Bool, Int32, erased direct Unit, closed nominal
+//! structs, and target-owned C/POSIX integers—has a complete physical lowering
+//! here. Target integer widths come only from the compiler-neutral target
+//! description retained by monomorphic LIR; neither Rust carrier sizes nor
+//! unrelated Lace built-ins participate in that choice.
 //!
 //! Compiler-neutral target identity comes from `lace-target`. The adapter in
 //! this crate owns the LLVM-specific mapping from that identity to a target
@@ -45,7 +44,6 @@
 /// that module in the requested target format.
 pub fn generate_target_artifact_with_llvm(
     lir_program: &MonomorphicLIRProgram,
-    target: Target,
     target_artifact_format: TargetArtifactFormat,
 ) -> Result<TargetArtifact, LLVMCodeGenerationError> {
     // First prove that the whole sealed vocabulary has a physical lowering.
@@ -54,24 +52,34 @@ pub fn generate_target_artifact_with_llvm(
     //
     backend_readiness::validate_llvm_lowering_readiness(lir_program)?;
 
-    // We can then decompose generation of the requested artifact into two steps:
+    // We can then decompose generation of the requested artifact into three
+    // target-coherent steps:
     //
-    // - Generating a module of LLVM IR from the sealed LIR program, using LLVM
-    //   via the Inkwell library.
+    // - Adapt the target description retained by sealed LIR into the request's
+    //   sole LLVM target machine and scalar-layout authority.
 
     let context = Context::create();
-    let llvm_module = lower_lir_to_llvm::lower_lir_to_llvm(&context, lir_program);
+    let backend_target =
+        backend_target::LLVMBackendTarget::new(&context, lir_program.target_description())?;
 
-    // - Materializing the requested target artifact from the generated LLVM
-    //   module.
+    // - Generate an LLVM module already configured by that adapter.
 
-    target_artifact::materialize_target_artifact(&llvm_module, target, target_artifact_format)
+    let llvm_module = lower_lir_to_llvm::lower_lir_to_llvm(&context, lir_program, &backend_target);
+
+    // - Materialize the requested artifact with the exact same target machine.
+
+    target_artifact::materialize_target_artifact(
+        &llvm_module,
+        backend_target.target_machine(),
+        target_artifact_format,
+    )
 }
 
-// The two steps are implemented as separate submodules so their contracts
-// remain explicit at the orchestration boundary:
+// The three responsibilities are implemented as separate submodules so their
+// contracts remain explicit at the orchestration boundary:
 
 mod backend_readiness;
+mod backend_target;
 mod lower_lir_to_llvm;
 mod target_artifact;
 pub use target_artifact::{TargetArtifact, TargetArtifactFormat};
@@ -81,7 +89,6 @@ pub use target_artifact::{TargetArtifact, TargetArtifactFormat};
 
 use inkwell::context::Context;
 use lace_ir::MonomorphicLIRProgram;
-use lace_target::Target;
 
 // ## Error Handling
 //

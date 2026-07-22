@@ -15,7 +15,6 @@ use lace_codegen_llvm::{generate_target_artifact_with_llvm, TargetArtifact, Targ
 use lace_ir::{lower_checked_program, monomorphize_lir, MonomorphicLIRFunction};
 use lace_literate::TokenRange;
 use lace_source::{BytePosition, SourceManager};
-use lace_target::Target;
 
 const SOURCE: &str =
     include_str!("../../../tests/fixtures/compiler/executable/label-distinguished-overload.lace");
@@ -105,12 +104,8 @@ fn monomorphic_function_at<'program>(
 /// Generates verified textual LLVM IR for one sealed runtime program.
 ///
 fn generate_llvm(program: &lace_ir::MonomorphicLIRProgram) -> String {
-    let artifact = generate_target_artifact_with_llvm(
-        program,
-        Target::Host,
-        TargetArtifactFormat::TextualLLVMIR,
-    )
-    .expect("the label-selected fixture should generate verified LLVM IR");
+    let artifact = generate_target_artifact_with_llvm(program, TargetArtifactFormat::TextualLLVMIR)
+        .expect("the label-selected fixture should generate verified LLVM IR");
     let TargetArtifact::TextualLLVMIR(llvm) = artifact else {
         panic!("a textual LLVM request should not return object bytes");
     };

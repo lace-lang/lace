@@ -21,7 +21,6 @@ use lace_sema::{
 };
 use lace_source::{BytePosition, SourceID, SourceManager};
 use lace_syntax::ModuleSyntax;
-use lace_target::Target;
 
 const MUTABLE_LOCAL_SOURCE: &str =
     include_str!("../../../tests/fixtures/compiler/executable/mutable-local-binding.lace");
@@ -211,12 +210,8 @@ fn generic_function_named<'program>(
 }
 
 fn generate_llvm_ir(program: &MonomorphicLIRProgram) -> String {
-    let artifact = generate_target_artifact_with_llvm(
-        program,
-        Target::Host,
-        TargetArtifactFormat::TextualLLVMIR,
-    )
-    .expect("mutable-local source should generate textual LLVM IR");
+    let artifact = generate_target_artifact_with_llvm(program, TargetArtifactFormat::TextualLLVMIR)
+        .expect("mutable-local source should generate textual LLVM IR");
     let TargetArtifact::TextualLLVMIR(llvm) = artifact else {
         unreachable!("LLVM IR request returned object code")
     };
@@ -224,9 +219,8 @@ fn generate_llvm_ir(program: &MonomorphicLIRProgram) -> String {
 }
 
 fn generate_object(program: &MonomorphicLIRProgram) -> Vec<u8> {
-    let artifact =
-        generate_target_artifact_with_llvm(program, Target::Host, TargetArtifactFormat::ObjectCode)
-            .expect("mutable-local source should generate a host object");
+    let artifact = generate_target_artifact_with_llvm(program, TargetArtifactFormat::ObjectCode)
+        .expect("mutable-local source should generate a host object");
     let TargetArtifact::ObjectCode(object) = artifact else {
         unreachable!("object request returned textual LLVM IR")
     };

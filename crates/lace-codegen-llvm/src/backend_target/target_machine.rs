@@ -8,8 +8,9 @@
 //
 // This file is the boundary between those two notions of a target.
 // It accepts a compiler-neutral Lace `Target` and produces the LLVM
-// `TargetMachine` required by artifact materialization. Target identity remains
-// owned by `lace-target`; this adapter owns only the LLVM mapping.
+// `TargetMachine` required by the enclosing request-owned backend adapter.
+// Target identity remains owned by `lace-target`; this module owns only the
+// LLVM mapping.
 //
 // The current backend deliberately supports only the **host target**: the
 // machine and ABI environment running this compiler process.
@@ -42,8 +43,8 @@ use crate::LLVMCodeGenerationError;
 
 // ## Creating LLVM Target Machines
 //
-// Artifact materialization asks this module to turn the Lace target request into
-// the LLVM representation that can emit object code.
+// The request-owned backend target adapter asks this module to turn the target
+// identity retained by monomorphic LIR into LLVM's executable representation.
 // The dispatcher stays small because the host target is the only public target
 // today; adding another target should add another explicit mapping branch rather
 // than smuggling LLVM concepts into `Target`.

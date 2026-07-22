@@ -1,0 +1,16 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: exit 0 -- %{artifact}
+
+// C.equal is a compiler-provided target operation, not a C symbol. Successful
+// linking without a native sidecar and observing both comparison outcomes prove
+// that LLVM expands the authenticated operation inline.
+
+import C
+
+func main() -> Int32
+{
+    if C.equal(left: 7, right: 8) { return 1 }
+    if C.equal(left: 9, right: 9) { return 0 }
+    return 2
+}

@@ -21,7 +21,6 @@ use lace_sema::{
 };
 use lace_source::{BytePosition, SourceID, SourceManager};
 use lace_syntax::ModuleSyntax;
-use lace_target::Target;
 
 const HOSTED_VALUE_COPY_FIXTURE: &str =
     include_str!("../../../tests/fixtures/compiler/executable/struct-value-copy.lace");
@@ -315,12 +314,8 @@ fn a_nonempty_all_unit_product_keeps_its_shape_without_materializing_payloads() 
 }
 
 fn generate_llvm_ir(program: &MonomorphicLIRProgram) -> String {
-    let artifact = generate_target_artifact_with_llvm(
-        program,
-        Target::Host,
-        TargetArtifactFormat::TextualLLVMIR,
-    )
-    .expect("closed nominal products should lower to textual LLVM IR");
+    let artifact = generate_target_artifact_with_llvm(program, TargetArtifactFormat::TextualLLVMIR)
+        .expect("closed nominal products should lower to textual LLVM IR");
     let TargetArtifact::TextualLLVMIR(llvm_ir) = artifact else {
         unreachable!("a textual LLVM request returned object code")
     };
@@ -328,9 +323,8 @@ fn generate_llvm_ir(program: &MonomorphicLIRProgram) -> String {
 }
 
 fn generate_object(program: &MonomorphicLIRProgram) -> Vec<u8> {
-    let artifact =
-        generate_target_artifact_with_llvm(program, Target::Host, TargetArtifactFormat::ObjectCode)
-            .expect("closed nominal products should lower to host object code");
+    let artifact = generate_target_artifact_with_llvm(program, TargetArtifactFormat::ObjectCode)
+        .expect("closed nominal products should lower to host object code");
     let TargetArtifact::ObjectCode(object) = artifact else {
         unreachable!("an object-code request returned textual LLVM IR")
     };

@@ -2038,14 +2038,12 @@ fn compile_validated_source_files(
         source_manager,
         &inputs,
         emit,
-        target,
         monomorphic_programs.as_deref(),
     )?;
     let object = emit_object_code(
         source_manager,
         &inputs,
         emit,
-        target,
         monomorphic_programs.as_deref(),
     )?;
     let executable_path = link_executable(
@@ -3057,7 +3055,6 @@ fn emit_llvm_ir(
     source_manager: &SourceManager,
     inputs: &[CompileInput],
     emit: EmitKind,
-    target: Target,
     monomorphic_programs: Option<&[MonomorphicLIRProgram]>,
 ) -> Result<Option<String>, CompileError> {
     if emit != EmitKind::LLVMIR {
@@ -3071,7 +3068,6 @@ fn emit_llvm_ir(
     };
     let artifact = generate_target_artifact_with_llvm(
         monomorphic_program,
-        target,
         TargetArtifactFormat::TextualLLVMIR,
     )
     .map_err(|source| llvm_code_generation_compile_error(source_manager, inputs, source))?;
@@ -3087,7 +3083,6 @@ fn emit_object_code(
     source_manager: &SourceManager,
     inputs: &[CompileInput],
     emit: EmitKind,
-    target: Target,
     monomorphic_programs: Option<&[MonomorphicLIRProgram]>,
 ) -> Result<Option<Vec<u8>>, CompileError> {
     if !matches!(emit, EmitKind::Object | EmitKind::Executable) {
@@ -3099,12 +3094,9 @@ fn emit_object_code(
     else {
         unreachable!("object emit validates exactly one input program")
     };
-    let artifact = generate_target_artifact_with_llvm(
-        monomorphic_program,
-        target,
-        TargetArtifactFormat::ObjectCode,
-    )
-    .map_err(|source| llvm_code_generation_compile_error(source_manager, inputs, source))?;
+    let artifact =
+        generate_target_artifact_with_llvm(monomorphic_program, TargetArtifactFormat::ObjectCode)
+            .map_err(|source| llvm_code_generation_compile_error(source_manager, inputs, source))?;
 
     let TargetArtifact::ObjectCode(object) = artifact else {
         unreachable!("host object target artifact request returned LLVM IR")
