@@ -193,6 +193,12 @@ pointers. The Lace half only transports those opaque carriers. Conversely,
 declarations while supplying no sidecar; its successful link proves that
 source metadata alone does not select a foreign implementation.
 
+`link/hosted-byte-filter.lace` makes a different contract explicit: it supplies
+its sidecar object and `dynamic-library=c` in artifact order, then uses exact
+input and output directives to preserve NUL, repeated bytes, and a newline.
+That fixture demonstrates hosted byte codes and C stdio isolation; it does not
+establish Lace text or general-I/O semantics.
+
 `LINKER: host-c-compiler` supplies the same selected program to the hosted
 environment resolver, which reads that bounded override once before building
 the low-level link request. `LINKER: unavailable` instead supplies a known-

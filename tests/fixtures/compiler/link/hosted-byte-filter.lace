@@ -1,0 +1,70 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input} --native-input dynamic-library=c
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 0 -- %{artifact}
+// STDIN: ""
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 0 -- %{artifact}
+// STDIN: "A\u0000zz\n"
+// STDOUT: "A\u0000zz\n"
+// STDERR: ""
+
+// This fixture proves explicitly hosted byte-code transport, not Lace text or
+// Unicode Character semantics. The sidecar normalizes C's implementation-
+// specific EOF and input-error result to 256, outside its asserted byte range.
+// Thus NUL remains ordinary data, while small safe wrappers contain every
+// unsafe foreign call used by the loop.
+
+import C
+
+foreign("C", symbol: "lace_fixture_read_byte")
+unsafe func hosted_read_byte() -> C.Int;
+
+foreign("C", symbol: "lace_fixture_write_byte")
+unsafe func hosted_write_byte(value byte: C.Int);
+
+foreign("C", symbol: "lace_fixture_finish_io_status")
+unsafe func hosted_finish_io_status() -> C.Int;
+
+func read_byte() -> C.Int
+{
+    return unsafe hosted_read_byte()
+}
+
+func write_byte(byte: C.Int) -> Unit
+{
+    unsafe hosted_write_byte(value: byte)
+}
+
+func finish_io_succeeded() -> Bool
+{
+    return C.equal(left: unsafe hosted_finish_io_status(), right: 0)
+}
+
+func main() -> Int32
+{
+    var reading = true
+    while reading
+    {
+        let byte = read_byte()
+        if C.equal(left: byte, right: 256)
+        {
+            reading = false
+        }
+        else
+        {
+            write_byte(byte)
+        }
+    }
+
+    if finish_io_succeeded() { return 0 }
+    return 1
+}
