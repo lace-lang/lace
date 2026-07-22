@@ -176,10 +176,11 @@ default-LP64 host configuration and publishes neither on other host
 configurations, including the distinct x32 ABI.
 A valid import activates the exact component; pure source activates neither, and importing one does not load the other unless an activated component explicitly imports it.
 The compiler-owned sources declare the authenticated carrier identities `C.Int`,
-`C.Size`, `C.RawPtr`, and `POSIX.SSize`. Their physical ABI facts remain solely
-in the resolved target description rather than being copied into source.
+`C.Size`, `C.RawPtr`, and `POSIX.SSize`, together with the authenticated
+`C.Ptr<T>` constructor. Their physical ABI facts remain solely in the resolved
+target description rather than being copied into source.
 The modules currently declare no foreign callable or platform operation, and
-merely importing their carrier metadata introduces no runtime requirement,
+merely importing their type metadata introduces no runtime requirement,
 native symbol, or link input.
 
 Environment provenance is selected from the physical compiler component

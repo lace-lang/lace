@@ -1,10 +1,10 @@
-//! Black-box contracts for authenticating compiler-owned target-carrier claims.
+//! Black-box contracts for authenticating compiler-owned target-type claims.
 //!
 //! A parsed `target(role)` node is only a claim. Semantic authentication admits
-//! a carrier only when the complete declaration contract appears in the exact
-//! activated C or POSIX environment role. These tests inject malformed trusted
-//! components through that public boundary and require source-local diagnostics
-//! before ordinary declaration indexing can add derived errors.
+//! a type facility only when the complete declaration contract appears in the
+//! exact activated C or POSIX environment role. These tests inject malformed
+//! trusted components through that public boundary and require source-local
+//! diagnostics before ordinary declaration indexing can add derived errors.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
@@ -19,10 +19,12 @@ use lace_sema::{
 use lace_source::SourceManager;
 
 const C_WITHOUT_INT: &str = "target(c_size) type Size;\n\
-                             target(c_raw_pointer) type RawPtr;\n";
+                             target(c_raw_pointer) type RawPtr;\n\
+                             target(c_pointer) type Ptr<T>;\n";
 const COMPLETE_C: &str = "target(c_int) type Int;\n\
                           target(c_size) type Size;\n\
-                          target(c_raw_pointer) type RawPtr;\n";
+                          target(c_raw_pointer) type RawPtr;\n\
+                          target(c_pointer) type Ptr<T>;\n";
 const COMPLETE_POSIX: &str = "target(posix_ssize) type SSize;\n";
 
 #[test]
@@ -58,8 +60,8 @@ fn missing_duplicate_and_unknown_carrier_roles_are_diagnosed_at_the_component() 
     .expect_err("an unknown target role must not enter the carrier registry");
     assert_one_diagnostic(
         unknown,
-        "unknown target-carrier role `c_long`",
-        "this role is not part of the authenticated scalar and raw-pointer carrier vocabulary",
+        "unknown target-facility role `c_long`",
+        "this role is not part of the authenticated target-type facility vocabulary",
     );
 }
 
@@ -115,23 +117,123 @@ fn known_carrier_roles_require_the_fixed_type_name_and_nongeneric_shape() {
 }
 
 #[test]
-fn reserved_roles_are_distinct_from_unknown_carrier_spellings() {
-    for claim in [
-        "target(c_pointer) type Ptr<T>;\n",
-        "target(c_equal) func equal(left: Int, right: Int) -> Bool;\n",
-    ] {
-        let failure =
-            check_target_component(EnvironmentModuleRole::C, &format!("{COMPLETE_C}{claim}"))
-                .expect_err("a reserved role must not enter this increment's carrier registry");
-        let diagnostic = only_semantic_diagnostic(failure);
-        assert!(diagnostic
-            .message()
-            .contains("is reserved for a later compiler increment"));
+fn pointer_constructor_requires_its_exact_kind_name_arity_and_classifier() {
+    let without_pointer = "target(c_int) type Int;\n\
+                           target(c_size) type Size;\n\
+                           target(c_raw_pointer) type RawPtr;\n";
+    let cases = [
+        (
+            format!("{without_pointer}target(c_pointer) func Ptr() -> Unit;\n"),
+            "target-pointer role `c_pointer` requires a type-constructor declaration",
+        ),
+        (
+            format!("{without_pointer}target(c_pointer) type Pointer<T>;\n"),
+            "target-pointer role `c_pointer` must declare `Ptr`",
+        ),
+        (
+            format!("{without_pointer}target(c_pointer) type Ptr;\n"),
+            "target-pointer constructor `C.Ptr` requires exactly one type parameter",
+        ),
+        (
+            format!("{without_pointer}target(c_pointer) type Ptr<T, U>;\n"),
+            "target-pointer constructor `C.Ptr` requires exactly one type parameter",
+        ),
+        (
+            format!("{without_pointer}target(c_pointer) type Ptr<T: Int32>;\n"),
+            "target-pointer constructor parameter must be classified by `Type`",
+        ),
+    ];
+
+    for (source, expected_message) in cases {
+        let failure = check_target_component(EnvironmentModuleRole::C, &source)
+            .expect_err("a malformed C.Ptr constructor must reject the complete C component");
         assert_eq!(
-            diagnostic.primary().message(),
-            "this role is recognized but not authenticated by the scalar and raw-pointer carrier facility",
+            only_semantic_diagnostic(failure).message(),
+            expected_message
         );
     }
+}
+
+#[test]
+fn pointer_constructor_is_required_once_and_accepts_effective_type_sugar() {
+    let without_pointer = "target(c_int) type Int;\n\
+                           target(c_size) type Size;\n\
+                           target(c_raw_pointer) type RawPtr;\n";
+    let missing = check_target_component(EnvironmentModuleRole::C, without_pointer)
+        .expect_err("the pointer constructor completes the C facility transaction");
+    assert_one_diagnostic(
+        missing,
+        "compiler C component is missing target-pointer role `c_pointer`",
+        "this component must declare `target(c_pointer) type Ptr<T>;`",
+    );
+
+    let duplicate = check_target_component(
+        EnvironmentModuleRole::C,
+        &format!("{COMPLETE_C}target(c_pointer) type Ptr<Element: Type>;\n"),
+    )
+    .expect_err("the constructor role cannot be claimed twice");
+    let diagnostic = only_semantic_diagnostic(duplicate);
+    assert_eq!(
+        diagnostic.message(),
+        "duplicate target-pointer role `c_pointer`"
+    );
+    assert_eq!(diagnostic.secondary_labels().len(), 1);
+
+    let omitted = check_target_component(EnvironmentModuleRole::C, COMPLETE_C)
+        .expect("an omitted pointer-binder classifier should receive Type sugar");
+    let omitted_constructor = omitted
+        .target_facilities()
+        .pointer_constructor()
+        .expect("the complete C component should publish its pointer constructor");
+    assert_eq!(omitted_constructor.parameter_name(), "T");
+    assert_eq!(
+        omitted_constructor.parameter_type(),
+        omitted.types().type_classifier(),
+    );
+    assert_eq!(omitted_constructor.annotation_span(), None);
+
+    let explicit = check_target_component(
+        EnvironmentModuleRole::C,
+        &format!("{without_pointer}target(c_pointer) type Ptr<Element: Type>;\n"),
+    )
+    .expect("an explicit exact kernel Type annotation and arbitrary binder spelling are valid");
+    let explicit_constructor = explicit
+        .target_facilities()
+        .pointer_constructor()
+        .expect("the complete C component should publish its pointer constructor");
+    assert_eq!(explicit_constructor.parameter_name(), "Element");
+    assert_eq!(
+        explicit_constructor.parameter_type(),
+        explicit.types().type_classifier(),
+    );
+    assert!(explicit_constructor.annotation_span().is_some());
+}
+
+#[test]
+fn pointer_constructor_role_belongs_only_to_the_c_component() {
+    let failure = check_target_component(
+        EnvironmentModuleRole::POSIX,
+        &format!("target(c_pointer) type Ptr<T>;\n{COMPLETE_POSIX}"),
+    )
+    .expect_err("a C pointer constructor cannot authenticate in POSIX");
+    assert_one_diagnostic(
+        failure,
+        "target-pointer role `c_pointer` belongs to the C environment module",
+        "this claim appears in the POSIX environment module",
+    );
+}
+
+#[test]
+fn still_reserved_operation_roles_are_distinct_from_unknown_spellings() {
+    let failure = check_target_component(
+        EnvironmentModuleRole::C,
+        &format!("{COMPLETE_C}target(c_equal) func equal(left: Int, right: Int) -> Bool;\n"),
+    )
+    .expect_err("a reserved operation role must not enter this increment's registry");
+    let diagnostic = only_semantic_diagnostic(failure);
+    assert!(diagnostic
+        .message()
+        .contains("is reserved for a later compiler increment"));
 }
 
 #[test]

@@ -19,7 +19,8 @@ use lace_source::SourceManager;
 
 const C_CARRIERS: &str = "target(c_int) type Int;\n\
                           target(c_size) type Size;\n\
-                          target(c_raw_pointer) type RawPtr;\n";
+                          target(c_raw_pointer) type RawPtr;\n\
+                          target(c_pointer) type Ptr<T>;\n";
 
 #[test]
 fn environment_hir_is_a_hidden_dependency_with_typed_binding_origin() {

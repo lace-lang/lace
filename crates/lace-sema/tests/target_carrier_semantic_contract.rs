@@ -251,7 +251,7 @@ fn carrier_lookup_requires_the_exact_module_import_edge() {
     };
     assert_eq!(
         diagnostic.message(),
-        "member access in type annotations is not implemented yet",
+        "qualified type base `C` is not a visible module namespace",
     );
 }
 
@@ -323,6 +323,12 @@ fn check_target_program_result(
         "target(c_raw_pointer) type RawPtr;\n",
     )
     .expect("the C.RawPtr carrier chunk should parse");
+    let c_pointer = parse_plain_module(
+        &mut sources,
+        "compiler-c-pointer-source.lace",
+        "target(c_pointer) type Ptr<T>;\n",
+    )
+    .expect("the C.Ptr constructor chunk should parse");
     let posix = parse_plain_module(&mut sources, "compiler-posix-source.lace", POSIX_SOURCE)
         .expect("the complete POSIX carrier component should parse");
     let primary = parse_plain_module(&mut sources, "primary.lace", primary_source)
@@ -331,6 +337,7 @@ fn check_target_program_result(
         ModuleSyntaxInput::new(11, c_int.module()),
         ModuleSyntaxInput::new(12, c_size.module()),
         ModuleSyntaxInput::new(13, c_raw_pointer.module()),
+        ModuleSyntaxInput::new(14, c_pointer.module()),
     ];
     let posix_chunks = [ModuleSyntaxInput::new(17, posix.module())];
     let primary_chunks = [ModuleSyntaxInput::new(0, primary.module())];

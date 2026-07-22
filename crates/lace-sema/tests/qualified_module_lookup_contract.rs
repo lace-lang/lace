@@ -27,7 +27,8 @@ use lace_syntax::{parse_resolved_declaration_scrap_reference, DeclarationSyntax}
 
 const C_CARRIERS: &str = "target(c_int) type Int;\n\
                           target(c_size) type Size;\n\
-                          target(c_raw_pointer) type RawPtr;\n";
+                          target(c_raw_pointer) type RawPtr;\n\
+                          target(c_pointer) type Ptr<T>;\n";
 const POSIX_CARRIERS: &str = "target(posix_ssize) type SSize;\n";
 
 const C_SOURCE: &str = "struct Item { let c_value: Int32 }\n\
@@ -232,7 +233,7 @@ fn qualified_type_lookup_stops_at_parameter_local_and_generic_shadows() {
         ),
         (
             "import C\nfunc bad<C>(value: C.Item) -> Unit { return }\n",
-            "member access in type annotations is not implemented yet",
+            "generic parameter `C` does not provide type members",
             "C.Item",
         ),
     ];

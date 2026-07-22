@@ -1,12 +1,14 @@
-//! Generic-LIR readiness contracts for authenticated target carriers.
+//! Generic-LIR readiness contracts for authenticated target-owned types.
 //!
 //! Importing target-owned type metadata does not itself require a runtime
-//! representation. Once a carrier enters a function signature or stored field,
-//! however, generic LIR would need to preserve target-dependent runtime values.
-//! Direct uses stop at generic-LIR preflight. A symbolic runtime type remains
-//! valid in a generic template, but closing it to a carrier stops at the
-//! monomorphic seal. Each owning boundary returns a focused source diagnostic
-//! and publishes no partial program.
+//! representation. Once a carrier or pointer enters a function signature or
+//! storage, however, generic LIR would need to preserve target-dependent runtime
+//! values. Direct uses stop at generic-LIR preflight. Pointer types used only by
+//! aliases remain metadata, while an executable pointer specialization stops at
+//! the same prepublication gate. A symbolic runtime type remains valid in a
+//! generic template, but closing it to a carrier stops at the monomorphic seal.
+//! Each owning boundary returns a focused source diagnostic and publishes no
+//! partial program.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
@@ -25,7 +27,8 @@ use lace_source::SourceManager;
 
 const C_SOURCE: &str = "target(c_int) type Int;\n\
                         target(c_size) type Size;\n\
-                        target(c_raw_pointer) type RawPtr;\n";
+                        target(c_raw_pointer) type RawPtr;\n\
+                        target(c_pointer) type Ptr<T>;\n";
 
 #[test]
 fn an_unused_imported_carrier_inventory_does_not_change_generic_lir() {
@@ -39,6 +42,111 @@ fn an_unused_imported_carrier_inventory_does_not_change_generic_lir() {
 
     assert_eq!(plain.functions().len(), imported.functions().len());
     assert_eq!(plain.modules().len(), imported.modules().len());
+}
+
+#[test]
+fn unused_target_pointer_type_metadata_does_not_block_ordinary_lowering() {
+    let checked = check(
+        "import C\n\
+         alias IntPointer = C.Ptr<C.Int>\n\
+         func main() -> Int32 { return 0 }\n",
+        true,
+    );
+
+    lower_checked_program(&checked)
+        .expect("an unused pointer alias is semantic metadata, not an executable pointer value");
+}
+
+#[test]
+fn a_reachable_target_pointer_specialization_stops_before_lir_publication() {
+    let checked = check(
+        "import C\n\
+         func token<T: Type>() -> Int32 { return 0 }\n\
+         func main() -> Int32 { return token<C.Ptr<C.Int>>() }\n",
+        true,
+    );
+    let error = lower_checked_program(&checked)
+        .expect_err("generic LIR has no target-pointer compile-time term representation");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("one reachable pointer specialization should produce one diagnostic");
+    };
+
+    assert_eq!(
+        diagnostic.message(),
+        "generic LIR cannot preserve target-pointer type arguments yet"
+    );
+    assert_eq!(
+        diagnostic.primary().message(),
+        "this executable specialization uses `C.Ptr<C.Int>`"
+    );
+}
+
+#[test]
+fn a_target_pointer_runtime_parameter_stops_before_lir_publication() {
+    let checked = check(
+        "import C\nfunc consume(value: C.Ptr<C.Int>) -> Int32 { return 0 }\n",
+        true,
+    );
+    let error = lower_checked_program(&checked)
+        .expect_err("runtime pointer values have no generic-LIR representation in issue 192");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("one runtime pointer parameter should produce one diagnostic");
+    };
+
+    assert_eq!(
+        diagnostic.message(),
+        "generic LIR cannot represent target-pointer runtime values yet"
+    );
+    assert_eq!(
+        diagnostic.primary().message(),
+        "runtime parameter type `C.Ptr<C.Int>` requires target-pointer lowering"
+    );
+}
+
+#[test]
+fn a_target_pointer_stored_field_stops_before_lir_publication() {
+    let checked = check("import C\nstruct Box { let value: C.Ptr<C.Int> }\n", true);
+    let error = lower_checked_program(&checked)
+        .expect_err("stored pointer values have no generic-LIR representation in issue 192");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("one pointer field should produce one diagnostic");
+    };
+
+    assert_eq!(
+        diagnostic.message(),
+        "generic LIR cannot represent target-pointer runtime values yet"
+    );
+    assert_eq!(
+        diagnostic.primary().message(),
+        "stored field type `C.Ptr<C.Int>` requires target-pointer lowering"
+    );
+}
+
+#[test]
+fn pointer_local_storage_owns_its_specialized_initializer_diagnostic() {
+    let checked = check(
+        "import C\n\
+         func produce<T: Type>() -> T { return produce<T>() }\n\
+         func main() -> Int32 {\n\
+             let value: C.Ptr<C.Int> = produce<C.Ptr<C.Int>>()\n\
+             return 0\n\
+         }\n",
+        true,
+    );
+    let error = lower_checked_program(&checked)
+        .expect_err("named pointer storage should stop before its initializer lowers");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("one pointer local should own one focused diagnostic");
+    };
+
+    assert_eq!(
+        diagnostic.message(),
+        "generic LIR cannot represent target-pointer runtime values yet"
+    );
+    assert_eq!(
+        diagnostic.primary().message(),
+        "local storage type `C.Ptr<C.Int>` requires target-pointer lowering"
+    );
 }
 
 #[test]

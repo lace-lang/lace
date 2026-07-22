@@ -148,6 +148,7 @@ pub use declarations::{
     OverloadSet, ProtocolDeclContent, ReservedInterfaceThisBinding, Scope, SourceSyntaxOrigin,
     StructDeclContent, SubstitutionEnvironment, SubstitutionEnvironmentError,
     SynthesizedDeclOrigin, SynthesizedDeclRole, TargetCarrierDeclContent,
+    TargetPointerConstructorDeclContent,
 };
 pub use generic_constraints::{
     ConformanceEvidence, GenericConformanceRequirement, GenericConformanceRequirementRef,
@@ -214,11 +215,15 @@ pub use structs::{
     StructFieldSignature, StructFieldSource, StructRuntimeClosure, StructRuntimeGap,
     StructRuntimeReadiness, StructSignature, StructStore, StructStoreError,
 };
-pub use target_facilities::{CheckedTargetCarrier, CheckedTargetFacilityRegistry, TargetCarrier};
+pub use target_facilities::{
+    CheckedTargetCarrier, CheckedTargetFacilityRegistry, CheckedTargetPointerConstructor,
+    TargetCarrier, TargetPointerConstructorID,
+};
 pub use types::{
-    BuiltinType, CallableEffects, CallableParameterSignature, ForeignTypeID, FunctionTypeData,
-    TrueSubtypeRelation, TrueSubtypeWitness, TypeData, TypeIdentityWitness, TypeProjectionError,
-    TypeStore, TypeStoreError, UniverseLevel, UniverseLevelOverflow,
+    BuiltinType, CallableEffects, CallableParameterSignature, ForeignObjectRepresentation,
+    ForeignObjectTypeClassification, ForeignObjectTypeWitness, ForeignTypeID, FunctionTypeData,
+    TargetPointerTypeData, TrueSubtypeRelation, TrueSubtypeWitness, TypeData, TypeIdentityWitness,
+    TypeProjectionError, TypeStore, TypeStoreError, UniverseLevel, UniverseLevelOverflow,
 };
 
 use argument_matching::{
@@ -581,7 +586,7 @@ impl CheckedProgram {
         self.target_description
     }
 
-    /// Returns complete authenticated carrier knowledge for activated target modules.
+    /// Returns complete authenticated type-facility knowledge for activated target modules.
     pub fn target_facilities(&self) -> &CheckedTargetFacilityRegistry {
         &self.target_facilities
     }
@@ -914,18 +919,19 @@ impl<'syntax> ParsedScrapSyntaxInput<'syntax> {
 
 /// Checked presentation membership for one logical module.
 ///
-/// Nominal structs, authenticated target carriers, and executable declarations
-/// remain separate semantic kinds. This module therefore retains three stable,
-/// kind-local inventories without inventing a cross-kind source order. Struct
-/// membership records the module selected by indexing across all of its
-/// physical chunks, including literate declaration syntax defined in a separate
-/// scrap block.
+/// Nominal structs, authenticated target carriers, authenticated target-pointer
+/// constructors, and executable declarations remain separate semantic kinds.
+/// This module therefore retains four stable, kind-local inventories without
+/// inventing a cross-kind source order. Struct membership records the module
+/// selected by indexing across all of its physical chunks, including literate
+/// declaration syntax defined in a separate scrap block.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRModule {
     module: ModuleID,
     nominal_structs: Vec<StructID>,
     target_carriers: Vec<DeclRef>,
+    target_pointer_constructors: Vec<TargetPointerConstructorID>,
     declarations: Vec<HIRDeclaration>,
 }
 
@@ -956,6 +962,15 @@ impl HIRModule {
     /// the program-owned declaration index.
     pub fn target_carriers(&self) -> &[DeclRef] {
         &self.target_carriers
+    }
+
+    /// Returns authenticated target-pointer constructors in kind-local order.
+    ///
+    /// Constructors are semantic metadata rather than executable generic HIR.
+    /// Each ID resolves through the target-facility registry to exact source,
+    /// binder, module, and declaration evidence.
+    pub fn target_pointer_constructors(&self) -> &[TargetPointerConstructorID] {
+        &self.target_pointer_constructors
     }
 
     /// Returns checked declarations in source order.
@@ -3316,6 +3331,13 @@ struct ExplicitGenericCallSource<'syntax, 'candidate> {
     written_arguments: &'syntax ValidatedWrittenArguments,
 }
 
+/// Exact direct module member selected for a type-expression use.
+struct QualifiedTypeMemberSelection {
+    module: ModuleID,
+    module_spelling: String,
+    declaration: DeclRef,
+}
+
 /// Builds the focused diagnostic shared by every unique callable path.
 ///
 /// Argument matching itself remains pure and diagnostic-free. This translation
@@ -3430,7 +3452,7 @@ struct SemanticChecker<'syntax> {
     compile_time_terms: CompileTimeTermStore,
     /// Complete source-backed kernel knowledge established before indexing.
     checked_kernel: Option<CheckedKernel>,
-    /// Complete carrier knowledge published only after component authentication.
+    /// Complete target-type knowledge published only after component authentication.
     target_facilities: CheckedTargetFacilityRegistry,
     /// Compiler-bound prelude identities available to source elaboration.
     ///
@@ -4167,6 +4189,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 module,
                 nominal_structs: Vec::new(),
                 target_carriers: Vec::new(),
+                target_pointer_constructors: Vec::new(),
                 declarations: Vec::new(),
             });
         };
@@ -4703,15 +4726,79 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
     }
 
+    /// Authenticates the classifier on the privileged `C.Ptr` binder.
+    ///
+    /// An omitted annotation receives ordinary `<T>`-means-`<T: Type>` sugar.
+    /// A written annotation must resolve through the already authenticated
+    /// kernel scope to the exact source-backed `Type` declaration. Matching the
+    /// token text alone would let another declaration impersonate the kernel
+    /// classifier before target facilities are published.
+    /// Success returns the only capability accepted by pointer declaration
+    /// binding. Failure reports the invalid written annotation without
+    /// publishing any portion of the target-facility inventory.
+    fn authenticate_target_pointer_parameter_classifier(
+        &self,
+        claim: target_facilities::StructurallyValidatedTargetPointerConstructorClaim<'syntax>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Option<target_facilities::AuthenticatedTargetPointerConstructorClaim<'syntax>> {
+        let parameter = claim.parameter();
+        let kernel = self
+            .checked_kernel
+            .expect("target authentication follows complete kernel bootstrap");
+        let kernel_primitives = kernel.primitive_type_declarations();
+        let expected = kernel_primitives.declaration(KernelPrimitiveTypeRole::Type);
+        let resolved_written_classifier = parameter.annotation().and_then(|annotation| {
+            let ExpressionSyntax::Identifier(identifier) =
+                annotation.expression().unparenthesized()
+            else {
+                return None;
+            };
+            match self
+                .declarations
+                .lookup(kernel.declaration_scope(), identifier.name().text())
+            {
+                NameLookup::Unique(candidate) => Some(candidate.declaration()),
+                NameLookup::NotFound | NameLookup::Overloaded(_) => None,
+            }
+        });
+        if let Some(authenticated) =
+            claim.authenticate_parameter_classifier(resolved_written_classifier, kernel_primitives)
+        {
+            return Some(authenticated);
+        }
+
+        let annotation = parameter
+            .annotation()
+            .expect("omitted classifier sugar authenticates as kernel Type");
+        let diagnostic = Diagnostic::new(
+            Severity::Error,
+            "target-pointer constructor parameter must be classified by `Type`",
+            Label::new(
+                annotation.span(),
+                "this annotation does not resolve to the authenticated kernel `Type` declaration",
+            ),
+        );
+        let diagnostic = match self.diagnostic_name_span_for_declaration(expected) {
+            Some(span) => diagnostic.with_secondary_label(Label::new(
+                span,
+                "the authenticated kernel classifier is declared here",
+            )),
+            None => diagnostic,
+        };
+        diagnostics.push(diagnostic);
+        None
+    }
+
     /// Checks all admitted logical modules under one atomic semantic owner.
     ///
     /// The orchestration order is an invariant: authenticate complete target
     /// inventories without publication; allocate one HIR owner per ordinary
-    /// logical module; bind the authenticated carriers into their exact owners;
-    /// index every physical chunk into its owner-local scope; seal namespace and
-    /// operator metadata; demand declaration and body facts; then assemble the
-    /// checked inventory. A failed phase may leave checker-local recovery state
-    /// but can never publish a `CheckedProgram`.
+    /// logical module; bind the authenticated target carriers and pointer
+    /// constructor into their exact owners; index every physical chunk into its
+    /// owner-local scope; seal namespace and operator metadata; demand
+    /// declaration and body facts; then assemble the checked inventory. A failed
+    /// phase may leave checker-local recovery state but can never publish a
+    /// `CheckedProgram`.
     fn check_modules(
         mut self,
         prelude: Option<PreludeSyntaxInput<'syntax>>,
@@ -4731,39 +4818,99 @@ impl<'syntax> SemanticChecker<'syntax> {
             self.module_layout.environment.len(),
             "checker construction and supplied environment inventory must agree",
         );
-        let validated_target_carriers = match target_facilities::authenticate_target_carriers(
-            environment_modules,
-            &self.module_layout,
-            self.target_description,
-        ) {
-            Ok(claims) => claims,
-            Err(diagnostics) => return Err(SemanticError { diagnostics }),
-        };
+        let structurally_validated_target_facilities =
+            match target_facilities::validate_target_facility_claims(
+                environment_modules,
+                &self.module_layout,
+                self.target_description,
+            ) {
+                Ok(claims) => claims,
+                Err(diagnostics) => return Err(SemanticError { diagnostics }),
+            };
+        let mut authenticated_target_facilities =
+            Vec::with_capacity(structurally_validated_target_facilities.len());
+        let mut classifier_diagnostics = Vec::new();
+        for claim in structurally_validated_target_facilities {
+            match claim {
+                target_facilities::StructurallyValidatedTargetFacilityClaim::Carrier(claim) => {
+                    authenticated_target_facilities
+                        .push(target_facilities::AuthenticatedTargetFacilityClaim::Carrier(claim));
+                }
+                target_facilities::StructurallyValidatedTargetFacilityClaim::PointerConstructor(
+                    claim,
+                ) => {
+                    if let Some(claim) = self.authenticate_target_pointer_parameter_classifier(
+                        claim,
+                        &mut classifier_diagnostics,
+                    ) {
+                        authenticated_target_facilities.push(
+                            target_facilities::AuthenticatedTargetFacilityClaim::PointerConstructor(
+                                claim,
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        if !classifier_diagnostics.is_empty() {
+            return Err(SemanticError {
+                diagnostics: classifier_diagnostics,
+            });
+        }
         let mut hir_modules = self.allocate_module_hir_owners(environment_modules);
 
         // Authentication above is intentionally non-publishing. Only a complete
         // set of valid component claims reaches this binding phase, so registry,
         // lookup, and HIR inventories become visible atomically.
-        for claim in validated_target_carriers {
-            let carrier = claim.carrier();
-            let module = claim.module();
-            let checked_type = self.types.intern_target_carrier_type(carrier);
-            let declaration = self.declarations.bind_target_carrier(claim, checked_type);
-            self.target_facilities.insert(CheckedTargetCarrier::new(
-                carrier,
-                declaration,
-                checked_type,
-                module,
-            ));
-            hir_modules[module.index()]
-                .as_mut()
-                .expect("a carrier's environment module retains one HIR owner")
-                .target_carriers
-                .push(declaration);
-            let inserted = self
-                .claimed_declaration_spans
-                .insert((module, claim.declaration().span()));
-            assert!(inserted, "one authenticated carrier claim is bound once");
+        for claim in authenticated_target_facilities {
+            match claim {
+                target_facilities::AuthenticatedTargetFacilityClaim::Carrier(claim) => {
+                    let carrier = claim.carrier();
+                    let module = claim.module();
+                    let checked_type = self.types.intern_target_carrier_type(carrier);
+                    let declaration = self.declarations.bind_target_carrier(claim, checked_type);
+                    self.target_facilities.insert(CheckedTargetCarrier::new(
+                        carrier,
+                        declaration,
+                        checked_type,
+                        module,
+                    ));
+                    hir_modules[module.index()]
+                        .as_mut()
+                        .expect("a carrier's environment module retains one HIR owner")
+                        .target_carriers
+                        .push(declaration);
+                    let inserted = self
+                        .claimed_declaration_spans
+                        .insert((module, claim.declaration().span()));
+                    assert!(inserted, "one authenticated carrier claim is bound once");
+                }
+                target_facilities::AuthenticatedTargetFacilityClaim::PointerConstructor(claim) => {
+                    let module = claim.module();
+                    let parameter = claim.parameter();
+                    let constructor = self.declarations.bind_target_pointer_constructor(claim);
+                    self.target_facilities.insert_pointer_constructor(
+                        CheckedTargetPointerConstructor::new(
+                            constructor,
+                            module,
+                            claim.type_declaration().name().span(),
+                            parameter.name().text().to_owned(),
+                            parameter.name().span(),
+                            parameter.annotation().map(|annotation| annotation.span()),
+                            self.types.type_classifier(),
+                        ),
+                    );
+                    hir_modules[module.index()]
+                        .as_mut()
+                        .expect("the C environment module retains one HIR owner")
+                        .target_pointer_constructors
+                        .push(constructor);
+                    let inserted = self
+                        .claimed_declaration_spans
+                        .insert((module, claim.declaration().span()));
+                    assert!(inserted, "one authenticated pointer claim is bound once");
+                }
+            }
         }
         self.target_facilities.assert_complete_for_activated_roles(
             environment_modules.iter().map(|module| module.role()),
@@ -5868,9 +6015,11 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// Demands the normalized compile-time value of one transparent alias.
     ///
     /// The complete declaration reference is the key because substitutions
-    /// will affect generic alias values.  The first provider accepts only the
-    /// empty environment and identifier initializers, but clients already use
-    /// the durable specialization-shaped query boundary.
+    /// will affect generic alias values. The current evaluator accepts the
+    /// empty environment and a narrow type-producing subset: identifiers,
+    /// qualified module types, authenticated `C.Ptr<T>` applications, and
+    /// function types. Clients already use the durable specialization-shaped
+    /// query boundary.
     fn query_alias_value(
         &mut self,
         parent_root: Option<&ActiveInferenceRoot>,
@@ -5950,8 +6099,9 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// Evaluates the deliberately narrow first alias-initializer subset.
     ///
     /// Parsing accepts every ordinary expression form supported by the CST.
-    /// Evaluation accepts an identifier or exact qualified module member that
-    /// resolves to a type value, or a recursively checked function type.
+    /// Evaluation accepts an identifier, an exact qualified module type, the
+    /// authenticated `C.Ptr<T>` application, or a recursively checked function
+    /// type.
     /// Keeping all other rejection here makes the prototype boundary explicit
     /// without redefining Lace's expression grammar around current compiler
     /// capability.
@@ -5963,7 +6113,9 @@ impl<'syntax> SemanticChecker<'syntax> {
         starting_scope: ScopeID,
     ) -> CompileTimeTerm {
         let identifier = match alias.value().unparenthesized() {
-            ExpressionSyntax::FunctionType(_) | ExpressionSyntax::MemberAccess(_) => {
+            ExpressionSyntax::FunctionType(_)
+            | ExpressionSyntax::MemberAccess(_)
+            | ExpressionSyntax::GenericApplication(_) => {
                 return self
                     .resolve_rigid_type_expression(
                         inference_root,
@@ -5985,7 +6137,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                         ),
                         Label::new(
                             alias.value().span(),
-                            "the alias evaluator accepts identifiers, qualified module types, and function-type expressions",
+                            "the alias evaluator accepts identifiers, qualified module types, C.Ptr applications, and function-type expressions",
                         ),
                     ),
                 );
@@ -6048,6 +6200,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::Alias(_) => self.query_alias_value(Some(inference_root), declaration),
             DeclContentKind::Function(_)
             | DeclContentKind::KernelIntrinsic(_)
+            | DeclContentKind::TargetPointerConstructor(_)
             | DeclContentKind::Generic(_)
             | DeclContentKind::GenericParameter(_)
             | DeclContentKind::FunctionParameter(_)
@@ -6854,7 +7007,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::Protocol(_)
             | DeclContentKind::FunctionRequirement(_)
             | DeclContentKind::FunctionRequirementParameter(_)
-            | DeclContentKind::Implementation(_) => false,
+            | DeclContentKind::Implementation(_)
+            | DeclContentKind::TargetPointerConstructor(_) => false,
         }
     }
 
@@ -7483,10 +7637,13 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// Identifiers use the selected lexical environment. A single member access
     /// whose unshadowed head resolves to a module uses exact direct-member type
     /// lookup; other member bases retain their ordinary value or unsupported
-    /// type-member meaning. Function types recursively preserve the same
-    /// environment for every parameter and result, including body-local and
-    /// telescope shadowing. Other expression categories remain explicit
-    /// capability diagnostics rather than being reinterpreted as types.
+    /// type-member meaning. The one admitted generic application selects the
+    /// exact authenticated `C.Ptr` member and recursively proves its pointee has
+    /// foreign object representation; it does not enable general generic type
+    /// application. Function types recursively preserve the same environment
+    /// for every parameter and result, including body-local and telescope
+    /// shadowing. Other expression categories remain explicit capability
+    /// diagnostics rather than being reinterpreted as types.
     ///
     fn resolve_type_expression(
         &mut self,
@@ -7511,80 +7668,23 @@ impl<'syntax> SemanticChecker<'syntax> {
                 self.resolve_function_type_expression(inference_root, function_type, environment)
             }
             ExpressionSyntax::MemberAccess(member) => {
-                if let ExpressionSyntax::Identifier(base) = member.base().unparenthesized() {
-                    if let Some(local) = environment.active_local_type_shadow(base.name().text()) {
-                        return self.diagnose_local_type_shadow(inference_root, base, local);
-                    }
-                    if let TypeExpressionResolutionEnvironment::Telescope(telescope) = environment {
-                        if telescope
-                            .parameter_syntax
-                            .iter()
-                            .any(|parameter| parameter.name().text() == base.name().text())
-                        {
-                            let resolved = self.resolve_type_identifier_in_environment(
-                                inference_root,
-                                base,
-                                environment,
-                            );
-                            if !resolved.contains_error() {
-                                self.diagnose_unsupported_type_expression(
-                                    inference_root,
-                                    expression,
-                                );
-                            }
-                            return self.types.error();
-                        }
-                    }
-                    if let NameLookup::Unique(candidate) = self
-                        .declarations
-                        .lookup(environment.starting_scope(), base.name().text())
-                    {
-                        let declaration = candidate.declaration();
-                        let is_function_parameter = self
-                            .declarations
-                            .content(declaration.content())
-                            .is_some_and(|content| {
-                                matches!(content.kind(), DeclContentKind::FunctionParameter(_))
-                            });
-                        if is_function_parameter {
-                            let diagnostic = Diagnostic::new(
-                                Severity::Error,
-                                format!(
-                                    "function parameter `{}` does not provide type members",
-                                    base.name().text()
-                                ),
-                                Label::new(
-                                    member.span(),
-                                    "this base is a runtime value, not a module namespace",
-                                ),
-                            );
-                            let diagnostic = if let Some(span) =
-                                self.diagnostic_name_span_for_declaration(declaration)
-                            {
-                                diagnostic.with_secondary_label(Label::new(
-                                    span,
-                                    "parameter declared here",
-                                ))
-                            } else {
-                                diagnostic
-                            };
-                            self.emit_inference_diagnostic(inference_root, diagnostic);
-                            return self.types.error();
-                        }
-                    }
-                    if let Some(module) = self
-                        .visible_module_namespace(environment.starting_scope(), base.name().text())
-                    {
-                        return self.resolve_qualified_module_type_member(
-                            inference_root,
-                            module,
-                            base.name().text(),
-                            member,
-                        );
-                    }
-                }
-                self.diagnose_unsupported_type_expression(inference_root, expression)
+                let Some(selection) = self.select_qualified_type_member(
+                    inference_root,
+                    member,
+                    expression,
+                    environment,
+                ) else {
+                    return self.types.error();
+                };
+                self.project_qualified_module_type_member(inference_root, selection, member)
             }
+            ExpressionSyntax::GenericApplication(application) => self
+                .resolve_target_pointer_type_application(
+                    inference_root,
+                    application,
+                    expression,
+                    environment,
+                ),
             _ => self.diagnose_unsupported_type_expression(inference_root, expression),
         }
     }
@@ -7619,14 +7719,129 @@ impl<'syntax> SemanticChecker<'syntax> {
         self.types.error()
     }
 
-    /// Resolves one exact direct module member as a type-valued declaration.
-    fn resolve_qualified_module_type_member(
+    /// Selects one exact direct module member after preserving shadow precedence.
+    fn select_qualified_type_member(
         &mut self,
         inference_root: &ActiveInferenceRoot,
-        module: ModuleID,
-        module_spelling: &str,
         member: &MemberAccessExpressionSyntax,
-    ) -> CheckedTypeTerm {
+        enclosing_expression: &ExpressionSyntax,
+        environment: TypeExpressionResolutionEnvironment<'_>,
+    ) -> Option<QualifiedTypeMemberSelection> {
+        let ExpressionSyntax::Identifier(base) = member.base().unparenthesized() else {
+            self.diagnose_unsupported_type_expression(inference_root, enclosing_expression);
+            return None;
+        };
+        if let Some(local) = environment.active_local_type_shadow(base.name().text()) {
+            self.diagnose_local_type_shadow(inference_root, base, local);
+            return None;
+        }
+        if let TypeExpressionResolutionEnvironment::Telescope(telescope) = environment {
+            if let Some(parameter) = telescope
+                .parameter_syntax
+                .iter()
+                .find(|parameter| parameter.name().text() == base.name().text())
+            {
+                let resolved =
+                    self.resolve_type_identifier_in_environment(inference_root, base, environment);
+                if !resolved.contains_error() {
+                    self.emit_inference_diagnostic(
+                        inference_root,
+                        Diagnostic::new(
+                            Severity::Error,
+                            format!(
+                                "generic parameter `{}` does not provide type members",
+                                base.name().text(),
+                            ),
+                            Label::new(
+                                member.span(),
+                                "this base is a type parameter, not a module namespace",
+                            ),
+                        )
+                        .with_secondary_label(Label::new(
+                            parameter.name().span(),
+                            "parameter declared here",
+                        )),
+                    );
+                }
+                return None;
+            }
+        }
+        if let NameLookup::Unique(candidate) = self
+            .declarations
+            .lookup(environment.starting_scope(), base.name().text())
+        {
+            let declaration = candidate.declaration();
+            let declaration_kind = self
+                .declarations
+                .content(declaration.content())
+                .map(|content| content.kind());
+            if matches!(declaration_kind, Some(DeclContentKind::GenericParameter(_))) {
+                let diagnostic = Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "generic parameter `{}` does not provide type members",
+                        base.name().text(),
+                    ),
+                    Label::new(
+                        member.span(),
+                        "this base is a type parameter, not a module namespace",
+                    ),
+                );
+                let diagnostic = match self.diagnostic_name_span_for_declaration(declaration) {
+                    Some(span) => {
+                        diagnostic.with_secondary_label(Label::new(span, "parameter declared here"))
+                    }
+                    None => diagnostic,
+                };
+                self.emit_inference_diagnostic(inference_root, diagnostic);
+                return None;
+            }
+            if matches!(
+                declaration_kind,
+                Some(DeclContentKind::FunctionParameter(_))
+            ) {
+                let diagnostic = Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "function parameter `{}` does not provide type members",
+                        base.name().text()
+                    ),
+                    Label::new(
+                        member.span(),
+                        "this base is a runtime value, not a module namespace",
+                    ),
+                );
+                let diagnostic = match self.diagnostic_name_span_for_declaration(declaration) {
+                    Some(span) => {
+                        diagnostic.with_secondary_label(Label::new(span, "parameter declared here"))
+                    }
+                    None => diagnostic,
+                };
+                self.emit_inference_diagnostic(inference_root, diagnostic);
+                return None;
+            }
+        }
+        let Some(module) =
+            self.visible_module_namespace(environment.starting_scope(), base.name().text())
+        else {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "qualified type base `{}` is not a visible module namespace",
+                        base.name().text(),
+                    ),
+                    Label::new(
+                        base.span(),
+                        "import the module or choose a visible module namespace",
+                    ),
+                ),
+            );
+            return None;
+        };
+
+        let module_spelling = base.name().text();
         let member_name = member.member().text();
         let lookup = self.lookup_direct_module_member(module, member_name);
         let declaration = match lookup {
@@ -7642,7 +7857,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                         ),
                     ),
                 );
-                return self.types.error();
+                return None;
             }
             NameLookup::Unique(candidate) => candidate.declaration(),
             NameLookup::Overloaded(overloads) => {
@@ -7655,30 +7870,183 @@ impl<'syntax> SemanticChecker<'syntax> {
                     ),
                 );
                 self.report_overload_use_diagnostic(inference_root, &overloads, diagnostic);
-                return self.types.error();
+                return None;
             }
         };
 
-        if let Some(checked_type) = self.type_term_from_declaration(inference_root, declaration) {
+        Some(QualifiedTypeMemberSelection {
+            module,
+            module_spelling: module_spelling.to_owned(),
+            declaration,
+        })
+    }
+
+    /// Projects one selected direct module member as an ordinary type value.
+    fn project_qualified_module_type_member(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        selection: QualifiedTypeMemberSelection,
+        member: &MemberAccessExpressionSyntax,
+    ) -> CheckedTypeTerm {
+        if self
+            .target_facilities
+            .pointer_constructor()
+            .is_some_and(|constructor| {
+                constructor.module() == selection.module
+                    && constructor.declaration() == selection.declaration
+            })
+        {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "type constructor `C.Ptr` requires one type argument",
+                    Label::new(member.span(), "apply this constructor as `C.Ptr<Pointee>`"),
+                ),
+            );
+            return self.types.error();
+        }
+
+        if let Some(checked_type) =
+            self.type_term_from_declaration(inference_root, selection.declaration)
+        {
             return checked_type;
         }
 
         let diagnostic = Diagnostic::new(
             Severity::Error,
-            format!("module member `{module_spelling}.{member_name}` is not a type"),
+            format!(
+                "module member `{}.{}` is not a type",
+                selection.module_spelling,
+                member.member().text(),
+            ),
             Label::new(
                 member.member().span(),
                 "this direct member does not denote a type",
             ),
         );
-        let diagnostic = if let Some(span) = self.diagnostic_name_span_for_declaration(declaration)
-        {
-            diagnostic.with_secondary_label(Label::new(span, "member declared here"))
-        } else {
-            diagnostic
-        };
+        let diagnostic =
+            if let Some(span) = self.diagnostic_name_span_for_declaration(selection.declaration) {
+                diagnostic.with_secondary_label(Label::new(span, "member declared here"))
+            } else {
+                diagnostic
+            };
         self.emit_inference_diagnostic(inference_root, diagnostic);
         self.types.error()
+    }
+
+    /// Resolves the one target-owned type application admitted by this epoch.
+    fn resolve_target_pointer_type_application(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        application: &GenericApplicationExpressionSyntax,
+        enclosing_expression: &ExpressionSyntax,
+        environment: TypeExpressionResolutionEnvironment<'_>,
+    ) -> CheckedTypeTerm {
+        let ExpressionSyntax::MemberAccess(member) = application.base().unparenthesized() else {
+            return self.diagnose_unsupported_type_expression(inference_root, enclosing_expression);
+        };
+        let Some(selection) = self.select_qualified_type_member(
+            inference_root,
+            member,
+            enclosing_expression,
+            environment,
+        ) else {
+            return self.types.error();
+        };
+        let Some(constructor) = self.target_facilities.pointer_constructor() else {
+            return self.diagnose_unsupported_type_expression(inference_root, enclosing_expression);
+        };
+        let constructor_id = constructor.id();
+        let constructor_module = constructor.module();
+        let constructor_declaration = constructor.declaration();
+        if selection.module != constructor_module
+            || selection.declaration != constructor_declaration
+        {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "module member `{}.{}` is not a type constructor",
+                        selection.module_spelling,
+                        member.member().text(),
+                    ),
+                    Label::new(
+                        member.span(),
+                        "this direct member cannot accept type arguments",
+                    ),
+                ),
+            );
+            return self.types.error();
+        }
+        if application.arguments().len() != 1 {
+            let angle_span = Span::new(
+                application.left_angle().span().source_id(),
+                application.left_angle().span().start(),
+                application.right_angle().span().end(),
+            )
+            .expect("a parsed generic application's delimiters are ordered");
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "type constructor `C.Ptr` requires exactly one type argument",
+                    Label::new(angle_span, "provide one foreign-object pointee type"),
+                ),
+            );
+            return self.types.error();
+        }
+
+        let argument = &application.arguments()[0];
+        let pointee = self.resolve_type_expression(inference_root, argument, environment);
+        let classification = self
+            .types
+            .classify_foreign_object_type(pointee)
+            .expect("resolved pointee types belong to the active semantic program");
+        let witness = match classification {
+            ForeignObjectTypeClassification::Proven(witness) => witness,
+            ForeignObjectTypeClassification::Poisoned => return self.types.error(),
+            ForeignObjectTypeClassification::UnprovenRigidParameter { declaration } => {
+                let name = self
+                    .declarations
+                    .binding_for_reference(declaration)
+                    .and_then(|binding| binding.name().text())
+                    .unwrap_or("<rigid-type-parameter>");
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!(
+                            "foreign object representation for rigid type parameter `{name}` is unproven"
+                        ),
+                        Label::new(
+                            argument.span(),
+                            "this parameter has no foreign-object-representation evidence",
+                        ),
+                    ),
+                );
+                return self.types.error();
+            }
+            ForeignObjectTypeClassification::NotRepresentable => {
+                let pointee_name = format_diagnostic_display(&self.types.display(pointee));
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!("type `{pointee_name}` does not have a foreign object representation"),
+                        Label::new(
+                            argument.span(),
+                            "only authenticated C/POSIX carriers and validated C.Ptr types are admitted",
+                        ),
+                    ),
+                );
+                return self.types.error();
+            }
+        };
+        self.types
+            .intern_target_pointer_type(constructor_id, witness)
+            .expect("authenticated constructor and pointee evidence share one semantic owner")
     }
 
     /// Projects type meaning from one already-selected declaration.
@@ -7711,6 +8079,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
             DeclContentKind::Function(_)
             | DeclContentKind::KernelIntrinsic(_)
+            | DeclContentKind::TargetPointerConstructor(_)
             | DeclContentKind::Generic(_)
             | DeclContentKind::GenericParameter(_)
             | DeclContentKind::FunctionParameter(_)
@@ -8292,6 +8661,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     module: self.module_layout.primary,
                     nominal_structs: Vec::new(),
                     target_carriers: Vec::new(),
+                    target_pointer_constructors: Vec::new(),
                     declarations: Vec::new(),
                 }),
             ),
@@ -9931,6 +10301,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::BuiltinType(_)
             | DeclContentKind::Struct(_)
             | DeclContentKind::TargetCarrier(_)
+            | DeclContentKind::TargetPointerConstructor(_)
             | DeclContentKind::GenericParameter(_)
             | DeclContentKind::FunctionParameter(_)
             | DeclContentKind::Protocol(_)
@@ -10025,6 +10396,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::BuiltinType(_)
             | DeclContentKind::Struct(_)
             | DeclContentKind::TargetCarrier(_)
+            | DeclContentKind::TargetPointerConstructor(_)
             | DeclContentKind::Function(_)
             | DeclContentKind::KernelIntrinsic(_)
             | DeclContentKind::Generic(_)
@@ -11265,6 +11637,17 @@ impl<'syntax> SemanticChecker<'syntax> {
                     checked_type.as_compile_time_term(),
                 ))
             }
+            ExpressionSyntax::GenericApplication(_) => {
+                let checked_type =
+                    self.resolve_body_type_expression(inference_root, expression, environment);
+                if checked_type.contains_error() {
+                    None
+                } else {
+                    Some(SpecializationArgument::CompileTime(
+                        checked_type.as_compile_time_term(),
+                    ))
+                }
+            }
             ExpressionSyntax::InfixOperatorSequence(sequence) => {
                 self.pre_check_compile_time_infix_sequence(inference_root, sequence, environment)
             }
@@ -11317,7 +11700,6 @@ impl<'syntax> SemanticChecker<'syntax> {
             | ExpressionSyntax::EmptyArrayLiteral(_)
             | ExpressionSyntax::Call(_)
             | ExpressionSyntax::UnsafeCall(_)
-            | ExpressionSyntax::GenericApplication(_)
             | ExpressionSyntax::Some(_)
             | ExpressionSyntax::Any(_)
             | ExpressionSyntax::TypeAscription(_) => {
@@ -11431,6 +11813,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::Function(_)
             | DeclContentKind::KernelIntrinsic(_)
             | DeclContentKind::Generic(_)
+            | DeclContentKind::TargetPointerConstructor(_)
             | DeclContentKind::Protocol(_)
             | DeclContentKind::FunctionRequirement(_)
             | DeclContentKind::FunctionRequirementParameter(_)
@@ -11790,7 +12173,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::Implementation(_)
             | DeclContentKind::BuiltinType(_)
             | DeclContentKind::Struct(_)
-            | DeclContentKind::TargetCarrier(_) => {
+            | DeclContentKind::TargetCarrier(_)
+            | DeclContentKind::TargetPointerConstructor(_) => {
                 self.emit_inference_diagnostic(
                     inference_root,
                     Diagnostic::new(

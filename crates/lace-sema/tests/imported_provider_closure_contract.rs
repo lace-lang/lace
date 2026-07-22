@@ -21,7 +21,8 @@ use lace_source::SourceManager;
 
 const C_CARRIERS: &str = "target(c_int) type Int;\n\
                           target(c_size) type Size;\n\
-                          target(c_raw_pointer) type RawPtr;\n";
+                          target(c_raw_pointer) type RawPtr;\n\
+                          target(c_pointer) type Ptr<T>;\n";
 const POSIX_CARRIERS: &str = "target(posix_ssize) type SSize;\n";
 
 #[test]

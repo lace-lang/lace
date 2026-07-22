@@ -1834,7 +1834,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::FunctionRequirementParameter(_)
             | DeclContentKind::Implementation(_)
             | DeclContentKind::BuiltinType(_)
-            | DeclContentKind::TargetCarrier(_) => None,
+            | DeclContentKind::TargetCarrier(_)
+            | DeclContentKind::TargetPointerConstructor(_) => None,
         }
     }
 

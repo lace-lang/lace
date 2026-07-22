@@ -8,3 +8,4 @@
 target(c_int) type Int;
 target(c_size) type Size;
 target(c_raw_pointer) type RawPtr;
+target(c_pointer) type Ptr<T>;

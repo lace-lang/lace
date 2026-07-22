@@ -6456,6 +6456,7 @@ mod tests {
                     "target(c_int) type Int;\n\
                      target(c_size) type Size;\n\
                      target(c_raw_pointer) type RawPtr;\n\
+                     target(c_pointer) type Ptr<T>;\n\
                      import POSIX\n",
                 ),
                 EnvironmentModuleRole::POSIX => component.with_test_source(
@@ -6652,6 +6653,7 @@ mod tests {
         let provider_source = "target(c_int) type Int;\n\
                                target(c_size) type Size;\n\
                                target(c_raw_pointer) type RawPtr;\n\
+                               target(c_pointer) type Ptr<T>;\n\
                                precedence Imported {}\n\
                                infix operator ^^ : Imported\n";
         let catalog = compiler_environment_component_catalog()

@@ -144,9 +144,13 @@ representation shape remains an ordinary Lace declaration with no C ABI.
 not select libc or any particular C implementation library. Availability also
 does not create source visibility: the initial surface requires an explicit
 `import C`, and never auto-imports this low-level module. `C.Ptr<T>` accepts only
-a type with a defined foreign object representation; it does not accept a
-borrow type, memory-reference type, or access qualifier as its generic
-argument. The initial type is an opaque carrier: Lace can receive it from one
+a type with a defined foreign object representation. The initial admitted set
+is the authenticated C and POSIX scalar or raw-pointer carriers, aliases that
+normalize to those identities, and recursively validated `C.Ptr<...>` types.
+Ordinary Lace scalars, structs, function types, classifiers, and unconstrained
+generic type parameters do not acquire foreign representation by resemblance.
+The argument also cannot be a borrow type, memory-reference type, or access
+qualifier. The initial type is an opaque carrier: Lace can receive it from one
 foreign call and pass it to another, but cannot construct an arbitrary address,
 dereference, index, compare, offset, or infer ownership, lifetime, aliasing,
 nullability, or access guarantees from it.

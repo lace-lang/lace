@@ -116,7 +116,7 @@ fn hosted_activation_follows_only_explicit_first_demand() {
         "<lace-posix>",
     );
     assert_ne!(components[1].source_id(), components[2].source_id());
-    assert_eq!(components[1].module().declarations().len(), 3);
+    assert_eq!(components[1].module().declarations().len(), 4);
     assert_eq!(components[2].module().declarations().len(), 1);
 
     let program = &both.checked_programs()[0];
@@ -277,7 +277,7 @@ fn minimal_imports_distinguish_known_unavailable_modules_from_unknown_names() {
 }
 
 #[test]
-fn unused_carriers_leave_llvm_and_native_dependency_axes_unchanged() {
+fn unused_target_type_metadata_leaves_llvm_and_native_dependencies_unchanged() {
     if !host_provides_foreign_module_shells() {
         return;
     }
@@ -293,7 +293,7 @@ fn unused_carriers_leave_llvm_and_native_dependency_axes_unchanged() {
             [path],
             CompileOptions::new(Target::Host, profile, EmitKind::LLVMIR),
         )
-        .expect("unused target-carrier metadata should lower")
+        .expect("unused target-type metadata should lower")
     };
     let minimal_pure = llvm(&pure_path, EnvironmentProfile::MinimalHostTest);
     let hosted_pure = llvm(&pure_path, EnvironmentProfile::HostedNativeTest);

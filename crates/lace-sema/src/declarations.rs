@@ -36,7 +36,10 @@ use lace_syntax::{
 
 use crate::kernel::{CheckedKernelIntrinsicClaim, ValidatedKernelTypeClaim};
 use crate::modules::SemanticModuleLayout;
-use crate::target_facilities::{TargetCarrier, ValidatedTargetCarrierClaim};
+use crate::target_facilities::{
+    AuthenticatedTargetPointerConstructorClaim, TargetCarrier, TargetPointerConstructorID,
+    ValidatedTargetCarrierClaim,
+};
 use crate::{
     CheckedKernelIntrinsicSignature, CheckedTypeTerm, CompileTimeNormalForm, ConformanceEvidence,
     DeclBindingID, DeclContentID, KernelIntrinsic, KernelPrimitiveTypeRole, ModuleID, ScopeID,
@@ -83,6 +86,8 @@ pub enum IndexedSyntaxKind {
     KernelFunctionDeclaration,
     /// An authenticated target-owned carrier type declaration occurrence.
     TargetCarrierDeclaration,
+    /// The authenticated target-owned `C.Ptr` constructor occurrence.
+    TargetPointerConstructorDeclaration,
     /// An alias declaration occurrence.
     AliasDeclaration,
     /// A function declaration occurrence.
@@ -400,6 +405,8 @@ pub enum DeclContentKind {
     KernelIntrinsic(KernelIntrinsicDeclContent),
     /// A target-owned carrier authenticated from an exact environment component.
     TargetCarrier(TargetCarrierDeclContent),
+    /// The target-owned `C.Ptr` constructor authenticated from the C component.
+    TargetPointerConstructor(TargetPointerConstructorDeclContent),
 }
 
 /// Concrete content for a transparent compile-time alias.
@@ -453,6 +460,24 @@ impl TargetCarrierDeclContent {
     /// Returns the canonical checked type introduced by this declaration.
     pub fn checked_type(self) -> CheckedTypeTerm {
         self.checked_type
+    }
+}
+
+/// Declaration content for the authenticated target-owned pointer constructor.
+///
+/// This content is intentionally distinct from [`GenericDeclContent`]. Its
+/// written binder is metadata on the target-facility registry, while the exact
+/// authenticated constructor identity is the only authority used at an
+/// application site.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TargetPointerConstructorDeclContent {
+    constructor: TargetPointerConstructorID,
+}
+
+impl TargetPointerConstructorDeclContent {
+    /// Returns the exact authenticated constructor identity.
+    pub fn constructor(self) -> TargetPointerConstructorID {
+        self.constructor
     }
 }
 
@@ -3471,6 +3496,56 @@ impl DeclarationIndex {
         });
         self.insert_binding_into_scope(binding_id);
         self.reference_to_content(content_id)
+    }
+
+    /// Binds one fully authenticated `C.Ptr` claim into its exact module.
+    ///
+    /// The claim carries both structural validation and the exact kernel-`Type`
+    /// classifier proof. It is the capability that seals the newly allocated
+    /// declaration reference as a target-pointer constructor; no structural
+    /// claim or general `DeclRef` can manufacture that identity.
+    pub(crate) fn bind_target_pointer_constructor(
+        &mut self,
+        claim: AuthenticatedTargetPointerConstructorClaim<'_>,
+    ) -> TargetPointerConstructorID {
+        let module = claim.module();
+        let declaration = claim.declaration();
+        let type_declaration = claim.type_declaration();
+        let containing_scope = self
+            .module_scope_for(module)
+            .expect("an authenticated pointer module retains its root scope");
+        let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+        self.syntaxes.push(IndexedSyntax {
+            origin: SourceSyntaxOrigin {
+                code_block_index: claim.code_block_index(),
+                span: declaration.span(),
+            },
+            kind: IndexedSyntaxKind::TargetPointerConstructorDeclaration,
+        });
+        let binding_id = DeclBindingID::new(self.program, self.bindings.len());
+        let content_id = DeclContentID::new(self.program, self.contents.len());
+        let declaration = self.reference_to_content(content_id);
+        let constructor = claim.constructor_id(declaration);
+
+        self.bindings.push(DeclBinding {
+            origin: DeclOrigin::TargetFacility(syntax_id),
+            module,
+            name: DeclName::named(
+                type_declaration.name().text(),
+                Some(type_declaration.name().span()),
+            ),
+            containing_scope,
+            outermost_content: content_id,
+        });
+        self.contents.push(DeclContent {
+            binding: binding_id,
+            outer_content: None,
+            kind: DeclContentKind::TargetPointerConstructor(TargetPointerConstructorDeclContent {
+                constructor,
+            }),
+        });
+        self.insert_binding_into_scope(binding_id);
+        constructor
     }
 
     /// Binds one validated intrinsic claim and its checked source signature.

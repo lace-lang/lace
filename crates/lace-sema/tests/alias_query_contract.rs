@@ -200,7 +200,7 @@ fn unsupported_alias_expressions_are_rejected_after_parsing() {
     );
     assert_eq!(
         diagnostic.primary().message(),
-        "the alias evaluator accepts identifiers, qualified module types, and function-type expressions"
+        "the alias evaluator accepts identifiers, qualified module types, C.Ptr applications, and function-type expressions"
     );
 }
 

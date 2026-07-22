@@ -28,7 +28,7 @@ use crate::declarations::DeclRef;
 use crate::identity::{
     FunctionTypeID, ProtocolPropositionID, SemanticProgramID, StructID, TypeAddress, TypeID,
 };
-use crate::target_facilities::TargetCarrier;
+use crate::target_facilities::{TargetCarrier, TargetPointerConstructorID};
 
 /// One compiler-known type in the bootstrap declaration graph.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -116,6 +116,11 @@ pub enum TypeData {
     /// This variant preserves semantic identity only. Its ABI layout remains a
     /// fact of the checked program's resolved target description.
     TargetCarrier(TargetCarrier),
+    /// One application of the authenticated target-owned `C.Ptr` constructor.
+    ///
+    /// Both identities are canonical and program-owned. Physical pointer layout
+    /// remains target evidence rather than semantic type data.
+    TargetPointer(TargetPointerTypeData),
     /// The type denoted by a rigid generic parameter.
     ///
     /// This case exists only after checking has proven that the parameter's
@@ -123,6 +128,73 @@ pub enum TypeData {
     /// representable as [`CompileTimeTerm::RigidParameter`] without receiving
     /// a semantic type identity.
     RigidParameterType(DeclRef),
+}
+
+/// Canonical identity data for one target-owned checked pointer type.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct TargetPointerTypeData {
+    constructor: TargetPointerConstructorID,
+    pointee: TypeID,
+}
+
+impl TargetPointerTypeData {
+    fn new(constructor: TargetPointerConstructorID, pointee: TypeID) -> Self {
+        Self {
+            constructor,
+            pointee,
+        }
+    }
+
+    /// Returns the exact authenticated constructor declaration identity.
+    pub fn constructor(self) -> TargetPointerConstructorID {
+        self.constructor
+    }
+
+    /// Returns the canonical semantic identity of the admitted pointee.
+    pub fn pointee(self) -> TypeID {
+        self.pointee
+    }
+}
+
+/// Representation evidence carried by a successful foreign-object judgment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ForeignObjectRepresentation {
+    /// One authenticated C or POSIX scalar/raw-pointer carrier.
+    TargetCarrier(TargetCarrier),
+    /// One pointer application whose pointee was proved before interning.
+    TargetPointer(TargetPointerTypeData),
+}
+
+/// Proof that one canonical checked type has a foreign object representation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ForeignObjectTypeWitness {
+    checked_type: CheckedTypeTerm,
+    representation: ForeignObjectRepresentation,
+}
+
+impl ForeignObjectTypeWitness {
+    /// Returns the canonical checked type proved by this witness.
+    pub fn checked_type(self) -> CheckedTypeTerm {
+        self.checked_type
+    }
+
+    /// Returns the authenticated representation source behind the proof.
+    pub fn representation(self) -> ForeignObjectRepresentation {
+        self.representation
+    }
+}
+
+/// Complete source-level outcome of a foreign-object representation judgment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ForeignObjectTypeClassification {
+    /// The checked type carries authenticated representation evidence.
+    Proven(ForeignObjectTypeWitness),
+    /// An earlier source diagnostic poisoned the candidate type.
+    Poisoned,
+    /// A rigid type parameter has no foreign-representation constraint evidence.
+    UnprovenRigidParameter { declaration: DeclRef },
+    /// The resolved concrete type is outside the admitted foreign object set.
+    NotRepresentable,
 }
 
 /// One canonical parameter slot shared by callable and function-type identity.
@@ -711,6 +783,7 @@ impl TypeStore {
                     BuiltinType::Unit | BuiltinType::Bool | BuiltinType::Int | BuiltinType::Int32
                 ) | TypeData::Struct(_)
                     | TypeData::TargetCarrier(_)
+                    | TypeData::TargetPointer(_)
                     | TypeData::RigidParameterType(_)
             )
         )
@@ -754,6 +827,7 @@ impl TypeStore {
             TypeData::Function(_) => Ok(self.type_classifier()),
             TypeData::Struct(_) => Ok(self.type_classifier()),
             TypeData::TargetCarrier(_) => Ok(self.type_classifier()),
+            TypeData::TargetPointer(_) => Ok(self.type_classifier()),
             TypeData::RigidParameterType(_) => Ok(self.type_classifier()),
         }
     }
@@ -871,6 +945,67 @@ impl TypeStore {
     pub(crate) fn intern_target_carrier_type(&self, carrier: TargetCarrier) -> CheckedTypeTerm {
         let type_id = self.intern(TypeData::TargetCarrier(carrier));
         self.checked_type(type_id)
+    }
+
+    /// Classifies whether a canonical type may occupy one C object slot.
+    ///
+    /// This judgment deliberately excludes ordinary Lace data types. A target
+    /// carrier is authenticated before its `TypeData` can be interned, while a
+    /// target pointer is interned only by consuming an earlier pointee witness.
+    /// The latter therefore forms an inductive proof without reopening an
+    /// arbitrary type graph. Foreign program handles remain invariant errors,
+    /// distinct from valid source types that simply lack representation.
+    pub fn classify_foreign_object_type(
+        &self,
+        checked_type: CheckedTypeTerm,
+    ) -> Result<ForeignObjectTypeClassification, TypeStoreError> {
+        self.validate_checked_type(checked_type)?;
+        if self.is_error(checked_type) {
+            return Ok(ForeignObjectTypeClassification::Poisoned);
+        }
+
+        let representation = match self
+            .data(checked_type.type_id())
+            .expect("an owner-validated type should resolve")
+        {
+            TypeData::TargetCarrier(carrier) => ForeignObjectRepresentation::TargetCarrier(carrier),
+            TypeData::TargetPointer(pointer) => ForeignObjectRepresentation::TargetPointer(pointer),
+            TypeData::RigidParameterType(declaration) => {
+                return Ok(ForeignObjectTypeClassification::UnprovenRigidParameter { declaration });
+            }
+            TypeData::Error => return Ok(ForeignObjectTypeClassification::Poisoned),
+            TypeData::Builtin(_)
+            | TypeData::Universe(_)
+            | TypeData::ProtocolProposition(_)
+            | TypeData::Function(_)
+            | TypeData::Struct(_) => {
+                return Ok(ForeignObjectTypeClassification::NotRepresentable);
+            }
+        };
+        Ok(ForeignObjectTypeClassification::Proven(
+            ForeignObjectTypeWitness {
+                checked_type,
+                representation,
+            },
+        ))
+    }
+
+    /// Interns one pointer application after foreign-object evidence is known.
+    pub(crate) fn intern_target_pointer_type(
+        &self,
+        constructor: TargetPointerConstructorID,
+        pointee: ForeignObjectTypeWitness,
+    ) -> Result<CheckedTypeTerm, TypeStoreError> {
+        assert!(
+            constructor.belongs_to_program(self.program),
+            "a target pointer constructor must share its type store's semantic owner",
+        );
+        self.validate_checked_type(pointee.checked_type())?;
+        let type_id = self.intern(TypeData::TargetPointer(TargetPointerTypeData::new(
+            constructor,
+            pointee.checked_type().type_id(),
+        )));
+        Ok(self.checked_type(type_id))
     }
 
     fn checked_type(&self, type_id: TypeID) -> CheckedTypeTerm {
@@ -1061,6 +1196,14 @@ impl DiagnosticDisplay for TypeDisplay<'_> {
                     .unwrap_or("<struct>"),
             ),
             Some(TypeData::TargetCarrier(carrier)) => formatter.write_str(carrier.qualified_name()),
+            Some(TypeData::TargetPointer(pointer)) => {
+                formatter.write_str(pointer.constructor().qualified_name())?;
+                formatter.write_str("<")?;
+                self.store
+                    .display(self.store.checked_type(pointer.pointee()))
+                    .fmt_diagnostic(formatter)?;
+                formatter.write_str(">")
+            }
             Some(TypeData::RigidParameterType(declaration)) => formatter.write_str(
                 self.store
                     .rigid_parameter_names
@@ -1090,6 +1233,13 @@ impl fmt::Display for TypeDisplay<'_> {
                     .unwrap_or("<struct>"),
             ),
             Some(TypeData::TargetCarrier(carrier)) => formatter.write_str(carrier.qualified_name()),
+            Some(TypeData::TargetPointer(pointer)) => write!(
+                formatter,
+                "{}<{}>",
+                pointer.constructor().qualified_name(),
+                self.store
+                    .display(self.store.checked_type(pointer.pointee())),
+            ),
             Some(TypeData::RigidParameterType(declaration)) => formatter.write_str(
                 self.store
                     .rigid_parameter_names

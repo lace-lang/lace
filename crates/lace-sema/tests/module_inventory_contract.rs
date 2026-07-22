@@ -23,7 +23,8 @@ use lace_syntax::{parse_resolved_declaration_scrap_reference, DeclarationSyntax,
 
 const C_CARRIERS: &str = "target(c_int) type Int;\n\
                           target(c_size) type Size;\n\
-                          target(c_raw_pointer) type RawPtr;\n";
+                          target(c_raw_pointer) type RawPtr;\n\
+                          target(c_pointer) type Ptr<T>;\n";
 
 #[test]
 fn syntax_chunks_aggregate_into_one_primary_module() {
