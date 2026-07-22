@@ -1,20 +1,24 @@
 //! Generic-LIR staging contracts for checked foreign calls.
 //!
-//! Foreign declarations are semantic metadata until checked runtime code
-//! contains a call to one.
-//! Dormant metadata must not create an executable root or change ordinary LIR.
-//! A call occurrence, including one whose entire logical signature is Unit,
-//! needs the deferred later implementation call representation and therefore stops at generic
-//! LIR preflight. A call owns the representation failure of its direct carrier
-//! operands, but a nested foreign call is a distinct missing call capability
-//! and remains independently visible.
+//! Every admitted foreign declaration crosses into generic LIR as inert
+//! metadata, regardless of reachability. Dormant declarations may therefore
+//! change generic presentation, bindings, and declaration arenas, but must not
+//! change executable reachability, specialization, monomorphic output, LLVM,
+//! or native dependencies. A call occurrence, including one whose entire
+//! logical signature is Unit, needs the deferred later implementation call representation and
+//! therefore stops at generic-LIR preflight. A call owns the representation
+//! failure of its direct carrier operands, but a nested foreign call is a
+//! distinct missing call capability and remains independently visible.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
 
 use kernel_environment::parse_standard_kernel;
 use lace_frontend_test_support::parse_plain_module;
-use lace_ir::{dump_lir_program, lower_checked_program};
+use lace_ir::{
+    dump_monomorphic_lir, dump_monomorphization_plan, lower_checked_program, monomorphize_lir,
+    plan_monomorphic_specializations,
+};
 use lace_sema::{
     check_semantic_program, CheckedProgram, EnvironmentModuleRole, EnvironmentModuleSyntaxInput,
     KernelSyntaxInput, KnownEnvironmentModule, LogicalModuleSyntaxInput, ModuleSyntaxInput,
@@ -30,7 +34,7 @@ const C_SOURCE: &str = "target(c_int) type Int;\n\
                         target(c_equal) func equal(left lhs: Int, right rhs: Int) -> Bool;\n";
 
 #[test]
-fn unused_foreign_metadata_does_not_change_ordinary_generic_lir() {
+fn unused_foreign_metadata_does_not_change_executable_reachability() {
     if !host_supports_c_foreign_calls() {
         return;
     }
@@ -50,10 +54,24 @@ fn unused_foreign_metadata_does_not_change_ordinary_generic_lir() {
         ordinary_lir.functions().len(),
         foreign_lir.functions().len()
     );
-    assert_eq!(ordinary_lir.modules().len(), foreign_lir.modules().len());
+    let ordinary_plan = plan_monomorphic_specializations(&ordinary_lir)
+        .expect("ordinary main should have a finite specialization plan");
+    let foreign_plan = plan_monomorphic_specializations(&foreign_lir)
+        .expect("unused foreign metadata must not enter specialization planning");
     assert_eq!(
-        dump_lir_program(&ordinary_lir),
-        dump_lir_program(&foreign_lir)
+        dump_monomorphization_plan(&ordinary_lir, &ordinary_plan),
+        dump_monomorphization_plan(&foreign_lir, &foreign_plan),
+        "unused foreign metadata must not change planned reachability or instances",
+    );
+
+    let ordinary_monomorphic =
+        monomorphize_lir(&ordinary_lir).expect("ordinary main should monomorphize");
+    let foreign_monomorphic = monomorphize_lir(&foreign_lir)
+        .expect("unused foreign metadata needs no monomorphic representation");
+    assert_eq!(
+        dump_monomorphic_lir(&ordinary_monomorphic),
+        dump_monomorphic_lir(&foreign_monomorphic),
+        "unused foreign metadata must not change sealed runtime code",
     );
 }
 

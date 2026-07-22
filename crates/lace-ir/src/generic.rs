@@ -25,6 +25,15 @@
 //! focused boundary that rejects physical runtime representations it cannot
 //! yet provide.
 //!
+//! Foreign functions require two identities at this boundary. Their ordinary
+//! binding and declaration identities preserve the Lace callable selected by
+//! semantic checking. A separate foreign-declaration identity owns the exact
+//! symbol and ABI contract that later lowering needs. Keeping the two layers
+//! joined, but distinct, prevents a compatible shared native symbol from
+//! merging two logically different Lace declarations. The foreign inventory
+//! remains inert until an executable call refers to one of its entries: it
+//! supplies no function template, body, root, or native dependency by itself.
+//!
 //! Nominal structs follow the opposite identity rule: their arena identity, not
 //! their field shape, determines type equality. Complete ordered definitions
 //! retain logical field types and mutability. Generic LIR represents nominal
@@ -40,11 +49,14 @@
 //!
 
 use std::collections::HashSet;
+use std::fmt::{self, Write as _};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lace_sema::EnvironmentModuleRole;
 use lace_source::Span;
-use lace_target::TargetDescription;
+use lace_target::{
+    ABIIntegerLayout, ABIPointerLayout, ForeignCallingConvention, TargetDescription,
+};
 
 use crate::{
     GenericLIRFieldID, GenericLIRStoredField, GenericLIRStructDefinition,
@@ -152,6 +164,10 @@ define_arena_id!(
 define_arena_id!(
     /// Identifies one authenticated target-operation declaration retained as metadata.
     GenericLIRTargetOperationDeclarationID
+);
+define_arena_id!(
+    /// Identifies one checked foreign-function declaration retained as metadata.
+    GenericLIRForeignFunctionDeclarationID
 );
 define_arena_id!(
     /// Identifies one logical named or anonymous declaration binding.
@@ -272,6 +288,7 @@ pub struct GenericLIRProgram {
     target_carrier_declarations: Vec<GenericLIRTargetCarrierDeclaration>,
     target_pointer_constructor_declarations: Vec<GenericLIRTargetPointerConstructorDeclaration>,
     target_operation_declarations: Vec<GenericLIRTargetOperationDeclaration>,
+    foreign_function_declarations: Vec<GenericLIRForeignFunctionDeclaration>,
     modules: Vec<GenericLIRModule>,
     bindings: Vec<GenericLIRBinding>,
     declarations: Vec<GenericLIRDeclaration>,
@@ -298,6 +315,7 @@ pub(crate) struct GenericLIRProgramParts {
     pub(crate) target_pointer_constructor_declarations:
         Vec<GenericLIRTargetPointerConstructorDeclaration>,
     pub(crate) target_operation_declarations: Vec<GenericLIRTargetOperationDeclaration>,
+    pub(crate) foreign_function_declarations: Vec<GenericLIRForeignFunctionDeclaration>,
     pub(crate) modules: Vec<GenericLIRModule>,
     pub(crate) bindings: Vec<GenericLIRBinding>,
     pub(crate) declarations: Vec<GenericLIRDeclaration>,
@@ -336,6 +354,7 @@ impl GenericLIRProgram {
             target_carrier_declarations: parts.target_carrier_declarations,
             target_pointer_constructor_declarations: parts.target_pointer_constructor_declarations,
             target_operation_declarations: parts.target_operation_declarations,
+            foreign_function_declarations: parts.foreign_function_declarations,
             modules: parts.modules,
             bindings: parts.bindings,
             declarations: parts.declarations,
@@ -419,6 +438,29 @@ impl GenericLIRProgram {
         self.struct_definitions[index] = definition;
     }
 
+    /// Replaces one foreign metadata record and repeats the publication seal.
+    ///
+    /// Production construction cannot mutate a published program. This hook
+    /// lets white-box tests corrupt one independently checked axis at a time and
+    /// prove that the whole-program invariants reject it.
+    #[cfg(test)]
+    fn replace_test_foreign_function_declaration(
+        &mut self,
+        declaration: GenericLIRForeignFunctionDeclaration,
+    ) {
+        let index = declaration.id().index();
+        assert_eq!(
+            self.foreign_function_declarations
+                .get(index)
+                .expect("a replacement foreign declaration belongs to this program")
+                .id(),
+            declaration.id(),
+            "a replacement preserves its exact foreign declaration identity",
+        );
+        self.foreign_function_declarations[index] = declaration;
+        self.assert_structural_invariants();
+    }
+
     /// Checks the cross-arena facts that make substitution and evidence
     /// consumption deterministic for every later phase.
     ///
@@ -428,6 +470,7 @@ impl GenericLIRProgram {
     fn assert_structural_invariants(&self) {
         self.assert_arena_identity_invariants();
         self.assert_target_metadata_invariants();
+        self.assert_foreign_function_declaration_invariants();
 
         let empty_environments = self
             .environments
@@ -571,6 +614,11 @@ impl GenericLIRProgram {
             self.target_operation_declarations,
             GenericLIRTargetOperationDeclarationID,
             "target operation"
+        );
+        assert_arena_ids!(
+            self.foreign_function_declarations,
+            GenericLIRForeignFunctionDeclarationID,
+            "foreign function declaration"
         );
         assert_arena_ids!(self.bindings, GenericLIRBindingID, "binding");
         assert_arena_ids!(self.declarations, GenericLIRDeclarationID, "declaration");
@@ -794,6 +842,131 @@ impl GenericLIRProgram {
         );
     }
 
+    /// Proves that foreign metadata preserves both logical declaration identity
+    /// and the independently checked external-symbol contract.
+    fn assert_foreign_function_declaration_invariants(&self) {
+        let mut first_contract_by_symbol =
+            std::collections::HashMap::<&[u8], &GenericLIRForeignSymbolContract>::new();
+
+        for foreign in &self.foreign_function_declarations {
+            self.assert_foreign_function_declaration_invariant(foreign);
+
+            let contract = foreign.linkage().symbol_contract();
+            let symbol = contract.symbol().as_bytes();
+            if let Some(first) = first_contract_by_symbol.get(symbol) {
+                assert_eq!(
+                    *first, contract,
+                    "equal exact foreign symbols retain one compatible checked contract",
+                );
+            } else {
+                first_contract_by_symbol.insert(symbol, contract);
+            }
+        }
+    }
+
+    /// Checks one declaration without reopening semantic lookup or ABI admission.
+    fn assert_foreign_function_declaration_invariant(
+        &self,
+        foreign: &GenericLIRForeignFunctionDeclaration,
+    ) {
+        let declaration = self
+            .declaration(foreign.declaration())
+            .expect("a foreign record's Lace declaration belongs to its generic LIR program");
+        assert_eq!(
+            declaration.kind(),
+            GenericLIRDeclarationKind::ForeignFunction(foreign.id()),
+            "a foreign record and its Lace declaration point to one another",
+        );
+        let binding = self
+            .binding(declaration.binding())
+            .expect("a foreign Lace declaration retains its named binding");
+        assert_eq!(
+            binding.outermost_content(),
+            foreign.declaration(),
+            "a foreign function is its named binding's direct outermost content",
+        );
+        assert!(
+            declaration.outer_content().is_none(),
+            "the initial nongeneric foreign function has no enclosing content layer",
+        );
+        assert!(
+            self.modules
+                .iter()
+                .all(|module| !module.bindings().contains(&binding.id())),
+            "inert foreign bindings do not enter executable module presentation",
+        );
+        let GenericLIRBindingName::Named {
+            written_span: Some(name_span),
+            ..
+        } = binding.name()
+        else {
+            panic!("a foreign function retains its written Lace name")
+        };
+        assert_eq!(*name_span, foreign.name_span());
+        match binding.origin() {
+            GenericLIRBindingOrigin::PrimarySource { declaration_span }
+            | GenericLIRBindingOrigin::Environment {
+                declaration_span, ..
+            } => assert_eq!(declaration_span, foreign.declaration_span()),
+            GenericLIRBindingOrigin::Prelude { .. }
+            | GenericLIRBindingOrigin::Synthesized { .. }
+            | GenericLIRBindingOrigin::Kernel { .. } => {
+                panic!("foreign functions originate only in primary or environment source")
+            }
+        }
+
+        assert_foreign_source_spans(foreign);
+        assert_eq!(
+            foreign.signature().effects(),
+            LIRCallableEffects::UNSAFE,
+            "the initial foreign surface always requires unsafe authorization",
+        );
+        assert_eq!(
+            foreign.parameters().len(),
+            foreign.signature().parameters().len(),
+            "foreign source metadata parallels the canonical logical signature",
+        );
+        for (ordinal, (source, logical)) in foreign
+            .parameters()
+            .iter()
+            .zip(foreign.signature().parameters())
+            .enumerate()
+        {
+            assert_eq!(source.logical_ordinal(), ordinal);
+            assert_eq!(source.external_label(), logical.external_label());
+            assert_eq!(source.type_(), logical.type_());
+            self.term(logical.type_().term())
+                .expect("foreign logical parameter types belong to generic LIR");
+        }
+        self.term(foreign.signature().result_type().term())
+            .expect("a foreign logical result type belongs to generic LIR");
+
+        let contract = foreign.linkage().symbol_contract();
+        assert_eq!(
+            contract.target_description(),
+            self.target_description,
+            "foreign declarations retain the program's exact selected target",
+        );
+        assert!(
+            !contract.symbol().as_bytes().is_empty()
+                && !contract.symbol().as_bytes().contains(&0)
+                && std::str::from_utf8(contract.symbol().as_bytes()).is_ok(),
+            "checked foreign symbols remain nonempty NUL-free UTF-8 bytes",
+        );
+        assert!(
+            self.target_description
+                .supported_foreign_calling_conventions()
+                .contains(&contract.calling_convention()),
+            "foreign declarations retain a target-supported calling convention",
+        );
+        assert!(
+            self.target_description.c_abi().is_some(),
+            "the initial foreign declaration contract requires audited C ABI facts",
+        );
+
+        assert_foreign_abi_projection(self, foreign);
+    }
+
     fn assert_binding_invariants(&self, binding: &GenericLIRBinding) {
         let outermost = self
             .declaration(binding.outermost_content())
@@ -865,6 +1038,12 @@ impl GenericLIRProgram {
                     .function(id)
                     .expect("function content resolves its generic LIR function");
                 assert_eq!(function.declaration(), declaration.id());
+            }
+            GenericLIRDeclarationKind::ForeignFunction(id) => {
+                let foreign = self
+                    .foreign_function_declaration(id)
+                    .expect("foreign content resolves its generic LIR metadata");
+                assert_eq!(foreign.declaration(), declaration.id());
             }
             GenericLIRDeclarationKind::FunctionParameter {
                 function,
@@ -1508,6 +1687,14 @@ impl GenericLIRProgram {
         self.resolve(id.owner, id.index, &self.target_operation_declarations)
     }
 
+    /// Resolves a checked foreign-function declaration owned by this program.
+    pub fn foreign_function_declaration(
+        &self,
+        id: GenericLIRForeignFunctionDeclarationID,
+    ) -> Option<&GenericLIRForeignFunctionDeclaration> {
+        self.resolve(id.owner, id.index, &self.foreign_function_declarations)
+    }
+
     /// Resolves a module owned by this program.
     pub fn module(&self, id: GenericLIRModuleID) -> Option<&GenericLIRModule> {
         self.resolve(id.owner, id.index, &self.modules)
@@ -1642,6 +1829,11 @@ impl GenericLIRProgram {
         &self.target_operation_declarations
     }
 
+    /// Returns checked foreign functions in module-inventory and HIR declaration order.
+    pub fn foreign_function_declarations(&self) -> &[GenericLIRForeignFunctionDeclaration] {
+        &self.foreign_function_declarations
+    }
+
     /// Returns all logical bindings in stable arena order.
     pub fn bindings(&self) -> &[GenericLIRBinding] {
         &self.bindings
@@ -1661,6 +1853,147 @@ impl GenericLIRProgram {
     /// Returns all generic function templates in stable arena order.
     pub fn functions(&self) -> &[GenericLIRFunction] {
         &self.functions
+    }
+}
+
+/// Checks the source-provenance nesting copied for one foreign declaration.
+fn assert_foreign_source_spans(foreign: &GenericLIRForeignFunctionDeclaration) {
+    let contains = |outer: Span, inner: Span| {
+        outer.source_id() == inner.source_id()
+            && outer.start() <= inner.start()
+            && inner.end() <= outer.end()
+    };
+    let declaration_span = foreign.declaration_span();
+    assert!(contains(declaration_span, foreign.name_span()));
+    assert!(contains(declaration_span, foreign.signature_span()));
+    assert!(contains(foreign.signature_span(), foreign.name_span()));
+    assert!(contains(declaration_span, foreign.terminator_span()));
+    assert!(contains(declaration_span, foreign.linkage().clause_span()));
+    assert!(contains(
+        foreign.linkage().clause_span(),
+        foreign.linkage().calling_convention_span(),
+    ));
+    assert!(contains(
+        foreign.linkage().clause_span(),
+        foreign.linkage().symbol_span(),
+    ));
+
+    for parameter in foreign.parameters() {
+        assert!(contains(foreign.signature_span(), parameter.span()));
+        assert!(contains(parameter.span(), parameter.internal_name_span()));
+        assert!(contains(parameter.span(), parameter.type_span()));
+        assert_eq!(
+            parameter.external_label().is_some(),
+            parameter.external_label_span().is_some(),
+            "foreign source metadata retains a label span exactly when a label was written",
+        );
+        if let Some(label_span) = parameter.external_label_span() {
+            assert!(contains(parameter.span(), label_span));
+        }
+    }
+}
+
+/// Validates the relationship among logical, lowering, and compatibility views.
+///
+/// Semantic checking already decided ABI admissibility. The generic-LIR seal
+/// nevertheless verifies its copied evidence so a lowering bug cannot publish
+/// a mismatched logical ordinal or independently copied compatibility view.
+fn assert_foreign_abi_projection(
+    program: &GenericLIRProgram,
+    foreign: &GenericLIRForeignFunctionDeclaration,
+) {
+    let logical = foreign.signature();
+    let expected_slots = logical
+        .parameters()
+        .iter()
+        .enumerate()
+        .filter_map(|(ordinal, parameter)| {
+            foreign_abi_value_type_for_logical_type(program, parameter.type_()).map(|abi_type| {
+                GenericLIRForeignABIParameterSlot {
+                    logical_parameter_ordinal: ordinal,
+                    abi_type,
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        foreign.abi_lowering_signature().parameters(),
+        expected_slots,
+        "foreign ABI lowering preserves every non-Unit logical parameter ordinal",
+    );
+
+    let expected_result = foreign_abi_value_type_for_logical_type(program, logical.result_type())
+        .map_or(GenericLIRForeignABIResult::Void, |abi_type| {
+            GenericLIRForeignABIResult::Direct(abi_type)
+        });
+    assert_eq!(foreign.abi_lowering_signature().result(), expected_result);
+
+    let compatibility = foreign.abi_compatibility_signature();
+    assert_eq!(
+        compatibility.parameter_types(),
+        expected_slots
+            .iter()
+            .map(|slot| slot.abi_type())
+            .collect::<Vec<_>>(),
+        "foreign ABI compatibility removes only logical ordinals",
+    );
+    assert_eq!(compatibility.result(), expected_result);
+}
+
+/// Returns the selected-target ABI value corresponding to one logical type.
+///
+/// `None` is the exact `Unit` case. Every other initial foreign-signature type
+/// must be a target-owned carrier or recursive target pointer; encountering any
+/// other term after successful semantic checking is a compiler invariant bug.
+fn foreign_abi_value_type_for_logical_type(
+    program: &GenericLIRProgram,
+    type_: GenericLIRType,
+) -> Option<GenericLIRForeignABIValueType> {
+    let target = program.target_description();
+    let term = program
+        .term(type_.term())
+        .expect("a foreign logical type belongs to its generic LIR program");
+    match term.kind() {
+        GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::BuiltinType(
+            GenericLIRBuiltinType::Unit,
+        )) => None,
+        GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::TargetCarrierType(
+            carrier,
+        )) => match carrier {
+            GenericLIRTargetCarrier::CInt => Some(GenericLIRForeignABIValueType::Integer(
+                target
+                    .c_abi()
+                    .expect("C.Int requires selected C ABI facts")
+                    .int(),
+            )),
+            GenericLIRTargetCarrier::CSize => Some(GenericLIRForeignABIValueType::Integer(
+                target
+                    .c_abi()
+                    .expect("C.Size requires selected C ABI facts")
+                    .size(),
+            )),
+            GenericLIRTargetCarrier::CRawPointer => Some(GenericLIRForeignABIValueType::Pointer(
+                target
+                    .c_abi()
+                    .expect("C.RawPtr requires selected C ABI facts")
+                    .pointer(),
+            )),
+            GenericLIRTargetCarrier::POSIXSSize => Some(GenericLIRForeignABIValueType::Integer(
+                target
+                    .posix_abi()
+                    .expect("POSIX.SSize requires selected POSIX ABI facts")
+                    .ssize(),
+            )),
+        },
+        GenericLIRCompileTimeTermKind::TargetPointerType { .. } => {
+            Some(GenericLIRForeignABIValueType::Pointer(
+                target
+                    .c_abi()
+                    .expect("C.Ptr requires selected C ABI facts")
+                    .pointer(),
+            ))
+        }
+        _ => panic!("checked foreign signatures contain only Unit or target-owned object types"),
     }
 }
 
@@ -1802,6 +2135,8 @@ pub enum GenericLIRDeclarationKind {
     ///
     Struct(GenericLIRStructID),
     Function(GenericLIRFunctionID),
+    /// A bodyless checked foreign callable with separate linkage metadata.
+    ForeignFunction(GenericLIRForeignFunctionDeclarationID),
     FunctionParameter {
         function: GenericLIRDeclarationID,
         ordinal: usize,
@@ -2372,6 +2707,413 @@ impl GenericLIRTargetOperationParameter {
     /// Returns the structural logical type of this parameter.
     pub const fn type_(&self) -> GenericLIRType {
         self.type_
+    }
+}
+
+/// Exact decoded bytes of one foreign symbol in generic LIR.
+///
+/// Symbol identity is byte-oriented even though the initial source spelling
+/// decodes to UTF-8. Keeping this phase-owned value distinct from a Lace name
+/// prevents later native lowering from applying identifier normalization or
+/// source-spelling equality to an external entity.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct GenericLIRForeignSymbolName(Box<[u8]>);
+
+impl GenericLIRForeignSymbolName {
+    /// Copies checked symbol bytes across the semantic-to-LIR boundary.
+    pub(crate) fn from_checked_bytes(bytes: &[u8]) -> Self {
+        Self(bytes.into())
+    }
+
+    /// Returns the exact bytes that identify the external symbol.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Returns the exact decoded UTF-8 view admitted by the initial surface.
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0)
+            .expect("checked foreign symbol bytes remain valid UTF-8 in generic LIR")
+    }
+}
+
+/// Renders exact symbol bytes without allowing metadata to split dump lines.
+impl fmt::Display for GenericLIRForeignSymbolName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for character in self.as_str().chars() {
+            match character {
+                '\\' => formatter.write_str("\\\\")?,
+                '"' => formatter.write_str("\\\"")?,
+                '`' => formatter.write_str("\\u{60}")?,
+                '\n' => formatter.write_str("\\n")?,
+                '\r' => formatter.write_str("\\r")?,
+                '\t' => formatter.write_str("\\t")?,
+                '\0' => formatter.write_str("\\0")?,
+                '\u{2028}' => formatter.write_str("\\u{2028}")?,
+                '\u{2029}' => formatter.write_str("\\u{2029}")?,
+                control if control.is_control() => {
+                    write!(formatter, "\\u{{{:x}}}", control as u32)?;
+                }
+                ordinary => formatter.write_char(ordinary)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Target representation of one materialized foreign ABI value.
+///
+/// The layouts are sealed compiler-neutral target facts. Pointee identity and
+/// logical carrier identity remain in the separate logical signature.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum GenericLIRForeignABIValueType {
+    /// A signed or unsigned target-owned integer carrier.
+    Integer(ABIIntegerLayout),
+    /// A target-owned C-compatible object pointer.
+    Pointer(ABIPointerLayout),
+}
+
+/// ABI result representation after direct logical `Unit` normalization.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum GenericLIRForeignABIResult {
+    /// The logical result is `Unit` and contributes no ABI value.
+    Void,
+    /// The logical result produces one direct ABI value.
+    Direct(GenericLIRForeignABIValueType),
+}
+
+/// One materialized ABI parameter and its logical source position.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct GenericLIRForeignABIParameterSlot {
+    pub(crate) logical_parameter_ordinal: usize,
+    pub(crate) abi_type: GenericLIRForeignABIValueType,
+}
+
+impl GenericLIRForeignABIParameterSlot {
+    /// Returns the corresponding position in the complete logical signature.
+    pub const fn logical_parameter_ordinal(self) -> usize {
+        self.logical_parameter_ordinal
+    }
+
+    /// Returns the target representation of this materialized ABI slot.
+    pub const fn abi_type(self) -> GenericLIRForeignABIValueType {
+        self.abi_type
+    }
+}
+
+/// Ordinal-bearing target lowering view of one foreign signature.
+///
+/// Logical ordinals survive `Unit` erasure so call lowering can evaluate every
+/// source operand in order and then select only the materialized ABI values.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct GenericLIRForeignABILoweringSignature {
+    pub(crate) parameters: Box<[GenericLIRForeignABIParameterSlot]>,
+    pub(crate) result: GenericLIRForeignABIResult,
+}
+
+impl GenericLIRForeignABILoweringSignature {
+    /// Returns materialized slots in ascending logical-parameter order.
+    pub fn parameters(&self) -> &[GenericLIRForeignABIParameterSlot] {
+        &self.parameters
+    }
+
+    /// Returns the normalized ABI result representation.
+    pub const fn result(&self) -> GenericLIRForeignABIResult {
+        self.result
+    }
+}
+
+/// Ordinal-free ABI shape used to compare declarations of one exact symbol.
+///
+/// This view cannot drive argument evaluation or reconstruct the logical
+/// callable type. It says only which values cross the selected target ABI.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct GenericLIRForeignABICompatibilitySignature {
+    pub(crate) parameter_types: Box<[GenericLIRForeignABIValueType]>,
+    pub(crate) result: GenericLIRForeignABIResult,
+}
+
+impl GenericLIRForeignABICompatibilitySignature {
+    /// Returns materialized ABI parameter types without logical ordinals.
+    pub fn parameter_types(&self) -> &[GenericLIRForeignABIValueType] {
+        &self.parameter_types
+    }
+
+    /// Returns the normalized ABI result representation.
+    pub const fn result(&self) -> GenericLIRForeignABIResult {
+        self.result
+    }
+}
+
+/// Complete checked compatibility contract for one exact external symbol.
+///
+/// Distinct Lace declarations may carry equal values of this type. Equality
+/// authorizes a later native phase to share one external entity; it does not
+/// merge their declaration identities or their logical callable signatures.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct GenericLIRForeignSymbolContract {
+    pub(crate) symbol: GenericLIRForeignSymbolName,
+    pub(crate) target_description: TargetDescription,
+    pub(crate) calling_convention: ForeignCallingConvention,
+    pub(crate) compatibility_signature: GenericLIRForeignABICompatibilitySignature,
+}
+
+impl GenericLIRForeignSymbolContract {
+    /// Returns the exact decoded external symbol bytes.
+    pub fn symbol(&self) -> &GenericLIRForeignSymbolName {
+        &self.symbol
+    }
+
+    /// Returns the selected target evidence used to admit this contract.
+    pub const fn target_description(&self) -> TargetDescription {
+        self.target_description
+    }
+
+    /// Returns the target-supported foreign calling convention.
+    pub const fn calling_convention(&self) -> ForeignCallingConvention {
+        self.calling_convention
+    }
+
+    /// Returns the ordinal-free ABI compatibility view.
+    pub const fn compatibility_signature(&self) -> &GenericLIRForeignABICompatibilitySignature {
+        &self.compatibility_signature
+    }
+}
+
+/// Checked linkage contract together with its exact source provenance.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct GenericLIRForeignLinkage {
+    pub(crate) symbol_contract: GenericLIRForeignSymbolContract,
+    pub(crate) clause_span: Span,
+    pub(crate) calling_convention_span: Span,
+    pub(crate) symbol_span: Span,
+}
+
+impl GenericLIRForeignLinkage {
+    /// Returns the complete external-symbol compatibility contract.
+    pub const fn symbol_contract(&self) -> &GenericLIRForeignSymbolContract {
+        &self.symbol_contract
+    }
+
+    /// Returns the exact decoded external symbol bytes.
+    pub fn symbol(&self) -> &GenericLIRForeignSymbolName {
+        self.symbol_contract.symbol()
+    }
+
+    /// Returns the selected target evidence used to admit this linkage.
+    pub const fn target_description(&self) -> TargetDescription {
+        self.symbol_contract.target_description()
+    }
+
+    /// Returns the target-supported foreign calling convention.
+    pub const fn calling_convention(&self) -> ForeignCallingConvention {
+        self.symbol_contract.calling_convention()
+    }
+
+    /// Returns the complete source linkage-clause extent.
+    pub const fn clause_span(&self) -> Span {
+        self.clause_span
+    }
+
+    /// Returns the literal that selected the calling convention.
+    pub const fn calling_convention_span(&self) -> Span {
+        self.calling_convention_span
+    }
+
+    /// Returns the literal that supplied the external symbol.
+    pub const fn symbol_span(&self) -> Span {
+        self.symbol_span
+    }
+}
+
+/// One ordered parameter in a foreign function's canonical logical signature.
+///
+/// Only the external label and checked structural type participate in callable
+/// identity. Internal source names and their spans remain in the parallel
+/// [`GenericLIRForeignFunctionParameter`] inventory.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct GenericLIRForeignFunctionSignatureParameter {
+    pub(crate) external_label: Option<String>,
+    pub(crate) type_: GenericLIRType,
+}
+
+impl GenericLIRForeignFunctionSignatureParameter {
+    /// Returns the exact external label required at a call site.
+    pub fn external_label(&self) -> Option<&str> {
+        self.external_label.as_deref()
+    }
+
+    /// Returns the structural logical parameter type.
+    pub const fn type_(&self) -> GenericLIRType {
+        self.type_
+    }
+}
+
+/// Canonical logical callable signature of one foreign function.
+///
+/// This signature remains independent of both source parameter metadata and
+/// target ABI normalization. In particular, every logical `Unit` parameter
+/// remains present here even when it contributes no ABI slot.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct GenericLIRForeignFunctionSignature {
+    pub(crate) parameters: Box<[GenericLIRForeignFunctionSignatureParameter]>,
+    pub(crate) effects: LIRCallableEffects,
+    pub(crate) result_type: GenericLIRType,
+}
+
+impl GenericLIRForeignFunctionSignature {
+    /// Returns logical parameters in declaration order.
+    pub fn parameters(&self) -> &[GenericLIRForeignFunctionSignatureParameter] {
+        &self.parameters
+    }
+
+    /// Returns the checked callable effects.
+    pub const fn effects(&self) -> LIRCallableEffects {
+        self.effects
+    }
+
+    /// Returns the structural logical result type.
+    pub const fn result_type(&self) -> GenericLIRType {
+        self.result_type
+    }
+}
+
+/// Source metadata for one logical foreign-function parameter.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenericLIRForeignFunctionParameter {
+    pub(crate) logical_ordinal: usize,
+    pub(crate) external_label: Option<String>,
+    pub(crate) internal_name: String,
+    pub(crate) span: Span,
+    pub(crate) external_label_span: Option<Span>,
+    pub(crate) internal_name_span: Span,
+    pub(crate) type_span: Span,
+    pub(crate) type_: GenericLIRType,
+}
+
+impl GenericLIRForeignFunctionParameter {
+    /// Returns this parameter's position in the logical signature.
+    pub const fn logical_ordinal(&self) -> usize {
+        self.logical_ordinal
+    }
+
+    /// Returns the external call label, including keyword-shaped labels.
+    pub fn external_label(&self) -> Option<&str> {
+        self.external_label.as_deref()
+    }
+
+    /// Returns the declaration-local binding spelling.
+    pub fn internal_name(&self) -> &str {
+        &self.internal_name
+    }
+
+    /// Returns the complete parameter source extent.
+    pub const fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the external label span when one was written.
+    pub const fn external_label_span(&self) -> Option<Span> {
+        self.external_label_span
+    }
+
+    /// Returns the internal parameter name span.
+    pub const fn internal_name_span(&self) -> Span {
+        self.internal_name_span
+    }
+
+    /// Returns the required type-annotation expression span.
+    pub const fn type_span(&self) -> Span {
+        self.type_span
+    }
+
+    /// Returns the canonical logical parameter type.
+    pub const fn type_(&self) -> GenericLIRType {
+        self.type_
+    }
+}
+
+/// Inert generic-LIR metadata for one checked foreign function declaration.
+///
+/// `declaration` preserves the ordinary Lace name and declaration identity.
+/// This record separately preserves source metadata, the canonical logical
+/// signature, ordinal-bearing lowering evidence, and exact symbol contract.
+/// It does not represent executable code until a later call instruction names
+/// its dedicated foreign identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenericLIRForeignFunctionDeclaration {
+    pub(crate) id: GenericLIRForeignFunctionDeclarationID,
+    pub(crate) declaration: GenericLIRDeclarationID,
+    pub(crate) code_block_index: usize,
+    pub(crate) declaration_span: Span,
+    pub(crate) name_span: Span,
+    pub(crate) signature_span: Span,
+    pub(crate) terminator_span: Span,
+    pub(crate) parameters: Box<[GenericLIRForeignFunctionParameter]>,
+    pub(crate) signature: GenericLIRForeignFunctionSignature,
+    pub(crate) linkage: GenericLIRForeignLinkage,
+    pub(crate) abi_lowering_signature: GenericLIRForeignABILoweringSignature,
+}
+
+impl GenericLIRForeignFunctionDeclaration {
+    /// Returns this declaration's dedicated identity in the generic-LIR program.
+    pub const fn id(&self) -> GenericLIRForeignFunctionDeclarationID {
+        self.id
+    }
+
+    /// Returns the ordinary Lace declaration-content identity.
+    pub const fn declaration(&self) -> GenericLIRDeclarationID {
+        self.declaration
+    }
+
+    /// Returns the document-local code-block index containing the declaration.
+    pub const fn code_block_index(&self) -> usize {
+        self.code_block_index
+    }
+
+    /// Returns the complete foreign declaration source extent.
+    pub const fn declaration_span(&self) -> Span {
+        self.declaration_span
+    }
+
+    /// Returns the declared Lace name's source span.
+    pub const fn name_span(&self) -> Span {
+        self.name_span
+    }
+
+    /// Returns the logical callable signature's source extent.
+    pub const fn signature_span(&self) -> Span {
+        self.signature_span
+    }
+
+    /// Returns the required bodyless semicolon's source span.
+    pub const fn terminator_span(&self) -> Span {
+        self.terminator_span
+    }
+
+    /// Returns source metadata for every logical parameter, including `Unit`.
+    pub fn parameters(&self) -> &[GenericLIRForeignFunctionParameter] {
+        &self.parameters
+    }
+
+    /// Returns the canonical unnormalized Lace callable signature.
+    pub const fn signature(&self) -> &GenericLIRForeignFunctionSignature {
+        &self.signature
+    }
+
+    /// Returns exact linkage and source-literal evidence.
+    pub const fn linkage(&self) -> &GenericLIRForeignLinkage {
+        &self.linkage
+    }
+
+    /// Returns the ordinal-bearing ABI lowering view.
+    pub const fn abi_lowering_signature(&self) -> &GenericLIRForeignABILoweringSignature {
+        &self.abi_lowering_signature
+    }
+
+    /// Returns the ordinal-free ABI compatibility view.
+    pub const fn abi_compatibility_signature(&self) -> &GenericLIRForeignABICompatibilitySignature {
+        self.linkage.symbol_contract().compatibility_signature()
     }
 }
 
@@ -3089,5 +3831,123 @@ impl GenericLIRBranchDestination {
     /// Returns the ordered SSA operands supplied to the target's parameters.
     pub fn arguments(&self) -> &[GenericLIRValueID] {
         &self.arguments
+    }
+}
+
+#[cfg(test)]
+mod foreign_declaration_publication_tests {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    use lace_target::{resolve_target, ForeignCallingConvention, Target};
+
+    use super::*;
+
+    /// Builds two compatible logical identities for one exact external symbol.
+    fn foreign_program() -> Option<GenericLIRProgram> {
+        let target = resolve_target(Target::Host);
+        if target.c_abi().is_none()
+            || !target
+                .supported_foreign_calling_conventions()
+                .contains(&ForeignCallingConvention::C)
+        {
+            return None;
+        }
+
+        let fixture = crate::semantic_test_support::StandardKernelModule::parse(
+            "foreign-publication-invariants.lace",
+            "foreign(\"C\", symbol: \"shared_symbol\") unsafe func first(in value: Unit);\n\
+             foreign(\"C\", symbol: \"shared_symbol\") unsafe func second(with other: Unit);\n\
+             func main() -> Int32 { return 0 }\n",
+        );
+        let checked = lace_sema::check_module(fixture.kernel_input(), fixture.module())
+            .expect("the foreign publication fixture should pass semantic checking");
+        Some(
+            crate::lower_checked_program(&checked)
+                .expect("unused checked foreign metadata should lower generically"),
+        )
+    }
+
+    #[test]
+    fn publication_rejects_a_foreign_records_wrong_lace_declaration() {
+        let Some(mut program) = foreign_program() else {
+            return;
+        };
+        let [first, second] = program.foreign_function_declarations() else {
+            panic!("the fixture should contain two foreign declarations")
+        };
+        let first_declaration = first.declaration();
+        let mut malformed = second.clone();
+        malformed.declaration = first_declaration;
+
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            program.replace_test_foreign_function_declaration(malformed);
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn publication_rejects_an_abi_view_that_disagrees_with_logical_unit() {
+        let Some(mut program) = foreign_program() else {
+            return;
+        };
+        let pointer = program
+            .target_description()
+            .c_abi()
+            .expect("the guarded host has C ABI facts")
+            .pointer();
+        let mut malformed = program.foreign_function_declarations()[0].clone();
+        malformed
+            .linkage
+            .symbol_contract
+            .compatibility_signature
+            .parameter_types =
+            vec![GenericLIRForeignABIValueType::Pointer(pointer)].into_boxed_slice();
+
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            program.replace_test_foreign_function_declaration(malformed);
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn publication_rejects_source_metadata_with_the_wrong_logical_ordinal() {
+        let Some(mut program) = foreign_program() else {
+            return;
+        };
+        let mut malformed = program.foreign_function_declarations()[0].clone();
+        malformed.parameters[0].logical_ordinal = 1;
+
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            program.replace_test_foreign_function_declaration(malformed);
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn publication_rejects_source_metadata_with_a_missing_external_label_span() {
+        let Some(mut program) = foreign_program() else {
+            return;
+        };
+        let mut malformed = program.foreign_function_declarations()[0].clone();
+        malformed.parameters[0].external_label_span = None;
+
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            program.replace_test_foreign_function_declaration(malformed);
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn publication_rejects_a_foreign_programs_declaration_identity() {
+        let (Some(mut first), Some(second)) = (foreign_program(), foreign_program()) else {
+            return;
+        };
+        let mut malformed = first.foreign_function_declarations()[0].clone();
+        malformed.declaration = second.foreign_function_declarations()[0].declaration();
+
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            first.replace_test_foreign_function_declaration(malformed);
+        }))
+        .is_err());
     }
 }

@@ -1572,6 +1572,11 @@ impl LinkageEncoder<'_> {
             crate::GenericLIRDeclarationKind::Function(function) => {
                 self.function_identity(function)
             }
+            crate::GenericLIRDeclarationKind::ForeignFunction(_) => {
+                panic!(
+                    "foreign declaration identity does not enter specialization linkage before external-call planning"
+                )
+            }
             crate::GenericLIRDeclarationKind::FunctionParameter {
                 function, ordinal, ..
             } => fields(

@@ -13,32 +13,36 @@
 use std::collections::HashSet;
 use std::fmt::{self, Write};
 
+use lace_target::IntegerSignedness;
+
 use crate::{
     GenericLIRBinder, GenericLIRBinderPresentation, GenericLIRBindingID, GenericLIRBindingOrigin,
     GenericLIRBuiltinType, GenericLIRCallableReference, GenericLIRCompileTimeIntrinsic,
     GenericLIRCompileTimeTermID, GenericLIRCompileTimeTermKind, GenericLIRConcreteValue,
     GenericLIRDeclarationID, GenericLIRDeclarationKind, GenericLIRDeclarationReference,
-    GenericLIREvidence, GenericLIRFunction, GenericLIRFunctionReference, GenericLIRGeneric,
-    GenericLIRGenericReference, GenericLIRImplementationKind, GenericLIRImplementationReference,
-    GenericLIRInstruction, GenericLIRInstructionKind, GenericLIRKernelIntrinsic, GenericLIRModule,
-    GenericLIRProgram, GenericLIRProtocolConstructor, GenericLIRProtocolPropositionID,
-    GenericLIRRequirementImplementationReference, GenericLIRStructDefinition,
-    GenericLIRSubstitutionEnvironmentID, GenericLIRSubstitutionEnvironmentKind,
-    GenericLIRSynthesizedBindingRole, GenericLIRTerminator, GenericLIRTerminatorKind,
-    GenericLIRType, GenericLIRValueID,
+    GenericLIREvidence, GenericLIRForeignABIResult, GenericLIRForeignABIValueType,
+    GenericLIRForeignFunctionDeclaration, GenericLIRFunction, GenericLIRFunctionReference,
+    GenericLIRGeneric, GenericLIRGenericReference, GenericLIRImplementationKind,
+    GenericLIRImplementationReference, GenericLIRInstruction, GenericLIRInstructionKind,
+    GenericLIRKernelIntrinsic, GenericLIRModule, GenericLIRProgram, GenericLIRProtocolConstructor,
+    GenericLIRProtocolPropositionID, GenericLIRRequirementImplementationReference,
+    GenericLIRStructDefinition, GenericLIRSubstitutionEnvironmentID,
+    GenericLIRSubstitutionEnvironmentKind, GenericLIRSynthesizedBindingRole, GenericLIRTerminator,
+    GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID,
 };
 
 /// Formats one complete generic LIR program as a deterministic debug tree.
 ///
-/// Activated target declarations appear first as inert kind-local metadata
-/// sections, followed by modules explicitly presented by the program. Referenced
-/// prelude, synthesized, and kernel declarations are still resolved for names,
-/// types, call targets, propositions, and evidence without gaining top-level
-/// presentation membership.
+/// Activated target declarations appear first as inert kind-local metadata,
+/// followed by the checked foreign inventory and modules explicitly presented
+/// by the program. Referenced prelude, synthesized, and kernel declarations are
+/// still resolved for names, types, call targets, propositions, and evidence
+/// without gaining top-level presentation membership.
 pub fn dump_lir_program(program: &GenericLIRProgram) -> String {
     let mut dumper = GenericLIRTreeDumper::new(program);
 
     dumper.dump_target_metadata();
+    dumper.dump_foreign_declarations();
     for module in program.modules() {
         dumper.dump_module(module);
     }
@@ -122,6 +126,109 @@ impl<'program> GenericLIRTreeDumper<'program> {
         }
     }
 
+    /// Writes inert foreign declarations after the target vocabulary they use.
+    ///
+    /// The logical line retains Lace identity and source parameter structure.
+    /// The two indented ABI lines make direct `Unit` erasure observable without
+    /// allowing either ABI view to replace that logical callable signature.
+    fn dump_foreign_declarations(&mut self) {
+        if self.program.foreign_function_declarations().is_empty() {
+            return;
+        }
+
+        self.line("foreign declarations");
+        self.indented(|dumper| {
+            for foreign in dumper.program.foreign_function_declarations() {
+                dumper.dump_foreign_declaration(foreign);
+            }
+        });
+    }
+
+    fn dump_foreign_declaration(&mut self, foreign: &GenericLIRForeignFunctionDeclaration) {
+        let declaration = self
+            .program
+            .declaration(foreign.declaration())
+            .expect("foreign metadata retains its ordinary Lace declaration");
+        let binding = self
+            .program
+            .binding(declaration.binding())
+            .expect("a foreign declaration retains its named binding");
+        let name = binding
+            .name()
+            .text()
+            .expect("a foreign declaration has a written Lace name");
+        let origin = match binding.origin() {
+            GenericLIRBindingOrigin::PrimarySource { .. } => "primary".to_owned(),
+            GenericLIRBindingOrigin::Environment { role, .. } => {
+                format!("environment {}", role.stable_name())
+            }
+            GenericLIRBindingOrigin::Prelude { .. }
+            | GenericLIRBindingOrigin::Synthesized { .. }
+            | GenericLIRBindingOrigin::Kernel { .. } => {
+                unreachable!("generic-LIR validation restricts foreign declaration origins")
+            }
+        };
+        let parameters = foreign
+            .parameters()
+            .iter()
+            .map(|parameter| {
+                let names = parameter.external_label().map_or_else(
+                    || parameter.internal_name().to_owned(),
+                    |label| format!("{label} {}", parameter.internal_name()),
+                );
+                format!("{names}: {}", self.render_type(parameter.type_()))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let contract = foreign.linkage().symbol_contract();
+        let unsafe_prefix = if foreign
+            .signature()
+            .effects()
+            .requires_unsafe_authorization()
+        {
+            "unsafe "
+        } else {
+            ""
+        };
+        self.line(format_args!(
+            "{origin} {unsafe_prefix}foreign function {name} [{} symbol: \"{}\"]({parameters}) -> {}",
+            contract.calling_convention().name(),
+            contract.symbol(),
+            self.render_type(foreign.signature().result_type()),
+        ));
+        self.indented(|dumper| {
+            let lowering_parameters = foreign
+                .abi_lowering_signature()
+                .parameters()
+                .iter()
+                .map(|slot| {
+                    format!(
+                        "#{}: {}",
+                        slot.logical_parameter_ordinal(),
+                        render_foreign_abi_value_type(slot.abi_type()),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            dumper.line(format_args!(
+                "ABI lowering ({lowering_parameters}) -> {}",
+                render_foreign_abi_result(foreign.abi_lowering_signature().result()),
+            ));
+
+            let compatibility_parameters = foreign
+                .abi_compatibility_signature()
+                .parameter_types()
+                .iter()
+                .map(|type_| render_foreign_abi_value_type(*type_))
+                .collect::<Vec<_>>()
+                .join(", ");
+            dumper.line(format_args!(
+                "ABI compatibility ({compatibility_parameters}) -> {}",
+                render_foreign_abi_result(foreign.abi_compatibility_signature().result()),
+            ));
+        });
+    }
+
     fn dump_module(&mut self, module: &GenericLIRModule) {
         self.line("module");
         self.indented(|dumper| {
@@ -165,6 +272,13 @@ impl<'program> GenericLIRTreeDumper<'program> {
                     .function(function)
                     .expect("function declaration content resolves its template");
                 self.dump_function(function);
+            }
+            GenericLIRDeclarationKind::ForeignFunction(foreign) => {
+                let foreign = self
+                    .program
+                    .foreign_function_declaration(foreign)
+                    .expect("foreign declaration content resolves its metadata");
+                self.dump_foreign_declaration(foreign);
             }
             GenericLIRDeclarationKind::Generic(generic) => {
                 let generic = self
@@ -1022,6 +1136,36 @@ fn builtin_type_name(type_: GenericLIRBuiltinType) -> &'static str {
         GenericLIRBuiltinType::Protocol => "Protocol",
         GenericLIRBuiltinType::Type => "Type",
         GenericLIRBuiltinType::Unit => "Unit",
+    }
+}
+
+/// Returns one stable reader-facing ABI type spelling for debug presentation.
+fn render_foreign_abi_value_type(type_: GenericLIRForeignABIValueType) -> String {
+    match type_ {
+        GenericLIRForeignABIValueType::Integer(layout) => {
+            let signedness = match layout.signedness() {
+                IntegerSignedness::Signed => "signed",
+                IntegerSignedness::Unsigned => "unsigned",
+            };
+            format!(
+                "{signedness} {}-bit integer, {}-byte alignment",
+                layout.bit_width(),
+                layout.alignment_in_bytes(),
+            )
+        }
+        GenericLIRForeignABIValueType::Pointer(layout) => format!(
+            "{}-bit pointer, {}-byte alignment",
+            layout.bit_width(),
+            layout.alignment_in_bytes(),
+        ),
+    }
+}
+
+/// Returns one stable reader-facing ABI result spelling for debug presentation.
+fn render_foreign_abi_result(result: GenericLIRForeignABIResult) -> String {
+    match result {
+        GenericLIRForeignABIResult::Void => "void".to_owned(),
+        GenericLIRForeignABIResult::Direct(type_) => render_foreign_abi_value_type(type_),
     }
 }
 

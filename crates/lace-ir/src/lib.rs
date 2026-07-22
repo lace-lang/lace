@@ -17,11 +17,14 @@
 //! giving presentation order or display names semantic meaning.
 //! Before publishing that graph, lowering preserves selected-target evidence,
 //! authenticated target declarations, and target-owned logical types and
-//! values without choosing physical ABI layouts. Direct foreign and target
-//! operation calls still return [`GenericLIRLoweringError`] diagnostics because
-//! their execution semantics belong to later increments. Logical types that
-//! lack a monomorphic runtime representation stop at that later publication
-//! seal. Neither boundary escapes a partial or silently incomplete program.
+//! values without choosing physical ABI layouts. Checked foreign declarations
+//! likewise retain distinct Lace identity, source provenance, logical
+//! signature, exact symbol contract, and both checked ABI views as inert
+//! metadata. Direct foreign and target-operation calls still return
+//! [`GenericLIRLoweringError`] diagnostics because their execution semantics
+//! belong to later increments. Logical types that lack a monomorphic runtime
+//! representation stop at that later publication seal. Neither boundary
+//! escapes a partial or silently incomplete program.
 //!
 //! Lowering is intentionally distinct from monomorphization. A generic body is
 //! translated once under rigid binders; calls retain a template identity plus

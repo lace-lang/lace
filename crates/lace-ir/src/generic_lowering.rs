@@ -6,9 +6,10 @@
 //! witnesses in semantic arenas. A backend-independent IR cannot borrow those
 //! arenas or reconstruct their decisions later: doing so would make lowering
 //! repeat lookup, inference, overload resolution, or conformance search. The
-//! translation must instead copy the complete reachable meaning into one new
-//! owner while preserving the distinction between declaration templates and
-//! references to those templates under substitutions.
+//! translation must instead copy both complete admitted metadata inventories
+//! and the complete reachable executable meaning into one new owner. Within
+//! the executable graph it must also preserve the distinction between
+//! declaration templates and references to those templates under substitutions.
 //!
 //! Two properties make this more than a tree walk. Calls may reach later,
 //! recursive, prelude, and implementation-owned functions, so identities must
@@ -27,16 +28,23 @@
 //! two-phase translation: every nominal identity is reserved before any checked
 //! field type is lowered, and complete definitions are populated afterward.
 //!
-//! Once preflight succeeds, [`Lowerer::lower`] makes graph dependencies
-//! explicit as an atomic sequence:
+//! Once preflight succeeds, [`Lowerer::lower`] makes inventory and graph
+//! dependencies explicit as an atomic sequence:
 //!
-//! 1. reserve presentation roots and all compiler-inventoried implementations;
-//! 2. discover the transitive executable-reference closure before linkage is
+//! 1. reserve target and foreign metadata identities in their checked
+//!    inventories, then populate target metadata needed by later type copying;
+//! 2. reserve presentation roots, nominal identities, and all
+//!    compiler-inventoried implementations without perturbing their established
+//!    order with inert foreign declarations;
+//! 3. join every foreign record to its ordinary Lace binding/declaration and
+//!    copy its logical, source, linkage, and independently checked ABI views;
+//! 4. discover the transitive executable-reference closure before linkage is
 //!    assigned;
-//! 3. populate declaration-shaped arenas to a fixed point;
-//! 4. lower each function body once under its retained generic environment;
-//! 5. populate any structure discovered while lowering bodies; and
-//! 6. publish the completed graph through generic-LIR validation.
+//! 5. populate declaration-shaped arenas to a fixed point;
+//! 6. lower each function body once under its retained generic environment;
+//! 7. populate any structure discovered while lowering bodies; and
+//! 8. publish the completed graph and inert inventories through generic-LIR
+//!    validation.
 //!
 //! Reservation and population are separate operations. Every `ensure_*`
 //! routine allocates an owner-qualified identity and records its semantic key;
@@ -54,14 +62,15 @@ use lace_sema::{
     BuiltinType, CallableEffects, CheckedModuleProvenance, CheckedProgram, CheckedTypeTerm,
     CompileTimeIntrinsic, CompileTimeNormalForm, ConcreteValue, ConformanceEvidence,
     ConformanceWitnessID, DeclBindingID, DeclContentID, DeclContentKind, DeclName, DeclOrigin,
-    DeclRef, EnvironmentModuleRole, FieldID, GenericConformanceRequirement,
-    GenericParameterSignature, HIRBlock, HIRDeclaration, HIRExpression, HIRFunction,
-    HIRFunctionCompletion, HIRPlace, HIRStatement, ImplementationKind, KernelIntrinsic,
-    NeutralCompileTimeTerm, NormalizationEnvironment, ProtocolConstructorID, ProtocolPropositionID,
-    ProtocolSignature, SemanticFact, SemanticQuery, StoredFieldMutability, StructDefinition,
-    StructID, StructRuntimeReadiness, StructSignature, SubstitutionEnvironment,
-    SubstitutionEnvironmentID, SynthesizedDeclRole, TargetCarrier, TargetOperation,
-    TargetOperationID, TargetPointerConstructorID, TypeConvertibilityWitness, TypeData, TypeID,
+    DeclRef, EnvironmentModuleRole, FieldID, ForeignABIResult, ForeignABIValueType,
+    ForeignFunctionID, GenericConformanceRequirement, GenericParameterSignature, HIRBlock,
+    HIRDeclaration, HIRExpression, HIRFunction, HIRFunctionCompletion, HIRPlace, HIRStatement,
+    ImplementationKind, KernelIntrinsic, NeutralCompileTimeTerm, NormalizationEnvironment,
+    ProtocolConstructorID, ProtocolPropositionID, ProtocolSignature, SemanticFact, SemanticQuery,
+    StoredFieldMutability, StructDefinition, StructID, StructRuntimeReadiness, StructSignature,
+    SubstitutionEnvironment, SubstitutionEnvironmentID, SynthesizedDeclRole, TargetCarrier,
+    TargetOperation, TargetOperationID, TargetPointerConstructorID, TypeConvertibilityWitness,
+    TypeData, TypeID,
 };
 use lace_source::Span;
 
@@ -466,6 +475,7 @@ struct Lowerer<'program> {
     target_pointer_constructor_declarations:
         Vec<Option<GenericLIRTargetPointerConstructorDeclaration>>,
     target_operation_declarations: Vec<Option<GenericLIRTargetOperationDeclaration>>,
+    foreign_function_declarations: Vec<Option<GenericLIRForeignFunctionDeclaration>>,
     modules: Vec<GenericLIRModule>,
     bindings: Vec<Option<GenericLIRBinding>>,
     declarations: Vec<Option<GenericLIRDeclaration>>,
@@ -526,6 +536,10 @@ struct Lowerer<'program> {
         TargetOperationID,
         GenericLIRTargetOperationDeclarationID,
     )>,
+    foreign_function_declaration_ids:
+        HashMap<ForeignFunctionID, GenericLIRForeignFunctionDeclarationID>,
+    foreign_function_declaration_keys:
+        Vec<(ForeignFunctionID, GenericLIRForeignFunctionDeclarationID)>,
 
     // Occurrence and structural interning tables. These make equal normalized
     // substitutions and evidence converge without consulting semantic state in
@@ -553,6 +567,7 @@ impl<'program> Lowerer<'program> {
             target_carrier_declarations: Vec::new(),
             target_pointer_constructor_declarations: Vec::new(),
             target_operation_declarations: Vec::new(),
+            foreign_function_declarations: Vec::new(),
             modules: Vec::new(),
             bindings: Vec::new(),
             declarations: Vec::new(),
@@ -596,6 +611,8 @@ impl<'program> Lowerer<'program> {
             target_pointer_constructor_ids: HashMap::new(),
             target_pointer_constructor_declaration_keys: Vec::new(),
             target_operation_declaration_keys: Vec::new(),
+            foreign_function_declaration_ids: HashMap::new(),
+            foreign_function_declaration_keys: Vec::new(),
             semantic_environments: HashMap::from([(semantic_empty, empty)]),
             term_ids: HashMap::new(),
             environment_ids: HashMap::from([(empty_kind, empty)]),
@@ -632,6 +649,10 @@ impl<'program> Lowerer<'program> {
                 target_operation_declarations: complete(
                     self.target_operation_declarations,
                     "target operation declaration",
+                ),
+                foreign_function_declarations: complete(
+                    self.foreign_function_declarations,
+                    "foreign function declaration",
                 ),
                 modules: self.modules,
                 bindings: complete(self.bindings, "binding"),
@@ -841,6 +862,171 @@ impl<'program> Lowerer<'program> {
         }
     }
 
+    /// Reserves every checked foreign identity in artifact-contract order.
+    ///
+    /// The complete ID map must exist before any foreign content is ensured:
+    /// each foreign content layer points to its dedicated metadata identity,
+    /// while the metadata record points back to that same content. Module-
+    /// inventory order followed by each HIR foreign list is the checked order
+    /// shared with artifact-wide symbol compatibility. Ordinary preindexing
+    /// deliberately runs before those contents are added, so dormant metadata
+    /// cannot perturb established executable declaration ordinals.
+    fn reserve_foreign_function_declarations(&mut self) {
+        let ordered_foreign_functions = self
+            .program
+            .module_inventory()
+            .iter()
+            .filter_map(|module| module.hir())
+            .flat_map(|hir| hir.foreign_functions())
+            .map(|foreign| foreign.foreign_function())
+            .collect::<Vec<_>>();
+
+        for foreign_function in &ordered_foreign_functions {
+            let id = GenericLIRForeignFunctionDeclarationID::new(
+                self.owner,
+                self.foreign_function_declarations.len(),
+            );
+            assert!(
+                self.foreign_function_declaration_ids
+                    .insert(*foreign_function, id)
+                    .is_none(),
+                "checked HIR presents each foreign declaration exactly once",
+            );
+            self.foreign_function_declaration_keys
+                .push((*foreign_function, id));
+            self.foreign_function_declarations.push(None);
+        }
+        assert_eq!(
+            ordered_foreign_functions.len(),
+            self.program.foreign_functions().declaration_count(),
+            "the admitted module inventory presents every checked foreign declaration once",
+        );
+    }
+
+    /// Adds foreign Lace declarations after established ordinary preindex order.
+    fn ensure_foreign_function_declarations(&mut self) {
+        let declarations = self
+            .foreign_function_declaration_keys
+            .iter()
+            .map(|(foreign_function, _)| {
+                self.program
+                    .foreign_function(*foreign_function)
+                    .expect("reserved foreign identity resolves through its checked store")
+                    .declaration()
+            })
+            .collect::<Vec<_>>();
+        for declaration in declarations {
+            self.ensure_reference(declaration);
+        }
+    }
+
+    /// Copies logical, source, and independently checked ABI views into LIR.
+    fn populate_foreign_function_declarations(&mut self) {
+        for (index, (foreign_function, id)) in self
+            .foreign_function_declaration_keys
+            .clone()
+            .into_iter()
+            .enumerate()
+        {
+            let checked = self
+                .program
+                .foreign_function(foreign_function)
+                .expect("foreign HIR identity resolves through its checked store")
+                .clone();
+            let logical_parameters = checked
+                .signature()
+                .parameters()
+                .iter()
+                .map(|parameter| GenericLIRForeignFunctionSignatureParameter {
+                    external_label: parameter.external_label().map(str::to_owned),
+                    type_: GenericLIRType::new(
+                        self.lower_type_value(parameter.checked_type().type_id()),
+                    ),
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            let parameters = checked
+                .parameters()
+                .iter()
+                .map(|parameter| GenericLIRForeignFunctionParameter {
+                    logical_ordinal: parameter.logical_ordinal(),
+                    external_label: parameter.external_label().map(str::to_owned),
+                    internal_name: parameter.internal_name().to_owned(),
+                    span: parameter.span(),
+                    external_label_span: parameter.external_label_span(),
+                    internal_name_span: parameter.internal_name_span(),
+                    type_span: parameter.type_span(),
+                    type_: GenericLIRType::new(
+                        self.lower_type_value(parameter.checked_type().type_id()),
+                    ),
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            let signature = GenericLIRForeignFunctionSignature {
+                parameters: logical_parameters,
+                effects: lower_callable_effects(checked.signature().effects()),
+                result_type: GenericLIRType::new(
+                    self.lower_type_value(checked.signature().return_type().type_id()),
+                ),
+            };
+            let abi_lowering_signature = GenericLIRForeignABILoweringSignature {
+                parameters: checked
+                    .abi_lowering_signature()
+                    .parameters()
+                    .iter()
+                    .map(|slot| GenericLIRForeignABIParameterSlot {
+                        logical_parameter_ordinal: slot.logical_parameter_ordinal(),
+                        abi_type: lower_foreign_abi_value_type(slot.abi_type()),
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+                result: lower_foreign_abi_result(checked.abi_lowering_signature().result()),
+            };
+            // The compatibility view is copied from its independent checked
+            // authority. The publication seal later proves that it is exactly
+            // the ordinal-erased projection of the copied lowering view.
+            let compatibility_signature = GenericLIRForeignABICompatibilitySignature {
+                parameter_types: checked
+                    .abi_compatibility_signature()
+                    .parameter_types()
+                    .iter()
+                    .copied()
+                    .map(lower_foreign_abi_value_type)
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+                result: lower_foreign_abi_result(checked.abi_compatibility_signature().result()),
+            };
+            let checked_linkage = checked.linkage();
+            let linkage = GenericLIRForeignLinkage {
+                symbol_contract: GenericLIRForeignSymbolContract {
+                    symbol: GenericLIRForeignSymbolName::from_checked_bytes(
+                        checked_linkage.symbol().as_bytes(),
+                    ),
+                    target_description: checked_linkage.target_description(),
+                    calling_convention: checked_linkage.calling_convention(),
+                    compatibility_signature,
+                },
+                clause_span: checked_linkage.clause_span(),
+                calling_convention_span: checked_linkage.calling_convention_span(),
+                symbol_span: checked_linkage.symbol_span(),
+            };
+            self.foreign_function_declarations[index] =
+                Some(GenericLIRForeignFunctionDeclaration {
+                    id,
+                    declaration: self.ensure_reference(checked.declaration()),
+                    code_block_index: checked.code_block_index(),
+                    declaration_span: checked.declaration_span(),
+                    name_span: checked.name_span(),
+                    signature_span: checked.signature_span(),
+                    terminator_span: checked.terminator_span(),
+                    parameters,
+                    signature,
+                    linkage,
+                    abi_lowering_signature,
+                });
+        }
+    }
+
     /// Preindexes nominal and declaration identities with exact module membership.
     ///
     /// Hidden and dependency declarations enter the same arenas only when
@@ -850,6 +1036,7 @@ impl<'program> Lowerer<'program> {
     ///
     fn preindex(&mut self) {
         self.reserve_target_metadata();
+        self.reserve_foreign_function_declarations();
         self.populate_target_metadata();
 
         // Nominal identities precede every declaration and type traversal.
@@ -932,6 +1119,8 @@ impl<'program> Lowerer<'program> {
         for binding in implementations {
             self.ensure_binding(binding);
         }
+        self.ensure_foreign_function_declarations();
+        self.populate_foreign_function_declarations();
     }
 
     fn ensure_hir(&mut self, declaration: &HIRDeclaration) {
@@ -979,10 +1168,11 @@ impl<'program> Lowerer<'program> {
             DeclContentKind::Alias(_)
             | DeclContentKind::BuiltinType(_)
             | DeclContentKind::KernelIntrinsic(_) => {}
-            DeclContentKind::ForeignFunction(foreign) => panic!(
-                "foreign function #{} entered executable generic-LIR reachability",
-                foreign.foreign_function().index(),
-            ),
+            DeclContentKind::ForeignFunction(foreign) => {
+                self.foreign_function_declaration_ids
+                    .get(&foreign.foreign_function())
+                    .expect("every admitted foreign declaration is reserved before traversal");
+            }
             DeclContentKind::TargetCarrier(carrier) => panic!(
                 "target carrier {} entered executable generic-LIR reachability",
                 carrier.carrier().qualified_name(),
@@ -1419,8 +1609,13 @@ impl<'program> Lowerer<'program> {
                 DeclContentKind::KernelIntrinsic(intrinsic) => {
                     GenericLIRDeclarationKind::KernelIntrinsic(lower_kernel(intrinsic.intrinsic()))
                 }
-                DeclContentKind::ForeignFunction(_) => {
-                    unreachable!("foreign declarations are checked-HIR metadata only")
+                DeclContentKind::ForeignFunction(foreign) => {
+                    GenericLIRDeclarationKind::ForeignFunction(
+                        *self
+                            .foreign_function_declaration_ids
+                            .get(&foreign.foreign_function())
+                            .expect("every foreign content resolves its dedicated LIR record"),
+                    )
                 }
                 DeclContentKind::TargetCarrier(_) => {
                     unreachable!("target-carrier declarations are checked-HIR metadata only")
@@ -2682,6 +2877,24 @@ fn lower_target_carrier(carrier: TargetCarrier) -> GenericLIRTargetCarrier {
 fn lower_target_operation(operation: TargetOperation) -> GenericLIRTargetOperationKind {
     match operation {
         TargetOperation::CEqual => GenericLIRTargetOperationKind::CEqual,
+    }
+}
+
+/// Copies one semantic ABI value shape without retaining semantic ownership.
+fn lower_foreign_abi_value_type(type_: ForeignABIValueType) -> GenericLIRForeignABIValueType {
+    match type_ {
+        ForeignABIValueType::Integer(layout) => GenericLIRForeignABIValueType::Integer(layout),
+        ForeignABIValueType::Pointer(layout) => GenericLIRForeignABIValueType::Pointer(layout),
+    }
+}
+
+/// Copies the independently checked ABI result, including `Unit` erasure.
+fn lower_foreign_abi_result(result: ForeignABIResult) -> GenericLIRForeignABIResult {
+    match result {
+        ForeignABIResult::Void => GenericLIRForeignABIResult::Void,
+        ForeignABIResult::Direct(type_) => {
+            GenericLIRForeignABIResult::Direct(lower_foreign_abi_value_type(type_))
+        }
     }
 }
 
