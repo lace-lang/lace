@@ -184,7 +184,12 @@ signature, and the initial interoperation surface provides no implicit
 conversion between ordinary Lace values and C or POSIX values. An integer
 literal may be checked directly with a C integer type supplied by its context;
 that is literal materialization, not conversion from the literal's default
-Lace integer type.
+Lace integer type. The same rule applies to `POSIX.SSize`. The selected target
+description determines each carrier's signedness and width, so a non-negative
+literal must fit that exact ABI range; aliases normalize before the check.
+Without a concrete carrier context the literal still defaults to Lace `Int`,
+and an already materialized Lace integer value does not later become a C or
+POSIX integer through this rule.
 
 Unit And C `void`
 -----------------

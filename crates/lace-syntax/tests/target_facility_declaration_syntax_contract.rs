@@ -19,7 +19,7 @@ fn every_initial_target_role_has_one_source_faithful_claim() {
                   target(c_raw_pointer) type RawPtr;\n\
                   target(c_pointer) type Ptr<T>;\n\
                   target(posix_ssize) type SSize;\n\
-                  target(c_equal) func equal(left: Int, right: Int) -> Bool;\n";
+                  target(c_equal) func equal(left lhs: Int, right rhs: Int) -> Bool;\n";
     let module = parse_module(source);
     let [DeclarationSyntax::TargetFacility(c_int), DeclarationSyntax::TargetFacility(c_size), DeclarationSyntax::TargetFacility(c_raw_ptr), DeclarationSyntax::TargetFacility(c_ptr), DeclarationSyntax::TargetFacility(posix_ssize), DeclarationSyntax::TargetFacility(c_equal)] =
         module.declarations()
@@ -61,21 +61,35 @@ fn every_initial_target_role_has_one_source_faithful_claim() {
     assert_source_span(
         signature.span(),
         source,
-        "func equal(left: Int, right: Int) -> Bool",
+        "func equal(left lhs: Int, right rhs: Int) -> Bool",
     );
     let parameters = signature.parameters();
     assert_eq!(parameters.left_parenthesis().text(), "(");
     assert_eq!(parameters.parameters().len(), 2);
     assert_eq!(parameters.comma_tokens()[0].text(), ",");
     assert_eq!(parameters.right_parenthesis().text(), ")");
-    assert_eq!(parameters.parameters()[0].internal_name().text(), "left");
+    assert_eq!(
+        parameters.parameters()[0]
+            .external_label()
+            .expect("left should be the first external label")
+            .text(),
+        "left"
+    );
+    assert_eq!(parameters.parameters()[0].internal_name().text(), "lhs");
     assert_identifier(
         parameters.parameters()[0]
             .type_expression()
             .expect("left should retain its type term"),
         "Int",
     );
-    assert_eq!(parameters.parameters()[1].internal_name().text(), "right");
+    assert_eq!(
+        parameters.parameters()[1]
+            .external_label()
+            .expect("right should be the second external label")
+            .text(),
+        "right"
+    );
+    assert_eq!(parameters.parameters()[1].internal_name().text(), "rhs");
     assert_identifier(
         parameters.parameters()[1]
             .type_expression()

@@ -20,11 +20,13 @@ use lace_source::SourceManager;
 
 const C_WITHOUT_INT: &str = "target(c_size) type Size;\n\
                              target(c_raw_pointer) type RawPtr;\n\
-                             target(c_pointer) type Ptr<T>;\n";
+                             target(c_pointer) type Ptr<T>;\n\
+                             target(c_equal) func equal(left lhs: Int, right rhs: Int) -> Bool;\n";
 const COMPLETE_C: &str = "target(c_int) type Int;\n\
                           target(c_size) type Size;\n\
                           target(c_raw_pointer) type RawPtr;\n\
-                          target(c_pointer) type Ptr<T>;\n";
+                          target(c_pointer) type Ptr<T>;\n\
+                          target(c_equal) func equal(left lhs: Int, right rhs: Int) -> Bool;\n";
 const COMPLETE_POSIX: &str = "target(posix_ssize) type SSize;\n";
 
 #[test]
@@ -61,7 +63,7 @@ fn missing_duplicate_and_unknown_carrier_roles_are_diagnosed_at_the_component() 
     assert_one_diagnostic(
         unknown,
         "unknown target-facility role `c_long`",
-        "this role is not part of the authenticated target-type facility vocabulary",
+        "this role is not part of the authenticated target-facility vocabulary",
     );
 }
 
@@ -120,7 +122,8 @@ fn known_carrier_roles_require_the_fixed_type_name_and_nongeneric_shape() {
 fn pointer_constructor_requires_its_exact_kind_name_arity_and_classifier() {
     let without_pointer = "target(c_int) type Int;\n\
                            target(c_size) type Size;\n\
-                           target(c_raw_pointer) type RawPtr;\n";
+                           target(c_raw_pointer) type RawPtr;\n\
+                           target(c_equal) func equal(left lhs: Int, right rhs: Int) -> Bool;\n";
     let cases = [
         (
             format!("{without_pointer}target(c_pointer) func Ptr() -> Unit;\n"),
@@ -158,7 +161,8 @@ fn pointer_constructor_requires_its_exact_kind_name_arity_and_classifier() {
 fn pointer_constructor_is_required_once_and_accepts_effective_type_sugar() {
     let without_pointer = "target(c_int) type Int;\n\
                            target(c_size) type Size;\n\
-                           target(c_raw_pointer) type RawPtr;\n";
+                           target(c_raw_pointer) type RawPtr;\n\
+                           target(c_equal) func equal(left lhs: Int, right rhs: Int) -> Bool;\n";
     let missing = check_target_component(EnvironmentModuleRole::C, without_pointer)
         .expect_err("the pointer constructor completes the C facility transaction");
     assert_one_diagnostic(
@@ -221,19 +225,6 @@ fn pointer_constructor_role_belongs_only_to_the_c_component() {
         "target-pointer role `c_pointer` belongs to the C environment module",
         "this claim appears in the POSIX environment module",
     );
-}
-
-#[test]
-fn still_reserved_operation_roles_are_distinct_from_unknown_spellings() {
-    let failure = check_target_component(
-        EnvironmentModuleRole::C,
-        &format!("{COMPLETE_C}target(c_equal) func equal(left: Int, right: Int) -> Bool;\n"),
-    )
-    .expect_err("a reserved operation role must not enter this increment's registry");
-    let diagnostic = only_semantic_diagnostic(failure);
-    assert!(diagnostic
-        .message()
-        .contains("is reserved for a later compiler increment"));
 }
 
 #[test]

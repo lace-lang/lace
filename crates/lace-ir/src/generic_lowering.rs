@@ -100,11 +100,12 @@ pub fn lower_checked_program(
 
 /// Returns diagnostics for checked runtime types that generic LIR cannot preserve.
 ///
-/// Direct target-owned signatures and executable pointer specializations are
-/// checked across module-presented functions and the separate
-/// implementation-member inventory. This is intentionally a use-site walk:
-/// importing `C.Ptr` or defining an unused pointer alias remains semantic
-/// metadata and does not block an otherwise ordinary executable.
+/// Direct target-owned signatures and executable target values are checked
+/// across module-presented functions and the separate implementation-member
+/// inventory. This is intentionally a use-site walk: importing target metadata
+/// or defining an unused target-type alias does not block an otherwise ordinary
+/// executable. Reachable literals, calls, storage, and pointer specializations
+/// stop at the narrow source fact whose representation is still missing.
 ///
 /// Semantic struct readiness is transitive: several enclosing structs may
 /// report the same unsupported terminal field. The terminal
@@ -374,9 +375,9 @@ fn diagnose_unsupported_target_types_in_function(
         ));
     }
 
-    diagnose_executable_pointer_uses_in_block(program, function.body(), diagnostics);
+    diagnose_unsupported_target_uses_in_block(program, function.body(), diagnostics);
     if let HIRFunctionCompletion::ImplicitUnitReturn(completion) = function.completion() {
-        diagnose_executable_pointer_uses_in_expression(
+        diagnose_unsupported_target_uses_in_expression(
             program,
             completion.expression(),
             diagnostics,
@@ -487,15 +488,15 @@ fn format_foreign_type_id(program: &CheckedProgram, type_id: TypeID) -> String {
     }
 }
 
-/// Traverses executable statements and reports pointer facts LIR cannot retain.
-fn diagnose_executable_pointer_uses_in_block(
+/// Traverses executable statements and reports target values LIR cannot retain.
+fn diagnose_unsupported_target_uses_in_block(
     program: &CheckedProgram,
     block: &HIRBlock,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     for statement in block.statements() {
         match statement {
-            HIRStatement::Expression(statement) => diagnose_executable_pointer_uses_in_expression(
+            HIRStatement::Expression(statement) => diagnose_unsupported_target_uses_in_expression(
                 program,
                 statement.expression(),
                 diagnostics,
@@ -503,7 +504,25 @@ fn diagnose_executable_pointer_uses_in_block(
             HIRStatement::Binding(binding) => {
                 let mut diagnosed_storage = false;
                 if let HIRBindingPattern::Named(local) = binding.pattern() {
-                    if type_contains_target_pointer(program, local.stored_type()) {
+                    if matches!(
+                        program.types().data(local.stored_type().type_id()),
+                        Some(TypeData::TargetCarrier(_))
+                    ) {
+                        let type_name = format_diagnostic_display(
+                            &program.types().display(local.stored_type()),
+                        );
+                        diagnostics.push(Diagnostic::new(
+                            Severity::Error,
+                            "generic LIR cannot represent target-carrier runtime values yet",
+                            Label::new(
+                                local.name_span(),
+                                format!(
+                                    "local storage type `{type_name}` requires target-carrier lowering"
+                                ),
+                            ),
+                        ));
+                        diagnosed_storage = true;
+                    } else if type_contains_target_pointer(program, local.stored_type()) {
                         let type_name = format_diagnostic_display(
                             &program.types().display(local.stored_type()),
                         );
@@ -522,11 +541,11 @@ fn diagnose_executable_pointer_uses_in_block(
                 }
                 // A named binding's storage site is the primary unsupported
                 // operation. Do not also blame an initializer that merely
-                // produces the same pointer value: lowering stops before
+                // produces the same target value: lowering stops before
                 // either operation, and the duplicate would not identify a
                 // second user action.
                 if !diagnosed_storage {
-                    diagnose_executable_pointer_uses_in_expression(
+                    diagnose_unsupported_target_uses_in_expression(
                         program,
                         binding.initializer(),
                         diagnostics,
@@ -534,7 +553,7 @@ fn diagnose_executable_pointer_uses_in_block(
                 }
             }
             HIRStatement::Assignment(assignment) => {
-                diagnose_executable_pointer_uses_in_expression(
+                diagnose_unsupported_target_uses_in_expression(
                     program,
                     assignment.value(),
                     diagnostics,
@@ -542,37 +561,37 @@ fn diagnose_executable_pointer_uses_in_block(
             }
             HIRStatement::Conditional(conditional) => {
                 for arm in conditional.arms() {
-                    diagnose_executable_pointer_uses_in_expression(
+                    diagnose_unsupported_target_uses_in_expression(
                         program,
                         arm.condition(),
                         diagnostics,
                     );
-                    diagnose_executable_pointer_uses_in_block(program, arm.body(), diagnostics);
+                    diagnose_unsupported_target_uses_in_block(program, arm.body(), diagnostics);
                 }
                 if let Some(else_block) = conditional.else_block() {
-                    diagnose_executable_pointer_uses_in_block(program, else_block, diagnostics);
+                    diagnose_unsupported_target_uses_in_block(program, else_block, diagnostics);
                 }
             }
             HIRStatement::While(loop_statement) => {
-                diagnose_executable_pointer_uses_in_expression(
+                diagnose_unsupported_target_uses_in_expression(
                     program,
                     loop_statement.condition(),
                     diagnostics,
                 );
-                diagnose_executable_pointer_uses_in_block(
+                diagnose_unsupported_target_uses_in_block(
                     program,
                     loop_statement.body(),
                     diagnostics,
                 );
             }
-            HIRStatement::Return(returned) => diagnose_executable_pointer_uses_in_expression(
+            HIRStatement::Return(returned) => diagnose_unsupported_target_uses_in_expression(
                 program,
                 returned.expression(),
                 diagnostics,
             ),
             HIRStatement::ScrapReference(scrap) => {
                 for body in scrap.definition_bodies() {
-                    diagnose_executable_pointer_uses_in_block(program, body, diagnostics);
+                    diagnose_unsupported_target_uses_in_block(program, body, diagnostics);
                 }
             }
         }
@@ -580,7 +599,7 @@ fn diagnose_executable_pointer_uses_in_block(
 }
 
 /// Traverses one executable expression in source evaluation order.
-fn diagnose_executable_pointer_uses_in_expression(
+fn diagnose_unsupported_target_uses_in_expression(
     program: &CheckedProgram,
     expression: &HIRExpression,
     diagnostics: &mut Vec<Diagnostic>,
@@ -589,10 +608,44 @@ fn diagnose_executable_pointer_uses_in_expression(
         HIRExpression::Error(_)
         | HIRExpression::Unit(_)
         | HIRExpression::BooleanLiteral(_)
-        | HIRExpression::IntegerLiteral(_)
         | HIRExpression::ParameterReference(_)
         | HIRExpression::PlaceRead(_) => {}
+        HIRExpression::IntegerLiteral(literal) => {
+            if let Some(TypeData::TargetCarrier(carrier)) =
+                program.types().data(literal.checked_type().type_id())
+            {
+                diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    "generic LIR cannot represent target-carrier integer literals yet",
+                    Label::new(
+                        literal.span(),
+                        format!(
+                            "this `{}` literal requires target-carrier lowering",
+                            carrier.qualified_name(),
+                        ),
+                    ),
+                ));
+            }
+        }
         HIRExpression::Call(call) => {
+            let callee_content = program
+                .declarations()
+                .content(call.callee().content())
+                .expect("a checked call retains indexed callee content");
+            if let DeclContentKind::TargetOperation(operation) = callee_content.kind() {
+                diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    "generic LIR cannot lower target operations yet",
+                    Label::new(
+                        call.span(),
+                        format!(
+                            "this call to `{}` requires target-operation lowering",
+                            operation.operation().qualified_name(),
+                        ),
+                    ),
+                ));
+                return;
+            }
             if let Some(pointer) =
                 target_pointer_in_environment(program, call.callee().substitutions())
             {
@@ -609,12 +662,12 @@ fn diagnose_executable_pointer_uses_in_expression(
                 ));
             }
             for argument in call.arguments() {
-                diagnose_executable_pointer_uses_in_expression(program, argument, diagnostics);
+                diagnose_unsupported_target_uses_in_expression(program, argument, diagnostics);
             }
         }
         HIRExpression::StructConstruction(construction) => {
             for initializer in construction.initializers() {
-                diagnose_executable_pointer_uses_in_expression(
+                diagnose_unsupported_target_uses_in_expression(
                     program,
                     initializer.value(),
                     diagnostics,
@@ -622,10 +675,10 @@ fn diagnose_executable_pointer_uses_in_expression(
             }
         }
         HIRExpression::StoredFieldProjection(projection) => {
-            diagnose_executable_pointer_uses_in_expression(program, projection.base(), diagnostics);
+            diagnose_unsupported_target_uses_in_expression(program, projection.base(), diagnostics);
         }
         HIRExpression::Coercion(coercion) => {
-            diagnose_executable_pointer_uses_in_expression(
+            diagnose_unsupported_target_uses_in_expression(
                 program,
                 coercion.operand(),
                 diagnostics,
@@ -969,6 +1022,10 @@ impl<'program> Lowerer<'program> {
             DeclContentKind::TargetPointerConstructor(constructor) => panic!(
                 "target pointer constructor {} entered executable generic-LIR reachability",
                 constructor.constructor().qualified_name(),
+            ),
+            DeclContentKind::TargetOperation(operation) => panic!(
+                "target operation {} entered executable generic-LIR reachability",
+                operation.operation().qualified_name(),
             ),
             DeclContentKind::Struct(structure) => {
                 self.ensure_struct(structure.struct_id());
@@ -1400,6 +1457,9 @@ impl<'program> Lowerer<'program> {
                 DeclContentKind::TargetPointerConstructor(_) => unreachable!(
                     "target-pointer constructor declarations are checked-HIR metadata only"
                 ),
+                DeclContentKind::TargetOperation(_) => {
+                    unreachable!("target-operation declarations are checked-HIR metadata only")
+                }
             };
             self.declarations[index] = Some(GenericLIRDeclaration {
                 id: GenericLIRDeclarationID::new(self.owner, index),

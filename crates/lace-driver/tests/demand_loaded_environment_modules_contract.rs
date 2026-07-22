@@ -1,7 +1,8 @@
 //! Public driver contracts for demand-loaded C and POSIX target facilities.
 //!
-//! The physical modules declare authenticated carrier types but no executable
-//! operations. These tests therefore concentrate on the environment boundary:
+//! The physical modules declare authenticated carrier types and safe target
+//! operations, but no executable functions or foreign symbols. These tests
+//! therefore concentrate on the environment boundary:
 //! catalog knowledge, profile availability, activation, source and semantic
 //! identity, checked import provenance, and the absence of runtime or native
 //! effects when the metadata remains unused.
@@ -13,7 +14,9 @@ use lace_driver::{
     compile_source_files_with_options, CompileFailureClass, CompileFailureDomain, CompileOptions,
     EmitKind, EnvironmentModuleRole, EnvironmentProfile, NativeLinkInput,
 };
-use lace_sema::{CheckedModuleImportProvenance, CheckedModuleProvenance, TargetCarrier};
+use lace_sema::{
+    CheckedModuleImportProvenance, CheckedModuleProvenance, TargetCarrier, TargetOperation,
+};
 use lace_source::Span;
 use lace_target::{resolve_target, Target};
 
@@ -116,7 +119,7 @@ fn hosted_activation_follows_only_explicit_first_demand() {
         "<lace-posix>",
     );
     assert_ne!(components[1].source_id(), components[2].source_id());
-    assert_eq!(components[1].module().declarations().len(), 4);
+    assert_eq!(components[1].module().declarations().len(), 5);
     assert_eq!(components[2].module().declarations().len(), 1);
 
     let program = &both.checked_programs()[0];
@@ -148,6 +151,14 @@ fn hosted_activation_follows_only_explicit_first_demand() {
         3,
     );
     assert_eq!(
+        c_module
+            .hir()
+            .expect("C should retain semantic presentation")
+            .target_operations()
+            .len(),
+        1,
+    );
+    assert_eq!(
         posix_module
             .hir()
             .expect("POSIX should retain semantic presentation")
@@ -162,6 +173,10 @@ fn hosted_activation_follows_only_explicit_first_demand() {
     assert!(program
         .target_facilities()
         .carrier(TargetCarrier::POSIXSSize)
+        .is_some());
+    assert!(program
+        .target_facilities()
+        .operation(TargetOperation::CEqual)
         .is_some());
 
     let primary = program.primary_module();
@@ -277,7 +292,7 @@ fn minimal_imports_distinguish_known_unavailable_modules_from_unknown_names() {
 }
 
 #[test]
-fn unused_target_type_metadata_leaves_llvm_and_native_dependencies_unchanged() {
+fn unused_target_metadata_leaves_llvm_and_native_dependencies_unchanged() {
     if !host_provides_foreign_module_shells() {
         return;
     }

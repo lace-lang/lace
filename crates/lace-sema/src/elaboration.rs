@@ -51,7 +51,7 @@ use super::{
     BuiltinType, CheckedTypeTerm, DeclRef, DirectCallSyntax, FunctionBodyEnvironment,
     HIRBooleanLiteralExpression, HIRCallAuthorization, HIRCoercionExpression, HIRErrorExpression,
     HIRExpression, HIRIntegerLiteralExpression, HIRPlace, HIRPlaceReadExpression,
-    HIRUnitExpression, ProviderVisibilityContext, SemanticChecker,
+    HIRUnitExpression, ProviderVisibilityContext, SemanticChecker, TargetIntegerLiteralContract,
     TypeConvertibilityClassification, TypeConvertibilityWitness, UserDefinedTypeConversionWitness,
 };
 
@@ -234,7 +234,14 @@ pub(super) enum PreparedCoercion {
     /// Apply one exact language-defined conversion after committing its proof.
     UserDefined(PreparedDirectImplicitConversion),
     /// Materialize a contextual integer literal directly at this type.
-    IntegerLiteral(CheckedTypeTerm),
+    ///
+    /// Target evidence is captured while applicability is prepared. The
+    /// committed plan therefore does not rediscover privileged carrier
+    /// identity or ABI layout after overload selection.
+    IntegerLiteral {
+        checked_type: CheckedTypeTerm,
+        target_contract: Option<TargetIntegerLiteralContract>,
+    },
 }
 
 /// Applicability of one prechecked argument to a required parameter type.
@@ -1022,14 +1029,23 @@ impl<'syntax> SemanticChecker<'syntax> {
                     CandidateTypeConvertibility::Poisoned => CoercionPreparation::Poisoned,
                 }
             }
-            PrecheckedExpression::Deferred(DeferredExpression::Integer { .. })
+            PrecheckedExpression::Deferred(DeferredExpression::Integer { .. }) => {
+                let target_contract = self
+                    .target_facilities
+                    .integer_literal_contract(expected_type, self.target_description);
                 if self.types.is_builtin(expected_type, BuiltinType::Int)
-                    || self.types.is_builtin(expected_type, BuiltinType::Int32) =>
-            {
-                CoercionPreparation::Ready(PreparedCoercion::IntegerLiteral(expected_type))
+                    || self.types.is_builtin(expected_type, BuiltinType::Int32)
+                    || target_contract.is_some()
+                {
+                    CoercionPreparation::Ready(PreparedCoercion::IntegerLiteral {
+                        checked_type: expected_type,
+                        target_contract,
+                    })
+                } else {
+                    CoercionPreparation::Refuted
+                }
             }
-            PrecheckedExpression::Deferred(DeferredExpression::Integer { .. })
-            | PrecheckedExpression::Deferred(DeferredExpression::String { .. }) => {
+            PrecheckedExpression::Deferred(DeferredExpression::String { .. }) => {
                 CoercionPreparation::Refuted
             }
             PrecheckedExpression::Deferred(DeferredExpression::EmptyArray { .. })
@@ -1108,8 +1124,17 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
             (
                 PrecheckedExpression::Deferred(DeferredExpression::Integer { span, text }),
-                PreparedCoercion::IntegerLiteral(checked_type),
-            ) => self.materialize_integer_literal(inference_root, span, text, checked_type),
+                PreparedCoercion::IntegerLiteral {
+                    checked_type,
+                    target_contract,
+                },
+            ) => self.materialize_integer_literal(
+                inference_root,
+                span,
+                text,
+                checked_type,
+                target_contract,
+            ),
             _ => unreachable!("a prepared coercion is applied to the expression that produced it"),
         };
         CheckedExpressionDraft::durable(owner, expression)
@@ -1392,7 +1417,13 @@ impl<'syntax> SemanticChecker<'syntax> {
             PrecheckedExpression::Deferred(DeferredExpression::Integer { span, text }) => {
                 CheckedExpressionDraft::durable(
                     owner,
-                    self.materialize_integer_literal(inference_root, span, text, self.types.int()),
+                    self.materialize_integer_literal(
+                        inference_root,
+                        span,
+                        text,
+                        self.types.int(),
+                        None,
+                    ),
                 )
             }
             PrecheckedExpression::Deferred(DeferredExpression::String { span, .. }) => {
@@ -1441,11 +1472,11 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     /// Decodes and validates one source magnitude before publishing checked HIR.
     ///
-    /// The caller must select the built-in `Int` or `Int32` type. Generic LIR
-    /// stores integer constants as `i128`, so even the currently unsealed
-    /// default `Int` must fit that prototype carrier. `Int32` has the additional
-    /// language-level signed 32-bit bound. A failure emits exactly one diagnostic
-    /// into the active inference root and returns a typed error expression so
+    /// The caller supplies either built-in integer meaning or the authenticated
+    /// target contract captured by coercion preparation. Checked HIR stores the
+    /// positive magnitude as `i128`; target range checking nevertheless follows
+    /// the selected ABI layout exactly, including unsigned `C.Size`. A failure
+    /// emits exactly one selected-type diagnostic and returns a typed error so
     /// neither this statement nor downstream lowering produces a cascade.
     ///
     fn materialize_integer_literal(
@@ -1454,45 +1485,106 @@ impl<'syntax> SemanticChecker<'syntax> {
         span: Span,
         text: String,
         checked_type: CheckedTypeTerm,
+        target_contract: Option<TargetIntegerLiteralContract>,
     ) -> HIRExpression {
         let is_int32 = self.types.is_builtin(checked_type, BuiltinType::Int32);
         assert!(
-            is_int32 || self.types.is_builtin(checked_type, BuiltinType::Int),
-            "contextual integer materialization receives a built-in integer type",
+            is_int32
+                || self.types.is_builtin(checked_type, BuiltinType::Int)
+                || target_contract.is_some(),
+            "contextual integer materialization receives authenticated integer meaning",
         );
 
-        let value = if is_int32 {
+        let value = if let Some(contract) = target_contract {
+            let qualified_name = contract.carrier().qualified_name();
+            let maximum = contract.maximum_non_negative_magnitude();
+            match decode_integer_literal_magnitude(&text) {
+                Ok(value) if maximum.is_some_and(|maximum| value > maximum) => Err((
+                    format!("integer literal is outside the `{qualified_name}` range"),
+                    format!("this literal cannot be represented as `{qualified_name}`"),
+                    Some(format!(
+                        "on target `{}`, non-negative `{qualified_name}` literal magnitudes may not exceed {}",
+                        self.target_description.configuration(),
+                        maximum.expect("the range guard established a maximum"),
+                    )),
+                )),
+                Ok(value) => Ok(value),
+                Err(IntegerLiteralMagnitudeError::InvalidSpelling) => Err((
+                    "invalid integer literal spelling".to_owned(),
+                    "this literal does not follow Lace's radix and separator rules".to_owned(),
+                    None,
+                )),
+                Err(IntegerLiteralMagnitudeError::ExceedsPrototypeCarrier)
+                    if maximum.is_some() =>
+                {
+                    Err((
+                        format!("integer literal is outside the `{qualified_name}` range"),
+                        format!("this literal cannot be represented as `{qualified_name}`"),
+                        Some(format!(
+                            "on target `{}`, non-negative `{qualified_name}` literal magnitudes may not exceed {}",
+                            self.target_description.configuration(),
+                            maximum.expect("this branch requires a finite i128 maximum"),
+                        )),
+                    ))
+                }
+                Err(IntegerLiteralMagnitudeError::ExceedsPrototypeCarrier) => {
+                    let signedness = match contract.layout().signedness() {
+                        lace_target::IntegerSignedness::Signed => "signed",
+                        lace_target::IntegerSignedness::Unsigned => "unsigned",
+                    };
+                    Err((
+                        format!(
+                            "`{qualified_name}` integer literal magnitude exceeds compiler capability"
+                        ),
+                        "checked HIR cannot yet retain or range-check this positive magnitude"
+                            .to_owned(),
+                        Some(format!(
+                            "the selected `{qualified_name}` carrier has a {signedness} {}-bit ABI layout on target `{}`; exact representability requires a wider compiler magnitude",
+                            contract.layout().bit_width(),
+                            self.target_description.configuration(),
+                        )),
+                    ))
+                }
+            }
+        } else if is_int32 {
             match decode_int32_literal_value(&text) {
                 Ok(value) => Ok(i128::from(value)),
                 Err(Int32LiteralDecodeError::InvalidSpelling) => Err((
-                    "invalid integer literal spelling",
-                    "this literal does not follow Lace's radix and separator rules",
+                    "invalid integer literal spelling".to_owned(),
+                    "this literal does not follow Lace's radix and separator rules".to_owned(),
+                    None,
                 )),
                 Err(Int32LiteralDecodeError::OutsideInt32Range) => Err((
-                    "integer literal is outside the `Int32` range",
-                    "this literal cannot be represented as `Int32`",
+                    "integer literal is outside the `Int32` range".to_owned(),
+                    "this literal cannot be represented as `Int32`".to_owned(),
+                    None,
                 )),
             }
         } else {
             match decode_integer_literal_magnitude(&text) {
                 Ok(value) => Ok(value),
                 Err(IntegerLiteralMagnitudeError::InvalidSpelling) => Err((
-                    "invalid integer literal spelling",
-                    "this literal does not follow Lace's radix and separator rules",
+                    "invalid integer literal spelling".to_owned(),
+                    "this literal does not follow Lace's radix and separator rules".to_owned(),
+                    None,
                 )),
                 Err(IntegerLiteralMagnitudeError::ExceedsPrototypeCarrier) => Err((
-                    "integer literal exceeds the prototype representation range",
-                    "this default `Int` literal is too large for the compiler",
+                    "integer literal exceeds the prototype representation range".to_owned(),
+                    "this default `Int` literal is too large for the compiler".to_owned(),
+                    None,
                 )),
             }
         };
         let value = match value {
             Ok(value) => value,
-            Err((message, label)) => {
-                self.emit_inference_diagnostic(
-                    inference_root,
-                    Diagnostic::new(Severity::Error, message, Label::new(span, label)),
-                );
+            Err((message, label, note)) => {
+                let diagnostic = Diagnostic::new(Severity::Error, message, Label::new(span, label));
+                let diagnostic = if let Some(note) = note {
+                    diagnostic.with_note(note)
+                } else {
+                    diagnostic
+                };
+                self.emit_inference_diagnostic(inference_root, diagnostic);
 
                 return HIRExpression::Error(HIRErrorExpression::new(span, checked_type));
             }

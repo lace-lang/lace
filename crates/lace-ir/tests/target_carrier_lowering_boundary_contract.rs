@@ -28,7 +28,8 @@ use lace_source::SourceManager;
 const C_SOURCE: &str = "target(c_int) type Int;\n\
                         target(c_size) type Size;\n\
                         target(c_raw_pointer) type RawPtr;\n\
-                        target(c_pointer) type Ptr<T>;\n";
+                        target(c_pointer) type Ptr<T>;\n\
+                        target(c_equal) func equal(left lhs: Int, right rhs: Int) -> Bool;\n";
 
 #[test]
 fn an_unused_imported_carrier_inventory_does_not_change_generic_lir() {
@@ -42,6 +43,84 @@ fn an_unused_imported_carrier_inventory_does_not_change_generic_lir() {
 
     assert_eq!(plain.functions().len(), imported.functions().len());
     assert_eq!(plain.modules().len(), imported.modules().len());
+}
+
+#[test]
+fn a_reachable_target_integer_literal_stops_at_the_prepublication_gate() {
+    let checked = check(
+        "import C\n\
+         func main() -> Int32 {\n\
+             let _: C.Int = 0\n\
+             return 0\n\
+         }\n",
+        true,
+    );
+    let error = lower_checked_program(&checked)
+        .expect_err("target-carrier literals require the deferred issue-79 representation");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("one reachable carrier literal should produce one focused diagnostic");
+    };
+
+    assert_eq!(
+        diagnostic.message(),
+        "generic LIR cannot represent target-carrier integer literals yet"
+    );
+    assert_eq!(
+        diagnostic.primary().message(),
+        "this `C.Int` literal requires target-carrier lowering"
+    );
+}
+
+#[test]
+fn a_reachable_target_operation_owns_one_focal_lowering_diagnostic() {
+    let checked = check(
+        "import C\n\
+         func main() -> Int32 {\n\
+             let _ = C.equal(left: 0, right: 0)\n\
+             return 0\n\
+         }\n",
+        true,
+    );
+    let error = lower_checked_program(&checked)
+        .expect_err("C.equal awaits target-operation lowering in issue 79");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("the operation call should suppress duplicate child-literal diagnostics");
+    };
+
+    assert_eq!(
+        diagnostic.message(),
+        "generic LIR cannot lower target operations yet"
+    );
+    assert_eq!(
+        diagnostic.primary().message(),
+        "this call to `C.equal` requires target-operation lowering"
+    );
+}
+
+#[test]
+fn carrier_local_storage_owns_its_literal_initializer_diagnostic() {
+    let checked = check(
+        "import C\n\
+         func main() -> Int32 {\n\
+             let value: C.Int = 0\n\
+             return 0\n\
+         }\n",
+        true,
+    );
+    let error = lower_checked_program(&checked)
+        .expect_err("named carrier storage stops before its initializer lowers");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("the storage site should own one focused carrier diagnostic");
+    };
+
+    assert_eq!(
+        diagnostic.message(),
+        "generic LIR cannot represent target-carrier runtime values yet"
+    );
+    assert_eq!(
+        diagnostic.primary().message(),
+        "local storage type `C.Int` requires target-carrier lowering"
+    );
 }
 
 #[test]

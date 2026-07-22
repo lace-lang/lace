@@ -177,11 +177,12 @@ configurations, including the distinct x32 ABI.
 A valid import activates the exact component; pure source activates neither, and importing one does not load the other unless an activated component explicitly imports it.
 The compiler-owned sources declare the authenticated carrier identities `C.Int`,
 `C.Size`, `C.RawPtr`, and `POSIX.SSize`, together with the authenticated
-`C.Ptr<T>` constructor. Their physical ABI facts remain solely in the resolved
-target description rather than being copied into source.
-The modules currently declare no foreign callable or platform operation, and
-merely importing their type metadata introduces no runtime requirement,
-native symbol, or link input.
+`C.Ptr<T>` constructor and the safe target operation `C.equal`. Their physical
+ABI facts remain solely in the resolved target description rather than being
+copied into source. `C.equal` is a compiler-lowered operation identity, not a
+foreign callable, libc symbol, or operator overload. Merely importing these
+facilities introduces no runtime requirement, native symbol, or link input;
+only an executable use requires a lowering representation.
 
 Environment provenance is selected from the physical compiler component
 catalog. Equal source bytes, a matching module spelling, or a virtual-looking

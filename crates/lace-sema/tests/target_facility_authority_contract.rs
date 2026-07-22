@@ -29,7 +29,7 @@ fn ordinary_source_cannot_claim_any_initial_target_facility_role() {
                   target(c_raw_pointer) type RawPtr;\n\
                   target(c_pointer) type Ptr<T>;\n\
                   target(posix_ssize) type SSize;\n\
-                  target(c_equal) func equal(left: Int, right: Int) -> Bool;\n";
+                  target(c_equal) func equal(left lhs: Int, right rhs: Int) -> Bool;\n";
     let mut sources = SourceManager::new();
     let kernel = parse_standard_kernel(&mut sources);
     let ordinary = parse_plain_module(&mut sources, "target-claim-forgery.lace", source)

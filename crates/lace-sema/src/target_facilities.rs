@@ -2,18 +2,22 @@
 //!
 //! A `target(role)` declaration is intentionally only parsed evidence. Its
 //! spelling and shape cannot grant compiler privilege: an ordinary source file
-//! can reproduce both. This module authenticates the closed carrier and pointer
-//! constructor vocabulary by combining each claim with the typed environment
-//! role supplied by the compiler driver, that role's preallocated [`ModuleID`],
-//! and the already resolved [`TargetDescription`]. Only a complete component
-//! inventory is returned, so declaration binding can never publish a partially
-//! trusted C or POSIX type family.
+//! can reproduce both. This module authenticates the closed carrier,
+//! pointer-constructor, and operation vocabulary by combining each claim with
+//! the typed environment role supplied by the compiler driver, that role's
+//! preallocated [`ModuleID`], and the already resolved [`TargetDescription`].
+//! Structural validation returns a complete component inventory before any
+//! target declaration is bound. Semantic checking then provisionally binds the
+//! authenticated types needed to resolve operation signatures; failure can
+//! leave those bindings only in a checker that is discarded. A
+//! [`crate::CheckedProgram`] is published only after operation authentication
+//! closes every activated facility family.
 //!
-//! [`TargetCarrier`] and [`TargetPointerConstructorID`] record semantic
-//! identity, not physical representation. Width, alignment, signedness, and
-//! pointer facts remain exclusively in [`TargetDescription`]; later
-//! target-aware lowering must query the checked program's retained description
-//! rather than infer layout from these names.
+//! [`TargetCarrier`], [`TargetPointerConstructorID`], and [`TargetOperationID`]
+//! record semantic identity, not physical representation. Width, alignment,
+//! signedness, and pointer facts remain exclusively in [`TargetDescription`];
+//! later target-aware lowering must query the checked program's retained
+//! description rather than infer layout from these names.
 
 use std::collections::HashMap;
 
@@ -21,13 +25,149 @@ use lace_diagnostics::{Diagnostic, Label, Severity};
 use lace_source::Span;
 use lace_syntax::{
     DeclarationSyntax, TargetFacilityDeclarationKindSyntax, TargetFacilityDeclarationSyntax,
-    TargetFacilityTypeDeclarationSyntax,
+    TargetFacilityFunctionDeclarationSyntax, TargetFacilityTypeDeclarationSyntax,
 };
-use lace_target::TargetDescription;
+use lace_target::{ABIIntegerLayout, IntegerSignedness, TargetDescription};
 
 use crate::kernel::KernelPrimitiveTypeDeclarations;
 use crate::modules::{EnvironmentModuleRole, EnvironmentModuleSyntaxInput, SemanticModuleLayout};
-use crate::{CheckedTypeTerm, DeclRef, KernelPrimitiveTypeRole, ModuleID};
+use crate::{
+    CallableSignature, CheckedTypeTerm, DeclRef, KernelPrimitiveTypeRole, ModuleID, TypeStore,
+};
+
+/// Closed identity of one compiler-understood operation supplied by a target module.
+///
+/// Target operations are ordinary safe callables at use sites, but they are
+/// neither kernel intrinsics nor foreign symbols. Keeping that distinction in
+/// semantic identity lets lowering recognize operations without consulting a
+/// declaration name or accidentally imposing a C-library dependency.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum TargetOperation {
+    /// Equality over two target C `int` values.
+    CEqual,
+}
+
+impl TargetOperation {
+    /// All target operations in deterministic registry order.
+    pub const ALL: [Self; 1] = [Self::CEqual];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::CEqual => 0,
+        }
+    }
+
+    /// Returns the owning compiler environment module.
+    pub const fn environment_module_role(self) -> EnvironmentModuleRole {
+        match self {
+            Self::CEqual => EnvironmentModuleRole::C,
+        }
+    }
+
+    /// Returns the exact `target(...)` role spelling.
+    pub const fn role_name(self) -> &'static str {
+        match self {
+            Self::CEqual => "c_equal",
+        }
+    }
+
+    /// Returns the declaration name required by the operation contract.
+    pub const fn declaration_name(self) -> &'static str {
+        match self {
+            Self::CEqual => "equal",
+        }
+    }
+
+    /// Returns the source-facing qualified name used in diagnostics.
+    pub const fn qualified_name(self) -> &'static str {
+        match self {
+            Self::CEqual => "C.equal",
+        }
+    }
+
+    fn for_role_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|operation| operation.role_name() == name)
+    }
+}
+
+/// Exact program-owned identity of an authenticated target operation.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct TargetOperationID {
+    operation: TargetOperation,
+    declaration: DeclRef,
+}
+
+impl TargetOperationID {
+    fn new(operation: TargetOperation, declaration: DeclRef) -> Self {
+        Self {
+            operation,
+            declaration,
+        }
+    }
+
+    /// Returns the closed compiler operation represented by this identity.
+    pub fn operation(self) -> TargetOperation {
+        self.operation
+    }
+
+    /// Returns the exact authenticated declaration behind this operation.
+    pub fn declaration(self) -> DeclRef {
+        self.declaration
+    }
+
+    /// Returns whether this identity belongs to the requested semantic program.
+    pub fn belongs_to_program(self, program: crate::SemanticProgramID) -> bool {
+        self.declaration.belongs_to_program(program)
+    }
+
+    /// Returns the canonical qualified operation spelling.
+    pub const fn qualified_name(self) -> &'static str {
+        self.operation.qualified_name()
+    }
+}
+
+/// Target-owned integer type and ABI layout admitted for direct literal materialization.
+///
+/// The carrier identity comes from the checked target-facility registry. The
+/// layout is queried from the program's retained [`TargetDescription`] when
+/// this short-lived contract is requested; it is not copied into a type.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TargetIntegerLiteralContract {
+    carrier: TargetCarrier,
+    layout: ABIIntegerLayout,
+}
+
+impl TargetIntegerLiteralContract {
+    /// Returns the authenticated carrier that receives the literal value.
+    pub fn carrier(self) -> TargetCarrier {
+        self.carrier
+    }
+
+    /// Returns the target-owned ABI layout governing representable magnitudes.
+    pub fn layout(self) -> ABIIntegerLayout {
+        self.layout
+    }
+
+    /// Returns the greatest non-negative magnitude representable by this layout.
+    ///
+    /// `None` is a deliberate compiler-capability result for a future ABI
+    /// integer wider than the prototype's positive `i128` literal carrier.
+    pub fn maximum_non_negative_magnitude(self) -> Option<i128> {
+        let width = self.layout.bit_width();
+        match self.layout.signedness() {
+            IntegerSignedness::Signed if width == 0 => None,
+            IntegerSignedness::Signed if width <= 128 => Some(if width == 128 {
+                i128::MAX
+            } else {
+                (1_i128 << (width - 1)) - 1
+            }),
+            IntegerSignedness::Unsigned if width < 128 => Some((1_i128 << width) - 1),
+            IntegerSignedness::Signed | IntegerSignedness::Unsigned => None,
+        }
+    }
+}
 
 /// Exact program-owned identity of the authenticated `C.Ptr` constructor.
 ///
@@ -190,6 +330,76 @@ pub struct CheckedTargetPointerConstructor {
     parameter_type: CheckedTypeTerm,
 }
 
+/// Checked source and callable evidence for one authenticated target operation.
+///
+/// The operation identity controls compiler behavior. The retained signature
+/// is nevertheless source-derived canonical evidence so HIR, diagnostics, and
+/// ordinary call selection all observe the declaration the user actually saw.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckedTargetOperation {
+    id: TargetOperationID,
+    module: ModuleID,
+    declaration_span: Span,
+    name_span: Span,
+    signature_span: Span,
+    signature: CallableSignature,
+}
+
+impl CheckedTargetOperation {
+    pub(crate) fn new(
+        id: TargetOperationID,
+        module: ModuleID,
+        declaration_span: Span,
+        name_span: Span,
+        signature_span: Span,
+        signature: CallableSignature,
+    ) -> Self {
+        Self {
+            id,
+            module,
+            declaration_span,
+            name_span,
+            signature_span,
+            signature,
+        }
+    }
+
+    /// Returns the exact operation identity minted during authentication.
+    pub fn id(&self) -> TargetOperationID {
+        self.id
+    }
+
+    /// Returns the exact declaration reference published to ordinary lookup.
+    pub fn declaration(&self) -> DeclRef {
+        self.id.declaration()
+    }
+
+    /// Returns the compiler-owned environment module containing this operation.
+    pub fn module(&self) -> ModuleID {
+        self.module
+    }
+
+    /// Returns the complete source extent of the operation declaration.
+    pub fn declaration_span(&self) -> Span {
+        self.declaration_span
+    }
+
+    /// Returns the exact source span of the declared operation name.
+    pub fn name_span(&self) -> Span {
+        self.name_span
+    }
+
+    /// Returns the source extent of the written callable signature.
+    pub fn signature_span(&self) -> Span {
+        self.signature_span
+    }
+
+    /// Returns the authenticated canonical callable signature.
+    pub fn signature(&self) -> &CallableSignature {
+        &self.signature
+    }
+}
+
 impl CheckedTargetPointerConstructor {
     pub(crate) fn new(
         id: TargetPointerConstructorID,
@@ -252,16 +462,17 @@ impl CheckedTargetPointerConstructor {
     }
 }
 
-/// Complete authenticated target-type knowledge for one checked program.
+/// Complete authenticated target-facility knowledge for one checked program.
 ///
 /// Absence is component-wide: a program that never activated C has no C
-/// entries, while an activated C component contributes all three carriers plus
-/// its pointer constructor or semantic checking fails. The same invariant
-/// applies independently to POSIX's carrier.
+/// entries, while an activated C component contributes all three carriers,
+/// its pointer constructor, and its operation inventory or semantic checking
+/// fails. The same invariant applies independently to POSIX's carrier.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CheckedTargetFacilityRegistry {
     carriers: [Option<CheckedTargetCarrier>; 4],
     pointer_constructor: Option<CheckedTargetPointerConstructor>,
+    operations: [Option<CheckedTargetOperation>; 1],
 }
 
 impl CheckedTargetFacilityRegistry {
@@ -269,6 +480,7 @@ impl CheckedTargetFacilityRegistry {
         Self {
             carriers: [None; 4],
             pointer_constructor: None,
+            operations: [None],
         }
     }
 
@@ -291,6 +503,14 @@ impl CheckedTargetFacilityRegistry {
         );
     }
 
+    pub(crate) fn insert_operation(&mut self, operation: CheckedTargetOperation) {
+        let slot = &mut self.operations[operation.id().operation().index()];
+        assert!(
+            slot.replace(operation).is_none(),
+            "one authenticated target operation is published once",
+        );
+    }
+
     /// Asserts the complete-or-absent invariant before program publication.
     pub(crate) fn assert_complete_for_activated_roles(
         &self,
@@ -310,6 +530,13 @@ impl CheckedTargetFacilityRegistry {
             activated_roles.contains(&EnvironmentModuleRole::C),
             "the pointer-constructor registry must exactly follow the complete C component",
         );
+        for operation in TargetOperation::ALL {
+            assert_eq!(
+                self.operation(operation).is_some(),
+                activated_roles.contains(&operation.environment_module_role()),
+                "operation registry presence must exactly follow complete activated components",
+            );
+        }
     }
 
     /// Iterates authenticated entries in deterministic carrier order.
@@ -325,6 +552,46 @@ impl CheckedTargetFacilityRegistry {
     /// Returns the authenticated `C.Ptr` constructor when C is activated.
     pub fn pointer_constructor(&self) -> Option<&CheckedTargetPointerConstructor> {
         self.pointer_constructor.as_ref()
+    }
+
+    /// Returns checked evidence for one operation when its component was activated.
+    pub fn operation(&self, operation: TargetOperation) -> Option<&CheckedTargetOperation> {
+        self.operations[operation.index()].as_ref()
+    }
+
+    /// Iterates authenticated operations in deterministic compiler order.
+    pub fn operations(&self) -> impl Iterator<Item = &CheckedTargetOperation> {
+        self.operations.iter().flatten()
+    }
+
+    /// Resolves a contextual target integer only from exact canonical type identity.
+    ///
+    /// Aliases normalize to the same checked type before this lookup. A rigid
+    /// generic or unrelated type cannot match by name, width, or data shape.
+    pub(crate) fn integer_literal_contract(
+        &self,
+        expected_type: CheckedTypeTerm,
+        target: TargetDescription,
+    ) -> Option<TargetIntegerLiteralContract> {
+        let carrier = [
+            TargetCarrier::CInt,
+            TargetCarrier::CSize,
+            TargetCarrier::POSIXSSize,
+        ]
+        .into_iter()
+        .find(|carrier| {
+            self.carrier(*carrier)
+                .is_some_and(|entry| entry.checked_type() == expected_type)
+        })?;
+        let layout = match carrier {
+            TargetCarrier::CInt => target.c_abi()?.int(),
+            TargetCarrier::CSize => target.c_abi()?.size(),
+            TargetCarrier::POSIXSSize => target.posix_abi()?.ssize(),
+            TargetCarrier::CRawPointer => {
+                unreachable!("raw pointers are excluded from the integer carrier set")
+            }
+        };
+        Some(TargetIntegerLiteralContract { carrier, layout })
     }
 }
 
@@ -428,6 +695,138 @@ pub(crate) struct AuthenticatedTargetPointerConstructorClaim<'syntax> {
     validated: StructurallyValidatedTargetPointerConstructorClaim<'syntax>,
 }
 
+/// A structurally exact target-operation claim awaiting canonical type proof.
+///
+/// Structure fixes the privileged role, owner, name, arity, and external
+/// labels. Written type expressions still pass through ordinary scoped type
+/// resolution before this claim can acquire declaration-binding authority.
+#[derive(Clone, Copy)]
+pub(crate) struct StructurallyValidatedTargetOperationClaim<'syntax> {
+    operation: TargetOperation,
+    module: ModuleID,
+    code_block_index: usize,
+    declaration: &'syntax TargetFacilityDeclarationSyntax,
+    function_declaration: &'syntax TargetFacilityFunctionDeclarationSyntax,
+}
+
+impl<'syntax> StructurallyValidatedTargetOperationClaim<'syntax> {
+    pub(crate) fn operation(self) -> TargetOperation {
+        self.operation
+    }
+
+    pub(crate) fn module(self) -> ModuleID {
+        self.module
+    }
+
+    pub(crate) fn code_block_index(self) -> usize {
+        self.code_block_index
+    }
+
+    pub(crate) fn declaration(self) -> &'syntax TargetFacilityDeclarationSyntax {
+        self.declaration
+    }
+
+    pub(crate) fn function_declaration(self) -> &'syntax TargetFacilityFunctionDeclarationSyntax {
+        self.function_declaration
+    }
+
+    /// Proves that ordinary type resolution produced the operation-owned signature.
+    pub(crate) fn authenticate_signature(
+        self,
+        checked_signature: CallableSignature,
+        facilities: &CheckedTargetFacilityRegistry,
+        kernel_primitives: KernelPrimitiveTypeDeclarations,
+        types: &TypeStore,
+    ) -> Option<AuthenticatedTargetOperationClaim<'syntax>> {
+        let (expected_parameter_type, expected_return_type) = match self.operation {
+            TargetOperation::CEqual => (
+                facilities
+                    .carrier(TargetCarrier::CInt)
+                    .expect("C.equal authentication follows provisional C.Int binding")
+                    .checked_type(),
+                kernel_primitives.checked_type(KernelPrimitiveTypeRole::Bool, types),
+            ),
+        };
+        assert!(
+            kernel_primitives.shares_program_with_module(self.module)
+                && expected_parameter_type
+                    .type_id()
+                    .shares_program_with(expected_return_type.type_id()),
+            "operation, carrier, and kernel evidence must share one semantic program",
+        );
+        let has_exact_parameters = checked_signature.parameters().len() == 2
+            && checked_signature.parameters()[0].external_label() == Some("left")
+            && checked_signature.parameters()[1].external_label() == Some("right")
+            && checked_signature
+                .parameters()
+                .iter()
+                .all(|parameter| parameter.checked_type() == expected_parameter_type);
+        (has_exact_parameters
+            && checked_signature.effects() == crate::CallableEffects::SAFE
+            && checked_signature.return_type() == expected_return_type)
+            .then_some(AuthenticatedTargetOperationClaim {
+                validated: self,
+                checked_signature,
+            })
+    }
+}
+
+/// A complete target-operation claim authorized for semantic binding.
+///
+/// There is no crate-visible constructor: only exact structural and canonical
+/// signature authentication can mint this capability.
+#[derive(Clone)]
+pub(crate) struct AuthenticatedTargetOperationClaim<'syntax> {
+    validated: StructurallyValidatedTargetOperationClaim<'syntax>,
+    checked_signature: CallableSignature,
+}
+
+impl<'syntax> AuthenticatedTargetOperationClaim<'syntax> {
+    pub(crate) fn operation(&self) -> TargetOperation {
+        self.validated.operation()
+    }
+
+    pub(crate) fn module(&self) -> ModuleID {
+        self.validated.module()
+    }
+
+    pub(crate) fn code_block_index(&self) -> usize {
+        self.validated.code_block_index()
+    }
+
+    pub(crate) fn declaration(&self) -> &'syntax TargetFacilityDeclarationSyntax {
+        self.validated.declaration()
+    }
+
+    pub(crate) fn function_declaration(&self) -> &'syntax TargetFacilityFunctionDeclarationSyntax {
+        self.validated.function_declaration()
+    }
+
+    pub(crate) fn checked_signature(&self) -> &CallableSignature {
+        &self.checked_signature
+    }
+
+    /// Returns whether every identity in this capability has one program owner.
+    pub(crate) fn belongs_to_program(&self, program: crate::SemanticProgramID) -> bool {
+        self.module().belongs_to(program)
+            && self
+                .checked_signature
+                .parameters()
+                .iter()
+                .all(|parameter| parameter.checked_type().type_id().belongs_to(program))
+            && self
+                .checked_signature
+                .return_type()
+                .type_id()
+                .belongs_to(program)
+    }
+
+    /// Seals a newly allocated declaration with its compiler operation identity.
+    pub(crate) fn operation_id(&self, declaration: DeclRef) -> TargetOperationID {
+        TargetOperationID::new(self.operation(), declaration)
+    }
+}
+
 impl<'syntax> AuthenticatedTargetPointerConstructorClaim<'syntax> {
     pub(crate) fn module(self) -> ModuleID {
         self.validated.module()
@@ -460,11 +859,16 @@ impl<'syntax> AuthenticatedTargetPointerConstructorClaim<'syntax> {
 pub(crate) enum StructurallyValidatedTargetFacilityClaim<'syntax> {
     Carrier(ValidatedTargetCarrierClaim<'syntax>),
     PointerConstructor(StructurallyValidatedTargetPointerConstructorClaim<'syntax>),
+    Operation(StructurallyValidatedTargetOperationClaim<'syntax>),
 }
 
-/// One claim in the atomically authenticated target-facility inventory.
+/// One authenticated target-type claim admitted to provisional binding.
+///
+/// Operations are deliberately absent: their annotations need these types in
+/// ordinary lookup before canonical signature authentication can close the
+/// complete facility inventory.
 #[derive(Clone, Copy)]
-pub(crate) enum AuthenticatedTargetFacilityClaim<'syntax> {
+pub(crate) enum AuthenticatedTargetTypeClaim<'syntax> {
     Carrier(ValidatedTargetCarrierClaim<'syntax>),
     PointerConstructor(AuthenticatedTargetPointerConstructorClaim<'syntax>),
 }
@@ -474,14 +878,16 @@ pub(crate) enum AuthenticatedTargetFacilityClaim<'syntax> {
 enum TargetFacilityRole {
     Carrier(TargetCarrier),
     CPointer,
+    Operation(TargetOperation),
 }
 
 impl TargetFacilityRole {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Carrier(TargetCarrier::CInt),
         Self::Carrier(TargetCarrier::CSize),
         Self::Carrier(TargetCarrier::CRawPointer),
         Self::CPointer,
+        Self::Operation(TargetOperation::CEqual),
         Self::Carrier(TargetCarrier::POSIXSSize),
     ];
 
@@ -489,7 +895,9 @@ impl TargetFacilityRole {
         if name == "c_pointer" {
             Some(Self::CPointer)
         } else {
-            TargetCarrier::for_role_name(name).map(Self::Carrier)
+            TargetCarrier::for_role_name(name)
+                .map(Self::Carrier)
+                .or_else(|| TargetOperation::for_role_name(name).map(Self::Operation))
         }
     }
 
@@ -497,6 +905,7 @@ impl TargetFacilityRole {
         match self {
             Self::Carrier(carrier) => carrier.environment_module_role(),
             Self::CPointer => EnvironmentModuleRole::C,
+            Self::Operation(operation) => operation.environment_module_role(),
         }
     }
 
@@ -504,6 +913,7 @@ impl TargetFacilityRole {
         match self {
             Self::Carrier(carrier) => carrier.role_name(),
             Self::CPointer => "c_pointer",
+            Self::Operation(operation) => operation.role_name(),
         }
     }
 }
@@ -557,21 +967,13 @@ pub(crate) fn validate_target_facility_claims<'syntax>(
                 };
                 let role_name = declaration.prefix().role().text();
                 let Some(facility) = TargetFacilityRole::from_role_name(role_name) else {
-                    let (message, label) = if role_name == "c_equal" {
-                        (
-                            format!("target-facility role `{role_name}` is reserved for a later compiler increment"),
-                            "this role is recognized but not authenticated by the current target-facility inventory".to_owned(),
-                        )
-                    } else {
-                        (
-                            format!("unknown target-facility role `{role_name}`"),
-                            "this role is not part of the authenticated target-type facility vocabulary".to_owned(),
-                        )
-                    };
                     diagnostics.push(Diagnostic::new(
                         Severity::Error,
-                        message,
-                        Label::new(declaration.prefix().role().span(), label),
+                        format!("unknown target-facility role `{role_name}`"),
+                        Label::new(
+                            declaration.prefix().role().span(),
+                            "this role is not part of the authenticated target-facility vocabulary",
+                        ),
                     ));
                     continue;
                 };
@@ -583,6 +985,7 @@ pub(crate) fn validate_target_facility_claims<'syntax>(
                     let subject = match facility {
                         TargetFacilityRole::Carrier(_) => "target-carrier",
                         TargetFacilityRole::CPointer => "target-pointer",
+                        TargetFacilityRole::Operation(_) => "target-operation",
                     };
                     diagnostics.push(Diagnostic::new(
                         Severity::Error,
@@ -598,6 +1001,120 @@ pub(crate) fn validate_target_facility_claims<'syntax>(
                                 module_role_name(role),
                             ),
                         ),
+                    ));
+                    continue;
+                }
+
+                if let TargetFacilityRole::Operation(operation) = facility {
+                    let TargetFacilityDeclarationKindSyntax::Function(function_declaration) =
+                        declaration.kind()
+                    else {
+                        diagnostics.push(Diagnostic::new(
+                            Severity::Error,
+                            format!(
+                                "target-operation role `{}` requires a function declaration",
+                                operation.role_name(),
+                            ),
+                            Label::new(
+                                declaration.kind().span(),
+                                "declare this role with `func equal(left lhs: Int, right rhs: Int) -> Bool;`",
+                            ),
+                        ));
+                        continue;
+                    };
+                    let signature = function_declaration.signature();
+                    if signature.name().text() != operation.declaration_name() {
+                        diagnostics.push(Diagnostic::new(
+                            Severity::Error,
+                            format!(
+                                "target-operation role `{}` must declare `{}`",
+                                operation.role_name(),
+                                operation.declaration_name(),
+                            ),
+                            Label::new(
+                                signature.name().span(),
+                                format!(
+                                    "expected `{}` for this role",
+                                    operation.declaration_name()
+                                ),
+                            ),
+                        ));
+                        continue;
+                    }
+                    let parameters = signature.parameters().parameters();
+                    if parameters.len() != 2 {
+                        diagnostics.push(Diagnostic::new(
+                            Severity::Error,
+                            "target operation `C.equal` requires exactly two parameters",
+                            Label::new(
+                                signature.parameters().span(),
+                                "declare `left lhs: Int` followed by `right rhs: Int`",
+                            ),
+                        ));
+                        continue;
+                    }
+                    let expected_labels = ["left", "right"];
+                    let mut labels_are_exact = true;
+                    for (parameter, expected_label) in parameters.iter().zip(expected_labels) {
+                        let actual_label = parameter.external_label().map(|label| label.text());
+                        if actual_label != Some(expected_label) {
+                            labels_are_exact = false;
+                            let span = parameter
+                                .external_label()
+                                .map_or(parameter.internal_name().span(), |label| label.span());
+                            diagnostics.push(Diagnostic::new(
+                                Severity::Error,
+                                format!(
+                                    "target operation `C.equal` requires external label `{expected_label}`"
+                                ),
+                                Label::new(
+                                    span,
+                                    format!(
+                                        "write `{expected_label} {}` using the two-name parameter form",
+                                        parameter.internal_name().text(),
+                                    ),
+                                ),
+                            ));
+                            break;
+                        }
+                        if parameter.type_expression().is_none() {
+                            labels_are_exact = false;
+                            diagnostics.push(Diagnostic::new(
+                                Severity::Error,
+                                "target operation `C.equal` parameters require explicit types",
+                                Label::new(
+                                    parameter.span(),
+                                    "write the exact `C.Int` carrier type as `Int` in this module",
+                                ),
+                            ));
+                            break;
+                        }
+                    }
+                    if !labels_are_exact {
+                        continue;
+                    }
+                    if let Some(first_span) = first_claim_span {
+                        diagnostics.push(
+                            Diagnostic::new(
+                                Severity::Error,
+                                "duplicate target-operation role `c_equal`",
+                                Label::new(declaration.span(), "this role was already claimed"),
+                            )
+                            .with_secondary_label(Label::new(
+                                first_span,
+                                "the first claim is here",
+                            )),
+                        );
+                        continue;
+                    }
+                    claims.push(StructurallyValidatedTargetFacilityClaim::Operation(
+                        StructurallyValidatedTargetOperationClaim {
+                            operation,
+                            module,
+                            code_block_index: chunk.code_block_index(),
+                            declaration,
+                            function_declaration,
+                        },
                     ));
                     continue;
                 }
@@ -779,6 +1296,13 @@ pub(crate) fn validate_target_facility_claims<'syntax>(
                         "compiler C component is missing target-pointer role `c_pointer`"
                             .to_owned(),
                         "this component must declare `target(c_pointer) type Ptr<T>;`".to_owned(),
+                    ),
+                    TargetFacilityRole::Operation(operation) => (
+                        format!(
+                            "compiler C component is missing target-operation role `{}`",
+                            operation.role_name(),
+                        ),
+                        "this component must declare `target(c_equal) func equal(left lhs: Int, right rhs: Int) -> Bool;`".to_owned(),
                     ),
                 };
                 diagnostics.push(Diagnostic::new(

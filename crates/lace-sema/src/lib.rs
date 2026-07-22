@@ -148,7 +148,7 @@ pub use declarations::{
     OverloadSet, ProtocolDeclContent, ReservedInterfaceThisBinding, Scope, SourceSyntaxOrigin,
     StructDeclContent, SubstitutionEnvironment, SubstitutionEnvironmentError,
     SynthesizedDeclOrigin, SynthesizedDeclRole, TargetCarrierDeclContent,
-    TargetPointerConstructorDeclContent,
+    TargetOperationDeclContent, TargetPointerConstructorDeclContent,
 };
 pub use generic_constraints::{
     ConformanceEvidence, GenericConformanceRequirement, GenericConformanceRequirementRef,
@@ -216,8 +216,9 @@ pub use structs::{
     StructRuntimeReadiness, StructSignature, StructStore, StructStoreError,
 };
 pub use target_facilities::{
-    CheckedTargetCarrier, CheckedTargetFacilityRegistry, CheckedTargetPointerConstructor,
-    TargetCarrier, TargetPointerConstructorID,
+    CheckedTargetCarrier, CheckedTargetFacilityRegistry, CheckedTargetOperation,
+    CheckedTargetPointerConstructor, TargetCarrier, TargetIntegerLiteralContract, TargetOperation,
+    TargetOperationID, TargetPointerConstructorID,
 };
 pub use types::{
     BuiltinType, CallableEffects, CallableParameterSignature, ForeignObjectRepresentation,
@@ -586,9 +587,22 @@ impl CheckedProgram {
         self.target_description
     }
 
-    /// Returns complete authenticated type-facility knowledge for activated target modules.
+    /// Returns complete authenticated facility knowledge for activated target modules.
     pub fn target_facilities(&self) -> &CheckedTargetFacilityRegistry {
         &self.target_facilities
+    }
+
+    /// Returns direct-literal evidence for one exact authenticated target integer.
+    ///
+    /// The ABI layout always comes from this checked program's retained target
+    /// description. Callers cannot combine a carrier identity from this
+    /// semantic owner with facts resolved for another target.
+    pub fn target_integer_literal_contract(
+        &self,
+        expected_type: CheckedTypeTerm,
+    ) -> Option<TargetIntegerLiteralContract> {
+        self.target_facilities
+            .integer_literal_contract(expected_type, self.target_description)
     }
 
     /// Returns the program-owned semantic type inventory and relation kernel.
@@ -837,9 +851,23 @@ impl CheckedProgram {
 /// is intended for tests and early compiler debugging, not as a stable
 /// interchange format.
 pub fn dump_hir_program(program: &CheckedProgram) -> String {
+    dump_hir_module(program, program.primary_hir_module())
+}
+
+/// Formats one checked module's HIR presentation for diagnostics and tests.
+///
+/// Unlike [`dump_hir_program`], this helper can inspect prelude or environment
+/// dependency HIR selected through the checked program's module inventory. The
+/// module identity must belong to that same program so its type and declaration
+/// handles cannot be interpreted through an unrelated semantic store.
+pub fn dump_hir_module(program: &CheckedProgram, module: &HIRModule) -> String {
+    assert!(
+        program.module(module.module()).is_some(),
+        "an HIR module can only be dumped through its owning checked program",
+    );
     let mut dumper = HIRTreeDumper::new(program.types(), program.declarations(), program.structs());
 
-    dumper.dump_module(program.primary_hir_module());
+    dumper.dump_module(module);
 
     dumper.finish()
 }
@@ -919,12 +947,12 @@ impl<'syntax> ParsedScrapSyntaxInput<'syntax> {
 
 /// Checked presentation membership for one logical module.
 ///
-/// Nominal structs, authenticated target carriers, authenticated target-pointer
-/// constructors, and executable declarations remain separate semantic kinds.
-/// This module therefore retains four stable, kind-local inventories without
-/// inventing a cross-kind source order. Struct membership records the module
-/// selected by indexing across all of its physical chunks, including literate
-/// declaration syntax defined in a separate scrap block.
+/// Nominal structs, authenticated target carriers, target constructors,
+/// target operations, and executable declarations remain separate semantic
+/// kinds. This module therefore retains five stable, kind-local inventories
+/// without inventing a cross-kind source order. Struct membership records the
+/// module selected by indexing across all of its physical chunks, including
+/// literate declaration syntax defined in a separate scrap block.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRModule {
@@ -932,6 +960,7 @@ pub struct HIRModule {
     nominal_structs: Vec<StructID>,
     target_carriers: Vec<DeclRef>,
     target_pointer_constructors: Vec<TargetPointerConstructorID>,
+    target_operations: Vec<HIRTargetOperationDeclaration>,
     declarations: Vec<HIRDeclaration>,
 }
 
@@ -973,9 +1002,65 @@ impl HIRModule {
         &self.target_pointer_constructors
     }
 
+    /// Returns authenticated target operations in kind-local source order.
+    ///
+    /// Operations participate in ordinary callable selection but retain their
+    /// own declaration inventory so backend staging never confuses them with
+    /// source functions, kernel intrinsics, or foreign symbols.
+    pub fn target_operations(&self) -> &[HIRTargetOperationDeclaration] {
+        &self.target_operations
+    }
+
     /// Returns checked declarations in source order.
     pub fn declarations(&self) -> &[HIRDeclaration] {
         &self.declarations
+    }
+}
+
+/// HIR presentation of one authenticated target-provided callable operation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HIRTargetOperationDeclaration {
+    operation: TargetOperationID,
+    declaration_span: Span,
+    name_span: Span,
+    signature_span: Span,
+    signature: CallableSignature,
+}
+
+impl HIRTargetOperationDeclaration {
+    fn from_checked(operation: &CheckedTargetOperation) -> Self {
+        Self {
+            operation: operation.id(),
+            declaration_span: operation.declaration_span(),
+            name_span: operation.name_span(),
+            signature_span: operation.signature_span(),
+            signature: operation.signature().clone(),
+        }
+    }
+
+    /// Returns the exact target-operation identity represented by this HIR node.
+    pub fn operation(&self) -> TargetOperationID {
+        self.operation
+    }
+
+    /// Returns the complete source declaration extent.
+    pub fn declaration_span(&self) -> Span {
+        self.declaration_span
+    }
+
+    /// Returns the exact source span of the declared name.
+    pub fn name_span(&self) -> Span {
+        self.name_span
+    }
+
+    /// Returns the source extent of the operation's callable signature.
+    pub fn signature_span(&self) -> Span {
+        self.signature_span
+    }
+
+    /// Returns the canonical signature consumed by ordinary call checking.
+    pub fn signature(&self) -> &CallableSignature {
+        &self.signature
     }
 }
 
@@ -1915,11 +2000,12 @@ impl HIRErrorExpression {
 /// HIR for a checked integer literal.
 ///
 /// Semantic checking retains the source spelling for diagnostics and dumps,
-/// while `value` is the decoded magnitude consumed by lowering. An `Int32`
-/// value is proven representable in that semantic type; an unsealed `Int` value
-/// is proven only to fit the prototype's `i128` HIR/LIR carrier. Keeping both
-/// prevents later compiler layers from reparsing source text or rediscovering
-/// either boundary.
+/// while `value` is the decoded positive magnitude consumed by lowering. An
+/// `Int32` value is proven against its language bound; an authenticated target
+/// integer is proven against the selected ABI layout; an unsealed Lace `Int`
+/// is proven only to fit the prototype's `i128` carrier. Keeping the canonical
+/// checked type beside the magnitude prevents later phases from reparsing text
+/// or rediscovering which boundary applied.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRIntegerLiteralExpression {
@@ -2128,9 +2214,9 @@ impl HIRIntegerLiteralExpression {
 
     /// Returns the decoded value accepted for this literal's checked type.
     ///
-    /// `Int32` values have passed the language-level signed 32-bit bound. The
-    /// representation of `Int` is not yet sealed, so its values have passed
-    /// only the prototype's `i128` HIR/LIR carrier bound.
+    /// `Int32` and authenticated target integers have passed their respective
+    /// semantic range contracts. The representation of Lace `Int` is not yet
+    /// sealed, so its values have passed only the prototype `i128` HIR bound.
     ///
     pub fn value(&self) -> i128 {
         self.value
@@ -4190,6 +4276,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 nominal_structs: Vec::new(),
                 target_carriers: Vec::new(),
                 target_pointer_constructors: Vec::new(),
+                target_operations: Vec::new(),
                 declarations: Vec::new(),
             });
         };
@@ -4789,20 +4876,137 @@ impl<'syntax> SemanticChecker<'syntax> {
         None
     }
 
+    /// Resolves and authenticates one source-backed target-operation signature.
+    ///
+    /// Carrier declarations are already bound when this phase runs, so the
+    /// written `Int` annotations resolve through the same ordinary C-module
+    /// scope that user declarations observe. The operation itself remains
+    /// unpublished until every operation has passed this canonical identity
+    /// check, preserving the target-facility transaction boundary.
+    fn authenticate_target_operation_signature(
+        &mut self,
+        claim: target_facilities::StructurallyValidatedTargetOperationClaim<'syntax>,
+    ) -> Option<target_facilities::AuthenticatedTargetOperationClaim<'syntax>> {
+        let function = claim.function_declaration();
+        let syntax = function.signature();
+        let signature_scope = self
+            .declarations
+            .module_scope_for(claim.module())
+            .expect("an authenticated target module retains its root scope");
+        let diagnostic_count = self.diagnostics.len();
+        let root = self
+            .solver
+            .begin_inference_root(
+                &self.types,
+                None,
+                InferenceRootBoundary::Declaration(syntax.span()),
+            )
+            .expect("target-operation authentication begins one inference root");
+
+        let parameters = syntax
+            .parameters()
+            .parameters()
+            .iter()
+            .map(|parameter| {
+                let type_expression = parameter
+                    .type_expression()
+                    .expect("structural authentication requires explicit parameter types");
+                CallableParameterSignature::new(
+                    parameter
+                        .external_label()
+                        .map(|label| label.text().to_owned()),
+                    self.resolve_rigid_type_expression(
+                        &root,
+                        type_expression,
+                        signature_scope,
+                        &[],
+                    ),
+                )
+            })
+            .collect::<Vec<_>>();
+        let return_type = self.resolve_rigid_type_expression(
+            &root,
+            syntax.return_type().type_expression(),
+            signature_scope,
+            &[],
+        );
+        let signature = CallableSignature {
+            parameters,
+            effects: CallableEffects::SAFE,
+            return_type,
+            poisoned: false,
+        };
+        let signature = self.finish_declaration_inference(root, Some(syntax.span()), signature);
+        if self.diagnostics.len() != diagnostic_count {
+            return None;
+        }
+
+        let expected_parameter_type = self
+            .target_facilities
+            .carrier(TargetCarrier::CInt)
+            .expect("C operation authentication follows complete carrier binding")
+            .checked_type();
+        let kernel_primitives = self
+            .checked_kernel
+            .expect("target-operation authentication follows complete kernel bootstrap")
+            .primitive_type_declarations();
+        let expected_return_type =
+            kernel_primitives.checked_type(KernelPrimitiveTypeRole::Bool, &self.types);
+        for (parameter, checked) in syntax
+            .parameters()
+            .parameters()
+            .iter()
+            .zip(signature.parameters())
+        {
+            if checked.checked_type() != expected_parameter_type {
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    "target operation `C.equal` parameters must have type `C.Int`",
+                    Label::new(
+                        parameter
+                            .type_expression()
+                            .expect("structural authentication requires an annotation")
+                            .span(),
+                        "this annotation does not resolve to the authenticated `C.Int` carrier",
+                    ),
+                ));
+            }
+        }
+        if signature.return_type() != expected_return_type {
+            self.emit_diagnostic(Diagnostic::new(
+                Severity::Error,
+                "target operation `C.equal` must return kernel `Bool`",
+                Label::new(
+                    syntax.return_type().type_expression().span(),
+                    "this result does not resolve to the authenticated kernel `Bool` type",
+                ),
+            ));
+        }
+        if self.diagnostics.len() != diagnostic_count {
+            return None;
+        }
+
+        claim.authenticate_signature(
+            signature,
+            &self.target_facilities,
+            kernel_primitives,
+            &self.types,
+        )
+    }
+
     /// Checks all admitted logical modules under one atomic semantic owner.
     ///
-    /// The orchestration order is an invariant: authenticate complete target
-    /// inventories without publication; allocate one HIR owner per ordinary
-    /// logical module; bind the authenticated target carriers and pointer
-    /// constructor into their exact owners; index every physical chunk into its
-    /// owner-local scope; seal namespace and operator metadata; demand
-    /// declaration and body facts; then assemble the checked inventory. A failed
-    /// phase may leave checker-local recovery state but can never publish a
-    /// `CheckedProgram`.
+    /// The orchestration order is an invariant: structurally authenticate every
+    /// target claim; allocate one HIR owner per logical module; provisionally
+    /// bind authenticated target types; index ordinary declarations and resolve
+    /// imports; canonically authenticate and bind target operations; then seal
+    /// metadata, demand semantic facts, and assemble the checked inventory. A
+    /// failed phase may leave checker-local target bindings or recovery state,
+    /// but can never publish a partial [`CheckedProgram`].
     fn check_modules(
         mut self,
         prelude: Option<PreludeSyntaxInput<'syntax>>,
-        environment_modules: &[EnvironmentModuleSyntaxInput<'syntax>],
+        environment_modules: &'syntax [EnvironmentModuleSyntaxInput<'syntax>],
         primary: &LogicalModuleSyntaxInput<'syntax>,
         known_environment_modules: &[KnownEnvironmentModule],
         available_environment_modules: &[EnvironmentModuleRole],
@@ -4827,14 +5031,16 @@ impl<'syntax> SemanticChecker<'syntax> {
                 Ok(claims) => claims,
                 Err(diagnostics) => return Err(SemanticError { diagnostics }),
             };
-        let mut authenticated_target_facilities =
+        let mut authenticated_target_types =
             Vec::with_capacity(structurally_validated_target_facilities.len());
+        let mut structurally_validated_target_operations = Vec::new();
         let mut classifier_diagnostics = Vec::new();
         for claim in structurally_validated_target_facilities {
             match claim {
                 target_facilities::StructurallyValidatedTargetFacilityClaim::Carrier(claim) => {
-                    authenticated_target_facilities
-                        .push(target_facilities::AuthenticatedTargetFacilityClaim::Carrier(claim));
+                    authenticated_target_types.push(
+                        target_facilities::AuthenticatedTargetTypeClaim::Carrier(claim),
+                    );
                 }
                 target_facilities::StructurallyValidatedTargetFacilityClaim::PointerConstructor(
                     claim,
@@ -4843,12 +5049,22 @@ impl<'syntax> SemanticChecker<'syntax> {
                         claim,
                         &mut classifier_diagnostics,
                     ) {
-                        authenticated_target_facilities.push(
-                            target_facilities::AuthenticatedTargetFacilityClaim::PointerConstructor(
+                        authenticated_target_types.push(
+                            target_facilities::AuthenticatedTargetTypeClaim::PointerConstructor(
                                 claim,
                             ),
                         );
                     }
+                }
+                target_facilities::StructurallyValidatedTargetFacilityClaim::Operation(claim) => {
+                    let inserted = self
+                        .claimed_declaration_spans
+                        .insert((claim.module(), claim.declaration().span()));
+                    assert!(
+                        inserted,
+                        "one structurally valid operation claim is reserved once"
+                    );
+                    structurally_validated_target_operations.push(claim);
                 }
             }
         }
@@ -4859,12 +5075,15 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
         let mut hir_modules = self.allocate_module_hir_owners(environment_modules);
 
-        // Authentication above is intentionally non-publishing. Only a complete
-        // set of valid component claims reaches this binding phase, so registry,
-        // lookup, and HIR inventories become visible atomically.
-        for claim in authenticated_target_facilities {
+        // Structural and classifier authentication above admits a complete
+        // target-type set to this provisional binding phase. These types must
+        // enter lookup before operation annotations can resolve aliases and
+        // canonical identities. They are visible only inside this checker;
+        // operation failure below discards the checker without publishing a
+        // carrier-only CheckedProgram.
+        for claim in authenticated_target_types {
             match claim {
-                target_facilities::AuthenticatedTargetFacilityClaim::Carrier(claim) => {
+                target_facilities::AuthenticatedTargetTypeClaim::Carrier(claim) => {
                     let carrier = claim.carrier();
                     let module = claim.module();
                     let checked_type = self.types.intern_target_carrier_type(carrier);
@@ -4885,7 +5104,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                         .insert((module, claim.declaration().span()));
                     assert!(inserted, "one authenticated carrier claim is bound once");
                 }
-                target_facilities::AuthenticatedTargetFacilityClaim::PointerConstructor(claim) => {
+                target_facilities::AuthenticatedTargetTypeClaim::PointerConstructor(claim) => {
                     let module = claim.module();
                     let parameter = claim.parameter();
                     let constructor = self.declarations.bind_target_pointer_constructor(claim);
@@ -4912,9 +5131,6 @@ impl<'syntax> SemanticChecker<'syntax> {
                 }
             }
         }
-        self.target_facilities.assert_complete_for_activated_roles(
-            environment_modules.iter().map(|module| module.role()),
-        );
 
         if let Some(prelude) = prelude {
             let metadata_provider = self.register_operator_metadata_provider(
@@ -4956,6 +5172,54 @@ impl<'syntax> SemanticChecker<'syntax> {
             available_environment_modules,
             automatic_environment_imports,
         );
+
+        // Operation annotations now see the completed ordinary declaration
+        // graph, including transparent aliases. The target-operation spans
+        // were reserved above, so ordinary indexing could not publish them;
+        // exact canonical authentication remains the sole binding authority.
+        let operation_diagnostic_count = self.diagnostics.len();
+        let mut authenticated_target_operations =
+            Vec::with_capacity(structurally_validated_target_operations.len());
+        for claim in structurally_validated_target_operations {
+            if let Some(claim) = self.authenticate_target_operation_signature(claim) {
+                authenticated_target_operations.push(claim);
+            }
+        }
+        if self.diagnostics.len() != operation_diagnostic_count {
+            return Err(SemanticError {
+                diagnostics: self.diagnostics,
+            });
+        }
+        for claim in authenticated_target_operations {
+            let module = claim.module();
+            let declaration_span = claim.declaration().span();
+            let function = claim.function_declaration();
+            let signature = claim.checked_signature().clone();
+            let operation = self.declarations.bind_target_operation(claim);
+            let queried_signature = self.query_callable_signature(None, operation.declaration());
+            assert_eq!(
+                queried_signature, signature,
+                "target-operation queries retain the signature authenticated before binding",
+            );
+            let checked = CheckedTargetOperation::new(
+                operation,
+                module,
+                declaration_span,
+                function.signature().name().span(),
+                function.signature().span(),
+                signature,
+            );
+            self.target_facilities.insert_operation(checked.clone());
+            hir_modules[module.index()]
+                .as_mut()
+                .expect("a target operation's environment module retains one HIR owner")
+                .target_operations
+                .push(HIRTargetOperationDeclaration::from_checked(&checked));
+        }
+        self.target_facilities.assert_complete_for_activated_roles(
+            environment_modules.iter().map(|module| module.role()),
+        );
+
         self.seal_operator_metadata();
         let redeclaration_validations =
             self.validate_declaration_namespaces(prelude.is_some(), primary_scope);
@@ -6200,6 +6464,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::Alias(_) => self.query_alias_value(Some(inference_root), declaration),
             DeclContentKind::Function(_)
             | DeclContentKind::KernelIntrinsic(_)
+            | DeclContentKind::TargetOperation(_)
             | DeclContentKind::TargetPointerConstructor(_)
             | DeclContentKind::Generic(_)
             | DeclContentKind::GenericParameter(_)
@@ -7002,6 +7267,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             }),
             DeclContentKind::Function(_)
             | DeclContentKind::KernelIntrinsic(_)
+            | DeclContentKind::TargetOperation(_)
             | DeclContentKind::Generic(_)
             | DeclContentKind::FunctionParameter(_)
             | DeclContentKind::Protocol(_)
@@ -7167,6 +7433,14 @@ impl<'syntax> SemanticChecker<'syntax> {
     ) -> CallableSignature {
         if declaration.substitutions() != self.declarations.empty_substitutions() {
             return self.compute_specialized_callable_signature(inference_root, declaration);
+        }
+
+        if let Some(DeclContentKind::TargetOperation(operation)) = self
+            .declarations
+            .content(declaration.content())
+            .map(DeclContent::kind)
+        {
+            return operation.signature().clone();
         }
 
         if let Some(DeclContentKind::KernelIntrinsic(intrinsic)) = self
@@ -8079,6 +8353,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
             DeclContentKind::Function(_)
             | DeclContentKind::KernelIntrinsic(_)
+            | DeclContentKind::TargetOperation(_)
             | DeclContentKind::TargetPointerConstructor(_)
             | DeclContentKind::Generic(_)
             | DeclContentKind::GenericParameter(_)
@@ -8280,15 +8555,27 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .iter()
                     .copied()
                     .find(|function| function.binding == binding_id);
+                let target_operation = matches!(
+                    self.declarations
+                        .content(binding.outermost_content())
+                        .map(DeclContent::kind),
+                    Some(DeclContentKind::TargetOperation(_))
+                );
 
-                (name, name_span, binding.outermost_content(), function)
+                (
+                    name,
+                    name_span,
+                    binding.outermost_content(),
+                    function,
+                    target_operation,
+                )
             })
             .collect::<Vec<_>>();
         let mut group_shapes = HashMap::<String, (usize, bool)>::new();
-        for (name, _, _, function) in &declarations {
+        for (name, _, _, function, target_operation) in &declarations {
             let shape = group_shapes.entry(name.clone()).or_insert((0, true));
             shape.0 += 1;
-            shape.1 &= function.is_some();
+            shape.1 &= function.is_some() || *target_operation;
         }
         let structurally_invalid_names = group_shapes
             .into_iter()
@@ -8300,7 +8587,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let mut prior_functions = HashMap::<String, Vec<(DeclarationSignature, Span)>>::new();
         let mut duplicate_contents = Vec::new();
 
-        for (name, name_span, content, function) in declarations {
+        for (name, name_span, content, function, target_operation) in declarations {
             if structurally_invalid_names.contains(&name) {
                 duplicate_contents.push(content);
                 if let Some(first_span) = first_structural_declarations.get(&name) {
@@ -8319,10 +8606,16 @@ impl<'syntax> SemanticChecker<'syntax> {
                 continue;
             }
 
-            let Some(function) = function else {
+            let signature = if let Some(function) = function {
+                self.query_declaration_signature(inference_root, function)
+            } else if target_operation {
+                let declaration = self.declarations.reference_to_content(content);
+                DeclarationSignature::Ordinary(
+                    self.query_callable_signature(Some(inference_root), declaration),
+                )
+            } else {
                 continue;
             };
-            let signature = self.query_declaration_signature(inference_root, function);
 
             if signature.contains_error() {
                 continue;
@@ -8662,6 +8955,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     nominal_structs: Vec::new(),
                     target_carriers: Vec::new(),
                     target_pointer_constructors: Vec::new(),
+                    target_operations: Vec::new(),
                     declarations: Vec::new(),
                 }),
             ),
@@ -10292,7 +10586,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             .content(declaration.content())
             .expect("body lookup candidates should resolve in the declaration index");
         let denotes_function_declaration = match content.kind() {
-            DeclContentKind::Function(_) | DeclContentKind::KernelIntrinsic(_) => true,
+            DeclContentKind::Function(_)
+            | DeclContentKind::KernelIntrinsic(_)
+            | DeclContentKind::TargetOperation(_) => true,
             DeclContentKind::Generic(generic) => self
                 .declarations
                 .content(generic.inner_content())
@@ -10399,6 +10695,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::TargetPointerConstructor(_)
             | DeclContentKind::Function(_)
             | DeclContentKind::KernelIntrinsic(_)
+            | DeclContentKind::TargetOperation(_)
             | DeclContentKind::Generic(_)
             | DeclContentKind::Protocol(_)
             | DeclContentKind::FunctionRequirement(_)
@@ -10426,10 +10723,17 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .expect("a lookup candidate should resolve in the declaration index")
                 .binding();
 
-            !self
+            let is_indexed_function = self
                 .indexed_functions
                 .iter()
-                .any(|function| function.binding == binding)
+                .any(|function| function.binding == binding);
+            let is_target_operation = matches!(
+                self.declarations
+                    .content(candidate.declaration().content())
+                    .map(DeclContent::kind),
+                Some(DeclContentKind::TargetOperation(_))
+            );
+            !is_indexed_function && !is_target_operation
         }) {
             return OverloadCandidateValidation::Invalid;
         }
@@ -10969,7 +11273,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             .kind();
         if !matches!(
             content_kind,
-            DeclContentKind::Function(_) | DeclContentKind::KernelIntrinsic(_)
+            DeclContentKind::Function(_)
+                | DeclContentKind::KernelIntrinsic(_)
+                | DeclContentKind::TargetOperation(_)
         ) {
             let label = if matches!(content_kind, DeclContentKind::Struct(_)) {
                 "qualified struct construction is not implemented by this direct-function lookup"
@@ -11812,6 +12118,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
             DeclContentKind::Function(_)
             | DeclContentKind::KernelIntrinsic(_)
+            | DeclContentKind::TargetOperation(_)
             | DeclContentKind::Generic(_)
             | DeclContentKind::TargetPointerConstructor(_)
             | DeclContentKind::Protocol(_)
@@ -12162,7 +12469,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             .expect("lookup candidates should refer to indexed declaration content");
 
         match content.kind() {
-            DeclContentKind::Function(_) | DeclContentKind::KernelIntrinsic(_) => {}
+            DeclContentKind::Function(_)
+            | DeclContentKind::KernelIntrinsic(_)
+            | DeclContentKind::TargetOperation(_) => {}
             DeclContentKind::Alias(_)
             | DeclContentKind::Generic(_)
             | DeclContentKind::GenericParameter(_)
@@ -12313,10 +12622,35 @@ impl<'program> HIRTreeDumper<'program> {
     fn dump_module(&mut self, module: &HIRModule) {
         self.line("module");
         self.indented(|dumper| {
+            for operation in module.target_operations() {
+                dumper.dump_target_operation(operation);
+            }
             for declaration in module.declarations() {
                 dumper.dump_declaration(declaration);
             }
         });
+    }
+
+    fn dump_target_operation(&mut self, operation: &HIRTargetOperationDeclaration) {
+        let parameters = operation
+            .signature()
+            .parameters()
+            .iter()
+            .map(|parameter| {
+                let label = parameter.external_label().unwrap_or("_");
+                format!(
+                    "{label}: {}",
+                    format_diagnostic_display(&self.types.display(parameter.checked_type()))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let result =
+            format_diagnostic_display(&self.types.display(operation.signature().return_type()));
+        self.line(format_args!(
+            "target operation {}({parameters}) -> {result}",
+            operation.operation().qualified_name(),
+        ));
     }
 
     fn dump_declaration(&mut self, declaration: &HIRDeclaration) {

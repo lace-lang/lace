@@ -37,8 +37,8 @@ use lace_syntax::{
 use crate::kernel::{CheckedKernelIntrinsicClaim, ValidatedKernelTypeClaim};
 use crate::modules::SemanticModuleLayout;
 use crate::target_facilities::{
-    AuthenticatedTargetPointerConstructorClaim, TargetCarrier, TargetPointerConstructorID,
-    ValidatedTargetCarrierClaim,
+    AuthenticatedTargetOperationClaim, AuthenticatedTargetPointerConstructorClaim, TargetCarrier,
+    TargetOperationID, TargetPointerConstructorID, ValidatedTargetCarrierClaim,
 };
 use crate::{
     CheckedKernelIntrinsicSignature, CheckedTypeTerm, CompileTimeNormalForm, ConformanceEvidence,
@@ -88,6 +88,8 @@ pub enum IndexedSyntaxKind {
     TargetCarrierDeclaration,
     /// The authenticated target-owned `C.Ptr` constructor occurrence.
     TargetPointerConstructorDeclaration,
+    /// An authenticated target-owned callable operation occurrence.
+    TargetOperationDeclaration,
     /// An alias declaration occurrence.
     AliasDeclaration,
     /// A function declaration occurrence.
@@ -407,6 +409,8 @@ pub enum DeclContentKind {
     TargetCarrier(TargetCarrierDeclContent),
     /// The target-owned `C.Ptr` constructor authenticated from the C component.
     TargetPointerConstructor(TargetPointerConstructorDeclContent),
+    /// A target-owned safe callable authenticated from its environment component.
+    TargetOperation(TargetOperationDeclContent),
 }
 
 /// Concrete content for a transparent compile-time alias.
@@ -472,6 +476,29 @@ impl TargetCarrierDeclContent {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TargetPointerConstructorDeclContent {
     constructor: TargetPointerConstructorID,
+}
+
+/// Callable content for one authenticated target operation.
+///
+/// The sealed identity prevents an ordinary source function from acquiring
+/// target lowering behavior. Its source-resolved canonical signature is the
+/// same fact used by ordinary argument matching and HIR call construction.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TargetOperationDeclContent {
+    operation: TargetOperationID,
+    signature: crate::CallableSignature,
+}
+
+impl TargetOperationDeclContent {
+    /// Returns the sealed target-operation identity.
+    pub fn operation(&self) -> TargetOperationID {
+        self.operation
+    }
+
+    /// Returns the authenticated canonical callable signature.
+    pub fn signature(&self) -> &crate::CallableSignature {
+        &self.signature
+    }
 }
 
 impl TargetPointerConstructorDeclContent {
@@ -3546,6 +3573,60 @@ impl DeclarationIndex {
         });
         self.insert_binding_into_scope(binding_id);
         constructor
+    }
+
+    /// Binds one fully authenticated target operation into ordinary lookup.
+    ///
+    /// The consumed claim couples structural provenance, canonical signature,
+    /// and compiler operation identity. Consequently no general declaration
+    /// binder can manufacture target-operation lowering authority.
+    pub(crate) fn bind_target_operation(
+        &mut self,
+        claim: AuthenticatedTargetOperationClaim<'_>,
+    ) -> TargetOperationID {
+        assert!(
+            claim.belongs_to_program(self.program),
+            "target-operation binding requires same-program authenticated evidence",
+        );
+        let module = claim.module();
+        let declaration_syntax = claim.declaration();
+        let function = claim.function_declaration();
+        let containing_scope = self
+            .module_scope_for(module)
+            .expect("an authenticated target-operation module retains its root scope");
+        let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+        self.syntaxes.push(IndexedSyntax {
+            origin: SourceSyntaxOrigin {
+                code_block_index: claim.code_block_index(),
+                span: declaration_syntax.span(),
+            },
+            kind: IndexedSyntaxKind::TargetOperationDeclaration,
+        });
+        let binding_id = DeclBindingID::new(self.program, self.bindings.len());
+        let content_id = DeclContentID::new(self.program, self.contents.len());
+        let declaration = self.reference_to_content(content_id);
+        let operation = claim.operation_id(declaration);
+
+        self.bindings.push(DeclBinding {
+            origin: DeclOrigin::TargetFacility(syntax_id),
+            module,
+            name: DeclName::named(
+                function.signature().name().text(),
+                Some(function.signature().name().span()),
+            ),
+            containing_scope,
+            outermost_content: content_id,
+        });
+        self.contents.push(DeclContent {
+            binding: binding_id,
+            outer_content: None,
+            kind: DeclContentKind::TargetOperation(TargetOperationDeclContent {
+                operation,
+                signature: claim.checked_signature().clone(),
+            }),
+        });
+        self.insert_binding_into_scope(binding_id);
+        operation
     }
 
     /// Binds one validated intrinsic claim and its checked source signature.

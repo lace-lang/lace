@@ -1784,7 +1784,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             .kind()
             .clone();
         match content {
-            DeclContentKind::Function(_) | DeclContentKind::KernelIntrinsic(_) => {
+            DeclContentKind::Function(_)
+            | DeclContentKind::KernelIntrinsic(_)
+            | DeclContentKind::TargetOperation(_) => {
                 let signature = self.query_callable_signature(Some(inference_root), declaration);
                 let operator_declaration = self.operator_metadata.as_ref().and_then(|metadata| {
                     metadata

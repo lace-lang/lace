@@ -605,7 +605,7 @@ impl ConversionQuality {
             }
             PreparedCoercion::Checked(TypeConvertibilityWitness::UserDefined(_))
             | PreparedCoercion::UserDefined(_) => Self::UserDefined,
-            PreparedCoercion::IntegerLiteral(_) => Self::ContextualMaterialization,
+            PreparedCoercion::IntegerLiteral { .. } => Self::ContextualMaterialization,
         }
     }
 
@@ -1409,7 +1409,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             .content(declaration.content())
             .expect("lookup candidates resolve in the declaration index");
         match content.kind() {
-            DeclContentKind::Function(_) | DeclContentKind::KernelIntrinsic(_) => {
+            DeclContentKind::Function(_)
+            | DeclContentKind::KernelIntrinsic(_)
+            | DeclContentKind::TargetOperation(_) => {
                 let signature = self.query_callable_signature(Some(inference_root), declaration);
                 if signature.contains_error() {
                     CandidateShape::Poisoned { declaration }

@@ -23,7 +23,9 @@ use lace_syntax::{
 };
 
 use crate::declarations::{BoundKernelIntrinsicDeclaration, BoundKernelPrimitiveDeclaration};
-use crate::{CheckedTypeTerm, DeclRef, ScopeID, SemanticError, SemanticProgramID, TypeStore};
+use crate::{
+    CheckedTypeTerm, DeclRef, ModuleID, ScopeID, SemanticError, SemanticProgramID, TypeStore,
+};
 
 mod contracts;
 
@@ -900,6 +902,29 @@ impl KernelPrimitiveTypeDeclarations {
     /// Returns the exact declaration bound to one compiler-known role.
     pub fn declaration(self, role: KernelPrimitiveTypeRole) -> DeclRef {
         self.declarations[role.ordinal()]
+    }
+
+    /// Returns one authenticated primitive's canonical type in the same program.
+    ///
+    /// Requiring this complete source-backed registry prevents privileged
+    /// clients from treating an unbootstrapped built-in descriptor as kernel
+    /// authentication. The owner check also prevents a registry from one
+    /// checked program from lending authority to another program's type store.
+    pub(crate) fn checked_type(
+        self,
+        role: KernelPrimitiveTypeRole,
+        types: &TypeStore,
+    ) -> CheckedTypeTerm {
+        assert!(
+            types.belongs_to_program(self.program),
+            "kernel primitive evidence and its canonical type store share one program",
+        );
+        role.checked_type(types)
+    }
+
+    /// Returns whether a module identity shares this authenticated program owner.
+    pub(crate) fn shares_program_with_module(self, module: ModuleID) -> bool {
+        module.belongs_to(self.program)
     }
 }
 

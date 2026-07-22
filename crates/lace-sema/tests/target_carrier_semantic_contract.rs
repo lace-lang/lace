@@ -329,11 +329,20 @@ fn check_target_program_result(
         "target(c_pointer) type Ptr<T>;\n",
     )
     .expect("the C.Ptr constructor chunk should parse");
+    let c_equal = parse_plain_module(
+        &mut sources,
+        "compiler-c-equal-source.lace",
+        "target(c_equal) func equal(left lhs: Int, right rhs: Int) -> Bool;\n",
+    )
+    .expect("the C.equal operation chunk should parse");
     let posix = parse_plain_module(&mut sources, "compiler-posix-source.lace", POSIX_SOURCE)
         .expect("the complete POSIX carrier component should parse");
     let primary = parse_plain_module(&mut sources, "primary.lace", primary_source)
         .expect("the carrier semantic fixture should parse");
     let c_chunks = [
+        // Operation authentication must not depend on the physical chunk or
+        // declaration order of the carrier types named by its signature.
+        ModuleSyntaxInput::new(15, c_equal.module()),
         ModuleSyntaxInput::new(11, c_int.module()),
         ModuleSyntaxInput::new(12, c_size.module()),
         ModuleSyntaxInput::new(13, c_raw_pointer.module()),
