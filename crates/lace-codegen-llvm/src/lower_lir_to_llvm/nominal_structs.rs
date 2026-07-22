@@ -167,6 +167,10 @@ impl<'ctx> LLVMNominalStructLayouts<'ctx> {
             MonomorphicLIRType::Unit => self.unit_storage_type.into(),
             MonomorphicLIRType::Bool => context.bool_type().into(),
             MonomorphicLIRType::Int32 => context.i32_type().into(),
+            MonomorphicLIRType::TargetInteger(type_) => unreachable!(
+                "LLVM backend readiness rejects `{}` before nominal layout",
+                type_.qualified_name(),
+            ),
             MonomorphicLIRType::Struct(structure) => self.struct_type(structure).into(),
         }
     }

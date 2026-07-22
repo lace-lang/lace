@@ -805,7 +805,7 @@ fn function_returning_constant<'functions>(
                     matches!(
                         instruction.kind(),
                         MonomorphicLIRInstructionKind::IntegerConstant(value)
-                            if *value == expected
+                            if *value == i128::from(expected)
                     )
                 })
             })

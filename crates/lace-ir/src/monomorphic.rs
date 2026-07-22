@@ -24,12 +24,20 @@
 //! with the ordered arguments on each incoming edge. Sealing predeclares all
 //! block and value identities before it translates any body, so forward edges,
 //! backedges, and reordered block vectors all use the same exact mapping.
+//!
+//! Target-owned integer values retain their logical `C.Int`, `C.Size`, or
+//! `POSIX.SSize` identity in this graph. The program owns the exact target
+//! description selected before semantic checking, and validation consults that
+//! one authority for range and ABI facts instead of copying physical layouts
+//! into types or inferring them from Rust. Raw and recursively typed pointers
+//! remain outside this sealed vocabulary until pointer transport is defined.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lace_diagnostics::{Diagnostic, Label, Severity};
 use lace_source::Span;
+use lace_target::{ABIIntegerLayout, TargetDescription};
 
 use crate::specialization_plan_dump::format_witness;
 use crate::type_specialization::{
@@ -191,12 +199,39 @@ impl MonomorphicLIRBlockID {
 #[derive(Debug)]
 pub struct MonomorphicLIRProgram {
     id: MonomorphicLIRProgramID,
+    target_description: TargetDescription,
     roots: Vec<MonomorphicLIRFunctionID>,
     struct_definitions: Vec<MonomorphicLIRStructDefinition>,
     functions: Vec<MonomorphicLIRFunction>,
 }
 
 impl MonomorphicLIRProgram {
+    /// Returns the exact target evidence selected before semantic checking.
+    ///
+    /// Logical target-owned types refer back to this single program-level
+    /// authority for ABI facts instead of copying layouts into each type.
+    pub const fn target_description(&self) -> TargetDescription {
+        self.target_description
+    }
+
+    /// Resolves the selected ABI layout for one sealed target integer.
+    pub(crate) fn target_integer_layout(
+        &self,
+        type_: MonomorphicLIRTargetIntegerType,
+    ) -> Option<ABIIntegerLayout> {
+        match type_ {
+            MonomorphicLIRTargetIntegerType::CInt => {
+                self.target_description.c_abi().map(|abi| abi.int())
+            }
+            MonomorphicLIRTargetIntegerType::CSize => {
+                self.target_description.c_abi().map(|abi| abi.size())
+            }
+            MonomorphicLIRTargetIntegerType::POSIXSSize => {
+                self.target_description.posix_abi().map(|abi| abi.ssize())
+            }
+        }
+    }
+
     /// Returns the concrete entry roots selected by the generic-LIR root policy.
     pub fn roots(&self) -> &[MonomorphicLIRFunctionID] {
         &self.roots
@@ -517,8 +552,37 @@ pub enum MonomorphicLIRType {
     Unit,
     /// A signed, two's-complement 32-bit integer.
     Int32,
+    /// A target-owned C or POSIX integer with layout facts in the program.
+    TargetInteger(MonomorphicLIRTargetIntegerType),
     /// One exact program-owned nominal product instance.
     Struct(MonomorphicLIRStructID),
+}
+
+/// Logical identities of target-owned integers admitted by monomorphic LIR.
+///
+/// This vocabulary intentionally excludes `C.RawPtr`. Although generic LIR
+/// classifies that declaration beside scalar carriers, pointer-shaped runtime
+/// values need a distinct transport representation that remains assigned to
+/// the pointer-lowering increment.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum MonomorphicLIRTargetIntegerType {
+    /// The target's C `int` carrier.
+    CInt,
+    /// The target's C `size_t` carrier.
+    CSize,
+    /// The target's POSIX `ssize_t` carrier.
+    POSIXSSize,
+}
+
+impl MonomorphicLIRTargetIntegerType {
+    /// Returns the stable qualified Lace spelling used in dumps and errors.
+    pub const fn qualified_name(self) -> &'static str {
+        match self {
+            Self::CInt => "C.Int",
+            Self::CSize => "C.Size",
+            Self::POSIXSSize => "POSIX.SSize",
+        }
+    }
 }
 
 /// One basic block with an explicit terminator.
@@ -629,8 +693,8 @@ pub enum MonomorphicLIRInstructionKind {
     UnitConstant,
     /// Materializes one of the two Bool values.
     BooleanConstant(bool),
-    /// Materializes one signed Int32 constant.
-    IntegerConstant(i32),
+    /// Materializes one mathematical integer under its exact logical type.
+    IntegerConstant(i128),
     /// Produces one complete nominal product through its typed constructor.
     ConstructStruct {
         /// The exact memberwise constructor selected by checked source.
@@ -840,6 +904,7 @@ fn seal_monomorphic_lir(
 
     let program = MonomorphicLIRProgram {
         id: program_id,
+        target_description: draft.target_description,
         roots,
         struct_definitions,
         functions,
@@ -1086,14 +1151,7 @@ fn seal_instruction(
             MonomorphicLIRInstructionKind::BooleanConstant(*value)
         }
         TypeSpecializedInstructionKind::IntegerConstant(value) => {
-            let value = i32::try_from(*value).map_err(|_| {
-                readiness_error(
-                    format!("monomorphic LIR cannot encode integer `{value}` as Int32"),
-                    "this runtime constant is outside the signed Int32 range",
-                    span,
-                )
-            })?;
-            MonomorphicLIRInstructionKind::IntegerConstant(value)
+            MonomorphicLIRInstructionKind::IntegerConstant(*value)
         }
         TypeSpecializedInstructionKind::ConstructStruct {
             constructor,
@@ -1419,10 +1477,10 @@ fn seal_planned_callable(
 
 /// Seals one closed logical type into the monomorphic runtime vocabulary.
 ///
-/// A generic template may validly use a symbolic runtime type. If planning
-/// closes that symbol to a target-owned carrier or recursive pointer, this is
-/// the first phase that can prove the physical runtime representation is not
-/// yet available; it returns a focused capability diagnostic before a
+/// A generic template may validly use a symbolic runtime type. This boundary
+/// turns the three supported target-integer carriers into distinct logical
+/// types without choosing their physical layout. A raw or recursive pointer
+/// instead receives a focused capability diagnostic before a
 /// [`MonomorphicLIRProgram`] can be published.
 fn seal_type(
     draft: &TypeSpecializationDraft<'_>,
@@ -1446,14 +1504,23 @@ fn seal_type(
         )) => Ok(MonomorphicLIRType::Unit),
         CanonicalSpecializationTermKind::Concrete(
             CanonicalSpecializationValue::TargetCarrierType(carrier),
-        ) => Err(readiness_error(
-            "monomorphic LIR cannot represent target-carrier runtime values yet",
-            format!(
-                "specialized runtime type `{}` requires target-carrier lowering",
-                carrier.qualified_name(),
+        ) => match carrier {
+            crate::GenericLIRTargetCarrier::CInt => Ok(MonomorphicLIRType::TargetInteger(
+                MonomorphicLIRTargetIntegerType::CInt,
+            )),
+            crate::GenericLIRTargetCarrier::CSize => Ok(MonomorphicLIRType::TargetInteger(
+                MonomorphicLIRTargetIntegerType::CSize,
+            )),
+            crate::GenericLIRTargetCarrier::POSIXSSize => Ok(
+                MonomorphicLIRType::TargetInteger(
+                    MonomorphicLIRTargetIntegerType::POSIXSSize,
+                ),
             ),
-            span,
-        )),
+            crate::GenericLIRTargetCarrier::CRawPointer => Err(target_pointer_readiness_error(
+                carrier.qualified_name(),
+                span,
+            )),
+        },
         CanonicalSpecializationTermKind::TargetPointerType {
             constructor,
             pointee,
@@ -1465,12 +1532,8 @@ fn seal_type(
             let pointee = format_closed_target_type(draft, *pointee).expect(
                 "an authenticated closed C.Ptr pointee is recursively a target-owned type",
             );
-            Err(readiness_error(
-                "monomorphic LIR cannot represent target-pointer runtime values yet",
-                format!(
-                    "specialized runtime type `{}<{pointee}>` requires target-pointer lowering",
-                    constructor.kind().qualified_name(),
-                ),
+            Err(target_pointer_readiness_error(
+                format!("{}<{pointee}>", constructor.kind().qualified_name()),
                 span,
             ))
         }
@@ -1493,10 +1556,31 @@ fn seal_type(
             span,
         )),
         _ => Err(readiness_error(
-            "monomorphic LIR currently supports only Bool, Int32, Unit, and closed nominal struct values",
+            "monomorphic LIR cannot represent this logical runtime type",
             "this runtime type is outside the sealed logical runtime subset",
             span,
         )),
+    }
+}
+
+/// Reports the shared later implementation boundary for raw and recursively typed C pointers.
+fn target_pointer_readiness_error(
+    qualified_type: impl std::fmt::Display,
+    span: Option<Span>,
+) -> MonomorphizationError {
+    let qualified_type = qualified_type.to_string();
+    MonomorphizationError {
+        diagnostics: vec![Diagnostic::new(
+            Severity::Error,
+            "monomorphic LIR cannot represent target-pointer runtime values yet",
+            Label::new(
+                span.expect("reachable monomorphic LIR has a diagnostic anchor"),
+                format!(
+                    "specialized runtime type `{qualified_type}` requires target-pointer lowering"
+                ),
+            ),
+        )
+        .with_note("target-pointer runtime transport is described outside the source")],
     }
 }
 

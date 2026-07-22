@@ -286,6 +286,29 @@ impl ABIIntegerLayout {
     pub const fn alignment_in_bytes(self) -> u16 {
         self.alignment_in_bytes
     }
+
+    /// Returns whether one mathematical compiler integer fits this ABI carrier.
+    ///
+    /// The predicate interprets the value according to this layout's declared
+    /// signedness. It deliberately answers only for values representable by
+    /// the compiler's current `i128` mathematical-integer carrier. A wide
+    /// unsigned layout can contain every non-negative `i128` without implying
+    /// that `i128` denotes every value of the target type.
+    pub const fn contains_i128(self, value: i128) -> bool {
+        if self.bit_width == 0 {
+            return false;
+        }
+        match self.signedness {
+            IntegerSignedness::Signed if self.bit_width >= 128 => true,
+            IntegerSignedness::Signed => {
+                let limit = 1_i128 << (self.bit_width - 1);
+                value >= -limit && value < limit
+            }
+            IntegerSignedness::Unsigned if value < 0 => false,
+            IntegerSignedness::Unsigned if self.bit_width >= 127 => true,
+            IntegerSignedness::Unsigned => value < (1_i128 << self.bit_width),
+        }
+    }
 }
 
 /// Physical facts for the target's opaque C-compatible pointer carrier.
@@ -601,5 +624,49 @@ mod tests {
             .is_empty());
         assert_eq!(description.c_abi(), None);
         assert_eq!(description.posix_abi(), None);
+    }
+
+    #[test]
+    fn signed_layout_membership_includes_both_bounds_and_rejects_their_neighbors() {
+        let signed_32 = ABIIntegerLayout::new(IntegerSignedness::Signed, 32, 4);
+
+        assert!(signed_32.contains_i128(i128::from(i32::MIN)));
+        assert!(signed_32.contains_i128(i128::from(i32::MAX)));
+        assert!(!signed_32.contains_i128(i128::from(i32::MIN) - 1));
+        assert!(!signed_32.contains_i128(i128::from(i32::MAX) + 1));
+
+        // A 128-bit signed carrier covers the complete compiler value carrier;
+        // its endpoints must not require an overflowing shift to recognize.
+        let signed_128 = ABIIntegerLayout::new(IntegerSignedness::Signed, 128, 16);
+        assert!(signed_128.contains_i128(i128::MIN));
+        assert!(signed_128.contains_i128(i128::MAX));
+    }
+
+    #[test]
+    fn unsigned_layout_membership_rejects_negative_values_and_honors_its_width() {
+        let unsigned_64 = ABIIntegerLayout::new(IntegerSignedness::Unsigned, 64, 8);
+        let maximum = i128::from(u64::MAX);
+
+        assert!(!unsigned_64.contains_i128(-1));
+        assert!(unsigned_64.contains_i128(0));
+        assert!(unsigned_64.contains_i128(maximum));
+        assert!(!unsigned_64.contains_i128(maximum + 1));
+
+        // Every non-negative i128 fits an unsigned carrier of at least 127
+        // bits. This says only that the supplied compiler value fits; it does
+        // not claim that i128 can denote every value of a wider ABI carrier.
+        let unsigned_127 = ABIIntegerLayout::new(IntegerSignedness::Unsigned, 127, 16);
+        let unsigned_128 = ABIIntegerLayout::new(IntegerSignedness::Unsigned, 128, 16);
+        assert!(unsigned_127.contains_i128(i128::MAX));
+        assert!(unsigned_128.contains_i128(i128::MAX));
+        assert!(!unsigned_128.contains_i128(i128::MIN));
+    }
+
+    #[test]
+    fn zero_width_layouts_contain_no_integer_values() {
+        for signedness in [IntegerSignedness::Signed, IntegerSignedness::Unsigned] {
+            let layout = ABIIntegerLayout::new(signedness, 0, 1);
+            assert!(!layout.contains_i128(0));
+        }
     }
 }

@@ -210,7 +210,9 @@ fn assert_monomorphic_cycle(program: &MonomorphicLIRProgram, value_type: Monomor
     let expected_evidence = match value_type {
         MonomorphicLIRType::Int32 => "Marker<Int32> via <anonymous implementation> {}",
         MonomorphicLIRType::Unit => "Marker<Unit> via <anonymous implementation> {}",
-        MonomorphicLIRType::Bool | MonomorphicLIRType::Struct(_) => {
+        MonomorphicLIRType::Bool
+        | MonomorphicLIRType::TargetInteger(_)
+        | MonomorphicLIRType::Struct(_) => {
             unreachable!("the contract requests only Int32 and Unit")
         }
     };

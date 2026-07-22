@@ -656,14 +656,14 @@ fn json_monomorphization_failure_remains_an_unsupported_failure() {
     assert_eq!(
         failure["message"],
         format!(
-            "failed to monomorphize LIR for {}: monomorphization failed: monomorphic LIR currently supports only Bool, Int32, Unit, and closed nominal struct values",
+            "failed to monomorphize LIR for {}: monomorphization failed: monomorphic LIR cannot represent this logical runtime type",
             path.display()
         )
     );
     assert_eq!(failure["diagnostics"].as_array().unwrap().len(), 1);
     assert_eq!(
         failure["diagnostics"][0]["message"],
-        "monomorphic LIR currently supports only Bool, Int32, Unit, and closed nominal struct values"
+        "monomorphic LIR cannot represent this logical runtime type"
     );
     assert_eq!(
         failure["diagnostics"][0]["primary"]["message"],

@@ -331,7 +331,7 @@ fn unsupported_concrete_runtime_types_fail_before_a_program_is_published() {
 
     assert_eq!(
         diagnostic.message(),
-        "monomorphic LIR currently supports only Bool, Int32, Unit, and closed nominal struct values"
+        "monomorphic LIR cannot represent this logical runtime type"
     );
     assert_eq!(
         diagnostic.primary().message(),
@@ -484,6 +484,7 @@ fn assert_runtime_type(type_: MonomorphicLIRType) {
         MonomorphicLIRType::Bool => {}
         MonomorphicLIRType::Unit => {}
         MonomorphicLIRType::Int32 => {}
+        MonomorphicLIRType::TargetInteger(_) => {}
         MonomorphicLIRType::Struct(_) => {}
     }
 }

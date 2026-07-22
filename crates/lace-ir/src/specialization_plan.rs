@@ -36,6 +36,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use lace_diagnostics::{Diagnostic, Label, Severity};
 use lace_source::Span;
+use lace_target::TargetDescription;
 
 use crate::{
     GenericLIRBinderID, GenericLIRBlockID, GenericLIRBuiltinType, GenericLIRCallableReference,
@@ -634,6 +635,7 @@ struct CanonicalWitnessKey {
 #[derive(Debug)]
 pub struct MonomorphizationPlan {
     id: MonomorphizationPlanID,
+    target_description: TargetDescription,
     empty_environment: CanonicalSpecializationEnvironmentID,
     roots: Vec<PlannedFunctionInstanceID>,
     instances: Vec<PlannedFunctionInstance>,
@@ -644,6 +646,11 @@ pub struct MonomorphizationPlan {
 }
 
 impl MonomorphizationPlan {
+    /// Returns the exact target evidence selected before semantic checking.
+    pub const fn target_description(&self) -> TargetDescription {
+        self.target_description
+    }
+
     /// Returns roots in stable module and binding presentation order.
     pub fn roots(&self) -> &[PlannedFunctionInstanceID] {
         &self.roots
@@ -800,8 +807,8 @@ impl<'program> Planner<'program> {
 
         // Discover the complete callable graph before asking whether its
         // runtime types are representable. Bodyless call kinds are a missing
-        // specialization capability, not a target-carrier layout failure, so
-        // their complete source-ordered diagnostic batch takes precedence.
+        // specialization capability, not a runtime-type capability failure,
+        // so their complete source-ordered diagnostic batch takes precedence.
         let mut external_call_diagnostics = Vec::new();
         let mut diagnosed_source_calls = HashSet::new();
         let mut next = 0;
@@ -834,6 +841,7 @@ impl<'program> Planner<'program> {
 
         let plan = MonomorphizationPlan {
             id: self.id,
+            target_description: self.program.target_description(),
             empty_environment: self.empty_environment,
             roots: self.roots,
             instances: self.instances,
@@ -1019,10 +1027,11 @@ impl<'program> Planner<'program> {
     ///
     /// This first planning phase is deliberately narrower than native
     /// representation closure. It can therefore report every reachable
-    /// foreign or target-operation call even when an operand's target carrier
-    /// is itself not yet representable. A source instruction is diagnosed only
-    /// at its first reachable specialization; subsequent instances still have
-    /// their ordinary call edges followed so downstream reachability is exact.
+    /// foreign or target-operation call even when an operand's pointer-shaped
+    /// target type is itself not yet representable. A source instruction is
+    /// diagnosed only at its first reachable specialization; subsequent
+    /// instances still have their ordinary call edges followed so downstream
+    /// reachability is exact.
     fn discover_instance_reachability(
         &mut self,
         instance_id: PlannedFunctionInstanceID,
@@ -1145,8 +1154,8 @@ impl<'program> Planner<'program> {
     ///
     /// Reachability discovery has already recorded all supported call targets,
     /// so this phase is a mechanical closure of body representation. Keeping it
-    /// separate is what prevents an unsupported target carrier from obscuring
-    /// the more useful unsupported-call diagnostic.
+    /// separate is what prevents an unsupported pointer-shaped target type from
+    /// obscuring the more useful unsupported-call diagnostic.
     fn close_instance_runtime(
         &mut self,
         instance_id: PlannedFunctionInstanceID,
@@ -2114,6 +2123,11 @@ impl<'program> Planner<'program> {
 
 impl MonomorphizationPlan {
     fn assert_structural_invariants(&self, program: &GenericLIRProgram) {
+        assert_eq!(
+            self.target_description,
+            program.target_description(),
+            "a specialization plan retains its generic program's selected target"
+        );
         assert!(matches!(
             self.environment(self.empty_environment)
                 .expect("the empty environment belongs to its plan")

@@ -355,11 +355,20 @@ fn boolean_constants_require_the_bool_type() {
 }
 
 #[test]
-#[should_panic(expected = "a sealed integer constant has the Int32 result type")]
-fn integer_constants_require_the_int32_type() {
+#[should_panic(expected = "a sealed integer constant has an integer result type")]
+fn integer_constants_require_an_integer_result_type() {
     let mut program = monomorphize_source("func zero() -> Int32 { return 0 }\n");
     function_mut(&mut program, "zero", MonomorphicLIRType::Int32).blocks[0].instructions[0]
         .result_type = MonomorphicLIRType::Bool;
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "a sealed Int32 constant fits the signed Int32 range")]
+fn int32_constants_reject_values_outside_the_language_defined_range() {
+    let mut program = monomorphize_source("func zero() -> Int32 { return 0 }\n");
+    function_mut(&mut program, "zero", MonomorphicLIRType::Int32).blocks[0].instructions[0].kind =
+        MonomorphicLIRInstructionKind::IntegerConstant(i128::from(i32::MAX) + 1);
     program.assert_structural_invariants();
 }
 

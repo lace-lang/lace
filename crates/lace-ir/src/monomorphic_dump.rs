@@ -261,6 +261,7 @@ fn format_type(program: &MonomorphicLIRProgram, type_: MonomorphicLIRType) -> St
         MonomorphicLIRType::Bool => "Bool".to_owned(),
         MonomorphicLIRType::Unit => "Unit".to_owned(),
         MonomorphicLIRType::Int32 => "Int32".to_owned(),
+        MonomorphicLIRType::TargetInteger(type_) => type_.qualified_name().to_owned(),
         MonomorphicLIRType::Struct(structure) => {
             let definition = program
                 .struct_definition(structure)

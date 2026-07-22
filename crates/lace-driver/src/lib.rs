@@ -4629,7 +4629,7 @@ mod tests {
         };
         assert_eq!(
             diagnostic.message(),
-            "monomorphic LIR currently supports only Bool, Int32, Unit, and closed nominal struct values"
+            "monomorphic LIR cannot represent this logical runtime type"
         );
         assert_eq!(
             diagnostic.primary().message(),

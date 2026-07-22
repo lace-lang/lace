@@ -48,8 +48,9 @@ use lace_ir::{
     MonomorphicLIRCallable, MonomorphicLIRFieldID, MonomorphicLIRFunction,
     MonomorphicLIRFunctionID, MonomorphicLIRInstruction, MonomorphicLIRInstructionKind,
     MonomorphicLIRKernelIntrinsic, MonomorphicLIRProgram, MonomorphicLIRStructConstructorID,
-    MonomorphicLIRStructFieldInitializer, MonomorphicLIRTerminator, MonomorphicLIRTerminatorKind,
-    MonomorphicLIRType, MonomorphicLIRValueID,
+    MonomorphicLIRStructFieldInitializer, MonomorphicLIRTargetIntegerType,
+    MonomorphicLIRTerminator, MonomorphicLIRTerminatorKind, MonomorphicLIRType,
+    MonomorphicLIRValueID,
 };
 
 mod checked_int32_arithmetic;
@@ -418,6 +419,9 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             MonomorphicLIRType::Unit => None,
             MonomorphicLIRType::Bool => Some(self.context.bool_type().into()),
             MonomorphicLIRType::Int32 => Some(self.context.i32_type().into()),
+            MonomorphicLIRType::TargetInteger(type_) => {
+                target_integer_reached_private_lowering(type_)
+            }
             MonomorphicLIRType::Struct(structure) => {
                 Some(self.structs.struct_type(structure).into())
             }
@@ -521,6 +525,14 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 )
             }
             MonomorphicLIRInstructionKind::IntegerConstant(value) => {
+                if let MonomorphicLIRType::TargetInteger(type_) = instruction.result_type() {
+                    target_integer_reached_private_lowering(type_);
+                }
+                assert_eq!(
+                    instruction.result_type(),
+                    MonomorphicLIRType::Int32,
+                    "the LLVM-ready integer constant has the built-in Int32 type"
+                );
                 // Inkwell accepts raw bits plus a signed interpretation flag.
                 // Casting through `u64` preserves the two's-complement pattern.
                 LoweredRuntimeValue::Materialized(
@@ -616,6 +628,9 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                             .build_insert_value(aggregate, value, field.ordinal(), &name),
                     )
                     .into_struct_value();
+                }
+                (MonomorphicLIRType::TargetInteger(type_), _) => {
+                    target_integer_reached_private_lowering(type_)
                 }
                 _ => panic!(
                     "sealed constructor typing and LLVM Unit erasure classify each field alike"
@@ -714,6 +729,9 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 );
                 LoweredRuntimeValue::Materialized(updated.as_basic_value_enum())
             }
+            (MonomorphicLIRType::TargetInteger(type_), _, _) => {
+                target_integer_reached_private_lowering(type_)
+            }
             _ => panic!("sealed update typing and LLVM Unit erasure classify all values alike"),
         }
     }
@@ -756,6 +774,9 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             | MonomorphicLIRType::Struct(_) => {
                 format!("lace.value.{}", instruction.result().index())
             }
+            MonomorphicLIRType::TargetInteger(type_) => {
+                target_integer_reached_private_lowering(type_)
+            }
         };
         let call = expect_llvm_builder_result(
             "direct call",
@@ -776,6 +797,9 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 call.try_as_basic_value()
                     .expect_basic("a materialized LIR call returns an LLVM value"),
             ),
+            MonomorphicLIRType::TargetInteger(type_) => {
+                target_integer_reached_private_lowering(type_)
+            }
         }
     }
 
@@ -966,6 +990,9 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                             .expect("every materialized block parameter owns an LLVM phi");
                         phi.add_incoming(&[(&incoming, edge.predecessor)]);
                     }
+                    (MonomorphicLIRType::TargetInteger(type_), _, _) => {
+                        target_integer_reached_private_lowering(type_)
+                    }
                     _ => panic!(
                         "sealed edge typing and LLVM Unit erasure must classify both sides alike"
                     ),
@@ -973,6 +1000,14 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             }
         }
     }
+}
+
+/// Marks a violation of the public backend-readiness precondition.
+fn target_integer_reached_private_lowering(type_: MonomorphicLIRTargetIntegerType) -> ! {
+    unreachable!(
+        "LLVM backend readiness rejects `{}` before private lowering",
+        type_.qualified_name(),
+    )
 }
 
 /// Returns the successor at one ordered position in a terminator.

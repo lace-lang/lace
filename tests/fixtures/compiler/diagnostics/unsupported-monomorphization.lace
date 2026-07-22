@@ -5,6 +5,6 @@ func keep(value: Int) -> Int
     return value
 }
 
-// CHECK: error: monomorphic LIR currently supports only Bool, Int32, Unit, and closed nominal struct values
+// CHECK: error: monomorphic LIR cannot represent this logical runtime type
 // CHECK-NEXT: unsupported-monomorphization.lace:3:1: this runtime type is outside the sealed logical runtime subset
 // PROFILE: minimal-host-test

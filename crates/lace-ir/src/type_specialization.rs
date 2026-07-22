@@ -27,6 +27,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lace_source::Span;
+use lace_target::TargetDescription;
 
 use crate::{
     CanonicalRequirementImplementationReference, CanonicalSpecializationEnvironmentID,
@@ -177,6 +178,7 @@ impl TypeSpecializedType {
 /// The private, still-plan-backed graph from which monomorphic LIR is sealed.
 pub(crate) struct TypeSpecializationDraft<'input> {
     id: TypeSpecializationDraftID,
+    pub(crate) target_description: TargetDescription,
     pub(crate) source: &'input GenericLIRProgram,
     pub(crate) plan: &'input MonomorphizationPlan,
     pub(crate) roots: Vec<TypeSpecializedFunctionID>,
@@ -319,7 +321,7 @@ pub(crate) enum TypeSpecializedInstructionKind {
     UnitConstant,
     /// Materializes one of the two closed Bool values.
     BooleanConstant(bool),
-    /// Materializes a closed signed integer value.
+    /// Materializes a mathematical integer under its exact logical result type.
     IntegerConstant(i128),
     /// Creates a value with one operand for every logical stored field.
     ConstructStruct {
@@ -438,6 +440,7 @@ pub(crate) fn materialize_type_specializations<'input>(
         .collect();
     let draft = TypeSpecializationDraft {
         id,
+        target_description: plan.target_description(),
         source,
         plan,
         roots,
@@ -911,6 +914,16 @@ impl InstanceIdentityMap {
 
 impl TypeSpecializationDraft<'_> {
     fn assert_structural_invariants(&self) {
+        assert_eq!(
+            self.target_description,
+            self.source.target_description(),
+            "a type-specialization draft retains its generic program's selected target"
+        );
+        assert_eq!(
+            self.target_description,
+            self.plan.target_description(),
+            "a type-specialization draft retains its plan's selected target"
+        );
         assert_eq!(self.plan.instances().len(), self.functions.len());
         assert_eq!(self.plan.struct_instances().len(), self.structs.len());
 

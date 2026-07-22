@@ -21,9 +21,10 @@
 //! structural compile-time terms, while the authenticated declarations that
 //! give those terms meaning live in separate, inert program inventories. A
 //! symbolic runtime type may therefore close to a target-owned type without
-//! losing its selected-target context; the later monomorphic seal remains the
-//! focused boundary that rejects physical runtime representations it cannot
-//! yet provide.
+//! losing its selected-target context. The later monomorphic seal admits the
+//! initial C and POSIX integer identities while retaining that exact target
+//! description; raw and recursively typed pointers remain a focused readiness
+//! failure until pointer transport is defined.
 //!
 //! Foreign functions require two identities at this boundary. Their ordinary
 //! binding and declaration identities preserve the Lace callable selected by
@@ -3766,7 +3767,7 @@ pub enum GenericLIRInstructionKind {
     UnitConstant,
     /// Defines one of the two values of the canonical `Bool` type.
     BooleanConstant(bool),
-    /// Defines a signed value of the built-in integer type carried by the result.
+    /// Defines a mathematical integer interpreted by its exact logical result type.
     IntegerConstant(i128),
     /// Produces one complete nominal product from declaration-ordered fields.
     ///

@@ -23,8 +23,10 @@
 //! metadata. Direct calls and selected protocol-witness entries name foreign
 //! declarations and authenticated target operations without turning either
 //! into an ordinary function template; later specialization still decides
-//! whether those callable kinds can enter a monomorphic program. Logical types
-//! that lack a monomorphic runtime representation stop at that later
+//! whether those callable kinds can enter a monomorphic program. The sealed
+//! vocabulary admits distinct `C.Int`, `C.Size`, and `POSIX.SSize` logical
+//! integers while retaining the selected target description as their sole ABI
+//! authority. Raw and recursively typed C pointers still stop at that
 //! publication seal. Neither boundary escapes a partial or silently incomplete
 //! program.
 //!

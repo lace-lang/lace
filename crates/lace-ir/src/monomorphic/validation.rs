@@ -97,9 +97,16 @@ impl MonomorphicLIRProgram {
 
     /// Proves that any nominal type resolves in this exact sealed program.
     fn assert_type_belongs(&self, type_: MonomorphicLIRType) {
-        if let MonomorphicLIRType::Struct(structure) = type_ {
-            self.struct_definition(structure)
-                .expect("a sealed nominal type belongs to its monomorphic program");
+        match type_ {
+            MonomorphicLIRType::TargetInteger(type_) => {
+                self.target_integer_layout(type_)
+                    .expect("a sealed target integer has ABI facts in its selected target");
+            }
+            MonomorphicLIRType::Struct(structure) => {
+                self.struct_definition(structure)
+                    .expect("a sealed nominal type belongs to its monomorphic program");
+            }
+            MonomorphicLIRType::Bool | MonomorphicLIRType::Unit | MonomorphicLIRType::Int32 => {}
         }
     }
 
@@ -417,11 +424,26 @@ impl<'program> FunctionValidator<'program> {
                 MonomorphicLIRType::Bool,
                 "a sealed Boolean constant has the Bool result type"
             ),
-            MonomorphicLIRInstructionKind::IntegerConstant(_) => assert_eq!(
-                instruction.result_type,
-                MonomorphicLIRType::Int32,
-                "a sealed integer constant has the Int32 result type"
-            ),
+            MonomorphicLIRInstructionKind::IntegerConstant(value) => {
+                match instruction.result_type {
+                    MonomorphicLIRType::Int32 => assert!(
+                        i32::try_from(*value).is_ok(),
+                        "a sealed Int32 constant fits the signed Int32 range"
+                    ),
+                    MonomorphicLIRType::TargetInteger(type_) => assert!(
+                        self.program
+                            .target_integer_layout(type_)
+                            .expect("a sealed target integer has selected ABI facts")
+                            .contains_i128(*value),
+                        "a sealed target integer constant fits its selected ABI layout"
+                    ),
+                    MonomorphicLIRType::Bool
+                    | MonomorphicLIRType::Unit
+                    | MonomorphicLIRType::Struct(_) => {
+                        panic!("a sealed integer constant has an integer result type")
+                    }
+                }
+            }
             MonomorphicLIRInstructionKind::ConstructStruct {
                 constructor,
                 initializers,
@@ -735,3 +757,5 @@ fn branch_destinations(
 mod cfg_contract;
 #[cfg(test)]
 mod struct_contract;
+#[cfg(test)]
+mod target_integer_contract;

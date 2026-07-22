@@ -10,9 +10,11 @@
 //! before this boundary, so backend code cannot observe or reinterpret symbolic
 //! substitutions, evidence, or compile-time materialization. The current sealed
 //! value vocabulary—Bool, Int32, erased direct Unit, and closed nominal
-//! structs—has a complete physical lowering here. Future vocabulary may still
-//! introduce explicit unsupported-capability failures rather than being
-//! mistaken for malformed LIR.
+//! structs—has a complete physical lowering here. Monomorphic LIR also admits
+//! target-owned integer identities before their LLVM representation is chosen.
+//! A whole-program readiness check rejects those values explicitly, before any
+//! LLVM object exists, rather than mistaking valid sealed LIR for malformed IR
+//! or inferring a representation from an unrelated host-language type.
 //!
 //! Compiler-neutral target identity comes from `lace-target`. The adapter in
 //! this crate owns the LLVM-specific mapping from that identity to a target
@@ -46,7 +48,13 @@ pub fn generate_target_artifact_with_llvm(
     target: Target,
     target_artifact_format: TargetArtifactFormat,
 ) -> Result<TargetArtifact, LLVMCodeGenerationError> {
-    // We can decompose generation of the requested artifact into two steps:
+    // First prove that the whole sealed vocabulary has a physical lowering.
+    // This precedes even context creation so private lowering is atomic with
+    // respect to unsupported-but-valid monomorphic programs.
+    //
+    backend_readiness::validate_llvm_lowering_readiness(lir_program)?;
+
+    // We can then decompose generation of the requested artifact into two steps:
     //
     // - Generating a module of LLVM IR from the sealed LIR program, using LLVM
     //   via the Inkwell library.
@@ -63,6 +71,7 @@ pub fn generate_target_artifact_with_llvm(
 // The two steps are implemented as separate submodules so their contracts
 // remain explicit at the orchestration boundary:
 
+mod backend_readiness;
 mod lower_lir_to_llvm;
 mod target_artifact;
 pub use target_artifact::{TargetArtifact, TargetArtifactFormat};

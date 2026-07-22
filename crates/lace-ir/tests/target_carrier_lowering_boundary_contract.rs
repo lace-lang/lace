@@ -6,17 +6,17 @@
 //! therefore observe three independent promises: every program retains its
 //! selected target and admitted facility inventory; target carrier and pointer
 //! types are structural generic terms; and target integer literals become
-//! ordinary typed SSA constants. Runtime use still stops at the narrower
-//! monomorphic capability boundary until the following target-lowering
-//! increments provide sealed representations.
+//! ordinary typed SSA constants. Scalar target integers can proceed to the
+//! sealed logical runtime vocabulary, while raw and typed pointers still stop
+//! at their narrower monomorphic-readiness boundary.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
+#[path = "support/target_program.rs"]
+mod target_program;
 
 use std::collections::HashSet;
 
-use kernel_environment::parse_standard_kernel;
-use lace_frontend_test_support::parse_plain_module;
 use lace_ir::{
     dump_lir_program, lower_checked_program, monomorphize_lir, plan_monomorphic_specializations,
     GenericLIRBuiltinType, GenericLIRCallableReference, GenericLIRCompileTimeTermKind,
@@ -24,20 +24,9 @@ use lace_ir::{
     GenericLIRTargetCarrier, GenericLIRTargetOperationKind, GenericLIRTargetPointerConstructorKind,
     GenericLIRType, LIRCallAuthorization, LIRCallableEffects,
 };
-use lace_sema::{
-    check_semantic_program, CheckedProgram, EnvironmentModuleRole, EnvironmentModuleSyntaxInput,
-    KernelSyntaxInput, KnownEnvironmentModule, LogicalModuleSyntaxInput, ModuleSyntaxInput,
-    ParsedScrapSyntaxInput, SemanticProgramInput,
-};
-use lace_source::SourceManager;
+use lace_sema::EnvironmentModuleRole;
 use lace_target::{resolve_target, Target};
-
-const C_SOURCE: &str = "target(c_int) type Int;\n\
-                        target(c_size) type Size;\n\
-                        target(c_raw_pointer) type RawPtr;\n\
-                        target(c_pointer) type Ptr<T>;\n\
-                        target(c_equal) func equal(left lhs: Int, right rhs: Int) -> Bool;\n";
-const POSIX_SOURCE: &str = "target(posix_ssize) type SSize;\n";
+use target_program::{check_target_program, TargetModules};
 
 // The selected target is an input to semantic checking, not a fact for generic
 // lowering to resolve again. Equality with the checked program's complete
@@ -46,7 +35,7 @@ const POSIX_SOURCE: &str = "target(posix_ssize) type SSize;\n";
 //
 #[test]
 fn generic_lir_retains_the_exact_selected_target_description() {
-    let checked = check("func main() -> Int32 { return 0 }\n", TargetModules::None);
+    let checked = check_target_program("func main() -> Int32 { return 0 }\n", TargetModules::None);
     let expected_target = checked.target_description();
 
     let lowered = lower_checked_program(&checked).expect("ordinary source should lower");
@@ -61,7 +50,7 @@ fn generic_lir_retains_the_exact_selected_target_description() {
 //
 #[test]
 fn admitted_target_metadata_is_phase_owned_and_never_an_executable_root() {
-    let checked = check(
+    let checked = check_target_program(
         "import C\nimport POSIX\nfunc main() -> Int32 { return 0 }\n",
         TargetModules::CAndPOSIX,
     );
@@ -181,7 +170,7 @@ fn target_metadata_and_recursive_pointer_terms_dump_in_stable_logical_order() {
                   import POSIX\n\
                   func token<T: Type>() -> Int32 { return 0 }\n\
                   func nested() -> Int32 { return token<C.Ptr<C.Ptr<C.Int>>>() }\n";
-    let first = lower_checked_program(&check(source, TargetModules::CAndPOSIX))
+    let first = lower_checked_program(&check_target_program(source, TargetModules::CAndPOSIX))
         .expect("the dump fixture should lower to generic LIR");
     let first_dump = dump_lir_program(&first);
 
@@ -208,7 +197,7 @@ fn target_metadata_and_recursive_pointer_terms_dump_in_stable_logical_order() {
     }
     assert!(first_dump.contains("C.Ptr<C.Ptr<C.Int>>"));
 
-    let second = lower_checked_program(&check(source, TargetModules::CAndPOSIX))
+    let second = lower_checked_program(&check_target_program(source, TargetModules::CAndPOSIX))
         .expect("an independent dump fixture should lower to generic LIR");
     assert_eq!(
         first_dump,
@@ -220,18 +209,22 @@ fn target_metadata_and_recursive_pointer_terms_dump_in_stable_logical_order() {
 // Contextual target literals already carry their authenticated logical type in
 // HIR. Generic lowering preserves both the mathematical value and that exact
 // type on the SSA definition; it does not convert through `Int` or `Int32`.
-// `C.RawPtr` has no literal form, but its runtime type follows the same
-// structural carrier path in an ordinary parameter and result.
+// `C.RawPtr` has no literal form, while `C.Ptr<T>` is recursive rather than a
+// scalar carrier. Both pointer forms nevertheless remain lossless in ordinary
+// generic-LIR signatures before the monomorphic pointer boundary.
 //
 #[test]
 fn target_carrier_runtime_types_and_integer_values_lower_structurally() {
-    let checked = check(
+    let checked = check_target_program(
         "import C\n\
          import POSIX\n\
          func c_int() -> C.Int { return 2_147_483_647 }\n\
          func c_size() -> C.Size { return 18_446_744_073_709_551_615 }\n\
          func posix_ssize() -> POSIX.SSize { return 9_223_372_036_854_775_807 }\n\
-         func raw_identity(value: C.RawPtr) -> C.RawPtr { return value }\n",
+         func raw_identity(value: C.RawPtr) -> C.RawPtr { return value }\n\
+         func nested_identity(value: C.Ptr<C.Ptr<C.Int>>) -> C.Ptr<C.Ptr<C.Int>> {\n\
+             return value\n\
+         }\n",
         TargetModules::CAndPOSIX,
     );
     let lowered = lower_checked_program(&checked)
@@ -279,6 +272,16 @@ fn target_carrier_runtime_types_and_integer_values_lower_structurally() {
         raw_identity.return_type(),
         GenericLIRTargetCarrier::CRawPointer,
     );
+
+    let nested_identity = function_named(&lowered, "nested_identity");
+    let [nested_parameter] = nested_identity.parameters() else {
+        panic!("nested_identity should retain one recursive pointer parameter");
+    };
+    for type_ in [nested_parameter.type_(), nested_identity.return_type()] {
+        let inner_pointer = assert_target_pointer_term(&lowered, type_.term());
+        let pointee = assert_target_pointer_term(&lowered, inner_pointer.term());
+        assert_target_carrier_type(&lowered, pointee, GenericLIRTargetCarrier::CInt);
+    }
 }
 
 // A typed pointer is a recursive type term, not another spelling for the raw
@@ -293,7 +296,7 @@ fn recursive_typed_pointers_are_distinct_and_mangle_deterministically() {
                   func raw() -> Int32 { return token<C.RawPtr>() }\n\
                   func typed() -> Int32 { return token<C.Ptr<C.Int>>() }\n\
                   func nested() -> Int32 { return token<C.Ptr<C.Ptr<C.Int>>>() }\n";
-    let first = lower_checked_program(&check(source, TargetModules::C))
+    let first = lower_checked_program(&check_target_program(source, TargetModules::C))
         .expect("recursive pointer arguments should be representable in generic LIR");
 
     let raw_argument = only_call_type_argument(&first, "raw");
@@ -314,7 +317,7 @@ fn recursive_typed_pointers_are_distinct_and_mangle_deterministically() {
         "raw, typed, and nested pointer keys must not collide",
     );
 
-    let second = lower_checked_program(&check(source, TargetModules::C))
+    let second = lower_checked_program(&check_target_program(source, TargetModules::C))
         .expect("independent recursive-pointer lowering should succeed");
     assert_eq!(
         first_linkages,
@@ -325,9 +328,12 @@ fn recursive_typed_pointers_are_distinct_and_mangle_deterministically() {
 
 #[test]
 fn unused_target_pointer_storage_is_metadata_not_a_runtime_root() {
-    let checked = check(
+    let checked = check_target_program(
         "import C\n\
-         struct Box { let value: C.Ptr<C.Int> }\n\
+         struct Box {\n\
+             let raw: C.RawPtr\n\
+             let nested: C.Ptr<C.Ptr<C.Int>>\n\
+         }\n\
          func main() -> Int32 { return 0 }\n",
         TargetModules::C,
     );
@@ -343,58 +349,41 @@ fn unused_target_pointer_storage_is_metadata_not_a_runtime_root() {
     assert!(monomorphic.struct_definitions().is_empty());
 }
 
-// later implementation moves target types across generic LIR but intentionally does not seal a
-// physical monomorphic representation. These tests ensure that reachable
-// runtime uses cross the new generic boundary and then receive a focused
-// capability diagnostic instead of tripping a lowering panic or retaining the
-// old generic-preflight message.
+// Pointer-shaped types remain valid generic metadata but intentionally lack a
+// sealed runtime transport in this epoch. Raw and recursively typed pointers
+// meet the same boundary: their different generic encodings must not cause the
+// raw carrier to slip through scalar-target sealing.
 //
 #[test]
-fn reachable_scalar_runtime_use_stops_at_the_monomorphic_boundary() {
-    let checked = check(
-        "import C\nfunc consume(value: C.Int) -> Int32 { return 0 }\n",
-        TargetModules::C,
-    );
-    let lowered = lower_checked_program(&checked)
-        .expect("generic LIR should preserve a scalar target parameter");
-    let error = monomorphize_lir(&lowered)
-        .expect_err("monomorphic target-carrier representation belongs to later implementation");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("one reachable scalar parameter should produce one diagnostic");
-    };
+fn reachable_raw_and_recursive_pointer_values_stop_at_one_monomorphic_boundary() {
+    for pointer_type in ["C.RawPtr", "C.Ptr<C.Ptr<C.Int>>"] {
+        let source =
+            format!("import C\nfunc consume(value: {pointer_type}) -> Int32 {{ return 0 }}\n");
+        let checked = check_target_program(&source, TargetModules::C);
+        let lowered = lower_checked_program(&checked)
+            .expect("generic LIR should preserve a pointer-shaped runtime parameter");
+        let error = monomorphize_lir(&lowered)
+            .expect_err("reachable pointer transport remains the focused later implementation boundary");
+        let [diagnostic] = error.diagnostics() else {
+            panic!("one reachable `{pointer_type}` parameter should produce one diagnostic");
+        };
 
-    assert_eq!(
-        diagnostic.message(),
-        "monomorphic LIR cannot represent target-carrier runtime values yet",
-    );
-    assert_eq!(
-        diagnostic.primary().message(),
-        "specialized runtime type `C.Int` requires target-carrier lowering",
-    );
-}
-
-#[test]
-fn reachable_typed_pointer_runtime_use_stops_at_the_monomorphic_boundary() {
-    let checked = check(
-        "import C\nfunc consume(value: C.Ptr<C.Int>) -> Int32 { return 0 }\n",
-        TargetModules::C,
-    );
-    let lowered = lower_checked_program(&checked)
-        .expect("generic LIR should preserve a recursive pointer parameter");
-    let error = monomorphize_lir(&lowered)
-        .expect_err("reachable pointer transport remains the focused later implementation boundary");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("one reachable pointer parameter should produce one diagnostic");
-    };
-
-    assert_eq!(
-        diagnostic.message(),
-        "monomorphic LIR cannot represent target-pointer runtime values yet",
-    );
-    assert_eq!(
-        diagnostic.primary().message(),
-        "specialized runtime type `C.Ptr<C.Int>` requires target-pointer lowering",
-    );
+        assert_eq!(
+            diagnostic.message(),
+            "monomorphic LIR cannot represent target-pointer runtime values yet",
+        );
+        assert_eq!(
+            diagnostic.primary().message(),
+            format!("specialized runtime type `{pointer_type}` requires target-pointer lowering"),
+        );
+        assert!(
+            diagnostic
+                .notes()
+                .iter()
+                .any(|note| note.message().contains("later implementation")),
+            "the readiness diagnostic should identify the pointer-transport follow-up",
+        );
+    }
 }
 
 // A target operation is neither a Lace function nor a kernel intrinsic. Its
@@ -410,7 +399,7 @@ fn a_reachable_target_operation_retains_its_distinct_call_and_planning_boundary(
              let _ = C.equal(left: 0, right: 0)\n\
              return 0\n\
          }\n";
-    let lowered = lower_checked_program(&check(source, TargetModules::C))
+    let lowered = lower_checked_program(&check_target_program(source, TargetModules::C))
         .expect("generic LIR should retain an authenticated target-operation call");
     let [operation] = lowered.target_operation_declarations() else {
         panic!("the C environment should contribute exactly C.equal");
@@ -587,70 +576,4 @@ fn function_named<'program>(
                 == Some(expected_name)
         })
         .unwrap_or_else(|| panic!("expected a generic-LIR function named `{expected_name}`"))
-}
-
-#[derive(Clone, Copy)]
-enum TargetModules {
-    None,
-    C,
-    CAndPOSIX,
-}
-
-fn check(source: &str, target_modules: TargetModules) -> CheckedProgram {
-    let mut sources = SourceManager::new();
-    let kernel = parse_standard_kernel(&mut sources);
-    let c = matches!(target_modules, TargetModules::C | TargetModules::CAndPOSIX).then(|| {
-        parse_plain_module(&mut sources, "compiler-c-source.lace", C_SOURCE)
-            .expect("the complete C target component should parse")
-    });
-    let posix = matches!(target_modules, TargetModules::CAndPOSIX).then(|| {
-        parse_plain_module(&mut sources, "compiler-posix-source.lace", POSIX_SOURCE)
-            .expect("the complete POSIX target component should parse")
-    });
-    let primary = parse_plain_module(&mut sources, "primary.lace", source)
-        .expect("the target-lowering fixture should parse");
-    let c_chunks = c
-        .as_ref()
-        .map(|module| [ModuleSyntaxInput::new(11, module.module())]);
-    let posix_chunks = posix
-        .as_ref()
-        .map(|module| [ModuleSyntaxInput::new(17, module.module())]);
-    let primary_chunks = [ModuleSyntaxInput::new(0, primary.module())];
-    let mut environment_modules = Vec::new();
-    if let Some(chunks) = c_chunks.as_ref() {
-        environment_modules.push(EnvironmentModuleSyntaxInput::new(
-            EnvironmentModuleRole::C,
-            LogicalModuleSyntaxInput::new("C", chunks),
-        ));
-    }
-    if let Some(chunks) = posix_chunks.as_ref() {
-        environment_modules.push(EnvironmentModuleSyntaxInput::new(
-            EnvironmentModuleRole::POSIX,
-            LogicalModuleSyntaxInput::new("POSIX", chunks),
-        ));
-    }
-    let known_modules = [
-        KnownEnvironmentModule::new(EnvironmentModuleRole::C, "C"),
-        KnownEnvironmentModule::new(EnvironmentModuleRole::POSIX, "POSIX"),
-    ];
-    let available_modules = match target_modules {
-        TargetModules::None => Vec::new(),
-        TargetModules::C => vec![EnvironmentModuleRole::C],
-        TargetModules::CAndPOSIX => {
-            vec![EnvironmentModuleRole::C, EnvironmentModuleRole::POSIX]
-        }
-    };
-
-    check_semantic_program(
-        KernelSyntaxInput::new(kernel.module()),
-        SemanticProgramInput::new(
-            None,
-            &environment_modules,
-            LogicalModuleSyntaxInput::new("application", &primary_chunks),
-            ParsedScrapSyntaxInput::empty(),
-        )
-        .with_known_environment_modules(&known_modules)
-        .with_available_environment_modules(&available_modules),
-    )
-    .expect("the target-lowering source should pass semantic checking")
 }

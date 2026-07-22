@@ -381,7 +381,7 @@ fn monomorphic_integer(
     instructions
         .iter()
         .find(|instruction| {
-            matches!(instruction.kind(), MonomorphicLIRInstructionKind::IntegerConstant(value) if *value == expected)
+            matches!(instruction.kind(), MonomorphicLIRInstructionKind::IntegerConstant(value) if *value == i128::from(expected))
         })
         .unwrap_or_else(|| panic!("expected monomorphic integer `{expected}`"))
 }
