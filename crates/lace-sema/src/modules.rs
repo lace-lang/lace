@@ -1641,6 +1641,11 @@ impl CheckedModuleInventory {
         }
     }
 
+    /// Returns the semantic-program revision that owns this inventory.
+    pub(crate) fn program(&self) -> SemanticProgramID {
+        self.program
+    }
+
     /// Resolves an owner-qualified module identity.
     pub fn module(&self, id: ModuleID) -> Option<&CheckedModule> {
         id.belongs_to(self.program)

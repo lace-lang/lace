@@ -1,10 +1,12 @@
-//! Driver contract for dormant Unit-only foreign metadata.
+//! Driver contract for dormant compatible Unit-only foreign metadata.
 //!
 //! The C calling convention consumes selected-target ABI evidence, but it is
 //! not an import request and does not choose a C library or runtime provider.
-//! A bodyless declaration with no call occurrence must therefore survive the
+//! Bodyless declarations with no call occurrences must therefore survive the
 //! complete LLVM pipeline without activating the optional C source component,
-//! adding native inputs, or changing emitted code.
+//! adding native inputs, or changing emitted code. That remains true when the
+//! artifact-wide validator groups multiple compatible declarations of the same
+//! exact symbol: comparison is semantic metadata work, not native demand.
 
 use std::fs;
 
@@ -17,7 +19,7 @@ use lace_target::{resolve_target, ForeignCallingConvention, Target};
 const MAIN: &str = "func main() -> Int32\n{\n    return 0\n}\n";
 
 #[test]
-fn unit_only_foreign_metadata_leaves_activation_dependencies_and_llvm_unchanged() {
+fn compatible_same_symbol_metadata_leaves_activation_dependencies_and_llvm_unchanged() {
     if !host_supports_c_foreign_calls() {
         return;
     }
@@ -29,7 +31,13 @@ fn unit_only_foreign_metadata_leaves_activation_dependencies_and_llvm_unchanged(
     fs::write(
         &source_path,
         format!(
-            "foreign(\"C\", symbol: \"unused_external\") unsafe func unused_external();\n{MAIN}"
+            "foreign(\"C\", symbol: \"unused_external\") unsafe func zero();\n\
+             foreign(\"\\u{{43}}\", symbol: \"unused_\\u{{65}}xternal\") unsafe func several(\
+                 first before: Unit,\
+                 in middle: Unit,\
+                 last after: Unit\
+             ) -> Unit;\n\
+             {MAIN}"
         ),
     )
     .expect("write source with dormant foreign metadata");
@@ -39,9 +47,15 @@ fn unit_only_foreign_metadata_leaves_activation_dependencies_and_llvm_unchanged(
     let [checked] = with_foreign.checked_programs() else {
         panic!("one driver input should produce one checked semantic program");
     };
-    assert_eq!(checked.foreign_functions().declaration_count(), 1);
+    assert_eq!(checked.foreign_functions().declaration_count(), 2);
+    assert!(checked
+        .foreign_symbol_contract_occurrences()
+        .all(|occurrence| occurrence.symbol().as_bytes() == b"unused_external"));
     assert!(checked
         .environment_module(EnvironmentModuleRole::C)
+        .is_none());
+    assert!(checked
+        .environment_module(EnvironmentModuleRole::POSIX)
         .is_none());
     assert_eq!(
         with_foreign

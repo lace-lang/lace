@@ -97,6 +97,7 @@ mod declarations;
 mod elaboration;
 mod foreign_checking;
 mod foreign_functions;
+mod foreign_symbol_contracts;
 mod generic_constraints;
 mod identity;
 mod implicit_conversions;
@@ -161,6 +162,11 @@ pub use foreign_functions::{
     ForeignABILoweringSignature, ForeignABIParameterSlot, ForeignABIResult, ForeignABIValueType,
     ForeignFunctionID, ForeignFunctionParameter, ForeignFunctionStore, ForeignSymbolName,
     HIRForeignFunction,
+};
+pub use foreign_symbol_contracts::{
+    validate_foreign_symbol_contracts, CheckedForeignSymbolContractOccurrence,
+    ForeignSymbolContractConflict, ForeignSymbolContractConflicts, ForeignSymbolContractDifference,
+    ForeignSymbolContractOrigin,
 };
 pub use generic_constraints::{
     ConformanceEvidence, GenericConformanceRequirement, GenericConformanceRequirementRef,
@@ -613,6 +619,21 @@ impl CheckedProgram {
     /// Returns one same-program checked foreign function.
     pub fn foreign_function(&self, id: ForeignFunctionID) -> Option<&CheckedForeignFunction> {
         self.foreign_functions.get(id)
+    }
+
+    /// Iterates admitted foreign symbol contracts in artifact comparison order.
+    ///
+    /// The current program is one artifact input. Occurrences follow checked
+    /// module-inventory order and each HIR module's foreign declaration order;
+    /// callers assembling several checked inputs can chain those iterators in
+    /// their explicit artifact-input order before calling
+    /// [`validate_foreign_symbol_contracts`].
+    pub fn foreign_symbol_contract_occurrences(
+        &self,
+    ) -> impl Iterator<Item = CheckedForeignSymbolContractOccurrence<'_>> {
+        foreign_symbol_contracts::ordered_foreign_symbol_contract_occurrences(
+            &self.module_inventory,
+        )
     }
 
     /// Returns direct-literal evidence for one exact authenticated target integer.
@@ -5341,6 +5362,22 @@ impl<'syntax> SemanticChecker<'syntax> {
             available_environment_modules,
             automatic_environment_imports,
         );
+
+        // Foreign contracts belong to the complete admitted artifact input,
+        // not to source visibility or executable reachability. Validate the
+        // final checked inventory immediately before publication, using the
+        // same ordered occurrence seam exposed by `CheckedProgram`.
+        let symbol_contract_diagnostics = match validate_foreign_symbol_contracts(
+            foreign_symbol_contracts::ordered_foreign_symbol_contract_occurrences(
+                &module_inventory,
+            ),
+        ) {
+            Ok(()) => Vec::new(),
+            Err(conflicts) => {
+                foreign_symbol_contracts::foreign_symbol_contract_diagnostics(&conflicts)
+            }
+        };
+        self.diagnostics.extend(symbol_contract_diagnostics);
 
         self.finish(checked_prelude, module_inventory)
     }

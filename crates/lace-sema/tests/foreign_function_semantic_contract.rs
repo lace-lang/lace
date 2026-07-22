@@ -515,37 +515,28 @@ fn unit_parameter_count_stays_logical_while_abi_compatibility_erases_it() {
 }
 
 #[test]
-fn equal_decoded_symbols_with_incompatible_abi_shapes_remain_distinct_until_issue_196() {
+fn equal_decoded_symbols_with_incompatible_abi_shapes_reject_program_publication() {
     if !host_supports_c_foreign_calls() {
         return;
     }
-    let checked = check_target_program(
+    let error = check_target_program_error(
         "import C\n\
          foreign(\"C\", symbol: \"shared_é\") unsafe func narrow(value: C.Int) -> C.Int;\n\
          foreign(\"\\u{43}\", symbol: \"shared_\\u{e9}\") unsafe func wide(value: C.Size);\n",
     );
-    let [narrow_hir, wide_hir] = checked.primary_hir_module().foreign_functions() else {
-        panic!("both source declarations should retain distinct foreign HIR identities");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("the later incompatible occurrence should produce one diagnostic");
     };
-    let narrow = checked
-        .foreign_function(narrow_hir.foreign_function())
-        .unwrap();
-    let wide = checked
-        .foreign_function(wide_hir.foreign_function())
-        .unwrap();
-
-    assert_ne!(narrow.id(), wide.id());
-    assert_ne!(narrow.declaration(), wide.declaration());
-    assert_eq!(
-        narrow.linkage().symbol().as_bytes(),
-        wide.linkage().symbol().as_bytes(),
-    );
-    assert_ne!(
-        narrow.abi_compatibility_signature(),
-        wide.abi_compatibility_signature(),
-        "later implementation derives each ABI shape but leaves equal-symbol comparison to later implementation",
-    );
-    assert_eq!(foreign_store(&checked).declaration_count(), 2);
+    assert!(diagnostic.message().contains("shared_é"));
+    assert_eq!(diagnostic.secondary_labels().len(), 1);
+    assert!(diagnostic
+        .notes()
+        .iter()
+        .any(|note| note.message().contains("ABI result")));
+    assert!(diagnostic
+        .notes()
+        .iter()
+        .any(|note| note.message().contains("ABI parameter slot 1")));
 }
 
 #[test]

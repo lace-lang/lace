@@ -242,20 +242,28 @@ signatures can have different numbers or positions of Unit parameters while
 sharing one compatibility signature.
 
 Within one artifact/link unit, the foreign symbol key is the exact emitted
-symbol bytes. Every declaration with the same key is compatible only when both
-its calling convention and ABI compatibility signature are identical. This
-check covers declarations contributing to the link unit even when ordinary
-source lookup does not make them mutually visible. Compatible declarations
+symbol bytes. Every declaration with the same key is compatible only when
+its selected target ABI, calling convention, and ABI compatibility signature
+match. During semantic checking, every admitted logical module in each
+artifact input contributes all of its checked foreign declarations, whether or
+not ordinary source lookup makes them mutually visible and whether or not a
+later executable-reachability pass finds a call. An available but unactivated
+module is not admitted and contributes no declaration. Compatible declarations
 retain distinct Lace identities and callable types even when labels or erased
 Unit parameters differ; lowering may share one external LLVM declaration. A
 different calling convention, normalized result, parameter sequence, or target
 ABI is a symbol-contract conflict diagnosed before native declaration emission.
 
 External labels, internal parameter names, and erased logical ordinals do not
-enter the compatibility signature. Source declaration order does not resolve a
-conflict. The compiler must report both declaration locations and the
-incompatible ABI facts rather than waiting for LLVM or the linker to reject the
-module.
+enter the compatibility signature. Contract occurrences have a deterministic
+order: artifact-input order, then admitted module-inventory order within an
+input, then foreign-declaration order within a module. The first occurrence of
+an exact symbol is the fixed comparison anchor, not a winning declaration; each
+later incompatible occurrence is independently compared with that anchor and
+diagnosed. Differences are reported in target, calling-convention, result,
+parameter-count, and ascending shared ABI-slot order, with ABI slots numbered
+from one. The compiler reports both declaration locations and every incompatible
+ABI fact rather than waiting for LLVM or the linker to reject the module.
 
 Environment And Link Dependencies
 ---------------------------------

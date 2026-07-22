@@ -834,6 +834,11 @@ impl HIRForeignFunction {
         }
     }
 
+    /// Returns the complete checked declaration behind this HIR presentation.
+    pub(crate) fn checked_declaration(&self) -> &CheckedForeignFunction {
+        &self.declaration
+    }
+
     /// Returns the exact foreign-function store identity.
     pub fn foreign_function(&self) -> ForeignFunctionID {
         self.declaration.id()
