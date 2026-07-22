@@ -236,8 +236,8 @@ modules available for explicit import. Those modules declare authenticated
 target-carrier identities and compiler-provided operations such as `C.equal`,
 but importing their metadata adds no foreign symbol, link input, libc
 dependency, or POSIX native/system-library dependency. A source `foreign`
-declaration likewise remains inert until reachable native call lowering names
-its external symbol.
+declaration likewise remains inert until monomorphic call-or-evidence
+reachability names its external symbol.
 
 Profiles do not replace fixture capabilities. `REQUIRES: target=host` still
 states that auxiliary native artifacts share the compiler target, and
