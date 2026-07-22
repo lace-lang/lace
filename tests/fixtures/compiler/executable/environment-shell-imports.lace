@@ -2,9 +2,9 @@
 // RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
 // RUN: exit 0 -- %{artifact}
 
-// These imports demand compiler-distributed ordinary modules without adding a
-// runtime provider, native input, or foreign call. Their current shells are
-// intentionally empty until target-aware ABI declarations land.
+// These imports demand compiler-distributed modules containing target-aware
+// ABI types and compiler-provided metadata. Activation adds no runtime provider,
+// native input, foreign call, or foreign library implementation.
 import C
 import POSIX
 

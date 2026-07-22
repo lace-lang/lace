@@ -1,0 +1,86 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input}
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 0 -- %{artifact}
+// STDOUT: ""
+// STDERR: ""
+
+// The explicitly linked helper owns every object and pointer operation. Lace
+// can only transport the resulting opaque carriers through ordinary values and
+// unsafe foreign calls. The two null cases prove that lowering adds no implied
+// nonnull promise; Lace neither constructs nor observes null itself.
+
+import C
+
+foreign("C", symbol: "lace_fixture_make_raw_pointer")
+unsafe func make_raw_pointer() -> C.RawPtr;
+
+foreign("C", symbol: "lace_fixture_make_typed_pointer")
+unsafe func make_typed_pointer() -> C.Ptr<C.Int>;
+
+foreign("C", symbol: "lace_fixture_make_nested_pointer")
+unsafe func make_nested_pointer() -> C.Ptr<C.Ptr<C.Int>>;
+
+foreign("C", symbol: "lace_fixture_make_raw_null")
+unsafe func make_raw_null() -> C.RawPtr;
+
+foreign("C", symbol: "lace_fixture_make_typed_null")
+unsafe func make_typed_null() -> C.Ptr<C.Int>;
+
+// One mixed signature makes an operand swap observable even though LLVM uses
+// the same opaque physical pointer type for every logical carrier.
+foreign("C", symbol: "lace_fixture_check_pointer_round_trip")
+unsafe func check_pointer_round_trip(
+    raw raw_pointer: C.RawPtr,
+    typed typed_pointer: C.Ptr<C.Int>,
+    nested nested_pointer: C.Ptr<C.Ptr<C.Int>>,
+    raw_null raw_null_pointer: C.RawPtr,
+    typed_null typed_null_pointer: C.Ptr<C.Int>
+) -> C.Int;
+
+func relay_raw(pointer: C.RawPtr) -> C.RawPtr
+{
+    return pointer
+}
+
+func relay_typed(pointer: C.Ptr<C.Int>) -> C.Ptr<C.Int>
+{
+    return pointer
+}
+
+func relay_nested(
+    pointer: C.Ptr<C.Ptr<C.Int>>
+) -> C.Ptr<C.Ptr<C.Int>>
+{
+    return pointer
+}
+
+func main() -> Int32
+{
+    let raw = relay_raw(unsafe make_raw_pointer())
+    let typed = relay_typed(unsafe make_typed_pointer())
+    let nested = relay_nested(unsafe make_nested_pointer())
+    let raw_null = relay_raw(unsafe make_raw_null())
+    let typed_null = relay_typed(unsafe make_typed_null())
+    let status = unsafe check_pointer_round_trip(
+        raw: raw,
+        typed: typed,
+        nested: nested,
+        raw_null: raw_null,
+        typed_null: typed_null
+    )
+    if C.equal(left: status, right: 0) { return 0 }
+    if C.equal(left: status, right: 1) { return 1 }
+    if C.equal(left: status, right: 2) { return 2 }
+    if C.equal(left: status, right: 3) { return 3 }
+    if C.equal(left: status, right: 4) { return 4 }
+    if C.equal(left: status, right: 5) { return 5 }
+    return 6
+}

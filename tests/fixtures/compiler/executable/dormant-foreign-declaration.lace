@@ -6,12 +6,26 @@
 // STDOUT: ""
 // STDERR: ""
 
-// A checked but unreachable declaration is generic metadata only. It must not
-// produce a monomorphic symbol contract, LLVM declaration, native input, or
-// executable dependency.
+// Checked but unreachable declarations are generic metadata only. Activating
+// the C type module and naming raw, typed, and nested pointer signatures must
+// not produce a monomorphic symbol contract, LLVM declaration, native input,
+// C library API, or executable dependency.
+
+import C
 
 foreign("C", symbol: "lace_fixture_dormant_must_not_link")
 unsafe func dormant(payload: Unit);
+
+foreign("C", symbol: "lace_fixture_dormant_raw_must_not_link")
+unsafe func dormant_raw(pointer: C.RawPtr) -> C.RawPtr;
+
+foreign("C", symbol: "lace_fixture_dormant_typed_must_not_link")
+unsafe func dormant_typed(pointer: C.Ptr<C.Int>) -> C.Ptr<C.Int>;
+
+foreign("C", symbol: "lace_fixture_dormant_nested_must_not_link")
+unsafe func dormant_nested(
+    pointer: C.Ptr<C.Ptr<C.Int>>
+) -> C.Ptr<C.Ptr<C.Int>>;
 
 func main() -> Int32
 {

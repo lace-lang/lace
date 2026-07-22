@@ -186,6 +186,13 @@ resulting object through the public ordered native-input CLI:
 // RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input}
 ```
 
+For example, `link/foreign-pointer-helper.lace` explicitly supplies a
+self-contained C object that creates and checks raw, typed, nested, and null
+pointers. The Lace half only transports those opaque carriers. Conversely,
+`executable/dormant-foreign-declaration.lace` imports C and checks pointer-shaped
+declarations while supplying no sidecar; its successful link proves that
+source metadata alone does not select a foreign implementation.
+
 `LINKER: host-c-compiler` supplies the same selected program to the hosted
 environment resolver, which reads that bounded override once before building
 the low-level link request. `LINKER: unavailable` instead supplies a known-
