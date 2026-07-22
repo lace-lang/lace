@@ -1176,10 +1176,10 @@ pub enum MonomorphicLIRInstructionKind {
     },
     /// Invokes one exact function, external callable, or kernel operation.
     ///
-    /// Function and runtime-ready kernel targets can proceed directly to native
-    /// lowering. Bodyless foreign and target-operation identities remain valid
-    /// sealed calls, but LLVM readiness rejects them until their dedicated
-    /// backend capabilities exist.
+    /// Every callable variant has a physical LLVM treatment once it reaches
+    /// this sealed vocabulary. Bodyless foreign functions become calls through
+    /// canonical external declarations, while target operations expand inline
+    /// from their authenticated identities.
     Call {
         /// The exact operation selected by semantic checking and specialization.
         callable: MonomorphicLIRCallable,

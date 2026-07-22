@@ -31,6 +31,13 @@
 //! Bool carries one bit of runtime information and maps to LLVM `i1` throughout
 //! this generated module. That backend representation is not a promise about a
 //! stable Lace ABI, C `_Bool`, argument extension attributes, or storage layout.
+//!
+//! Reachable foreign callables retain separate logical and native identities.
+//! Canonical exact-symbol contracts form bodyless LLVM declarations before any
+//! Lace body is emitted; distinct compatible Lace declarations then share that
+//! physical declaration while retaining independent ordinal maps for direct
+//! Unit erasure. Merely dormant foreign source metadata never enters this
+//! sealed inventory and consequently emits no LLVM entity.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -54,10 +61,12 @@ use lace_ir::{
 };
 
 mod checked_int32_arithmetic;
+mod foreign_functions;
 mod nominal_structs;
 mod signed_int32_comparison;
 mod target_operations;
 
+use foreign_functions::LLVMForeignFunctions;
 use nominal_structs::LLVMNominalStructLayouts;
 
 use crate::backend_target::LLVMBackendTarget;
@@ -72,11 +81,14 @@ pub(super) fn lower_lir_to_llvm<'ctx>(
     backend_target.configure_module(&llvm_module);
     let builder = context.create_builder();
     let structs = LLVMNominalStructLayouts::lower(context, program, backend_target);
+    let foreign_functions =
+        LLVMForeignFunctions::lower(context, &llvm_module, program, backend_target);
     let mut lowerer = LLVMModuleLowerer::new(
         context,
         &llvm_module,
         &builder,
         structs,
+        foreign_functions,
         backend_target,
         program,
     );
@@ -97,6 +109,7 @@ struct LLVMModuleLowerer<'ctx, 'request> {
     module: &'request Module<'ctx>,
     builder: &'request Builder<'ctx>,
     structs: LLVMNominalStructLayouts<'ctx>,
+    foreign_functions: LLVMForeignFunctions<'ctx>,
     backend_target: &'request LLVMBackendTarget<'ctx>,
     target_operation_kinds_by_id:
         HashMap<MonomorphicLIRTargetOperationID, MonomorphicLIRTargetOperationKind>,
@@ -222,6 +235,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         module: &'request Module<'ctx>,
         builder: &'request Builder<'ctx>,
         structs: LLVMNominalStructLayouts<'ctx>,
+        foreign_functions: LLVMForeignFunctions<'ctx>,
         backend_target: &'request LLVMBackendTarget<'ctx>,
         program: &MonomorphicLIRProgram,
     ) -> Self {
@@ -245,6 +259,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             module,
             builder,
             structs,
+            foreign_functions,
             backend_target,
             target_operation_kinds_by_id,
             functions: HashMap::new(),
@@ -603,9 +618,9 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 MonomorphicLIRCallable::Function(target) => {
                     self.lower_function_call(instruction, *target, arguments, values_by_id)
                 }
-                MonomorphicLIRCallable::ForeignFunction(_) => {
-                    unreachable!("LLVM readiness rejects foreign callables before private lowering")
-                }
+                MonomorphicLIRCallable::ForeignFunction(target) => self
+                    .foreign_functions
+                    .lower_call(self.builder, instruction, *target, arguments, values_by_id),
                 MonomorphicLIRCallable::TargetOperation(operation) => self
                     .lower_target_operation_call(instruction, *operation, arguments, values_by_id),
                 MonomorphicLIRCallable::KernelIntrinsic(intrinsic) => self.lower_kernel_call(

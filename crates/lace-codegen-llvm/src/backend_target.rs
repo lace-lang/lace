@@ -13,10 +13,10 @@ use std::num::NonZeroU32;
 use inkwell::context::Context;
 use inkwell::module::Module;
 use inkwell::targets::TargetMachine;
-use inkwell::types::IntType;
-use inkwell::values::IntValue;
-use lace_ir::MonomorphicLIRTargetIntegerType;
-use lace_target::{ABIIntegerLayout, TargetDescription};
+use inkwell::types::{BasicTypeEnum, IntType};
+use inkwell::values::{CallSiteValue, FunctionValue, IntValue};
+use lace_ir::{LIRForeignABIValueType, MonomorphicLIRTargetIntegerType};
+use lace_target::{ABIIntegerLayout, ForeignCallingConvention, TargetDescription};
 
 use crate::LLVMCodeGenerationError;
 
@@ -29,6 +29,37 @@ pub(super) struct LLVMBackendTarget<'ctx> {
     context: &'ctx Context,
     description: TargetDescription,
     machine: TargetMachine,
+}
+
+/// One LLVM calling-convention identity admitted by the selected target.
+///
+/// Inkwell exposes conventions as raw integers and uses different setter names
+/// for declarations and call sites. Keeping the value and both applications in
+/// one adapter centralizes the mapping and both required applications instead
+/// of scattering raw convention identities through foreign lowering.
+#[derive(Clone, Copy)]
+pub(super) struct LLVMForeignCallingConvention(u32);
+
+impl LLVMForeignCallingConvention {
+    /// Applies and reads back this convention on a foreign declaration.
+    pub(super) fn apply_to_declaration(self, function: FunctionValue<'_>) {
+        function.set_call_conventions(self.0);
+        assert_eq!(
+            function.get_call_conventions(),
+            self.0,
+            "an LLVM declaration retains its checked foreign calling convention",
+        );
+    }
+
+    /// Applies and reads back this convention on a foreign call site.
+    pub(super) fn apply_to_call(self, call: CallSiteValue<'_>) {
+        call.set_call_convention(self.0);
+        assert_eq!(
+            call.get_call_convention(),
+            self.0,
+            "an LLVM call site retains its checked foreign calling convention",
+        );
+    }
 }
 
 impl<'ctx> LLVMBackendTarget<'ctx> {
@@ -56,12 +87,54 @@ impl<'ctx> LLVMBackendTarget<'ctx> {
         &self.machine
     }
 
+    /// Returns the exact compiler-neutral evidence consumed by this adapter.
+    pub(super) const fn description(&self) -> TargetDescription {
+        self.description
+    }
+
+    /// Maps a checked foreign calling convention to LLVM's numeric identity.
+    ///
+    /// LLVM defines its ordinary C convention as identity zero. Calling code
+    /// still sets this value explicitly on declarations and call sites rather
+    /// than relying on an LLVM default to stand in for checked ABI evidence.
+    pub(super) fn foreign_calling_convention(
+        &self,
+        convention: ForeignCallingConvention,
+    ) -> LLVMForeignCallingConvention {
+        assert!(
+            self.description
+                .supported_foreign_calling_conventions()
+                .contains(&convention),
+            "sealed foreign calls use a convention supported by their retained target"
+        );
+        match convention {
+            ForeignCallingConvention::C => LLVMForeignCallingConvention(0),
+        }
+    }
+
+    /// Maps one retained foreign ABI value directly to an LLVM basic type.
+    pub(super) fn foreign_abi_value_type(
+        &self,
+        type_: LIRForeignABIValueType,
+    ) -> BasicTypeEnum<'ctx> {
+        match type_ {
+            LIRForeignABIValueType::Integer(layout) => self.integer_type_for_layout(layout).into(),
+            LIRForeignABIValueType::Pointer(_) => unreachable!(
+                "reachable target-pointer transport stops at monomorphic later implementation readiness"
+            ),
+        }
+    }
+
     /// Returns the exact-width LLVM integer for one logical target carrier.
     ///
     /// The width and alignment checks make the compiler-neutral ABI evidence
     /// and LLVM's selected data layout agree at their first shared boundary.
     pub(super) fn integer_type(&self, type_: MonomorphicLIRTargetIntegerType) -> IntType<'ctx> {
-        let layout = self.layout(type_);
+        self.integer_type_for_layout(self.layout(type_))
+    }
+
+    /// Constructs and validates the LLVM integer for one retained ABI layout.
+    fn integer_type_for_layout(&self, layout: ABIIntegerLayout) -> IntType<'ctx> {
         let bit_width = NonZeroU32::new(u32::from(layout.bit_width()))
             .expect("sealed target integer layouts always have a nonzero width");
         let llvm_type = self
@@ -137,7 +210,7 @@ mod tests {
     use lace_ir::MonomorphicLIRTargetIntegerType;
     use lace_target::{resolve_target, Target};
 
-    use super::LLVMBackendTarget;
+    use super::{LLVMBackendTarget, LLVMForeignCallingConvention};
 
     #[test]
     fn retained_host_abi_facts_match_the_single_llvm_machine_data_layout() {
@@ -171,5 +244,28 @@ mod tests {
         let negative = target.integer_constant(MonomorphicLIRTargetIntegerType::CInt, -7);
         assert_eq!(negative.get_type().get_bit_width(), 32);
         assert_eq!(negative.get_sign_extended_constant(), Some(-7));
+    }
+
+    #[test]
+    fn the_calling_convention_adapter_applies_to_declarations_and_calls() {
+        let context = Context::create();
+        let module = context.create_module("foreign-convention-adapter");
+        let function =
+            module.add_function("foreign", context.void_type().fn_type(&[], false), None);
+        let caller = module.add_function("caller", context.void_type().fn_type(&[], false), None);
+        let block = context.append_basic_block(caller, "entry");
+        let builder = context.create_builder();
+        builder.position_at_end(block);
+        let call = builder
+            .build_call(function, &[], "")
+            .expect("the adapter test should build its synthetic call");
+
+        // A non-default identity proves both methods really invoke Inkwell's
+        // distinct setters rather than merely observing LLVM's default C value.
+        let convention = LLVMForeignCallingConvention(8);
+        convention.apply_to_declaration(function);
+        convention.apply_to_call(call);
+        assert_eq!(function.get_call_conventions(), 8);
+        assert_eq!(call.get_call_convention(), 8);
     }
 }

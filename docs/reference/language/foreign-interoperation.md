@@ -297,6 +297,13 @@ The failure names the exact unresolved symbol when the linker or a portable
 inspection step identifies one; the contract does not assume every linker
 reports one in a machine-readable form.
 
+Before LLVM artifact generation, the compiler also joins reachable foreign
+symbols with native linkage names emitted for Lace definitions. A collision is
+rejected rather than silently merging a bodyless foreign contract with a Lace
+body. The LLVM backend likewise rejects exact foreign names beginning with its
+reserved `llvm.` intrinsic prefix, because emitting such a name as an ordinary
+external declaration would not preserve its promised meaning.
+
 Initial Diagnostics And Deferred Surface
 ----------------------------------------
 

@@ -3,10 +3,11 @@
 // LLVM code generation starts after semantic analysis, generic-LIR lowering,
 // and monomorphization have accepted the program. Failures reported through
 // this API therefore concern either the backend's explicitly bounded LIR
-// vocabulary, the target environment, or artifact materialization. A valid
-// sealed operation that LLVM lowering has not implemented is an unsupported
-// backend capability; broken sealed LIR or invalid generated LLVM IR remains an
-// internal compiler bug and is handled where the invariant is violated.
+// vocabulary and exact native-name contracts, the target environment, or
+// artifact materialization. A valid sealed program that LLVM cannot represent
+// without violating one of those contracts is an unsupported backend request;
+// broken sealed LIR or invalid generated LLVM IR remains an internal compiler
+// bug and is handled where the invariant is violated.
 
 // ## Dependencies
 //
@@ -21,7 +22,7 @@ use std::fmt;
 ///
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LLVMCodeGenerationErrorKind {
-    /// Valid sealed LIR uses a type or operation this backend cannot lower yet.
+    /// A valid sealed program cannot be represented without contract loss.
     ///
     UnsupportedLIR,
     /// LLVM could not provide the requested target environment.
@@ -47,7 +48,7 @@ impl LLVMCodeGenerationError {
         self.kind
     }
 
-    /// Records valid sealed LIR outside this backend's current capability.
+    /// Records a valid sealed program outside this backend's representation.
     pub(crate) fn unsupported_lir(message: impl Into<String>) -> Self {
         Self {
             kind: LLVMCodeGenerationErrorKind::UnsupportedLIR,
