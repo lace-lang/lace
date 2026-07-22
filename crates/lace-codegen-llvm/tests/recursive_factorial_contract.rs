@@ -250,6 +250,15 @@ fn monomorphic_function_calls(function: &MonomorphicLIRFunction) -> Vec<Monomorp
                 "ordinary `{}` source must call a prelude wrapper, not `{intrinsic:?}` directly",
                 function.display_name()
             ),
+            MonomorphicLIRInstructionKind::Call {
+                callable:
+                    MonomorphicLIRCallable::ForeignFunction(_)
+                    | MonomorphicLIRCallable::TargetOperation(_),
+                ..
+            } => panic!(
+                "ordinary `{}` source must not contain an external call",
+                function.display_name()
+            ),
         })
         .collect()
 }

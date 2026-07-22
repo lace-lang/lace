@@ -18,11 +18,14 @@ mod target_program;
 use std::collections::HashSet;
 
 use lace_ir::{
-    dump_lir_program, lower_checked_program, monomorphize_lir, plan_monomorphic_specializations,
-    GenericLIRBuiltinType, GenericLIRCallableReference, GenericLIRCompileTimeTermKind,
-    GenericLIRConcreteValue, GenericLIRFunction, GenericLIRInstructionKind, GenericLIRProgram,
-    GenericLIRTargetCarrier, GenericLIRTargetOperationKind, GenericLIRTargetPointerConstructorKind,
-    GenericLIRType, LIRCallAuthorization, LIRCallableEffects,
+    dump_lir_program, dump_monomorphic_lir, dump_type_specialized_lir, lower_checked_program,
+    monomorphize_lir, plan_monomorphic_specializations, GenericLIRBuiltinType,
+    GenericLIRCallableReference, GenericLIRCompileTimeTermKind, GenericLIRConcreteValue,
+    GenericLIRFunction, GenericLIRInstructionKind, GenericLIRProgram, GenericLIRTargetCarrier,
+    GenericLIRTargetOperationKind, GenericLIRTargetPointerConstructorKind, GenericLIRType,
+    LIRCallAuthorization, LIRCallableEffects, MonomorphicLIRCallable,
+    MonomorphicLIRInstructionKind, MonomorphicLIRTargetIntegerType, MonomorphicLIRType,
+    PlannedCallable,
 };
 use lace_sema::EnvironmentModuleRole;
 use lace_target::{resolve_target, Target};
@@ -388,12 +391,12 @@ fn reachable_raw_and_recursive_pointer_values_stop_at_one_monomorphic_boundary()
 
 // A target operation is neither a Lace function nor a kernel intrinsic. Its
 // call identity resolves the authenticated target inventory directly, while
-// the ordinary call instruction retains its evaluated logical operands. Native
-// specialization remains the deliberate boundary until later implementation can seal that
-// external operation.
+// the ordinary call instruction retains its evaluated logical operands.
+// Planning and sealing publish that bodyless operation without dispatching
+// again from the written `equal` spelling.
 //
 #[test]
-fn a_reachable_target_operation_retains_its_distinct_call_and_planning_boundary() {
+fn a_reachable_target_operation_seals_as_an_authenticated_bodyless_callable() {
     let source = "import C\n\
          func main() -> Int32 {\n\
              let _ = C.equal(left: 0, right: 0)\n\
@@ -429,32 +432,73 @@ fn a_reachable_target_operation_retains_its_distinct_call_and_planning_boundary(
     assert_builtin_type(&lowered, call.result_type(), GenericLIRBuiltinType::Bool);
     assert!(dump_lir_program(&lowered).contains("call target C.equal(%0, %1) : Bool"));
 
-    let error = plan_monomorphic_specializations(&lowered)
-        .expect_err("native specialization cannot seal target-operation calls until later implementation");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("one reachable target operation should produce one focused diagnostic");
+    let plan = plan_monomorphic_specializations(&lowered)
+        .expect("the authenticated scalar target operation should form a complete plan");
+    let [planned_operation] = plan.target_operations() else {
+        panic!("the reachable call should publish exactly one target operation")
     };
+    assert!(plan.foreign_functions().is_empty());
+    let [planned_main] = plan.instances() else {
+        panic!("C.equal must not reserve a function instance or root")
+    };
+    let [planned_call] = planned_main.calls() else {
+        panic!("main should retain its one target-operation call edge")
+    };
+    assert!(matches!(
+        planned_call.target(),
+        PlannedCallable::TargetOperation(target) if target == planned_operation.id()
+    ));
 
+    let specialized = dump_type_specialized_lir(&lowered, &plan);
+    assert!(specialized.contains("target C.equal"));
+    assert!(specialized.contains("call target"));
+    assert!(!specialized.contains("function equal"));
+
+    let sealed = monomorphize_lir(&lowered)
+        .expect("the authenticated operation should cross monomorphic publication");
+    let [sealed_operation] = sealed.target_operations() else {
+        panic!("the sealed program should publish exactly one target operation")
+    };
+    assert!(sealed.foreign_functions().is_empty());
     assert_eq!(
-        diagnostic.message(),
-        "native specialization cannot seal target-operation calls yet",
+        sealed_operation.kind().qualified_name(),
+        "C.equal",
+        "the closed authenticated kind, not source-name lookup, identifies the operation",
     );
-    assert_eq!(
-        diagnostic.primary().message(),
-        "this reachable call to `C.equal` requires monomorphic target-operation lowering",
-    );
-    let call_source = "C.equal(left: 0, right: 0)";
-    assert_eq!(
-        diagnostic.primary().span().start().offset(),
-        source
-            .find(call_source)
-            .expect("fixture should contain its call"),
-    );
-    assert_eq!(diagnostic.primary().span().len(), call_source.len());
-    assert!(diagnostic
-        .notes()
+    let [left, right] = sealed_operation.parameters() else {
+        panic!("C.equal should retain two logical parameters")
+    };
+    let c_int = MonomorphicLIRType::TargetInteger(MonomorphicLIRTargetIntegerType::CInt);
+    assert_eq!(left.external_label(), Some("left"));
+    assert_eq!(right.external_label(), Some("right"));
+    assert_eq!(left.type_(), c_int);
+    assert_eq!(right.type_(), c_int);
+    assert_eq!(sealed_operation.result_type(), MonomorphicLIRType::Bool);
+    assert_eq!(sealed_operation.effects(), LIRCallableEffects::SAFE);
+
+    let sealed_main = sealed
+        .functions()
         .iter()
-        .any(|note| note.message().contains("later implementation")));
+        .find(|function| function.display_name() == "main")
+        .expect("sealed main should remain present");
+    let [left, right, call, _zero] = sealed_main.blocks()[0].instructions() else {
+        panic!("sealed main should retain its two operands, call, and return literal")
+    };
+    let MonomorphicLIRInstructionKind::Call {
+        callable: MonomorphicLIRCallable::TargetOperation(target),
+        arguments,
+        authorization,
+    } = call.kind()
+    else {
+        panic!("the sealed call should name the target-operation inventory")
+    };
+    assert_eq!(*target, sealed_operation.id());
+    assert_eq!(arguments, &[left.result(), right.result()]);
+    assert_eq!(*authorization, LIRCallAuthorization::Unmarked);
+    assert_eq!(call.result_type(), MonomorphicLIRType::Bool);
+    let dump = dump_monomorphic_lir(&sealed);
+    assert!(dump.contains("target C.equal"));
+    assert!(!dump.contains("function equal"));
 }
 
 fn assert_target_carrier_type(

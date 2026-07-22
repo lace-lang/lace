@@ -7,9 +7,10 @@
 //! or native dependencies. A reachable call names that phase-owned metadata
 //! through a dedicated callable identity while retaining the complete logical
 //! call: Unit values, source evaluation order, effects, and authorization all
-//! remain visible. Native specialization is the next honest capability
-//! boundary, where every reachable external call receives a deterministic,
-//! source-anchored diagnostic until monomorphic external calls exist.
+//! remain visible. Specialization now publishes reachable foreign callables as
+//! bodyless, program-owned inventory entries and rewrites calls to those exact
+//! identities. Dormant metadata must remain inert, while every reachable call
+//! keeps its logical operands and its own checked authorization evidence.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
@@ -17,11 +18,14 @@ mod kernel_environment;
 use kernel_environment::parse_standard_kernel;
 use lace_frontend_test_support::parse_plain_module;
 use lace_ir::{
-    dump_lir_program, dump_monomorphic_lir, dump_monomorphization_plan, lower_checked_program,
-    monomorphize_lir, plan_monomorphic_specializations, GenericLIRBuiltinType,
-    GenericLIRCallableReference, GenericLIRCompileTimeTermKind, GenericLIRConcreteValue,
-    GenericLIRFunction, GenericLIRInstruction, GenericLIRInstructionKind, GenericLIRProgram,
-    GenericLIRType, LIRCallAuthorization, LIRCallableEffects,
+    dump_lir_program, dump_monomorphic_lir, dump_monomorphization_plan, dump_type_specialized_lir,
+    lower_checked_program, monomorphize_lir, plan_monomorphic_specializations,
+    GenericLIRBuiltinType, GenericLIRCallableReference, GenericLIRCompileTimeTermKind,
+    GenericLIRConcreteValue, GenericLIRFunction, GenericLIRInstruction, GenericLIRInstructionKind,
+    GenericLIRProgram, GenericLIRType, LIRCallAuthorization, LIRCallableEffects,
+    MonomorphicLIRCallable, MonomorphicLIRFunction, MonomorphicLIRInstruction,
+    MonomorphicLIRInstructionKind, MonomorphicLIRProgram, MonomorphicLIRType, MonomorphizationPlan,
+    PlannedCallable, PlannedFunctionInstance,
 };
 use lace_sema::{
     check_semantic_program, CheckedProgram, EnvironmentModuleRole, EnvironmentModuleSyntaxInput,
@@ -42,11 +46,14 @@ fn unused_foreign_metadata_does_not_change_executable_reachability() {
     if !host_supports_c_foreign_calls() {
         return;
     }
-    let ordinary = check("func main() -> Int32 { return 0 }\n", false);
+    let ordinary = check("import C\nfunc main() -> Int32 { return 0 }\n", true);
     let with_foreign = check(
-        "foreign(\"C\", symbol: \"lace_tick\") unsafe func tick();\n\
+        "import C\n\
+         foreign(\"C\", symbol: \"lace_unused_pointer\") unsafe func unused_pointer(\
+             value: C.Ptr<C.Int>\
+         ) -> C.RawPtr;\n\
          func main() -> Int32 { return 0 }\n",
-        false,
+        true,
     );
 
     let ordinary_lir =
@@ -62,6 +69,8 @@ fn unused_foreign_metadata_does_not_change_executable_reachability() {
         .expect("ordinary main should have a finite specialization plan");
     let foreign_plan = plan_monomorphic_specializations(&foreign_lir)
         .expect("unused foreign metadata must not enter specialization planning");
+    assert!(foreign_plan.foreign_functions().is_empty());
+    assert!(foreign_plan.target_operations().is_empty());
     assert_eq!(
         dump_monomorphization_plan(&ordinary_lir, &ordinary_plan),
         dump_monomorphization_plan(&foreign_lir, &foreign_plan),
@@ -72,6 +81,8 @@ fn unused_foreign_metadata_does_not_change_executable_reachability() {
         monomorphize_lir(&ordinary_lir).expect("ordinary main should monomorphize");
     let foreign_monomorphic = monomorphize_lir(&foreign_lir)
         .expect("unused foreign metadata needs no monomorphic representation");
+    assert!(foreign_monomorphic.foreign_functions().is_empty());
+    assert!(foreign_monomorphic.target_operations().is_empty());
     assert_eq!(
         dump_monomorphic_lir(&ordinary_monomorphic),
         dump_monomorphic_lir(&foreign_monomorphic),
@@ -80,7 +91,7 @@ fn unused_foreign_metadata_does_not_change_executable_reachability() {
 }
 
 #[test]
-fn a_unit_foreign_call_retains_its_logical_shape_and_phase_owned_identity() {
+fn a_unit_foreign_call_seals_its_logical_shape_and_phase_owned_identity() {
     if !host_supports_c_foreign_calls() {
         return;
     }
@@ -144,16 +155,61 @@ fn a_unit_foreign_call_retains_its_logical_shape_and_phase_owned_identity() {
     );
     assert!(dump_lir_program(&lowered).contains("unsafe call foreign tick(%0) : Unit"));
 
-    let error = plan_monomorphic_specializations(&lowered)
-        .expect_err("native specialization cannot seal foreign calls until later implementation");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("one reachable foreign call should produce one focused diagnostic");
+    let plan = plan_monomorphic_specializations(&lowered)
+        .expect("a scalar-free foreign call should form a complete specialization plan");
+    let [planned_foreign] = plan.foreign_functions() else {
+        panic!("the reachable call should publish exactly one planned foreign function")
     };
-    assert_foreign_planning_diagnostic(source, diagnostic, "unsafe tick(())", "tick", "lace_tick");
+    assert!(plan.target_operations().is_empty());
+    let planned_main = planned_function_named(&lowered, &plan, "main");
+    let [planned_call] = planned_main.calls() else {
+        panic!("main should retain its one foreign call edge")
+    };
+    assert!(matches!(
+        planned_call.target(),
+        PlannedCallable::ForeignFunction(target) if target == planned_foreign.id()
+    ));
+    assert_eq!(plan.instances().len(), 1, "tick must not acquire a body");
+
+    let specialized = dump_type_specialized_lir(&lowered, &plan);
+    assert!(specialized.contains("foreign tick"));
+    assert!(specialized.contains("unsafe call foreign"));
+    assert!(!specialized.contains("function tick"));
+
+    let sealed = monomorphize_lir(&lowered)
+        .expect("the bodyless foreign call should cross monomorphic publication");
+    let [sealed_foreign] = sealed.foreign_functions() else {
+        panic!("the sealed program should publish exactly one foreign function")
+    };
+    assert_eq!(sealed_foreign.display_name(), "tick");
+    let sealed_main = monomorphic_function_named(&sealed, "main");
+    let [_unit, call, _zero] = only_monomorphic_block(sealed_main).instructions() else {
+        panic!("sealed main should retain the Unit operand, call, and return literal")
+    };
+    let MonomorphicLIRInstructionKind::Call {
+        callable: MonomorphicLIRCallable::ForeignFunction(target),
+        arguments,
+        authorization,
+    } = call.kind()
+    else {
+        panic!("the sealed call should name a program-owned foreign identity")
+    };
+    assert_eq!(*target, sealed_foreign.id());
+    assert_eq!(arguments.len(), 1, "logical Unit remains an SSA operand");
+    assert_eq!(call.result_type(), MonomorphicLIRType::Unit);
+    let LIRCallAuthorization::ExplicitUnsafe { marker_span } = authorization else {
+        panic!("the sealed call should retain its own checked unsafe marker")
+    };
+    assert_eq!(
+        marker_span.start().offset(),
+        source
+            .find("unsafe tick(())")
+            .expect("the fixture contains its unsafe call"),
+    );
 }
 
 #[test]
-fn foreign_call_diagnostics_escape_symbol_controls_without_losing_unicode() {
+fn sealed_foreign_metadata_escapes_symbol_controls_without_losing_unicode() {
     if !host_supports_c_foreign_calls() {
         return;
     }
@@ -167,24 +223,28 @@ func main() -> Int32 {
         false,
     ))
     .expect("generic LIR should preserve calls whose external symbols need escaping");
-    let error = plan_monomorphic_specializations(&lowered)
-        .expect_err("native specialization should diagnose the escaped external identity");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("one foreign call should produce one reader-safe diagnostic");
+    let sealed = monomorphize_lir(&lowered)
+        .expect("reader-sensitive symbol bytes should not block monomorphic publication");
+    let [foreign] = sealed.foreign_functions() else {
+        panic!("invoke should publish one sealed foreign declaration")
     };
-
-    assert!(diagnostic
-        .primary()
-        .message()
-        .contains(
-            r#"foreign function `invoke` (symbol `line\nquote\"backtick\u{60}separator\u{2028}paragraph\u{2029}slash\\é`)"#,
-        ));
-    assert!(
-        !diagnostic.primary().message().contains("line\nquote"),
-        "the decoded line feed must not split the diagnostic label"
+    let symbol = sealed
+        .foreign_symbol_contract(foreign.linkage().symbol_contract())
+        .expect("the foreign linkage should resolve its canonical symbol contract");
+    assert_eq!(
+        symbol.symbol().as_bytes(),
+        "line\nquote\"backtick`separator\u{2028}paragraph\u{2029}slash\\é".as_bytes(),
     );
-    assert!(!diagnostic.primary().message().contains('\u{2028}'));
-    assert!(!diagnostic.primary().message().contains('\u{2029}'));
+    let dump = dump_monomorphic_lir(&sealed);
+    assert!(
+        dump.contains(r#"line\nquote\"backtick\u{60}separator\u{2028}paragraph\u{2029}slash\\é"#,)
+    );
+    assert!(
+        !dump.contains("line\nquote"),
+        "the decoded line feed must not split the inventory record"
+    );
+    assert!(!dump.contains('\u{2028}'));
+    assert!(!dump.contains('\u{2029}'));
 }
 
 #[test]
@@ -193,16 +253,16 @@ fn foreign_argument_calls_preserve_source_evaluation_order_and_logical_unit_valu
         return;
     }
     let source =
-        "foreign(\"C\", symbol: \"first_symbol\") unsafe func first();\n\
+        "foreign(\"C\", symbol: \"outer_symbol\") unsafe func outer(first lhs: Unit, second rhs: Unit);\n\
          foreign(\"C\", symbol: \"second_symbol\") unsafe func second();\n\
-         foreign(\"C\", symbol: \"outer_symbol\") unsafe func outer(first lhs: Unit, second rhs: Unit);\n\
+         foreign(\"C\", symbol: \"first_symbol\") unsafe func first();\n\
          func main() -> Int32 {\n\
              unsafe outer(first: unsafe first(), second: unsafe second())\n\
              return 0\n\
          }\n";
     let lowered = lower_checked_program(&check(source, false))
         .expect("nested foreign calls should lower into executable generic LIR");
-    let [first, second, outer] = lowered.foreign_function_declarations() else {
+    let [outer, second, first] = lowered.foreign_function_declarations() else {
         panic!("the foreign inventory should retain declaration order");
     };
     let main = function_named(&lowered, "main");
@@ -240,20 +300,52 @@ fn foreign_argument_calls_preserve_source_evaluation_order_and_logical_unit_valu
         "sibling arguments should retain their written left-to-right order",
     );
 
-    let error = plan_monomorphic_specializations(&lowered)
-        .expect_err("every reachable foreign call should stop at the later implementation boundary");
-    assert_eq!(error.diagnostics().len(), 3);
-    for (diagnostic, (call_source, name, symbol)) in error.diagnostics().iter().zip([
-        ("unsafe first()", "first", "first_symbol"),
-        ("unsafe second()", "second", "second_symbol"),
-        (
-            "unsafe outer(first: unsafe first(), second: unsafe second())",
-            "outer",
-            "outer_symbol",
-        ),
-    ]) {
-        assert_foreign_planning_diagnostic(source, diagnostic, call_source, name, symbol);
-    }
+    let plan = plan_monomorphic_specializations(&lowered)
+        .expect("all three bodyless calls should form a complete plan");
+    assert_eq!(
+        plan.foreign_functions()
+            .iter()
+            .map(|foreign| foreign.display_name())
+            .collect::<Vec<_>>(),
+        ["first", "second", "outer"],
+        "external inventory follows first reachability, not declaration order",
+    );
+    assert_eq!(plan.instances().len(), 1);
+
+    let first_dump = dump_type_specialized_lir(&lowered, &plan);
+    let independently_lowered =
+        lower_checked_program(&check(source, false)).expect("the independent fixture should lower");
+    let independent_plan = plan_monomorphic_specializations(&independently_lowered)
+        .expect("the independent fixture should plan");
+    assert_eq!(
+        first_dump,
+        dump_type_specialized_lir(&independently_lowered, &independent_plan),
+    );
+
+    let sealed = monomorphize_lir(&lowered).expect("all nested foreign calls should seal");
+    assert_eq!(
+        sealed
+            .foreign_functions()
+            .iter()
+            .map(|foreign| foreign.display_name())
+            .collect::<Vec<_>>(),
+        ["first", "second", "outer"],
+    );
+    let sealed_main = monomorphic_function_named(&sealed, "main");
+    let [first_call, second_call, outer_call, _zero] =
+        only_monomorphic_block(sealed_main).instructions()
+    else {
+        panic!("sealed main should preserve all nested calls in evaluation order")
+    };
+    let sealed_targets = [first_call, second_call, outer_call].map(monomorphic_foreign_call_target);
+    assert_eq!(
+        sealed_targets,
+        [
+            sealed.foreign_functions()[0].id(),
+            sealed.foreign_functions()[1].id(),
+            sealed.foreign_functions()[2].id(),
+        ],
+    );
 }
 
 fn foreign_call(
@@ -274,32 +366,55 @@ fn foreign_call(
     (*callable, arguments, *authorization)
 }
 
-fn assert_foreign_planning_diagnostic(
-    source: &str,
-    diagnostic: &lace_diagnostics::Diagnostic,
-    call_source: &str,
-    name: &str,
-    symbol: &str,
-) {
-    assert_eq!(
-        diagnostic.message(),
-        "native specialization cannot seal foreign function calls yet",
-    );
-    assert_eq!(
-        diagnostic.primary().message(),
-        format!(
-            "this reachable call to foreign function `{name}` (symbol `{symbol}`) requires monomorphic external-call lowering"
-        ),
-    );
-    let expected_start = source
-        .find(call_source)
-        .unwrap_or_else(|| panic!("fixture should contain `{call_source}`"));
-    assert_eq!(diagnostic.primary().span().start().offset(), expected_start);
-    assert_eq!(diagnostic.primary().span().len(), call_source.len());
-    assert!(diagnostic
-        .notes()
+fn planned_function_named<'plan>(
+    program: &GenericLIRProgram,
+    plan: &'plan MonomorphizationPlan,
+    expected_name: &str,
+) -> &'plan PlannedFunctionInstance {
+    plan.instances()
         .iter()
-        .any(|note| note.message().contains("later implementation")));
+        .find(|instance| {
+            let function = program
+                .function(instance.key().template())
+                .expect("a planned template belongs to generic LIR");
+            program
+                .declaration(function.declaration())
+                .and_then(|declaration| program.binding(declaration.binding()))
+                .and_then(|binding| binding.name().text())
+                == Some(expected_name)
+        })
+        .unwrap_or_else(|| panic!("expected planned function `{expected_name}`"))
+}
+
+fn monomorphic_function_named<'program>(
+    program: &'program MonomorphicLIRProgram,
+    expected_name: &str,
+) -> &'program MonomorphicLIRFunction {
+    program
+        .functions()
+        .iter()
+        .find(|function| function.display_name() == expected_name)
+        .unwrap_or_else(|| panic!("expected monomorphic function `{expected_name}`"))
+}
+
+fn only_monomorphic_block(function: &MonomorphicLIRFunction) -> &lace_ir::MonomorphicLIRBlock {
+    let [block] = function.blocks() else {
+        panic!("the fixture function should seal with one block")
+    };
+    block
+}
+
+fn monomorphic_foreign_call_target(
+    instruction: &MonomorphicLIRInstruction,
+) -> lace_ir::MonomorphicLIRForeignFunctionID {
+    let MonomorphicLIRInstructionKind::Call {
+        callable: MonomorphicLIRCallable::ForeignFunction(target),
+        ..
+    } = instruction.kind()
+    else {
+        panic!("expected a monomorphic foreign call")
+    };
+    *target
 }
 
 fn function_named<'program>(

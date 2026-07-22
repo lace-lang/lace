@@ -40,6 +40,9 @@
 //!
 
 mod cfg_validation;
+#[cfg(test)]
+mod external_callable_test_support;
+mod foreign_abi;
 mod generic;
 mod generic_cfg_builder;
 #[cfg(any(test, feature = "cfg-test-support"))]
@@ -62,6 +65,7 @@ mod specialization_plan_dump;
 mod type_specialization;
 mod type_specialization_dump;
 
+pub use foreign_abi::*;
 pub use generic::*;
 pub use generic_dump::dump_lir_program;
 pub use generic_lowering::lower_checked_program;

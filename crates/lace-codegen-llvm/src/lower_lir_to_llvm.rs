@@ -568,6 +568,10 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 MonomorphicLIRCallable::Function(target) => {
                     self.lower_function_call(instruction, *target, arguments, values_by_id)
                 }
+                MonomorphicLIRCallable::ForeignFunction(_)
+                | MonomorphicLIRCallable::TargetOperation(_) => unreachable!(
+                    "LLVM readiness rejects external callables before private lowering"
+                ),
                 MonomorphicLIRCallable::KernelIntrinsic(intrinsic) => self.lower_kernel_call(
                     instruction,
                     llvm_function,

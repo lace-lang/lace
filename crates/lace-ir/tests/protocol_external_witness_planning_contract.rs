@@ -4,19 +4,26 @@
 //! the resulting witness graph. The specialization planner must therefore find
 //! an external callable by following only reachable evidence, including a
 //! generic call nested inside an ordinary selected requirement implementation.
-//! Until later implementation gives those callables a monomorphic representation, each
-//! reachable mapping stops at one source-anchored capability diagnostic.
-//! Merely declaring the same conformance must not make native planning fail.
+//! External providers have no Lace body, but they are nevertheless exact
+//! callable targets in the specialization graph. Planning must publish each
+//! reachable provider once, type specialization must retain it in evidence,
+//! and the monomorphic seal must replace the source identity with a fresh
+//! program-owned identity. Evidence and a direct call to the same provider
+//! share that identity, with evidence-first traversal defining its origin.
+//! Merely declaring the same conformance remains inert: only reachable
+//! evidence publishes an external callable.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
 
 use kernel_environment::parse_standard_kernel;
-use lace_diagnostics::Diagnostic;
 use lace_frontend_test_support::parse_plain_module;
 use lace_ir::{
-    lower_checked_program, plan_monomorphic_specializations, GenericLIRProgram,
-    MonomorphizationPlan,
+    dump_monomorphic_lir, dump_type_specialized_lir, lower_checked_program, monomorphize_lir,
+    plan_monomorphic_specializations, GenericLIRProgram, MonomorphicLIRCallable,
+    MonomorphicLIRExternalCallable, MonomorphicLIRFunction, MonomorphicLIRInstructionKind,
+    MonomorphicLIRProgram, MonomorphizationPlan, PlannedCallable, PlannedExternalCallable,
+    PlannedExternalCallableOrigin,
 };
 use lace_sema::{
     check_semantic_program, EnvironmentModuleRole, EnvironmentModuleSyntaxInput, KernelSyntaxInput,
@@ -33,39 +40,144 @@ const C_TARGET_SOURCE: &str = "target(c_int) type Int;\n\
                                target(c_equal) func equal(left lhs: Int, right rhs: Int) -> Bool;\n";
 
 #[test]
-fn a_reachable_foreign_requirement_mapping_reports_the_concrete_generic_call() {
+fn a_reachable_foreign_requirement_mapping_seals_as_evidence_without_a_body() {
     if !host_supports_c_foreign_calls() {
         return;
     }
-    const CALL: &str = "retain(0)";
     let primary = "foreign(\"C\", symbol: \"release_symbol\") unsafe func release();\n\
                    interface Releasable { unsafe func release() -> Unit }\n\
                    implement Releasable for Int32 {}\n\
                    func retain<T: Releasable>(value: T) -> T { return value }\n\
                    func main() -> Int32 { return retain(0) }\n";
-    let (program, primary_source) = lower("", primary);
-    let error = plan_monomorphic_specializations(&program)
-        .expect_err("a reachable foreign witness needs later implementation monomorphic lowering");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("one reachable foreign witness should produce one focused diagnostic")
-    };
+    let (program, _) = lower("", primary);
+    let plan = plan_monomorphic_specializations(&program)
+        .expect("reachable foreign evidence should form a complete specialization plan");
 
-    assert_external_witness_diagnostic(
-        diagnostic,
-        primary,
-        primary_source,
-        CALL,
-        "native specialization cannot seal a foreign-function protocol requirement implementation",
-        "this call makes conformance evidence selecting foreign function `release` (symbol `release_symbol`) reachable",
+    assert_eq!(plan.foreign_functions().len(), 1);
+    assert!(plan.target_operations().is_empty());
+    assert_external_evidence_target(&program, &plan, "retain", ExternalKind::ForeignFunction);
+    assert_eq!(
+        plan.instances().len(),
+        2,
+        "the bodyless release provider must not reserve a function instance",
     );
+
+    let specialized = dump_type_specialized_lir(&program, &plan);
+    assert!(specialized.contains("foreign release"));
+    assert!(specialized.contains("evidence "));
+    assert!(!specialized.contains("function release"));
+
+    let sealed = monomorphize_lir(&program)
+        .expect("foreign evidence should cross the monomorphic publication seal");
+    assert_eq!(sealed.foreign_functions().len(), 1);
+    assert!(sealed.target_operations().is_empty());
+    assert_monomorphic_external_evidence_target(&sealed, "retain", ExternalKind::ForeignFunction);
+    assert_eq!(sealed.functions().len(), 2);
+    assert!(!dump_monomorphic_lir(&sealed).contains("function release"));
 }
 
+// Evidence is planned before body calls for one function instance. Selecting
+// the same declaration through both paths must reuse the first evidence-owned
+// identity rather than reserving a second foreign callable or ledger entry.
 #[test]
-fn a_reachable_target_operation_mapping_reports_the_concrete_generic_call() {
+fn evidence_and_direct_call_share_one_evidence_first_foreign_identity() {
     if !host_supports_c_foreign_calls() {
         return;
     }
-    const CALL: &str = "C.retain(make_unit())";
+    let primary = "foreign(\"C\", symbol: \"release_symbol\") unsafe func release();\n\
+                   interface Releasable { unsafe func release() -> Unit }\n\
+                   implement Releasable for Int32 {}\n\
+                   func retain<T: Releasable>(value: T) -> T {\n\
+                       let _ = unsafe release()\n\
+                       return value\n\
+                   }\n\
+                   func main() -> Int32 { return retain(0) }\n";
+    let (program, _) = lower("", primary);
+    let plan = plan_monomorphic_specializations(&program)
+        .expect("the evidence and direct call should share one planned provider");
+    let retain = plan
+        .instances()
+        .iter()
+        .find(|instance| {
+            function_name_for_template(&program, instance.key().template()) == "retain"
+        })
+        .expect("the generic call should make retain reachable");
+    let [evidence] = retain.evidence() else {
+        panic!("retain should retain its Releasable conformance evidence")
+    };
+    let [PlannedCallable::ForeignFunction(evidence_target)] = evidence.requirement_targets() else {
+        panic!("the evidence should select the foreign release declaration")
+    };
+    let [direct_call] = retain.calls() else {
+        panic!("retain should retain its direct release call")
+    };
+    let PlannedCallable::ForeignFunction(call_target) = direct_call.target() else {
+        panic!("the body call should select the foreign release declaration")
+    };
+    let [PlannedExternalCallable::ForeignFunction(ledger_target)] = plan.external_callables()
+    else {
+        panic!("one declaration reached twice should occupy one external ledger entry")
+    };
+    assert_eq!(*evidence_target, call_target);
+    assert_eq!(*evidence_target, *ledger_target);
+    let [foreign] = plan.foreign_functions() else {
+        panic!("one declaration reached twice should occupy one typed inventory entry")
+    };
+    assert_eq!(foreign.id(), *evidence_target);
+    assert!(matches!(
+        foreign.origin(),
+        PlannedExternalCallableOrigin::Evidence {
+            consumer,
+            witness,
+            ..
+        } if consumer == retain.id() && witness == evidence.witness()
+    ));
+
+    let specialized = dump_type_specialized_lir(&program, &plan);
+    assert!(specialized.contains("external_order [foreign release@foreign<0>]"));
+    assert!(specialized.contains("[targets: foreign release@foreign<0>]"));
+    assert!(specialized.contains("call foreign release@foreign<0>"));
+
+    let sealed = monomorphize_lir(&program)
+        .expect("the shared evidence/direct identity should seal without a body");
+    let retain = monomorphic_function_named(&sealed, "retain");
+    let [evidence] = retain.evidence() else {
+        panic!("sealed retain should retain its conformance evidence")
+    };
+    let [MonomorphicLIRCallable::ForeignFunction(evidence_target)] = evidence.requirement_targets()
+    else {
+        panic!("sealed evidence should select the foreign release declaration")
+    };
+    let call_target = retain
+        .blocks()
+        .iter()
+        .flat_map(|block| block.instructions())
+        .find_map(|instruction| match instruction.kind() {
+            MonomorphicLIRInstructionKind::Call {
+                callable: MonomorphicLIRCallable::ForeignFunction(target),
+                ..
+            } => Some(*target),
+            _ => None,
+        })
+        .expect("sealed retain should retain its direct foreign call");
+    let [MonomorphicLIRExternalCallable::ForeignFunction(ledger_target)] =
+        sealed.reachable_external_callables()
+    else {
+        panic!("the sealed ledger should contain the shared foreign identity once")
+    };
+    assert_eq!(*evidence_target, call_target);
+    assert_eq!(*evidence_target, *ledger_target);
+    let [foreign] = sealed.foreign_functions() else {
+        panic!("the sealed typed inventory should contain one foreign declaration")
+    };
+    assert_eq!(foreign.id(), *evidence_target);
+}
+
+#[test]
+fn a_reachable_target_operation_mapping_seals_as_evidence_without_a_body() {
+    if !host_supports_c_foreign_calls() {
+        return;
+    }
     let c = "interface TargetEquality {\n\
                  func equal(left lhs: Int, right rhs: Int) -> Bool\n\
              }\n\
@@ -77,29 +189,38 @@ fn a_reachable_target_operation_mapping_reports_the_concrete_generic_call() {
                        let _ = C.retain(make_unit())\n\
                        return 0\n\
                    }\n";
-    let (program, primary_source) = lower(c, primary);
-    let error = plan_monomorphic_specializations(&program)
-        .expect_err("a reachable target-operation witness needs later implementation monomorphic lowering");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("one reachable target-operation witness should produce one focused diagnostic")
-    };
+    let (program, _) = lower(c, primary);
+    let plan = plan_monomorphic_specializations(&program)
+        .expect("reachable target-operation evidence should form a complete plan");
 
-    assert_external_witness_diagnostic(
-        diagnostic,
-        primary,
-        primary_source,
-        CALL,
-        "native specialization cannot seal a target-operation protocol requirement implementation",
-        "this call makes conformance evidence selecting target operation `C.equal` reachable",
+    assert!(plan.foreign_functions().is_empty());
+    assert_eq!(plan.target_operations().len(), 1);
+    assert_external_evidence_target(&program, &plan, "retain", ExternalKind::TargetOperation);
+    assert_eq!(
+        plan.instances().len(),
+        3,
+        "C.equal has no body and must not reserve a function instance",
     );
+
+    let specialized = dump_type_specialized_lir(&program, &plan);
+    assert!(specialized.contains("target C.equal"));
+    assert!(specialized.contains("evidence "));
+    assert!(!specialized.contains("function equal"));
+
+    let sealed = monomorphize_lir(&program)
+        .expect("target-operation evidence should cross monomorphic publication");
+    assert!(sealed.foreign_functions().is_empty());
+    assert_eq!(sealed.target_operations().len(), 1);
+    assert_monomorphic_external_evidence_target(&sealed, "retain", ExternalKind::TargetOperation);
+    assert_eq!(sealed.functions().len(), 3);
+    assert!(!dump_monomorphic_lir(&sealed).contains("function equal"));
 }
 
 #[test]
-fn nested_foreign_evidence_hidden_by_an_ordinary_witness_target_is_still_reachable() {
+fn nested_foreign_evidence_hidden_by_an_ordinary_witness_target_seals_once() {
     if !host_supports_c_foreign_calls() {
         return;
     }
-    const CALL: &str = "inner(value)";
     let primary = "foreign(\"C\", symbol: \"release_symbol\") unsafe func release();\n\
                    interface Releasable { unsafe func release() -> Unit }\n\
                    implement<T: Type> Releasable for T {}\n\
@@ -110,29 +231,35 @@ fn nested_foreign_evidence_hidden_by_an_ordinary_witness_target_is_still_reachab
                    func inner<T: Releasable>(value: T) -> T { return value }\n\
                    func retain<T: Wrapped>(value: T) -> T { return value }\n\
                    func main() -> Int32 { return retain(0) }\n";
-    let (program, primary_source) = lower("", primary);
-    let error = plan_monomorphic_specializations(&program)
-        .expect_err("closing Wrapped<Int32> must inspect its nested Releasable evidence");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("the nested external witness should produce one focused diagnostic")
-    };
+    let (program, _) = lower("", primary);
+    let plan = plan_monomorphic_specializations(&program)
+        .expect("closing Wrapped<Int32> should follow and seal nested Releasable evidence");
+    assert_eq!(plan.foreign_functions().len(), 1);
+    assert_external_evidence_target(&program, &plan, "inner", ExternalKind::ForeignFunction);
+    assert_eq!(
+        planned_function_names(&program, &plan),
+        ["inner", "main", "retain", "wrap"],
+        "the foreign provider contributes no body or function instance",
+    );
 
-    assert_external_witness_diagnostic(
-        diagnostic,
-        primary,
-        primary_source,
-        CALL,
-        "native specialization cannot seal a foreign-function protocol requirement implementation",
-        "this call makes conformance evidence selecting foreign function `release` (symbol `release_symbol`) reachable",
+    let specialized = dump_type_specialized_lir(&program, &plan);
+    assert!(specialized.contains("foreign release"));
+    assert!(!specialized.contains("function release"));
+    let sealed = monomorphize_lir(&program)
+        .expect("nested foreign evidence should seal without inventing a body");
+    assert_eq!(sealed.foreign_functions().len(), 1);
+    assert_monomorphic_external_evidence_target(&sealed, "inner", ExternalKind::ForeignFunction);
+    assert_eq!(
+        monomorphic_function_names(&sealed),
+        ["inner", "main", "retain", "wrap"],
     );
 }
 
 #[test]
-fn nested_target_operation_evidence_hidden_by_an_ordinary_witness_target_is_still_reachable() {
+fn nested_target_operation_evidence_hidden_by_an_ordinary_witness_target_seals_once() {
     if !host_supports_c_foreign_calls() {
         return;
     }
-    const CALL: &str = "C.inner(value)";
     let c = "interface TargetEquality {\n\
                  func equal(left lhs: Int, right rhs: Int) -> Bool\n\
              }\n\
@@ -149,20 +276,27 @@ fn nested_target_operation_evidence_hidden_by_an_ordinary_witness_target_is_stil
                        let _ = retain(make_unit())\n\
                        return 0\n\
                    }\n";
-    let (program, primary_source) = lower(c, primary);
-    let error = plan_monomorphic_specializations(&program)
-        .expect_err("closing the inner generic call must inspect its target-operation evidence");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("the nested target-operation witness should produce one focused diagnostic")
-    };
+    let (program, _) = lower(c, primary);
+    let plan = plan_monomorphic_specializations(&program)
+        .expect("closing the inner generic call should seal target-operation evidence");
+    assert_eq!(plan.target_operations().len(), 1);
+    assert_external_evidence_target(&program, &plan, "inner", ExternalKind::TargetOperation);
+    assert_eq!(
+        planned_function_names(&program, &plan),
+        ["inner", "main", "make_unit", "retain", "wrap"],
+        "the target operation contributes no Lace body",
+    );
 
-    assert_external_witness_diagnostic(
-        diagnostic,
-        primary,
-        primary_source,
-        CALL,
-        "native specialization cannot seal a target-operation protocol requirement implementation",
-        "this call makes conformance evidence selecting target operation `C.equal` reachable",
+    let specialized = dump_type_specialized_lir(&program, &plan);
+    assert!(specialized.contains("target C.equal"));
+    assert!(!specialized.contains("function equal"));
+    let sealed = monomorphize_lir(&program)
+        .expect("nested target-operation evidence should cross publication");
+    assert_eq!(sealed.target_operations().len(), 1);
+    assert_monomorphic_external_evidence_target(&sealed, "inner", ExternalKind::TargetOperation);
+    assert_eq!(
+        monomorphic_function_names(&sealed),
+        ["inner", "main", "make_unit", "retain", "wrap"],
     );
 }
 
@@ -180,32 +314,125 @@ fn a_dormant_foreign_requirement_mapping_does_not_enter_native_reachability() {
         .expect("an unselected external witness mapping is not native reachability");
 
     assert_eq!(program.foreign_function_declarations().len(), 1);
+    assert!(plan.foreign_functions().is_empty());
+    assert!(plan.target_operations().is_empty());
     assert_eq!(plan.instances().len(), 1);
     assert_eq!(function_name(&program, &plan), "main");
+
+    let sealed = monomorphize_lir(&program)
+        .expect("dormant external evidence needs no monomorphic declaration");
+    assert!(sealed.foreign_functions().is_empty());
+    assert!(sealed.target_operations().is_empty());
 }
 
-fn assert_external_witness_diagnostic(
-    diagnostic: &Diagnostic,
-    primary: &str,
-    primary_source: SourceID,
-    call: &str,
-    expected_message: &str,
-    expected_label: &str,
+#[derive(Clone, Copy)]
+enum ExternalKind {
+    ForeignFunction,
+    TargetOperation,
+}
+
+/// Proves that evidence points at an inventory identity, not at an invented
+/// body-bearing instance. The typed resolver check also catches an ID copied
+/// from generic LIR instead of one freshly owned by the plan.
+fn assert_external_evidence_target(
+    program: &GenericLIRProgram,
+    plan: &MonomorphizationPlan,
+    consumer_name: &str,
+    expected: ExternalKind,
 ) {
-    assert_eq!(diagnostic.message(), expected_message);
-    assert_eq!(diagnostic.primary().message(), expected_label);
-    assert_eq!(diagnostic.primary().span().source_id(), primary_source);
-    assert_eq!(
-        diagnostic.primary().span().start().offset(),
-        primary
-            .find(call)
-            .unwrap_or_else(|| panic!("the fixture should contain `{call}`")),
-    );
-    assert_eq!(diagnostic.primary().span().len(), call.len());
-    assert!(diagnostic
-        .notes()
+    let consumer = plan
+        .instances()
         .iter()
-        .any(|note| note.message().contains("later implementation")));
+        .find(|instance| {
+            function_name_for_template(program, instance.key().template()) == consumer_name
+        })
+        .unwrap_or_else(|| panic!("expected planned consumer `{consumer_name}`"));
+    let [evidence] = consumer.evidence() else {
+        panic!("`{consumer_name}` should retain exactly one conformance table")
+    };
+    let [target] = evidence.requirement_targets() else {
+        panic!("the conformance should retain exactly one requirement target")
+    };
+    match (expected, target) {
+        (ExternalKind::ForeignFunction, PlannedCallable::ForeignFunction(id)) => {
+            assert!(plan.foreign_function(*id).is_some());
+        }
+        (ExternalKind::TargetOperation, PlannedCallable::TargetOperation(id)) => {
+            assert!(plan.target_operation(*id).is_some());
+        }
+        _ => panic!("the evidence selected the wrong callable provider: {target:?}"),
+    }
+}
+
+fn assert_monomorphic_external_evidence_target(
+    program: &MonomorphicLIRProgram,
+    consumer_name: &str,
+    expected: ExternalKind,
+) {
+    let consumer = monomorphic_function_named(program, consumer_name);
+    let [evidence] = consumer.evidence() else {
+        panic!("`{consumer_name}` should retain exactly one sealed conformance table")
+    };
+    let [target] = evidence.requirement_targets() else {
+        panic!("the sealed conformance should retain exactly one requirement target")
+    };
+    match (expected, target) {
+        (ExternalKind::ForeignFunction, MonomorphicLIRCallable::ForeignFunction(id)) => {
+            assert!(program.foreign_function(*id).is_some());
+        }
+        (ExternalKind::TargetOperation, MonomorphicLIRCallable::TargetOperation(id)) => {
+            assert!(program.target_operation(*id).is_some());
+        }
+        _ => panic!("the sealed evidence selected the wrong provider: {target:?}"),
+    }
+}
+
+fn planned_function_names<'program>(
+    program: &'program GenericLIRProgram,
+    plan: &MonomorphizationPlan,
+) -> Vec<&'program str> {
+    let mut names = plan
+        .instances()
+        .iter()
+        .map(|instance| function_name_for_template(program, instance.key().template()))
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    names
+}
+
+fn monomorphic_function_names(program: &MonomorphicLIRProgram) -> Vec<&str> {
+    let mut names = program
+        .functions()
+        .iter()
+        .map(MonomorphicLIRFunction::display_name)
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    names
+}
+
+fn monomorphic_function_named<'program>(
+    program: &'program MonomorphicLIRProgram,
+    expected_name: &str,
+) -> &'program MonomorphicLIRFunction {
+    program
+        .functions()
+        .iter()
+        .find(|function| function.display_name() == expected_name)
+        .unwrap_or_else(|| panic!("expected monomorphic function `{expected_name}`"))
+}
+
+fn function_name_for_template(
+    program: &GenericLIRProgram,
+    template: lace_ir::GenericLIRFunctionID,
+) -> &str {
+    let function = program
+        .function(template)
+        .expect("a planned instance names a source function template");
+    program
+        .declaration(function.declaration())
+        .and_then(|declaration| program.binding(declaration.binding()))
+        .and_then(|binding| binding.name().text())
+        .expect("the fixture functions have written names")
 }
 
 fn function_name<'program>(

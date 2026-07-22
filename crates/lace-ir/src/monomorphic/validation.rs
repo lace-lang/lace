@@ -19,15 +19,51 @@ use crate::cfg_validation::Dominance;
 
 use super::{
     MonomorphicLIRBlock, MonomorphicLIRBlockID, MonomorphicLIRBranchDestination,
-    MonomorphicLIRCallable, MonomorphicLIRFunction, MonomorphicLIRFunctionID,
+    MonomorphicLIRCallable, MonomorphicLIRExternalCallable, MonomorphicLIRForeignFunctionID,
+    MonomorphicLIRForeignSymbolContractID, MonomorphicLIRFunction, MonomorphicLIRFunctionID,
     MonomorphicLIRInstruction, MonomorphicLIRInstructionKind, MonomorphicLIRProgram,
-    MonomorphicLIRStructID, MonomorphicLIRTerminatorKind, MonomorphicLIRType,
-    MonomorphicLIRValueID,
+    MonomorphicLIRStructID, MonomorphicLIRTargetIntegerType, MonomorphicLIRTargetOperationKind,
+    MonomorphicLIRTerminatorKind, MonomorphicLIRType, MonomorphicLIRValueID,
 };
+use crate::{LIRForeignABIResult, LIRForeignABIValueType};
+
+/// Common logical-type view used to validate both bodyless callable kinds.
+trait ExternalParameter {
+    fn type_(&self) -> MonomorphicLIRType;
+}
+
+impl ExternalParameter for super::MonomorphicLIRForeignFunctionSignatureParameter {
+    fn type_(&self) -> MonomorphicLIRType {
+        self.type_
+    }
+}
+
+impl ExternalParameter for super::MonomorphicLIRTargetOperationParameter {
+    fn type_(&self) -> MonomorphicLIRType {
+        self.type_
+    }
+}
+
+/// The logical signature shared by both monomorphic bodyless callable kinds.
+struct ExternalCallSignature<'a, P> {
+    parameters: &'a [P],
+    effects: crate::LIRCallableEffects,
+    result_type: MonomorphicLIRType,
+}
+
+/// The typed use supplied by one monomorphic external-call instruction.
+struct ExternalCallSite<'a> {
+    arguments: &'a [MonomorphicLIRValueID],
+    authorization: crate::LIRCallAuthorization,
+    result_type: MonomorphicLIRType,
+    use_location: ValueUseLocation,
+}
 
 impl MonomorphicLIRProgram {
     /// Proves every invariant promised to native backend clients.
     pub(super) fn assert_structural_invariants(&self) {
+        self.assert_external_callable_invariants();
+
         // The complete nominal arena must be authoritative before a field or
         // function type resolves through it. Validation therefore inventories
         // definitions by their program-owned positions first, then checks the
@@ -92,6 +128,189 @@ impl MonomorphicLIRProgram {
         for root in &self.roots {
             self.function(*root)
                 .expect("a monomorphic root belongs to its sealed program");
+        }
+    }
+
+    /// Proves the complete bodyless-callable publication contract.
+    ///
+    /// These records are backend authority in their own right: validation
+    /// therefore re-derives ABI normalization and authenticated target
+    /// signatures instead of trusting the private specialization draft.
+    fn assert_external_callable_invariants(&self) {
+        let mut symbol_names = HashSet::new();
+        for (index, contract) in self.foreign_symbol_contracts.iter().enumerate() {
+            assert_eq!(
+                contract.id,
+                MonomorphicLIRForeignSymbolContractID::new(self.id, index),
+                "a reachable foreign symbol contract occupies its program-owned arena position"
+            );
+            assert_eq!(
+                contract.target_description, self.target_description,
+                "a reachable foreign symbol contract retains the sealed program target"
+            );
+            assert!(
+                symbol_names.insert(contract.symbol.as_bytes()),
+                "reachable foreign symbol contracts have unique exact byte names"
+            );
+        }
+
+        let mut referenced_symbols = HashSet::new();
+        for (index, foreign) in self.foreign_functions.iter().enumerate() {
+            assert_eq!(
+                foreign.id,
+                MonomorphicLIRForeignFunctionID::new(self.id, index),
+                "a sealed foreign function occupies its program-owned arena position"
+            );
+            assert!(
+                !foreign.display_name.is_empty(),
+                "a sealed foreign function has nonempty diagnostic spelling"
+            );
+            let contract = self
+                .foreign_symbol_contract(foreign.linkage.symbol_contract)
+                .expect(
+                    "a foreign linkage names a canonical symbol contract in its sealed program",
+                );
+            referenced_symbols.insert(contract.id);
+            assert_eq!(
+                foreign.parameters.len(),
+                foreign.signature.parameters.len(),
+                "foreign source metadata and its logical signature have equal arity"
+            );
+            for (ordinal, (parameter, signature)) in foreign
+                .parameters
+                .iter()
+                .zip(&foreign.signature.parameters)
+                .enumerate()
+            {
+                assert_eq!(parameter.logical_ordinal, ordinal);
+                assert_eq!(parameter.external_label, signature.external_label);
+                assert_eq!(parameter.type_, signature.type_);
+                self.assert_type_belongs(parameter.type_);
+            }
+            self.assert_type_belongs(foreign.signature.result_type);
+            self.assert_foreign_abi_lowering(foreign);
+            assert_eq!(
+                foreign
+                    .abi_lowering_signature
+                    .parameters()
+                    .iter()
+                    .map(|slot| slot.abi_type())
+                    .collect::<Vec<_>>(),
+                contract.compatibility_signature.parameter_types(),
+                "a canonical symbol compatibility view erases only logical ordinals"
+            );
+            assert_eq!(
+                foreign.abi_lowering_signature.result(),
+                contract.compatibility_signature.result(),
+                "a canonical symbol contract retains the declaration's ABI result"
+            );
+        }
+        assert_eq!(
+            referenced_symbols.len(),
+            self.foreign_symbol_contracts.len(),
+            "every reachable foreign symbol contract has a reachable declaration"
+        );
+
+        for (index, operation) in self.target_operations.iter().enumerate() {
+            assert_eq!(
+                operation.id,
+                super::MonomorphicLIRTargetOperationID::new(self.id, index),
+                "a sealed target operation occupies its program-owned arena position"
+            );
+            let authenticated = match operation.kind {
+                MonomorphicLIRTargetOperationKind::CEqual => {
+                    let c_int =
+                        MonomorphicLIRType::TargetInteger(MonomorphicLIRTargetIntegerType::CInt);
+                    operation.environment_module_role == lace_sema::EnvironmentModuleRole::C
+                        && operation.parameters.len() == 2
+                        && operation.parameters[0].external_label.as_deref() == Some("left")
+                        && operation.parameters[0].type_ == c_int
+                        && operation.parameters[1].external_label.as_deref() == Some("right")
+                        && operation.parameters[1].type_ == c_int
+                        && operation.effects == crate::LIRCallableEffects::SAFE
+                        && operation.result_type == MonomorphicLIRType::Bool
+                }
+            };
+            assert!(
+                authenticated,
+                "a sealed target operation retains its authenticated callable contract"
+            );
+            for parameter in &operation.parameters {
+                self.assert_type_belongs(parameter.type_);
+            }
+            self.assert_type_belongs(operation.result_type);
+        }
+
+        let mut foreign_seen = HashSet::new();
+        let mut target_seen = HashSet::new();
+        for external in &self.reachable_external_callables {
+            match external {
+                MonomorphicLIRExternalCallable::ForeignFunction(id) => {
+                    self.foreign_function(*id)
+                        .expect("reachable external order names a sealed foreign function");
+                    assert!(foreign_seen.insert(*id));
+                }
+                MonomorphicLIRExternalCallable::TargetOperation(id) => {
+                    self.target_operation(*id)
+                        .expect("reachable external order names a sealed target operation");
+                    assert!(target_seen.insert(*id));
+                }
+            }
+        }
+        assert_eq!(foreign_seen.len(), self.foreign_functions.len());
+        assert_eq!(target_seen.len(), self.target_operations.len());
+        assert_eq!(
+            self.reachable_external_callables.len(),
+            self.foreign_functions.len() + self.target_operations.len(),
+            "reachable external order contains every bodyless callable exactly once"
+        );
+    }
+
+    fn assert_foreign_abi_lowering(&self, foreign: &super::MonomorphicLIRForeignFunction) {
+        let expected_parameters = foreign
+            .signature
+            .parameters
+            .iter()
+            .enumerate()
+            .filter_map(|(ordinal, parameter)| {
+                self.foreign_abi_value_type(parameter.type_)
+                    .map(|abi_type| (ordinal, abi_type))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            foreign.abi_lowering_signature.parameters().len(),
+            expected_parameters.len()
+        );
+        for (slot, (ordinal, abi_type)) in foreign
+            .abi_lowering_signature
+            .parameters()
+            .iter()
+            .zip(expected_parameters)
+        {
+            assert_eq!(
+                (slot.logical_parameter_ordinal(), slot.abi_type()),
+                (ordinal, abi_type),
+                "a foreign ABI slot maps to the exact materialized logical parameter ordinal"
+            );
+        }
+        let expected_result = self
+            .foreign_abi_value_type(foreign.signature.result_type)
+            .map_or(LIRForeignABIResult::Void, LIRForeignABIResult::Direct);
+        assert_eq!(foreign.abi_lowering_signature.result(), expected_result);
+    }
+
+    fn foreign_abi_value_type(&self, type_: MonomorphicLIRType) -> Option<LIRForeignABIValueType> {
+        match type_ {
+            MonomorphicLIRType::Unit => None,
+            MonomorphicLIRType::TargetInteger(type_) => Some(LIRForeignABIValueType::Integer(
+                self.target_integer_layout(type_)
+                    .expect("a foreign target integer has selected ABI facts"),
+            )),
+            MonomorphicLIRType::Bool
+            | MonomorphicLIRType::Int32
+            | MonomorphicLIRType::Struct(_) => {
+                panic!("a sealed foreign signature contains only admitted ABI carriers and Unit")
+            }
         }
     }
 
@@ -199,10 +418,23 @@ impl<'program> FunctionValidator<'program> {
     fn validate_evidence_targets(&self) {
         for evidence in &self.function.evidence {
             for target in &evidence.requirement_targets {
-                if let MonomorphicLIRCallable::Function(target) = target {
-                    self.program
-                        .function(*target)
-                        .expect("monomorphic evidence targets its sealed program");
+                match target {
+                    MonomorphicLIRCallable::Function(target) => {
+                        self.program
+                            .function(*target)
+                            .expect("monomorphic evidence targets its sealed program");
+                    }
+                    MonomorphicLIRCallable::ForeignFunction(target) => {
+                        self.program
+                            .foreign_function(*target)
+                            .expect("monomorphic evidence targets its sealed external inventory");
+                    }
+                    MonomorphicLIRCallable::TargetOperation(target) => {
+                        self.program
+                            .target_operation(*target)
+                            .expect("monomorphic evidence targets its sealed external inventory");
+                    }
+                    MonomorphicLIRCallable::KernelIntrinsic(_) => {}
                 }
             }
         }
@@ -546,6 +778,52 @@ impl<'program> FunctionValidator<'program> {
                 );
             }
             MonomorphicLIRInstructionKind::Call {
+                callable: MonomorphicLIRCallable::ForeignFunction(target),
+                arguments,
+                authorization,
+            } => {
+                let target = self
+                    .program
+                    .foreign_function(*target)
+                    .expect("a sealed external call targets its own monomorphic program");
+                self.validate_external_call(
+                    ExternalCallSignature {
+                        parameters: &target.signature.parameters,
+                        effects: target.signature.effects,
+                        result_type: target.signature.result_type,
+                    },
+                    ExternalCallSite {
+                        arguments,
+                        authorization: *authorization,
+                        result_type: instruction.result_type,
+                        use_location,
+                    },
+                );
+            }
+            MonomorphicLIRInstructionKind::Call {
+                callable: MonomorphicLIRCallable::TargetOperation(target),
+                arguments,
+                authorization,
+            } => {
+                let target = self
+                    .program
+                    .target_operation(*target)
+                    .expect("a sealed external call targets its own monomorphic program");
+                self.validate_external_call(
+                    ExternalCallSignature {
+                        parameters: &target.parameters,
+                        effects: target.effects,
+                        result_type: target.result_type,
+                    },
+                    ExternalCallSite {
+                        arguments,
+                        authorization: *authorization,
+                        result_type: instruction.result_type,
+                        use_location,
+                    },
+                );
+            }
+            MonomorphicLIRInstructionKind::Call {
                 callable: MonomorphicLIRCallable::KernelIntrinsic(intrinsic),
                 arguments,
                 authorization,
@@ -585,6 +863,34 @@ impl<'program> FunctionValidator<'program> {
                 );
             }
         }
+    }
+
+    fn validate_external_call<P: ExternalParameter>(
+        &self,
+        signature: ExternalCallSignature<'_, P>,
+        call: ExternalCallSite<'_>,
+    ) {
+        assert_eq!(
+            call.authorization.is_explicit(),
+            signature.effects.requires_unsafe_authorization(),
+            "a sealed external-call authorization matches its callable effects"
+        );
+        assert_eq!(
+            call.arguments.len(),
+            signature.parameters.len(),
+            "a sealed external call supplies every logical parameter, including Unit"
+        );
+        for (argument, parameter) in call.arguments.iter().zip(signature.parameters) {
+            assert_eq!(
+                self.require_available_value(*argument, call.use_location),
+                parameter.type_(),
+                "a sealed external-call operand has its logical parameter type"
+            );
+        }
+        assert_eq!(
+            call.result_type, signature.result_type,
+            "a sealed external-call result has its logical result type"
+        );
     }
 
     fn validate_terminator(&self, block: &MonomorphicLIRBlock) {
@@ -755,6 +1061,8 @@ fn branch_destinations(
 
 #[cfg(test)]
 mod cfg_contract;
+#[cfg(test)]
+mod external_callable_contract;
 #[cfg(test)]
 mod struct_contract;
 #[cfg(test)]

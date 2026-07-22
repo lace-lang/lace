@@ -13,7 +13,7 @@ use crate::{
     CanonicalSpecializationTermKind, CanonicalSpecializationValue,
     CanonicalSpecializationWitnessID, GenericLIRBindingName, GenericLIRDeclarationID,
     GenericLIRFunctionID, GenericLIRGenericID, GenericLIRProgram, MonomorphizationPlan,
-    PlannedCallable,
+    PlannedCallable, PlannedExternalCallable,
 };
 
 /// Renders a stable, human-readable view of one specialization plan.
@@ -35,6 +35,14 @@ pub fn dump_monomorphization_plan(
                 instance.key().template(),
                 instance.key().environment()
             )
+        )
+        .expect("writing to a string cannot fail");
+    }
+    for callable in plan.external_callables() {
+        writeln!(
+            output,
+            "external {}",
+            format_external_callable(program, plan, *callable)
         )
         .expect("writing to a string cannot fail");
     }
@@ -78,10 +86,67 @@ pub fn dump_monomorphization_plan(
                     )
                     .expect("writing to a string cannot fail");
                 }
+                PlannedCallable::ForeignFunction(_) | PlannedCallable::TargetOperation(_) => {
+                    let external = match call.target() {
+                        PlannedCallable::ForeignFunction(id) => {
+                            PlannedExternalCallable::ForeignFunction(id)
+                        }
+                        PlannedCallable::TargetOperation(id) => {
+                            PlannedExternalCallable::TargetOperation(id)
+                        }
+                        PlannedCallable::Function(_) | PlannedCallable::KernelIntrinsic(_) => {
+                            unreachable!("this arm handles only external planned callables")
+                        }
+                    };
+                    writeln!(
+                        output,
+                        "  call %{} -> {}",
+                        call.instruction().index(),
+                        format_external_callable(program, plan, external),
+                    )
+                    .expect("writing to a string cannot fail");
+                }
             }
         }
     }
     output
+}
+
+/// Renders an external identity without leaking its plan-owner nonce.
+fn format_external_callable(
+    program: &GenericLIRProgram,
+    plan: &MonomorphizationPlan,
+    callable: PlannedExternalCallable,
+) -> String {
+    match callable {
+        PlannedExternalCallable::ForeignFunction(id) => {
+            let foreign = plan
+                .foreign_function(id)
+                .expect("a rendered foreign identity belongs to the specialization plan");
+            let source = program
+                .foreign_function_declaration(foreign.source())
+                .expect("a planned foreign declaration belongs to the source program");
+            let contract = plan
+                .foreign_symbol_contract(foreign.symbol_contract())
+                .expect("a planned foreign declaration names its plan's symbol contract");
+            format!(
+                "foreign#{} {} [symbol#{}: `{}`]",
+                id.index(),
+                declaration_name(program, source.declaration()),
+                contract.id().index(),
+                contract.contract().symbol(),
+            )
+        }
+        PlannedExternalCallable::TargetOperation(id) => {
+            let operation = plan
+                .target_operation(id)
+                .expect("a rendered target-operation identity belongs to the specialization plan");
+            let source = program
+                .target_operation_declaration(operation.source())
+                .expect("a planned target operation belongs to the source program");
+            format!("target#{} {}", id.index(), source.kind().qualified_name())
+        }
+    }
 }
 
 fn format_instance_name(

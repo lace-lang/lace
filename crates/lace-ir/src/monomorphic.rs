@@ -36,6 +36,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lace_diagnostics::{Diagnostic, Label, Severity};
+use lace_sema::EnvironmentModuleRole;
 use lace_source::Span;
 use lace_target::{ABIIntegerLayout, TargetDescription};
 
@@ -43,16 +44,19 @@ use crate::specialization_plan_dump::format_witness;
 use crate::type_specialization::{
     materialize_type_specializations, TypeSpecializationDraft, TypeSpecializedBlock,
     TypeSpecializedBlockID, TypeSpecializedBranchDestination, TypeSpecializedCallable,
-    TypeSpecializedFieldID, TypeSpecializedFunction, TypeSpecializedFunctionID,
-    TypeSpecializedInstruction, TypeSpecializedInstructionKind, TypeSpecializedStructConstructorID,
-    TypeSpecializedStructDefinition, TypeSpecializedStructID, TypeSpecializedTerminator,
-    TypeSpecializedTerminatorKind, TypeSpecializedType, TypeSpecializedValueID,
+    TypeSpecializedExternalCallable, TypeSpecializedFieldID, TypeSpecializedForeignFunction,
+    TypeSpecializedFunction, TypeSpecializedFunctionID, TypeSpecializedInstruction,
+    TypeSpecializedInstructionKind, TypeSpecializedStructConstructorID,
+    TypeSpecializedStructDefinition, TypeSpecializedStructID, TypeSpecializedTargetOperation,
+    TypeSpecializedTerminator, TypeSpecializedTerminatorKind, TypeSpecializedType,
+    TypeSpecializedValueID,
 };
 use crate::{
     plan_monomorphic_specializations, CanonicalSpecializationTermID,
     CanonicalSpecializationTermKind, CanonicalSpecializationValue, GenericLIRBuiltinType,
     GenericLIRProgram, GenericLIRStoredFieldMutability, LIRCallAuthorization, LIRCallableEffects,
-    MonomorphizationError, PlannedCallable, PlannedFunctionOrigin,
+    LIRForeignABICompatibilitySignature, LIRForeignABILoweringSignature, LIRForeignSymbolName,
+    MonomorphizationError, PlannedFunctionOrigin,
 };
 
 mod kernel_runtime_readiness;
@@ -66,6 +70,41 @@ static NEXT_MONOMORPHIC_PROGRAM_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct MonomorphicLIRProgramID(u64);
+
+macro_rules! define_external_program_id {
+    ($(#[$attribute:meta])* $name:ident) => {
+        $(#[$attribute])*
+        #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+        pub struct $name {
+            owner: MonomorphicLIRProgramID,
+            index: usize,
+        }
+
+        impl $name {
+            const fn new(owner: MonomorphicLIRProgramID, index: usize) -> Self {
+                Self { owner, index }
+            }
+
+            /// Returns the stable arena position within the owning program.
+            pub const fn index(self) -> usize {
+                self.index
+            }
+        }
+    };
+}
+
+define_external_program_id!(
+    /// Identifies one reachable bodyless foreign function in a sealed program.
+    MonomorphicLIRForeignFunctionID
+);
+define_external_program_id!(
+    /// Identifies one reachable authenticated target operation in a sealed program.
+    MonomorphicLIRTargetOperationID
+);
+define_external_program_id!(
+    /// Identifies one canonical exact-symbol contract in a sealed program.
+    MonomorphicLIRForeignSymbolContractID
+);
 
 /// A function identity that resolves only in its owning monomorphic program.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -195,6 +234,363 @@ impl MonomorphicLIRBlockID {
     }
 }
 
+/// One canonical exact-symbol contract retained for reachable foreign code.
+///
+/// The record is separate from logical foreign declarations because several
+/// compatible Lace declarations may intentionally name the same external
+/// entity. Its ID gives later native lowering one declaration-sharing key
+/// without merging those distinct logical callables.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MonomorphicLIRForeignSymbolContract {
+    id: MonomorphicLIRForeignSymbolContractID,
+    pub(crate) symbol: LIRForeignSymbolName,
+    target_description: TargetDescription,
+    calling_convention: lace_target::ForeignCallingConvention,
+    compatibility_signature: LIRForeignABICompatibilitySignature,
+}
+
+impl MonomorphicLIRForeignSymbolContract {
+    /// Returns this contract's program-owned canonical identity.
+    pub const fn id(&self) -> MonomorphicLIRForeignSymbolContractID {
+        self.id
+    }
+
+    /// Returns the exact decoded bytes identifying the external entity.
+    pub const fn symbol(&self) -> &LIRForeignSymbolName {
+        &self.symbol
+    }
+
+    /// Returns the target under which the ABI contract was checked.
+    pub const fn target_description(&self) -> TargetDescription {
+        self.target_description
+    }
+
+    /// Returns the exact target-supported calling convention.
+    pub const fn calling_convention(&self) -> lace_target::ForeignCallingConvention {
+        self.calling_convention
+    }
+
+    /// Returns the ordinal-free ABI shape shared by compatible declarations.
+    pub const fn compatibility_signature(&self) -> &LIRForeignABICompatibilitySignature {
+        &self.compatibility_signature
+    }
+}
+
+/// Source provenance connecting one logical foreign function to its symbol.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MonomorphicLIRForeignLinkage {
+    pub(crate) symbol_contract: MonomorphicLIRForeignSymbolContractID,
+    clause_span: Span,
+    calling_convention_span: Span,
+    symbol_span: Span,
+}
+
+impl MonomorphicLIRForeignLinkage {
+    /// Returns the canonical same-program symbol contract used by this declaration.
+    pub const fn symbol_contract(&self) -> MonomorphicLIRForeignSymbolContractID {
+        self.symbol_contract
+    }
+
+    /// Returns the complete source linkage-clause extent.
+    pub const fn clause_span(&self) -> Span {
+        self.clause_span
+    }
+
+    /// Returns the literal that selected the calling convention.
+    pub const fn calling_convention_span(&self) -> Span {
+        self.calling_convention_span
+    }
+
+    /// Returns the literal that supplied the external symbol.
+    pub const fn symbol_span(&self) -> Span {
+        self.symbol_span
+    }
+}
+
+/// One logical parameter in a sealed foreign callable signature.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MonomorphicLIRForeignFunctionSignatureParameter {
+    external_label: Option<String>,
+    type_: MonomorphicLIRType,
+}
+
+impl MonomorphicLIRForeignFunctionSignatureParameter {
+    /// Returns the exact external call label, or `None` for an unlabeled slot.
+    pub fn external_label(&self) -> Option<&str> {
+        self.external_label.as_deref()
+    }
+
+    /// Returns the closed logical type; direct Unit has not been erased here.
+    pub const fn type_(&self) -> MonomorphicLIRType {
+        self.type_
+    }
+}
+
+/// The complete logical callable contract of one foreign function.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MonomorphicLIRForeignFunctionSignature {
+    parameters: Box<[MonomorphicLIRForeignFunctionSignatureParameter]>,
+    effects: LIRCallableEffects,
+    result_type: MonomorphicLIRType,
+}
+
+impl MonomorphicLIRForeignFunctionSignature {
+    /// Returns logical parameters in declaration order, including Unit slots.
+    pub fn parameters(&self) -> &[MonomorphicLIRForeignFunctionSignatureParameter] {
+        &self.parameters
+    }
+
+    /// Returns the checked invocation effects.
+    pub const fn effects(&self) -> LIRCallableEffects {
+        self.effects
+    }
+
+    /// Returns the closed logical result type.
+    pub const fn result_type(&self) -> MonomorphicLIRType {
+        self.result_type
+    }
+}
+
+/// Complete source metadata for one logical foreign-function parameter.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MonomorphicLIRForeignFunctionParameter {
+    logical_ordinal: usize,
+    external_label: Option<String>,
+    internal_name: String,
+    span: Span,
+    external_label_span: Option<Span>,
+    internal_name_span: Span,
+    type_span: Span,
+    type_: MonomorphicLIRType,
+}
+
+impl MonomorphicLIRForeignFunctionParameter {
+    /// Returns this parameter's logical declaration position.
+    pub const fn logical_ordinal(&self) -> usize {
+        self.logical_ordinal
+    }
+
+    /// Returns the exact external label, including keyword-shaped labels.
+    pub fn external_label(&self) -> Option<&str> {
+        self.external_label.as_deref()
+    }
+
+    /// Returns the declaration-local binding spelling.
+    pub fn internal_name(&self) -> &str {
+        &self.internal_name
+    }
+
+    /// Returns the complete source extent of this parameter.
+    pub const fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the source extent of the written external label, when present.
+    pub const fn external_label_span(&self) -> Option<Span> {
+        self.external_label_span
+    }
+
+    /// Returns the source extent of the declaration-local name.
+    pub const fn internal_name_span(&self) -> Span {
+        self.internal_name_span
+    }
+
+    /// Returns the source extent of the required type annotation.
+    pub const fn type_span(&self) -> Span {
+        self.type_span
+    }
+
+    /// Returns the closed logical parameter type.
+    pub const fn type_(&self) -> MonomorphicLIRType {
+        self.type_
+    }
+}
+
+/// One reachable foreign declaration with no Lace body.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MonomorphicLIRForeignFunction {
+    id: MonomorphicLIRForeignFunctionID,
+    display_name: String,
+    code_block_index: usize,
+    declaration_span: Span,
+    name_span: Span,
+    signature_span: Span,
+    terminator_span: Span,
+    parameters: Box<[MonomorphicLIRForeignFunctionParameter]>,
+    signature: MonomorphicLIRForeignFunctionSignature,
+    linkage: MonomorphicLIRForeignLinkage,
+    pub(crate) abi_lowering_signature: LIRForeignABILoweringSignature,
+}
+
+impl MonomorphicLIRForeignFunction {
+    /// Returns this declaration's program-owned callable identity.
+    pub const fn id(&self) -> MonomorphicLIRForeignFunctionID {
+        self.id
+    }
+
+    /// Returns the Lace binding name used for diagnostics and dumps.
+    pub fn display_name(&self) -> &str {
+        &self.display_name
+    }
+
+    /// Returns the source document's code-block index.
+    pub const fn code_block_index(&self) -> usize {
+        self.code_block_index
+    }
+
+    /// Returns the complete foreign declaration source extent.
+    pub const fn declaration_span(&self) -> Span {
+        self.declaration_span
+    }
+
+    /// Returns the source extent of the Lace declaration name.
+    pub const fn name_span(&self) -> Span {
+        self.name_span
+    }
+
+    /// Returns the source extent of the logical callable signature.
+    pub const fn signature_span(&self) -> Span {
+        self.signature_span
+    }
+
+    /// Returns the source extent of the required bodyless terminator.
+    pub const fn terminator_span(&self) -> Span {
+        self.terminator_span
+    }
+
+    /// Returns complete source parameter metadata in declaration order.
+    pub fn parameters(&self) -> &[MonomorphicLIRForeignFunctionParameter] {
+        &self.parameters
+    }
+
+    /// Returns the closed logical signature, before ABI Unit erasure.
+    pub const fn signature(&self) -> &MonomorphicLIRForeignFunctionSignature {
+        &self.signature
+    }
+
+    /// Returns exact symbol linkage and source provenance.
+    pub const fn linkage(&self) -> &MonomorphicLIRForeignLinkage {
+        &self.linkage
+    }
+
+    /// Returns the ordinal-bearing ABI lowering view.
+    pub const fn abi_lowering_signature(&self) -> &LIRForeignABILoweringSignature {
+        &self.abi_lowering_signature
+    }
+}
+
+/// Authenticated compiler identity of a target-provided operation.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum MonomorphicLIRTargetOperationKind {
+    /// Equality over the selected target's C `int` carrier.
+    CEqual,
+}
+
+impl MonomorphicLIRTargetOperationKind {
+    /// Returns the trusted environment component that owns this operation.
+    pub const fn environment_module_role(self) -> EnvironmentModuleRole {
+        match self {
+            Self::CEqual => EnvironmentModuleRole::C,
+        }
+    }
+
+    /// Returns the stable reader-facing spelling of this authenticated kind.
+    pub const fn qualified_name(self) -> &'static str {
+        match self {
+            Self::CEqual => "C.equal",
+        }
+    }
+}
+
+/// One labeled logical parameter of an authenticated target operation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MonomorphicLIRTargetOperationParameter {
+    external_label: Option<String>,
+    type_: MonomorphicLIRType,
+}
+
+impl MonomorphicLIRTargetOperationParameter {
+    /// Returns the exact call-site label, or `None` for an unlabeled slot.
+    pub fn external_label(&self) -> Option<&str> {
+        self.external_label.as_deref()
+    }
+
+    /// Returns the closed logical parameter type.
+    pub const fn type_(&self) -> MonomorphicLIRType {
+        self.type_
+    }
+}
+
+/// One reachable authenticated target operation with no Lace body.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MonomorphicLIRTargetOperation {
+    id: MonomorphicLIRTargetOperationID,
+    environment_module_role: EnvironmentModuleRole,
+    kind: MonomorphicLIRTargetOperationKind,
+    declaration_span: Span,
+    name_span: Span,
+    signature_span: Span,
+    parameters: Vec<MonomorphicLIRTargetOperationParameter>,
+    pub(crate) effects: LIRCallableEffects,
+    result_type: MonomorphicLIRType,
+}
+
+impl MonomorphicLIRTargetOperation {
+    /// Returns this operation's program-owned callable identity.
+    pub const fn id(&self) -> MonomorphicLIRTargetOperationID {
+        self.id
+    }
+
+    /// Returns the trusted environment component that supplied the operation.
+    pub const fn environment_module_role(&self) -> EnvironmentModuleRole {
+        self.environment_module_role
+    }
+
+    /// Returns the authenticated compiler identity used for native dispatch.
+    pub const fn kind(&self) -> MonomorphicLIRTargetOperationKind {
+        self.kind
+    }
+
+    /// Returns the complete authenticated declaration source extent.
+    pub const fn declaration_span(&self) -> Span {
+        self.declaration_span
+    }
+
+    /// Returns the source extent of the target operation's declared name.
+    pub const fn name_span(&self) -> Span {
+        self.name_span
+    }
+
+    /// Returns the source extent of the written callable signature.
+    pub const fn signature_span(&self) -> Span {
+        self.signature_span
+    }
+
+    /// Returns logical parameters in declaration order.
+    pub fn parameters(&self) -> &[MonomorphicLIRTargetOperationParameter] {
+        &self.parameters
+    }
+
+    /// Returns the authenticated callable effects.
+    pub const fn effects(&self) -> LIRCallableEffects {
+        self.effects
+    }
+
+    /// Returns the closed logical result type.
+    pub const fn result_type(&self) -> MonomorphicLIRType {
+        self.result_type
+    }
+}
+
+/// One external callable in deterministic first-reachability order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MonomorphicLIRExternalCallable {
+    /// A bodyless foreign function declaration.
+    ForeignFunction(MonomorphicLIRForeignFunctionID),
+    /// An authenticated target-provided operation.
+    TargetOperation(MonomorphicLIRTargetOperationID),
+}
+
 /// A complete runtime-only program produced atomically by monomorphization.
 #[derive(Debug)]
 pub struct MonomorphicLIRProgram {
@@ -202,6 +598,10 @@ pub struct MonomorphicLIRProgram {
     target_description: TargetDescription,
     roots: Vec<MonomorphicLIRFunctionID>,
     struct_definitions: Vec<MonomorphicLIRStructDefinition>,
+    pub(crate) foreign_symbol_contracts: Vec<MonomorphicLIRForeignSymbolContract>,
+    pub(crate) foreign_functions: Vec<MonomorphicLIRForeignFunction>,
+    pub(crate) target_operations: Vec<MonomorphicLIRTargetOperation>,
+    reachable_external_callables: Vec<MonomorphicLIRExternalCallable>,
     functions: Vec<MonomorphicLIRFunction>,
 }
 
@@ -212,6 +612,59 @@ impl MonomorphicLIRProgram {
     /// authority for ABI facts instead of copying layouts into each type.
     pub const fn target_description(&self) -> TargetDescription {
         self.target_description
+    }
+
+    /// Returns canonical exact-symbol contracts in first-reachability order.
+    pub fn reachable_foreign_symbol_contracts(&self) -> &[MonomorphicLIRForeignSymbolContract] {
+        &self.foreign_symbol_contracts
+    }
+
+    /// Resolves a canonical symbol contract only in this exact program.
+    pub fn foreign_symbol_contract(
+        &self,
+        id: MonomorphicLIRForeignSymbolContractID,
+    ) -> Option<&MonomorphicLIRForeignSymbolContract> {
+        (id.owner == self.id)
+            .then(|| self.foreign_symbol_contracts.get(id.index))
+            .flatten()
+            .filter(|contract| contract.id == id)
+    }
+
+    /// Returns reachable foreign declarations in first-reachability order.
+    pub fn foreign_functions(&self) -> &[MonomorphicLIRForeignFunction] {
+        &self.foreign_functions
+    }
+
+    /// Resolves a foreign callable only in this exact program.
+    pub fn foreign_function(
+        &self,
+        id: MonomorphicLIRForeignFunctionID,
+    ) -> Option<&MonomorphicLIRForeignFunction> {
+        (id.owner == self.id)
+            .then(|| self.foreign_functions.get(id.index))
+            .flatten()
+            .filter(|foreign| foreign.id == id)
+    }
+
+    /// Returns reachable target operations in first-reachability order.
+    pub fn target_operations(&self) -> &[MonomorphicLIRTargetOperation] {
+        &self.target_operations
+    }
+
+    /// Resolves an authenticated target operation only in this exact program.
+    pub fn target_operation(
+        &self,
+        id: MonomorphicLIRTargetOperationID,
+    ) -> Option<&MonomorphicLIRTargetOperation> {
+        (id.owner == self.id)
+            .then(|| self.target_operations.get(id.index))
+            .flatten()
+            .filter(|operation| operation.id == id)
+    }
+
+    /// Returns all external callables in deterministic first-discovery order.
+    pub fn reachable_external_callables(&self) -> &[MonomorphicLIRExternalCallable] {
+        &self.reachable_external_callables
     }
 
     /// Resolves the selected ABI layout for one sealed target integer.
@@ -721,13 +1174,12 @@ pub enum MonomorphicLIRInstructionKind {
         /// The new logical field value.
         value: MonomorphicLIRValueID,
     },
-    /// Invokes an exact monomorphic function or representable kernel operation.
+    /// Invokes one exact function, external callable, or kernel operation.
     ///
-    /// Kernel identities whose complete contracts use representable runtime
-    /// types are executable. Publication rejects widening to the
-    /// still-unrepresented `Int` type on runtime readiness. Both cases share
-    /// their generic identities' contracts rather than restating signatures at
-    /// this sealed boundary.
+    /// Function and runtime-ready kernel targets can proceed directly to native
+    /// lowering. Bodyless foreign and target-operation identities remain valid
+    /// sealed calls, but LLVM readiness rejects them until their dedicated
+    /// backend capabilities exist.
     Call {
         /// The exact operation selected by semantic checking and specialization.
         callable: MonomorphicLIRCallable,
@@ -759,13 +1211,19 @@ impl MonomorphicLIRStructFieldInitializer {
 
 /// A resolved callable identity with no overload or generic selection left.
 ///
-/// Function identities are executable call targets. Kernel identities may also
-/// occur in specialization evidence, while instruction calls accept them only
-/// when their operands and results have representable monomorphic LIR types.
+/// Lace-defined functions own executable bodies; foreign declarations and
+/// target operations are bodyless program-owned targets; kernel identities may
+/// also occur in specialization evidence. Instruction calls accept kernel
+/// identities only when their operands and result have representable
+/// monomorphic-LIR types.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MonomorphicLIRCallable {
     /// A function owned by the same sealed program.
     Function(MonomorphicLIRFunctionID),
+    /// A bodyless foreign function owned by the same sealed program.
+    ForeignFunction(MonomorphicLIRForeignFunctionID),
+    /// An authenticated target operation owned by the same sealed program.
+    TargetOperation(MonomorphicLIRTargetOperationID),
     /// A compiler-known target retained for evidence and representable calls.
     KernelIntrinsic(MonomorphicLIRKernelIntrinsic),
 }
@@ -880,6 +1338,73 @@ fn seal_monomorphic_lir(
         .enumerate()
         .map(|(index, _)| MonomorphicLIRFunctionID::new(program_id, index))
         .collect::<Vec<_>>();
+    let foreign_function_ids = draft
+        .foreign_functions
+        .iter()
+        .enumerate()
+        .map(|(index, _)| MonomorphicLIRForeignFunctionID::new(program_id, index))
+        .collect::<Vec<_>>();
+    let target_operation_ids = draft
+        .target_operations
+        .iter()
+        .enumerate()
+        .map(|(index, _)| MonomorphicLIRTargetOperationID::new(program_id, index))
+        .collect::<Vec<_>>();
+    let foreign_symbol_contract_ids = draft
+        .foreign_symbol_contracts
+        .iter()
+        .enumerate()
+        .map(|(index, _)| MonomorphicLIRForeignSymbolContractID::new(program_id, index))
+        .collect::<Vec<_>>();
+
+    // Bodyless records are sealed before function bodies, each in its typed
+    // arena order (all foreign declarations, then all target operations). The
+    // separate external ledger below retains global cross-kind reachability
+    // order. A pointer-shaped foreign signature therefore fails before any
+    // partial program can be published.
+    let foreign_symbol_contracts = draft
+        .foreign_symbol_contracts
+        .iter()
+        .map(|contract| MonomorphicLIRForeignSymbolContract {
+            id: foreign_symbol_contract_ids[contract.planned.index()],
+            symbol: contract.contract.symbol().clone(),
+            target_description: contract.contract.target_description(),
+            calling_convention: contract.contract.calling_convention(),
+            compatibility_signature: contract.contract.compatibility_signature().clone(),
+        })
+        .collect::<Vec<_>>();
+    let foreign_functions = draft
+        .foreign_functions
+        .iter()
+        .map(|foreign| {
+            seal_foreign_function(
+                draft,
+                foreign,
+                &struct_identities,
+                &foreign_function_ids,
+                &foreign_symbol_contract_ids,
+            )
+        })
+        .collect::<Result<Vec<_>, MonomorphizationError>>()?;
+    let target_operations = draft
+        .target_operations
+        .iter()
+        .map(|operation| {
+            seal_target_operation(draft, operation, &struct_identities, &target_operation_ids)
+        })
+        .collect::<Result<Vec<_>, MonomorphizationError>>()?;
+    let reachable_external_callables = draft
+        .external_callables
+        .iter()
+        .map(|callable| {
+            seal_external_callable(
+                draft,
+                *callable,
+                &foreign_function_ids,
+                &target_operation_ids,
+            )
+        })
+        .collect();
 
     let struct_definitions = draft
         .structs
@@ -899,7 +1424,16 @@ fn seal_monomorphic_lir(
     let functions = draft
         .functions
         .iter()
-        .map(|function| seal_function(draft, function, &struct_identities, &function_ids))
+        .map(|function| {
+            seal_function(
+                draft,
+                function,
+                &struct_identities,
+                &function_ids,
+                &foreign_function_ids,
+                &target_operation_ids,
+            )
+        })
         .collect::<Result<Vec<_>, MonomorphizationError>>()?;
 
     let program = MonomorphicLIRProgram {
@@ -907,10 +1441,173 @@ fn seal_monomorphic_lir(
         target_description: draft.target_description,
         roots,
         struct_definitions,
+        foreign_symbol_contracts,
+        foreign_functions,
+        target_operations,
+        reachable_external_callables,
         functions,
     };
     program.assert_structural_invariants();
     Ok(program)
+}
+
+/// Seals one foreign declaration from closed draft types and source evidence.
+fn seal_foreign_function(
+    draft: &TypeSpecializationDraft<'_>,
+    foreign: &TypeSpecializedForeignFunction,
+    struct_identities: &MonomorphicStructIdentityMap,
+    foreign_ids: &[MonomorphicLIRForeignFunctionID],
+    symbol_ids: &[MonomorphicLIRForeignSymbolContractID],
+) -> Result<MonomorphicLIRForeignFunction, MonomorphizationError> {
+    let source = draft
+        .source
+        .foreign_function_declaration(foreign.source)
+        .expect("a specialized foreign function retains its generic-LIR source");
+    let span = match foreign.origin {
+        crate::type_specialization::TypeSpecializedExternalCallableOrigin::Call {
+            source_span,
+            ..
+        }
+        | crate::type_specialization::TypeSpecializedExternalCallableOrigin::Evidence {
+            source_span,
+            ..
+        } => source_span,
+    }
+    .or(Some(foreign.declaration_span));
+    assert_eq!(foreign.parameters.len(), source.parameters().len());
+
+    let logical_types = foreign
+        .parameters
+        .iter()
+        .map(|parameter| seal_type(draft, struct_identities, parameter.type_, span))
+        .collect::<Result<Vec<_>, MonomorphizationError>>()?;
+    let parameters = source
+        .parameters()
+        .iter()
+        .zip(&logical_types)
+        .map(
+            |(parameter, type_)| MonomorphicLIRForeignFunctionParameter {
+                logical_ordinal: parameter.logical_ordinal(),
+                external_label: parameter.external_label().map(str::to_owned),
+                internal_name: parameter.internal_name().to_owned(),
+                span: parameter.span(),
+                external_label_span: parameter.external_label_span(),
+                internal_name_span: parameter.internal_name_span(),
+                type_span: parameter.type_span(),
+                type_: *type_,
+            },
+        )
+        .collect::<Vec<_>>();
+    let signature_parameters = foreign
+        .parameters
+        .iter()
+        .zip(&logical_types)
+        .map(
+            |(parameter, type_)| MonomorphicLIRForeignFunctionSignatureParameter {
+                external_label: parameter.external_label.clone(),
+                type_: *type_,
+            },
+        )
+        .collect::<Vec<_>>();
+    let result_type = seal_type(draft, struct_identities, foreign.return_type, span)?;
+    let symbol = draft
+        .foreign_symbol_contract(foreign.linkage.symbol_contract)
+        .expect("a specialized foreign linkage retains its canonical symbol contract");
+
+    Ok(MonomorphicLIRForeignFunction {
+        id: foreign_ids[foreign.planned.index()],
+        display_name: foreign.display_name.clone(),
+        code_block_index: source.code_block_index(),
+        declaration_span: source.declaration_span(),
+        name_span: source.name_span(),
+        signature_span: source.signature_span(),
+        terminator_span: source.terminator_span(),
+        parameters: parameters.into_boxed_slice(),
+        signature: MonomorphicLIRForeignFunctionSignature {
+            parameters: signature_parameters.into_boxed_slice(),
+            effects: foreign.effects,
+            result_type,
+        },
+        linkage: MonomorphicLIRForeignLinkage {
+            symbol_contract: symbol_ids[symbol.planned.index()],
+            clause_span: foreign.linkage.clause_span,
+            calling_convention_span: foreign.linkage.calling_convention_span,
+            symbol_span: foreign.linkage.symbol_span,
+        },
+        abi_lowering_signature: foreign.abi_lowering_signature.clone(),
+    })
+}
+
+/// Seals an authenticated target operation without consulting source spelling.
+fn seal_target_operation(
+    draft: &TypeSpecializationDraft<'_>,
+    operation: &TypeSpecializedTargetOperation,
+    struct_identities: &MonomorphicStructIdentityMap,
+    target_ids: &[MonomorphicLIRTargetOperationID],
+) -> Result<MonomorphicLIRTargetOperation, MonomorphizationError> {
+    let source = draft
+        .source
+        .target_operation_declaration(operation.source)
+        .expect("a specialized target operation retains its authenticated source");
+    let span = match operation.origin {
+        crate::type_specialization::TypeSpecializedExternalCallableOrigin::Call {
+            source_span,
+            ..
+        }
+        | crate::type_specialization::TypeSpecializedExternalCallableOrigin::Evidence {
+            source_span,
+            ..
+        } => source_span,
+    }
+    .or(Some(operation.declaration_span));
+    let parameters = operation
+        .parameters
+        .iter()
+        .map(|parameter| {
+            Ok(MonomorphicLIRTargetOperationParameter {
+                external_label: parameter.external_label.clone(),
+                type_: seal_type(draft, struct_identities, parameter.type_, span)?,
+            })
+        })
+        .collect::<Result<Vec<_>, MonomorphizationError>>()?;
+    let kind = match operation.kind {
+        crate::GenericLIRTargetOperationKind::CEqual => MonomorphicLIRTargetOperationKind::CEqual,
+    };
+
+    Ok(MonomorphicLIRTargetOperation {
+        id: target_ids[operation.planned.index()],
+        environment_module_role: source.environment_module_role(),
+        kind,
+        declaration_span: source.declaration_span(),
+        name_span: source.name_span(),
+        signature_span: source.signature_span(),
+        parameters,
+        effects: operation.effects,
+        result_type: seal_type(draft, struct_identities, operation.return_type, span)?,
+    })
+}
+
+/// Rehomes one draft-owned external identity into the sealed program.
+fn seal_external_callable(
+    draft: &TypeSpecializationDraft<'_>,
+    callable: TypeSpecializedExternalCallable,
+    foreign_ids: &[MonomorphicLIRForeignFunctionID],
+    target_ids: &[MonomorphicLIRTargetOperationID],
+) -> MonomorphicLIRExternalCallable {
+    match callable {
+        TypeSpecializedExternalCallable::ForeignFunction(id) => {
+            let foreign = draft
+                .foreign_function(id)
+                .expect("the external ledger retains its specialized foreign identity");
+            MonomorphicLIRExternalCallable::ForeignFunction(foreign_ids[foreign.planned.index()])
+        }
+        TypeSpecializedExternalCallable::TargetOperation(id) => {
+            let operation = draft
+                .target_operation(id)
+                .expect("the external ledger retains its specialized target identity");
+            MonomorphicLIRExternalCallable::TargetOperation(target_ids[operation.planned.index()])
+        }
+    }
 }
 
 /// Seals one complete nominal definition after every nominal ID is available.
@@ -980,6 +1677,19 @@ fn seal_struct_definition(
     })
 }
 
+/// Program-wide relations shared while sealing one specialized function body.
+///
+/// Local block and value identities remain in a separate
+/// `MonomorphicFunctionIdentityMap`. This context contains only the immutable
+/// draft and predeclared program identities needed to seal types and calls.
+struct MonomorphicBodySealingContext<'a, 'input> {
+    draft: &'a TypeSpecializationDraft<'input>,
+    struct_identities: &'a MonomorphicStructIdentityMap,
+    function_ids: &'a [MonomorphicLIRFunctionID],
+    foreign_ids: &'a [MonomorphicLIRForeignFunctionID],
+    target_ids: &'a [MonomorphicLIRTargetOperationID],
+}
+
 /// Seals one type-specialized function under a fresh monomorphic identity.
 ///
 /// Function metadata and closed evidence do not refer to local control-flow
@@ -990,6 +1700,8 @@ fn seal_function(
     function: &TypeSpecializedFunction,
     struct_identities: &MonomorphicStructIdentityMap,
     function_ids: &[MonomorphicLIRFunctionID],
+    foreign_ids: &[MonomorphicLIRForeignFunctionID],
+    target_ids: &[MonomorphicLIRTargetOperationID],
 ) -> Result<MonomorphicLIRFunction, MonomorphizationError> {
     // The planned-instance index aligns the independently predeclared function
     // identities with the draft's exact call and evidence targets.
@@ -1017,6 +1729,13 @@ fn seal_function(
     //
     let identities = MonomorphicFunctionIdentityMap::predeclare(function, id);
     let function_span = function.source_span;
+    let body_sealing = MonomorphicBodySealingContext {
+        draft,
+        struct_identities,
+        function_ids,
+        foreign_ids,
+        target_ids,
+    };
 
     let parameters = function
         .parameters
@@ -1038,15 +1757,17 @@ fn seal_function(
         function.return_type,
         function_span,
     )?;
-    let evidence = planned
-        .evidence()
+    let evidence = function
+        .evidence
         .iter()
         .map(|evidence| MonomorphicLIRConformance {
-            description: format_witness(draft.source, draft.plan, evidence.witness()),
+            description: format_witness(draft.source, draft.plan, evidence.witness),
             requirement_targets: evidence
-                .requirement_targets()
+                .requirement_targets
                 .iter()
-                .map(|target| seal_planned_callable(*target, function_ids))
+                .map(|target| {
+                    seal_specialized_callable(draft, *target, function_ids, foreign_ids, target_ids)
+                })
                 .collect(),
         })
         .collect();
@@ -1054,16 +1775,7 @@ fn seal_function(
     let blocks = function
         .blocks
         .iter()
-        .map(|block| {
-            seal_block(
-                draft,
-                block,
-                struct_identities,
-                function_ids,
-                &identities,
-                function_span,
-            )
-        })
+        .map(|block| seal_block(&body_sealing, block, &identities, function_span))
         .collect::<Result<Vec<_>, MonomorphizationError>>()?;
 
     Ok(MonomorphicLIRFunction {
@@ -1083,10 +1795,8 @@ fn seal_function(
 
 /// Seals one block while preserving its presentation position and stable ID.
 fn seal_block(
-    draft: &TypeSpecializationDraft<'_>,
+    body_sealing: &MonomorphicBodySealingContext<'_, '_>,
     block: &TypeSpecializedBlock,
-    struct_identities: &MonomorphicStructIdentityMap,
-    function_ids: &[MonomorphicLIRFunctionID],
     identities: &MonomorphicFunctionIdentityMap,
     function_span: Option<Span>,
 ) -> Result<MonomorphicLIRBlock, MonomorphizationError> {
@@ -1104,7 +1814,12 @@ fn seal_block(
                 .or(function_span);
             Ok(MonomorphicLIRBlockParameter {
                 value: identities.get_value(parameter.value),
-                type_: seal_type(draft, struct_identities, parameter.type_, span)?,
+                type_: seal_type(
+                    body_sealing.draft,
+                    body_sealing.struct_identities,
+                    parameter.type_,
+                    span,
+                )?,
                 source_span: parameter.source_span,
             })
         })
@@ -1115,10 +1830,8 @@ fn seal_block(
         .iter()
         .map(|instruction| {
             seal_instruction(
-                draft,
+                body_sealing,
                 instruction,
-                struct_identities,
-                function_ids,
                 identities,
                 block.source_span.or(function_span),
             )
@@ -1137,10 +1850,8 @@ fn seal_block(
 
 /// Seals one executable instruction and every identity that it references.
 fn seal_instruction(
-    draft: &TypeSpecializationDraft<'_>,
+    body_sealing: &MonomorphicBodySealingContext<'_, '_>,
     instruction: &TypeSpecializedInstruction,
-    struct_identities: &MonomorphicStructIdentityMap,
-    function_ids: &[MonomorphicLIRFunctionID],
     identities: &MonomorphicFunctionIdentityMap,
     enclosing_span: Option<Span>,
 ) -> Result<MonomorphicLIRInstruction, MonomorphizationError> {
@@ -1157,11 +1868,15 @@ fn seal_instruction(
             constructor,
             initializers,
         } => MonomorphicLIRInstructionKind::ConstructStruct {
-            constructor: struct_identities.get_constructor(draft, *constructor),
+            constructor: body_sealing
+                .struct_identities
+                .get_constructor(body_sealing.draft, *constructor),
             initializers: initializers
                 .iter()
                 .map(|initializer| MonomorphicLIRStructFieldInitializer {
-                    field: struct_identities.get_field(draft, initializer.field),
+                    field: body_sealing
+                        .struct_identities
+                        .get_field(body_sealing.draft, initializer.field),
                     value: identities.get_value(initializer.value),
                 })
                 .collect(),
@@ -1169,13 +1884,17 @@ fn seal_instruction(
         TypeSpecializedInstructionKind::ProjectField { base, field } => {
             MonomorphicLIRInstructionKind::ProjectField {
                 base: identities.get_value(*base),
-                field: struct_identities.get_field(draft, *field),
+                field: body_sealing
+                    .struct_identities
+                    .get_field(body_sealing.draft, *field),
             }
         }
         TypeSpecializedInstructionKind::UpdateField { base, field, value } => {
             MonomorphicLIRInstructionKind::UpdateField {
                 base: identities.get_value(*base),
-                field: struct_identities.get_field(draft, *field),
+                field: body_sealing
+                    .struct_identities
+                    .get_field(body_sealing.draft, *field),
                 value: identities.get_value(*value),
             }
         }
@@ -1184,7 +1903,13 @@ fn seal_instruction(
             arguments,
             authorization,
         } => MonomorphicLIRInstructionKind::Call {
-            callable: seal_specialized_callable(draft, *callable, function_ids),
+            callable: seal_specialized_callable(
+                body_sealing.draft,
+                *callable,
+                body_sealing.function_ids,
+                body_sealing.foreign_ids,
+                body_sealing.target_ids,
+            ),
             arguments: arguments
                 .iter()
                 .map(|argument| identities.get_value(*argument))
@@ -1195,7 +1920,12 @@ fn seal_instruction(
 
     Ok(MonomorphicLIRInstruction {
         result: identities.get_value(instruction.result),
-        result_type: seal_type(draft, struct_identities, instruction.result_type, span)?,
+        result_type: seal_type(
+            body_sealing.draft,
+            body_sealing.struct_identities,
+            instruction.result_type,
+            span,
+        )?,
         source_span: instruction.source_span,
         kind,
     })
@@ -1206,6 +1936,8 @@ fn seal_specialized_callable(
     draft: &TypeSpecializationDraft<'_>,
     callable: TypeSpecializedCallable,
     function_ids: &[MonomorphicLIRFunctionID],
+    foreign_ids: &[MonomorphicLIRForeignFunctionID],
+    target_ids: &[MonomorphicLIRTargetOperationID],
 ) -> MonomorphicLIRCallable {
     match callable {
         TypeSpecializedCallable::Function(target) => {
@@ -1213,6 +1945,18 @@ fn seal_specialized_callable(
                 .function(target)
                 .expect("a specialized call target belongs to its draft");
             MonomorphicLIRCallable::Function(function_ids[target.planned_instance.index()])
+        }
+        TypeSpecializedCallable::ForeignFunction(target) => {
+            let target = draft
+                .foreign_function(target)
+                .expect("a specialized foreign call target belongs to its draft");
+            MonomorphicLIRCallable::ForeignFunction(foreign_ids[target.planned.index()])
+        }
+        TypeSpecializedCallable::TargetOperation(target) => {
+            let target = draft
+                .target_operation(target)
+                .expect("a specialized target-operation call belongs to its draft");
+            MonomorphicLIRCallable::TargetOperation(target_ids[target.planned.index()])
         }
         TypeSpecializedCallable::KernelIntrinsic(intrinsic) => {
             MonomorphicLIRCallable::KernelIntrinsic(
@@ -1458,20 +2202,6 @@ fn seal_origin(
             consumer: functions[consumer.index()],
             source_span,
         },
-    }
-}
-
-fn seal_planned_callable(
-    callable: PlannedCallable,
-    functions: &[MonomorphicLIRFunctionID],
-) -> MonomorphicLIRCallable {
-    match callable {
-        PlannedCallable::Function(function) => {
-            MonomorphicLIRCallable::Function(functions[function.index()])
-        }
-        PlannedCallable::KernelIntrinsic(intrinsic) => MonomorphicLIRCallable::KernelIntrinsic(
-            MonomorphicLIRKernelIntrinsic::from_generic_lir(intrinsic),
-        ),
     }
 }
 

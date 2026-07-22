@@ -20,13 +20,13 @@
 //! copy nominal definitions and control flow mechanically without depending on
 //! presentation order or repeating substitution closure.
 //!
-//! Reachability discovery precedes runtime-type closure. It follows ordinary
-//! calls and selected evidence edges while inventorying unsupported bodyless
-//! calls in generic-LIR evaluation order. Direct source calls contribute a
-//! complete capability-diagnostic batch. A bodyless callable selected through
-//! a protocol witness instead stops when its exact positional requirement
-//! target becomes reachable. Both paths diagnose before target representation
-//! closure or publication of any part of a plan.
+//! Reachability discovery precedes function-body type closure. It follows
+//! ordinary calls and selected evidence edges while interning bodyless foreign
+//! and target callables in first-reachability order. Those declarations own
+//! closed logical signatures and exact symbol contracts, but no function
+//! instance, root, executable body, or recursive body edge. Direct calls and
+//! positional witness targets therefore share one callable identity without
+//! making an external declaration masquerade as Lace-defined code.
 //! Branch arguments need no redundant type record: each argument names a
 //! definition whose closed type is already recorded in the same function
 //! closure, while the destination parameter records the required closed type.
@@ -49,7 +49,7 @@ use crate::{
     GenericLIRProtocolConstructorID, GenericLIRRequirementImplementationReference,
     GenericLIRStructID, GenericLIRSubstitutionEnvironmentID, GenericLIRSubstitutionEnvironmentKind,
     GenericLIRTargetOperationDeclarationID, GenericLIRValueID, LIRCallableEffects,
-    MonomorphizationPlanningError,
+    LIRForeignSymbolContract, MonomorphizationPlanningError,
 };
 
 static NEXT_MONOMORPHIZATION_PLAN_ID: AtomicU64 = AtomicU64::new(1);
@@ -83,6 +83,18 @@ macro_rules! define_plan_id {
 define_plan_id!(
     /// Identifies one reachable concrete function instance.
     PlannedFunctionInstanceID
+);
+define_plan_id!(
+    /// Identifies one reachable bodyless foreign declaration.
+    PlannedForeignFunctionID
+);
+define_plan_id!(
+    /// Identifies one reachable authenticated target operation.
+    PlannedTargetOperationID
+);
+define_plan_id!(
+    /// Identifies one canonical exact-symbol contract used by reachable declarations.
+    PlannedForeignSymbolContractID
 );
 define_plan_id!(
     /// Identifies one closed nominal struct instance required by native code.
@@ -144,10 +156,190 @@ pub enum PlannedFunctionOrigin {
 }
 
 /// A callable selected for one call in the reachable graph.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PlannedCallable {
+    /// One reachable specialization of a Lace-defined function body.
     Function(PlannedFunctionInstanceID),
+    /// One reachable bodyless foreign declaration.
+    ForeignFunction(PlannedForeignFunctionID),
+    /// One reachable authenticated target operation.
+    TargetOperation(PlannedTargetOperationID),
+    /// One compiler-known operation with no Lace definition.
     KernelIntrinsic(GenericLIRKernelIntrinsic),
+}
+
+/// One bodyless callable in the plan's global first-reachability ledger.
+///
+/// This narrower identity excludes Lace-defined functions and kernel
+/// intrinsics by construction. It therefore makes the public external ledger
+/// truthful without asking clients to rely on a publication-time invariant.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PlannedExternalCallable {
+    /// A reachable bodyless foreign declaration.
+    ForeignFunction(PlannedForeignFunctionID),
+    /// A reachable authenticated target operation.
+    TargetOperation(PlannedTargetOperationID),
+}
+
+impl PlannedExternalCallable {
+    /// Widens this external-only identity for an ordinary call or evidence edge.
+    pub(crate) const fn as_callable(self) -> PlannedCallable {
+        match self {
+            Self::ForeignFunction(id) => PlannedCallable::ForeignFunction(id),
+            Self::TargetOperation(id) => PlannedCallable::TargetOperation(id),
+        }
+    }
+
+    /// Narrows an ordinary planned target exactly when it is bodyless.
+    const fn from_callable(callable: PlannedCallable) -> Option<Self> {
+        match callable {
+            PlannedCallable::ForeignFunction(id) => Some(Self::ForeignFunction(id)),
+            PlannedCallable::TargetOperation(id) => Some(Self::TargetOperation(id)),
+            PlannedCallable::Function(_) | PlannedCallable::KernelIntrinsic(_) => None,
+        }
+    }
+}
+
+/// The first reachable graph edge that selected one bodyless callable.
+///
+/// External declarations are not roots and own no executable body. Their
+/// origin nevertheless records whether an instruction or closed evidence table
+/// first made the declaration relevant, both to define deterministic inventory
+/// order and to retain a source anchor for later readiness diagnostics.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlannedExternalCallableOrigin {
+    /// An ordinary call instruction selected the declaration directly.
+    Call {
+        caller: PlannedFunctionInstanceID,
+        instruction: GenericLIRValueID,
+        source_span: Option<Span>,
+    },
+    /// A closed conformance table selected the declaration positionally.
+    Evidence {
+        consumer: PlannedFunctionInstanceID,
+        witness: CanonicalSpecializationWitnessID,
+        source_span: Option<Span>,
+    },
+}
+
+impl PlannedExternalCallableOrigin {
+    /// Returns the best source edge that introduced the callable.
+    pub const fn source_span(self) -> Option<Span> {
+        match self {
+            Self::Call { source_span, .. } | Self::Evidence { source_span, .. } => source_span,
+        }
+    }
+}
+
+/// One reachable foreign declaration with its closed logical signature.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlannedForeignFunction {
+    id: PlannedForeignFunctionID,
+    source: GenericLIRForeignFunctionDeclarationID,
+    display_name: String,
+    origin: PlannedExternalCallableOrigin,
+    parameter_types: Vec<CanonicalSpecializationTermID>,
+    return_type: CanonicalSpecializationTermID,
+    symbol_contract: PlannedForeignSymbolContractID,
+}
+
+impl PlannedForeignFunction {
+    /// Returns this declaration's identity in the owning plan.
+    pub const fn id(&self) -> PlannedForeignFunctionID {
+        self.id
+    }
+
+    /// Returns the exact generic-LIR declaration that entered reachability.
+    pub const fn source(&self) -> GenericLIRForeignFunctionDeclarationID {
+        self.source
+    }
+
+    /// Returns the source-facing Lace name used in diagnostics and dumps.
+    pub fn display_name(&self) -> &str {
+        &self.display_name
+    }
+
+    /// Returns the first graph edge that made the declaration reachable.
+    pub const fn origin(&self) -> PlannedExternalCallableOrigin {
+        self.origin
+    }
+
+    /// Returns closed logical parameter types, including direct Unit values.
+    pub fn parameter_types(&self) -> &[CanonicalSpecializationTermID] {
+        &self.parameter_types
+    }
+
+    /// Returns the closed logical result type, including direct Unit.
+    pub const fn return_type(&self) -> CanonicalSpecializationTermID {
+        self.return_type
+    }
+
+    /// Returns the canonical exact-symbol contract used by this declaration.
+    pub const fn symbol_contract(&self) -> PlannedForeignSymbolContractID {
+        self.symbol_contract
+    }
+}
+
+/// One reachable target operation with its closed authenticated signature.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlannedTargetOperation {
+    id: PlannedTargetOperationID,
+    source: GenericLIRTargetOperationDeclarationID,
+    origin: PlannedExternalCallableOrigin,
+    parameter_types: Vec<CanonicalSpecializationTermID>,
+    return_type: CanonicalSpecializationTermID,
+}
+
+impl PlannedTargetOperation {
+    /// Returns this operation's identity in the owning plan.
+    pub const fn id(&self) -> PlannedTargetOperationID {
+        self.id
+    }
+
+    /// Returns the exact generic-LIR operation that entered reachability.
+    pub const fn source(&self) -> GenericLIRTargetOperationDeclarationID {
+        self.source
+    }
+
+    /// Returns the first graph edge that made the operation reachable.
+    pub const fn origin(&self) -> PlannedExternalCallableOrigin {
+        self.origin
+    }
+
+    /// Returns closed logical parameter types, including direct Unit values.
+    pub fn parameter_types(&self) -> &[CanonicalSpecializationTermID] {
+        &self.parameter_types
+    }
+
+    /// Returns the closed logical result type, including direct Unit.
+    pub const fn return_type(&self) -> CanonicalSpecializationTermID {
+        self.return_type
+    }
+}
+
+/// One exact-symbol contract shared by compatible reachable declarations.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlannedForeignSymbolContract {
+    id: PlannedForeignSymbolContractID,
+    contract: LIRForeignSymbolContract,
+    first_declaration: PlannedForeignFunctionID,
+}
+
+impl PlannedForeignSymbolContract {
+    /// Returns this contract's canonical identity in the owning plan.
+    pub const fn id(&self) -> PlannedForeignSymbolContractID {
+        self.id
+    }
+
+    /// Returns the checked target, calling-convention, symbol, and ABI facts.
+    pub const fn contract(&self) -> &LIRForeignSymbolContract {
+        &self.contract
+    }
+
+    /// Returns the first reachable declaration that established inventory order.
+    pub const fn first_declaration(&self) -> PlannedForeignFunctionID {
+        self.first_declaration
+    }
 }
 
 /// One call edge retained in source instruction order.
@@ -550,9 +742,8 @@ impl CanonicalDeclarationReference {
 /// Function and generic references carry the canonical environments that close
 /// their enclosing binders. Foreign declarations and target operations have
 /// closed logical signatures already, so their program-owned identities cross
-/// this boundary without an invented substitution frame. They remain distinct
-/// here even though the current planner rejects them before constructing a
-/// [`PlannedCallable`].
+/// this boundary without an invented substitution frame. Reachability interns
+/// each such identity directly as the corresponding [`PlannedCallable`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum CanonicalRequirementImplementationReference {
     Function {
@@ -639,6 +830,10 @@ pub struct MonomorphizationPlan {
     empty_environment: CanonicalSpecializationEnvironmentID,
     roots: Vec<PlannedFunctionInstanceID>,
     instances: Vec<PlannedFunctionInstance>,
+    foreign_functions: Vec<PlannedForeignFunction>,
+    target_operations: Vec<PlannedTargetOperation>,
+    foreign_symbol_contracts: Vec<PlannedForeignSymbolContract>,
+    external_callables: Vec<PlannedExternalCallable>,
     structs: Vec<PlannedStructInstance>,
     terms: Vec<CanonicalSpecializationTerm>,
     environments: Vec<CanonicalSpecializationEnvironment>,
@@ -665,6 +860,59 @@ impl MonomorphizationPlan {
         (id.owner == self.id)
             .then(|| self.instances.get(id.index))
             .flatten()
+    }
+
+    /// Returns reachable foreign declarations in first-reachability order.
+    pub fn foreign_functions(&self) -> &[PlannedForeignFunction] {
+        &self.foreign_functions
+    }
+
+    /// Resolves a foreign identity only in its exact owning plan.
+    pub fn foreign_function(
+        &self,
+        id: PlannedForeignFunctionID,
+    ) -> Option<&PlannedForeignFunction> {
+        (id.owner == self.id)
+            .then(|| self.foreign_functions.get(id.index))
+            .flatten()
+            .filter(|foreign| foreign.id == id)
+    }
+
+    /// Returns reachable target operations in first-reachability order.
+    pub fn target_operations(&self) -> &[PlannedTargetOperation] {
+        &self.target_operations
+    }
+
+    /// Resolves a target-operation identity only in its exact owning plan.
+    pub fn target_operation(
+        &self,
+        id: PlannedTargetOperationID,
+    ) -> Option<&PlannedTargetOperation> {
+        (id.owner == self.id)
+            .then(|| self.target_operations.get(id.index))
+            .flatten()
+            .filter(|operation| operation.id == id)
+    }
+
+    /// Returns canonical reachable exact-symbol contracts in first-use order.
+    pub fn foreign_symbol_contracts(&self) -> &[PlannedForeignSymbolContract] {
+        &self.foreign_symbol_contracts
+    }
+
+    /// Resolves a canonical exact-symbol contract in this plan.
+    pub fn foreign_symbol_contract(
+        &self,
+        id: PlannedForeignSymbolContractID,
+    ) -> Option<&PlannedForeignSymbolContract> {
+        (id.owner == self.id)
+            .then(|| self.foreign_symbol_contracts.get(id.index))
+            .flatten()
+            .filter(|contract| contract.id == id)
+    }
+
+    /// Returns both external kinds in deterministic global discovery order.
+    pub fn external_callables(&self) -> &[PlannedExternalCallable] {
+        &self.external_callables
     }
 
     /// Returns reachable nominal instances in stable reservation order.
@@ -722,9 +970,11 @@ impl MonomorphizationPlan {
     }
 }
 
-/// Discovers the finite, closed graph of native function and nominal instances.
+/// Discovers the finite closed graph required by native publication.
 ///
-/// The request is atomic: a residual binder, abstract witness, recursively
+/// The graph contains Lace-defined function and nominal instances plus
+/// reachable bodyless callables and canonical foreign-symbol contracts. The
+/// request is atomic: a residual binder, abstract witness, recursively
 /// expanding key, or unsupported reachable runtime operation returns
 /// diagnostics and no partially usable plan.
 pub fn plan_monomorphic_specializations(
@@ -747,6 +997,15 @@ struct Planner<'program> {
     instances: Vec<PlannedFunctionInstance>,
     edges: Vec<Vec<PlanningEdge>>,
     keys: HashMap<MonomorphicSpecializationKey, PlannedFunctionInstanceID>,
+    foreign_functions: Vec<PlannedForeignFunction>,
+    foreign_function_keys:
+        HashMap<GenericLIRForeignFunctionDeclarationID, PlannedForeignFunctionID>,
+    target_operations: Vec<PlannedTargetOperation>,
+    target_operation_keys:
+        HashMap<GenericLIRTargetOperationDeclarationID, PlannedTargetOperationID>,
+    foreign_symbol_contracts: Vec<PlannedForeignSymbolContract>,
+    foreign_symbol_keys: HashMap<Vec<u8>, PlannedForeignSymbolContractID>,
+    external_callables: Vec<PlannedExternalCallable>,
     structs: Vec<PlannedStructInstance>,
     struct_keys: HashMap<PlannedStructSpecializationKey, PlannedStructInstanceID>,
     terms: Vec<CanonicalSpecializationTerm>,
@@ -788,6 +1047,13 @@ impl<'program> Planner<'program> {
             instances: Vec::new(),
             edges: Vec::new(),
             keys: HashMap::new(),
+            foreign_functions: Vec::new(),
+            foreign_function_keys: HashMap::new(),
+            target_operations: Vec::new(),
+            target_operation_keys: HashMap::new(),
+            foreign_symbol_contracts: Vec::new(),
+            foreign_symbol_keys: HashMap::new(),
+            external_callables: Vec::new(),
             structs: Vec::new(),
             struct_keys: HashMap::new(),
             terms: Vec::new(),
@@ -805,25 +1071,14 @@ impl<'program> Planner<'program> {
     fn run(mut self) -> Result<MonomorphizationPlan, MonomorphizationPlanningError> {
         self.reserve_roots();
 
-        // Discover the complete callable graph before asking whether its
-        // runtime types are representable. Bodyless call kinds are a missing
-        // specialization capability, not a runtime-type capability failure,
-        // so their complete source-ordered diagnostic batch takes precedence.
-        let mut external_call_diagnostics = Vec::new();
-        let mut diagnosed_source_calls = HashSet::new();
+        // Discover the complete callable graph before closing function bodies.
+        // Bodyless callables receive their own plan-owned identities and
+        // closed signatures; they do not masquerade as function instances or
+        // contribute recursive executable edges.
         let mut next = 0;
         while next < self.instances.len() {
-            self.discover_instance_reachability(
-                PlannedFunctionInstanceID::new(self.id, next),
-                &mut external_call_diagnostics,
-                &mut diagnosed_source_calls,
-            )?;
+            self.discover_instance_reachability(PlannedFunctionInstanceID::new(self.id, next))?;
             next += 1;
-        }
-        if !external_call_diagnostics.is_empty() {
-            return Err(MonomorphizationPlanningError {
-                diagnostics: external_call_diagnostics,
-            });
         }
 
         for index in 0..self.instances.len() {
@@ -845,6 +1100,10 @@ impl<'program> Planner<'program> {
             empty_environment: self.empty_environment,
             roots: self.roots,
             instances: self.instances,
+            foreign_functions: self.foreign_functions,
+            target_operations: self.target_operations,
+            foreign_symbol_contracts: self.foreign_symbol_contracts,
+            external_callables: self.external_callables,
             structs: self.structs,
             terms: self.terms,
             environments: self.environments,
@@ -915,6 +1174,133 @@ impl<'program> Planner<'program> {
         });
         self.edges.push(Vec::new());
         self.keys.insert(key, id);
+        id
+    }
+
+    /// Interns one reachable foreign declaration without inventing a body.
+    ///
+    /// The declaration's logical signature is already closed by semantic and
+    /// generic-LIR validation. Re-closing its terms here gives every later
+    /// phase plan-owned type identities, while the exact source declaration
+    /// remains the authority for names, labels, effects, and source evidence.
+    fn reserve_foreign_function(
+        &mut self,
+        source: GenericLIRForeignFunctionDeclarationID,
+        origin: PlannedExternalCallableOrigin,
+    ) -> Result<PlannedForeignFunctionID, MonomorphizationPlanningError> {
+        if let Some(existing) = self.foreign_function_keys.get(&source) {
+            return Ok(*existing);
+        }
+
+        let foreign = self
+            .program
+            .foreign_function_declaration(source)
+            .expect("a reachable foreign call names generic-LIR metadata");
+        let parameter_sources = foreign
+            .parameters()
+            .iter()
+            .map(|parameter| (parameter.type_().term(), Some(parameter.type_span())))
+            .collect::<Vec<_>>();
+        let return_source = foreign.signature().result_type().term();
+        let signature_span = Some(foreign.signature_span());
+        let symbol_contract = foreign.linkage().symbol_contract().clone();
+        let display_name = self
+            .program
+            .declaration(foreign.declaration())
+            .and_then(|declaration| self.program.binding(declaration.binding()))
+            .and_then(|binding| binding.name().text())
+            .expect("a foreign declaration has a source-facing binding name")
+            .to_owned();
+        let context = ClosingContext::default();
+        let parameter_types = parameter_sources
+            .into_iter()
+            .map(|(type_, span)| self.close_runtime_type(type_, &context, span))
+            .collect::<Result<Vec<_>, _>>()?;
+        let return_type = self.close_runtime_type(return_source, &context, signature_span)?;
+
+        let id = PlannedForeignFunctionID::new(self.id, self.foreign_functions.len());
+        let symbol_contract = self.reserve_foreign_symbol_contract(symbol_contract, id);
+        self.foreign_functions.push(PlannedForeignFunction {
+            id,
+            source,
+            display_name,
+            origin,
+            parameter_types,
+            return_type,
+            symbol_contract,
+        });
+        assert!(self.foreign_function_keys.insert(source, id).is_none());
+        self.external_callables
+            .push(PlannedExternalCallable::ForeignFunction(id));
+        Ok(id)
+    }
+
+    /// Interns one reachable authenticated target operation without a body.
+    fn reserve_target_operation(
+        &mut self,
+        source: GenericLIRTargetOperationDeclarationID,
+        origin: PlannedExternalCallableOrigin,
+    ) -> Result<PlannedTargetOperationID, MonomorphizationPlanningError> {
+        if let Some(existing) = self.target_operation_keys.get(&source) {
+            return Ok(*existing);
+        }
+
+        let operation = self
+            .program
+            .target_operation_declaration(source)
+            .expect("a reachable target call names authenticated generic-LIR metadata");
+        let parameter_sources = operation
+            .parameters()
+            .iter()
+            .map(|parameter| parameter.type_().term())
+            .collect::<Vec<_>>();
+        let return_source = operation.result_type().term();
+        let signature_span = Some(operation.signature_span());
+        let context = ClosingContext::default();
+        let parameter_types = parameter_sources
+            .into_iter()
+            .map(|type_| self.close_runtime_type(type_, &context, signature_span))
+            .collect::<Result<Vec<_>, _>>()?;
+        let return_type = self.close_runtime_type(return_source, &context, signature_span)?;
+
+        let id = PlannedTargetOperationID::new(self.id, self.target_operations.len());
+        self.target_operations.push(PlannedTargetOperation {
+            id,
+            source,
+            origin,
+            parameter_types,
+            return_type,
+        });
+        assert!(self.target_operation_keys.insert(source, id).is_none());
+        self.external_callables
+            .push(PlannedExternalCallable::TargetOperation(id));
+        Ok(id)
+    }
+
+    /// Canonicalizes the link-unit contract while preserving declaration identity.
+    fn reserve_foreign_symbol_contract(
+        &mut self,
+        contract: LIRForeignSymbolContract,
+        first_declaration: PlannedForeignFunctionID,
+    ) -> PlannedForeignSymbolContractID {
+        let symbol = contract.symbol().as_bytes().to_vec();
+        if let Some(existing) = self.foreign_symbol_keys.get(symbol.as_slice()) {
+            let existing_contract = &self.foreign_symbol_contracts[existing.index].contract;
+            assert_eq!(
+                existing_contract, &contract,
+                "equal exact foreign symbols retain one compatible checked contract"
+            );
+            return *existing;
+        }
+
+        let id = PlannedForeignSymbolContractID::new(self.id, self.foreign_symbol_contracts.len());
+        self.foreign_symbol_contracts
+            .push(PlannedForeignSymbolContract {
+                id,
+                contract,
+                first_declaration,
+            });
+        assert!(self.foreign_symbol_keys.insert(symbol, id).is_none());
         id
     }
 
@@ -1023,20 +1409,16 @@ impl<'program> Planner<'program> {
         Ok(self.reserve_struct_instance(source, type_))
     }
 
-    /// Follows callable and evidence edges without closing runtime carriers.
+    /// Follows callable and evidence edges before closing function bodies.
     ///
-    /// This first planning phase is deliberately narrower than native
-    /// representation closure. It can therefore report every reachable
-    /// foreign or target-operation call even when an operand's pointer-shaped
-    /// target type is itself not yet representable. A source instruction is
-    /// diagnosed only at its first reachable specialization; subsequent
-    /// instances still have their ordinary call edges followed so downstream
-    /// reachability is exact.
+    /// Defined functions contribute executable graph edges. Bodyless callables
+    /// instead enter their typed inventories at the first direct call or
+    /// evidence position that reaches them. Repeated generic specializations
+    /// reuse the same declaration identity without losing their per-instance
+    /// call records.
     fn discover_instance_reachability(
         &mut self,
         instance_id: PlannedFunctionInstanceID,
-        external_call_diagnostics: &mut Vec<Diagnostic>,
-        diagnosed_source_calls: &mut HashSet<GenericLIRValueID>,
     ) -> Result<(), MonomorphizationPlanningError> {
         let key = self.instances[instance_id.index].key;
         let function = self
@@ -1098,22 +1480,26 @@ impl<'program> Planner<'program> {
                         Some(PlannedCallable::Function(target))
                     }
                     GenericLIRCallableReference::ForeignFunction(foreign) => {
-                        if diagnosed_source_calls.insert(instruction.result()) {
-                            external_call_diagnostics.push(self.foreign_function_call_diagnostic(
-                                *foreign,
-                                instruction.source_span(),
-                            ));
-                        }
-                        None
+                        let target = self.reserve_foreign_function(
+                            *foreign,
+                            PlannedExternalCallableOrigin::Call {
+                                caller: instance_id,
+                                instruction: instruction.result(),
+                                source_span: instruction.source_span(),
+                            },
+                        )?;
+                        Some(PlannedCallable::ForeignFunction(target))
                     }
                     GenericLIRCallableReference::TargetOperation(operation) => {
-                        if diagnosed_source_calls.insert(instruction.result()) {
-                            external_call_diagnostics.push(self.target_operation_call_diagnostic(
-                                *operation,
-                                instruction.source_span(),
-                            ));
-                        }
-                        None
+                        let target = self.reserve_target_operation(
+                            *operation,
+                            PlannedExternalCallableOrigin::Call {
+                                caller: instance_id,
+                                instruction: instruction.result(),
+                                source_span: instruction.source_span(),
+                            },
+                        )?;
+                        Some(PlannedCallable::TargetOperation(target))
                     }
                 };
                 if let Some(target) = target {
@@ -1150,12 +1536,12 @@ impl<'program> Planner<'program> {
         }
     }
 
-    /// Closes runtime definition types after call-kind capability validation.
+    /// Closes runtime definition types after reachable callable discovery.
     ///
-    /// Reachability discovery has already recorded all supported call targets,
-    /// so this phase is a mechanical closure of body representation. Keeping it
-    /// separate is what prevents an unsupported pointer-shaped target type from
-    /// obscuring the more useful unsupported-call diagnostic.
+    /// Reachability has already assigned identities to every selected callable,
+    /// so this phase mechanically closes the executable body representation.
+    /// External signatures are closed when their bodyless identities are first
+    /// reserved and therefore do not participate in function-body traversal.
     fn close_instance_runtime(
         &mut self,
         instance_id: PlannedFunctionInstanceID,
@@ -1379,15 +1765,26 @@ impl<'program> Planner<'program> {
                 ));
             }
             CanonicalRequirementImplementationReference::ForeignFunction(foreign) => {
-                return Err(
-                    self.foreign_requirement_implementation_diagnostic(foreign, source_span)
-                );
+                let target = self.reserve_foreign_function(
+                    foreign,
+                    PlannedExternalCallableOrigin::Evidence {
+                        consumer,
+                        witness,
+                        source_span,
+                    },
+                )?;
+                return Ok(PlannedCallable::ForeignFunction(target));
             }
             CanonicalRequirementImplementationReference::TargetOperation(operation) => {
-                return Err(self.target_operation_requirement_implementation_diagnostic(
+                let target = self.reserve_target_operation(
                     operation,
-                    source_span,
-                ));
+                    PlannedExternalCallableOrigin::Evidence {
+                        consumer,
+                        witness,
+                        source_span,
+                    },
+                )?;
+                return Ok(PlannedCallable::TargetOperation(target));
             }
             CanonicalRequirementImplementationReference::KernelIntrinsic(intrinsic) => {
                 return Ok(PlannedCallable::KernelIntrinsic(intrinsic));
@@ -1997,128 +2394,6 @@ impl<'program> Planner<'program> {
             )],
         }
     }
-
-    /// Formats the two namespaces that identify one foreign callable to a reader.
-    ///
-    /// The Lace binding explains which declaration semantic checking selected;
-    /// the exact external symbol explains which native entity that declaration
-    /// will eventually invoke. Keeping this resolution in one place makes
-    /// direct-call and witness-target diagnostics describe the same identity.
-    fn foreign_function_diagnostic_identity(
-        &self,
-        foreign: GenericLIRForeignFunctionDeclarationID,
-    ) -> String {
-        let foreign = self
-            .program
-            .foreign_function_declaration(foreign)
-            .expect("a reachable foreign callable belongs to its generic LIR program");
-        let declaration = self
-            .program
-            .declaration(foreign.declaration())
-            .expect("a foreign declaration record retains its declaration content");
-        let binding = self
-            .program
-            .binding(declaration.binding())
-            .expect("foreign declaration content retains its logical binding");
-        let name = binding
-            .name()
-            .text()
-            .expect("a foreign function has a source-level binding name");
-        let symbol = foreign.linkage().symbol();
-        format!("foreign function `{name}` (symbol `{symbol}`)")
-    }
-
-    /// Returns the authenticated qualified name of one reachable target operation.
-    fn target_operation_diagnostic_name(
-        &self,
-        operation: GenericLIRTargetOperationDeclarationID,
-    ) -> &'static str {
-        self.program
-            .target_operation_declaration(operation)
-            .expect("a reachable target operation belongs to its generic LIR program")
-            .kind()
-            .qualified_name()
-    }
-
-    /// Builds one source-anchored diagnostic for the deferred later implementation boundary.
-    fn external_call_capability_diagnostic(
-        &self,
-        message: &str,
-        source_span: Option<Span>,
-        label: String,
-    ) -> Diagnostic {
-        let span = source_span.expect("reachable source generic LIR has a diagnostic anchor");
-        Diagnostic::new(Severity::Error, message, Label::new(span, label))
-            .with_note("monomorphic external-call sealing is deferred to later implementation")
-    }
-
-    /// Builds the deferred-lowering diagnostic for one reachable foreign call.
-    fn foreign_function_call_diagnostic(
-        &self,
-        foreign: GenericLIRForeignFunctionDeclarationID,
-        source_span: Option<Span>,
-    ) -> Diagnostic {
-        let identity = self.foreign_function_diagnostic_identity(foreign);
-        self.external_call_capability_diagnostic(
-            "native specialization cannot seal foreign function calls yet",
-            source_span,
-            format!(
-                "this reachable call to {identity} requires monomorphic external-call lowering"
-            ),
-        )
-    }
-
-    /// Builds the deferred-lowering diagnostic for one target operation call.
-    fn target_operation_call_diagnostic(
-        &self,
-        operation: GenericLIRTargetOperationDeclarationID,
-        source_span: Option<Span>,
-    ) -> Diagnostic {
-        let name = self.target_operation_diagnostic_name(operation);
-        self.external_call_capability_diagnostic(
-            "native specialization cannot seal target-operation calls yet",
-            source_span,
-            format!(
-                "this reachable call to `{name}` requires monomorphic target-operation lowering"
-            ),
-        )
-    }
-
-    /// Diagnoses a reachable witness entry whose selected target is foreign.
-    fn foreign_requirement_implementation_diagnostic(
-        &self,
-        foreign: GenericLIRForeignFunctionDeclarationID,
-        source_span: Option<Span>,
-    ) -> MonomorphizationPlanningError {
-        let identity = self.foreign_function_diagnostic_identity(foreign);
-        MonomorphizationPlanningError {
-            diagnostics: vec![self.external_call_capability_diagnostic(
-                "native specialization cannot seal a foreign-function protocol requirement implementation",
-                source_span,
-                format!(
-                    "this call makes conformance evidence selecting {identity} reachable"
-                ),
-            )],
-        }
-    }
-
-    /// Diagnoses a reachable witness entry whose selected target is target-provided.
-    fn target_operation_requirement_implementation_diagnostic(
-        &self,
-        operation: GenericLIRTargetOperationDeclarationID,
-        source_span: Option<Span>,
-    ) -> MonomorphizationPlanningError {
-        let name = self.target_operation_diagnostic_name(operation);
-        MonomorphizationPlanningError {
-            diagnostics: vec![self.external_call_capability_diagnostic(
-                "native specialization cannot seal a target-operation protocol requirement implementation",
-                source_span,
-                format!(
-                    "this call makes conformance evidence selecting target operation `{name}` reachable"
-                ),
-            )],
-        }
-    }
 }
 
 impl MonomorphizationPlan {
@@ -2140,7 +2415,7 @@ impl MonomorphizationPlan {
                 PlannedFunctionInstanceID::new(self.id, index),
                 "planned instance identity matches its arena slot"
             );
-            program
+            let function = program
                 .function(instance.key.template)
                 .expect("a specialization key names a program-owned template");
             self.environment(instance.key.environment)
@@ -2169,11 +2444,12 @@ impl MonomorphizationPlan {
                     witness.requirements.len(),
                     "planned evidence preserves every positional requirement target"
                 );
-                for target in &evidence.requirement_targets {
-                    if let PlannedCallable::Function(target) = target {
-                        self.instance(*target)
-                            .expect("a planned evidence target belongs to the same graph");
-                    }
+                for (mapping, target) in witness
+                    .requirements()
+                    .iter()
+                    .zip(&evidence.requirement_targets)
+                {
+                    self.assert_callable_matches_requirement(mapping.implementation(), *target);
                 }
             }
             for call in &instance.calls {
@@ -2182,18 +2458,22 @@ impl MonomorphizationPlan {
                     instance.key.template,
                     "a planned call instruction belongs to its source template"
                 );
-                if let PlannedCallable::Function(target) = call.target {
-                    self.instance(target)
-                        .expect("a planned call target belongs to the same plan");
-                }
+                let source_instruction = function
+                    .blocks()
+                    .iter()
+                    .flat_map(|block| block.instructions())
+                    .find(|instruction| instruction.result() == call.instruction)
+                    .expect("a planned call retains its exact source instruction");
+                let GenericLIRInstructionKind::Call { callable, .. } = source_instruction.kind()
+                else {
+                    panic!("a planned call identity denotes a source call instruction")
+                };
+                self.assert_callable_matches_source(*callable, call.target);
             }
             let closure = instance
                 .closure
                 .as_ref()
                 .expect("every planned instance was traversed before publication");
-            let function = program
-                .function(instance.key.template)
-                .expect("a specialization key names a program-owned template");
             assert_eq!(closure.parameter_types.len(), function.parameters().len());
             assert_eq!(closure.blocks.len(), function.blocks().len());
             for (closed, source) in closure.blocks.iter().zip(function.blocks()) {
@@ -2315,6 +2595,378 @@ impl MonomorphizationPlan {
             self.instance(*root)
                 .expect("a monomorphization root belongs to its plan");
         }
+        // Calls and evidence above first prove their exact source-to-plan
+        // correspondence. The external inventory audit can then consume that
+        // trusted graph to replay global first-reachability order.
+        self.assert_external_callable_invariants(program);
+    }
+
+    /// Proves the bodyless arenas, symbol interning, and global order together.
+    fn assert_external_callable_invariants(&self, program: &GenericLIRProgram) {
+        let mut source_foreign = HashSet::new();
+        for (index, foreign) in self.foreign_functions.iter().enumerate() {
+            assert_eq!(
+                foreign.id,
+                PlannedForeignFunctionID::new(self.id, index),
+                "a planned foreign function occupies its owner-qualified arena slot"
+            );
+            assert!(
+                source_foreign.insert(foreign.source),
+                "one generic-LIR foreign declaration has one planned identity"
+            );
+            let source = program
+                .foreign_function_declaration(foreign.source)
+                .expect("a planned foreign function retains its generic-LIR declaration");
+            assert_eq!(foreign.parameter_types.len(), source.parameters().len());
+            for type_ in &foreign.parameter_types {
+                self.term(*type_)
+                    .expect("a planned foreign parameter type belongs to its plan");
+            }
+            self.term(foreign.return_type)
+                .expect("a planned foreign result type belongs to its plan");
+            let symbol = self
+                .foreign_symbol_contract(foreign.symbol_contract)
+                .expect("a planned foreign function names its plan's symbol contract");
+            assert_eq!(
+                symbol.contract(),
+                source.linkage().symbol_contract(),
+                "a planned foreign linkage retains the exact checked symbol contract"
+            );
+            self.assert_external_origin(
+                program,
+                foreign.origin,
+                PlannedCallable::ForeignFunction(foreign.id),
+            );
+        }
+
+        let mut source_operations = HashSet::new();
+        for (index, operation) in self.target_operations.iter().enumerate() {
+            assert_eq!(
+                operation.id,
+                PlannedTargetOperationID::new(self.id, index),
+                "a planned target operation occupies its owner-qualified arena slot"
+            );
+            assert!(
+                source_operations.insert(operation.source),
+                "one generic-LIR target operation has one planned identity"
+            );
+            let source = program
+                .target_operation_declaration(operation.source)
+                .expect("a planned target operation retains authenticated source metadata");
+            assert_eq!(operation.parameter_types.len(), source.parameters().len());
+            for type_ in &operation.parameter_types {
+                self.term(*type_)
+                    .expect("a planned target-operation parameter type belongs to its plan");
+            }
+            self.term(operation.return_type)
+                .expect("a planned target-operation result type belongs to its plan");
+            self.assert_external_origin(
+                program,
+                operation.origin,
+                PlannedCallable::TargetOperation(operation.id),
+            );
+        }
+
+        let mut symbol_names = HashSet::new();
+        for (index, symbol) in self.foreign_symbol_contracts.iter().enumerate() {
+            assert_eq!(
+                symbol.id,
+                PlannedForeignSymbolContractID::new(self.id, index),
+                "a planned symbol contract occupies its owner-qualified arena slot"
+            );
+            assert!(
+                symbol_names.insert(symbol.contract.symbol().as_bytes()),
+                "planned foreign symbol contracts have unique exact byte names"
+            );
+            let first = self
+                .foreign_function(symbol.first_declaration)
+                .expect("a symbol contract's first declaration belongs to its plan");
+            assert_eq!(first.symbol_contract, symbol.id);
+            assert_eq!(
+                program
+                    .foreign_function_declaration(first.source)
+                    .expect("a first foreign declaration retains generic-LIR metadata")
+                    .linkage()
+                    .symbol_contract(),
+                symbol.contract(),
+            );
+        }
+
+        // Replay the planner's public graph order: each instance exposes
+        // evidence before source calls, and instance arena order is the
+        // reachability worklist order. Keeping only the first occurrence of an
+        // external identity reconstructs the cross-kind discovery ledger
+        // without depending on either kind-specific arena.
+        let mut replayed_ledger = Vec::new();
+        let mut replayed_origins = Vec::new();
+        let mut replayed_identities = HashSet::new();
+        for instance in &self.instances {
+            let function = program
+                .function(instance.key.template)
+                .expect("a planned instance retains its generic-LIR template");
+            let evidence_source_span = match instance.origin {
+                PlannedFunctionOrigin::Root { source_span, .. }
+                | PlannedFunctionOrigin::Call { source_span, .. }
+                | PlannedFunctionOrigin::Evidence { source_span, .. } => {
+                    source_span.or(function.source_span())
+                }
+            };
+            for evidence in &instance.evidence {
+                for target in &evidence.requirement_targets {
+                    let Some(external) = PlannedExternalCallable::from_callable(*target) else {
+                        continue;
+                    };
+                    if replayed_identities.insert(external) {
+                        replayed_ledger.push(external);
+                        replayed_origins.push((
+                            external,
+                            PlannedExternalCallableOrigin::Evidence {
+                                consumer: instance.id,
+                                witness: evidence.witness,
+                                source_span: evidence_source_span,
+                            },
+                        ));
+                    }
+                }
+            }
+            for call in &instance.calls {
+                let Some(external) = PlannedExternalCallable::from_callable(call.target) else {
+                    continue;
+                };
+                if replayed_identities.insert(external) {
+                    let source_span = function
+                        .blocks()
+                        .iter()
+                        .flat_map(|block| block.instructions())
+                        .find(|instruction| instruction.result() == call.instruction)
+                        .expect("a planned external call retains its source instruction")
+                        .source_span();
+                    replayed_ledger.push(external);
+                    replayed_origins.push((
+                        external,
+                        PlannedExternalCallableOrigin::Call {
+                            caller: instance.id,
+                            instruction: call.instruction,
+                            source_span,
+                        },
+                    ));
+                }
+            }
+        }
+        assert_eq!(
+            self.external_callables, replayed_ledger,
+            "the external ledger preserves global first-reachability order"
+        );
+        for (callable, expected_origin) in replayed_origins {
+            let retained_origin = match callable {
+                PlannedExternalCallable::ForeignFunction(id) => {
+                    self.foreign_function(id)
+                        .expect("the replayed foreign identity belongs to this plan")
+                        .origin
+                }
+                PlannedExternalCallable::TargetOperation(id) => {
+                    self.target_operation(id)
+                        .expect("the replayed target-operation identity belongs to this plan")
+                        .origin
+                }
+            };
+            assert_eq!(
+                retained_origin, expected_origin,
+                "a planned external origin is its exact first-reachability edge"
+            );
+        }
+
+        let expected_inventory = self
+            .foreign_functions
+            .iter()
+            .map(|foreign| PlannedExternalCallable::ForeignFunction(foreign.id))
+            .chain(
+                self.target_operations
+                    .iter()
+                    .map(|operation| PlannedExternalCallable::TargetOperation(operation.id)),
+            )
+            .collect::<HashSet<_>>();
+        let actual = self
+            .external_callables
+            .iter()
+            .copied()
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            self.external_callables.len(),
+            expected_inventory.len(),
+            "the external first-reachability ledger contains each declaration once"
+        );
+        assert_eq!(
+            actual, expected_inventory,
+            "the external first-reachability ledger contains every typed inventory entry"
+        );
+        for callable in &self.external_callables {
+            match callable {
+                PlannedExternalCallable::ForeignFunction(id) => {
+                    self.foreign_function(*id)
+                        .expect("the external ledger resolves each planned foreign identity");
+                }
+                PlannedExternalCallable::TargetOperation(id) => {
+                    self.target_operation(*id)
+                        .expect("the external ledger resolves each planned target identity");
+                }
+            }
+        }
+    }
+
+    /// Checks that the retained first edge resolves and selects this identity.
+    fn assert_external_origin(
+        &self,
+        program: &GenericLIRProgram,
+        origin: PlannedExternalCallableOrigin,
+        callable: PlannedCallable,
+    ) {
+        match origin {
+            PlannedExternalCallableOrigin::Call {
+                caller,
+                instruction,
+                ..
+            } => {
+                let caller = self
+                    .instance(caller)
+                    .expect("a planned external call origin belongs to the same plan");
+                assert_eq!(instruction.function(), caller.key.template);
+                let instruction = program
+                    .function(caller.key.template)
+                    .expect("an external call origin retains its generic-LIR template")
+                    .blocks()
+                    .iter()
+                    .flat_map(|block| block.instructions())
+                    .find(|candidate| candidate.result() == instruction)
+                    .expect("an external origin names its exact source instruction");
+                let GenericLIRInstructionKind::Call {
+                    callable: source, ..
+                } = instruction.kind()
+                else {
+                    panic!("an external call origin names a source call")
+                };
+                self.assert_callable_matches_source(*source, callable);
+            }
+            PlannedExternalCallableOrigin::Evidence {
+                consumer, witness, ..
+            } => {
+                self.instance(consumer)
+                    .expect("a planned external evidence origin belongs to the same plan");
+                let witness = self
+                    .witness(witness)
+                    .expect("a planned external evidence origin retains its closed witness");
+                assert!(
+                    witness.requirements().iter().any(|mapping| {
+                        self.requirement_implementation_matches_callable(
+                            mapping.implementation(),
+                            callable,
+                        )
+                    }),
+                    "an external evidence origin's witness selects that exact declaration"
+                );
+            }
+        }
+    }
+
+    fn assert_callable_matches_source(
+        &self,
+        source: GenericLIRCallableReference,
+        planned: PlannedCallable,
+    ) {
+        match (source, planned) {
+            (GenericLIRCallableReference::Function(source), PlannedCallable::Function(target)) => {
+                let target = self
+                    .instance(target)
+                    .expect("a planned call target belongs to the same plan");
+                assert_eq!(
+                    target.key.template,
+                    source.template(),
+                    "a planned function call retains its selected source template"
+                );
+            }
+            (
+                GenericLIRCallableReference::ForeignFunction(source),
+                PlannedCallable::ForeignFunction(target),
+            ) => assert_eq!(
+                self.foreign_function(target)
+                    .expect("a planned external call targets its own plan")
+                    .source,
+                source,
+                "a planned call retains the external declaration selected in generic LIR"
+            ),
+            (
+                GenericLIRCallableReference::TargetOperation(source),
+                PlannedCallable::TargetOperation(target),
+            ) => assert_eq!(
+                self.target_operation(target)
+                    .expect("a planned external call targets its own plan")
+                    .source,
+                source,
+                "a planned call retains the external declaration selected in generic LIR"
+            ),
+            (
+                GenericLIRCallableReference::KernelIntrinsic(source),
+                PlannedCallable::KernelIntrinsic(target),
+            ) => assert_eq!(source, target),
+            _ => panic!("a planned call retains the callable kind selected in generic LIR"),
+        }
+    }
+
+    fn assert_callable_matches_requirement(
+        &self,
+        source: CanonicalRequirementImplementationReference,
+        planned: PlannedCallable,
+    ) {
+        let belongs_to_plan = match planned {
+            PlannedCallable::Function(id) => self.instance(id).is_some(),
+            PlannedCallable::ForeignFunction(id) => self.foreign_function(id).is_some(),
+            PlannedCallable::TargetOperation(id) => self.target_operation(id).is_some(),
+            PlannedCallable::KernelIntrinsic(_) => true,
+        };
+        assert!(
+            belongs_to_plan,
+            "planned evidence targets belong to the same plan"
+        );
+        assert!(
+            self.requirement_implementation_matches_callable(source, planned),
+            "planned evidence retains each exact positional requirement target"
+        );
+    }
+
+    fn requirement_implementation_matches_callable(
+        &self,
+        source: CanonicalRequirementImplementationReference,
+        planned: PlannedCallable,
+    ) -> bool {
+        match (source, planned) {
+            (
+                CanonicalRequirementImplementationReference::Function {
+                    template,
+                    environment,
+                },
+                PlannedCallable::Function(target),
+            ) => self.instance(target).is_some_and(|target| {
+                target.key.template == template && target.key.environment == environment
+            }),
+            (
+                CanonicalRequirementImplementationReference::ForeignFunction(source),
+                PlannedCallable::ForeignFunction(target),
+            ) => self
+                .foreign_function(target)
+                .is_some_and(|target| target.source == source),
+            (
+                CanonicalRequirementImplementationReference::TargetOperation(source),
+                PlannedCallable::TargetOperation(target),
+            ) => self
+                .target_operation(target)
+                .is_some_and(|target| target.source == source),
+            (
+                CanonicalRequirementImplementationReference::KernelIntrinsic(source),
+                PlannedCallable::KernelIntrinsic(target),
+            ) => source == target,
+            (CanonicalRequirementImplementationReference::Generic { .. }, _) => false,
+            _ => false,
+        }
     }
 }
 
@@ -2329,6 +2981,9 @@ fn signed_value_fits(value: i128, bit_width: u16) -> bool {
     let limit = 1_i128 << magnitude_bits;
     (-limit..limit).contains(&value)
 }
+
+#[cfg(test)]
+mod external_callable_contract;
 
 #[cfg(test)]
 mod tests {
@@ -2356,78 +3011,7 @@ mod tests {
                             target(c_equal) func equal(left lhs: Int, right rhs: Int) -> Bool;\n";
 
     #[test]
-    fn reachable_bodyless_calls_form_one_evaluation_order_diagnostic_batch() {
-        let Some(program) = lower_with_c(
-            "import C\n\
-             foreign(\"C\", symbol: \"inner_symbol\") unsafe func inner();\n\
-             foreign(\"C\", symbol: \"outer_symbol\") unsafe func outer(value: Unit);\n\
-             foreign(\"C\", symbol: \"consume_symbol\") unsafe func consume(value: C.Int);\n\
-             func nested() -> Unit {\n\
-                 return unsafe outer(unsafe inner())\n\
-             }\n\
-             func main() -> Int32 {\n\
-                 unsafe consume(0)\n\
-                 let _ = C.equal(left: 0, right: 0)\n\
-                 return 0\n\
-             }\n",
-        ) else {
-            return;
-        };
-
-        let error = plan_monomorphic_specializations(&program)
-            .expect_err("the atomic plan should stop at its bodyless-call capability boundary");
-        let diagnostics = error.diagnostics();
-        assert_eq!(
-            diagnostics.len(),
-            4,
-            "planning should report every reachable source call before returning"
-        );
-        let expected = [
-            (
-                "native specialization cannot seal foreign function calls yet",
-                "this reachable call to foreign function `inner` (symbol `inner_symbol`) requires monomorphic external-call lowering",
-            ),
-            (
-                "native specialization cannot seal foreign function calls yet",
-                "this reachable call to foreign function `outer` (symbol `outer_symbol`) requires monomorphic external-call lowering",
-            ),
-            (
-                "native specialization cannot seal foreign function calls yet",
-                "this reachable call to foreign function `consume` (symbol `consume_symbol`) requires monomorphic external-call lowering",
-            ),
-            (
-                "native specialization cannot seal target-operation calls yet",
-                "this reachable call to `C.equal` requires monomorphic target-operation lowering",
-            ),
-        ];
-        for (diagnostic, (message, label)) in diagnostics.iter().zip(expected) {
-            assert_eq!(diagnostic.message(), message);
-            assert_eq!(diagnostic.primary().message(), label);
-            assert_eq!(
-                diagnostic
-                    .notes()
-                    .iter()
-                    .map(|note| note.message())
-                    .collect::<Vec<_>>(),
-                ["monomorphic external-call sealing is deferred to later implementation"]
-            );
-        }
-        let starts = diagnostics
-            .iter()
-            .map(|diagnostic| diagnostic.primary().span().start().offset())
-            .collect::<Vec<_>>();
-        assert!(
-            starts[0] > starts[1],
-            "the nested inner call should be diagnosed before its enclosing call even though its token starts later"
-        );
-        assert!(
-            starts[1] < starts[2] && starts[2] < starts[3],
-            "independent calls should otherwise retain source instruction order"
-        );
-    }
-
-    #[test]
-    fn an_unreached_generic_bodyless_call_does_not_block_planning() {
+    fn an_unreached_generic_bodyless_call_does_not_enter_the_plan() {
         let Some(program) = lower_with_c(
             "import C\n\
              foreign(\"C\", symbol: \"dormant_symbol\") unsafe func dormant_call();\n\
@@ -2441,7 +3025,11 @@ mod tests {
         };
 
         let plan = plan_monomorphic_specializations(&program)
-            .expect("an unreached generic body must not participate in capability validation");
+            .expect("an unreached generic body should not affect the finite reachable graph");
+        assert!(plan.foreign_functions().is_empty());
+        assert!(plan.target_operations().is_empty());
+        assert!(plan.foreign_symbol_contracts().is_empty());
+        assert!(plan.external_callables().is_empty());
         assert!(plan.instances().iter().all(|instance| {
             let function = program
                 .function(instance.key().template())
@@ -2454,35 +3042,6 @@ mod tests {
                 .and_then(|binding| binding.name().text())
                 != Some("dormant")
         }));
-    }
-
-    #[test]
-    fn one_source_call_is_diagnosed_once_across_reachable_specializations() {
-        let Some(program) = lower_with_c(
-            "import C\n\
-             foreign(\"C\", symbol: \"shared_symbol\") unsafe func shared_call();\n\
-             func relay<T>(value: T) -> T {\n\
-                 unsafe shared_call()\n\
-                 return value\n\
-             }\n\
-             func main() -> Int32 {\n\
-                 let _ = relay<Unit>(())\n\
-                 let _ = relay<Bool>(true)\n\
-                 return 0\n\
-             }\n",
-        ) else {
-            return;
-        };
-
-        let error = plan_monomorphic_specializations(&program)
-            .expect_err("both relay instances reach the same unsupported source call");
-        let [diagnostic] = error.diagnostics() else {
-            panic!("specialization multiplicity must not duplicate a source-call diagnostic")
-        };
-        assert_eq!(
-            diagnostic.primary().message(),
-            "this reachable call to foreign function `shared_call` (symbol `shared_symbol`) requires monomorphic external-call lowering"
-        );
     }
 
     #[test]

@@ -20,15 +20,15 @@ use crate::{
     GenericLIRBuiltinType, GenericLIRCallableReference, GenericLIRCompileTimeIntrinsic,
     GenericLIRCompileTimeTermID, GenericLIRCompileTimeTermKind, GenericLIRConcreteValue,
     GenericLIRDeclarationID, GenericLIRDeclarationKind, GenericLIRDeclarationReference,
-    GenericLIREvidence, GenericLIRForeignABIResult, GenericLIRForeignABIValueType,
-    GenericLIRForeignFunctionDeclaration, GenericLIRFunction, GenericLIRFunctionReference,
-    GenericLIRGeneric, GenericLIRGenericReference, GenericLIRImplementationKind,
-    GenericLIRImplementationReference, GenericLIRInstruction, GenericLIRInstructionKind,
-    GenericLIRKernelIntrinsic, GenericLIRModule, GenericLIRProgram, GenericLIRProtocolConstructor,
-    GenericLIRProtocolPropositionID, GenericLIRRequirementImplementationReference,
-    GenericLIRStructDefinition, GenericLIRSubstitutionEnvironmentID,
-    GenericLIRSubstitutionEnvironmentKind, GenericLIRSynthesizedBindingRole, GenericLIRTerminator,
-    GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID,
+    GenericLIREvidence, GenericLIRForeignFunctionDeclaration, GenericLIRFunction,
+    GenericLIRFunctionReference, GenericLIRGeneric, GenericLIRGenericReference,
+    GenericLIRImplementationKind, GenericLIRImplementationReference, GenericLIRInstruction,
+    GenericLIRInstructionKind, GenericLIRKernelIntrinsic, GenericLIRModule, GenericLIRProgram,
+    GenericLIRProtocolConstructor, GenericLIRProtocolPropositionID,
+    GenericLIRRequirementImplementationReference, GenericLIRStructDefinition,
+    GenericLIRSubstitutionEnvironmentID, GenericLIRSubstitutionEnvironmentKind,
+    GenericLIRSynthesizedBindingRole, GenericLIRTerminator, GenericLIRTerminatorKind,
+    GenericLIRType, GenericLIRValueID, LIRForeignABIResult, LIRForeignABIValueType,
 };
 
 /// Formats one complete generic LIR program as a deterministic debug tree.
@@ -1174,9 +1174,9 @@ fn builtin_type_name(type_: GenericLIRBuiltinType) -> &'static str {
 }
 
 /// Returns one stable reader-facing ABI type spelling for debug presentation.
-fn render_foreign_abi_value_type(type_: GenericLIRForeignABIValueType) -> String {
+fn render_foreign_abi_value_type(type_: LIRForeignABIValueType) -> String {
     match type_ {
-        GenericLIRForeignABIValueType::Integer(layout) => {
+        LIRForeignABIValueType::Integer(layout) => {
             let signedness = match layout.signedness() {
                 IntegerSignedness::Signed => "signed",
                 IntegerSignedness::Unsigned => "unsigned",
@@ -1187,7 +1187,7 @@ fn render_foreign_abi_value_type(type_: GenericLIRForeignABIValueType) -> String
                 layout.alignment_in_bytes(),
             )
         }
-        GenericLIRForeignABIValueType::Pointer(layout) => format!(
+        LIRForeignABIValueType::Pointer(layout) => format!(
             "{}-bit pointer, {}-byte alignment",
             layout.bit_width(),
             layout.alignment_in_bytes(),
@@ -1196,10 +1196,10 @@ fn render_foreign_abi_value_type(type_: GenericLIRForeignABIValueType) -> String
 }
 
 /// Returns one stable reader-facing ABI result spelling for debug presentation.
-fn render_foreign_abi_result(result: GenericLIRForeignABIResult) -> String {
+fn render_foreign_abi_result(result: LIRForeignABIResult) -> String {
     match result {
-        GenericLIRForeignABIResult::Void => "void".to_owned(),
-        GenericLIRForeignABIResult::Direct(type_) => render_foreign_abi_value_type(type_),
+        LIRForeignABIResult::Void => "void".to_owned(),
+        LIRForeignABIResult::Direct(type_) => render_foreign_abi_value_type(type_),
     }
 }
 

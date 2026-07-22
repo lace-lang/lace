@@ -19,6 +19,78 @@ use crate::{
 /// Renders only facts owned by a sealed monomorphic program.
 pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
     let mut output = String::new();
+    for contract in program.reachable_foreign_symbol_contracts() {
+        writeln!(
+            output,
+            "foreign_symbol symbol<{}> `{}` [{:?}]",
+            contract.id().index(),
+            contract.symbol(),
+            contract.calling_convention(),
+        )
+        .expect("writing to a string cannot fail");
+    }
+    for foreign in program.foreign_functions() {
+        let contract = program
+            .foreign_symbol_contract(foreign.linkage().symbol_contract())
+            .expect("a rendered foreign linkage belongs to its program");
+        let parameters = foreign
+            .signature()
+            .parameters()
+            .iter()
+            .map(|parameter| {
+                let type_ = format_type(program, parameter.type_());
+                parameter
+                    .external_label()
+                    .map_or(type_.clone(), |label| format!("{label}: {type_}"))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(
+            output,
+            "{}foreign {}@foreign<{}> [symbol: `{}`, contract: symbol<{}>]({parameters}) -> {}",
+            if foreign
+                .signature()
+                .effects()
+                .requires_unsafe_authorization()
+            {
+                "unsafe "
+            } else {
+                ""
+            },
+            foreign.display_name(),
+            foreign.id().index(),
+            contract.symbol(),
+            contract.id().index(),
+            format_type(program, foreign.signature().result_type()),
+        )
+        .expect("writing to a string cannot fail");
+    }
+    for operation in program.target_operations() {
+        let parameters = operation
+            .parameters()
+            .iter()
+            .map(|parameter| {
+                let type_ = format_type(program, parameter.type_());
+                parameter
+                    .external_label()
+                    .map_or(type_.clone(), |label| format!("{label}: {type_}"))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(
+            output,
+            "{}target {}@target<{}>({parameters}) -> {}",
+            if operation.effects().requires_unsafe_authorization() {
+                "unsafe "
+            } else {
+                ""
+            },
+            operation.kind().qualified_name(),
+            operation.id().index(),
+            format_type(program, operation.result_type()),
+        )
+        .expect("writing to a string cannot fail");
+    }
     for definition in program.struct_definitions() {
         writeln!(
             output,
@@ -306,6 +378,26 @@ fn format_callable(program: &MonomorphicLIRProgram, callable: MonomorphicLIRCall
             .expect("a rendered callable belongs to its monomorphic program")
             .linkage_name()
             .to_owned(),
+        MonomorphicLIRCallable::ForeignFunction(foreign) => {
+            let foreign = program
+                .foreign_function(foreign)
+                .expect("a rendered foreign callable belongs to its monomorphic program");
+            format!(
+                "foreign {}@foreign<{}>",
+                foreign.display_name(),
+                foreign.id().index()
+            )
+        }
+        MonomorphicLIRCallable::TargetOperation(operation) => {
+            let operation = program
+                .target_operation(operation)
+                .expect("a rendered target callable belongs to its monomorphic program");
+            format!(
+                "target {}@target<{}>",
+                operation.kind().qualified_name(),
+                operation.id().index()
+            )
+        }
         MonomorphicLIRCallable::KernelIntrinsic(intrinsic) => {
             format!("kernel::{}", intrinsic.stable_code())
         }

@@ -50,18 +50,17 @@
 //!
 
 use std::collections::HashSet;
-use std::fmt::{self, Write as _};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lace_sema::EnvironmentModuleRole;
 use lace_source::Span;
-use lace_target::{
-    ABIIntegerLayout, ABIPointerLayout, ForeignCallingConvention, TargetDescription,
-};
+use lace_target::{ForeignCallingConvention, TargetDescription};
 
 use crate::{
     GenericLIRFieldID, GenericLIRStoredField, GenericLIRStructDefinition,
-    GenericLIRStructFieldInitializer, GenericLIRStructID,
+    GenericLIRStructFieldInitializer, GenericLIRStructID, LIRForeignABICompatibilitySignature,
+    LIRForeignABILoweringSignature, LIRForeignABIParameterSlot, LIRForeignABIResult,
+    LIRForeignABIValueType, LIRForeignSymbolContract, LIRForeignSymbolName,
 };
 
 static NEXT_GENERIC_LIR_PROGRAM_ID: AtomicU64 = AtomicU64::new(1);
@@ -873,7 +872,7 @@ impl GenericLIRProgram {
     /// and the independently checked external-symbol contract.
     fn assert_foreign_function_declaration_invariants(&self) {
         let mut first_contract_by_symbol =
-            std::collections::HashMap::<&[u8], &GenericLIRForeignSymbolContract>::new();
+            std::collections::HashMap::<&[u8], &LIRForeignSymbolContract>::new();
 
         for foreign in &self.foreign_function_declarations {
             self.assert_foreign_function_declaration_invariant(foreign);
@@ -1928,7 +1927,7 @@ fn assert_foreign_abi_projection(
         .enumerate()
         .filter_map(|(ordinal, parameter)| {
             foreign_abi_value_type_for_logical_type(program, parameter.type_()).map(|abi_type| {
-                GenericLIRForeignABIParameterSlot {
+                LIRForeignABIParameterSlot {
                     logical_parameter_ordinal: ordinal,
                     abi_type,
                 }
@@ -1942,8 +1941,8 @@ fn assert_foreign_abi_projection(
     );
 
     let expected_result = foreign_abi_value_type_for_logical_type(program, logical.result_type())
-        .map_or(GenericLIRForeignABIResult::Void, |abi_type| {
-            GenericLIRForeignABIResult::Direct(abi_type)
+        .map_or(LIRForeignABIResult::Void, |abi_type| {
+            LIRForeignABIResult::Direct(abi_type)
         });
     assert_eq!(foreign.abi_lowering_signature().result(), expected_result);
 
@@ -1967,7 +1966,7 @@ fn assert_foreign_abi_projection(
 fn foreign_abi_value_type_for_logical_type(
     program: &GenericLIRProgram,
     type_: GenericLIRType,
-) -> Option<GenericLIRForeignABIValueType> {
+) -> Option<LIRForeignABIValueType> {
     let target = program.target_description();
     let term = program
         .term(type_.term())
@@ -1979,25 +1978,25 @@ fn foreign_abi_value_type_for_logical_type(
         GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::TargetCarrierType(
             carrier,
         )) => match carrier {
-            GenericLIRTargetCarrier::CInt => Some(GenericLIRForeignABIValueType::Integer(
+            GenericLIRTargetCarrier::CInt => Some(LIRForeignABIValueType::Integer(
                 target
                     .c_abi()
                     .expect("C.Int requires selected C ABI facts")
                     .int(),
             )),
-            GenericLIRTargetCarrier::CSize => Some(GenericLIRForeignABIValueType::Integer(
+            GenericLIRTargetCarrier::CSize => Some(LIRForeignABIValueType::Integer(
                 target
                     .c_abi()
                     .expect("C.Size requires selected C ABI facts")
                     .size(),
             )),
-            GenericLIRTargetCarrier::CRawPointer => Some(GenericLIRForeignABIValueType::Pointer(
+            GenericLIRTargetCarrier::CRawPointer => Some(LIRForeignABIValueType::Pointer(
                 target
                     .c_abi()
                     .expect("C.RawPtr requires selected C ABI facts")
                     .pointer(),
             )),
-            GenericLIRTargetCarrier::POSIXSSize => Some(GenericLIRForeignABIValueType::Integer(
+            GenericLIRTargetCarrier::POSIXSSize => Some(LIRForeignABIValueType::Integer(
                 target
                     .posix_abi()
                     .expect("POSIX.SSize requires selected POSIX ABI facts")
@@ -2005,7 +2004,7 @@ fn foreign_abi_value_type_for_logical_type(
             )),
         },
         GenericLIRCompileTimeTermKind::TargetPointerType { .. } => {
-            Some(GenericLIRForeignABIValueType::Pointer(
+            Some(LIRForeignABIValueType::Pointer(
                 target
                     .c_abi()
                     .expect("C.Ptr requires selected C ABI facts")
@@ -2730,180 +2729,10 @@ impl GenericLIRTargetOperationParameter {
     }
 }
 
-/// Exact decoded bytes of one foreign symbol in generic LIR.
-///
-/// Symbol identity is byte-oriented even though the initial source spelling
-/// decodes to UTF-8. Keeping this phase-owned value distinct from a Lace name
-/// prevents later native lowering from applying identifier normalization or
-/// source-spelling equality to an external entity.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct GenericLIRForeignSymbolName(Box<[u8]>);
-
-impl GenericLIRForeignSymbolName {
-    /// Copies checked symbol bytes across the semantic-to-LIR boundary.
-    pub(crate) fn from_checked_bytes(bytes: &[u8]) -> Self {
-        Self(bytes.into())
-    }
-
-    /// Returns the exact bytes that identify the external symbol.
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
-
-    /// Returns the exact decoded UTF-8 view admitted by the initial surface.
-    pub fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.0)
-            .expect("checked foreign symbol bytes remain valid UTF-8 in generic LIR")
-    }
-}
-
-/// Renders exact symbol bytes without allowing metadata to split dump lines.
-impl fmt::Display for GenericLIRForeignSymbolName {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for character in self.as_str().chars() {
-            match character {
-                '\\' => formatter.write_str("\\\\")?,
-                '"' => formatter.write_str("\\\"")?,
-                '`' => formatter.write_str("\\u{60}")?,
-                '\n' => formatter.write_str("\\n")?,
-                '\r' => formatter.write_str("\\r")?,
-                '\t' => formatter.write_str("\\t")?,
-                '\0' => formatter.write_str("\\0")?,
-                '\u{2028}' => formatter.write_str("\\u{2028}")?,
-                '\u{2029}' => formatter.write_str("\\u{2029}")?,
-                control if control.is_control() => {
-                    write!(formatter, "\\u{{{:x}}}", control as u32)?;
-                }
-                ordinary => formatter.write_char(ordinary)?,
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Target representation of one materialized foreign ABI value.
-///
-/// The layouts are sealed compiler-neutral target facts. Pointee identity and
-/// logical carrier identity remain in the separate logical signature.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum GenericLIRForeignABIValueType {
-    /// A signed or unsigned target-owned integer carrier.
-    Integer(ABIIntegerLayout),
-    /// A target-owned C-compatible object pointer.
-    Pointer(ABIPointerLayout),
-}
-
-/// ABI result representation after direct logical `Unit` normalization.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum GenericLIRForeignABIResult {
-    /// The logical result is `Unit` and contributes no ABI value.
-    Void,
-    /// The logical result produces one direct ABI value.
-    Direct(GenericLIRForeignABIValueType),
-}
-
-/// One materialized ABI parameter and its logical source position.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct GenericLIRForeignABIParameterSlot {
-    pub(crate) logical_parameter_ordinal: usize,
-    pub(crate) abi_type: GenericLIRForeignABIValueType,
-}
-
-impl GenericLIRForeignABIParameterSlot {
-    /// Returns the corresponding position in the complete logical signature.
-    pub const fn logical_parameter_ordinal(self) -> usize {
-        self.logical_parameter_ordinal
-    }
-
-    /// Returns the target representation of this materialized ABI slot.
-    pub const fn abi_type(self) -> GenericLIRForeignABIValueType {
-        self.abi_type
-    }
-}
-
-/// Ordinal-bearing target lowering view of one foreign signature.
-///
-/// Logical ordinals survive `Unit` erasure so call lowering can evaluate every
-/// source operand in order and then select only the materialized ABI values.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct GenericLIRForeignABILoweringSignature {
-    pub(crate) parameters: Box<[GenericLIRForeignABIParameterSlot]>,
-    pub(crate) result: GenericLIRForeignABIResult,
-}
-
-impl GenericLIRForeignABILoweringSignature {
-    /// Returns materialized slots in ascending logical-parameter order.
-    pub fn parameters(&self) -> &[GenericLIRForeignABIParameterSlot] {
-        &self.parameters
-    }
-
-    /// Returns the normalized ABI result representation.
-    pub const fn result(&self) -> GenericLIRForeignABIResult {
-        self.result
-    }
-}
-
-/// Ordinal-free ABI shape used to compare declarations of one exact symbol.
-///
-/// This view cannot drive argument evaluation or reconstruct the logical
-/// callable type. It says only which values cross the selected target ABI.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct GenericLIRForeignABICompatibilitySignature {
-    pub(crate) parameter_types: Box<[GenericLIRForeignABIValueType]>,
-    pub(crate) result: GenericLIRForeignABIResult,
-}
-
-impl GenericLIRForeignABICompatibilitySignature {
-    /// Returns materialized ABI parameter types without logical ordinals.
-    pub fn parameter_types(&self) -> &[GenericLIRForeignABIValueType] {
-        &self.parameter_types
-    }
-
-    /// Returns the normalized ABI result representation.
-    pub const fn result(&self) -> GenericLIRForeignABIResult {
-        self.result
-    }
-}
-
-/// Complete checked compatibility contract for one exact external symbol.
-///
-/// Distinct Lace declarations may carry equal values of this type. Equality
-/// authorizes a later native phase to share one external entity; it does not
-/// merge their declaration identities or their logical callable signatures.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct GenericLIRForeignSymbolContract {
-    pub(crate) symbol: GenericLIRForeignSymbolName,
-    pub(crate) target_description: TargetDescription,
-    pub(crate) calling_convention: ForeignCallingConvention,
-    pub(crate) compatibility_signature: GenericLIRForeignABICompatibilitySignature,
-}
-
-impl GenericLIRForeignSymbolContract {
-    /// Returns the exact decoded external symbol bytes.
-    pub fn symbol(&self) -> &GenericLIRForeignSymbolName {
-        &self.symbol
-    }
-
-    /// Returns the selected target evidence used to admit this contract.
-    pub const fn target_description(&self) -> TargetDescription {
-        self.target_description
-    }
-
-    /// Returns the target-supported foreign calling convention.
-    pub const fn calling_convention(&self) -> ForeignCallingConvention {
-        self.calling_convention
-    }
-
-    /// Returns the ordinal-free ABI compatibility view.
-    pub const fn compatibility_signature(&self) -> &GenericLIRForeignABICompatibilitySignature {
-        &self.compatibility_signature
-    }
-}
-
 /// Checked linkage contract together with its exact source provenance.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct GenericLIRForeignLinkage {
-    pub(crate) symbol_contract: GenericLIRForeignSymbolContract,
+    pub(crate) symbol_contract: LIRForeignSymbolContract,
     pub(crate) clause_span: Span,
     pub(crate) calling_convention_span: Span,
     pub(crate) symbol_span: Span,
@@ -2911,12 +2740,12 @@ pub struct GenericLIRForeignLinkage {
 
 impl GenericLIRForeignLinkage {
     /// Returns the complete external-symbol compatibility contract.
-    pub const fn symbol_contract(&self) -> &GenericLIRForeignSymbolContract {
+    pub const fn symbol_contract(&self) -> &LIRForeignSymbolContract {
         &self.symbol_contract
     }
 
     /// Returns the exact decoded external symbol bytes.
-    pub fn symbol(&self) -> &GenericLIRForeignSymbolName {
+    pub fn symbol(&self) -> &LIRForeignSymbolName {
         self.symbol_contract.symbol()
     }
 
@@ -3072,7 +2901,7 @@ pub struct GenericLIRForeignFunctionDeclaration {
     pub(crate) parameters: Box<[GenericLIRForeignFunctionParameter]>,
     pub(crate) signature: GenericLIRForeignFunctionSignature,
     pub(crate) linkage: GenericLIRForeignLinkage,
-    pub(crate) abi_lowering_signature: GenericLIRForeignABILoweringSignature,
+    pub(crate) abi_lowering_signature: LIRForeignABILoweringSignature,
 }
 
 impl GenericLIRForeignFunctionDeclaration {
@@ -3127,12 +2956,12 @@ impl GenericLIRForeignFunctionDeclaration {
     }
 
     /// Returns the ordinal-bearing ABI lowering view.
-    pub const fn abi_lowering_signature(&self) -> &GenericLIRForeignABILoweringSignature {
+    pub const fn abi_lowering_signature(&self) -> &LIRForeignABILoweringSignature {
         &self.abi_lowering_signature
     }
 
     /// Returns the ordinal-free ABI compatibility view.
-    pub const fn abi_compatibility_signature(&self) -> &GenericLIRForeignABICompatibilitySignature {
+    pub const fn abi_compatibility_signature(&self) -> &LIRForeignABICompatibilitySignature {
         self.linkage.symbol_contract().compatibility_signature()
     }
 }
@@ -3930,8 +3759,7 @@ mod foreign_declaration_publication_tests {
             .linkage
             .symbol_contract
             .compatibility_signature
-            .parameter_types =
-            vec![GenericLIRForeignABIValueType::Pointer(pointer)].into_boxed_slice();
+            .parameter_types = vec![LIRForeignABIValueType::Pointer(pointer)].into_boxed_slice();
 
         assert!(catch_unwind(AssertUnwindSafe(|| {
             program.replace_test_foreign_function_declaration(malformed);

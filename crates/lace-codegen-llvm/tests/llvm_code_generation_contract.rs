@@ -782,6 +782,15 @@ fn only_called_function<'program>(
                 callable: MonomorphicLIRCallable::KernelIntrinsic(_),
                 ..
             } => None,
+            MonomorphicLIRInstructionKind::Call {
+                callable:
+                    MonomorphicLIRCallable::ForeignFunction(_)
+                    | MonomorphicLIRCallable::TargetOperation(_),
+                ..
+            } => panic!(
+                "`{}` unexpectedly contains an external call",
+                caller.display_name()
+            ),
         })
         .collect::<Vec<_>>();
     let [target] = calls.as_slice() else {

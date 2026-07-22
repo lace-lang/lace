@@ -341,6 +341,21 @@ fn named_plan(program: &GenericLIRProgram, plan: &MonomorphizationPlan) -> Named
                             .expect("a planned function call should resolve its target instance");
                         function_name(program, target.key().template()).to_owned()
                     }
+                    PlannedCallable::ForeignFunction(target) => {
+                        let target = plan
+                            .foreign_function(target)
+                            .expect("a planned foreign call should resolve its target");
+                        format!("foreign {}", target.display_name())
+                    }
+                    PlannedCallable::TargetOperation(target) => {
+                        let target = plan
+                            .target_operation(target)
+                            .expect("a planned target operation should resolve its target");
+                        let source = program
+                            .target_operation_declaration(target.source())
+                            .expect("a planned target operation retains its source");
+                        format!("target {}", source.kind().qualified_name())
+                    }
                     PlannedCallable::KernelIntrinsic(intrinsic) => format!("{intrinsic:?}"),
                 };
                 (caller.clone(), target)

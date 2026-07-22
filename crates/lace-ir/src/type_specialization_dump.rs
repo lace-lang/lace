@@ -30,6 +30,66 @@ pub fn dump_type_specialized_lir(
 
 fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
     let mut output = String::new();
+    for contract in &draft.foreign_symbol_contracts {
+        writeln!(
+            output,
+            "foreign_symbol symbol<{}> `{}` [{}]",
+            contract.id.index(),
+            contract.contract.symbol(),
+            contract.contract.calling_convention().name(),
+        )
+        .expect("writing to a string cannot fail");
+    }
+    for foreign in &draft.foreign_functions {
+        let parameters = format_external_parameters(draft, &foreign.parameters);
+        let contract = draft
+            .foreign_symbol_contract(foreign.linkage.symbol_contract)
+            .expect("a rendered foreign linkage belongs to its draft");
+        writeln!(
+            output,
+            "{}foreign {}@foreign<{}> [symbol: `{}`, contract: symbol<{}>]({parameters}) -> {}",
+            if foreign.effects.requires_unsafe_authorization() {
+                "unsafe "
+            } else {
+                ""
+            },
+            foreign.display_name,
+            foreign.id.index(),
+            contract.contract.symbol(),
+            contract.id.index(),
+            format_term(draft.source, draft.plan, foreign.return_type.term()),
+        )
+        .expect("writing to a string cannot fail");
+    }
+    for operation in &draft.target_operations {
+        let parameters = format_external_parameters(draft, &operation.parameters);
+        writeln!(
+            output,
+            "{}target {}@target<{}>({parameters}) -> {}",
+            if operation.effects.requires_unsafe_authorization() {
+                "unsafe "
+            } else {
+                ""
+            },
+            operation.kind.qualified_name(),
+            operation.id.index(),
+            format_term(draft.source, draft.plan, operation.return_type.term()),
+        )
+        .expect("writing to a string cannot fail");
+    }
+    if !draft.external_callables.is_empty() {
+        writeln!(
+            output,
+            "external_order [{}]",
+            draft
+                .external_callables
+                .iter()
+                .map(|callable| format_callable(draft, callable.as_callable()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+        .expect("writing to a string cannot fail");
+    }
     for structure in &draft.structs {
         writeln!(
             output,
@@ -87,12 +147,18 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
             )
             .expect("writing to a string cannot fail");
         }
-        for witness in &function.evidence {
+        for evidence in &function.evidence {
             writeln!(
                 output,
-                "  evidence witness#{} = {}",
-                witness.index(),
-                format_witness(draft.source, draft.plan, *witness)
+                "  evidence witness#{} = {} [targets: {}]",
+                evidence.witness.index(),
+                format_witness(draft.source, draft.plan, evidence.witness),
+                evidence
+                    .requirement_targets
+                    .iter()
+                    .map(|target| format_callable(draft, *target))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )
             .expect("writing to a string cannot fail");
         }
@@ -209,17 +275,7 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                         arguments,
                         authorization,
                     } => {
-                        let callable = match callable {
-                            TypeSpecializedCallable::Function(target) => {
-                                let target = draft
-                                    .function(*target)
-                                    .expect("a draft call target belongs to its draft");
-                                target.linkage_name.clone()
-                            }
-                            TypeSpecializedCallable::KernelIntrinsic(intrinsic) => {
-                                format!("kernel::{}", intrinsic.stable_code())
-                            }
-                        };
+                        let callable = format_callable(draft, *callable);
                         let arguments = arguments
                             .iter()
                             .map(|argument| format!("%{}", argument.index()))
@@ -265,6 +321,61 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
         }
     }
     output
+}
+
+/// Renders one closed bodyless signature without exposing plan-owned IDs.
+fn format_external_parameters(
+    draft: &TypeSpecializationDraft<'_>,
+    parameters: &[crate::type_specialization::TypeSpecializedCallableParameter],
+) -> String {
+    parameters
+        .iter()
+        .map(|parameter| {
+            let type_ = format_term(draft.source, draft.plan, parameter.type_.term());
+            parameter
+                .external_label
+                .as_deref()
+                .map_or(type_.clone(), |label| format!("{label}: {type_}"))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Renders a draft-owned callable using only deterministic local coordinates.
+fn format_callable(
+    draft: &TypeSpecializationDraft<'_>,
+    callable: TypeSpecializedCallable,
+) -> String {
+    match callable {
+        TypeSpecializedCallable::Function(target) => draft
+            .function(target)
+            .expect("a rendered function target belongs to its draft")
+            .linkage_name
+            .clone(),
+        TypeSpecializedCallable::ForeignFunction(target) => {
+            let foreign = draft
+                .foreign_function(target)
+                .expect("a rendered foreign target belongs to its draft");
+            format!(
+                "foreign {}@foreign<{}>",
+                foreign.display_name,
+                target.index()
+            )
+        }
+        TypeSpecializedCallable::TargetOperation(target) => {
+            let operation = draft
+                .target_operation(target)
+                .expect("a rendered target operation belongs to its draft");
+            format!(
+                "target {}@target<{}>",
+                operation.kind.qualified_name(),
+                target.index()
+            )
+        }
+        TypeSpecializedCallable::KernelIntrinsic(intrinsic) => {
+            format!("kernel::{}", intrinsic.stable_code())
+        }
+    }
 }
 
 fn struct_name<'source>(

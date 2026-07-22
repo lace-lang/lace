@@ -733,12 +733,12 @@ impl<'program> Lowerer<'program> {
                     self.lower_type_value(checked.signature().return_type().type_id()),
                 ),
             };
-            let abi_lowering_signature = GenericLIRForeignABILoweringSignature {
+            let abi_lowering_signature = LIRForeignABILoweringSignature {
                 parameters: checked
                     .abi_lowering_signature()
                     .parameters()
                     .iter()
-                    .map(|slot| GenericLIRForeignABIParameterSlot {
+                    .map(|slot| LIRForeignABIParameterSlot {
                         logical_parameter_ordinal: slot.logical_parameter_ordinal(),
                         abi_type: lower_foreign_abi_value_type(slot.abi_type()),
                     })
@@ -749,7 +749,7 @@ impl<'program> Lowerer<'program> {
             // The compatibility view is copied from its independent checked
             // authority. The publication seal later proves that it is exactly
             // the ordinal-erased projection of the copied lowering view.
-            let compatibility_signature = GenericLIRForeignABICompatibilitySignature {
+            let compatibility_signature = LIRForeignABICompatibilitySignature {
                 parameter_types: checked
                     .abi_compatibility_signature()
                     .parameter_types()
@@ -762,8 +762,8 @@ impl<'program> Lowerer<'program> {
             };
             let checked_linkage = checked.linkage();
             let linkage = GenericLIRForeignLinkage {
-                symbol_contract: GenericLIRForeignSymbolContract {
-                    symbol: GenericLIRForeignSymbolName::from_checked_bytes(
+                symbol_contract: LIRForeignSymbolContract {
+                    symbol: LIRForeignSymbolName::from_checked_bytes(
                         checked_linkage.symbol().as_bytes(),
                     ),
                     target_description: checked_linkage.target_description(),
@@ -2728,19 +2728,19 @@ fn lower_target_operation(operation: TargetOperation) -> GenericLIRTargetOperati
 }
 
 /// Copies one semantic ABI value shape without retaining semantic ownership.
-fn lower_foreign_abi_value_type(type_: ForeignABIValueType) -> GenericLIRForeignABIValueType {
+fn lower_foreign_abi_value_type(type_: ForeignABIValueType) -> LIRForeignABIValueType {
     match type_ {
-        ForeignABIValueType::Integer(layout) => GenericLIRForeignABIValueType::Integer(layout),
-        ForeignABIValueType::Pointer(layout) => GenericLIRForeignABIValueType::Pointer(layout),
+        ForeignABIValueType::Integer(layout) => LIRForeignABIValueType::Integer(layout),
+        ForeignABIValueType::Pointer(layout) => LIRForeignABIValueType::Pointer(layout),
     }
 }
 
 /// Copies the independently checked ABI result, including `Unit` erasure.
-fn lower_foreign_abi_result(result: ForeignABIResult) -> GenericLIRForeignABIResult {
+fn lower_foreign_abi_result(result: ForeignABIResult) -> LIRForeignABIResult {
     match result {
-        ForeignABIResult::Void => GenericLIRForeignABIResult::Void,
+        ForeignABIResult::Void => LIRForeignABIResult::Void,
         ForeignABIResult::Direct(type_) => {
-            GenericLIRForeignABIResult::Direct(lower_foreign_abi_value_type(type_))
+            LIRForeignABIResult::Direct(lower_foreign_abi_value_type(type_))
         }
     }
 }
