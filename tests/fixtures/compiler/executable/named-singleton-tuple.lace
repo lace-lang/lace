@@ -1,0 +1,22 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: exit 23 -- %{artifact}
+
+// Parentheses cannot spell a singleton tuple because `(value)` is grouping.
+// The authenticated named constructor supplies that missing arity, after which
+// the value uses the same ordinary passing, return, and projection path.
+
+func make(value: Int32) -> Tuple<Int32>
+{
+    return Tuple(value)
+}
+
+func relay(value: Tuple<Int32>) -> Tuple<Int32>
+{
+    return value
+}
+
+func main() -> Int32
+{
+    return relay(make(23)).0
+}

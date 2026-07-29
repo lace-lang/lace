@@ -22,6 +22,12 @@
 //! predeclares the complete block and value identity map for each function
 //! before translating any body. Every subsequent operand and destination is an
 //! exact lookup, so presentation order never contributes semantic meaning.
+//!
+//! Structural tuples need no parallel definition arena in this private draft.
+//! Their closed canonical term already identifies the result or base type,
+//! while construction operands and projection ordinals are runtime facts.
+//! Materialization therefore copies tuple operations directly and leaves
+//! structural identity to the sealing boundary.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -229,6 +235,11 @@ impl TypeSpecializedValueID {
 pub(crate) struct TypeSpecializedType(CanonicalSpecializationTermID);
 
 impl TypeSpecializedType {
+    /// Wraps one planner-proven closed runtime type for draft materialization.
+    pub(crate) const fn new(term: CanonicalSpecializationTermID) -> Self {
+        Self(term)
+    }
+
     /// Returns the plan-owned canonical term that denotes this runtime type.
     pub(crate) const fn term(self) -> CanonicalSpecializationTermID {
         self.0
@@ -497,6 +508,15 @@ pub(crate) enum TypeSpecializedInstructionKind {
     BooleanConstant(bool),
     /// Materializes a mathematical integer under its exact logical result type.
     IntegerConstant(i128),
+    /// Produces one complete structural tuple from ordered element values.
+    ConstructTuple {
+        elements: Vec<TypeSpecializedValueID>,
+    },
+    /// Selects one logical element by its structural position.
+    ProjectTupleElement {
+        base: TypeSpecializedValueID,
+        ordinal: usize,
+    },
     /// Creates a value with one operand for every logical stored field.
     ConstructStruct {
         constructor: TypeSpecializedStructConstructorID,
@@ -1139,12 +1159,23 @@ fn materialize_instruction(
             assert!(closed.aggregate.is_none());
             TypeSpecializedInstructionKind::IntegerConstant(*value)
         }
-        GenericLIRInstructionKind::ConstructTuple { .. }
-        | GenericLIRInstructionKind::ProjectTupleElement { .. } => {
-            unreachable!(
-                "runtime tuple types stop at the monomorphic-readiness boundary before \
-                 type-specialized LIR is materialized"
-            )
+        GenericLIRInstructionKind::ConstructTuple { elements } => {
+            assert!(closed.materialization.is_none());
+            assert!(closed.aggregate.is_none());
+            TypeSpecializedInstructionKind::ConstructTuple {
+                elements: elements
+                    .iter()
+                    .map(|element| identities.get_value(*element))
+                    .collect(),
+            }
+        }
+        GenericLIRInstructionKind::ProjectTupleElement { base, ordinal } => {
+            assert!(closed.materialization.is_none());
+            assert!(closed.aggregate.is_none());
+            TypeSpecializedInstructionKind::ProjectTupleElement {
+                base: identities.get_value(*base),
+                ordinal: *ordinal,
+            }
         }
         GenericLIRInstructionKind::ConstructStruct { initializers, .. } => {
             assert!(closed.materialization.is_none());
@@ -1980,6 +2011,47 @@ impl TypeSpecializationDraft<'_> {
                         .term(instruction.result_type.term())
                         .expect("a draft result type belongs to its specialization plan");
                     match &instruction.kind {
+                        TypeSpecializedInstructionKind::ConstructTuple { elements } => {
+                            let GenericLIRInstructionKind::ConstructTuple {
+                                elements: source_elements,
+                            } = source_instruction.kind()
+                            else {
+                                panic!(
+                                    "a specialized tuple construction retains its source operation"
+                                )
+                            };
+                            assert!(closed_instruction.aggregate.is_none());
+                            assert_eq!(elements.len(), source_elements.len());
+                            assert!(elements.iter().zip(source_elements).all(
+                                |(element, source)| { *element == identities.get_value(*source) }
+                            ));
+                            let Some(CanonicalSpecializationTermKind::TupleType {
+                                elements: element_types,
+                            }) = self
+                                .plan
+                                .term(instruction.result_type.term())
+                                .map(|term| term.kind())
+                            else {
+                                panic!(
+                                    "a specialized tuple construction has a structural tuple type"
+                                )
+                            };
+                            assert_eq!(elements.len(), element_types.len());
+                        }
+                        TypeSpecializedInstructionKind::ProjectTupleElement { base, ordinal } => {
+                            let GenericLIRInstructionKind::ProjectTupleElement {
+                                base: source_base,
+                                ordinal: source_ordinal,
+                            } = source_instruction.kind()
+                            else {
+                                panic!(
+                                    "a specialized tuple projection retains its source operation"
+                                )
+                            };
+                            assert!(closed_instruction.aggregate.is_none());
+                            assert_eq!(*base, identities.get_value(*source_base));
+                            assert_eq!(*ordinal, *source_ordinal);
+                        }
                         TypeSpecializedInstructionKind::ConstructStruct {
                             constructor,
                             initializers,
@@ -2248,6 +2320,10 @@ impl LinkageEncoder<'_> {
                     ],
                 )
             }
+            CanonicalSpecializationTermKind::TupleType { elements } => fields(
+                "tuple_type",
+                [sequence(elements.iter().map(|element| self.term(*element)))],
+            ),
             CanonicalSpecializationTermKind::IntrinsicApplication {
                 intrinsic: GenericLIRCompileTimeIntrinsic::AddInteger,
                 arguments,

@@ -21,12 +21,15 @@
 //! producing LLVM SSA values. That value-level convention does not decide how
 //! future addressable Unit storage or pointers to Unit are represented.
 //!
-//! Nominal structs cross this boundary as identified LLVM struct types. Every
-//! identity is predeclared before any body or function signature is formed, so
-//! forward acyclic containment does not depend on declaration order. Aggregate
-//! operations remain SSA value operations: construction and functional update
-//! produce fresh aggregate values, while projection reads an exact ordinal.
-//! Unit fields use zero-sized storage even though direct Unit values erase.
+//! Structural tuples cross this boundary as literal LLVM structs, while nominal
+//! structs use identified LLVM struct types. Every nominal identity is
+//! predeclared before structural tuple layouts and nominal bodies are formed,
+//! so forward acyclic containment does not depend on definition order.
+//! Aggregate operations remain SSA value operations: construction and
+//! functional update produce fresh aggregate values, while projection reads an
+//! exact ordinal. Unit elements use zero-sized storage even though direct Unit
+//! values erase. A nonempty tuple is always materialized, including singleton
+//! and all-Unit shapes whose target store size is zero.
 //!
 //! Bool carries one bit of runtime information and maps to LLVM `i1` throughout
 //! this generated module. That backend representation is not a promise about a
@@ -66,14 +69,14 @@ use lace_ir::{
     MonomorphicLIRType, MonomorphicLIRValueID,
 };
 
+mod aggregate_layouts;
 mod checked_int32_arithmetic;
 mod foreign_functions;
-mod nominal_structs;
 mod signed_int32_comparison;
 mod target_operations;
 
+use aggregate_layouts::LLVMAggregateLayouts;
 use foreign_functions::LLVMForeignFunctions;
-use nominal_structs::LLVMNominalStructLayouts;
 
 use crate::backend_target::LLVMBackendTarget;
 
@@ -86,14 +89,14 @@ pub(super) fn lower_lir_to_llvm<'ctx>(
     let llvm_module = context.create_module("lace");
     backend_target.configure_module(&llvm_module);
     let builder = context.create_builder();
-    let structs = LLVMNominalStructLayouts::lower(context, program, backend_target);
+    let aggregates = LLVMAggregateLayouts::lower(context, program, backend_target);
     let foreign_functions =
         LLVMForeignFunctions::lower(context, &llvm_module, program, backend_target);
     let mut lowerer = LLVMModuleLowerer::new(
         context,
         &llvm_module,
         &builder,
-        structs,
+        aggregates,
         foreign_functions,
         backend_target,
         program,
@@ -114,7 +117,7 @@ struct LLVMModuleLowerer<'ctx, 'request> {
     context: &'ctx Context,
     module: &'request Module<'ctx>,
     builder: &'request Builder<'ctx>,
-    structs: LLVMNominalStructLayouts<'ctx>,
+    aggregates: LLVMAggregateLayouts<'ctx>,
     foreign_functions: LLVMForeignFunctions<'ctx>,
     backend_target: &'request LLVMBackendTarget<'ctx>,
     target_operation_kinds_by_id:
@@ -240,7 +243,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         context: &'ctx Context,
         module: &'request Module<'ctx>,
         builder: &'request Builder<'ctx>,
-        structs: LLVMNominalStructLayouts<'ctx>,
+        aggregates: LLVMAggregateLayouts<'ctx>,
         foreign_functions: LLVMForeignFunctions<'ctx>,
         backend_target: &'request LLVMBackendTarget<'ctx>,
         program: &MonomorphicLIRProgram,
@@ -264,7 +267,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             context,
             module,
             builder,
-            structs,
+            aggregates,
             foreign_functions,
             backend_target,
             target_operation_kinds_by_id,
@@ -480,8 +483,9 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             MonomorphicLIRType::TargetPointer(type_) => {
                 Some(self.backend_target.pointer_type(type_).into())
             }
+            MonomorphicLIRType::Tuple(tuple) => Some(self.aggregates.tuple_type(tuple).into()),
             MonomorphicLIRType::Struct(structure) => {
-                Some(self.structs.struct_type(structure).into())
+                Some(self.aggregates.struct_type(structure).into())
             }
         }
     }
@@ -596,11 +600,18 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     MonomorphicLIRType::Unit
                     | MonomorphicLIRType::Bool
                     | MonomorphicLIRType::TargetPointer(_)
+                    | MonomorphicLIRType::Tuple(_)
                     | MonomorphicLIRType::Struct(_) => {
                         panic!("a sealed integer constant has an integer result type")
                     }
                 };
                 LoweredRuntimeValue::Materialized(constant.as_basic_value_enum())
+            }
+            MonomorphicLIRInstructionKind::ConstructTuple { elements } => {
+                self.lower_tuple_construction(instruction, elements, values_by_id)
+            }
+            MonomorphicLIRInstructionKind::ProjectTupleElement { base, ordinal } => {
+                self.lower_tuple_projection(instruction, *base, *ordinal, values_by_id)
             }
             MonomorphicLIRInstructionKind::ConstructStruct {
                 constructor,
@@ -644,6 +655,89 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         }
     }
 
+    /// Builds one complete structural aggregate in logical element order.
+    ///
+    /// A zero initializer materializes every zero-sized Unit slot. Each
+    /// information-carrying element then replaces its exact ordinal, so Unit
+    /// never shifts the physical position of a later element.
+    fn lower_tuple_construction(
+        &self,
+        instruction: &MonomorphicLIRInstruction,
+        elements: &[MonomorphicLIRValueID],
+        values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
+    ) -> LoweredRuntimeValue<'ctx> {
+        let MonomorphicLIRType::Tuple(tuple) = instruction.result_type() else {
+            panic!("a sealed tuple construction has a structural tuple result")
+        };
+        let mut aggregate = self.aggregates.tuple_type(tuple).const_zero();
+
+        for (ordinal, element) in elements.iter().enumerate() {
+            let (logical_type, physical_ordinal) = self.aggregates.tuple_element(tuple, ordinal);
+            let value = *values_by_id
+                .get(element)
+                .expect("a sealed tuple operand is already defined");
+            match (logical_type, value) {
+                (MonomorphicLIRType::Unit, LoweredRuntimeValue::ErasedUnit) => {}
+                (
+                    MonomorphicLIRType::Bool
+                    | MonomorphicLIRType::Int32
+                    | MonomorphicLIRType::TargetInteger(_)
+                    | MonomorphicLIRType::TargetPointer(_)
+                    | MonomorphicLIRType::Tuple(_)
+                    | MonomorphicLIRType::Struct(_),
+                    LoweredRuntimeValue::Materialized(value),
+                ) => {
+                    let name = format!(
+                        "lace.value.{}.element.{physical_ordinal}",
+                        instruction.result().index()
+                    );
+                    aggregate = expect_llvm_builder_result(
+                        "tuple element insertion",
+                        self.builder
+                            .build_insert_value(aggregate, value, physical_ordinal, &name),
+                    )
+                    .into_struct_value();
+                }
+                _ => {
+                    panic!("sealed tuple typing and LLVM Unit erasure classify each element alike")
+                }
+            }
+        }
+
+        LoweredRuntimeValue::Materialized(aggregate.as_basic_value_enum())
+    }
+
+    /// Extracts one materialized tuple element or recreates erased Unit.
+    fn lower_tuple_projection(
+        &self,
+        instruction: &MonomorphicLIRInstruction,
+        base: MonomorphicLIRValueID,
+        ordinal: usize,
+        values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
+    ) -> LoweredRuntimeValue<'ctx> {
+        let LoweredRuntimeValue::Materialized(base) = values_by_id
+            .get(&base)
+            .copied()
+            .expect("a sealed tuple projection base is already defined")
+        else {
+            panic!("a sealed tuple projection base is materialized")
+        };
+
+        if instruction.result_type() == MonomorphicLIRType::Unit {
+            return LoweredRuntimeValue::ErasedUnit;
+        }
+
+        let physical_ordinal =
+            u32::try_from(ordinal).expect("a sealed tuple ordinal fits LLVM's aggregate width");
+        let name = format!("lace.value.{}", instruction.result().index());
+        let projected = expect_llvm_builder_result(
+            "tuple element projection",
+            self.builder
+                .build_extract_value(base.into_struct_value(), physical_ordinal, &name),
+        );
+        LoweredRuntimeValue::Materialized(projected)
+    }
+
     /// Builds one complete aggregate by exact owner-qualified field ordinal.
     ///
     /// Starting from a zero aggregate gives skipped Unit and empty-product
@@ -662,10 +756,10 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             MonomorphicLIRType::Struct(structure),
             "a sealed constructor result has its exact nominal type"
         );
-        let mut aggregate = self.structs.struct_type(structure).const_zero();
+        let mut aggregate = self.aggregates.struct_type(structure).const_zero();
 
         for initializer in initializers {
-            let field = self.structs.stored_field(initializer.field());
+            let field = self.aggregates.stored_field(initializer.field());
             assert_eq!(
                 initializer.field().structure(),
                 structure,
@@ -681,6 +775,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     | MonomorphicLIRType::Int32
                     | MonomorphicLIRType::TargetInteger(_)
                     | MonomorphicLIRType::TargetPointer(_)
+                    | MonomorphicLIRType::Tuple(_)
                     | MonomorphicLIRType::Struct(_),
                     LoweredRuntimeValue::Materialized(value),
                 ) => {
@@ -713,7 +808,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         field: MonomorphicLIRFieldID,
         values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
     ) -> LoweredRuntimeValue<'ctx> {
-        let layout = self.structs.stored_field(field);
+        let layout = self.aggregates.stored_field(field);
         assert_eq!(
             instruction.result_type(),
             layout.logical_type(),
@@ -753,7 +848,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         replacement: MonomorphicLIRValueID,
         values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
     ) -> LoweredRuntimeValue<'ctx> {
-        let layout = self.structs.stored_field(field);
+        let layout = self.aggregates.stored_field(field);
         assert_eq!(
             instruction.result_type(),
             MonomorphicLIRType::Struct(field.structure()),
@@ -779,6 +874,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 | MonomorphicLIRType::Int32
                 | MonomorphicLIRType::TargetInteger(_)
                 | MonomorphicLIRType::TargetPointer(_)
+                | MonomorphicLIRType::Tuple(_)
                 | MonomorphicLIRType::Struct(_),
                 LoweredRuntimeValue::Materialized(base),
                 LoweredRuntimeValue::Materialized(value),
@@ -836,6 +932,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             | MonomorphicLIRType::Int32
             | MonomorphicLIRType::TargetInteger(_)
             | MonomorphicLIRType::TargetPointer(_)
+            | MonomorphicLIRType::Tuple(_)
             | MonomorphicLIRType::Struct(_) => {
                 format!("lace.value.{}", instruction.result().index())
             }
@@ -857,6 +954,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             | MonomorphicLIRType::Int32
             | MonomorphicLIRType::TargetInteger(_)
             | MonomorphicLIRType::TargetPointer(_)
+            | MonomorphicLIRType::Tuple(_)
             | MonomorphicLIRType::Struct(_) => LoweredRuntimeValue::Materialized(
                 call.try_as_basic_value()
                     .expect_basic("a materialized LIR call returns an LLVM value"),
@@ -1069,6 +1167,11 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     )
                     | (
                         MonomorphicLIRType::TargetPointer(_),
+                        LoweredRuntimeValue::Materialized(_),
+                        LoweredRuntimeValue::Materialized(incoming),
+                    )
+                    | (
+                        MonomorphicLIRType::Tuple(_),
                         LoweredRuntimeValue::Materialized(_),
                         LoweredRuntimeValue::Materialized(incoming),
                     )

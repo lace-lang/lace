@@ -1,36 +1,47 @@
-//! Physical LLVM layouts for sealed nominal product types.
+//! Physical LLVM layouts for sealed structural and nominal aggregates.
 //!
-//! Monomorphic LIR has already established nominal ownership, complete ordered
-//! fields, and acyclic by-value containment. This module consumes those facts
-//! without rediscovering source meaning. It first creates an opaque identified
-//! LLVM type for every reachable nominal definition, then fills all bodies in
-//! a separate pass. Forward acyclic containment therefore works independently
-//! of definition order, while equal-shaped and empty Lace structs remain
-//! different LLVM types.
+//! Monomorphic LIR has already established canonical tuple shapes, nominal
+//! ownership, complete ordered fields, and acyclic by-value containment. This
+//! module consumes those facts without rediscovering source meaning. It first
+//! creates an opaque identified LLVM type for every reachable nominal
+//! definition, then forms child-before-parent literal tuple types, and finally
+//! fills all nominal bodies. Forward acyclic containment therefore works
+//! independently of definition order, equal-shaped nominal structs remain
+//! distinct, and equal structural tuple shapes share one physical type.
 //!
-//! Logical `Unit` fields need special treatment. LLVM `void` is not a legal
-//! field type, even though direct Unit values erase at this backend boundary.
-//! A shared literal empty struct supplies zero-sized storage for each Unit
-//! field. Keeping that placeholder in the physical field sequence preserves
-//! exact logical ordinals; construction, projection, and update can then omit
-//! all meaningful value work for the slot. Target pointers instead use the
-//! same opaque carrier as direct values; their pointee relationships do not
-//! create by-value containment edges or alter nominal layout completion.
+//! Logical `Unit` aggregate elements need special treatment. LLVM `void` is not
+//! a legal element type, even though direct Unit values erase at this backend
+//! boundary. A shared literal empty struct supplies zero-sized storage for each
+//! Unit element. Keeping that placeholder in every physical sequence preserves
+//! exact logical ordinals, including for nonempty all-Unit tuples.
+//! Construction, projection, and update can then omit all meaningful value
+//! work for the slot without erasing the surrounding aggregate shape. Target
+//! pointers instead use the same opaque carrier as direct values; their pointee
+//! relationships do not create by-value containment edges or alter aggregate
+//! layout completion.
 
 use std::collections::HashMap;
 
 use inkwell::context::Context;
 use inkwell::types::{BasicType, BasicTypeEnum, StructType};
 use lace_ir::{
-    MonomorphicLIRFieldID, MonomorphicLIRProgram, MonomorphicLIRStructID, MonomorphicLIRType,
+    MonomorphicLIRFieldID, MonomorphicLIRProgram, MonomorphicLIRStructID, MonomorphicLIRTupleID,
+    MonomorphicLIRType,
 };
 
 use crate::backend_target::LLVMBackendTarget;
 
-/// The complete physical layout inventory for one sealed LIR program.
-pub(super) struct LLVMNominalStructLayouts<'ctx> {
+/// The complete physical aggregate inventory for one sealed LIR program.
+pub(super) struct LLVMAggregateLayouts<'ctx> {
     unit_storage_type: StructType<'ctx>,
+    tuples: HashMap<MonomorphicLIRTupleID, LLVMTupleLayout<'ctx>>,
     structs: HashMap<MonomorphicLIRStructID, LLVMNominalStructLayout<'ctx>>,
+}
+
+/// One literal LLVM aggregate and its ordered structural element types.
+struct LLVMTupleLayout<'ctx> {
+    llvm_type: StructType<'ctx>,
+    elements: Vec<MonomorphicLIRType>,
 }
 
 /// One identified LLVM struct and its exact logical-to-physical field map.
@@ -59,8 +70,8 @@ impl LLVMStoredFieldLayout {
     }
 }
 
-impl<'ctx> LLVMNominalStructLayouts<'ctx> {
-    /// Predeclares every identity, then defines every ordered physical body.
+impl<'ctx> LLVMAggregateLayouts<'ctx> {
+    /// Predeclares nominal identities, forms tuples, then defines nominal bodies.
     pub(super) fn lower(
         context: &'ctx Context,
         program: &MonomorphicLIRProgram,
@@ -91,10 +102,39 @@ impl<'ctx> LLVMNominalStructLayouts<'ctx> {
 
         let mut layouts = Self {
             unit_storage_type,
+            tuples: HashMap::with_capacity(program.tuple_types().len()),
             structs,
         };
+        layouts.define_tuples(context, program, backend_target);
         layouts.define_bodies(context, program, backend_target);
         layouts
+    }
+
+    /// Returns the literal LLVM value type for one exact structural identity.
+    pub(super) fn tuple_type(&self, id: MonomorphicLIRTupleID) -> StructType<'ctx> {
+        self.tuples
+            .get(&id)
+            .expect("every sealed runtime tuple has a physical layout")
+            .llvm_type
+    }
+
+    /// Returns one tuple element's logical type and exact physical ordinal.
+    pub(super) fn tuple_element(
+        &self,
+        tuple: MonomorphicLIRTupleID,
+        ordinal: usize,
+    ) -> (MonomorphicLIRType, u32) {
+        let layout = self
+            .tuples
+            .get(&tuple)
+            .expect("a sealed tuple identity has a physical layout");
+        let logical_type = *layout
+            .elements
+            .get(ordinal)
+            .expect("a sealed tuple projection selects an existing element");
+        let physical_ordinal =
+            u32::try_from(ordinal).expect("a sealed tuple ordinal fits LLVM's aggregate width");
+        (logical_type, physical_ordinal)
     }
 
     /// Returns the identified LLVM value type for one exact nominal identity.
@@ -115,6 +155,35 @@ impl<'ctx> LLVMNominalStructLayouts<'ctx> {
             .get(id.ordinal())
             .filter(|field| field.id == id)
             .expect("a sealed field identity resolves at its exact owner-relative ordinal")
+    }
+
+    /// Forms canonical structural aggregates in child-before-parent order.
+    ///
+    /// Nominal identities are already opaque LLVM types, so a tuple may name a
+    /// struct before that struct's body is complete. Tuple children, however,
+    /// must already be concrete literal types; monomorphic sealing supplies the
+    /// required topological order.
+    fn define_tuples(
+        &mut self,
+        context: &'ctx Context,
+        program: &MonomorphicLIRProgram,
+        backend_target: &LLVMBackendTarget<'ctx>,
+    ) {
+        for tuple in program.tuple_types() {
+            let physical_types = tuple
+                .elements()
+                .iter()
+                .map(|element| self.stored_value_type(context, backend_target, *element))
+                .collect::<Vec<_>>();
+            let layout = LLVMTupleLayout {
+                llvm_type: context.struct_type(&physical_types, false),
+                elements: tuple.elements().to_vec(),
+            };
+            assert!(
+                self.tuples.insert(tuple.id(), layout).is_none(),
+                "sealed tuple descriptors have unique program-owned identities"
+            );
+        }
     }
 
     /// Completes predeclared types after every referenced identity is available.
@@ -165,12 +234,23 @@ impl<'ctx> LLVMNominalStructLayouts<'ctx> {
                 "sealed acyclic by-value containment has a sized LLVM layout"
             );
         }
+        for layout in self.tuples.values() {
+            assert_eq!(
+                layout.llvm_type.count_fields() as usize,
+                layout.elements.len(),
+                "a structural LLVM aggregate preserves every logical element slot"
+            );
+            assert!(
+                layout.llvm_type.is_sized(),
+                "sealed acyclic tuple containment has a sized LLVM layout"
+            );
+        }
     }
 
-    /// Maps a logical stored value to a legal LLVM field type.
+    /// Maps a logical stored value to a legal LLVM aggregate-element type.
     ///
     /// This differs deliberately from value-level lowering: direct Unit values
-    /// have no LLVM type, whereas a Unit field retains one zero-sized slot.
+    /// have no LLVM type, whereas stored Unit retains one zero-sized slot.
     fn stored_value_type(
         &self,
         context: &'ctx Context,
@@ -183,6 +263,7 @@ impl<'ctx> LLVMNominalStructLayouts<'ctx> {
             MonomorphicLIRType::Int32 => context.i32_type().into(),
             MonomorphicLIRType::TargetInteger(type_) => backend_target.integer_type(type_).into(),
             MonomorphicLIRType::TargetPointer(type_) => backend_target.pointer_type(type_).into(),
+            MonomorphicLIRType::Tuple(tuple) => self.tuple_type(tuple).into(),
             MonomorphicLIRType::Struct(structure) => self.struct_type(structure).into(),
         }
     }

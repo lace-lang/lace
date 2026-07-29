@@ -30,6 +30,14 @@
 //! Branch arguments need no redundant type record: each argument names a
 //! definition whose closed type is already recorded in the same function
 //! closure, while the destination parameter records the required closed type.
+//!
+//! Structural tuple types remain recursive canonical terms. Closing a term is
+//! independent from runtime reachability because the same tuple shape can
+//! appear only as generic specialization data. Runtime type closure separately
+//! follows tuple elements, reserves nominal leaves, and records nonempty tuple
+//! shapes child-first. The sealed IR can therefore publish exactly the runtime
+//! structural inventory without treating every compile-time type argument as a
+//! backend type.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -640,6 +648,14 @@ impl CanonicalFunctionTypeParameter {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum CanonicalSpecializationTermKind {
     Concrete(CanonicalSpecializationValue),
+    /// One nonempty structural tuple type with ordered closed element types.
+    ///
+    /// Empty tuple syntax has already canonicalized to `Unit`; retaining only
+    /// nonempty shapes here keeps that language identity exact while preserving
+    /// singleton and all-Unit tuples as distinct types.
+    TupleType {
+        elements: Vec<CanonicalSpecializationTermID>,
+    },
     /// A closed recursive target-pointer type retaining authenticated source identity.
     TargetPointerType {
         constructor: crate::GenericLIRTargetPointerConstructorDeclarationID,
@@ -835,6 +851,7 @@ pub struct MonomorphizationPlan {
     foreign_symbol_contracts: Vec<PlannedForeignSymbolContract>,
     external_callables: Vec<PlannedExternalCallable>,
     structs: Vec<PlannedStructInstance>,
+    runtime_tuple_types: Vec<CanonicalSpecializationTermID>,
     terms: Vec<CanonicalSpecializationTerm>,
     environments: Vec<CanonicalSpecializationEnvironment>,
     witnesses: Vec<CanonicalSpecializationWitness>,
@@ -923,6 +940,11 @@ impl MonomorphizationPlan {
         &self.structs
     }
 
+    /// Returns runtime-reachable tuple shapes in deterministic child-first order.
+    pub(crate) fn runtime_tuple_types(&self) -> &[CanonicalSpecializationTermID] {
+        &self.runtime_tuple_types
+    }
+
     /// Resolves an instance only when its identity belongs to this exact plan.
     pub fn struct_instance(&self, id: PlannedStructInstanceID) -> Option<&PlannedStructInstance> {
         (id.owner == self.id)
@@ -1008,6 +1030,8 @@ struct Planner<'program> {
     external_callables: Vec<PlannedExternalCallable>,
     structs: Vec<PlannedStructInstance>,
     struct_keys: HashMap<PlannedStructSpecializationKey, PlannedStructInstanceID>,
+    runtime_tuple_types: Vec<CanonicalSpecializationTermID>,
+    runtime_tuple_type_set: HashSet<CanonicalSpecializationTermID>,
     terms: Vec<CanonicalSpecializationTerm>,
     term_interning: HashMap<
         (
@@ -1056,6 +1080,8 @@ impl<'program> Planner<'program> {
             external_callables: Vec::new(),
             structs: Vec::new(),
             struct_keys: HashMap::new(),
+            runtime_tuple_types: Vec::new(),
+            runtime_tuple_type_set: HashSet::new(),
             terms: Vec::new(),
             term_interning: HashMap::new(),
             environments: vec![CanonicalSpecializationEnvironment {
@@ -1105,6 +1131,7 @@ impl<'program> Planner<'program> {
             foreign_symbol_contracts: self.foreign_symbol_contracts,
             external_callables: self.external_callables,
             structs: self.structs,
+            runtime_tuple_types: self.runtime_tuple_types,
             terms: self.terms,
             environments: self.environments,
             witnesses: self.witnesses,
@@ -1316,16 +1343,34 @@ impl<'program> Planner<'program> {
         span: Option<Span>,
     ) -> Result<CanonicalSpecializationTermID, MonomorphizationPlanningError> {
         let closed = self.close_term(source, context, span)?;
-        let structure = match &self.terms[closed.index].kind {
+        self.reserve_runtime_type_reachability(closed);
+        Ok(closed)
+    }
+
+    /// Reserves nominal definitions reachable through one already-closed type.
+    ///
+    /// Canonical closure is also used for compile-time specialization facts,
+    /// where a tuple-shaped term must not make runtime definitions reachable.
+    /// This separate traversal applies only at runtime type sites and follows
+    /// structural tuple elements until it reaches nominal leaves.
+    fn reserve_runtime_type_reachability(&mut self, closed: CanonicalSpecializationTermID) {
+        let kind = self.terms[closed.index].kind.clone();
+        match kind {
             CanonicalSpecializationTermKind::Concrete(
                 CanonicalSpecializationValue::NominalStructType(structure),
-            ) => Some(*structure),
-            _ => None,
-        };
-        if let Some(structure) = structure {
-            self.reserve_struct_instance(structure, closed);
+            ) => {
+                self.reserve_struct_instance(structure, closed);
+            }
+            CanonicalSpecializationTermKind::TupleType { elements } => {
+                for element in elements {
+                    self.reserve_runtime_type_reachability(element);
+                }
+                if self.runtime_tuple_type_set.insert(closed) {
+                    self.runtime_tuple_types.push(closed);
+                }
+            }
+            _ => {}
         }
-        Ok(closed)
     }
 
     fn reserve_struct_instance(
@@ -2078,13 +2123,16 @@ impl<'program> Planner<'program> {
                         }
                     }
                 }
-                GenericLIRCompileTimeTermKind::TupleType { .. } => {
-                    return Err(self.diagnostic(
-                        "monomorphization does not support structural tuple types yet",
-                        span,
-                        "this generic-LIR tuple type requires tuple specialization before \
-                         monomorphic LIR",
-                    ));
+                GenericLIRCompileTimeTermKind::TupleType { elements } => {
+                    let elements = elements
+                        .iter()
+                        .map(|element| self.close_term(element.term(), context, span))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    assert!(
+                        !elements.is_empty(),
+                        "generic LIR canonicalizes the empty structural product to Unit"
+                    );
+                    CanonicalSpecializationTermKind::TupleType { elements }
                 }
                 GenericLIRCompileTimeTermKind::TargetPointerType {
                     constructor,
@@ -2557,7 +2605,7 @@ impl MonomorphizationPlan {
                             | GenericLIRInstructionKind::ProjectField { .. }
                             | GenericLIRInstructionKind::UpdateField { .. },
                             None,
-                        ) => panic!("every aggregate instruction has one planned nominal closure"),
+                        ) => panic!("every aggregate instruction has one planned closure"),
                         (_, Some(_)) => {
                             panic!("only aggregate instructions carry a planned nominal closure")
                         }
@@ -2599,6 +2647,35 @@ impl MonomorphizationPlan {
                 assert_eq!(closed.source, source_field.id());
                 self.term(closed.type_)
                     .expect("a planned stored-field type belongs to the same plan");
+            }
+        }
+        let mut runtime_tuple_positions = HashMap::new();
+        for (index, tuple) in self.runtime_tuple_types.iter().enumerate() {
+            assert!(
+                runtime_tuple_positions.insert(*tuple, index).is_none(),
+                "each runtime-reachable tuple shape appears once"
+            );
+            let term = self
+                .term(*tuple)
+                .expect("a runtime tuple shape belongs to its specialization plan");
+            let CanonicalSpecializationTermKind::TupleType { elements } = term.kind() else {
+                panic!("the runtime tuple registry contains only tuple types")
+            };
+            assert!(!elements.is_empty());
+            for element in elements {
+                if matches!(
+                    self.term(*element)
+                        .expect("a runtime tuple element belongs to its plan")
+                        .kind(),
+                    CanonicalSpecializationTermKind::TupleType { .. }
+                ) {
+                    assert!(
+                        runtime_tuple_positions
+                            .get(element)
+                            .is_some_and(|position| *position < index),
+                        "a nested runtime tuple precedes its parent shape"
+                    );
+                }
             }
         }
         for root in &self.roots {

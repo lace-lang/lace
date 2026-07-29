@@ -241,6 +241,8 @@ fn monomorphic_function_calls(function: &MonomorphicLIRFunction) -> Vec<Monomorp
             MonomorphicLIRInstructionKind::UnitConstant
             | MonomorphicLIRInstructionKind::BooleanConstant(_)
             | MonomorphicLIRInstructionKind::IntegerConstant(_)
+            | MonomorphicLIRInstructionKind::ConstructTuple { .. }
+            | MonomorphicLIRInstructionKind::ProjectTupleElement { .. }
             | MonomorphicLIRInstructionKind::ConstructStruct { .. }
             | MonomorphicLIRInstructionKind::ProjectField { .. }
             | MonomorphicLIRInstructionKind::UpdateField { .. } => None,

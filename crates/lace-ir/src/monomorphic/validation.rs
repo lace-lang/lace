@@ -64,6 +64,37 @@ impl MonomorphicLIRProgram {
     pub(super) fn assert_structural_invariants(&self) {
         self.assert_external_callable_invariants();
 
+        // Structural tuple identities are canonical by shape and ordered
+        // child-first. Validate that arena before any signature or instruction
+        // is allowed to rely on a compact tuple handle.
+        let mut tuple_shapes = HashMap::new();
+        for (index, tuple) in self.tuple_types.iter().enumerate() {
+            assert_eq!(
+                tuple.id,
+                super::MonomorphicLIRTupleID::new(self.id, index),
+                "a sealed tuple occupies its program-owned arena position"
+            );
+            assert!(
+                !tuple.elements.is_empty(),
+                "the empty structural product is represented by Unit"
+            );
+            assert!(
+                tuple_shapes
+                    .insert(tuple.elements.as_slice(), tuple.id)
+                    .is_none(),
+                "equal structural tuple shapes share one canonical identity"
+            );
+            for element in &tuple.elements {
+                self.assert_type_belongs(*element);
+                if let MonomorphicLIRType::Tuple(child) = element {
+                    assert!(
+                        child.index() < index,
+                        "a nested tuple descriptor precedes its parent shape"
+                    );
+                }
+            }
+        }
+
         // The complete nominal arena must be authoritative before a field or
         // function type resolves through it. Validation therefore inventories
         // definitions by their program-owned positions first, then checks the
@@ -312,6 +343,7 @@ impl MonomorphicLIRProgram {
             )),
             MonomorphicLIRType::Bool
             | MonomorphicLIRType::Int32
+            | MonomorphicLIRType::Tuple(_)
             | MonomorphicLIRType::Struct(_) => {
                 panic!("a sealed foreign signature contains only admitted ABI carriers and Unit")
             }
@@ -332,6 +364,10 @@ impl MonomorphicLIRProgram {
             MonomorphicLIRType::Struct(structure) => {
                 self.struct_definition(structure)
                     .expect("a sealed nominal type belongs to its monomorphic program");
+            }
+            MonomorphicLIRType::Tuple(tuple) => {
+                self.tuple_type(tuple)
+                    .expect("a sealed structural tuple belongs to its monomorphic program");
             }
             MonomorphicLIRType::Bool | MonomorphicLIRType::Unit | MonomorphicLIRType::Int32 => {}
         }
@@ -375,11 +411,35 @@ fn visit_nominal_definition(
     }
     states[structure.index()] = NominalTraversalState::Visiting;
     for field in &definition.fields {
-        if let MonomorphicLIRType::Struct(contained) = field.type_ {
-            visit_nominal_definition(program, contained, states);
-        }
+        visit_contained_type(program, field.type_, states);
     }
     states[structure.index()] = NominalTraversalState::Visited;
+}
+
+/// Follows nominal containment through transparent structural tuple shapes.
+fn visit_contained_type(
+    program: &MonomorphicLIRProgram,
+    type_: MonomorphicLIRType,
+    states: &mut [NominalTraversalState],
+) {
+    match type_ {
+        MonomorphicLIRType::Struct(contained) => {
+            visit_nominal_definition(program, contained, states);
+        }
+        MonomorphicLIRType::Tuple(tuple) => {
+            let tuple = program
+                .tuple_type(tuple)
+                .expect("nominal containment traverses program-owned tuple shapes");
+            for element in tuple.elements() {
+                visit_contained_type(program, *element, states);
+            }
+        }
+        MonomorphicLIRType::Bool
+        | MonomorphicLIRType::Unit
+        | MonomorphicLIRType::Int32
+        | MonomorphicLIRType::TargetInteger(_)
+        | MonomorphicLIRType::TargetPointer(_) => {}
+    }
 }
 
 /// Accumulates the graph and definition facts for one sealed function.
@@ -680,10 +740,52 @@ impl<'program> FunctionValidator<'program> {
                     MonomorphicLIRType::Bool
                     | MonomorphicLIRType::Unit
                     | MonomorphicLIRType::TargetPointer(_)
+                    | MonomorphicLIRType::Tuple(_)
                     | MonomorphicLIRType::Struct(_) => {
                         panic!("a sealed integer constant has an integer result type")
                     }
                 }
+            }
+            MonomorphicLIRInstructionKind::ConstructTuple { elements } => {
+                let MonomorphicLIRType::Tuple(tuple) = instruction.result_type else {
+                    panic!("a sealed tuple construction has a structural tuple result type")
+                };
+                let tuple = self
+                    .program
+                    .tuple_type(tuple)
+                    .expect("a tuple construction result belongs to its sealed program");
+                assert_eq!(
+                    elements.len(),
+                    tuple.elements().len(),
+                    "a tuple construction supplies every logical element"
+                );
+                for (element, expected_type) in elements.iter().zip(tuple.elements()) {
+                    assert_eq!(
+                        self.require_available_value(*element, use_location),
+                        *expected_type,
+                        "a tuple construction operand has its structural element type"
+                    );
+                }
+            }
+            MonomorphicLIRInstructionKind::ProjectTupleElement { base, ordinal } => {
+                let MonomorphicLIRType::Tuple(tuple) =
+                    self.require_available_value(*base, use_location)
+                else {
+                    panic!("a sealed tuple projection base has structural tuple type")
+                };
+                let tuple = self
+                    .program
+                    .tuple_type(tuple)
+                    .expect("a tuple projection base belongs to its sealed program");
+                let element_type = tuple
+                    .elements()
+                    .get(*ordinal)
+                    .copied()
+                    .expect("a sealed tuple projection ordinal is in range");
+                assert_eq!(
+                    instruction.result_type, element_type,
+                    "a tuple projection result has its selected element type"
+                );
             }
             MonomorphicLIRInstructionKind::ConstructStruct {
                 constructor,
@@ -1076,3 +1178,5 @@ mod external_callable_contract;
 mod struct_contract;
 #[cfg(test)]
 mod target_integer_contract;
+#[cfg(test)]
+mod tuple_contract;

@@ -11,7 +11,7 @@ use lace_ir::{
     dump_lir_program, lower_checked_program, monomorphize_lir, GenericLIRBuiltinType,
     GenericLIRCallableReference, GenericLIRCompileTimeTermKind, GenericLIRConcreteValue,
     GenericLIRDeclarationID, GenericLIRFunction, GenericLIRInstruction, GenericLIRInstructionKind,
-    GenericLIRProgram, GenericLIRType,
+    GenericLIRProgram, GenericLIRType, MonomorphicLIRType,
 };
 use lace_sema::{check_module, CheckedProgram};
 
@@ -154,25 +154,28 @@ fn empty_and_nonempty_all_unit_products_keep_distinct_generic_lir_paths() {
 }
 
 #[test]
-fn structural_tuple_runtime_reaches_a_typed_monomorphization_boundary() {
+fn structural_tuple_runtime_crosses_the_monomorphic_boundary_without_nominalization() {
     let program = lower(
         "func identity(value: Tuple<Int32, Unit>) -> Tuple<Int32, Unit> {\n\
              return value\n\
          }\n",
     );
-    let error = monomorphize_lir(&program)
-        .expect_err("tuple runtime representation belongs to a later implementation slice");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("one unsupported structural tuple type should produce one focused diagnostic");
+    let sealed =
+        monomorphize_lir(&program).expect("structural tuples should reach monomorphic LIR");
+    let identity = sealed
+        .functions()
+        .iter()
+        .find(|function| function.display_name() == "identity")
+        .expect("the identity function should remain reachable");
+    let MonomorphicLIRType::Tuple(tuple) = identity.return_type() else {
+        panic!("the nonempty tuple should retain structural monomorphic identity")
     };
-
     assert_eq!(
-        diagnostic.message(),
-        "monomorphization does not support structural tuple types yet"
-    );
-    assert_eq!(
-        diagnostic.primary().message(),
-        "this generic-LIR tuple type requires tuple specialization before monomorphic LIR"
+        sealed
+            .tuple_type(tuple)
+            .expect("the returned tuple type should resolve in its program")
+            .elements(),
+        &[MonomorphicLIRType::Int32, MonomorphicLIRType::Unit],
     );
 }
 

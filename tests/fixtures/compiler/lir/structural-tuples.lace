@@ -1,0 +1,23 @@
+// PROFILE: minimal-host-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit lir | %{filecheck} %s
+
+// Generic LIR preserves a nonempty tuple as a structural runtime value. Its
+// ordered type, construction operands, and projection ordinal must survive
+// without inventing a nominal struct or erasing the logical Unit element.
+
+func make(first: Int32, marker: Unit, last: Int32) -> Tuple<Int32, Unit, Int32>
+{
+    return (first, marker, last)
+}
+
+func read_last(value: (Int32, Unit, Int32)) -> Int32
+{
+    return value.2
+}
+
+// CHECK-LABEL: function make(first: Int32, marker: Unit, last: Int32) -> Tuple<Int32, Unit, Int32>
+// CHECK: %3 = tuple(%0, %1, %2) : Tuple<Int32, Unit, Int32>
+// CHECK-NEXT: return %3
+// CHECK-LABEL: function read_last(value: Tuple<Int32, Unit, Int32>) -> Int32
+// CHECK: %1 = project tuple[2] from %0 : Int32
+// CHECK-NEXT: return %1

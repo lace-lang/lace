@@ -213,6 +213,7 @@ fn assert_monomorphic_cycle(program: &MonomorphicLIRProgram, value_type: Monomor
         MonomorphicLIRType::Bool
         | MonomorphicLIRType::TargetInteger(_)
         | MonomorphicLIRType::TargetPointer(_)
+        | MonomorphicLIRType::Tuple(_)
         | MonomorphicLIRType::Struct(_) => {
             unreachable!("the contract requests only Int32 and Unit")
         }

@@ -1,0 +1,43 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: exit 23 -- %{artifact}
+
+// One mixed tuple crosses construction, return, parameter, local-copy, and
+// projection boundaries. The middle Unit element retains logical ordinal one
+// even though native lowering need not materialize a payload for it.
+
+func make(left: Int32, right: Int32) -> (Int32, Unit, Int32)
+{
+    return (left, (), right)
+}
+
+func relay(value: Tuple<Int32, Unit, Int32>) -> (Int32, Unit, Int32)
+{
+    return value
+}
+
+func observe_marker(value: (Int32, Unit, Int32)) -> Unit
+{
+    return value.1
+}
+
+func main() -> Int32
+{
+    let original = relay(make(20, 3))
+    var copied = original
+
+    // The independent binding initially carries every logical element.
+    observe_marker(copied)
+    if copied.0 < 20 { return 1 }
+    if 20 < copied.0 { return 2 }
+    if copied.2 < 3 { return 3 }
+    if 3 < copied.2 { return 4 }
+
+    copied = (1, (), 1)
+    observe_marker(copied)
+    if copied.0 < 2 {} else { return 5 }
+    if copied.2 < 2 {} else { return 6 }
+
+    // Rebinding every copied payload must not mutate the original.
+    return original.0 + original.2
+}

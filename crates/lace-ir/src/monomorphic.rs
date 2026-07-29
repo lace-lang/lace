@@ -17,6 +17,13 @@
 //! depend on definition order. Logical fields include `Unit`; physical layout
 //! and zero-sized erasure remain backend-lowering decisions.
 //!
+//! Structural tuples cross the same boundary without acquiring nominal
+//! declarations. The program interns each runtime-reachable nonempty ordered
+//! shape under a compact `Copy` identity, with nested tuple descriptors ordered
+//! child-first. Construction and projection retain only ordered operands and a
+//! logical ordinal. This representation gives backends complete checked type
+//! structure while leaving physical aggregation and zero-sized layout open.
+//!
 //! A function's control flow is identified independently from how its blocks
 //! happen to be ordered for presentation. Each block identity combines the
 //! exact monomorphic function with the stable index of its specialized source
@@ -133,6 +140,28 @@ pub struct MonomorphicLIRStructID {
 }
 
 impl MonomorphicLIRStructID {
+    const fn new(owner: MonomorphicLIRProgramID, index: usize) -> Self {
+        Self { owner, index }
+    }
+
+    /// Returns the stable arena position within the owning program.
+    pub const fn index(self) -> usize {
+        self.index
+    }
+}
+
+/// Identifies one canonical nonempty structural tuple shape.
+///
+/// Equal ordered element types share one program-owned identity. Unlike a
+/// nominal struct identity, this handle denotes structure alone and carries no
+/// declaration, field names, constructor identity, or layout promise.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct MonomorphicLIRTupleID {
+    owner: MonomorphicLIRProgramID,
+    index: usize,
+}
+
+impl MonomorphicLIRTupleID {
     const fn new(owner: MonomorphicLIRProgramID, index: usize) -> Self {
         Self { owner, index }
     }
@@ -600,6 +629,7 @@ pub struct MonomorphicLIRProgram {
     id: MonomorphicLIRProgramID,
     target_description: TargetDescription,
     roots: Vec<MonomorphicLIRFunctionID>,
+    tuple_types: Vec<MonomorphicLIRTupleType>,
     struct_definitions: Vec<MonomorphicLIRStructDefinition>,
     pub(crate) foreign_symbol_contracts: Vec<MonomorphicLIRForeignSymbolContract>,
     pub(crate) foreign_functions: Vec<MonomorphicLIRForeignFunction>,
@@ -717,6 +747,19 @@ impl MonomorphicLIRProgram {
         &self.roots
     }
 
+    /// Returns canonical nonempty tuple shapes in child-before-parent order.
+    pub fn tuple_types(&self) -> &[MonomorphicLIRTupleType] {
+        &self.tuple_types
+    }
+
+    /// Resolves a structural tuple identity only in its exact owning program.
+    pub fn tuple_type(&self, id: MonomorphicLIRTupleID) -> Option<&MonomorphicLIRTupleType> {
+        (id.owner == self.id)
+            .then(|| self.tuple_types.get(id.index))
+            .flatten()
+            .filter(|tuple| tuple.id == id)
+    }
+
     /// Returns reachable nominal definitions in deterministic plan order.
     pub fn struct_definitions(&self) -> &[MonomorphicLIRStructDefinition] {
         &self.struct_definitions
@@ -822,6 +865,35 @@ impl MonomorphicLIRStoredField {
     /// Returns whether the field has `let` or `var` replacement semantics.
     pub const fn mutability(&self) -> MonomorphicLIRStoredFieldMutability {
         self.mutability
+    }
+}
+
+/// One canonical nonempty structural tuple shape.
+///
+/// Elements retain logical order and may include `Unit` without erasure.
+/// Physical aggregation, padding, and zero-sized representation belong to a
+/// backend; this descriptor records only the type identity required by sealed
+/// SSA relationships.
+#[derive(Debug)]
+pub struct MonomorphicLIRTupleType {
+    id: MonomorphicLIRTupleID,
+    elements: Vec<MonomorphicLIRType>,
+}
+
+impl MonomorphicLIRTupleType {
+    /// Returns this shape's canonical program-owned identity.
+    pub const fn id(&self) -> MonomorphicLIRTupleID {
+        self.id
+    }
+
+    /// Returns the closed structural type denoted by this descriptor.
+    pub const fn type_(&self) -> MonomorphicLIRType {
+        MonomorphicLIRType::Tuple(self.id)
+    }
+
+    /// Returns ordered logical element types without physical erasure.
+    pub fn elements(&self) -> &[MonomorphicLIRType] {
+        &self.elements
     }
 }
 
@@ -1037,6 +1109,8 @@ pub enum MonomorphicLIRType {
     /// An opaque target-owned C pointer with layout facts in the program.
     ///
     TargetPointer(MonomorphicLIRTargetPointerType),
+    /// One canonical nonempty structural tuple shape.
+    Tuple(MonomorphicLIRTupleID),
     /// One exact program-owned nominal product instance.
     Struct(MonomorphicLIRStructID),
 }
@@ -1300,6 +1374,15 @@ pub enum MonomorphicLIRInstructionKind {
     BooleanConstant(bool),
     /// Materializes one mathematical integer under its exact logical type.
     IntegerConstant(i128),
+    /// Produces one complete structural tuple from ordered logical elements.
+    ConstructTuple {
+        elements: Vec<MonomorphicLIRValueID>,
+    },
+    /// Selects one logical tuple element by zero-based position.
+    ProjectTupleElement {
+        base: MonomorphicLIRValueID,
+        ordinal: usize,
+    },
     /// Produces one complete nominal product through its typed constructor.
     ConstructStruct {
         /// The exact memberwise constructor selected by checked source.
@@ -1483,7 +1566,8 @@ fn seal_monomorphic_lir(
         })
         .expect("monomorphic LIR program identity space exhausted");
     let program_id = MonomorphicLIRProgramID(raw);
-    let struct_identities = MonomorphicStructIdentityMap::predeclare(draft, program_id);
+    let struct_identities = MonomorphicTypeIdentityMap::predeclare(draft, program_id);
+    let tuple_types = struct_identities.seal_tuple_types(draft)?;
     let function_ids = draft
         .functions
         .iter()
@@ -1592,6 +1676,7 @@ fn seal_monomorphic_lir(
         id: program_id,
         target_description: draft.target_description,
         roots,
+        tuple_types,
         struct_definitions,
         foreign_symbol_contracts,
         foreign_functions,
@@ -1607,7 +1692,7 @@ fn seal_monomorphic_lir(
 fn seal_foreign_function(
     draft: &TypeSpecializationDraft<'_>,
     foreign: &TypeSpecializedForeignFunction,
-    struct_identities: &MonomorphicStructIdentityMap,
+    struct_identities: &MonomorphicTypeIdentityMap,
     foreign_ids: &[MonomorphicLIRForeignFunctionID],
     symbol_ids: &[MonomorphicLIRForeignSymbolContractID],
 ) -> Result<MonomorphicLIRForeignFunction, MonomorphizationError> {
@@ -1694,7 +1779,7 @@ fn seal_foreign_function(
 fn seal_target_operation(
     draft: &TypeSpecializationDraft<'_>,
     operation: &TypeSpecializedTargetOperation,
-    struct_identities: &MonomorphicStructIdentityMap,
+    struct_identities: &MonomorphicTypeIdentityMap,
     target_ids: &[MonomorphicLIRTargetOperationID],
 ) -> Result<MonomorphicLIRTargetOperation, MonomorphizationError> {
     let source = draft
@@ -1766,7 +1851,7 @@ fn seal_external_callable(
 fn seal_struct_definition(
     draft: &TypeSpecializationDraft<'_>,
     definition: &TypeSpecializedStructDefinition,
-    identities: &MonomorphicStructIdentityMap,
+    identities: &MonomorphicTypeIdentityMap,
 ) -> Result<MonomorphicLIRStructDefinition, MonomorphizationError> {
     let source = draft
         .source
@@ -1836,7 +1921,7 @@ fn seal_struct_definition(
 /// draft and predeclared program identities needed to seal types and calls.
 struct MonomorphicBodySealingContext<'a, 'input> {
     draft: &'a TypeSpecializationDraft<'input>,
-    struct_identities: &'a MonomorphicStructIdentityMap,
+    struct_identities: &'a MonomorphicTypeIdentityMap,
     function_ids: &'a [MonomorphicLIRFunctionID],
     foreign_ids: &'a [MonomorphicLIRForeignFunctionID],
     target_ids: &'a [MonomorphicLIRTargetOperationID],
@@ -1850,7 +1935,7 @@ struct MonomorphicBodySealingContext<'a, 'input> {
 fn seal_function(
     draft: &TypeSpecializationDraft<'_>,
     function: &TypeSpecializedFunction,
-    struct_identities: &MonomorphicStructIdentityMap,
+    struct_identities: &MonomorphicTypeIdentityMap,
     function_ids: &[MonomorphicLIRFunctionID],
     foreign_ids: &[MonomorphicLIRForeignFunctionID],
     target_ids: &[MonomorphicLIRTargetOperationID],
@@ -2016,6 +2101,20 @@ fn seal_instruction(
         TypeSpecializedInstructionKind::IntegerConstant(value) => {
             MonomorphicLIRInstructionKind::IntegerConstant(*value)
         }
+        TypeSpecializedInstructionKind::ConstructTuple { elements } => {
+            MonomorphicLIRInstructionKind::ConstructTuple {
+                elements: elements
+                    .iter()
+                    .map(|element| identities.get_value(*element))
+                    .collect(),
+            }
+        }
+        TypeSpecializedInstructionKind::ProjectTupleElement { base, ordinal } => {
+            MonomorphicLIRInstructionKind::ProjectTupleElement {
+                base: identities.get_value(*base),
+                ordinal: *ordinal,
+            }
+        }
         TypeSpecializedInstructionKind::ConstructStruct {
             constructor,
             initializers,
@@ -2147,17 +2246,19 @@ fn seal_terminator(
     }
 }
 
-// Nominal identities must exist as one complete program-owned layer before a
-// definition closes its fields or a function closes its signature. This map
-// sealing then resolves a closed type through the draft's plan-backed nominal
-// index before translating that exact identity. It never scans definitions or
-// treats an equal-looking field sequence as identity.
-struct MonomorphicStructIdentityMap {
+// Aggregate type identities must exist as one complete program-owned layer
+// before a definition closes its children or a function closes its signature.
+// Nominal references resolve through the draft's plan-backed definition index;
+// structural tuples resolve through their canonical closed term. Neither path
+// reconstructs identity from an equal-looking field or element sequence.
+struct MonomorphicTypeIdentityMap {
     structs: HashMap<TypeSpecializedStructID, MonomorphicLIRStructID>,
+    tuples: HashMap<CanonicalSpecializationTermID, MonomorphicLIRTupleID>,
+    tuple_terms: Vec<CanonicalSpecializationTermID>,
 }
 
-impl MonomorphicStructIdentityMap {
-    /// Predeclares the complete reachable nominal arena under the new owner.
+impl MonomorphicTypeIdentityMap {
+    /// Predeclares the complete reachable aggregate type arena under the new owner.
     fn predeclare(
         draft: &TypeSpecializationDraft<'_>,
         output_program: MonomorphicLIRProgramID,
@@ -2175,7 +2276,75 @@ impl MonomorphicStructIdentityMap {
                 "a type-specialized nominal identity is declared once"
             );
         }
-        Self { structs }
+        // The planner records runtime tuple shapes in child-before-parent
+        // order. Assigning IDs in that order preserves its deterministic
+        // topological registry without turning source presentation into type
+        // identity.
+        let mut tuples = HashMap::new();
+        let mut tuple_terms = Vec::new();
+        for term_id in draft.plan.runtime_tuple_types() {
+            let term = draft
+                .plan
+                .term(*term_id)
+                .expect("a runtime tuple registry entry belongs to its plan");
+            let CanonicalSpecializationTermKind::TupleType { elements } = term.kind() else {
+                panic!("the runtime tuple registry contains only structural tuple types")
+            };
+            for element in elements {
+                if matches!(
+                    draft
+                        .plan
+                        .term(*element)
+                        .expect("a tuple element term belongs to its plan")
+                        .kind(),
+                    CanonicalSpecializationTermKind::TupleType { .. }
+                ) {
+                    assert!(
+                        tuples.contains_key(element),
+                        "canonical tuple children precede their parent shape"
+                    );
+                }
+            }
+            let output = MonomorphicLIRTupleID::new(output_program, tuple_terms.len());
+            assert!(
+                tuples.insert(term.id(), output).is_none(),
+                "one canonical tuple term receives one monomorphic identity"
+            );
+            tuple_terms.push(term.id());
+        }
+        Self {
+            structs,
+            tuples,
+            tuple_terms,
+        }
+    }
+
+    /// Seals tuple descriptors after every structural and nominal ID exists.
+    fn seal_tuple_types(
+        &self,
+        draft: &TypeSpecializationDraft<'_>,
+    ) -> Result<Vec<MonomorphicLIRTupleType>, MonomorphizationError> {
+        self.tuple_terms
+            .iter()
+            .map(|term_id| {
+                let term = draft
+                    .plan
+                    .term(*term_id)
+                    .expect("a tuple registry term belongs to its specialization plan");
+                let CanonicalSpecializationTermKind::TupleType { elements } = term.kind() else {
+                    unreachable!("the tuple registry contains only tuple terms")
+                };
+                assert!(!elements.is_empty());
+                let elements = elements
+                    .iter()
+                    .map(|element| seal_type(draft, self, TypeSpecializedType::new(*element), None))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(MonomorphicLIRTupleType {
+                    id: self.get_tuple(*term_id),
+                    elements,
+                })
+            })
+            .collect()
     }
 
     /// Resolves one predeclared specialized nominal identity exactly.
@@ -2184,6 +2353,14 @@ impl MonomorphicStructIdentityMap {
             .structs
             .get(&source)
             .expect("every specialized nominal reference names a declared struct")
+    }
+
+    /// Resolves one canonical structural term to its predeclared tuple identity.
+    fn get_tuple(&self, source: CanonicalSpecializationTermID) -> MonomorphicLIRTupleID {
+        *self
+            .tuples
+            .get(&source)
+            .expect("every closed runtime tuple type has a predeclared identity")
     }
 
     /// Resolves a constructor only after proving its source definition exists.
@@ -2368,7 +2545,7 @@ fn seal_origin(
 ///
 fn seal_type(
     draft: &TypeSpecializationDraft<'_>,
-    struct_identities: &MonomorphicStructIdentityMap,
+    struct_identities: &MonomorphicTypeIdentityMap,
     type_: TypeSpecializedType,
     span: Option<Span>,
 ) -> Result<MonomorphicLIRType, MonomorphizationError> {
@@ -2414,6 +2591,15 @@ fn seal_type(
                 *pointee,
             )),
         )),
+        CanonicalSpecializationTermKind::TupleType { elements } => {
+            assert!(
+                !elements.is_empty(),
+                "the empty structural product seals as canonical Unit"
+            );
+            Ok(MonomorphicLIRType::Tuple(
+                struct_identities.get_tuple(type_.term()),
+            ))
+        }
         CanonicalSpecializationTermKind::Concrete(
             CanonicalSpecializationValue::NominalStructType(source),
         ) => {

@@ -286,6 +286,14 @@ pub(crate) fn format_term(
                 format_term(program, plan, *pointee),
             )
         }
+        CanonicalSpecializationTermKind::TupleType { elements } => format!(
+            "Tuple<{}>",
+            elements
+                .iter()
+                .map(|element| format_term(program, plan, *element))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         CanonicalSpecializationTermKind::IntrinsicApplication {
             intrinsic,
             arguments,

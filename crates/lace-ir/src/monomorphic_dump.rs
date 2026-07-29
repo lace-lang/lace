@@ -214,6 +214,23 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
                         writeln!(output, "    %{result} = integer {value} : {type_}")
                             .expect("writing to a string cannot fail");
                     }
+                    MonomorphicLIRInstructionKind::ConstructTuple { elements } => {
+                        let elements = elements
+                            .iter()
+                            .map(|element| format!("%{}", element.index()))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        writeln!(output, "    %{result} = tuple({elements}) : {type_}")
+                            .expect("writing to a string cannot fail");
+                    }
+                    MonomorphicLIRInstructionKind::ProjectTupleElement { base, ordinal } => {
+                        writeln!(
+                            output,
+                            "    %{result} = project tuple[{ordinal}] from %{} : {type_}",
+                            base.index()
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
                     MonomorphicLIRInstructionKind::ConstructStruct {
                         constructor,
                         initializers,
@@ -335,6 +352,20 @@ fn format_type(program: &MonomorphicLIRProgram, type_: MonomorphicLIRType) -> St
         MonomorphicLIRType::Int32 => "Int32".to_owned(),
         MonomorphicLIRType::TargetInteger(type_) => type_.qualified_name().to_owned(),
         MonomorphicLIRType::TargetPointer(type_) => type_.qualified_name(),
+        MonomorphicLIRType::Tuple(tuple) => {
+            let tuple = program
+                .tuple_type(tuple)
+                .expect("a rendered tuple type belongs to its monomorphic program");
+            format!(
+                "Tuple<{}>",
+                tuple
+                    .elements()
+                    .iter()
+                    .map(|element| format_type(program, *element))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
         MonomorphicLIRType::Struct(structure) => {
             let definition = program
                 .struct_definition(structure)

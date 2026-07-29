@@ -58,6 +58,14 @@ fn sealed_program_exposes_only_runtime_operations_after_type_value_and_evidence_
                     MonomorphicLIRInstructionKind::BooleanConstant(_) => {}
                     MonomorphicLIRInstructionKind::UnitConstant => {}
                     MonomorphicLIRInstructionKind::IntegerConstant(_) => {}
+                    MonomorphicLIRInstructionKind::ConstructTuple { elements } => {
+                        assert!(elements
+                            .iter()
+                            .all(|element| element.function() == function.id()));
+                    }
+                    MonomorphicLIRInstructionKind::ProjectTupleElement { base, .. } => {
+                        assert_eq!(base.function(), function.id());
+                    }
                     MonomorphicLIRInstructionKind::ConstructStruct { initializers, .. } => {
                         assert!(initializers
                             .iter()
@@ -486,6 +494,7 @@ fn assert_runtime_type(type_: MonomorphicLIRType) {
         MonomorphicLIRType::Int32 => {}
         MonomorphicLIRType::TargetInteger(_) => {}
         MonomorphicLIRType::TargetPointer(_) => {}
+        MonomorphicLIRType::Tuple(_) => {}
         MonomorphicLIRType::Struct(_) => {}
     }
 }

@@ -213,6 +213,23 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                         writeln!(output, "    %{result} = integer {value} : {type_}")
                             .expect("writing to a string cannot fail");
                     }
+                    TypeSpecializedInstructionKind::ConstructTuple { elements } => {
+                        let elements = elements
+                            .iter()
+                            .map(|element| format!("%{}", element.index()))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        writeln!(output, "    %{result} = tuple({elements}) : {type_}")
+                            .expect("writing to a string cannot fail");
+                    }
+                    TypeSpecializedInstructionKind::ProjectTupleElement { base, ordinal } => {
+                        writeln!(
+                            output,
+                            "    %{result} = project tuple[{ordinal}] from %{} : {type_}",
+                            base.index()
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
                     TypeSpecializedInstructionKind::ConstructStruct {
                         constructor,
                         initializers,
