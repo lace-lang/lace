@@ -23,6 +23,8 @@ fn the_intrinsic_identity_owns_its_hidden_name_and_primitive_role_signature() {
             KernelIntrinsic::CheckedAddInt32,
             KernelIntrinsic::CheckedSubtractInt32,
             KernelIntrinsic::CheckedMultiplyInt32,
+            KernelIntrinsic::CheckedDivideInt32,
+            KernelIntrinsic::CheckedRemainderInt32,
             KernelIntrinsic::SignedLessThanInt32,
         ]
     );
@@ -51,6 +53,18 @@ fn the_intrinsic_identity_owns_its_hidden_name_and_primitive_role_signature() {
         (
             KernelIntrinsic::CheckedMultiplyInt32,
             "__lace_checked_multiply_int32",
+            &[Int32, Int32][..],
+            Int32,
+        ),
+        (
+            KernelIntrinsic::CheckedDivideInt32,
+            "__lace_checked_divide_int32",
+            &[Int32, Int32][..],
+            Int32,
+        ),
+        (
+            KernelIntrinsic::CheckedRemainderInt32,
+            "__lace_checked_remainder_int32",
             &[Int32, Int32][..],
             Int32,
         ),

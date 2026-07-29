@@ -55,8 +55,8 @@
 //! 2. A checker allocates a fresh owner, binds validated primitive names to
 //!    canonical terms and structural families to exact declaration identities,
 //!    resolves every written intrinsic signature through that kernel scope, and
-//!    publishes the complete kernel registries only after all five source
-//!    signatures match their independent compiler contracts.
+//!    publishes the complete kernel registries only after every required source
+//!    signature matches its independent compiler contract.
 //! 3. All supplied declaration chunks and literate declaration definitions are
 //!    indexed before bodies are checked, making forward references independent
 //!    of source order.

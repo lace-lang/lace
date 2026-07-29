@@ -24,6 +24,8 @@ const COMPLETE_KERNEL: &str = concat!(
     "kernel(checked_add_int32) func __lace_checked_add_int32(left: Int32, right: Int32) -> Int32;\n",
     "kernel(checked_subtract_int32) func __lace_checked_subtract_int32(left: Int32, right: Int32) -> Int32;\n",
     "kernel(checked_multiply_int32) func __lace_checked_multiply_int32(left: Int32, right: Int32) -> Int32;\n",
+    "kernel(checked_divide_int32) func __lace_checked_divide_int32(left: Int32, right: Int32) -> Int32;\n",
+    "kernel(checked_remainder_int32) func __lace_checked_remainder_int32(left: Int32, right: Int32) -> Int32;\n",
     "kernel(signed_less_than_int32) func __lace_signed_less_than_int32(left: Int32, right: Int32) -> Bool;\n",
 );
 
@@ -268,7 +270,7 @@ struct IntrinsicContract {
     written_declaration: &'static str,
 }
 
-fn intrinsic_contracts() -> [IntrinsicContract; 5] {
+fn intrinsic_contracts() -> [IntrinsicContract; 7] {
     use KernelPrimitiveTypeRole::{Bool, Int, Int32};
 
     [
@@ -299,6 +301,20 @@ fn intrinsic_contracts() -> [IntrinsicContract; 5] {
             parameter_roles: &[Int32, Int32],
             return_role: Int32,
             written_declaration: "kernel(checked_multiply_int32) func __lace_checked_multiply_int32(left: Int32, right: Int32) -> Int32;",
+        },
+        IntrinsicContract {
+            intrinsic: KernelIntrinsic::CheckedDivideInt32,
+            declaration_name: "__lace_checked_divide_int32",
+            parameter_roles: &[Int32, Int32],
+            return_role: Int32,
+            written_declaration: "kernel(checked_divide_int32) func __lace_checked_divide_int32(left: Int32, right: Int32) -> Int32;",
+        },
+        IntrinsicContract {
+            intrinsic: KernelIntrinsic::CheckedRemainderInt32,
+            declaration_name: "__lace_checked_remainder_int32",
+            parameter_roles: &[Int32, Int32],
+            return_role: Int32,
+            written_declaration: "kernel(checked_remainder_int32) func __lace_checked_remainder_int32(left: Int32, right: Int32) -> Int32;",
         },
         IntrinsicContract {
             intrinsic: KernelIntrinsic::SignedLessThanInt32,

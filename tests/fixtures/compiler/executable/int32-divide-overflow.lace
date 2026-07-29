@@ -1,0 +1,13 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: trap -- %{artifact}
+
+// The minimum Int32 divided by -1 has an out-of-range mathematical quotient.
+// Source subtraction constructs both negative operands without requiring
+// prefix negation syntax.
+func main() -> Int32
+{
+    let minimum = 0 - 2147483647 - 1
+    let negative_one = 0 - 1
+    return minimum / negative_one
+}

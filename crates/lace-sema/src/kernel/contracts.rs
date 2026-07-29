@@ -160,6 +160,14 @@ pub enum KernelIntrinsic {
     CheckedSubtractInt32,
     /// Multiplies two `Int32` values and traps when their mathematical product is out of range.
     CheckedMultiplyInt32,
+    /// Divides two `Int32` values toward zero.
+    ///
+    /// A zero divisor or the minimum-value/-1 overflow pair traps.
+    CheckedDivideInt32,
+    /// Computes signed `Int32` remainder with the dividend's sign.
+    ///
+    /// A zero divisor or the minimum-value/-1 overflow pair traps.
+    CheckedRemainderInt32,
     /// Returns true exactly when the left `Int32` is less than the right one.
     ///
     /// Comparison uses signed mathematical ordering and cannot overflow.
@@ -173,6 +181,8 @@ impl KernelIntrinsic {
         Self::CheckedAddInt32,
         Self::CheckedSubtractInt32,
         Self::CheckedMultiplyInt32,
+        Self::CheckedDivideInt32,
+        Self::CheckedRemainderInt32,
         Self::SignedLessThanInt32,
     ];
 
@@ -183,6 +193,8 @@ impl KernelIntrinsic {
             Self::CheckedAddInt32 => "checked_add_int32",
             Self::CheckedSubtractInt32 => "checked_subtract_int32",
             Self::CheckedMultiplyInt32 => "checked_multiply_int32",
+            Self::CheckedDivideInt32 => "checked_divide_int32",
+            Self::CheckedRemainderInt32 => "checked_remainder_int32",
             Self::SignedLessThanInt32 => "signed_less_than_int32",
         }
     }
@@ -194,6 +206,8 @@ impl KernelIntrinsic {
             Self::CheckedAddInt32 => "__lace_checked_add_int32",
             Self::CheckedSubtractInt32 => "__lace_checked_subtract_int32",
             Self::CheckedMultiplyInt32 => "__lace_checked_multiply_int32",
+            Self::CheckedDivideInt32 => "__lace_checked_divide_int32",
+            Self::CheckedRemainderInt32 => "__lace_checked_remainder_int32",
             Self::SignedLessThanInt32 => "__lace_signed_less_than_int32",
         }
     }
@@ -205,12 +219,14 @@ impl KernelIntrinsic {
                 WIDEN_INT32_TO_INT_PARAMETERS,
                 KernelPrimitiveTypeRole::Int,
             ),
-            Self::CheckedAddInt32 | Self::CheckedSubtractInt32 | Self::CheckedMultiplyInt32 => {
-                KernelIntrinsicSignature::new(
-                    INT32_BINARY_PARAMETERS,
-                    KernelPrimitiveTypeRole::Int32,
-                )
-            }
+            Self::CheckedAddInt32
+            | Self::CheckedSubtractInt32
+            | Self::CheckedMultiplyInt32
+            | Self::CheckedDivideInt32
+            | Self::CheckedRemainderInt32 => KernelIntrinsicSignature::new(
+                INT32_BINARY_PARAMETERS,
+                KernelPrimitiveTypeRole::Int32,
+            ),
             Self::SignedLessThanInt32 => KernelIntrinsicSignature::new(
                 INT32_BINARY_PARAMETERS,
                 KernelPrimitiveTypeRole::Bool,
@@ -224,7 +240,9 @@ impl KernelIntrinsic {
             Self::CheckedAddInt32 => 1,
             Self::CheckedSubtractInt32 => 2,
             Self::CheckedMultiplyInt32 => 3,
-            Self::SignedLessThanInt32 => 4,
+            Self::CheckedDivideInt32 => 4,
+            Self::CheckedRemainderInt32 => 5,
+            Self::SignedLessThanInt32 => 6,
         }
     }
 

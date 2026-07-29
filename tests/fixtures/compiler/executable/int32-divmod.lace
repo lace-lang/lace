@@ -1,0 +1,41 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: exit 0 -- %{artifact}
+
+// Division rounds toward zero, and remainder follows the dividend's sign.
+// Each tuple projection is checked against its exact expected value without
+// relying on binding destructuring or an equality operator.
+func divmod(dividend: Int32, divisor: Int32) -> (Int32, Int32)
+{
+    return (dividend / divisor, dividend % divisor)
+}
+
+func mismatch(actual: Int32, expected: Int32) -> Int32
+{
+    if actual < expected
+    {
+        return 1
+    }
+    if expected < actual
+    {
+        return 1
+    }
+    return 0
+}
+
+func main() -> Int32
+{
+    let positive_positive = divmod(17, 5)
+    let negative_positive = divmod(0 - 17, 5)
+    let positive_negative = divmod(17, 0 - 5)
+    let negative_negative = divmod(0 - 17, 0 - 5)
+
+    return mismatch(positive_positive.0, 3)
+        + mismatch(positive_positive.1, 2)
+        + mismatch(negative_positive.0, 0 - 3)
+        + mismatch(negative_positive.1, 0 - 2)
+        + mismatch(positive_negative.0, 0 - 3)
+        + mismatch(positive_negative.1, 2)
+        + mismatch(negative_negative.0, 3)
+        + mismatch(negative_negative.1, 0 - 2)
+}

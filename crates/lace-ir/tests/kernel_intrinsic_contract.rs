@@ -54,6 +54,14 @@ fn checked_int32_arithmetic_has_exact_executable_cross_lir_contracts() {
             GenericLIRKernelIntrinsic::CheckedMultiplyInt32,
             "checked_multiply_int32",
         ),
+        (
+            GenericLIRKernelIntrinsic::CheckedDivideInt32,
+            "checked_divide_int32",
+        ),
+        (
+            GenericLIRKernelIntrinsic::CheckedRemainderInt32,
+            "checked_remainder_int32",
+        ),
     ] {
         assert_eq!(generic.call_contract(), expected);
         assert_eq!(generic.stable_code(), stable_code);

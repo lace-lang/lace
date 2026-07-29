@@ -13,6 +13,10 @@
 //! physical LLVM blocks; each ledger edge therefore retains the physical tail
 //! that actually emits its branch, while LIR targets still resolve to their
 //! precreated physical entries.
+//! Checked fixed-width arithmetic also uses this split-block mechanism.
+//! Overflow intrinsics expose their status bit, while signed division and
+//! remainder first exclude zero divisors and the minimum-value/-1 pair before
+//! LLVM may execute its partial `sdiv` or `srem` operation.
 //!
 //! Lace Unit remains a real singleton value through monomorphic LIR, but it
 //! carries no runtime information. This boundary therefore erases Unit values:
@@ -71,6 +75,7 @@ use lace_ir::{
 
 mod aggregate_layouts;
 mod checked_int32_arithmetic;
+mod checked_int32_division;
 mod foreign_functions;
 mod signed_int32_comparison;
 mod target_operations;
@@ -1037,6 +1042,21 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     right,
                     instruction.result(),
                 ),
+            MonomorphicLIRKernelIntrinsic::CheckedDivideInt32 => self.lower_checked_int32_division(
+                llvm_function,
+                checked_int32_division::CheckedInt32DivisionOperation::Divide,
+                left,
+                right,
+                instruction.result(),
+            ),
+            MonomorphicLIRKernelIntrinsic::CheckedRemainderInt32 => self
+                .lower_checked_int32_division(
+                    llvm_function,
+                    checked_int32_division::CheckedInt32DivisionOperation::Remainder,
+                    left,
+                    right,
+                    instruction.result(),
+                ),
             MonomorphicLIRKernelIntrinsic::SignedLessThanInt32 => {
                 let value = signed_int32_comparison::lower_signed_less_than(
                     self.builder,
@@ -1047,6 +1067,26 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 LoweredRuntimeValue::Materialized(value.as_basic_value_enum())
             }
         }
+    }
+
+    /// Expands one checked division-family operation after guarding partial LLVM semantics.
+    fn lower_checked_int32_division(
+        &self,
+        llvm_function: FunctionValue<'ctx>,
+        operation: checked_int32_division::CheckedInt32DivisionOperation,
+        left: IntValue<'ctx>,
+        right: IntValue<'ctx>,
+        result: MonomorphicLIRValueID,
+    ) -> LoweredRuntimeValue<'ctx> {
+        let lowered = checked_int32_division::CheckedInt32DivisionLowerer::new(
+            self.context,
+            self.module,
+            self.builder,
+            llvm_function,
+        )
+        .lower(operation, left, right, result);
+        self.builder.position_at_end(lowered.continuation());
+        LoweredRuntimeValue::Materialized(lowered.value().as_basic_value_enum())
     }
 
     /// Expands one checked operation and advances to its non-overflow continuation.

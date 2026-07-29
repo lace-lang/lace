@@ -3842,10 +3842,11 @@ impl DeclarationIndex {
 
     /// Binds one validated intrinsic claim and its checked source signature.
     ///
-    /// The caller validates all five signatures before invoking this operation,
-    /// so no partial callable registry can become visible through successful
-    /// semantic output. The declaration content retains source-derived checked
-    /// evidence independently of the intrinsic's static compiler contract.
+    /// The caller validates every required signature before invoking this
+    /// operation, so no partial callable registry can become visible through
+    /// successful semantic output. The declaration content retains
+    /// source-derived checked evidence independently of the intrinsic's static
+    /// compiler contract.
     pub(crate) fn bind_kernel_intrinsic(
         &mut self,
         claim: CheckedKernelIntrinsicClaim<'_>,
@@ -4154,7 +4155,7 @@ mod tests {
             BoundKernelIntrinsicDeclaration::new(
                 program,
                 KernelIntrinsic::SignedLessThanInt32,
-                intrinsic_declarations[4],
+                intrinsic_declarations[6],
             ),
             BoundKernelIntrinsicDeclaration::new(
                 program,
@@ -4175,6 +4176,16 @@ mod tests {
                 program,
                 KernelIntrinsic::CheckedSubtractInt32,
                 intrinsic_declarations[2],
+            ),
+            BoundKernelIntrinsicDeclaration::new(
+                program,
+                KernelIntrinsic::CheckedRemainderInt32,
+                intrinsic_declarations[5],
+            ),
+            BoundKernelIntrinsicDeclaration::new(
+                program,
+                KernelIntrinsic::CheckedDivideInt32,
+                intrinsic_declarations[4],
             ),
         ];
         let intrinsics = crate::KernelIntrinsicDeclarations::new(program, intrinsic_bindings);

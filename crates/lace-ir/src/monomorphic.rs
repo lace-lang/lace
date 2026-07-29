@@ -1474,6 +1474,14 @@ pub enum MonomorphicLIRKernelIntrinsic {
     CheckedSubtractInt32,
     /// Multiplies two Int32 values and traps if their mathematical product is out of range.
     CheckedMultiplyInt32,
+    /// Divides two Int32 values toward zero.
+    ///
+    /// A zero divisor or the minimum-value/-1 overflow pair traps.
+    CheckedDivideInt32,
+    /// Computes signed Int32 remainder with the dividend's sign.
+    ///
+    /// A zero divisor or the minimum-value/-1 overflow pair traps.
+    CheckedRemainderInt32,
     /// Returns true exactly when the left Int32 is less than the right one.
     ///
     /// Comparison uses signed mathematical ordering and cannot overflow.

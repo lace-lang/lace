@@ -1,0 +1,12 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: trap -- %{artifact}
+
+// Remainder rejects the same minimum-value/-1 pair as division even though its
+// mathematical remainder would be zero.
+func main() -> Int32
+{
+    let minimum = 0 - 2147483647 - 1
+    let negative_one = 0 - 1
+    return minimum % negative_one
+}

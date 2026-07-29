@@ -4,8 +4,8 @@
 //! and operator declarations determine how tokens associate, while ordinary
 //! function declarations participate in overload resolution. This module
 //! validates both layers and binds them together by program-owned identities.
-//! Later compiler work can consequently recognize the standard addition
-//! function only *after* ordinary overload resolution has selected it.
+//! Later compiler work can consequently recognize a standard wrapper only
+//! *after* ordinary overload resolution has selected it.
 
 use lace_source::Span;
 use lace_syntax::OperatorFixity;
@@ -60,6 +60,8 @@ pub struct StandardInt32OperatorRoles {
     addition: StandardInt32OperatorRole,
     subtraction: StandardInt32OperatorRole,
     multiplication: StandardInt32OperatorRole,
+    division: StandardInt32OperatorRole,
+    remainder: StandardInt32OperatorRole,
     less_than: StandardInt32OperatorRole,
 }
 
@@ -92,6 +94,16 @@ impl StandardInt32OperatorRoles {
     /// Returns the standard checked `Int32 * Int32 -> Int32` role.
     pub fn multiplication(self) -> StandardInt32OperatorRole {
         self.multiplication
+    }
+
+    /// Returns the standard checked `Int32 / Int32 -> Int32` role.
+    pub fn division(self) -> StandardInt32OperatorRole {
+        self.division
+    }
+
+    /// Returns the standard checked `Int32 % Int32 -> Int32` role.
+    pub fn remainder(self) -> StandardInt32OperatorRole {
+        self.remainder
     }
 
     /// Returns the standard checked `Int32 < Int32 -> Bool` role.
@@ -132,6 +144,18 @@ const MULTIPLICATION: StandardOperatorContract = StandardOperatorContract {
     role_name: "Int32.*",
     result: StandardOperatorResult::Int32,
     intrinsic: KernelIntrinsic::CheckedMultiplyInt32,
+};
+const DIVISION: StandardOperatorContract = StandardOperatorContract {
+    spelling: "/",
+    role_name: "Int32./",
+    result: StandardOperatorResult::Int32,
+    intrinsic: KernelIntrinsic::CheckedDivideInt32,
+};
+const REMAINDER: StandardOperatorContract = StandardOperatorContract {
+    spelling: "%",
+    role_name: "Int32.%",
+    result: StandardOperatorResult::Int32,
+    intrinsic: KernelIntrinsic::CheckedRemainderInt32,
 };
 const LESS_THAN: StandardOperatorContract = StandardOperatorContract {
     spelling: "<",
@@ -196,6 +220,18 @@ impl SemanticChecker<'_> {
             MULTIPLICATION,
             multiplication_precedence,
         )?;
+        let division = self.validate_standard_operator_wrapper(
+            visibility,
+            prelude_span,
+            DIVISION,
+            multiplication_precedence,
+        )?;
+        let remainder = self.validate_standard_operator_wrapper(
+            visibility,
+            prelude_span,
+            REMAINDER,
+            multiplication_precedence,
+        )?;
         let addition = self.validate_standard_operator_wrapper(
             visibility,
             prelude_span,
@@ -222,6 +258,8 @@ impl SemanticChecker<'_> {
             addition,
             subtraction,
             multiplication,
+            division,
+            remainder,
             less_than,
         })
     }

@@ -203,14 +203,16 @@ The default type for integer literals is `Int`.
 The default policy intended for standard fixed-width and platform-integer
 arithmetic is checked arithmetic. The currently specified executable contract
 is narrower: it covers the exact standard-library function declaration
-identities for `Int32` addition, subtraction, multiplication, and less-than
-comparison. Ordinary association and overload resolution must first select one
-of those declarations:
+identities for `Int32` addition, subtraction, multiplication, division,
+remainder, and less-than comparison. Ordinary association and overload
+resolution must first select one of those declarations:
 
 ```
 infix func +(left: Int32, right: Int32) -> Int32
 infix func -(left: Int32, right: Int32) -> Int32
 infix func *(left: Int32, right: Int32) -> Int32
+infix func /(left: Int32, right: Int32) -> Int32
+infix func %(left: Int32, right: Int32) -> Int32
 infix func <(left: Int32, right: Int32) -> Bool
 ```
 
@@ -228,8 +230,8 @@ an operand remains symbolic, as in `N + 1` inside a generic declaration
 parameterized by `N: Int32`, the selected addition remains a symbolic
 compile-time term. Substitution that makes the operands concrete performs the
 same checked evaluation and can diagnose overflow then. Subtraction,
-multiplication, and less-than comparison remain runtime-only in this initial
-executable subset.
+multiplication, division, remainder, and less-than comparison remain
+runtime-only in this initial executable subset.
 
 For example:
 
@@ -254,15 +256,28 @@ intrinsic operation. Representability of an integer literal is a separate
 check: an out-of-range literal is diagnosed while materializing the literal as
 `Int32`, before an enclosing arithmetic operation is evaluated.
 
-At runtime, executing any of the three selected standard arithmetic operations
-traps when its mathematical result is outside the `Int32` range. It never
-wraps, and its implementation may not turn overflow into LLVM poison,
-undefined behavior, or any other optimization assumption that erases the trap.
-An expression in runtime context is not rejected merely because its operands
-look constant or an optimizer can fold it; if execution reaches that operation,
-the checked runtime behavior remains observable. Whether an overflow trap is
-catchable is not yet specified. The selected less-than declaration performs an
-ordinary signed mathematical comparison and returns `Bool`; it cannot overflow.
+At runtime, executing standard addition, subtraction, or multiplication traps
+when its mathematical result is outside the `Int32` range. It never wraps, and
+its implementation may not turn overflow into LLVM poison, undefined behavior,
+or any other optimization assumption that erases the trap. An expression in
+runtime context is not rejected merely because its operands look constant or an
+optimizer can fold it; if execution reaches that operation, the checked runtime
+behavior remains observable.
+
+Standard division computes the signed mathematical quotient rounded toward
+zero. Standard remainder satisfies
+`dividend == (dividend / divisor) * divisor + (dividend % divisor)`, and a
+nonzero remainder has the same sign as the dividend. Both operations trap when
+the divisor is zero. Both also trap for the two's-complement overflow pair
+formed by the minimum representable `Int32` and `-1`; remainder does not expose
+the mathematical zero for that pair because its operation has the same
+invalid-input contract as division.
+Their implementations must guard these cases before executing a target
+instruction for which they would be undefined or poison.
+
+Whether an arithmetic trap is catchable is not yet specified. The selected
+less-than declaration performs an ordinary signed mathematical comparison and
+returns `Bool`; it cannot overflow.
 
 ```
 func increment(value: Int32) -> Int32

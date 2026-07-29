@@ -451,7 +451,7 @@ operator declarations:
 
 | Group | Associativity | Operators |
 |-------|---------------|-----------|
-| `MultiplicationPrecedence` | left | `*` |
+| `MultiplicationPrecedence` | left | `*`, `/`, `%` |
 | `AdditionPrecedence` | left | `+`, `-` |
 | `ComparisonPrecedence` | none | `<` |
 
@@ -463,12 +463,12 @@ semantic force. For example, `a + b * c < d` means
 `(a + (b * c)) < d`, while `a < b < c` is invalid because comparison
 associativity is `none`.
 
-The standard division, remainder, shift, range, equality, other relational,
-logical, bitwise, and compound-update operators are intended future library
-surface, but the selected executable graph does not yet install their metadata
-or group relationships. Value-level APIs described elsewhere remain future
-library contracts until that metadata exists. Adding rows to a presentation
-table cannot create such relationships; declarations must do so explicitly.
+The standard shift, range, equality, other relational, logical, bitwise, and
+compound-update operators are intended future library surface, but the
+selected executable graph does not yet install their metadata or group
+relationships. Value-level APIs described elsewhere remain future library
+contracts until that metadata exists. Adding rows to a presentation table
+cannot create such relationships; declarations must do so explicitly.
 
 A single `=` is punctuation belonging to assignment-statement syntax, never an
 operator, and has no precedence-group row. A spelling such as `+=` is an

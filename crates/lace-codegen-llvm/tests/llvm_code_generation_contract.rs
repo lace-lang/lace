@@ -357,7 +357,7 @@ fn programs_with_erased_unit_values_materialize_as_host_object_code() {
 fn source_standard_int32_wrappers_retain_ordinary_calls_and_checked_llvm_operations() {
     let program = monomorphic_program_with_prelude(
         "func evaluate(left: Int32, right: Int32, limit: Int32) -> Int32 {\n\
-             if left + right * right < limit {\n\
+             if left + right * right / right % limit < limit {\n\
                  return left - right * right\n\
              } else {\n\
                  return 99\n\
@@ -389,6 +389,8 @@ fn source_standard_int32_wrappers_retain_ordinary_calls_and_checked_llvm_operati
         ("+", MonomorphicLIRKernelIntrinsic::CheckedAddInt32),
         ("-", MonomorphicLIRKernelIntrinsic::CheckedSubtractInt32),
         ("*", MonomorphicLIRKernelIntrinsic::CheckedMultiplyInt32),
+        ("/", MonomorphicLIRKernelIntrinsic::CheckedDivideInt32),
+        ("%", MonomorphicLIRKernelIntrinsic::CheckedRemainderInt32),
         ("<", MonomorphicLIRKernelIntrinsic::SignedLessThanInt32),
     ] {
         let wrapper = only_function_named(&program, name);
@@ -426,6 +428,12 @@ fn source_standard_int32_wrappers_retain_ordinary_calls_and_checked_llvm_operati
             }
             MonomorphicLIRKernelIntrinsic::CheckedMultiplyInt32 => {
                 assert_checked_wrapper_llvm(wrapper_llvm, "llvm.smul.with.overflow.i32")
+            }
+            MonomorphicLIRKernelIntrinsic::CheckedDivideInt32 => {
+                assert_checked_division_wrapper_llvm(wrapper_llvm, "sdiv")
+            }
+            MonomorphicLIRKernelIntrinsic::CheckedRemainderInt32 => {
+                assert_checked_division_wrapper_llvm(wrapper_llvm, "srem")
             }
             MonomorphicLIRKernelIntrinsic::SignedLessThanInt32 => {
                 assert!(wrapper_llvm.contains("icmp slt i32 %left, %right"));
@@ -494,6 +502,46 @@ fn assert_checked_wrapper_llvm(wrapper: &str, intrinsic: &str) {
     assert!(when_false.ends_with(".continue"), "{branch}");
     assert!(wrapper.contains("call void @llvm.trap()"));
     assert!(wrapper.lines().any(|line| line.trim() == "unreachable"));
+}
+
+fn assert_checked_division_wrapper_llvm(wrapper: &str, instruction: &str) {
+    for comparison in [
+        "icmp eq i32 %right, 0",
+        "icmp eq i32 %left, -2147483648",
+        "icmp eq i32 %right, -1",
+    ] {
+        assert!(
+            wrapper.contains(comparison),
+            "checked division should prove `{comparison}`:\n{wrapper}"
+        );
+    }
+    assert!(wrapper.contains(" = and i1 "));
+    assert!(wrapper.contains(" = or i1 "));
+    assert!(wrapper.contains("call void @llvm.trap()"));
+    assert!(wrapper.lines().any(|line| line.trim() == "unreachable"));
+
+    let invalid_branch = wrapper
+        .find("br i1 %lace.checked.division.")
+        .expect("the invalid-pair predicate should control a branch");
+    let continuation = wrapper
+        .find(".continue:")
+        .unwrap_or_else(|| panic!("valid operands should enter a named continuation:\n{wrapper}"));
+    let operation = wrapper
+        .find(&format!(" = {instruction} i32 %left, %right"))
+        .unwrap_or_else(|| panic!("the continuation should contain `{instruction}`:\n{wrapper}"));
+    assert!(
+        invalid_branch < continuation && continuation < operation,
+        "`{instruction}` must remain behind the checked continuation:\n{wrapper}"
+    );
+    let other_instruction = if instruction == "sdiv" {
+        "srem"
+    } else {
+        "sdiv"
+    };
+    assert!(
+        !wrapper.contains(&format!(" = {other_instruction} i32 ")),
+        "the wrapper must emit only its selected operation:\n{wrapper}"
+    );
 }
 
 #[test]

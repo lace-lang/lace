@@ -157,7 +157,11 @@ impl GenericLIRKernelIntrinsic {
             Self::WidenInt32ToInt => {
                 LIRKernelCallContract::new(WIDEN_INT32_TO_INT_PARAMETERS, LIRKernelValueType::Int)
             }
-            Self::CheckedAddInt32 | Self::CheckedSubtractInt32 | Self::CheckedMultiplyInt32 => {
+            Self::CheckedAddInt32
+            | Self::CheckedSubtractInt32
+            | Self::CheckedMultiplyInt32
+            | Self::CheckedDivideInt32
+            | Self::CheckedRemainderInt32 => {
                 LIRKernelCallContract::new(INT32_BINARY_PARAMETERS, LIRKernelValueType::Int32)
             }
             Self::SignedLessThanInt32 => {
@@ -180,6 +184,8 @@ impl GenericLIRKernelIntrinsic {
             Self::CheckedAddInt32 => "checked_add_int32",
             Self::CheckedSubtractInt32 => "checked_subtract_int32",
             Self::CheckedMultiplyInt32 => "checked_multiply_int32",
+            Self::CheckedDivideInt32 => "checked_divide_int32",
+            Self::CheckedRemainderInt32 => "checked_remainder_int32",
             Self::SignedLessThanInt32 => "signed_less_than_int32",
         }
     }
@@ -194,6 +200,8 @@ impl MonomorphicLIRKernelIntrinsic {
             GenericLIRKernelIntrinsic::CheckedAddInt32 => Self::CheckedAddInt32,
             GenericLIRKernelIntrinsic::CheckedSubtractInt32 => Self::CheckedSubtractInt32,
             GenericLIRKernelIntrinsic::CheckedMultiplyInt32 => Self::CheckedMultiplyInt32,
+            GenericLIRKernelIntrinsic::CheckedDivideInt32 => Self::CheckedDivideInt32,
+            GenericLIRKernelIntrinsic::CheckedRemainderInt32 => Self::CheckedRemainderInt32,
             GenericLIRKernelIntrinsic::SignedLessThanInt32 => Self::SignedLessThanInt32,
         }
     }
@@ -206,6 +214,8 @@ impl MonomorphicLIRKernelIntrinsic {
             Self::CheckedAddInt32 => GenericLIRKernelIntrinsic::CheckedAddInt32,
             Self::CheckedSubtractInt32 => GenericLIRKernelIntrinsic::CheckedSubtractInt32,
             Self::CheckedMultiplyInt32 => GenericLIRKernelIntrinsic::CheckedMultiplyInt32,
+            Self::CheckedDivideInt32 => GenericLIRKernelIntrinsic::CheckedDivideInt32,
+            Self::CheckedRemainderInt32 => GenericLIRKernelIntrinsic::CheckedRemainderInt32,
             Self::SignedLessThanInt32 => GenericLIRKernelIntrinsic::SignedLessThanInt32,
         }
     }

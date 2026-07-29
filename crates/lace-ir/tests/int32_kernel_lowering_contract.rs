@@ -54,6 +54,20 @@ fn standard_int32_operators_preserve_wrapper_and_kernel_identities_through_every
             "checked_multiply_int32",
         ),
         (
+            "divide",
+            "/",
+            GenericLIRKernelIntrinsic::CheckedDivideInt32,
+            MonomorphicLIRKernelIntrinsic::CheckedDivideInt32,
+            "checked_divide_int32",
+        ),
+        (
+            "remainder",
+            "%",
+            GenericLIRKernelIntrinsic::CheckedRemainderInt32,
+            MonomorphicLIRKernelIntrinsic::CheckedRemainderInt32,
+            "checked_remainder_int32",
+        ),
+        (
             "compare",
             "<",
             GenericLIRKernelIntrinsic::SignedLessThanInt32,
@@ -78,6 +92,14 @@ fn standard_int32_operators_preserve_wrapper_and_kernel_identities_through_every
         (
             "__lace_checked_multiply_int32",
             GenericLIRKernelIntrinsic::CheckedMultiplyInt32,
+        ),
+        (
+            "__lace_checked_divide_int32",
+            GenericLIRKernelIntrinsic::CheckedDivideInt32,
+        ),
+        (
+            "__lace_checked_remainder_int32",
+            GenericLIRKernelIntrinsic::CheckedRemainderInt32,
         ),
         (
             "__lace_signed_less_than_int32",
@@ -192,6 +214,8 @@ fn standard_int32_operator_program() -> (GenericLIRProgram, SourceID) {
     let user_text = "func add(left: Int32, right: Int32) -> Int32 { return left + right }\n\
                      func subtract(left: Int32, right: Int32) -> Int32 { return left - right }\n\
                      func multiply(left: Int32, right: Int32) -> Int32 { return left * right }\n\
+                     func divide(left: Int32, right: Int32) -> Int32 { return left / right }\n\
+                     func remainder(left: Int32, right: Int32) -> Int32 { return left % right }\n\
                      func compare(left: Int32, right: Int32) -> Bool { return left < right }\n";
     let prelude_source = sources.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE);
     let user_source = sources.add_source("int32-kernel-lowering-contract.lace", user_text);

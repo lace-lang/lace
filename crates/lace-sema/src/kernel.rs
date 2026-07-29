@@ -828,7 +828,7 @@ impl<'syntax> KernelSyntaxValidator<'syntax> {
         let [Some(tuple_type)] = self.valid_structural_type_claims else {
             unreachable!("diagnostic-free kernel validation completed every structural role")
         };
-        let [Some(widen), Some(add), Some(subtract), Some(multiply), Some(less_than)] =
+        let [Some(widen), Some(add), Some(subtract), Some(multiply), Some(divide), Some(remainder), Some(less_than)] =
             self.valid_intrinsic_claims
         else {
             unreachable!("diagnostic-free kernel validation completed every intrinsic role")
@@ -837,7 +837,7 @@ impl<'syntax> KernelSyntaxValidator<'syntax> {
             component_span,
             primitive_claims: [type_type, unit_type, bool_type, int_type, int32_type],
             structural_type_claims: [tuple_type],
-            intrinsic_claims: [widen, add, subtract, multiply, less_than],
+            intrinsic_claims: [widen, add, subtract, multiply, divide, remainder, less_than],
         })
     }
 }

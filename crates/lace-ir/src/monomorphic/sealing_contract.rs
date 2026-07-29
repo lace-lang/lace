@@ -184,11 +184,13 @@ fn every_executable_binary_int32_identity_rejects_wrong_result_at_publication() 
     );
 }
 
-fn executable_binary_int32_intrinsics() -> [GenericLIRKernelIntrinsic; 4] {
+fn executable_binary_int32_intrinsics() -> [GenericLIRKernelIntrinsic; 6] {
     [
         GenericLIRKernelIntrinsic::CheckedAddInt32,
         GenericLIRKernelIntrinsic::CheckedSubtractInt32,
         GenericLIRKernelIntrinsic::CheckedMultiplyInt32,
+        GenericLIRKernelIntrinsic::CheckedDivideInt32,
+        GenericLIRKernelIntrinsic::CheckedRemainderInt32,
         GenericLIRKernelIntrinsic::SignedLessThanInt32,
     ]
 }

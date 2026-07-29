@@ -249,6 +249,18 @@ fn checked_prelude_publishes_exact_standard_int32_operator_roles() {
             KernelIntrinsic::CheckedMultiplyInt32,
         ),
         (
+            "/",
+            roles.division(),
+            roles.multiplication_precedence(),
+            KernelIntrinsic::CheckedDivideInt32,
+        ),
+        (
+            "%",
+            roles.remainder(),
+            roles.multiplication_precedence(),
+            KernelIntrinsic::CheckedRemainderInt32,
+        ),
+        (
             "<",
             roles.less_than(),
             roles.comparison_precedence(),
@@ -292,6 +304,8 @@ fn runtime_standard_operators_select_the_exact_prelude_role_functions() {
         "func add(left: Int32, right: Int32) -> Int32 { return left + right }\n\
          func subtract(left: Int32, right: Int32) -> Int32 { return left - right }\n\
          func multiply(left: Int32, right: Int32) -> Int32 { return left * right }\n\
+         func divide(left: Int32, right: Int32) -> Int32 { return left / right }\n\
+         func remainder(left: Int32, right: Int32) -> Int32 { return left % right }\n\
          func less_than(left: Int32, right: Int32) -> Bool { return left < right }\n",
     );
     let checked = fixture
@@ -307,6 +321,8 @@ fn runtime_standard_operators_select_the_exact_prelude_role_functions() {
         ("add", roles.addition()),
         ("subtract", roles.subtraction()),
         ("multiply", roles.multiplication()),
+        ("divide", roles.division()),
+        ("remainder", roles.remainder()),
         ("less_than", roles.less_than()),
     ] {
         let call = returned_call(user_function_named(&checked, function_name));

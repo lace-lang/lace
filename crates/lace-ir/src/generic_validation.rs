@@ -2232,11 +2232,13 @@ mod tests {
          }\n"
     }
 
-    fn executable_binary_int32_intrinsics() -> [GenericLIRKernelIntrinsic; 4] {
+    fn executable_binary_int32_intrinsics() -> [GenericLIRKernelIntrinsic; 6] {
         [
             GenericLIRKernelIntrinsic::CheckedAddInt32,
             GenericLIRKernelIntrinsic::CheckedSubtractInt32,
             GenericLIRKernelIntrinsic::CheckedMultiplyInt32,
+            GenericLIRKernelIntrinsic::CheckedDivideInt32,
+            GenericLIRKernelIntrinsic::CheckedRemainderInt32,
             GenericLIRKernelIntrinsic::SignedLessThanInt32,
         ]
     }
