@@ -55,7 +55,7 @@ func unknownField(input: MutableOuter) -> Unit
 // CHECK-NOT: unknown name `missing_rhs`
 // CHECK: error: assignment destination must be a writable place
 // CHECK-NOT: unknown name `missing_rhs`
-// CHECK: this stored-field chain starts from a value rather than a place
+// CHECK: this aggregate projection starts from a value rather than a place
 // CHECK-NOT: unknown name `missing_rhs`
 // CHECK: error: `MutableOuter` has no visible stored field `missing`
 // CHECK-NOT: unknown name `missing_rhs`

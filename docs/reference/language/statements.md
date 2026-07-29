@@ -244,7 +244,8 @@ x = 42
 ```
 
 The assignment behavior defined here applies when the left-hand side is either
-a local identifier or a chain of stored-field projections rooted at a local.
+a local identifier or a chain of stored-field and tuple-element projections
+rooted at a local.
 The complete expression must designate a writable place. A local introduced by
 `let` is a place, but it is not writable. A literal, call result, or other value
 is not a place and cannot be an assignment destination:
@@ -303,11 +304,42 @@ A field's `let` restriction applies to writes through that projection path. It
 does not prevent replacing an enclosing writable local as a whole, as the
 second write to `outer` demonstrates.
 
+### Tuple-Element Places
+
+A tuple-element projection is a place only when its base is a place. Unlike a
+nominal stored field, a tuple element has no independent `let` or `var`
+declaration. Projecting an element therefore preserves the base place's read
+and write capabilities without adding another mutability restriction:
+
+```
+struct Payload
+{
+    var pair: Tuple<Int32, Unit>
+}
+
+func demonstrate_tuple_places(input: Payload, replacement: Int32)
+{
+    var local = input
+    local.pair.0 = replacement // valid: writable root and `var` field
+    local.pair.1 = ()          // valid: Unit remains a logical element place
+
+    let frozen = local.pair
+    frozen.0 = replacement     // error: the root local is not writable
+}
+```
+
+Stored-field and tuple-element edges may be mixed arbitrarily in one path. A
+tuple edge preserves the capabilities it receives, while any traversed `let`
+field makes the complete suffix read-only. A tuple element selected from a
+temporary or parameter value remains readable as a value but does not become
+an assignment place.
+
 An assignment proceeds in this exact order:
 
 1. Resolve the destination exactly once and verify that it is a writable place.
-   For a field path, this resolves the root and every exact nominal field in
-   the path. This happens before the right-hand side is evaluated.
+   For an aggregate path, this resolves the root and every exact nominal field
+   or structural tuple ordinal in the path. This happens before the right-hand
+   side is evaluated.
 2. Evaluate the right-hand side exactly once in a value-required context. The
    destination retains its old value throughout this evaluation and the
    following conversion.
@@ -316,8 +348,9 @@ An assignment proceeds in this exact order:
    Identity evidence executes no conversion operation. When a user-defined
    conversion is selected, execute that operation exactly once.
 4. Only after the right-hand side and conversion continue normally, write the
-   converted value through the already-resolved destination. Field assignment
-   does not repeat member lookup or re-evaluate any part of the destination.
+   converted value through the already-resolved destination. Aggregate
+   assignment does not repeat member lookup, ordinal selection, or re-evaluate
+   any part of the destination.
 
 The conversion is the same bounded contextual conversion used by annotations
 and other expected-type contexts:
@@ -343,10 +376,9 @@ instead requires an existing writable place. The ownership operation used to
 dispose of, copy, move, or otherwise replace the overwritten value is governed
 by the ownership model rather than by assignment evaluation order.
 
-Tuple-element, property, and subscript destinations; parameter places;
-borrowing and general lvalue formation; and uninitialized storage require their
-own rules and are not established by the local-and-field assignment contract
-above.
+Property and subscript destinations; parameter places; borrowing and general
+lvalue formation; and uninitialized storage require their own rules and are
+not established by the local-and-aggregate assignment contract above.
 
 > Note:
 >

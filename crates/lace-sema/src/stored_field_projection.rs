@@ -149,15 +149,19 @@ impl HIRStoredFieldProjectionExpression {
 impl<'syntax> SemanticChecker<'syntax> {
     /// Prechecks one member expression through the stored-field lookup tier.
     ///
-    /// Property fallback and tuple elements are separate normative member
-    /// tiers described outside the source and later implementation. This operation diagnoses those current
-    /// capability boundaries without redefining them as invalid Lace.
+    /// Property fallback remains a separate normative member tier tracked by
+    /// later implementation. Positional syntax is dispatched to structural tuple checking
+    /// before this nominal-field operation is entered.
     pub(super) fn precheck_stored_field_projection(
         &mut self,
         inference_root: &ActiveInferenceRoot,
         expression: &MemberAccessExpressionSyntax,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
+        assert!(
+            !expression.member_is_positional(),
+            "stored-field checking consumes only identifier member syntax"
+        );
         if let ExpressionSyntax::Identifier(base) = expression.base().unparenthesized() {
             let local_shadows = environment
                 .resolve_active_local(base.name().text(), base.span())
@@ -231,21 +235,6 @@ impl<'syntax> SemanticChecker<'syntax> {
         expression: &MemberAccessExpressionSyntax,
         base_type: CheckedTypeTerm,
     ) -> Option<CheckedStoredFieldSelection> {
-        if expression.member_is_positional() {
-            self.emit_inference_diagnostic(
-                inference_root,
-                Diagnostic::new(
-                    Severity::Error,
-                    "tuple-element access is not implemented yet",
-                    Label::new(
-                        expression.member().span(),
-                        "integer members are reserved for positional tuple elements",
-                    ),
-                ),
-            );
-            return None;
-        }
-
         let Some(TypeData::Struct(structure)) = self.types.data(base_type.type_id()) else {
             let type_name = format_diagnostic_display(&self.types.display(base_type));
             self.emit_inference_diagnostic(

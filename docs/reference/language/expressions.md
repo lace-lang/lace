@@ -789,6 +789,19 @@ let second = pair.1
 Tuple element indices are integer literals, not identifiers.
 They are not subject to member lookup rules---the compiler resolves them directly from the tuple type.
 
+As with stored fields, the expression's value-versus-place meaning depends on
+its consumer:
+
+* In a value-required context, `base.n` evaluates or reads `base` exactly once
+  and produces element `n`'s data value.
+* In a place-required context, it designates tuple element `n` only when
+  `base` already designates a place. The tuple edge preserves that place's
+  capabilities; tuple elements have no separate `let`/`var` mutability.
+
+Tuple-element and stored-field projections may be mixed in one place path.
+See [Assignment Statements](./statements.md#assignment-statements) for the
+complete-path writability and evaluation-order rules.
+
 ### Property Access
 
 When `x.p` does not resolve to a field of the static type of `x`, the compiler also considers `property` declarations with the name `p` that have a `this` parameter accepting `x`.

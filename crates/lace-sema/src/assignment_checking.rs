@@ -8,12 +8,13 @@
 //! value while the old local version remains visible and replace that version
 //! only after evaluation continues normally.
 //!
-//! The admitted destinations are an unprojected local or a stored-field chain
-//! rooted at one local. Member elaboration retains exact nominal field edges
-//! instead of reading the place, and this checker verifies the root and every
-//! edge before supplying the terminal stored type to the right-hand side.
-//! Parameters, calls, constructions, and other values never acquire place
-//! meaning merely because a field can be projected from their result.
+//! The admitted destinations are an unprojected local or an aggregate path
+//! rooted at one local. Member elaboration retains exact nominal-field and
+//! structural-tuple edges instead of reading the place, and this checker
+//! verifies the root and every edge before supplying the terminal stored type
+//! to the right-hand side. Parameters, calls, constructions, and other values
+//! never acquire place meaning merely because a component can be projected
+//! from their result.
 //!
 
 use lace_diagnostics::{Diagnostic, Label, Severity};
@@ -172,8 +173,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                 }
             }
             ExpressionSyntax::MemberAccess(expression) => {
-                let prechecked =
-                    self.precheck_stored_field_projection(inference_root, expression, environment);
+                let prechecked = if expression.member_is_positional() {
+                    self.precheck_tuple_element_projection(inference_root, expression, environment)
+                } else {
+                    self.precheck_stored_field_projection(inference_root, expression, environment)
+                };
                 if prechecked.contains_error() {
                     return None;
                 }
@@ -186,7 +190,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                         self.diagnose_non_place_assignment_destination(
                             inference_root,
                             destination,
-                            "this stored-field chain starts from a value rather than a place",
+                            "this aggregate projection starts from a value rather than a place",
                         );
                         None
                     }
@@ -250,8 +254,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                     ),
                 );
             }
-            HIRPlace::StoredField(field_place) => {
-                if !field_place.root_local().capabilities().is_writable() {
+            HIRPlace::Projected(projected_place) => {
+                if !projected_place.root_local().capabilities().is_writable() {
                     let root_name = Self::assignment_root_local_name(destination_syntax);
                     self.emit_inference_diagnostic(
                         inference_root,
@@ -259,7 +263,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                             Severity::Error,
                             format!("cannot assign through immutable local `{root_name}`"),
                             Label::new(
-                                field_place.root_local().span(),
+                                projected_place.root_local().span(),
                                 "this `let` local is the first read-only component of the destination",
                             ),
                         ),
@@ -267,9 +271,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                     return None;
                 }
 
-                let projection = field_place
+                let projection = projected_place
                     .projections()
                     .iter()
+                    .filter_map(|projection| projection.as_stored_field())
                     .find(|projection| projection.mutability() == StoredFieldMutability::Immutable)
                     .expect("a non-writable path with a writable root contains a `let` field");
                 let field = self
@@ -300,7 +305,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         None
     }
 
-    /// Returns the written name of a local-rooted member chain.
+    /// Returns the written name of a local-rooted aggregate projection path.
     ///
     fn assignment_root_local_name(destination: &ExpressionSyntax) -> &str {
         let mut expression = destination.unparenthesized();
@@ -308,7 +313,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             expression = member.base().unparenthesized();
         }
         let ExpressionSyntax::Identifier(identifier) = expression else {
-            unreachable!("a stored-field place has a written local root")
+            unreachable!("a projected aggregate place has a written local root")
         };
         identifier.name().text()
     }

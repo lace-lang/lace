@@ -618,6 +618,11 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             MonomorphicLIRInstructionKind::ProjectTupleElement { base, ordinal } => {
                 self.lower_tuple_projection(instruction, *base, *ordinal, values_by_id)
             }
+            MonomorphicLIRInstructionKind::UpdateTupleElement {
+                base,
+                ordinal,
+                value,
+            } => self.lower_tuple_update(instruction, *base, *ordinal, *value, values_by_id),
             MonomorphicLIRInstructionKind::ConstructStruct {
                 constructor,
                 initializers,
@@ -741,6 +746,64 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 .build_extract_value(base.into_struct_value(), physical_ordinal, &name),
         );
         LoweredRuntimeValue::Materialized(projected)
+    }
+
+    /// Returns a new tuple with one materialized element replaced.
+    ///
+    /// The structural layout retains a physical zero-sized slot for Unit, but
+    /// the runtime Unit value itself is erased. Replacing that logical element
+    /// is therefore the identity on the already-materialized aggregate.
+    fn lower_tuple_update(
+        &self,
+        instruction: &MonomorphicLIRInstruction,
+        base: MonomorphicLIRValueID,
+        ordinal: usize,
+        replacement: MonomorphicLIRValueID,
+        values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
+    ) -> LoweredRuntimeValue<'ctx> {
+        let MonomorphicLIRType::Tuple(tuple) = instruction.result_type() else {
+            panic!("a sealed tuple update preserves a structural tuple type")
+        };
+        let (logical_type, physical_ordinal) = self.aggregates.tuple_element(tuple, ordinal);
+        let base = values_by_id
+            .get(&base)
+            .copied()
+            .expect("a sealed tuple update base is already defined");
+        let value = values_by_id
+            .get(&replacement)
+            .copied()
+            .expect("a sealed tuple update replacement is already defined");
+
+        match (logical_type, base, value) {
+            (
+                MonomorphicLIRType::Unit,
+                materialized_base @ LoweredRuntimeValue::Materialized(_),
+                LoweredRuntimeValue::ErasedUnit,
+            ) => materialized_base,
+            (
+                MonomorphicLIRType::Bool
+                | MonomorphicLIRType::Int32
+                | MonomorphicLIRType::TargetInteger(_)
+                | MonomorphicLIRType::TargetPointer(_)
+                | MonomorphicLIRType::Tuple(_)
+                | MonomorphicLIRType::Struct(_),
+                LoweredRuntimeValue::Materialized(base),
+                LoweredRuntimeValue::Materialized(value),
+            ) => {
+                let name = format!("lace.value.{}", instruction.result().index());
+                let updated = expect_llvm_builder_result(
+                    "tuple element update",
+                    self.builder.build_insert_value(
+                        base.into_struct_value(),
+                        value,
+                        physical_ordinal,
+                        &name,
+                    ),
+                );
+                LoweredRuntimeValue::Materialized(updated.as_basic_value_enum())
+            }
+            _ => panic!("sealed tuple update typing and Unit erasure classify all values alike"),
+        }
     }
 
     /// Builds one complete aggregate by exact owner-qualified field ordinal.

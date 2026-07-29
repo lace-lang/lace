@@ -39,7 +39,7 @@ fn a_local_nested_projection_retains_its_root_exact_path_and_capabilities() {
     let HIRExpression::PlaceRead(read) = strip_identity_coercions(expression) else {
         panic!("a local-rooted field chain should be read from one durable place");
     };
-    let HIRPlace::StoredField(place) = read.place() else {
+    let HIRPlace::Projected(place) = read.place() else {
         panic!("the read should retain its stored-field place path");
     };
 
@@ -51,6 +51,12 @@ fn a_local_nested_projection_retains_its_root_exact_path_and_capabilities() {
     let [outer_projection, unit_projection] = place.projections() else {
         panic!("the place should retain both nominal projection edges");
     };
+    let outer_projection = outer_projection
+        .as_stored_field()
+        .expect("the outer edge should select a nominal field");
+    let unit_projection = unit_projection
+        .as_stored_field()
+        .expect("the terminal edge should select a nominal field");
     assert_eq!(outer_projection.field(), outer_field);
     assert_eq!(
         outer_projection.mutability(),

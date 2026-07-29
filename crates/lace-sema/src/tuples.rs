@@ -6,12 +6,13 @@
 //! evidence directly. Construction retains each checked element in evaluation
 //! order together with the canonical structural result type. Projection
 //! retains the selected logical ordinal and exact element type after checking
-//! the base once.
+//! the base once. When the base designates storage, the same selection instead
+//! extends that place through an exact tuple edge so assignment can preserve
+//! mutability and provenance.
 //!
-//! These HIR nodes deliberately stop before storage and physical layout.
-//! Tuple-element places need access capabilities and provenance beyond a value
-//! projection, while LLVM may choose any internal aggregate layout consistent
-//! with the logical sequence. Keeping both concerns out of these nodes lets
+//! These HIR nodes deliberately stop before physical layout. LLVM may choose
+//! any internal aggregate representation consistent with the logical
+//! sequence. Keeping layout out of both value and place projections lets
 //! lowering consume already-selected semantic facts without inventing nominal
 //! `FieldID`s or rediscovering a member from source spelling.
 
@@ -24,8 +25,8 @@ use super::{
     integer_literals::{decode_integer_literal_magnitude, IntegerLiteralMagnitudeError},
     solver::ActiveInferenceRoot,
     BuiltinType, CheckedTypeTerm, DeclRef, FunctionBodyEnvironment, HIRCallAuthorization,
-    HIRErrorExpression, HIRExpression, KernelStructuralTypeRole, ProviderVisibilityContext,
-    SemanticChecker, TypeStore, TypeStoreError,
+    HIRErrorExpression, HIRExpression, HIRTupleElementPlaceProjection, KernelStructuralTypeRole,
+    ProviderVisibilityContext, SemanticChecker, TypeStore, TypeStoreError,
 };
 
 /// A complete nonempty structural tuple value.
@@ -412,10 +413,10 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     /// Checks one integer member as a direct structural tuple selection.
     ///
-    /// The base is checked and materialized once before its type is inspected.
-    /// A local place is therefore read as one complete value in this initial
-    /// tuple subset; place-preserving positional projection remains a separate
-    /// capability with its own storage and mutability evidence.
+    /// A value base is materialized once before projection. A place base stays
+    /// a place and acquires one structural path edge, allowing assignment to
+    /// rebuild the enclosing tuple without manufacturing nominal-field
+    /// identity.
     pub(super) fn precheck_tuple_element_projection(
         &mut self,
         inference_root: &ActiveInferenceRoot,
@@ -431,14 +432,63 @@ impl<'syntax> SemanticChecker<'syntax> {
         if base.contains_error() {
             return self.error_tuple_expression(expression.span());
         }
-        let base = self.synthesize_expression(inference_root, base);
-        let Some(base_type) = base.known_expression().map(HIRExpression::checked_type) else {
-            return self.error_tuple_expression(expression.span());
-        };
-        if base_type.contains_error() {
-            return self.error_tuple_expression(expression.span());
+        match base {
+            PrecheckedExpression::Place(place) => {
+                let base_type = place.stored_type();
+                let Some((ordinal, stored_type)) =
+                    self.tuple_element_selection(inference_root, expression, base_type)
+                else {
+                    return self.error_tuple_expression(expression.span());
+                };
+                let projection = HIRTupleElementPlaceProjection::new(
+                    &self.types,
+                    expression.span(),
+                    expression.member().span(),
+                    ordinal,
+                    base_type,
+                    stored_type,
+                );
+                PrecheckedExpression::Place(place.project_tuple_element(projection))
+            }
+            base => {
+                let base = self.synthesize_expression(inference_root, base);
+                let Some(base_type) = base.known_expression().map(HIRExpression::checked_type)
+                else {
+                    return self.error_tuple_expression(expression.span());
+                };
+                let Some((ordinal, _)) =
+                    self.tuple_element_selection(inference_root, expression, base_type)
+                else {
+                    return self.error_tuple_expression(expression.span());
+                };
+                let base = base.into_subexpression(self, inference_root);
+                PrecheckedExpression::Checked(HIRExpression::TupleElementProjection(Box::new(
+                    HIRTupleElementProjectionExpression::new(
+                        &self.types,
+                        expression.span(),
+                        expression.member().span(),
+                        base,
+                        ordinal,
+                    ),
+                )))
+            }
         }
+    }
 
+    /// Resolves one integer member against an already known base type.
+    ///
+    /// This shared selection boundary keeps value and place projections
+    /// observationally identical: both accept the same ordinals, report the
+    /// same source-backed diagnostics, and retain the same exact element type.
+    fn tuple_element_selection(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        expression: &MemberAccessExpressionSyntax,
+        base_type: CheckedTypeTerm,
+    ) -> Option<(usize, CheckedTypeTerm)> {
+        if base_type.contains_error() {
+            return None;
+        }
         let element_count = if self.types.is_builtin(base_type, BuiltinType::Unit) {
             0
         } else if let Some(tuple) = self.types.tuple_type_data(base_type) {
@@ -456,24 +506,15 @@ impl<'syntax> SemanticChecker<'syntax> {
                     ),
                 ),
             );
-            return self.error_tuple_expression(expression.span());
+            return None;
         };
-
-        let Some(ordinal) = self.tuple_element_ordinal(inference_root, expression, element_count)
-        else {
-            return self.error_tuple_expression(expression.span());
-        };
-
-        let base = base.into_subexpression(self, inference_root);
-        PrecheckedExpression::Checked(HIRExpression::TupleElementProjection(Box::new(
-            HIRTupleElementProjectionExpression::new(
-                &self.types,
-                expression.span(),
-                expression.member().span(),
-                base,
-                ordinal,
-            ),
-        )))
+        let ordinal = self.tuple_element_ordinal(inference_root, expression, element_count)?;
+        let stored_type = self
+            .types
+            .tuple_type_data(base_type)
+            .expect("an in-range positional member has a nonempty tuple base")
+            .elements()[ordinal];
+        Some((ordinal, stored_type))
     }
 
     /// Decodes one member literal into the implementation's ordinal carrier.

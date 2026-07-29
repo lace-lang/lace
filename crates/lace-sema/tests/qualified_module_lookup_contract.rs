@@ -305,7 +305,7 @@ fn lexical_shadows_win_while_a_root_namespace_beats_the_prelude() {
     else {
         panic!("the local named C should remain a projected place read");
     };
-    let HIRPlace::StoredField(local_place) = local_read.place() else {
+    let HIRPlace::Projected(local_place) = local_read.place() else {
         panic!("the local read should retain its stored-field path");
     };
     assert_eq!(
@@ -313,6 +313,8 @@ fn lexical_shadows_win_while_a_root_namespace_beats_the_prelude() {
             .projections()
             .last()
             .expect("the local place should retain its value projection")
+            .as_stored_field()
+            .expect("the local projection should select a nominal field")
             .field(),
         holder_value,
     );

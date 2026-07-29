@@ -115,6 +115,41 @@ fn tuple_control_flow_joins_use_materialized_aggregate_phis() {
 }
 
 #[test]
+fn tuple_updates_use_exact_ordinals_and_erase_unit_replacement_work() {
+    let program = monomorphic_program(
+        "func replace(input: Tuple<Int32, Unit>, replacement: Int32) \
+             -> Tuple<Int32, Unit> {\n\
+             var current = input\n\
+             current.0 = replacement\n\
+             current.1 = ()\n\
+             return current\n\
+         }\n",
+    );
+    let llvm_ir = generate_llvm_ir(&program);
+    let object = generate_object(&program);
+    let replace =
+        llvm_function_definition(&llvm_ir, function_named(&program, "replace").linkage_name());
+    let insertions = replace
+        .lines()
+        .filter(|line| line.contains("insertvalue"))
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        insertions.len(),
+        1,
+        "replacing Unit should reuse the aggregate produced by the materialized update:\n{replace}"
+    );
+    assert!(
+        insertions[0].ends_with(", 0"),
+        "the materialized replacement should use exact logical ordinal zero:\n{replace}"
+    );
+    assert!(
+        !object.is_empty(),
+        "a functionally updated tuple should form host object code"
+    );
+}
+
+#[test]
 fn a_struct_tuple_and_nested_struct_form_one_aggregate_layout() {
     let program = monomorphic_program(
         "struct Leaf { let value: Int32 }\n\

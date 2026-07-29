@@ -1644,7 +1644,8 @@ impl<'program> Planner<'program> {
                     | GenericLIRInstructionKind::IntegerConstant(_)
                     | GenericLIRInstructionKind::Call { .. }
                     | GenericLIRInstructionKind::ConstructTuple { .. }
-                    | GenericLIRInstructionKind::ProjectTupleElement { .. } => {}
+                    | GenericLIRInstructionKind::ProjectTupleElement { .. }
+                    | GenericLIRInstructionKind::UpdateTupleElement { .. } => {}
                     GenericLIRInstructionKind::ConstructStruct {
                         structure,
                         initializers,

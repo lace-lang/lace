@@ -230,6 +230,19 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                         )
                         .expect("writing to a string cannot fail");
                     }
+                    TypeSpecializedInstructionKind::UpdateTupleElement {
+                        base,
+                        ordinal,
+                        value,
+                    } => {
+                        writeln!(
+                            output,
+                            "    %{result} = update tuple[{ordinal}] in %{} with %{} : {type_}",
+                            base.index(),
+                            value.index()
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
                     TypeSpecializedInstructionKind::ConstructStruct {
                         constructor,
                         initializers,

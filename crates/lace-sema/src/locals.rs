@@ -14,20 +14,22 @@
 //! places, so mutability is durable semantic meaning rather than a parser-only
 //! spelling.
 //!
-//! Stored-field places retain a flattened, local-rooted path rather than
+//! Aggregate places retain a flattened, local-rooted path rather than
 //! collapsing member access into a value. Every root-to-leaf edge carries its
-//! exact owner-qualified field, input and output types, source evidence, and
-//! declared mutability. Applying access capabilities along that sequence makes
-//! a path writable only when its root and every traversed field are writable.
-//! Projections from parameters, calls, and other value bases remain expression
-//! nodes instead, because a data value does not acquire storage identity merely
-//! by containing a field.
+//! exact nominal field or tuple ordinal, input and output types, and source
+//! evidence. Nominal edges additionally retain declared mutability. Applying
+//! access capabilities along that sequence makes a path writable only when its
+//! root and every traversed field are writable; tuple edges preserve the
+//! capabilities they receive. Projections from parameters, calls, and other
+//! value bases remain expression nodes, because a data value does not acquire
+//! storage identity merely by containing an aggregate component.
 
 use lace_source::Span;
 
 use super::{
     local_scope::ReservedLocalBinding, stored_field_projection::CheckedStoredFieldSelection,
     CheckedTypeTerm, DeclRef, FieldID, HIRControlFlowSummary, HIRExpression, StoredFieldMutability,
+    TypeStore,
 };
 
 /// Stable identity of one local binding within one checked function.
@@ -348,8 +350,8 @@ impl HIRAssignmentStatement {
 pub enum HIRPlace {
     /// Storage introduced by one function-local binding.
     Local(HIRLocalPlace),
-    /// A nonempty root-to-leaf path through exact nominal stored fields.
-    StoredField(Box<HIRStoredFieldPlace>),
+    /// A nonempty root-to-leaf path through exact aggregate components.
+    Projected(Box<HIRProjectedPlace>),
 }
 
 impl HIRPlace {
@@ -357,7 +359,7 @@ impl HIRPlace {
     pub fn span(&self) -> Span {
         match self {
             Self::Local(place) => place.span(),
-            Self::StoredField(place) => place.span(),
+            Self::Projected(place) => place.span(),
         }
     }
 
@@ -365,7 +367,7 @@ impl HIRPlace {
     pub fn stored_type(&self) -> CheckedTypeTerm {
         match self {
             Self::Local(place) => place.stored_type(),
-            Self::StoredField(place) => place.stored_type(),
+            Self::Projected(place) => place.stored_type(),
         }
     }
 
@@ -373,53 +375,120 @@ impl HIRPlace {
     pub fn capabilities(&self) -> HIRPlaceCapabilities {
         match self {
             Self::Local(place) => place.capabilities(),
-            Self::StoredField(place) => place.capabilities(),
+            Self::Projected(place) => place.capabilities(),
         }
     }
 
     /// Returns the function-local root underlying this place path.
     ///
-    /// The current place vocabulary has local roots only. Field paths expose
-    /// the root directly so lowering can read its current SSA aggregate and
-    /// publish a rebuilt aggregate as the root's next version.
+    /// The current place vocabulary has local roots only. Projected paths
+    /// expose the root directly so lowering can read its current SSA aggregate
+    /// and publish a rebuilt aggregate as the root's next version.
     pub fn root_local(&self) -> &HIRLocalPlace {
         match self {
             Self::Local(place) => place,
-            Self::StoredField(place) => place.root_local(),
+            Self::Projected(place) => place.root_local(),
         }
     }
 
-    /// Returns this place as an unprojected local, when it has no field path.
+    /// Returns this place as an unprojected local, when it has no aggregate path.
     pub fn as_local(&self) -> Option<&HIRLocalPlace> {
         match self {
             Self::Local(place) => Some(place),
-            Self::StoredField(_) => None,
+            Self::Projected(_) => None,
         }
     }
 
     /// Extends this place through one checked owner-qualified field.
     pub(super) fn project_stored_field(self, projection: HIRStoredFieldPlaceProjection) -> Self {
+        self.project(HIRPlaceProjection::StoredField(projection))
+    }
+
+    /// Extends this place through one checked structural tuple element.
+    pub(super) fn project_tuple_element(self, projection: HIRTupleElementPlaceProjection) -> Self {
+        self.project(HIRPlaceProjection::TupleElement(projection))
+    }
+
+    /// Extends this place through one exact aggregate edge.
+    fn project(self, projection: HIRPlaceProjection) -> Self {
         assert_eq!(
             self.stored_type(),
-            projection.base_type,
-            "a stored-field place projection starts from its base place's exact type",
+            projection.base_type(),
+            "an aggregate place projection starts from its base place's exact type",
         );
-        let capabilities = self
-            .capabilities()
-            .projected_through(projection.mutability());
+        let capabilities = projection.project_capabilities(self.capabilities());
         let (root, mut projections) = match self {
             Self::Local(root) => (root, Vec::new()),
-            Self::StoredField(place) => {
+            Self::Projected(place) => {
                 let place = *place;
                 (place.root, place.projections.into_vec())
             }
         };
         projections.push(projection);
-        Self::StoredField(Box::new(HIRStoredFieldPlace {
+        Self::Projected(Box::new(HIRProjectedPlace {
             root,
             projections: projections.into_boxed_slice(),
             capabilities,
         }))
+    }
+}
+
+/// One exact edge in a local-rooted aggregate place path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HIRPlaceProjection {
+    /// An owner-qualified field of one nominal struct.
+    StoredField(HIRStoredFieldPlaceProjection),
+    /// A zero-based element of one structural tuple.
+    TupleElement(HIRTupleElementPlaceProjection),
+}
+
+impl HIRPlaceProjection {
+    /// Returns the complete source extent of this aggregate edge.
+    pub fn span(self) -> Span {
+        match self {
+            Self::StoredField(projection) => projection.span(),
+            Self::TupleElement(projection) => projection.span(),
+        }
+    }
+
+    /// Returns the aggregate type consumed by this edge.
+    pub fn base_type(self) -> CheckedTypeTerm {
+        match self {
+            Self::StoredField(projection) => projection.base_type(),
+            Self::TupleElement(projection) => projection.base_type(),
+        }
+    }
+
+    /// Returns the data type stored after traversing this edge.
+    pub fn stored_type(self) -> CheckedTypeTerm {
+        match self {
+            Self::StoredField(projection) => projection.stored_type(),
+            Self::TupleElement(projection) => projection.stored_type(),
+        }
+    }
+
+    /// Returns this edge's nominal field evidence when it has one.
+    pub fn as_stored_field(self) -> Option<HIRStoredFieldPlaceProjection> {
+        match self {
+            Self::StoredField(projection) => Some(projection),
+            Self::TupleElement(_) => None,
+        }
+    }
+
+    /// Returns this edge's structural tuple evidence when it has one.
+    pub fn as_tuple_element(self) -> Option<HIRTupleElementPlaceProjection> {
+        match self {
+            Self::StoredField(_) => None,
+            Self::TupleElement(projection) => Some(projection),
+        }
+    }
+
+    /// Refines root capabilities according to this exact aggregate edge.
+    fn project_capabilities(self, base: HIRPlaceCapabilities) -> HIRPlaceCapabilities {
+        match self {
+            Self::StoredField(projection) => base.projected_through(projection.mutability()),
+            Self::TupleElement(_) => base,
+        }
     }
 }
 
@@ -494,25 +563,96 @@ impl HIRStoredFieldPlaceProjection {
     }
 }
 
-/// A nonempty stored-field path rooted at one function-local place.
+/// One exact structural tuple edge in a local-rooted place path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HIRTupleElementPlaceProjection {
+    span: Span,
+    member_span: Span,
+    ordinal: usize,
+    base_type: CheckedTypeTerm,
+    stored_type: CheckedTypeTerm,
+}
+
+impl HIRTupleElementPlaceProjection {
+    pub(super) fn new(
+        types: &TypeStore,
+        span: Span,
+        member_span: Span,
+        ordinal: usize,
+        base_type: CheckedTypeTerm,
+        stored_type: CheckedTypeTerm,
+    ) -> Self {
+        assert_eq!(
+            span.source_id(),
+            member_span.source_id(),
+            "a tuple projection and its written member belong to one source",
+        );
+        assert!(
+            span.start() <= member_span.start() && span.end() >= member_span.end(),
+            "a tuple projection span covers its written member",
+        );
+        let tuple = types
+            .tuple_type_data(base_type)
+            .expect("a checked tuple-place projection has a structural tuple base");
+        assert_eq!(
+            tuple.elements().get(ordinal),
+            Some(&stored_type),
+            "a checked tuple-place projection retains its ordinal's exact element type",
+        );
+        Self {
+            span,
+            member_span,
+            ordinal,
+            base_type,
+            stored_type,
+        }
+    }
+
+    /// Returns the complete source extent of this base-to-element edge.
+    pub fn span(self) -> Span {
+        self.span
+    }
+
+    /// Returns the exact source extent of the written integer member.
+    pub fn member_span(self) -> Span {
+        self.member_span
+    }
+
+    /// Returns the selected zero-based tuple ordinal.
+    pub fn ordinal(self) -> usize {
+        self.ordinal
+    }
+
+    /// Returns the structural tuple type consumed by this edge.
+    pub fn base_type(self) -> CheckedTypeTerm {
+        self.base_type
+    }
+
+    /// Returns the data type stored by the selected tuple element.
+    pub fn stored_type(self) -> CheckedTypeTerm {
+        self.stored_type
+    }
+}
+
+/// A nonempty aggregate-projection path rooted at one function-local place.
 ///
-/// Projections are flattened in root-to-leaf order. Generic lowering consumes
-/// them forward to emit reads and in reverse to rebuild updated aggregates;
-/// both operations start from or publish only the root local's current SSA
-/// version.
+/// Nominal-field and structural-tuple edges coexist in one flattened
+/// root-to-leaf sequence. Generic lowering consumes them forward to emit reads
+/// and in reverse to rebuild updated aggregates; both operations start from or
+/// publish only the root local's current SSA version.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HIRStoredFieldPlace {
+pub struct HIRProjectedPlace {
     root: HIRLocalPlace,
-    projections: Box<[HIRStoredFieldPlaceProjection]>,
+    projections: Box<[HIRPlaceProjection]>,
     capabilities: HIRPlaceCapabilities,
 }
 
-impl HIRStoredFieldPlace {
+impl HIRProjectedPlace {
     /// Returns the complete source extent of the projected place.
     pub fn span(&self) -> Span {
         self.projections
             .last()
-            .expect("a stored-field place has a nonempty projection path")
+            .expect("a projected place has a nonempty aggregate path")
             .span()
     }
 
@@ -522,27 +662,19 @@ impl HIRStoredFieldPlace {
     }
 
     /// Returns exact projection edges in root-to-leaf order.
-    pub fn projections(&self) -> &[HIRStoredFieldPlaceProjection] {
+    pub fn projections(&self) -> &[HIRPlaceProjection] {
         &self.projections
-    }
-
-    /// Returns the terminal owner-qualified stored field.
-    pub fn terminal_field(&self) -> FieldID {
-        self.projections
-            .last()
-            .expect("a stored-field place has a terminal projection")
-            .field()
     }
 
     /// Returns the data type stored at the end of this place path.
     pub fn stored_type(&self) -> CheckedTypeTerm {
         self.projections
             .last()
-            .expect("a stored-field place has a terminal type")
+            .expect("a projected place has a terminal type")
             .stored_type()
     }
 
-    /// Returns access operations authorized by the complete root/field path.
+    /// Returns access operations authorized by the complete root/aggregate path.
     pub fn capabilities(&self) -> HIRPlaceCapabilities {
         self.capabilities
     }

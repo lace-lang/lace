@@ -2623,11 +2623,13 @@ impl<'program> Lowerer<'program> {
         }
     }
 
-    /// Discovers nominal identities retained by a local-rooted field path.
+    /// Discovers nominal identities retained by a local-rooted aggregate path.
     fn discover_place(&mut self, place: &HIRPlace) {
-        if let HIRPlace::StoredField(place) = place {
+        if let HIRPlace::Projected(place) = place {
             for projection in place.projections() {
-                self.lower_struct_field(projection.field());
+                if let Some(field) = projection.as_stored_field() {
+                    self.lower_struct_field(field.field());
+                }
             }
         }
     }

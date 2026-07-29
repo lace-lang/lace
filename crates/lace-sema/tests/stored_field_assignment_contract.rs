@@ -59,6 +59,12 @@ fn nested_assignments_retain_the_exact_writable_path_and_logical_unit_value() {
     let [outer_edge, value_edge] = value_place.projections() else {
         panic!("the destination should retain both projection edges");
     };
+    let outer_edge = outer_edge
+        .as_stored_field()
+        .expect("the outer edge should select a nominal field");
+    let value_edge = value_edge
+        .as_stored_field()
+        .expect("the terminal edge should select a nominal field");
     assert_eq!(outer_edge.field(), leaf_field);
     assert_eq!(outer_edge.mutability(), StoredFieldMutability::Mutable);
     assert_span_text(outer_edge.member_span(), source, "leaf");
@@ -73,7 +79,15 @@ fn nested_assignments_retain_the_exact_writable_path_and_logical_unit_value() {
 
     let unit_place = get_stored_field_destination(unit_assignment);
     assert_eq!(unit_place.root_local().binding(), local.id());
-    assert_eq!(unit_place.terminal_field(), unit_field);
+    assert_eq!(
+        unit_place
+            .projections()
+            .last()
+            .and_then(|projection| projection.as_stored_field())
+            .expect("the terminal edge should select a nominal field")
+            .field(),
+        unit_field
+    );
     assert_eq!(unit_place.stored_type(), checked.types().unit());
     assert_eq!(
         unit_assignment.value().checked_type(),
@@ -131,7 +145,7 @@ fn a_rhs_read_preserves_the_old_destination_path() {
         panic!("the call argument should read the projected place");
     };
 
-    let HIRPlace::StoredField(read_place) = read.place() else {
+    let HIRPlace::Projected(read_place) = read.place() else {
         panic!("the old value should be read through the same field path");
     };
     assert_eq!(
@@ -142,12 +156,20 @@ fn a_rhs_read_preserves_the_old_destination_path() {
         read_place
             .projections()
             .iter()
-            .map(|edge| edge.field())
+            .map(|edge| {
+                edge.as_stored_field()
+                    .expect("this contract uses nominal field paths")
+                    .field()
+            })
             .collect::<Vec<_>>(),
         destination
             .projections()
             .iter()
-            .map(|edge| edge.field())
+            .map(|edge| {
+                edge.as_stored_field()
+                    .expect("this contract uses nominal field paths")
+                    .field()
+            })
             .collect::<Vec<_>>()
     );
     assert_eq!(read_place.stored_type(), destination.stored_type());
@@ -216,7 +238,7 @@ fn parameter_call_and_construction_bases_remain_values_not_places() {
         );
         assert_eq!(
             diagnostic.primary().message(),
-            "this stored-field chain starts from a value rather than a place"
+            "this aggregate projection starts from a value rather than a place"
         );
     }
 }
@@ -255,8 +277,8 @@ fn the_terminal_stored_type_owns_rhs_mismatch_diagnostics() {
 
 fn get_stored_field_destination(
     assignment: &HIRAssignmentStatement,
-) -> &lace_sema::HIRStoredFieldPlace {
-    let HIRPlace::StoredField(place) = assignment.destination() else {
+) -> &lace_sema::HIRProjectedPlace {
+    let HIRPlace::Projected(place) = assignment.destination() else {
         panic!("the assignment destination should retain its stored-field path");
     };
     place

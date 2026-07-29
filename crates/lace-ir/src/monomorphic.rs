@@ -1383,6 +1383,14 @@ pub enum MonomorphicLIRInstructionKind {
         base: MonomorphicLIRValueID,
         ordinal: usize,
     },
+    /// Produces a copy of a tuple with one logical element replaced.
+    ///
+    /// The operation has value semantics and leaves `base` unchanged.
+    UpdateTupleElement {
+        base: MonomorphicLIRValueID,
+        ordinal: usize,
+        value: MonomorphicLIRValueID,
+    },
     /// Produces one complete nominal product through its typed constructor.
     ConstructStruct {
         /// The exact memberwise constructor selected by checked source.
@@ -2123,6 +2131,15 @@ fn seal_instruction(
                 ordinal: *ordinal,
             }
         }
+        TypeSpecializedInstructionKind::UpdateTupleElement {
+            base,
+            ordinal,
+            value,
+        } => MonomorphicLIRInstructionKind::UpdateTupleElement {
+            base: identities.get_value(*base),
+            ordinal: *ordinal,
+            value: identities.get_value(*value),
+        },
         TypeSpecializedInstructionKind::ConstructStruct {
             constructor,
             initializers,

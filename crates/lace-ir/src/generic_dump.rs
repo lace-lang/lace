@@ -556,6 +556,17 @@ impl<'program> GenericLIRTreeDumper<'program> {
                     value_name(*base),
                 ));
             }
+            GenericLIRInstructionKind::UpdateTupleElement {
+                base,
+                ordinal,
+                value,
+            } => {
+                self.line(format_args!(
+                    "{result} = update tuple[{ordinal}] in {} with {} : {result_type}",
+                    value_name(*base),
+                    value_name(*value),
+                ));
+            }
             GenericLIRInstructionKind::ConstructStruct {
                 structure,
                 initializers,

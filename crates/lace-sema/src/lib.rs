@@ -189,8 +189,9 @@ pub use kernel::{
 };
 pub use locals::{
     HIRAssignmentStatement, HIRBindingPattern, HIRBindingStatement, HIRLocalBinding, HIRLocalPlace,
-    HIRPlace, HIRPlaceCapabilities, HIRPlaceReadExpression, HIRStoredFieldPlace,
-    HIRStoredFieldPlaceProjection, LocalBindingID, LocalBindingMutability,
+    HIRPlace, HIRPlaceCapabilities, HIRPlaceProjection, HIRPlaceReadExpression, HIRProjectedPlace,
+    HIRStoredFieldPlaceProjection, HIRTupleElementPlaceProjection, LocalBindingID,
+    LocalBindingMutability,
 };
 pub use modules::{
     discover_effective_module_imports, CheckedModule, CheckedModuleImportEdge,
@@ -13261,17 +13262,25 @@ impl<'program> HIRTreeDumper<'program> {
         }
     }
 
-    /// Formats one local-rooted place without discarding its nominal field path.
+    /// Formats one local-rooted place without discarding aggregate edges.
     fn format_place(&self, place: &HIRPlace) -> String {
         let mut rendered = format!("local#{}", place.root_local().binding().ordinal());
-        if let HIRPlace::StoredField(place) = place {
+        if let HIRPlace::Projected(place) = place {
             for projection in place.projections() {
-                let field = self
-                    .structs
-                    .field(projection.field())
-                    .expect("checked place projections retain local nominal fields");
-                rendered.push('.');
-                rendered.push_str(field.name());
+                match projection {
+                    HIRPlaceProjection::StoredField(projection) => {
+                        let field = self
+                            .structs
+                            .field(projection.field())
+                            .expect("checked place projections retain local nominal fields");
+                        rendered.push('.');
+                        rendered.push_str(field.name());
+                    }
+                    HIRPlaceProjection::TupleElement(projection) => {
+                        rendered.push('.');
+                        rendered.push_str(&projection.ordinal().to_string());
+                    }
+                }
             }
         }
         rendered

@@ -355,6 +355,17 @@ impl<'program> FunctionValidator<'program> {
                     *ordinal,
                     use_location,
                 ),
+            GenericLIRInstructionKind::UpdateTupleElement {
+                base,
+                ordinal,
+                value,
+            } => self.validate_tuple_element_update(
+                instruction.result_type(),
+                *base,
+                *ordinal,
+                *value,
+                use_location,
+            ),
             GenericLIRInstructionKind::ConstructStruct {
                 structure,
                 initializers,
@@ -447,6 +458,35 @@ impl<'program> FunctionValidator<'program> {
             &self.type_shape(result_type).0,
             expected_type,
             "a tuple-element projection result has its selected element type",
+        );
+    }
+
+    /// Proves one functional replacement against a structural tuple element.
+    fn validate_tuple_element_update(
+        &self,
+        result_type: GenericLIRType,
+        base: GenericLIRValueID,
+        ordinal: usize,
+        value: GenericLIRValueID,
+        use_location: ValueUseLocation,
+    ) {
+        let base_type = self.require_available_value(base, use_location);
+        let RuntimeType(TermShape::TupleType { elements }) = self.type_shape(base_type) else {
+            panic!("a tuple-element update base has a structural tuple type")
+        };
+        let expected_type = elements
+            .get(ordinal)
+            .expect("a tuple-element update ordinal is in range");
+        let replacement_type = self.require_available_value(value, use_location);
+        assert_eq!(
+            &self.type_shape(replacement_type).0,
+            expected_type,
+            "a tuple-element update replacement has its selected element type",
+        );
+        self.assert_same_type(
+            result_type,
+            base_type,
+            "a tuple-element update result preserves its base's structural type",
         );
     }
 
@@ -1546,6 +1586,49 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "a tuple-element update base has a structural tuple type")]
+    fn tuple_update_rejects_a_non_tuple_base() {
+        let program = lower(tuple_validation_fixture());
+        let mut replace = function_named(&program, "replace").clone();
+        let non_tuple = replace.parameters[1].value;
+        *tuple_update_mut(&mut replace).0 = non_tuple;
+
+        assert_function_is_well_formed(&program, &replace);
+    }
+
+    #[test]
+    #[should_panic(expected = "a tuple-element update ordinal is in range")]
+    fn tuple_update_rejects_an_out_of_range_ordinal() {
+        let program = lower(tuple_validation_fixture());
+        let mut replace = function_named(&program, "replace").clone();
+        *tuple_update_mut(&mut replace).1 = 2;
+
+        assert_function_is_well_formed(&program, &replace);
+    }
+
+    #[test]
+    #[should_panic(expected = "a tuple-element update replacement has its selected element type")]
+    fn tuple_update_rejects_a_wrong_typed_replacement() {
+        let program = lower(tuple_validation_fixture());
+        let mut replace = function_named(&program, "replace").clone();
+        let tuple = replace.parameters[0].value;
+        *tuple_update_mut(&mut replace).2 = tuple;
+
+        assert_function_is_well_formed(&program, &replace);
+    }
+
+    #[test]
+    #[should_panic(expected = "a tuple-element update result preserves its base's structural type")]
+    fn tuple_update_rejects_the_wrong_result_type() {
+        let program = lower(tuple_validation_fixture());
+        let mut replace = function_named(&program, "replace").clone();
+        replace.blocks[0].instructions[0].result_type =
+            function_named(&program, "unit").return_type();
+
+        assert_function_is_well_formed(&program, &replace);
+    }
+
+    #[test]
     #[should_panic(expected = "every generic LIR runtime operand resolves to one exact definition")]
     fn return_rejects_a_value_before_its_definition() {
         let program = lower("func identity(value: Int32) -> Int32 { return value }\n");
@@ -2169,6 +2252,20 @@ mod tests {
         (base, ordinal)
     }
 
+    fn tuple_update_mut(
+        function: &mut GenericLIRFunction,
+    ) -> (&mut GenericLIRValueID, &mut usize, &mut GenericLIRValueID) {
+        let GenericLIRInstructionKind::UpdateTupleElement {
+            base,
+            ordinal,
+            value,
+        } = &mut function.blocks[0].instructions[0].kind
+        else {
+            panic!("the tuple fixture should contain one tuple update")
+        };
+        (base, ordinal, value)
+    }
+
     fn projection_kind_mut(
         function: &mut GenericLIRFunction,
     ) -> (&mut GenericLIRValueID, &mut crate::GenericLIRFieldID) {
@@ -2209,6 +2306,12 @@ mod tests {
          }\n\
          func read(pair: Tuple<Int32, Unit>, non_tuple: Int32) -> Int32 {\n\
              return pair.0\n\
+         }\n\
+         func replace(pair: Tuple<Int32, Unit>, replacement: Int32) \
+             -> Tuple<Int32, Unit> {\n\
+             var result = pair\n\
+             result.0 = replacement\n\
+             return result\n\
          }\n\
          func unit() -> Unit { return () }\n\
          func integer() -> Int32 { return 0 }\n"

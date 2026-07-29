@@ -3653,6 +3653,18 @@ pub enum GenericLIRInstructionKind {
         /// The selected zero-based logical element position.
         ordinal: usize,
     },
+    /// Produces a new tuple value with one logical element replaced.
+    ///
+    /// This operation is functional: `base` remains unchanged, and `value`
+    /// must have the exact type of the selected structural element.
+    UpdateTupleElement {
+        /// The old tuple whose other logical elements are preserved.
+        base: GenericLIRValueID,
+        /// The selected zero-based logical element position.
+        ordinal: usize,
+        /// The new logical value stored at `ordinal`.
+        value: GenericLIRValueID,
+    },
     /// Produces one complete nominal product from declaration-ordered fields.
     ///
     ConstructStruct {

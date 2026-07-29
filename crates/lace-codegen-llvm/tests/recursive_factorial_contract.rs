@@ -200,6 +200,7 @@ fn generic_function_calls(function: &GenericLIRFunction) -> Vec<GenericLIRFuncti
             | GenericLIRInstructionKind::IntegerConstant(_)
             | GenericLIRInstructionKind::ConstructTuple { .. }
             | GenericLIRInstructionKind::ProjectTupleElement { .. }
+            | GenericLIRInstructionKind::UpdateTupleElement { .. }
             | GenericLIRInstructionKind::ConstructStruct { .. }
             | GenericLIRInstructionKind::ProjectField { .. }
             | GenericLIRInstructionKind::UpdateField { .. }
@@ -243,6 +244,7 @@ fn monomorphic_function_calls(function: &MonomorphicLIRFunction) -> Vec<Monomorp
             | MonomorphicLIRInstructionKind::IntegerConstant(_)
             | MonomorphicLIRInstructionKind::ConstructTuple { .. }
             | MonomorphicLIRInstructionKind::ProjectTupleElement { .. }
+            | MonomorphicLIRInstructionKind::UpdateTupleElement { .. }
             | MonomorphicLIRInstructionKind::ConstructStruct { .. }
             | MonomorphicLIRInstructionKind::ProjectField { .. }
             | MonomorphicLIRInstructionKind::UpdateField { .. } => None,

@@ -30,8 +30,8 @@
 //! paths contribute nothing, and branch-local versions escape to neither
 //! siblings nor the continuation. Straight-line assignment captures the old
 //! root aggregate, lets its right-hand side read the unchanged environment,
-//! and rebuilds any projected path from the leaf upward before replacing only
-//! that root entry.
+//! and rebuilds any nominal-field or structural-tuple path from the leaf upward
+//! before replacing only that root entry.
 //!
 //! A loop allocates a distinct header, body, and exit before lowering nested
 //! content. Assignments in its complete checked body identify which outer
@@ -60,9 +60,9 @@ use lace_sema::{
     HIRBindingStatement, HIRBlock, HIRBooleanLiteralExpression, HIRCallAuthorization,
     HIRCoercionExpression, HIRConditionalStatement, HIRControlTransferTargetID, HIRExpression,
     HIRFunctionCompletion, HIRIntegerLiteralExpression, HIRLocalBinding,
-    HIRParameterReferenceExpression, HIRPlace, HIRPlaceReadExpression, HIRStatement,
-    HIRTupleElementProjectionExpression, HIRTupleExpression, HIRUnitExpression, LocalBindingID,
-    NormalizationEnvironment, TypeConvertibilityWitness,
+    HIRParameterReferenceExpression, HIRPlace, HIRPlaceProjection, HIRPlaceReadExpression,
+    HIRStatement, HIRTupleElementProjectionExpression, HIRTupleExpression, HIRUnitExpression,
+    LocalBindingID, NormalizationEnvironment, TypeConvertibilityWitness,
 };
 use lace_source::Span;
 
@@ -617,9 +617,9 @@ impl CheckedFunctionCFGLowerer {
     /// This ordering is the observable meaning of `current = next(current)`:
     /// every local read in the right-hand side resolves before the root entry
     /// changes. A projected destination first captures its containing
-    /// aggregates from the current root, then uses pure `UpdateField`
+    /// aggregates from the current root, then uses pure aggregate-update
     /// operations in reverse path order. Checked HIR supplies the exact
-    /// writable field path and converted terminal value; lowering never repeats
+    /// writable path and converted terminal value; lowering never repeats
     /// member lookup or turns source mutation into address-backed storage.
     fn lower_assignment(&mut self, statement: &HIRAssignmentStatement, lowerer: &mut Lowerer<'_>) {
         let destination = statement.destination();
@@ -648,15 +648,15 @@ impl CheckedFunctionCFGLowerer {
             "an assignment root preserves its introduced storage type"
         );
 
-        // A local-rooted field path has no effectful address computation. Its
+        // A local-rooted aggregate path has no effectful address computation. Its
         // only runtime preparation is retaining each old containing aggregate
         // needed by reverse rebuilding. Emit those pure projections before the
         // RHS so later updates use one destination snapshot even if the RHS
         // reads the same local again.
         let captured_aggregates = match destination {
             HIRPlace::Local(_) => Vec::new(),
-            HIRPlace::StoredField(place) => {
-                self.capture_stored_field_aggregates(previous.value, place.projections(), lowerer)
+            HIRPlace::Projected(place) => {
+                self.capture_projected_aggregates(previous.value, place.projections(), lowerer)
             }
         };
         let value = self.lower_expression(statement.value(), lowerer);
@@ -672,7 +672,7 @@ impl CheckedFunctionCFGLowerer {
 
         let replacement = match destination {
             HIRPlace::Local(_) => value,
-            HIRPlace::StoredField(place) => self.rebuild_stored_field_aggregates(
+            HIRPlace::Projected(place) => self.rebuild_projected_aggregates(
                 captured_aggregates,
                 place.projections(),
                 value,
@@ -700,65 +700,51 @@ impl CheckedFunctionCFGLowerer {
 
     /// Captures every old aggregate needed to rebuild one projected place.
     ///
-    /// A path with `N` field edges needs exactly `N` aggregate bases: the root
+    /// A path with `N` aggregate edges needs exactly `N` aggregate bases: the root
     /// for the first edge and one projection result for every nonterminal edge.
-    /// The terminal field's old value is deliberately not read because
+    /// The terminal component's old value is deliberately not read because
     /// assignment replaces it wholesale.
-    fn capture_stored_field_aggregates(
+    fn capture_projected_aggregates(
         &mut self,
         root: GenericLIRValueID,
-        projections: &[lace_sema::HIRStoredFieldPlaceProjection],
+        projections: &[HIRPlaceProjection],
         lowerer: &mut Lowerer<'_>,
     ) -> Vec<GenericLIRValueID> {
         assert!(
             !projections.is_empty(),
-            "a stored-field assignment retains a nonempty projection path"
+            "a projected assignment retains a nonempty aggregate path"
         );
         let mut aggregates = Vec::with_capacity(projections.len());
         aggregates.push(root);
         for projection in projections.iter().take(projections.len() - 1) {
             let base = *aggregates
                 .last()
-                .expect("the root begins every stored-field aggregate path");
-            let nested = self.emit_stored_field_projection(
-                base,
-                projection.field(),
-                projection.stored_type(),
-                projection.span(),
-                lowerer,
-            );
+                .expect("the root begins every projected aggregate path");
+            let nested = self.emit_place_projection(base, *projection, lowerer);
             aggregates.push(nested);
         }
         aggregates
     }
 
-    /// Rebuilds captured aggregates from the terminal field to the root.
+    /// Rebuilds captured aggregates from the terminal component to the root.
     ///
-    /// Each inner result has exactly the type expected by its next outer field,
-    /// so the same `UpdateField` contract handles one-edge and arbitrarily
-    /// nested paths. The final result is the complete new root SSA value.
-    fn rebuild_stored_field_aggregates(
+    /// Each inner result has exactly the type expected by its next outer edge.
+    /// The final result is the complete new root SSA value.
+    fn rebuild_projected_aggregates(
         &mut self,
         captured_aggregates: Vec<GenericLIRValueID>,
-        projections: &[lace_sema::HIRStoredFieldPlaceProjection],
+        projections: &[HIRPlaceProjection],
         terminal_value: GenericLIRValueID,
         lowerer: &mut Lowerer<'_>,
     ) -> GenericLIRValueID {
         assert_eq!(
             captured_aggregates.len(),
             projections.len(),
-            "one captured aggregate corresponds to every stored-field edge"
+            "one captured aggregate corresponds to every aggregate edge"
         );
         let mut replacement = terminal_value;
         for (base, projection) in captured_aggregates.into_iter().zip(projections).rev() {
-            replacement = self.emit_stored_field_update(
-                base,
-                projection.field(),
-                replacement,
-                projection.base_type(),
-                projection.span(),
-                lowerer,
-            );
+            replacement = self.emit_place_update(base, *projection, replacement, lowerer);
         }
         replacement
     }
@@ -951,7 +937,7 @@ impl CheckedFunctionCFGLowerer {
         )
     }
 
-    /// Reads the current root SSA value and projects every retained field edge.
+    /// Reads the current root SSA value and projects every retained aggregate edge.
     fn lower_place_read(
         &mut self,
         read: &HIRPlaceReadExpression,
@@ -988,18 +974,42 @@ impl CheckedFunctionCFGLowerer {
             "a local read reuses a value owned by its lowered function"
         );
         let mut value = lowered.value;
-        if let HIRPlace::StoredField(place) = read.place() {
+        if let HIRPlace::Projected(place) = read.place() {
             for projection in place.projections() {
-                value = self.emit_stored_field_projection(
-                    value,
-                    projection.field(),
-                    projection.stored_type(),
-                    projection.span(),
-                    lowerer,
-                );
+                value = self.emit_place_projection(value, *projection, lowerer);
             }
         }
         value
+    }
+
+    /// Emits one exact value projection selected by checked place evidence.
+    fn emit_place_projection(
+        &mut self,
+        base: GenericLIRValueID,
+        projection: HIRPlaceProjection,
+        lowerer: &mut Lowerer<'_>,
+    ) -> GenericLIRValueID {
+        match projection {
+            HIRPlaceProjection::StoredField(projection) => self.emit_stored_field_projection(
+                base,
+                projection.field(),
+                projection.stored_type(),
+                projection.span(),
+                lowerer,
+            ),
+            HIRPlaceProjection::TupleElement(projection) => {
+                let result_type =
+                    lowerer.lower_checked_type(projection.stored_type(), &self.normalization);
+                self.emit_instruction(
+                    result_type,
+                    Some(projection.span()),
+                    GenericLIRInstructionKind::ProjectTupleElement {
+                        base,
+                        ordinal: projection.ordinal(),
+                    },
+                )
+            }
+        }
     }
 
     /// Emits one exact owner-qualified field read from an aggregate SSA value.
@@ -1037,6 +1047,39 @@ impl CheckedFunctionCFGLowerer {
             Some(span),
             GenericLIRInstructionKind::UpdateField { base, field, value },
         )
+    }
+
+    /// Emits one pure aggregate result with an exact component replaced.
+    fn emit_place_update(
+        &mut self,
+        base: GenericLIRValueID,
+        projection: HIRPlaceProjection,
+        value: GenericLIRValueID,
+        lowerer: &mut Lowerer<'_>,
+    ) -> GenericLIRValueID {
+        match projection {
+            HIRPlaceProjection::StoredField(projection) => self.emit_stored_field_update(
+                base,
+                projection.field(),
+                value,
+                projection.base_type(),
+                projection.span(),
+                lowerer,
+            ),
+            HIRPlaceProjection::TupleElement(projection) => {
+                let result_type =
+                    lowerer.lower_checked_type(projection.base_type(), &self.normalization);
+                self.emit_instruction(
+                    result_type,
+                    Some(projection.span()),
+                    GenericLIRInstructionKind::UpdateTupleElement {
+                        base,
+                        ordinal: projection.ordinal(),
+                        value,
+                    },
+                )
+            }
+        }
     }
 
     /// Emits Lace's singleton Unit as one ordinary typed SSA definition.

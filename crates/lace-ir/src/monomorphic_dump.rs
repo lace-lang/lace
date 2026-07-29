@@ -231,6 +231,19 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
                         )
                         .expect("writing to a string cannot fail");
                     }
+                    MonomorphicLIRInstructionKind::UpdateTupleElement {
+                        base,
+                        ordinal,
+                        value,
+                    } => {
+                        writeln!(
+                            output,
+                            "    %{result} = update tuple[{ordinal}] in %{} with %{} : {type_}",
+                            base.index(),
+                            value.index()
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
                     MonomorphicLIRInstructionKind::ConstructStruct {
                         constructor,
                         initializers,

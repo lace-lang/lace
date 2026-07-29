@@ -787,6 +787,34 @@ impl<'program> FunctionValidator<'program> {
                     "a tuple projection result has its selected element type"
                 );
             }
+            MonomorphicLIRInstructionKind::UpdateTupleElement {
+                base,
+                ordinal,
+                value,
+            } => {
+                let base_type = self.require_available_value(*base, use_location);
+                let MonomorphicLIRType::Tuple(tuple) = base_type else {
+                    panic!("a sealed tuple update base has structural tuple type")
+                };
+                let tuple = self
+                    .program
+                    .tuple_type(tuple)
+                    .expect("a tuple update base belongs to its sealed program");
+                let element_type = tuple
+                    .elements()
+                    .get(*ordinal)
+                    .copied()
+                    .expect("a sealed tuple update ordinal is in range");
+                assert_eq!(
+                    self.require_available_value(*value, use_location),
+                    element_type,
+                    "a tuple update replacement has its selected element type"
+                );
+                assert_eq!(
+                    instruction.result_type, base_type,
+                    "a tuple update result preserves its base's structural type"
+                );
+            }
             MonomorphicLIRInstructionKind::ConstructStruct {
                 constructor,
                 initializers,

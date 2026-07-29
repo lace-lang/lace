@@ -66,6 +66,10 @@ fn sealed_program_exposes_only_runtime_operations_after_type_value_and_evidence_
                     MonomorphicLIRInstructionKind::ProjectTupleElement { base, .. } => {
                         assert_eq!(base.function(), function.id());
                     }
+                    MonomorphicLIRInstructionKind::UpdateTupleElement { base, value, .. } => {
+                        assert_eq!(base.function(), function.id());
+                        assert_eq!(value.function(), function.id());
+                    }
                     MonomorphicLIRInstructionKind::ConstructStruct { initializers, .. } => {
                         assert!(initializers
                             .iter()

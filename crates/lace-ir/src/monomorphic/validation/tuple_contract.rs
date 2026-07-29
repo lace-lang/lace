@@ -13,6 +13,11 @@ const SOURCE: &str = "func make(first: Int32, marker: Unit) -> Tuple<Int32, Unit
  }\n\
  func read(pair: Tuple<Int32, Unit>, other: Int32) -> Int32 {\n\
      return pair.0\n\
+ }\n\
+ func replace(pair: Tuple<Int32, Unit>, replacement: Int32) -> Tuple<Int32, Unit> {\n\
+     var result = pair\n\
+     result.0 = replacement\n\
+     return result\n\
  }\n";
 
 #[test]
@@ -158,10 +163,61 @@ fn projection_rejects_an_unavailable_base() {
     program.assert_structural_invariants();
 }
 
+#[test]
+#[should_panic(expected = "a sealed tuple update base has structural tuple type")]
+fn update_rejects_a_non_tuple_base() {
+    let mut program = fixture();
+    let replacement = function_named(&program, "replace").parameters[1].value;
+    let MonomorphicLIRInstructionKind::UpdateTupleElement { base, .. } =
+        &mut tuple_instruction_mut(&mut program, "replace", TupleCase::Update).kind
+    else {
+        unreachable!("the helper selected a tuple update")
+    };
+    *base = replacement;
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "a sealed tuple update ordinal is in range")]
+fn update_rejects_an_out_of_range_ordinal() {
+    let mut program = fixture();
+    let MonomorphicLIRInstructionKind::UpdateTupleElement { ordinal, .. } =
+        &mut tuple_instruction_mut(&mut program, "replace", TupleCase::Update).kind
+    else {
+        unreachable!("the helper selected a tuple update")
+    };
+    *ordinal = 99;
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "a tuple update replacement has its selected element type")]
+fn update_rejects_a_wrong_typed_replacement() {
+    let mut program = fixture();
+    let tuple = function_named(&program, "replace").parameters[0].value;
+    let MonomorphicLIRInstructionKind::UpdateTupleElement { value, .. } =
+        &mut tuple_instruction_mut(&mut program, "replace", TupleCase::Update).kind
+    else {
+        unreachable!("the helper selected a tuple update")
+    };
+    *value = tuple;
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "a tuple update result preserves its base's structural type")]
+fn update_rejects_the_wrong_result_type() {
+    let mut program = fixture();
+    tuple_instruction_mut(&mut program, "replace", TupleCase::Update).result_type =
+        MonomorphicLIRType::Unit;
+    program.assert_structural_invariants();
+}
+
 #[derive(Clone, Copy)]
 enum TupleCase {
     Construct,
     Project,
+    Update,
 }
 
 fn tuple_instruction_mut<'program>(
@@ -182,6 +238,9 @@ fn tuple_instruction_mut<'program>(
                 ) | (
                     MonomorphicLIRInstructionKind::ProjectTupleElement { .. },
                     TupleCase::Project
+                ) | (
+                    MonomorphicLIRInstructionKind::UpdateTupleElement { .. },
+                    TupleCase::Update
                 )
             )
         })

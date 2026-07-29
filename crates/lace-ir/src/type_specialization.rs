@@ -517,6 +517,12 @@ pub(crate) enum TypeSpecializedInstructionKind {
         base: TypeSpecializedValueID,
         ordinal: usize,
     },
+    /// Functionally replaces one structural tuple element.
+    UpdateTupleElement {
+        base: TypeSpecializedValueID,
+        ordinal: usize,
+        value: TypeSpecializedValueID,
+    },
     /// Creates a value with one operand for every logical stored field.
     ConstructStruct {
         constructor: TypeSpecializedStructConstructorID,
@@ -1175,6 +1181,19 @@ fn materialize_instruction(
             TypeSpecializedInstructionKind::ProjectTupleElement {
                 base: identities.get_value(*base),
                 ordinal: *ordinal,
+            }
+        }
+        GenericLIRInstructionKind::UpdateTupleElement {
+            base,
+            ordinal,
+            value,
+        } => {
+            assert!(closed.materialization.is_none());
+            assert!(closed.aggregate.is_none());
+            TypeSpecializedInstructionKind::UpdateTupleElement {
+                base: identities.get_value(*base),
+                ordinal: *ordinal,
+                value: identities.get_value(*value),
             }
         }
         GenericLIRInstructionKind::ConstructStruct { initializers, .. } => {
@@ -2051,6 +2070,24 @@ impl TypeSpecializationDraft<'_> {
                             assert!(closed_instruction.aggregate.is_none());
                             assert_eq!(*base, identities.get_value(*source_base));
                             assert_eq!(*ordinal, *source_ordinal);
+                        }
+                        TypeSpecializedInstructionKind::UpdateTupleElement {
+                            base,
+                            ordinal,
+                            value,
+                        } => {
+                            let GenericLIRInstructionKind::UpdateTupleElement {
+                                base: source_base,
+                                ordinal: source_ordinal,
+                                value: source_value,
+                            } = source_instruction.kind()
+                            else {
+                                panic!("a specialized tuple update retains its source operation")
+                            };
+                            assert!(closed_instruction.aggregate.is_none());
+                            assert_eq!(*base, identities.get_value(*source_base));
+                            assert_eq!(*ordinal, *source_ordinal);
+                            assert_eq!(*value, identities.get_value(*source_value));
                         }
                         TypeSpecializedInstructionKind::ConstructStruct {
                             constructor,

@@ -1,0 +1,36 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 0 -- %{artifact}
+// STDOUT: ""
+// STDERR: ""
+
+// Tuple-element assignment rebuilds only the selected local value. This
+// executable checks that an independently bound copy remains unchanged, that
+// nominal and structural projection edges can be mixed, and that replacing a
+// logical Unit element is valid despite carrying no runtime payload.
+
+import C
+
+struct Leaf
+{
+    var value: C.Int
+}
+
+func main() -> Int32
+{
+    let original: Tuple<C.Int, Unit, Leaf> = (11, (), Leaf(value: 17))
+    var copied = original
+
+    copied.0 = 23
+    copied.1 = ()
+    copied.2.value = 29
+
+    if C.equal(left: original.0, right: 11) {} else { return 1 }
+    if C.equal(left: original.2.value, right: 17) {} else { return 2 }
+    if C.equal(left: copied.0, right: 23) {} else { return 3 }
+    if C.equal(left: copied.2.value, right: 29) {} else { return 4 }
+    return 0
+}
