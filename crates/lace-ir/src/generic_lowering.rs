@@ -1917,6 +1917,12 @@ impl<'program> Lowerer<'program> {
                     },
                 )
             }
+            TypeData::Tuple(_) => {
+                unreachable!(
+                    "tuple types cannot enter checked HIR before their tuple-expression and \
+                     generic-LIR representations are introduced"
+                )
+            }
             TypeData::TargetPointer(pointer) => {
                 let constructor = *self
                     .target_pointer_constructor_ids

@@ -769,13 +769,14 @@ impl<'a> CompileTimeNormalizer<'a> {
 
     /// Instantiates a checked type under one normalization environment.
     ///
-    /// Function types are canonical concrete values at their outer edge, but
-    /// their descriptor can contain rigid children. They are recursively
-    /// instantiated and re-interned before the atomic normalization path so a
-    /// substitution cannot leave stale binders hidden behind a concrete
-    /// `TypeID`. Poison preserves the program's ordinary error type. Other
-    /// compound neutral structure remains a deliberate capability boundary
-    /// until type identity can represent it without discarding arguments.
+    /// Function and tuple types are canonical concrete values at their outer
+    /// edge, but their descriptors can contain rigid children. They are
+    /// recursively instantiated and re-interned before the atomic normalization
+    /// path so a substitution cannot leave stale binders hidden behind a
+    /// concrete `TypeID`. Poison preserves the program's ordinary error type.
+    /// Other compound neutral structure remains a deliberate capability
+    /// boundary until type identity can represent it without discarding
+    /// arguments.
     ///
     pub(crate) fn normalize_checked_type(
         &self,
@@ -802,6 +803,19 @@ impl<'a> CompileTimeNormalizer<'a> {
             return self
                 .types
                 .intern_function_type(parameters, function_type.effects(), result_type)
+                .map_err(|source| CheckedTypeNormalizationError::TypeConstruction { source });
+        }
+
+        if let Some(tuple_type) = self.types.tuple_type_data(checked_type) {
+            let elements = tuple_type
+                .elements()
+                .iter()
+                .map(|element| self.normalize_checked_type(*element, environment))
+                .collect::<Result<Vec<_>, _>>()?;
+
+            return self
+                .types
+                .intern_tuple_type(elements)
                 .map_err(|source| CheckedTypeNormalizationError::TypeConstruction { source });
         }
 

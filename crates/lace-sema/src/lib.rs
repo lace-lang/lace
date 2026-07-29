@@ -175,7 +175,7 @@ pub use identity::{
     ConformanceWitnessID, DeclBindingID, DeclContentID, FieldID, FunctionTypeID, ModuleID,
     ModuleProviderClosureID, OperatorDeclarationID, OperatorMetadataProviderID, PrecedenceGroupID,
     ProtocolConstructorID, ProtocolPropositionID, ScopeID, SemanticProgramID, StructConstructorID,
-    StructID, SubstitutionEnvironmentID, SyntaxID, TypeID,
+    StructID, SubstitutionEnvironmentID, SyntaxID, TupleTypeID, TypeID,
 };
 pub use kernel::{
     CheckedKernel, CheckedKernelIntrinsicParameter, CheckedKernelIntrinsicSignature,
@@ -241,8 +241,9 @@ pub use target_facilities::{
 pub use types::{
     BuiltinType, CallableEffects, CallableParameterSignature, ForeignObjectRepresentation,
     ForeignObjectTypeClassification, ForeignObjectTypeWitness, ForeignTypeID, FunctionTypeData,
-    TargetPointerTypeData, TrueSubtypeRelation, TrueSubtypeWitness, TypeData, TypeIdentityWitness,
-    TypeProjectionError, TypeStore, TypeStoreError, UniverseLevel, UniverseLevelOverflow,
+    TargetPointerTypeData, TrueSubtypeRelation, TrueSubtypeWitness, TupleTypeData, TypeData,
+    TypeIdentityWitness, TypeProjectionError, TypeStore, TypeStoreError, UniverseLevel,
+    UniverseLevelOverflow,
 };
 
 use argument_matching::{
@@ -3310,11 +3311,11 @@ fn generic_normal_forms_are_alpha_equivalent(
 
 /// Compares type structure under two corresponding generic telescopes.
 ///
-/// Direct rigid parameters are remapped by telescope ordinal. Function types
-/// recurse through exact ordered labels, parameter types, and result types so
-/// their canonical `TypeID`s do not conceal alpha-equivalent binders. Future
-/// structural type forms must extend this same correspondence rather than fall
-/// back to raw identity.
+/// Direct rigid parameters are remapped by telescope ordinal. Function and
+/// tuple types recurse through their ordered children so their canonical
+/// `TypeID`s do not conceal alpha-equivalent binders. Future structural type
+/// forms must extend this same correspondence rather than fall back to raw
+/// identity.
 ///
 fn generic_type_terms_are_alpha_equivalent(
     left_type: CheckedTypeTerm,
@@ -3354,6 +3355,26 @@ fn generic_type_terms_are_alpha_equivalent(
                 right_signature,
                 types,
             );
+    }
+
+    if let (Some(left_tuple), Some(right_tuple)) = (
+        types.tuple_type_data(left_type),
+        types.tuple_type_data(right_type),
+    ) {
+        return left_tuple.elements().len() == right_tuple.elements().len()
+            && left_tuple
+                .elements()
+                .iter()
+                .zip(right_tuple.elements())
+                .all(|(left, right)| {
+                    generic_type_terms_are_alpha_equivalent(
+                        *left,
+                        *right,
+                        left_signature,
+                        right_signature,
+                        types,
+                    )
+                });
     }
 
     let (
@@ -13296,6 +13317,122 @@ mod tests {
             )),
             "the successful program must retain the exact DAG owner used during checking",
         );
+    }
+
+    #[test]
+    fn tuple_type_normalization_reinterns_substituted_element_types() {
+        let module = parse_module(
+            "func identity<T: Type>(value: T) -> T\n\
+             {\n\
+                 return value\n\
+             }\n",
+        );
+        let checked = check_module(module.kernel_input(), &module)
+            .expect("the generic identity function should check");
+        let [HIRDeclaration::Generic(generic)] = checked.primary_hir_module().declarations() else {
+            panic!("the source should produce one generic declaration");
+        };
+        let [parameter] = generic.parameters() else {
+            panic!("identity should retain one type parameter");
+        };
+        let rigid_type = parameter
+            .type_term()
+            .expect("a parameter declared with type Type should denote a symbolic type");
+        let symbolic_tuple = checked
+            .types()
+            .intern_tuple_type([rigid_type, checked.types().unit()])
+            .expect("both symbolic elements are same-program data types");
+        let normalizer = checked.compile_time_normalizer();
+        let CompileTimeTerm::Concrete(int32_value) = checked.types().int32().as_compile_time_term()
+        else {
+            panic!("Int32 should embed as a concrete type value");
+        };
+        let environment = normalizer.empty_environment().with_substitution(
+            parameter.declaration(),
+            CompileTimeNormalForm::Concrete(int32_value),
+        );
+
+        let normalized = normalizer
+            .normalize_checked_type(symbolic_tuple, &environment)
+            .expect("tuple normalization should recursively substitute its elements");
+        let expected = checked
+            .types()
+            .intern_tuple_type([checked.types().int32(), checked.types().unit()])
+            .expect("the concrete tuple shape should be valid");
+
+        assert_eq!(normalized, expected);
+        assert_ne!(
+            normalized, symbolic_tuple,
+            "the normalized tuple must not hide a stale rigid child behind its old TypeID"
+        );
+    }
+
+    #[test]
+    fn generic_alpha_equivalence_recurses_through_tuple_elements() {
+        let module = parse_module(
+            "func first<T: Type>(value: T) -> T { return value }\n\
+             func second<U: Type>(value: U) -> U { return value }\n",
+        );
+        let checked = check_module(module.kernel_input(), &module)
+            .expect("both generic identity functions should check");
+        let [HIRDeclaration::Generic(first), HIRDeclaration::Generic(second)] =
+            checked.primary_hir_module().declarations()
+        else {
+            panic!("the source should produce two generic declarations");
+        };
+        let [first_parameter] = first.parameters() else {
+            panic!("first should retain one type parameter");
+        };
+        let [second_parameter] = second.parameters() else {
+            panic!("second should retain one type parameter");
+        };
+        let first_type = first_parameter
+            .type_term()
+            .expect("T should denote a symbolic type");
+        let second_type = second_parameter
+            .type_term()
+            .expect("U should denote a symbolic type");
+        let first_tuple = checked
+            .types()
+            .intern_tuple_type([first_type, checked.types().int32()])
+            .expect("the first tuple shape is valid");
+        let corresponding_tuple = checked
+            .types()
+            .intern_tuple_type([second_type, checked.types().int32()])
+            .expect("the corresponding tuple shape is valid");
+        let reordered_tuple = checked
+            .types()
+            .intern_tuple_type([checked.types().int32(), second_type])
+            .expect("the reordered tuple shape is valid");
+        let first_record = checked
+            .semantic_database()
+            .record(SemanticQuery::GenericSignature(first.declaration()))
+            .expect("first should retain its generic signature");
+        let second_record = checked
+            .semantic_database()
+            .record(SemanticQuery::GenericSignature(second.declaration()))
+            .expect("second should retain its generic signature");
+        let SemanticFact::GenericSignature(first_signature) = first_record.fact() else {
+            panic!("the first query should retain a generic signature");
+        };
+        let SemanticFact::GenericSignature(second_signature) = second_record.fact() else {
+            panic!("the second query should retain a generic signature");
+        };
+
+        assert!(generic_type_terms_are_alpha_equivalent(
+            first_tuple,
+            corresponding_tuple,
+            first_signature,
+            second_signature,
+            checked.types(),
+        ));
+        assert!(!generic_type_terms_are_alpha_equivalent(
+            first_tuple,
+            reordered_tuple,
+            first_signature,
+            second_signature,
+            checked.types(),
+        ));
     }
 
     #[test]

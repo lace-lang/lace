@@ -106,6 +106,32 @@ impl FunctionTypeID {
     }
 }
 
+/// Identifies one canonical structural tuple descriptor in a semantic revision.
+///
+/// Tuple identity is structural, but its ordered element sequence is not small
+/// enough to embed in [`TypeID`]. This owner-qualified handle addresses the
+/// immutable descriptor interned by the matching [`crate::types::TypeStore`].
+/// The empty sequence has no `TupleTypeID`: it canonicalizes directly to Unit.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct TupleTypeID {
+    program: SemanticProgramID,
+    index: usize,
+}
+
+impl TupleTypeID {
+    pub(crate) fn new(program: SemanticProgramID, index: usize) -> Self {
+        Self { program, index }
+    }
+
+    pub(crate) fn belongs_to(self, program: SemanticProgramID) -> bool {
+        self.program == program
+    }
+
+    pub(crate) fn index(self) -> usize {
+        self.index
+    }
+}
+
 /// Identifies one syntax occurrence in a semantic program's syntax inventory.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct SyntaxID {

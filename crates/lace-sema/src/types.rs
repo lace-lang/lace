@@ -5,8 +5,8 @@
 //! meaning to each [`TypeID`]. Builtin types and universes use
 //! structural addresses because their identity is already determined by a
 //! small value. Interned indexes give nominal structs, symbolic
-//! generic-parameter types, and recursively structural function types
-//! canonical identities.
+//! generic-parameter types, and recursively structural function and tuple
+//! types canonical identities.
 //!
 //! This module deliberately separates three questions that superficially look
 //! similar. A checked type term *denotes* a type. Projecting the most specific
@@ -26,7 +26,8 @@ use lace_diagnostics::{DiagnosticDisplay, DiagnosticFormatter};
 use crate::compile_time::{CheckedTypeTerm, CompileTimeTerm, ConcreteValue};
 use crate::declarations::DeclRef;
 use crate::identity::{
-    FunctionTypeID, ProtocolPropositionID, SemanticProgramID, StructID, TypeAddress, TypeID,
+    FunctionTypeID, ProtocolPropositionID, SemanticProgramID, StructID, TupleTypeID, TypeAddress,
+    TypeID,
 };
 use crate::target_facilities::{TargetCarrier, TargetPointerConstructorID};
 
@@ -104,6 +105,13 @@ pub enum TypeData {
     /// recursive parameter and result structure.
     ///
     Function(FunctionTypeID),
+    /// One structurally interned nonempty tuple type.
+    ///
+    /// The compact handle keeps [`TypeData`] copyable. Its referenced
+    /// [`TupleTypeData`] carries the ordered element types that determine
+    /// structural identity. The empty sequence is represented only by the
+    /// canonical built-in Unit type.
+    Tuple(TupleTypeID),
     /// One nominal struct type declared in this semantic program.
     ///
     /// Only nominal identity participates in canonical type identity. Stored
@@ -315,6 +323,34 @@ impl FunctionTypeData {
     }
 }
 
+/// Identity-bearing structure of one canonical nonempty tuple type.
+///
+/// A tuple is a structural product: arity, element order, and every element
+/// type participate in identity. Element labels, declarations, and physical
+/// layout are absent because none of them belong to the language-level tuple
+/// type. The empty product is excluded from this representation and denotes
+/// the built-in Unit type directly.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct TupleTypeData {
+    elements: Box<[CheckedTypeTerm]>,
+}
+
+impl TupleTypeData {
+    fn new(elements: impl Into<Box<[CheckedTypeTerm]>>) -> Self {
+        let elements = elements.into();
+        debug_assert!(
+            !elements.is_empty(),
+            "the empty product canonicalizes before tuple data is created"
+        );
+        Self { elements }
+    }
+
+    /// Returns the ordered element types that determine tuple identity.
+    pub fn elements(&self) -> &[CheckedTypeTerm] {
+        &self.elements
+    }
+}
+
 /// Reports a type handle presented to a store with a different owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ForeignTypeID {
@@ -361,13 +397,20 @@ impl fmt::Display for UniverseLevelOverflow {
 
 impl Error for UniverseLevelOverflow {}
 
-/// Failure to inspect a checked type term within one type store.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Failure to form or inspect a checked type term within one type store.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TypeStoreError {
     /// The term contains a type identity from another checked program.
     ForeignTypeID(ForeignTypeID),
     /// The term names a rigid declaration from another checked program.
     ForeignRigidDeclaration { declaration: DeclRef },
+    /// One tuple element belongs to this program but is not a data type.
+    TupleElementIsNotDataType {
+        /// The zero-based position of the invalid element.
+        ordinal: usize,
+        /// The checked type rejected at that position.
+        element_type: Box<CheckedTypeTerm>,
+    },
     /// The universe tower exceeded its finite level representation.
     UniverseLevelOverflow(UniverseLevelOverflow),
 }
@@ -378,6 +421,9 @@ impl fmt::Display for TypeStoreError {
             Self::ForeignTypeID(error) => error.fmt(formatter),
             Self::ForeignRigidDeclaration { .. } => {
                 formatter.write_str("rigid declaration belongs to another checked program")
+            }
+            Self::TupleElementIsNotDataType { ordinal, .. } => {
+                write!(formatter, "tuple element {ordinal} is not a data type")
             }
             Self::UniverseLevelOverflow(error) => error.fmt(formatter),
         }
@@ -476,11 +522,11 @@ pub enum TrueSubtypeRelation {
 /// Canonical type knowledge owned by one checked semantic program.
 ///
 /// Most construction happens while the semantic checker exclusively owns the
-/// store. Function-type normalization is the exception: it may discover a
-/// specialized structural type through a shared [`TypeStore`] reference.
-/// `TypeInterner` therefore uses interior mutability for canonicalization
-/// caches only. This does not mutate source declarations or publish semantic
-/// facts, and every inserted entry is fully immutable once constructed.
+/// store. Structural function and tuple formation can also discover a
+/// specialized type through a shared [`TypeStore`] reference. `TypeInterner`
+/// therefore uses interior mutability for canonicalization caches only. This
+/// does not mutate source declarations or publish semantic facts, and every
+/// inserted entry is fully immutable once constructed.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TypeStore {
@@ -492,10 +538,10 @@ pub struct TypeStore {
 
 /// Mutually indexed storage for canonical type identities and descriptors.
 ///
-/// Function descriptors have a dedicated arena so [`TypeData`] stays small
-/// and copyable. The outer type interner still supplies the unique `TypeID` for
-/// each descriptor handle; the two maps make repeated construction idempotent
-/// at both layers.
+/// Recursive structural descriptors have dedicated arenas so [`TypeData`]
+/// stays small and copyable. The outer type interner still supplies the unique
+/// `TypeID` for each descriptor handle; paired reverse maps make repeated
+/// construction idempotent at both layers.
 ///
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct TypeInterner {
@@ -503,6 +549,8 @@ struct TypeInterner {
     addresses: HashMap<TypeData, usize>,
     function_types: Vec<FunctionTypeData>,
     function_type_addresses: HashMap<FunctionTypeData, FunctionTypeID>,
+    tuple_types: Vec<TupleTypeData>,
+    tuple_type_addresses: HashMap<TupleTypeData, TupleTypeID>,
 }
 
 impl TypeStore {
@@ -677,6 +725,60 @@ impl TypeStore {
         Ok(self.checked_type(type_id))
     }
 
+    /// Canonicalizes one structural tuple from its ordered element types.
+    ///
+    /// Empty input returns the exact built-in Unit type instead of allocating a
+    /// second representation for the empty product. Every child is validated
+    /// against this store before semantic classification, so a foreign handle
+    /// can never be reinterpreted through an accidentally matching arena
+    /// index. Poisoned input then collapses to the ordinary error type to avoid
+    /// retaining invalid structure. Every remaining element must be a data
+    /// type; successful repeated requests for the same ordered sequence return
+    /// the same canonical identity.
+    pub fn intern_tuple_type(
+        &self,
+        elements: impl Into<Box<[CheckedTypeTerm]>>,
+    ) -> Result<CheckedTypeTerm, TypeStoreError> {
+        let elements = elements.into();
+        for element in &elements {
+            self.validate_checked_type(*element)?;
+        }
+
+        if elements.is_empty() {
+            return Ok(self.unit());
+        }
+        if elements.iter().any(|element| self.is_error(*element)) {
+            return Ok(self.error());
+        }
+        if let Some((ordinal, element_type)) = elements
+            .iter()
+            .copied()
+            .enumerate()
+            .find(|(_, element)| !self.is_data_type(*element))
+        {
+            return Err(TypeStoreError::TupleElementIsNotDataType {
+                ordinal,
+                element_type: Box::new(element_type),
+            });
+        }
+
+        let data = TupleTypeData::new(elements);
+        let tuple_type = {
+            let mut interner = self.interner.borrow_mut();
+            if let Some(tuple_type) = interner.tuple_type_addresses.get(&data) {
+                *tuple_type
+            } else {
+                let tuple_type = TupleTypeID::new(self.program, interner.tuple_types.len());
+                interner.tuple_types.push(data.clone());
+                interner.tuple_type_addresses.insert(data, tuple_type);
+                tuple_type
+            }
+        };
+        let type_id = self.intern(TypeData::Tuple(tuple_type));
+
+        Ok(self.checked_type(type_id))
+    }
+
     /// Canonicalizes the type value introduced by one nominal struct.
     ///
     /// The spelling is diagnostic presentation only: the owner-qualified
@@ -744,6 +846,39 @@ impl TypeStore {
             .cloned()
     }
 
+    /// Returns an owned snapshot of one canonical tuple descriptor.
+    ///
+    /// `None` means the checked term is foreign, poisoned, Unit, or denotes
+    /// another kind of type. The empty product intentionally follows the Unit
+    /// path rather than presenting an empty tuple descriptor.
+    pub fn tuple_type_data(&self, type_term: CheckedTypeTerm) -> Option<TupleTypeData> {
+        if type_term.contains_error() {
+            return None;
+        }
+        let TypeData::Tuple(tuple_type) = self.data(type_term.type_id())? else {
+            return None;
+        };
+
+        self.tuple_type(tuple_type)
+    }
+
+    /// Resolves an owner-qualified tuple handle to its immutable structure.
+    ///
+    /// Returning a snapshot keeps cache-only interior mutability private and
+    /// lets callers recurse through element types without retaining an arena
+    /// borrow. Foreign or unknown handles return `None`.
+    pub fn tuple_type(&self, tuple_type: TupleTypeID) -> Option<TupleTypeData> {
+        if !tuple_type.belongs_to(self.program) {
+            return None;
+        }
+
+        self.interner
+            .borrow()
+            .tuple_types
+            .get(tuple_type.index())
+            .cloned()
+    }
+
     /// Returns whether a checked term denotes a canonical function type.
     ///
     pub fn is_function_type(&self, type_term: CheckedTypeTerm) -> bool {
@@ -764,12 +899,13 @@ impl TypeStore {
     /// Returns whether this semantic type describes values that may be stored in a place.
     ///
     /// Data-ness is a property of the denoted type, not of place access. The
-    /// bootstrap scalar types, nominal structs, authenticated target carriers,
-    /// and a rigid parameter proven to denote a type are data types. Function
-    /// values do not enter this storage-capable set until the prototype has a
-    /// first-class representation. Classifiers, universes, and protocol
-    /// propositions instead describe compile-time or evidence terms and cannot
-    /// become a local's stored type merely by appearing in a binding initializer.
+    /// bootstrap scalar types, structural tuples, nominal structs,
+    /// authenticated target carriers, and a rigid parameter proven to denote a
+    /// type are data types. Function values do not enter this storage-capable
+    /// set until the prototype has a first-class representation. Classifiers,
+    /// universes, and protocol propositions instead describe compile-time or
+    /// evidence terms and cannot become a local's stored type merely by
+    /// appearing in a binding initializer.
     ///
     pub fn is_data_type(&self, type_term: CheckedTypeTerm) -> bool {
         if type_term.contains_error() {
@@ -781,7 +917,8 @@ impl TypeStore {
             Some(
                 TypeData::Builtin(
                     BuiltinType::Unit | BuiltinType::Bool | BuiltinType::Int | BuiltinType::Int32
-                ) | TypeData::Struct(_)
+                ) | TypeData::Tuple(_)
+                    | TypeData::Struct(_)
                     | TypeData::TargetCarrier(_)
                     | TypeData::TargetPointer(_)
                     | TypeData::RigidParameterType(_)
@@ -825,6 +962,7 @@ impl TypeStore {
             TypeData::Universe(level) => Ok(self.universe(level.successor()?)),
             TypeData::ProtocolProposition(_) => Ok(self.protocol_classifier()),
             TypeData::Function(_) => Ok(self.type_classifier()),
+            TypeData::Tuple(_) => Ok(self.type_classifier()),
             TypeData::Struct(_) => Ok(self.type_classifier()),
             TypeData::TargetCarrier(_) => Ok(self.type_classifier()),
             TypeData::TargetPointer(_) => Ok(self.type_classifier()),
@@ -978,6 +1116,7 @@ impl TypeStore {
             | TypeData::Universe(_)
             | TypeData::ProtocolProposition(_)
             | TypeData::Function(_)
+            | TypeData::Tuple(_)
             | TypeData::Struct(_) => {
                 return Ok(ForeignObjectTypeClassification::NotRepresentable);
             }
@@ -1172,6 +1311,42 @@ impl TypeDisplay<'_> {
         formatter.write_str(" -> ")?;
         write!(formatter, "{}", self.store.display(data.result_type()))
     }
+
+    /// Renders an ordered tuple shape through the diagnostic formatter.
+    ///
+    /// The empty product cannot reach this path because it is represented by
+    /// Unit. Cloning the descriptor before recursion leaves the interner free
+    /// for nested tuple and function-type inspection.
+    fn fmt_tuple_type_diagnostic(&self, formatter: &mut DiagnosticFormatter<'_>) -> fmt::Result {
+        let Some(data) = self.store.tuple_type_data(self.type_term) else {
+            return formatter.write_str("<foreign-type>");
+        };
+
+        formatter.write_str("Tuple<")?;
+        for (ordinal, element) in data.elements().iter().enumerate() {
+            if ordinal != 0 {
+                formatter.write_str(", ")?;
+            }
+            self.store.display(*element).fmt_diagnostic(formatter)?;
+        }
+        formatter.write_str(">")
+    }
+
+    /// Renders an ordered tuple shape through ordinary formatting.
+    fn fmt_tuple_type(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(data) = self.store.tuple_type_data(self.type_term) else {
+            return formatter.write_str("<foreign-type>");
+        };
+
+        formatter.write_str("Tuple<")?;
+        for (ordinal, element) in data.elements().iter().enumerate() {
+            if ordinal != 0 {
+                formatter.write_str(", ")?;
+            }
+            write!(formatter, "{}", self.store.display(*element))?;
+        }
+        formatter.write_str(">")
+    }
 }
 
 impl DiagnosticDisplay for TypeDisplay<'_> {
@@ -1188,6 +1363,7 @@ impl DiagnosticDisplay for TypeDisplay<'_> {
             }
             Some(TypeData::ProtocolProposition(_)) => formatter.write_str("<protocol-proposition>"),
             Some(TypeData::Function(_)) => self.fmt_function_type_diagnostic(formatter),
+            Some(TypeData::Tuple(_)) => self.fmt_tuple_type_diagnostic(formatter),
             Some(TypeData::Struct(structure)) => formatter.write_str(
                 self.store
                     .struct_names
@@ -1225,6 +1401,7 @@ impl fmt::Display for TypeDisplay<'_> {
             Some(TypeData::Universe(level)) => write!(formatter, "Universe({})", level.value()),
             Some(TypeData::ProtocolProposition(_)) => formatter.write_str("<protocol-proposition>"),
             Some(TypeData::Function(_)) => self.fmt_function_type(formatter),
+            Some(TypeData::Tuple(_)) => self.fmt_tuple_type(formatter),
             Some(TypeData::Struct(structure)) => formatter.write_str(
                 self.store
                     .struct_names
