@@ -1,13 +1,14 @@
 //! Trusted source bindings and irreducible contracts for the compiler kernel.
 //!
-//! The compiler supplies one separately typed syntax input whose primitive and
-//! callable role claims pass two ordered gates. Structural validation first
-//! authenticates a complete ten-role inventory without semantic state. The
-//! checker then binds the five primitive names to canonical program-owned terms
-//! and resolves every written callable signature through those declarations.
-//! Exact syntax identity, checked source evidence, and spans survive in the
-//! ordinary declaration graph; a copied spelling in user or prelude source
-//! grants no authority.
+//! The compiler supplies one separately typed syntax input whose primitive,
+//! structural-family, and callable role claims pass two ordered gates.
+//! Structural validation first authenticates a complete inventory without
+//! semantic state. The checker then binds the five primitive names to canonical
+//! program-owned terms, binds the structural tuple-family identity, and
+//! resolves every written callable signature through those declarations. Exact
+//! syntax identity, checked source evidence, and spans survive in the ordinary
+//! declaration graph; a copied spelling in user or prelude source grants no
+//! authority.
 //!
 //! [`contracts`] owns the exhaustive compiler vocabulary consumed by both
 //! gates. This module then follows the bootstrap proof in reading order:
@@ -22,7 +23,10 @@ use lace_syntax::{
     KernelFunctionDeclarationSyntax, KernelTypeDeclarationSyntax, ModuleSyntax, ParameterSyntax,
 };
 
-use crate::declarations::{BoundKernelIntrinsicDeclaration, BoundKernelPrimitiveDeclaration};
+use crate::declarations::{
+    BoundKernelIntrinsicDeclaration, BoundKernelPrimitiveDeclaration,
+    BoundKernelStructuralTypeDeclaration,
+};
 use crate::{
     CheckedTypeTerm, DeclRef, ModuleID, ScopeID, SemanticError, SemanticProgramID, TypeStore,
 };
@@ -31,13 +35,13 @@ mod contracts;
 
 pub use contracts::{
     KernelIntrinsic, KernelIntrinsicParameterContract, KernelIntrinsicSignature,
-    KernelPrimitiveTypeRole,
+    KernelPrimitiveTypeRole, KernelStructuralTypeRole,
 };
 
 /// Stable diagnostic filename assigned to the compiler's embedded kernel source.
 pub const EMBEDDED_KERNEL_SOURCE_NAME: &str = "<lace-kernel>";
 
-/// Lace source that names the compiler's primitive and intrinsic bindings.
+/// Lace source naming the compiler's primitive, structural, and callable roles.
 pub const EMBEDDED_KERNEL_SOURCE: &str = include_str!("../../../stdlib/kernel.lace");
 
 /// One parsed compiler-kernel module supplied explicitly to semantic analysis.
@@ -65,8 +69,16 @@ impl<'syntax> KernelSyntaxInput<'syntax> {
 
 /// One primitive claim whose role, kind, and name have all been validated.
 #[derive(Clone, Copy)]
-pub(crate) struct ValidatedKernelTypeClaim<'syntax> {
+pub(crate) struct ValidatedKernelPrimitiveTypeClaim<'syntax> {
     role: KernelPrimitiveTypeRole,
+    declaration: &'syntax KernelDeclarationSyntax,
+    type_declaration: &'syntax KernelTypeDeclarationSyntax,
+}
+
+/// One structural-family claim whose role, kind, and name are validated.
+#[derive(Clone, Copy)]
+pub(crate) struct ValidatedKernelStructuralTypeClaim<'syntax> {
+    role: KernelStructuralTypeRole,
     declaration: &'syntax KernelDeclarationSyntax,
     type_declaration: &'syntax KernelTypeDeclarationSyntax,
 }
@@ -96,7 +108,7 @@ impl<'syntax> ValidatedKernelIntrinsicClaim<'syntax> {
     }
 }
 
-impl<'syntax> ValidatedKernelTypeClaim<'syntax> {
+impl<'syntax> ValidatedKernelPrimitiveTypeClaim<'syntax> {
     /// Returns the primitive role that authenticated this source claim.
     pub(crate) fn role(self) -> KernelPrimitiveTypeRole {
         self.role
@@ -113,10 +125,30 @@ impl<'syntax> ValidatedKernelTypeClaim<'syntax> {
     }
 }
 
+impl<'syntax> ValidatedKernelStructuralTypeClaim<'syntax> {
+    /// Returns the compiler identity that authenticated this structural family.
+    pub(crate) fn role(self) -> KernelStructuralTypeRole {
+        self.role
+    }
+
+    /// Returns the complete trusted declaration occurrence.
+    pub(crate) fn declaration(self) -> &'syntax KernelDeclarationSyntax {
+        self.declaration
+    }
+
+    /// Returns the bodyless type syntax naming the structural family.
+    pub(crate) fn type_declaration(self) -> &'syntax KernelTypeDeclarationSyntax {
+        self.type_declaration
+    }
+}
+
 /// A complete kernel syntax inventory validated before semantic state exists.
 pub(crate) struct ValidatedKernelSyntax<'syntax> {
     component_span: Span,
-    primitive_claims: [ValidatedKernelTypeClaim<'syntax>; KernelPrimitiveTypeRole::ALL.len()],
+    primitive_claims:
+        [ValidatedKernelPrimitiveTypeClaim<'syntax>; KernelPrimitiveTypeRole::ALL.len()],
+    structural_type_claims:
+        [ValidatedKernelStructuralTypeClaim<'syntax>; KernelStructuralTypeRole::ALL.len()],
     intrinsic_claims: [ValidatedKernelIntrinsicClaim<'syntax>; KernelIntrinsic::ALL.len()],
 }
 
@@ -128,7 +160,10 @@ pub(crate) struct ValidatedKernelSyntax<'syntax> {
 struct KernelSyntaxValidator<'syntax> {
     claimed_primitive_roles: [Option<Span>; KernelPrimitiveTypeRole::ALL.len()],
     valid_primitive_claims:
-        [Option<ValidatedKernelTypeClaim<'syntax>>; KernelPrimitiveTypeRole::ALL.len()],
+        [Option<ValidatedKernelPrimitiveTypeClaim<'syntax>>; KernelPrimitiveTypeRole::ALL.len()],
+    claimed_structural_type_roles: [Option<Span>; KernelStructuralTypeRole::ALL.len()],
+    valid_structural_type_claims:
+        [Option<ValidatedKernelStructuralTypeClaim<'syntax>>; KernelStructuralTypeRole::ALL.len()],
     claimed_intrinsic_roles: [Option<Span>; KernelIntrinsic::ALL.len()],
     valid_intrinsic_claims:
         [Option<ValidatedKernelIntrinsicClaim<'syntax>>; KernelIntrinsic::ALL.len()],
@@ -157,12 +192,29 @@ impl<'syntax> ValidatedKernelSyntax<'syntax> {
     }
 
     /// Returns the fully validated written claim for one required role.
-    pub(crate) fn claim(&self, role: KernelPrimitiveTypeRole) -> ValidatedKernelTypeClaim<'syntax> {
+    pub(crate) fn claim(
+        &self,
+        role: KernelPrimitiveTypeRole,
+    ) -> ValidatedKernelPrimitiveTypeClaim<'syntax> {
         let claim = self.primitive_claims[role.ordinal()];
         assert_eq!(
             claim.role(),
             role,
             "a validated primitive registry slot must retain its authenticating role"
+        );
+        claim
+    }
+
+    /// Returns the validated written claim for one structural type family.
+    pub(crate) fn structural_type_claim(
+        &self,
+        role: KernelStructuralTypeRole,
+    ) -> ValidatedKernelStructuralTypeClaim<'syntax> {
+        let claim = self.structural_type_claims[role.ordinal()];
+        assert_eq!(
+            claim.role(),
+            role,
+            "a validated structural registry slot retains its authenticating role"
         );
         claim
     }
@@ -187,6 +239,8 @@ impl<'syntax> KernelSyntaxValidator<'syntax> {
         Self {
             claimed_primitive_roles: [None; KernelPrimitiveTypeRole::ALL.len()],
             valid_primitive_claims: [None; KernelPrimitiveTypeRole::ALL.len()],
+            claimed_structural_type_roles: [None; KernelStructuralTypeRole::ALL.len()],
+            valid_structural_type_claims: [None; KernelStructuralTypeRole::ALL.len()],
             claimed_intrinsic_roles: [None; KernelIntrinsic::ALL.len()],
             valid_intrinsic_claims: [None; KernelIntrinsic::ALL.len()],
             diagnostics: Vec::new(),
@@ -213,6 +267,10 @@ impl<'syntax> KernelSyntaxValidator<'syntax> {
         let role_token = kernel.prefix().role();
         if let Some(role) = KernelPrimitiveTypeRole::from_role_name(role_token.text()) {
             self.inspect_primitive_claim(role, kernel, role_token.span());
+            return;
+        }
+        if let Some(role) = KernelStructuralTypeRole::from_role_name(role_token.text()) {
+            self.inspect_structural_type_claim(role, kernel, role_token.span());
             return;
         }
         if let Some(intrinsic) = KernelIntrinsic::from_role_name(role_token.text()) {
@@ -253,7 +311,33 @@ impl<'syntax> KernelSyntaxValidator<'syntax> {
             return;
         }
         self.claimed_primitive_roles[ordinal] = Some(role_span);
-        self.validate_type_claim(role, kernel, role_span);
+        self.validate_primitive_type_claim(role, kernel, role_span);
+    }
+
+    /// Records one structural-family claim before checking its kind and name.
+    fn inspect_structural_type_claim(
+        &mut self,
+        role: KernelStructuralTypeRole,
+        kernel: &'syntax KernelDeclarationSyntax,
+        role_span: Span,
+    ) {
+        let ordinal = role.ordinal();
+        if let Some(first_role_span) = self.claimed_structural_type_roles[ordinal] {
+            self.diagnostics.push(
+                Diagnostic::new(
+                    Severity::Error,
+                    format!("duplicate compiler-kernel role `{}`", role.role_name()),
+                    Label::new(role_span, "this role was already claimed"),
+                )
+                .with_secondary_label(Label::new(
+                    first_role_span,
+                    "the first claim for this role is here",
+                )),
+            );
+            return;
+        }
+        self.claimed_structural_type_roles[ordinal] = Some(role_span);
+        self.validate_structural_type_claim(role, kernel, role_span);
     }
 
     /// Records one callable claim before checking its closed signature shape.
@@ -283,12 +367,75 @@ impl<'syntax> KernelSyntaxValidator<'syntax> {
     }
 
     /// Validates the declaration shape and fixed name of one known role.
-    fn validate_type_claim(
+    fn validate_primitive_type_claim(
         &mut self,
         role: KernelPrimitiveTypeRole,
         kernel: &'syntax KernelDeclarationSyntax,
         role_span: Span,
     ) {
+        let Some(type_declaration) = self.validate_named_type_claim(
+            role.role_name(),
+            role.declaration_name(),
+            kernel,
+            role_span,
+            "this primitive role requires `type` syntax",
+            "this role fixes the primitive declaration name",
+        ) else {
+            return;
+        };
+
+        self.valid_primitive_claims[role.ordinal()] = Some(ValidatedKernelPrimitiveTypeClaim {
+            role,
+            declaration: kernel,
+            type_declaration,
+        });
+    }
+
+    /// Validates the declaration shape and fixed name of a structural family.
+    ///
+    /// Source deliberately declares only the family name. Variable arity is
+    /// authority attached to the validated declaration identity later; it is
+    /// not encoded by ordinary generic parameter syntax at this gate.
+    fn validate_structural_type_claim(
+        &mut self,
+        role: KernelStructuralTypeRole,
+        kernel: &'syntax KernelDeclarationSyntax,
+        role_span: Span,
+    ) {
+        let Some(type_declaration) = self.validate_named_type_claim(
+            role.role_name(),
+            role.declaration_name(),
+            kernel,
+            role_span,
+            "this structural type role requires `type` syntax",
+            "this role fixes the structural type declaration name",
+        ) else {
+            return;
+        };
+
+        self.valid_structural_type_claims[role.ordinal()] =
+            Some(ValidatedKernelStructuralTypeClaim {
+                role,
+                declaration: kernel,
+                type_declaration,
+            });
+    }
+
+    /// Validates the common source form shared by kernel type-level roles.
+    ///
+    /// Primitive and structural declarations deliberately publish different
+    /// semantic products, but both require one exact bodyless type declaration.
+    /// Keeping that syntactic contract here prevents their diagnostics from
+    /// drifting while preserving category-specific explanatory labels.
+    fn validate_named_type_claim(
+        &mut self,
+        role_name: &str,
+        declaration_name: &str,
+        kernel: &'syntax KernelDeclarationSyntax,
+        role_span: Span,
+        kind_role_label: &str,
+        name_role_label: &str,
+    ) -> Option<&'syntax KernelTypeDeclarationSyntax> {
         let KernelDeclarationKindSyntax::Type(type_declaration) = kernel.kind() else {
             let kind_span = match kernel.kind() {
                 KernelDeclarationKindSyntax::Function(function) => {
@@ -301,47 +448,36 @@ impl<'syntax> KernelSyntaxValidator<'syntax> {
                     Severity::Error,
                     format!(
                         "compiler-kernel role `{}` requires a type declaration",
-                        role.role_name()
+                        role_name
                     ),
                     Label::new(
                         kind_span,
-                        format!("declare this role with `type {};`", role.declaration_name()),
+                        format!("declare this role with `type {declaration_name};`"),
                     ),
                 )
-                .with_secondary_label(Label::new(
-                    role_span,
-                    "this primitive role requires `type` syntax",
-                )),
+                .with_secondary_label(Label::new(role_span, kind_role_label)),
             );
-            return;
+            return None;
         };
-        if type_declaration.name().text() != role.declaration_name() {
+        if type_declaration.name().text() != declaration_name {
             self.diagnostics.push(
                 Diagnostic::new(
                     Severity::Error,
                     format!(
                         "compiler-kernel role `{}` must declare `{}`",
-                        role.role_name(),
-                        role.declaration_name()
+                        role_name, declaration_name
                     ),
                     Label::new(
                         type_declaration.name().span(),
-                        format!("expected `{}` for this role", role.declaration_name()),
+                        format!("expected `{declaration_name}` for this role"),
                     ),
                 )
-                .with_secondary_label(Label::new(
-                    role_span,
-                    "this role fixes the primitive declaration name",
-                )),
+                .with_secondary_label(Label::new(role_span, name_role_label)),
             );
-            return;
+            return None;
         }
 
-        self.valid_primitive_claims[role.ordinal()] = Some(ValidatedKernelTypeClaim {
-            role,
-            declaration: kernel,
-            type_declaration,
-        });
+        Some(type_declaration)
     }
 
     /// Validates the source-level callable contract available without types.
@@ -647,6 +783,21 @@ impl<'syntax> KernelSyntaxValidator<'syntax> {
                 ));
             }
         }
+        for role in KernelStructuralTypeRole::ALL.iter().copied() {
+            if self.claimed_structural_type_roles[role.ordinal()].is_none() {
+                self.diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    format!("missing compiler-kernel role `{}`", role.role_name()),
+                    Label::new(
+                        component_span,
+                        format!(
+                            "the compiler-owned kernel must claim `{}` exactly once",
+                            role.role_name()
+                        ),
+                    ),
+                ));
+            }
+        }
         for intrinsic in KernelIntrinsic::ALL.iter().copied() {
             if self.claimed_intrinsic_roles[intrinsic.ordinal()].is_none() {
                 self.diagnostics.push(Diagnostic::new(
@@ -674,6 +825,9 @@ impl<'syntax> KernelSyntaxValidator<'syntax> {
         else {
             unreachable!("diagnostic-free kernel validation completed every primitive role")
         };
+        let [Some(tuple_type)] = self.valid_structural_type_claims else {
+            unreachable!("diagnostic-free kernel validation completed every structural role")
+        };
         let [Some(widen), Some(add), Some(subtract), Some(multiply), Some(less_than)] =
             self.valid_intrinsic_claims
         else {
@@ -682,6 +836,7 @@ impl<'syntax> KernelSyntaxValidator<'syntax> {
         Ok(ValidatedKernelSyntax {
             component_span,
             primitive_claims: [type_type, unit_type, bool_type, int_type, int32_type],
+            structural_type_claims: [tuple_type],
             intrinsic_claims: [widen, add, subtract, multiply, less_than],
         })
     }
@@ -928,6 +1083,65 @@ impl KernelPrimitiveTypeDeclarations {
     }
 }
 
+/// Complete declaration registry for source-backed structural type families.
+///
+/// The sealed role carried by each bound declaration selects the registry slot.
+/// Exact declaration identity is the capability later tuple semantics consume;
+/// neither the source name nor an ordinary declaration reference can stand in
+/// for this registry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KernelStructuralTypeDeclarations {
+    program: SemanticProgramID,
+    declarations: [DeclRef; KernelStructuralTypeRole::ALL.len()],
+}
+
+impl KernelStructuralTypeDeclarations {
+    /// Constructs one complete same-program structural declaration registry.
+    pub(crate) fn new(
+        program: SemanticProgramID,
+        bindings: [BoundKernelStructuralTypeDeclaration; KernelStructuralTypeRole::ALL.len()],
+    ) -> Self {
+        let mut declarations = [None; KernelStructuralTypeRole::ALL.len()];
+        for binding in bindings {
+            assert_eq!(
+                binding.program(),
+                program,
+                "a structural type registry rejects foreign-program bindings"
+            );
+            assert!(
+                binding.declaration().belongs_to_program(program),
+                "a structural type registry rejects foreign-program declarations"
+            );
+            let slot = &mut declarations[binding.role().ordinal()];
+            assert!(
+                slot.replace(binding.declaration()).is_none(),
+                "a structural type registry rejects duplicate role bindings"
+            );
+        }
+        let declarations = declarations.map(|declaration| {
+            declaration.expect("a structural type registry requires every role")
+        });
+        Self {
+            program,
+            declarations,
+        }
+    }
+
+    /// Returns whether the registry and every reference share one owner.
+    pub(crate) fn belongs_to_program(self, program: SemanticProgramID) -> bool {
+        self.program == program
+            && self
+                .declarations
+                .iter()
+                .all(|declaration| declaration.belongs_to_program(program))
+    }
+
+    /// Returns the exact declaration authenticated for one structural family.
+    pub fn declaration(self, role: KernelStructuralTypeRole) -> DeclRef {
+        self.declarations[role.ordinal()]
+    }
+}
+
 /// Complete declaration registry for source-backed intrinsic callables.
 ///
 /// Construction consumes owner-and-identity-bearing bound declarations, places
@@ -992,29 +1206,31 @@ impl KernelIntrinsicDeclarations {
 
 /// Successfully bootstrapped compiler-kernel knowledge.
 ///
-/// Construction is atomic: this product exists only after every primitive and
-/// callable claim has been structurally authenticated, every primitive has
-/// been bound, and every callable's checked source signature has matched its
-/// identity-owned contract.
+/// Construction is atomic: this product exists only after every primitive,
+/// structural-family, and callable claim has been authenticated, every type
+/// declaration has been bound, and every callable's checked source signature
+/// has matched its identity-owned contract.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CheckedKernel {
     program: SemanticProgramID,
     component_span: Span,
     declaration_scope: ScopeID,
     primitive_type_declarations: KernelPrimitiveTypeDeclarations,
+    structural_type_declarations: KernelStructuralTypeDeclarations,
     intrinsic_declarations: KernelIntrinsicDeclarations,
 }
 
 impl CheckedKernel {
     /// Publishes one complete kernel boundary for a semantic revision.
     ///
-    /// The declaration scope and both complete registries must share the
+    /// The declaration scope and all three complete registries must share the
     /// revision owner. The component span retains independent source identity.
     pub(crate) fn new(
         program: SemanticProgramID,
         component_span: Span,
         declaration_scope: ScopeID,
         primitive_type_declarations: KernelPrimitiveTypeDeclarations,
+        structural_type_declarations: KernelStructuralTypeDeclarations,
         intrinsic_declarations: KernelIntrinsicDeclarations,
     ) -> Self {
         assert!(
@@ -1026,6 +1242,10 @@ impl CheckedKernel {
             "checked kernel publication requires same-program primitive declarations"
         );
         assert!(
+            structural_type_declarations.belongs_to_program(program),
+            "checked kernel publication requires same-program structural declarations"
+        );
+        assert!(
             intrinsic_declarations.belongs_to_program(program),
             "checked kernel publication requires same-program intrinsic declarations"
         );
@@ -1034,6 +1254,7 @@ impl CheckedKernel {
             component_span,
             declaration_scope,
             primitive_type_declarations,
+            structural_type_declarations,
             intrinsic_declarations,
         }
     }
@@ -1051,6 +1272,11 @@ impl CheckedKernel {
     /// Returns the complete source-backed primitive role registry.
     pub fn primitive_type_declarations(self) -> KernelPrimitiveTypeDeclarations {
         self.primitive_type_declarations
+    }
+
+    /// Returns the complete source-backed structural family registry.
+    pub fn structural_type_declarations(self) -> KernelStructuralTypeDeclarations {
+        self.structural_type_declarations
     }
 
     /// Returns the complete source-backed intrinsic declaration registry.

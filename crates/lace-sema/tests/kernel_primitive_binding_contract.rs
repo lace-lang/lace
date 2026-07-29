@@ -62,7 +62,10 @@ fn checked_kernel_publishes_complete_source_backed_primitive_roles() {
         let syntax = declarations
             .syntax(syntax_id)
             .expect("the kernel origin must resolve its indexed syntax");
-        assert_eq!(syntax.kind(), IndexedSyntaxKind::KernelTypeDeclaration);
+        assert_eq!(
+            syntax.kind(),
+            IndexedSyntaxKind::KernelPrimitiveTypeDeclaration
+        );
         let written_declaration = format!(
             "kernel({}) type {};",
             role.role_name(),
@@ -131,7 +134,7 @@ fn declarationless_protocol_classifier_does_not_gain_a_kernel_name() {
     let user = parse_plain_module(&mut sources, "empty-user.lace", "")
         .expect("the empty user module should parse");
     let checked = check_module(KernelSyntaxInput::new(kernel.module()), user.module())
-        .expect("the complete ten-role kernel should check");
+        .expect("the complete kernel should check");
 
     assert_eq!(
         checked

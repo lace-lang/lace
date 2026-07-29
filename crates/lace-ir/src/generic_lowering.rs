@@ -922,6 +922,10 @@ impl<'program> Lowerer<'program> {
             DeclContentKind::Alias(_)
             | DeclContentKind::BuiltinType(_)
             | DeclContentKind::KernelIntrinsic(_) => {}
+            DeclContentKind::KernelStructuralType(structural) => panic!(
+                "kernel structural type family {:?} entered executable generic-LIR reachability",
+                structural.role(),
+            ),
             DeclContentKind::ForeignFunction(foreign) => {
                 self.foreign_function_declaration_ids
                     .get(&foreign.foreign_function())
@@ -1363,6 +1367,9 @@ impl<'program> Lowerer<'program> {
                 DeclContentKind::KernelIntrinsic(intrinsic) => {
                     GenericLIRDeclarationKind::KernelIntrinsic(lower_kernel(intrinsic.intrinsic()))
                 }
+                DeclContentKind::KernelStructuralType(_) => unreachable!(
+                    "kernel structural type declarations are checked-HIR metadata only"
+                ),
                 DeclContentKind::ForeignFunction(foreign) => {
                     GenericLIRDeclarationKind::ForeignFunction(
                         *self

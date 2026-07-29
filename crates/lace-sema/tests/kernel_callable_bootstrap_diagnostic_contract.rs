@@ -16,6 +16,7 @@ const COMPLETE_KERNEL: &str = concat!(
     "kernel(bool_type) type Bool;\n",
     "kernel(int_type) type Int;\n",
     "kernel(int32_type) type Int32;\n",
+    "kernel(tuple_type) type Tuple;\n",
     "kernel(widen_int32_to_int) func __lace_widen_int32_to_int(value: Int32) -> Int;\n",
     "kernel(checked_add_int32) func __lace_checked_add_int32(left: Int32, right: Int32) -> Int32;\n",
     "kernel(checked_subtract_int32) func __lace_checked_subtract_int32(left: Int32, right: Int32) -> Int32;\n",

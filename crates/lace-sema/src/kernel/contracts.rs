@@ -9,6 +9,51 @@
 
 use crate::{BuiltinType, CheckedTypeTerm, TypeStore};
 
+/// Identifies one source-backed structural type family owned by the kernel.
+///
+/// Structural roles differ from primitive types: the declaration names a
+/// compiler-recognized constructor family rather than one closed canonical
+/// type. The role authenticates that exact declaration occurrence while the
+/// semantic type store remains responsible for canonicalizing each application.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum KernelStructuralTypeRole {
+    /// Lace's variable-arity structural tuple family.
+    Tuple,
+}
+
+impl KernelStructuralTypeRole {
+    /// Exhaustively lists structural roles in stable bootstrap order.
+    pub const ALL: &'static [Self] = &[Self::Tuple];
+
+    /// Returns the exact spelling accepted inside `kernel(role)`.
+    pub const fn role_name(self) -> &'static str {
+        match self {
+            Self::Tuple => "tuple_type",
+        }
+    }
+
+    /// Returns the exact source declaration name required for this role.
+    pub const fn declaration_name(self) -> &'static str {
+        match self {
+            Self::Tuple => "Tuple",
+        }
+    }
+
+    /// Returns this role's stable slot in complete bootstrap registries.
+    pub(super) const fn ordinal(self) -> usize {
+        match self {
+            Self::Tuple => 0,
+        }
+    }
+
+    pub(super) fn from_role_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|role| role.role_name() == name)
+    }
+}
+
 /// Identifies one named primitive type role required from compiler-kernel source.
 ///
 /// A role owns both accepted source spellings: the spelling inside

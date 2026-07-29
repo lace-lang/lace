@@ -52,10 +52,11 @@
 //!    before a checker or semantic-program owner exists. Malformed role, kind,
 //!    name, arity, label, and annotation structure therefore returns only
 //!    kernel-source diagnostics.
-//! 2. A checker allocates a fresh owner, binds the validated primitive names to
-//!    canonical terms, resolves every written intrinsic signature through that
-//!    kernel scope, and publishes one complete kernel registry only after all
-//!    five source signatures match their independent compiler contracts.
+//! 2. A checker allocates a fresh owner, binds validated primitive names to
+//!    canonical terms and structural families to exact declaration identities,
+//!    resolves every written intrinsic signature through that kernel scope, and
+//!    publishes the complete kernel registries only after all five source
+//!    signatures match their independent compiler contracts.
 //! 3. All supplied declaration chunks and literate declaration definitions are
 //!    indexed before bodies are checked, making forward references independent
 //!    of source order.
@@ -150,11 +151,12 @@ pub use declarations::{
     FunctionDeclContent, FunctionParameterDeclContent, FunctionRequirementDeclContent,
     FunctionRequirementParameterDeclContent, GenericDeclContent, GenericParameterDeclContent,
     ImplementationDeclContent, ImplementationKind, ImplementationMemberError, IndexedSyntax,
-    IndexedSyntaxKind, KernelIntrinsicDeclContent, LookupCandidate, NameLookup, NamedDeclName,
-    OverloadSet, ProtocolDeclContent, ReservedInterfaceThisBinding, Scope, SourceSyntaxOrigin,
-    StructDeclContent, SubstitutionEnvironment, SubstitutionEnvironmentError,
-    SynthesizedDeclOrigin, SynthesizedDeclRole, TargetCarrierDeclContent,
-    TargetOperationDeclContent, TargetPointerConstructorDeclContent,
+    IndexedSyntaxKind, KernelIntrinsicDeclContent, KernelStructuralTypeDeclContent,
+    LookupCandidate, NameLookup, NamedDeclName, OverloadSet, ProtocolDeclContent,
+    ReservedInterfaceThisBinding, Scope, SourceSyntaxOrigin, StructDeclContent,
+    SubstitutionEnvironment, SubstitutionEnvironmentError, SynthesizedDeclOrigin,
+    SynthesizedDeclRole, TargetCarrierDeclContent, TargetOperationDeclContent,
+    TargetPointerConstructorDeclContent,
 };
 use foreign_checking::IndexedForeignFunction;
 pub use foreign_functions::{
@@ -181,7 +183,8 @@ pub use kernel::{
     CheckedKernel, CheckedKernelIntrinsicParameter, CheckedKernelIntrinsicSignature,
     KernelIntrinsic, KernelIntrinsicDeclarations, KernelIntrinsicParameterContract,
     KernelIntrinsicSignature, KernelPrimitiveTypeDeclarations, KernelPrimitiveTypeRole,
-    KernelSyntaxInput, EMBEDDED_KERNEL_SOURCE, EMBEDDED_KERNEL_SOURCE_NAME,
+    KernelStructuralTypeDeclarations, KernelStructuralTypeRole, KernelSyntaxInput,
+    EMBEDDED_KERNEL_SOURCE, EMBEDDED_KERNEL_SOURCE_NAME,
 };
 pub use locals::{
     HIRAssignmentStatement, HIRBindingPattern, HIRBindingStatement, HIRLocalBinding, HIRLocalPlace,
@@ -3946,13 +3949,14 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     /// Resolves and publishes a structurally authenticated kernel.
     ///
-    /// Bootstrap has three visible phases. Authenticated primitive declarations
-    /// first enter checker-local state so their exact source identities give
-    /// meaning to callable type expressions. Every intrinsic signature is then
-    /// resolved and compared while callable declarations remain unbound. Only
-    /// after that diagnostic gate do callable bindings and `CheckedKernel`
-    /// become available. A failing checker discards its provisional primitive
-    /// bindings, so no partial kernel can escape in a published `CheckedProgram`.
+    /// Bootstrap has three visible phases. Authenticated primitive and
+    /// structural declarations first enter checker-local state, giving exact
+    /// source identity to every kernel type-level facility. Every intrinsic
+    /// signature is then resolved and compared while callable declarations
+    /// remain unbound. Only after that diagnostic gate do callable bindings and
+    /// `CheckedKernel` become available. A failing checker discards all
+    /// provisional bindings, so no partial kernel can escape in a published
+    /// `CheckedProgram`.
     fn bootstrap_kernel(
         &mut self,
         validated: kernel::ValidatedKernelSyntax<'_>,
@@ -3962,6 +3966,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             "one semantic checker bootstraps its kernel exactly once"
         );
         let primitive_type_declarations = self.provision_kernel_primitive_declarations(&validated);
+        let structural_type_declarations =
+            self.provision_kernel_structural_type_declarations(&validated);
         let checked_intrinsic_claims = self.check_kernel_intrinsic_claims(&validated)?;
         let intrinsic_declarations =
             self.bind_kernel_intrinsic_declarations(checked_intrinsic_claims);
@@ -3970,6 +3976,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             validated.component_span(),
             self.declarations.kernel_scope(),
             primitive_type_declarations,
+            structural_type_declarations,
             intrinsic_declarations,
         ));
 
@@ -3988,6 +3995,19 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .bind_kernel_primitive_type(claim, &self.types)
         });
         KernelPrimitiveTypeDeclarations::new(self.program, declarations)
+    }
+
+    /// Provisionally binds exact declarations for structural kernel families.
+    fn provision_kernel_structural_type_declarations(
+        &mut self,
+        validated: &kernel::ValidatedKernelSyntax<'_>,
+    ) -> KernelStructuralTypeDeclarations {
+        let declarations = std::array::from_fn(|index| {
+            let role = KernelStructuralTypeRole::ALL[index];
+            let claim = validated.structural_type_claim(role);
+            self.declarations.bind_kernel_structural_type(claim)
+        });
+        KernelStructuralTypeDeclarations::new(self.program, declarations)
     }
 
     /// Resolves every source signature before permitting any callable binding.
@@ -6580,6 +6600,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::Function(_)
             | DeclContentKind::ForeignFunction(_)
             | DeclContentKind::KernelIntrinsic(_)
+            | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::TargetOperation(_)
             | DeclContentKind::TargetPointerConstructor(_)
             | DeclContentKind::Generic(_)
@@ -7391,6 +7412,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::FunctionRequirement(_)
             | DeclContentKind::FunctionRequirementParameter(_)
             | DeclContentKind::Implementation(_)
+            | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::TargetPointerConstructor(_) => false,
         }
     }
@@ -8479,6 +8501,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::Function(_)
             | DeclContentKind::ForeignFunction(_)
             | DeclContentKind::KernelIntrinsic(_)
+            | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::TargetOperation(_)
             | DeclContentKind::TargetPointerConstructor(_)
             | DeclContentKind::Generic(_)
@@ -10724,6 +10747,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .is_some_and(|inner| matches!(inner.kind(), DeclContentKind::Function(_))),
             DeclContentKind::Alias(_)
             | DeclContentKind::BuiltinType(_)
+            | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::Struct(_)
             | DeclContentKind::TargetCarrier(_)
             | DeclContentKind::TargetPointerConstructor(_)
@@ -10819,6 +10843,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .map(|parameter| (parameter.declaration, parameter.declared_type)),
             DeclContentKind::Alias(_)
             | DeclContentKind::BuiltinType(_)
+            | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::Struct(_)
             | DeclContentKind::TargetCarrier(_)
             | DeclContentKind::TargetPointerConstructor(_)
@@ -12250,6 +12275,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::Function(_)
             | DeclContentKind::ForeignFunction(_)
             | DeclContentKind::KernelIntrinsic(_)
+            | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::TargetOperation(_)
             | DeclContentKind::Generic(_)
             | DeclContentKind::TargetPointerConstructor(_)
@@ -12614,6 +12640,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::FunctionRequirementParameter(_)
             | DeclContentKind::Implementation(_)
             | DeclContentKind::BuiltinType(_)
+            | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::Struct(_)
             | DeclContentKind::TargetCarrier(_)
             | DeclContentKind::TargetPointerConstructor(_) => {

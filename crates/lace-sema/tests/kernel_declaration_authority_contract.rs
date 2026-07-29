@@ -108,6 +108,23 @@ fn ordinary_prelude_source_cannot_gain_authority_by_copying_a_kernel_spelling() 
     );
 }
 
+#[test]
+fn ordinary_user_source_cannot_gain_tuple_authority_by_copying_its_claim() {
+    let copied_claim = "kernel(tuple_type) type Tuple;\n";
+    let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
+    let user = parse_plain_module(&mut sources, "copied-tuple-claim.lace", copied_claim)
+        .expect("the copied tuple claim should parse structurally");
+    let source_id = user.source_id();
+    let error = check_module(KernelSyntaxInput::new(kernel.module()), user.module())
+        .expect_err("ordinary source must not authenticate the structural tuple family");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("the copied tuple claim should produce one authority diagnostic");
+    };
+
+    assert_kernel_authority_diagnostic(diagnostic, source_id, 0);
+}
+
 fn assert_kernel_authority_diagnostic(
     diagnostic: &lace_diagnostics::Diagnostic,
     source_id: SourceID,

@@ -3616,7 +3616,9 @@ mod tests {
     use super::*;
     use lace_lex::{LexError, LexemeKind, TokenKind};
     use lace_literate::TokenRange;
-    use lace_sema::{HIRStatement, KernelIntrinsic, KernelPrimitiveTypeRole};
+    use lace_sema::{
+        HIRStatement, KernelIntrinsic, KernelPrimitiveTypeRole, KernelStructuralTypeRole,
+    };
     use lace_source::SourceFile;
     use lace_syntax::{DeclarationSyntax, StatementSyntax};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -4203,6 +4205,11 @@ mod tests {
         let expected_messages = KernelPrimitiveTypeRole::ALL
             .iter()
             .map(|role| format!("missing compiler-kernel role `{}`", role.role_name()))
+            .chain(
+                KernelStructuralTypeRole::ALL
+                    .iter()
+                    .map(|role| format!("missing compiler-kernel role `{}`", role.role_name())),
+            )
             .chain(KernelIntrinsic::ALL.iter().map(|intrinsic| {
                 format!("missing compiler-kernel role `{}`", intrinsic.role_name())
             }))

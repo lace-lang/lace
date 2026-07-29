@@ -35,7 +35,10 @@ use lace_syntax::{
 };
 
 use crate::foreign_functions::{ForeignFunctionID, ValidatedForeignFunctionDraft};
-use crate::kernel::{CheckedKernelIntrinsicClaim, ValidatedKernelTypeClaim};
+use crate::kernel::{
+    CheckedKernelIntrinsicClaim, ValidatedKernelPrimitiveTypeClaim,
+    ValidatedKernelStructuralTypeClaim,
+};
 use crate::modules::SemanticModuleLayout;
 use crate::target_facilities::{
     AuthenticatedTargetOperationClaim, AuthenticatedTargetPointerConstructorClaim, TargetCarrier,
@@ -43,8 +46,9 @@ use crate::target_facilities::{
 };
 use crate::{
     CheckedKernelIntrinsicSignature, CheckedTypeTerm, CompileTimeNormalForm, ConformanceEvidence,
-    DeclBindingID, DeclContentID, KernelIntrinsic, KernelPrimitiveTypeRole, ModuleID, ScopeID,
-    SemanticProgramID, StructID, SubstitutionEnvironmentID, SyntaxID, TypeStore,
+    DeclBindingID, DeclContentID, KernelIntrinsic, KernelPrimitiveTypeRole,
+    KernelStructuralTypeRole, ModuleID, ScopeID, SemanticProgramID, StructID,
+    SubstitutionEnvironmentID, SyntaxID, TypeStore,
 };
 
 /// Direct source location for an indexed syntax occurrence.
@@ -82,7 +86,9 @@ impl SourceSyntaxOrigin {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IndexedSyntaxKind {
     /// A trusted compiler-kernel primitive type declaration occurrence.
-    KernelTypeDeclaration,
+    KernelPrimitiveTypeDeclaration,
+    /// A trusted compiler-kernel structural type-family declaration occurrence.
+    KernelStructuralTypeDeclaration,
     /// A trusted compiler-kernel intrinsic callable declaration occurrence.
     KernelFunctionDeclaration,
     /// An authenticated target-owned carrier type declaration occurrence.
@@ -408,6 +414,8 @@ pub enum DeclContentKind {
     Implementation(ImplementationDeclContent),
     /// A type supplied by the compiler's semantic kernel.
     BuiltinType(BuiltinTypeDeclContent),
+    /// A compiler-owned structural type family named by trusted kernel source.
+    KernelStructuralType(KernelStructuralTypeDeclContent),
     /// An irreducible callable supplied by the compiler's semantic kernel.
     KernelIntrinsic(KernelIntrinsicDeclContent),
     /// A target-owned carrier authenticated from an exact environment component.
@@ -1090,6 +1098,24 @@ impl BuiltinTypeDeclContent {
     }
 }
 
+/// Structural type-family content authenticated through the kernel graph.
+///
+/// The role records the compiler contract while the surrounding binding and
+/// checked-kernel registry retain exact source and declaration identity. This
+/// content intentionally carries no closed [`CheckedTypeTerm`]: `Tuple` names
+/// a variable-arity family whose applications are canonicalized separately.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KernelStructuralTypeDeclContent {
+    role: KernelStructuralTypeRole,
+}
+
+impl KernelStructuralTypeDeclContent {
+    /// Returns the kernel role authorizing this structural family declaration.
+    pub fn role(self) -> KernelStructuralTypeRole {
+        self.role
+    }
+}
+
 /// Compiler-known callable content introduced through the declaration graph.
 ///
 /// The exact intrinsic identity owns the hidden declaration spelling and
@@ -1192,6 +1218,48 @@ impl BoundKernelPrimitiveDeclaration {
     }
 
     /// Returns the exact declaration reference created for this role.
+    pub(crate) fn declaration(self) -> DeclRef {
+        self.declaration
+    }
+}
+
+/// One indexed structural-family declaration authenticated for a role.
+///
+/// Only [`DeclarationIndex::bind_kernel_structural_type`] constructs this
+/// evidence, coupling registry publication to the exact content allocated
+/// while consuming a validated trusted-source claim.
+#[derive(Clone, Copy)]
+pub(crate) struct BoundKernelStructuralTypeDeclaration {
+    program: SemanticProgramID,
+    role: KernelStructuralTypeRole,
+    declaration: DeclRef,
+}
+
+impl BoundKernelStructuralTypeDeclaration {
+    fn new(
+        program: SemanticProgramID,
+        role: KernelStructuralTypeRole,
+        declaration: DeclRef,
+    ) -> Self {
+        assert!(
+            declaration.belongs_to_program(program),
+            "a bound kernel structural type requires a same-program declaration"
+        );
+        Self {
+            program,
+            role,
+            declaration,
+        }
+    }
+
+    pub(crate) fn program(self) -> SemanticProgramID {
+        self.program
+    }
+
+    pub(crate) fn role(self) -> KernelStructuralTypeRole {
+        self.role
+    }
+
     pub(crate) fn declaration(self) -> DeclRef {
         self.declaration
     }
@@ -3442,7 +3510,7 @@ impl DeclarationIndex {
     /// Binds one previously validated primitive claim to its canonical type.
     pub(crate) fn bind_kernel_primitive_type(
         &mut self,
-        claim: ValidatedKernelTypeClaim<'_>,
+        claim: ValidatedKernelPrimitiveTypeClaim<'_>,
         types: &TypeStore,
     ) -> BoundKernelPrimitiveDeclaration {
         assert!(
@@ -3467,7 +3535,7 @@ impl DeclarationIndex {
                 code_block_index: 0,
                 span: declaration.span(),
             },
-            kind: IndexedSyntaxKind::KernelTypeDeclaration,
+            kind: IndexedSyntaxKind::KernelPrimitiveTypeDeclaration,
         });
         let binding_id = DeclBindingID::new(self.program, self.bindings.len());
         let content_id = DeclContentID::new(self.program, self.contents.len());
@@ -3492,6 +3560,61 @@ impl DeclarationIndex {
         });
         self.insert_binding_into_scope(binding_id);
         BoundKernelPrimitiveDeclaration::new(
+            self.program,
+            role,
+            self.reference_to_content(content_id),
+        )
+    }
+
+    /// Binds one authenticated structural family without inventing a type term.
+    ///
+    /// The resulting declaration participates in ordinary lexical lookup, but
+    /// only the sealed role-bearing return value can enter the checked-kernel
+    /// registry. Later tuple elaboration can therefore compare declaration
+    /// identity without granting privilege to another binding named `Tuple`.
+    pub(crate) fn bind_kernel_structural_type(
+        &mut self,
+        claim: ValidatedKernelStructuralTypeClaim<'_>,
+    ) -> BoundKernelStructuralTypeDeclaration {
+        let role = claim.role();
+        let declaration = claim.declaration();
+        let type_declaration = claim.type_declaration();
+        assert_eq!(
+            type_declaration.name().text(),
+            role.declaration_name(),
+            "kernel structural binding requires a validated declaration name"
+        );
+        let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+        self.syntaxes.push(IndexedSyntax {
+            origin: SourceSyntaxOrigin {
+                code_block_index: 0,
+                span: declaration.span(),
+            },
+            kind: IndexedSyntaxKind::KernelStructuralTypeDeclaration,
+        });
+        let binding_id = DeclBindingID::new(self.program, self.bindings.len());
+        let content_id = DeclContentID::new(self.program, self.contents.len());
+
+        self.bindings.push(DeclBinding {
+            origin: DeclOrigin::Kernel(syntax_id),
+            module: self
+                .scope(self.kernel_scope)
+                .expect("the kernel binding scope resolves")
+                .owning_module(),
+            name: DeclName::named(
+                type_declaration.name().text(),
+                Some(type_declaration.name().span()),
+            ),
+            containing_scope: self.kernel_scope,
+            outermost_content: content_id,
+        });
+        self.contents.push(DeclContent {
+            binding: binding_id,
+            outer_content: None,
+            kind: DeclContentKind::KernelStructuralType(KernelStructuralTypeDeclContent { role }),
+        });
+        self.insert_binding_into_scope(binding_id);
+        BoundKernelStructuralTypeDeclaration::new(
             self.program,
             role,
             self.reference_to_content(content_id),
@@ -4015,8 +4138,18 @@ mod tests {
         ];
         let primitives = crate::KernelPrimitiveTypeDeclarations::new(program, primitive_bindings);
 
+        let tuple_declaration = synthetic_declaration(program, 5);
+        let structural_types = crate::KernelStructuralTypeDeclarations::new(
+            program,
+            [BoundKernelStructuralTypeDeclaration::new(
+                program,
+                KernelStructuralTypeRole::Tuple,
+                tuple_declaration,
+            )],
+        );
+
         let intrinsic_declarations: [DeclRef; KernelIntrinsic::ALL.len()] =
-            std::array::from_fn(|index| synthetic_declaration(program, index + 5));
+            std::array::from_fn(|index| synthetic_declaration(program, index + 6));
         let intrinsic_bindings = [
             BoundKernelIntrinsicDeclaration::new(
                 program,
@@ -4049,12 +4182,30 @@ mod tests {
         for (index, role) in KernelPrimitiveTypeRole::ALL.iter().copied().enumerate() {
             assert_eq!(primitives.declaration(role), primitive_declarations[index]);
         }
+        assert_eq!(
+            structural_types.declaration(KernelStructuralTypeRole::Tuple),
+            tuple_declaration
+        );
         for (index, intrinsic) in KernelIntrinsic::ALL.iter().copied().enumerate() {
             assert_eq!(
                 intrinsics.declaration(intrinsic),
                 intrinsic_declarations[index]
             );
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "a structural type registry rejects foreign-program bindings")]
+    fn structural_type_registry_rejects_foreign_bound_evidence() {
+        let program = SemanticProgramID::fresh();
+        let foreign_program = SemanticProgramID::fresh();
+        let foreign_binding = BoundKernelStructuralTypeDeclaration::new(
+            foreign_program,
+            KernelStructuralTypeRole::Tuple,
+            synthetic_declaration(foreign_program, 0),
+        );
+
+        crate::KernelStructuralTypeDeclarations::new(program, [foreign_binding]);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Primitive-role failure contracts for the trusted compiler-kernel input.
 //!
-//! The structural inventory contains all primitive and callable roles before
-//! semantic bootstrap begins. A malformed primitive claim must therefore
+//! The inventory contains primitive, structural-family, and callable roles
+//! before semantic bootstrap begins. A malformed primitive claim must therefore
 //! produce only kernel-owned diagnostics, never errors derived from a partial
 //! registry or from user code that checking should not yet inspect.
 
