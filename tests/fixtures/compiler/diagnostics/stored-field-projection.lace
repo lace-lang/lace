@@ -25,6 +25,6 @@ func positional(value: Point) -> Int32
 // CHECK: nominal struct declared here
 // CHECK: error: member access on non-struct values is not implemented yet
 // CHECK: this base has type `Int32`; only stored-field lookup on nominal structs is currently supported
-// CHECK: error: tuple-element access is not implemented yet
-// CHECK: integer members are reserved for positional tuple elements
+// CHECK: error: positional member access requires a tuple value
+// CHECK: this base has non-tuple type `Point`
 // PROFILE: minimal-host-test
