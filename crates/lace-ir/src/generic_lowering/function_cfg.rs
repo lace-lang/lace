@@ -33,6 +33,12 @@
 //! and rebuilds any nominal-field or structural-tuple path from the leaf upward
 //! before replacing only that root entry.
 //!
+//! A binding lowers its initializer once before applying the checked receiver
+//! shape. Named leaves publish the value presented to them, tuple nodes emit
+//! pure ordinal projections from the one aggregate SSA value, and wildcard
+//! leaves emit nothing. This recursive walk preserves source-order local
+//! identity without introducing storage or repeating initializer evaluation.
+//!
 //! A loop allocates a distinct header, body, and exit before lowering nested
 //! content. Assignments in its complete checked body identify which outer
 //! locals need header parameters. The preheader supplies their old versions,
@@ -597,18 +603,55 @@ impl CheckedFunctionCFGLowerer {
         }
     }
 
-    /// Evaluates one initializer and publishes its named first SSA version, if any.
+    /// Evaluates one initializer and then applies its checked receiver shape.
     ///
-    /// Wildcards stop after evaluation: they consume no local identity and
-    /// leave no entry that a later place read could select.
+    /// Tuple decomposition reuses the one complete value for every named leaf.
+    /// Wildcards emit no projection because they consume neither local identity
+    /// nor runtime payload.
     fn lower_binding(&mut self, statement: &HIRBindingStatement, lowerer: &mut Lowerer<'_>) {
         let initializer = statement.initializer();
         let value = self.lower_expression(initializer, lowerer);
-        match statement.pattern() {
+        self.lower_binding_pattern(
+            statement.pattern(),
+            value,
+            initializer.checked_type(),
+            lowerer,
+        );
+    }
+
+    /// Publishes named leaves by recursively projecting one checked product.
+    fn lower_binding_pattern(
+        &mut self,
+        pattern: &HIRBindingPattern,
+        value: GenericLIRValueID,
+        value_type: CheckedTypeTerm,
+        lowerer: &mut Lowerer<'_>,
+    ) {
+        match pattern {
             HIRBindingPattern::Named(binding) => {
-                self.publish_local_value(binding, initializer, value)
+                self.publish_local_value(binding, value_type, value)
             }
             HIRBindingPattern::Wildcard { .. } => {}
+            HIRBindingPattern::Tuple(tuple) => {
+                assert_eq!(
+                    tuple.checked_type(),
+                    value_type,
+                    "a checked tuple pattern decomposes its initializer's exact type"
+                );
+                for (ordinal, element) in tuple.elements().iter().enumerate() {
+                    let Some(element_type) = element.checked_type() else {
+                        continue;
+                    };
+                    let projected = self.emit_tuple_element_projection(
+                        value,
+                        ordinal,
+                        element_type,
+                        element.span(),
+                        lowerer,
+                    );
+                    self.lower_binding_pattern(element, projected, element_type, lowerer);
+                }
+            }
         }
     }
 
@@ -753,7 +796,7 @@ impl CheckedFunctionCFGLowerer {
     fn publish_local_value(
         &mut self,
         binding: &HIRLocalBinding,
-        initializer: &HIRExpression,
+        value_type: CheckedTypeTerm,
         value: GenericLIRValueID,
     ) {
         assert_eq!(
@@ -772,8 +815,8 @@ impl CheckedFunctionCFGLowerer {
         );
         assert_eq!(
             binding.stored_type(),
-            initializer.checked_type(),
-            "a checked binding stores its initializer's canonical type"
+            value_type,
+            "a checked binding leaf stores its presented canonical type"
         );
         assert!(
             self.published_local_ids.insert(binding.id()),
@@ -925,15 +968,29 @@ impl CheckedFunctionCFGLowerer {
         lowerer: &mut Lowerer<'_>,
     ) -> GenericLIRValueID {
         let base = self.lower_expression(projection.base(), lowerer);
-        let result_type =
-            lowerer.lower_checked_type(projection.checked_type(), &self.normalization);
+        self.emit_tuple_element_projection(
+            base,
+            projection.ordinal(),
+            projection.checked_type(),
+            projection.span(),
+            lowerer,
+        )
+    }
+
+    /// Emits one pure ordinal read from an already-lowered tuple value.
+    fn emit_tuple_element_projection(
+        &mut self,
+        base: GenericLIRValueID,
+        ordinal: usize,
+        checked_type: CheckedTypeTerm,
+        span: Span,
+        lowerer: &mut Lowerer<'_>,
+    ) -> GenericLIRValueID {
+        let result_type = lowerer.lower_checked_type(checked_type, &self.normalization);
         self.emit_instruction(
             result_type,
-            Some(projection.span()),
-            GenericLIRInstructionKind::ProjectTupleElement {
-                base,
-                ordinal: projection.ordinal(),
-            },
+            Some(span),
+            GenericLIRInstructionKind::ProjectTupleElement { base, ordinal },
         )
     }
 

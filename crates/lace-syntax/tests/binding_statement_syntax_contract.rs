@@ -11,9 +11,9 @@ use lace_lex::{LexedCodeBlock, TokenKind};
 use lace_literate::{chunk_code_block, resolve_scraps_in_document, DocumentCodeBlock, TokenRange};
 use lace_source::{BytePosition, SourceManager, Span};
 use lace_syntax::{
-    parse_resolved_statement_scrap_reference, BindingIntroducerSyntax, BindingStatementSyntax,
-    DeclarationSyntax, EmptyArrayLiteralExpressionSyntax, ExpressionSyntax, ModuleSyntax,
-    ParseError, SimpleBindingPatternAtomSyntax, StatementSyntax, StatementTerminatorSyntax,
+    parse_resolved_statement_scrap_reference, BindingIntroducerSyntax, BindingPatternKindSyntax,
+    BindingStatementSyntax, DeclarationSyntax, EmptyArrayLiteralExpressionSyntax, ExpressionSyntax,
+    ModuleSyntax, ParseError, StatementSyntax, StatementTerminatorSyntax,
 };
 
 #[test]
@@ -30,7 +30,7 @@ fn unannotated_identifier_and_wildcard_bindings_preserve_source_structure() {
         panic!("the first statement should retain its immutable introducer");
     };
     assert_token(named_introducer, TokenKind::Identifier, "let");
-    let SimpleBindingPatternAtomSyntax::Identifier(name) = named.pattern().atom() else {
+    let BindingPatternKindSyntax::Identifier(name) = named.pattern().kind() else {
         panic!("the first pattern should retain its identifier");
     };
     assert_token(name, TokenKind::Identifier, "value");
@@ -58,7 +58,7 @@ fn unannotated_identifier_and_wildcard_bindings_preserve_source_structure() {
     );
     assert_span(named.span(), named_start, named_semicolon + 1);
 
-    let SimpleBindingPatternAtomSyntax::Wildcard(wildcard_token) = wildcard.pattern().atom() else {
+    let BindingPatternKindSyntax::Wildcard(wildcard_token) = wildcard.pattern().kind() else {
         panic!("the second pattern should retain its wildcard");
     };
     assert_token(wildcard_token, TokenKind::Wildcard, "_");
@@ -135,13 +135,13 @@ fn resolved_statement_scrap_definitions_parse_all_simple_binding_forms() {
     };
 
     assert!(matches!(
-        named.pattern().atom(),
-        SimpleBindingPatternAtomSyntax::Identifier(token) if token.text() == "value"
+        named.pattern().kind(),
+        BindingPatternKindSyntax::Identifier(token) if token.text() == "value"
     ));
     assert_binding_ascription(typed, "typed", "Int32");
     assert!(matches!(
-        wildcard.pattern().atom(),
-        SimpleBindingPatternAtomSyntax::Wildcard(token) if token.text() == "_"
+        wildcard.pattern().kind(),
+        BindingPatternKindSyntax::Wildcard(token) if token.text() == "_"
     ));
     assert_binding_ascription(typed_wildcard, "_", "Int32");
     assert_eq!(
@@ -151,7 +151,11 @@ fn resolved_statement_scrap_definitions_parse_all_simple_binding_forms() {
     );
     for token in [
         typed.introducer().token(),
-        typed.pattern().atom().token(),
+        typed
+            .pattern()
+            .kind()
+            .leaf_token()
+            .expect("a simple typed binding has one leaf token"),
         typed
             .pattern()
             .type_ascription()
@@ -232,26 +236,26 @@ fn malformed_binding_parts_receive_focused_diagnostics() {
     assert_parse_error(
         "func malformed() { let 0 = 1\n}\n",
         "0",
-        "expected a simple binding pattern",
-        "expected an identifier or `_` after the binding introducer",
+        "expected a binding pattern",
+        "expected an identifier, `_`, or tuple pattern",
     );
     assert_parse_error(
         "func malformed() { let [value] = 1\n}\n",
         "[",
-        "expected a simple binding pattern",
-        "expected an identifier or `_` after the binding introducer",
+        "expected a binding pattern",
+        "expected an identifier, `_`, or tuple pattern",
     );
     assert_parse_error(
         "func malformed() { let value 1\n}\n",
         "1",
-        "expected `:` or `=` after binding pattern",
-        "this token cannot continue a simple binding pattern",
+        "expected binding-pattern punctuation",
+        "expected `:`, `=`, `,`, or `)` after this binding pattern",
     );
     assert_parse_error(
         "func malformed() { let value\n}\n",
         "}",
-        "expected `:` or `=` after binding pattern",
-        "this token cannot continue a simple binding pattern",
+        "expected binding-pattern punctuation",
+        "expected `:`, `=`, `,`, or `)` after this binding pattern",
     );
     assert_parse_error(
         "func malformed() { let value: = 1\n}\n",
@@ -341,7 +345,15 @@ fn malformed_resolved_binding_definitions_retain_reference_context() {
 }
 
 fn assert_binding_ascription(binding: &BindingStatementSyntax, atom: &str, type_name: &str) {
-    assert_eq!(binding.pattern().atom().token().text(), atom);
+    assert_eq!(
+        binding
+            .pattern()
+            .kind()
+            .leaf_token()
+            .expect("the helper receives a leaf binding")
+            .text(),
+        atom
+    );
     let ascription = binding
         .pattern()
         .type_ascription()
@@ -372,8 +384,8 @@ fn assert_binding_introducer_and_name(
         mutable
     );
     assert!(matches!(
-        binding.pattern().atom(),
-        SimpleBindingPatternAtomSyntax::Identifier(token) if token.text() == expected_name
+        binding.pattern().kind(),
+        BindingPatternKindSyntax::Identifier(token) if token.text() == expected_name
     ));
 }
 

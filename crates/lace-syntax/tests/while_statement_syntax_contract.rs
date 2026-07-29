@@ -227,7 +227,15 @@ fn contextual_while_spelling_remains_an_identifier_outside_the_statement_head() 
         panic!("contextual while spellings should retain their ordinary source roles");
     };
 
-    assert_eq!(binding.pattern().atom().token().text(), "while");
+    assert_eq!(
+        binding
+            .pattern()
+            .kind()
+            .leaf_token()
+            .expect("the contextual binding name is a leaf")
+            .text(),
+        "while"
+    );
     assert_identifier(assignment.destination(), "while");
     assert_identifier(local_use.expression(), "while");
     let ExpressionSyntax::Call(call_use) = call_use.expression() else {

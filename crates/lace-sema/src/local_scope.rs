@@ -26,14 +26,15 @@
 //! Stable local identity remains function-wide because one ordinal allocator
 //! sits outside the frames.
 //!
-//! A named statement claims its future-plan entry and reserves stable identity
-//! before checking its initializer.  The claimed entry is passed separately to
-//! lookup, which lets `let value = value` identify its own later introduction
-//! without corrupting the remaining suffix.  After inference closes, the
-//! statement publishes either checked HIR meaning or a recovery entry whose
-//! type is already durable. A valid written ascription can therefore keep its
-//! canonical type after initializer failure, while an inferred failure remains
-//! error-typed. Solver-owned drafts never cross that publication boundary.
+//! A binding statement claims all of its named leaves and reserves their stable
+//! identities before checking its initializer. The claimed group is passed
+//! separately to lookup, which lets every self- or sibling-reference identify
+//! its own later introduction without corrupting the remaining suffix. After
+//! inference closes, all unique leaves publish either checked HIR meaning or
+//! recovery entries whose types are already durable. A valid written
+//! ascription can therefore keep canonical recovery types after initializer
+//! failure, while inferred failures remain error-typed. Solver-owned drafts
+//! never cross that publication boundary.
 
 use std::collections::VecDeque;
 
@@ -263,46 +264,63 @@ impl LocalBindingEnvironment {
             .expect("a function-local environment always retains its root scope")
     }
 
-    /// Reaches and reserves the next named introduction in semantic order.
+    /// Reaches and reserves one statement's named introductions in semantic order.
     ///
-    /// Exact name and span agreement is a compiler invariant: disagreement
-    /// means future-plan traversal and semantic traversal expanded different
-    /// statement sequences.
-    pub(super) fn begin_introduction(
+    /// Exact name and span agreement with the future plan is a compiler
+    /// invariant. Names from the same pattern are compared with one another as
+    /// well as the active prefix, because all are reserved before any is
+    /// published.
+    pub(super) fn begin_introductions(
         &mut self,
-        name: impl Into<String>,
-        name_span: Span,
-    ) -> LocalBindingIntroduction {
-        let name = name.into();
+        bindings: impl IntoIterator<Item = (String, Span)>,
+    ) -> Vec<LocalBindingIntroduction> {
+        let bindings = bindings.into_iter().collect::<Vec<_>>();
+        let owner = self.owner;
+        let first_ordinal = self.next_ordinal;
+        self.next_ordinal += bindings.len();
         let scope = self.current_scope_mut();
-        let future = scope
-            .future
-            .pop_front()
-            .expect("every reached named local must have a current-scope future-plan entry");
-        assert_eq!(
-            (future.name(), future.name_span()),
-            (name.as_str(), name_span),
-            "future-plan order must match the checked effective statement sequence"
-        );
+        let mut introductions: Vec<LocalBindingIntroduction> = Vec::with_capacity(bindings.len());
 
-        let duplicate_name_span = scope
-            .active
-            .iter()
-            .rev()
-            .find(|binding| binding.name() == name)
-            .map(ActiveLocalBinding::name_span);
-        let reserved = ReservedLocalBinding {
-            id: LocalBindingID::new(self.owner, self.next_ordinal),
-            name,
-            name_span,
-        };
-        self.next_ordinal += 1;
+        for (name, name_span) in bindings {
+            let future = scope
+                .future
+                .pop_front()
+                .expect("every reached named local must have a current-scope future-plan entry");
+            assert_eq!(
+                (future.name(), future.name_span()),
+                (name.as_str(), name_span),
+                "future-plan order must match the checked effective statement sequence"
+            );
 
-        LocalBindingIntroduction {
-            reserved,
-            future,
-            duplicate_name_span,
+            // An already-active declaration is the actual lexical owner even
+            // when this one pattern repeats the conflicting spelling. Only
+            // names absent from the active prefix use an earlier sibling as
+            // their first binding.
+            let duplicate_name_span = scope
+                .active
+                .iter()
+                .rev()
+                .find(|binding| binding.name() == name)
+                .map(ActiveLocalBinding::name_span)
+                .or_else(|| {
+                    introductions
+                        .iter()
+                        .find(|introduction| introduction.reserved.name == name)
+                        .map(|introduction| introduction.reserved.name_span)
+                });
+            let reserved = ReservedLocalBinding {
+                id: LocalBindingID::new(owner, first_ordinal + introductions.len()),
+                name,
+                name_span,
+            };
+            introductions.push(LocalBindingIntroduction {
+                reserved,
+                future,
+                duplicate_name_span,
+            });
         }
+
+        introductions
     }
 
     /// Publishes one fully checked, unique binding to subsequent statements.
@@ -428,10 +446,12 @@ impl LocalBindingEnvironment {
     pub(super) fn find_future<'scope>(
         &'scope self,
         name: &str,
-        current: Option<&'scope FutureLocalBinding>,
+        current: &'scope [LocalBindingIntroduction],
     ) -> Option<&'scope FutureLocalBinding> {
         current
-            .filter(|binding| binding.name() == name)
+            .iter()
+            .map(LocalBindingIntroduction::future_binding)
+            .find(|binding| binding.name() == name)
             .or_else(|| {
                 self.scopes
                     .iter()

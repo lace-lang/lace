@@ -1,0 +1,17 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: exit 23 -- %{artifact}
+
+// A tuple binding evaluates one call, discards the logical Unit element, and
+// publishes both payload elements as independent immutable locals.
+
+func make(left: Int32, right: Int32) -> Tuple<Int32, Unit, Int32>
+{
+    return (left, (), right)
+}
+
+func main() -> Int32
+{
+    let (left, _, right): Tuple<Int32, Unit, Int32> = make(20, 3)
+    return left + right
+}

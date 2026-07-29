@@ -190,8 +190,8 @@ pub use kernel::{
 pub use locals::{
     HIRAssignmentStatement, HIRBindingPattern, HIRBindingStatement, HIRLocalBinding, HIRLocalPlace,
     HIRPlace, HIRPlaceCapabilities, HIRPlaceProjection, HIRPlaceReadExpression, HIRProjectedPlace,
-    HIRStoredFieldPlaceProjection, HIRTupleElementPlaceProjection, LocalBindingID,
-    LocalBindingMutability,
+    HIRStoredFieldPlaceProjection, HIRTupleBindingPattern, HIRTupleElementPlaceProjection,
+    LocalBindingID, LocalBindingMutability,
 };
 pub use modules::{
     discover_effective_module_imports, CheckedModule, CheckedModuleImportEdge,
@@ -284,20 +284,19 @@ use std::fmt::{self, Write};
 use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_source::Span;
 use lace_syntax::{
-    AliasDeclarationSyntax, BindingStatementSyntax, BlockSyntax, CallExpressionSyntax,
-    DeclarationSyntax, ExpressionStatementSyntax, ExpressionSyntax,
-    ForeignFunctionDeclarationSyntax, FunctionDeclarationSyntax, FunctionRequirementSyntax,
-    FunctionSignatureSyntax, FunctionTypeExpressionSyntax, GenericApplicationExpressionSyntax,
-    GenericParameterSyntax, IdentifierExpressionSyntax, IfStatementSyntax,
-    ImplementationDeclarationSyntax, ImportDeclarationSyntax,
+    AliasDeclarationSyntax, BindingPatternKindSyntax, BindingPatternSyntax, BindingStatementSyntax,
+    BlockSyntax, CallExpressionSyntax, DeclarationSyntax, ExpressionStatementSyntax,
+    ExpressionSyntax, ForeignFunctionDeclarationSyntax, FunctionDeclarationSyntax,
+    FunctionRequirementSyntax, FunctionSignatureSyntax, FunctionTypeExpressionSyntax,
+    GenericApplicationExpressionSyntax, GenericParameterSyntax, IdentifierExpressionSyntax,
+    IfStatementSyntax, ImplementationDeclarationSyntax, ImportDeclarationSyntax,
     InfixOperatorSequenceExpressionSyntax, InterfaceDeclarationSyntax, InterfaceRequirementSyntax,
     KernelDeclarationSyntax, MemberAccessExpressionSyntax, ModuleSyntax, ParameterSyntax,
     ParsedDeclarationScrapReference, ParsedStatementScrapReference, ParsedStructBodyScrapReference,
     ReturnStatementSyntax, ScrapReferenceStatementSyntax, ScrapReferenceSyntax,
-    SimpleBindingPatternAtomSyntax, SomeExpressionSyntax, StatementSequenceSyntax, StatementSyntax,
-    StoredFieldDeclarationSyntax, StoredFieldIntroducerSyntax, StructBodyElementSyntax,
-    StructDeclarationSyntax, TargetFacilityDeclarationSyntax, WhereClauseSyntax,
-    WhereConstraintSyntax,
+    SomeExpressionSyntax, StatementSequenceSyntax, StatementSyntax, StoredFieldDeclarationSyntax,
+    StoredFieldIntroducerSyntax, StructBodyElementSyntax, StructDeclarationSyntax,
+    TargetFacilityDeclarationSyntax, WhereClauseSyntax, WhereConstraintSyntax,
 };
 use lace_target::{resolve_target, Target, TargetDescription};
 
@@ -1535,7 +1534,7 @@ impl HIRBlock {
 pub enum HIRStatement {
     /// An ordinary expression admitted in statement position without result context.
     Expression(HIRExpressionStatement),
-    /// A named or wildcard binding applied after checking its initializer.
+    /// An irrefutable binding pattern applied after checking its initializer.
     Binding(HIRBindingStatement),
     /// A checked write to an existing writable local place.
     Assignment(HIRAssignmentStatement),
@@ -2728,11 +2727,12 @@ struct FunctionBodyEnvironment<'hir> {
     /// constructs a short-lived view over the separately threaded mutable
     /// environment.
     local_bindings: Option<&'hir LocalBindingEnvironment>,
-    /// The named introduction currently having its initializer checked.
+    /// The named introductions currently having their initializer checked.
     ///
-    /// Its entry has already been claimed from the future queue, so keeping it
-    /// separate preserves both self-reference diagnostics and suffix alignment.
-    current_local_introduction: Option<&'hir FutureLocalBinding>,
+    /// Their entries have already been claimed from the future queue. Keeping
+    /// the complete source-order group separate preserves self-reference
+    /// diagnostics and the rule that no leaf becomes visible before another.
+    current_local_introductions: &'hir [LocalBindingIntroduction],
 }
 
 impl<'hir> FunctionBodyEnvironment<'hir> {
@@ -2748,15 +2748,15 @@ impl<'hir> FunctionBodyEnvironment<'hir> {
             generic_requirements: self.generic_requirements,
             function_parameters: self.function_parameters,
             local_bindings: Some(local_bindings),
-            current_local_introduction: None,
+            current_local_introductions: &[],
         }
     }
 
-    /// Borrows scope while one claimed named introduction is being initialized.
-    fn with_local_introduction<'statement>(
+    /// Borrows scope while one claimed binding pattern is being initialized.
+    fn with_local_introductions<'statement>(
         &'statement self,
         local_bindings: &'statement LocalBindingEnvironment,
-        introduction: &'statement LocalBindingIntroduction,
+        introductions: &'statement [LocalBindingIntroduction],
     ) -> FunctionBodyEnvironment<'statement> {
         FunctionBodyEnvironment {
             body_scope: self.body_scope,
@@ -2765,7 +2765,7 @@ impl<'hir> FunctionBodyEnvironment<'hir> {
             generic_requirements: self.generic_requirements,
             function_parameters: self.function_parameters,
             local_bindings: Some(local_bindings),
-            current_local_introduction: Some(introduction.future_binding()),
+            current_local_introductions: introductions,
         }
     }
 
@@ -2786,7 +2786,7 @@ impl<'hir> FunctionBodyEnvironment<'hir> {
     /// Finds a later introduction only after ordinary lookup has failed.
     fn find_future_local(&self, name: &str) -> Option<&FutureLocalBinding> {
         self.local_bindings?
-            .find_future(name, self.current_local_introduction)
+            .find_future(name, self.current_local_introductions)
     }
 }
 
@@ -2841,6 +2841,32 @@ struct StatementSliceInput<'syntax> {
 struct StatementInput<'syntax> {
     code_block_index: usize,
     syntax: &'syntax StatementSyntax,
+}
+
+/// Returns every identifier leaf of one binding pattern in source order.
+///
+/// Future-scope planning and reached-statement reservation both use this exact
+/// traversal. Keeping one recursive definition prevents nested syntax support
+/// from making those two lexical cursors disagree, even while semantic
+/// checking diagnoses nested tuple decomposition in the initial subset.
+fn named_binding_pattern_leaves(pattern: &BindingPatternSyntax) -> Vec<(String, Span)> {
+    fn collect(pattern: &BindingPatternSyntax, leaves: &mut Vec<(String, Span)>) {
+        match pattern.kind() {
+            BindingPatternKindSyntax::Identifier(identifier) => {
+                leaves.push((identifier.text().to_owned(), identifier.span()));
+            }
+            BindingPatternKindSyntax::Wildcard(_) => {}
+            BindingPatternKindSyntax::Tuple(tuple) => {
+                for element in tuple.elements() {
+                    collect(element, leaves);
+                }
+            }
+        }
+    }
+
+    let mut leaves = Vec::new();
+    collect(pattern, &mut leaves);
+    leaves
 }
 
 /// Source identity and syntax consumed while checking one conditional arm.
@@ -3754,16 +3780,16 @@ struct CheckedConditionalArmDraft {
 }
 
 impl CheckedStatementDraft {
-    /// Returns durable typed recovery for a named binding, when available.
-    fn named_binding_recovery_type(&self) -> Option<CheckedTypeTerm> {
+    /// Returns durable typed recovery for named pattern leaves in source order.
+    fn named_binding_recovery_types(&self) -> Vec<CheckedTypeTerm> {
         match self {
-            Self::Binding(binding) => binding.named_recovery_type(),
+            Self::Binding(binding) => binding.named_recovery_types(),
             Self::Expression { .. }
             | Self::Assignment(_)
             | Self::Conditional { .. }
             | Self::While(_)
             | Self::Return { .. }
-            | Self::ScrapReference { .. } => None,
+            | Self::ScrapReference { .. } => Vec::new(),
         }
     }
 
@@ -7453,7 +7479,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 generic_requirements: available_requirements,
                 function_parameters: &[],
                 local_bindings: None,
-                current_local_introduction: None,
+                current_local_introductions: &[],
             };
             let Some(subject) = self.pre_check_compile_time_argument(
                 inference_root,
@@ -9409,7 +9435,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             generic_requirements,
             function_parameters: &parameters,
             local_bindings: None,
-            current_local_introduction: None,
+            current_local_introductions: &[],
         };
         let body_module = self
             .declarations
@@ -9876,13 +9902,8 @@ impl<'syntax> SemanticChecker<'syntax> {
         for statement in statements {
             match statement {
                 StatementSyntax::Binding(binding) => {
-                    if let SimpleBindingPatternAtomSyntax::Identifier(identifier) =
-                        binding.pattern().atom()
-                    {
-                        bindings.push(FutureLocalBinding::new(
-                            identifier.text(),
-                            identifier.span(),
-                        ));
+                    for (name, name_span) in named_binding_pattern_leaves(binding.pattern()) {
+                        bindings.push(FutureLocalBinding::new(name, name_span));
                     }
                 }
                 StatementSyntax::ScrapReference(reference) => {
@@ -10006,30 +10027,28 @@ impl<'syntax> SemanticChecker<'syntax> {
                 Label::new(statement.span(), "control cannot reach this statement"),
             ));
         }
-        // Claiming the introduction before initializer checking removes it
-        // from the future suffix while retaining it separately for a possible
-        // self-use.  Reservation also detects duplicates against only the
-        // already-active prefix, which is the language's sequential rule.
-        let (local_introduction, named_binding_mutability) = match statement {
-            StatementSyntax::Binding(binding) => match binding.pattern().atom() {
-                SimpleBindingPatternAtomSyntax::Identifier(identifier) => (
-                    Some(
-                        sequence
-                            .local_bindings
-                            .begin_introduction(identifier.text(), identifier.span()),
-                    ),
-                    Some(local_binding_mutability(binding.introducer())),
-                ),
-                SimpleBindingPatternAtomSyntax::Wildcard(_) => (None, None),
-            },
+        // Claiming every leaf before initializer checking removes the complete
+        // group from the future suffix while retaining it for possible
+        // self-use diagnostics. Bulk reservation also detects duplicates
+        // within one pattern without publishing any leaf prematurely.
+        let (local_introductions, named_binding_mutability) = match statement {
+            StatementSyntax::Binding(binding) => {
+                let leaves = named_binding_pattern_leaves(binding.pattern());
+                let mutability =
+                    (!leaves.is_empty()).then(|| local_binding_mutability(binding.introducer()));
+                (
+                    sequence.local_bindings.begin_introductions(leaves),
+                    mutability,
+                )
+            }
             StatementSyntax::Expression(_)
             | StatementSyntax::Assignment(_)
             | StatementSyntax::If(_)
             | StatementSyntax::While(_)
             | StatementSyntax::Return(_)
-            | StatementSyntax::ScrapReference(_) => (None, None),
+            | StatementSyntax::ScrapReference(_) => (Vec::new(), None),
         };
-        if let Some(introduction) = &local_introduction {
+        for introduction in &local_introductions {
             if let Some(earlier_name_span) = introduction.duplicate_name_span() {
                 let name = introduction.future_binding().name();
                 self.emit_inference_diagnostic(
@@ -10055,15 +10074,15 @@ impl<'syntax> SemanticChecker<'syntax> {
             return_type,
             environment,
             sequence,
-            local_introduction.as_ref(),
+            &local_introductions,
         );
-        // A valid ascription is already canonical checked meaning, unlike the
-        // initializer draft that remains owned by this root. Preserve that
-        // narrow recovery fact before either root-closing path consumes the
-        // draft.
-        let named_binding_recovery_type = draft
+        // Checked pattern structure is already canonical meaning, unlike the
+        // initializer draft that remains owned by this root. Preserve its leaf
+        // types before either root-closing path consumes the draft.
+        let named_binding_recovery_types = draft
             .as_ref()
-            .and_then(CheckedStatementDraft::named_binding_recovery_type);
+            .map(CheckedStatementDraft::named_binding_recovery_types)
+            .unwrap_or_default();
 
         let mut solved = match self
             .solver
@@ -10082,14 +10101,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                 } else {
                     self.diagnose_inference_root_failure(statement.span(), reason);
                 }
-                if let Some(introduction) = local_introduction
-                    .as_ref()
-                    .filter(|entry| entry.is_unique())
-                {
-                    self.publish_failed_local_introduction(
+                if !local_introductions.is_empty() {
+                    self.publish_failed_local_introductions(
                         sequence,
-                        introduction,
-                        named_binding_recovery_type,
+                        &local_introductions,
+                        &named_binding_recovery_types,
                         named_binding_mutability
                             .expect("every reserved named binding has source mutability recovery"),
                     );
@@ -10113,32 +10129,37 @@ impl<'syntax> SemanticChecker<'syntax> {
             .finish_inference_root(&mut solved)
             .expect("a zonked statement root must finish exactly once");
         self.route_inference_diagnostics(diagnostics);
-        if let Some(introduction) = local_introduction
-            .as_ref()
-            .filter(|introduction| introduction.is_unique())
-        {
-            match &statement {
-                Some(HIRStatement::Binding(binding)) if !binding.initializer().contains_error() => {
-                    let introduced_local = binding
-                        .pattern()
-                        .introduced_local()
-                        .expect("a reserved introduction must zonk to a named binding pattern");
-                    sequence
-                        .local_bindings
-                        .publish_checked(introduction, introduced_local.clone());
+        if !local_introductions.is_empty() {
+            if let Some(HIRStatement::Binding(binding)) = statement
+                .as_ref()
+                .filter(|statement| !statement.contains_error())
+            {
+                let introduced_locals = binding.pattern().introduced_locals();
+                assert_eq!(
+                    introduced_locals.len(),
+                    local_introductions.len(),
+                    "checked pattern leaves preserve reserved introduction order"
+                );
+                for (introduction, introduced_local) in
+                    local_introductions.iter().zip(introduced_locals)
+                {
+                    if introduction.is_unique() {
+                        sequence
+                            .local_bindings
+                            .publish_checked(introduction, introduced_local.clone());
+                    }
                 }
-                _ => {
-                    // Failed or poisoned statement meaning remains lexical only.
-                    // No successful HIR declaration is manufactured, but later
-                    // uses see error meaning instead of an unknown-name cascade.
-                    self.publish_failed_local_introduction(
-                        sequence,
-                        introduction,
-                        named_binding_recovery_type,
-                        named_binding_mutability
-                            .expect("every reserved named binding has source mutability recovery"),
-                    );
-                }
+            } else {
+                // Failed or poisoned statement meaning remains lexical only.
+                // No successful HIR declaration is manufactured, but later
+                // uses see error meaning instead of an unknown-name cascade.
+                self.publish_failed_local_introductions(
+                    sequence,
+                    &local_introductions,
+                    &named_binding_recovery_types,
+                    named_binding_mutability
+                        .expect("every reserved named binding has source mutability recovery"),
+                );
             }
         }
         if let Some(statement) = &statement {
@@ -10165,18 +10186,25 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// type solely to suppress later name-resolution cascades. The source
     /// introducer independently survives as mutability so later recovery never
     /// misdiagnoses a failed `var` as an immutable place.
-    fn publish_failed_local_introduction(
+    fn publish_failed_local_introductions(
         &mut self,
         sequence: &mut EffectiveStatementSequence,
-        introduction: &LocalBindingIntroduction,
-        ascribed_type: Option<CheckedTypeTerm>,
+        introductions: &[LocalBindingIntroduction],
+        recovery_types: &[CheckedTypeTerm],
         mutability: LocalBindingMutability,
     ) {
-        sequence.local_bindings.publish_poisoned(
-            introduction,
-            ascribed_type.unwrap_or_else(|| self.types.error()),
-            mutability,
-        );
+        for (index, introduction) in introductions.iter().enumerate() {
+            if introduction.is_unique() {
+                sequence.local_bindings.publish_poisoned(
+                    introduction,
+                    recovery_types
+                        .get(index)
+                        .copied()
+                        .unwrap_or_else(|| self.types.error()),
+                    mutability,
+                );
+            }
+        }
     }
 
     fn check_statement_draft(
@@ -10186,7 +10214,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         return_type: CheckedTypeTerm,
         environment: &FunctionBodyEnvironment<'_>,
         sequence: &mut EffectiveStatementSequence,
-        local_introduction: Option<&LocalBindingIntroduction>,
+        local_introductions: &[LocalBindingIntroduction],
     ) -> Option<CheckedStatementDraft> {
         match statement.syntax {
             StatementSyntax::Expression(statement) => {
@@ -10198,7 +10226,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 statement,
                 environment,
                 &sequence.local_bindings,
-                local_introduction,
+                local_introductions,
             ),
             StatementSyntax::Assignment(statement) => {
                 let environment = environment.with_local_bindings(&sequence.local_bindings);
@@ -10560,41 +10588,36 @@ impl<'syntax> SemanticChecker<'syntax> {
         false
     }
 
-    /// Supplies the lexical view appropriate to one simple binding pattern.
+    /// Supplies the lexical view appropriate to one binding pattern.
     ///
-    /// A named introduction is held outside the active prefix while both its
-    /// annotation and initializer are checked, so neither can observe the
-    /// half-formed local. A wildcard has no introduction and sees the ordinary
-    /// active prefix. [`Self::check_simple_binding_statement`] then applies the
-    /// common annotation and initializer policy to either pattern.
+    /// Every named leaf is held outside the active prefix while the complete
+    /// annotation and initializer are checked, so no leaf can observe itself
+    /// or a sibling. A pattern containing only wildcards sees the ordinary
+    /// active prefix.
     fn check_binding_statement(
         &mut self,
         statement_root: &ActiveInferenceRoot,
         statement: &BindingStatementSyntax,
         environment: &FunctionBodyEnvironment<'_>,
         local_bindings: &LocalBindingEnvironment,
-        local_introduction: Option<&LocalBindingIntroduction>,
+        local_introductions: &[LocalBindingIntroduction],
     ) -> Option<CheckedStatementDraft> {
-        match statement.pattern().atom() {
-            SimpleBindingPatternAtomSyntax::Wildcard(_) => {
-                let environment = environment.with_local_bindings(local_bindings);
-                self.check_simple_binding_statement(statement_root, statement, None, &environment)
-                    .map(CheckedStatementDraft::Binding)
-            }
-            SimpleBindingPatternAtomSyntax::Identifier(identifier) => {
-                let introduction = local_introduction
-                    .expect("every named binding claims its planned introduction");
-                debug_assert_eq!(introduction.future_binding().name(), identifier.text());
-                let environment = environment.with_local_introduction(local_bindings, introduction);
-                self.check_simple_binding_statement(
-                    statement_root,
-                    statement,
-                    Some(introduction.reserved_binding()),
-                    &environment,
-                )
-                .map(CheckedStatementDraft::Binding)
-            }
-        }
+        let environment = if local_introductions.is_empty() {
+            environment.with_local_bindings(local_bindings)
+        } else {
+            environment.with_local_introductions(local_bindings, local_introductions)
+        };
+        let reserved_bindings = local_introductions
+            .iter()
+            .map(LocalBindingIntroduction::reserved_binding)
+            .collect::<Vec<_>>();
+        self.check_binding_statement_pattern(
+            statement_root,
+            statement,
+            &reserved_bindings,
+            &environment,
+        )
+        .map(CheckedStatementDraft::Binding)
     }
 
     fn check_statement_scrap_reference(
@@ -13118,7 +13141,20 @@ impl<'program> HIRTreeDumper<'program> {
     }
 
     fn dump_binding_statement(&mut self, statement: &HIRBindingStatement) {
-        match statement.pattern() {
+        self.dump_binding_pattern(statement.pattern());
+        self.indented(|dumper| {
+            if matches!(statement.pattern(), HIRBindingPattern::Tuple(_)) {
+                dumper.line("initializer");
+                dumper.indented(|dumper| dumper.dump_expression(statement.initializer()));
+            } else {
+                dumper.dump_expression(statement.initializer());
+            }
+        });
+    }
+
+    /// Presents one checked binding receiver without flattening tuple structure.
+    fn dump_binding_pattern(&mut self, pattern: &HIRBindingPattern) {
+        match pattern {
             HIRBindingPattern::Named(binding) => self.line(format_args!(
                 "{} {} local#{} : {}",
                 binding.mutability().introducer_spelling(),
@@ -13127,8 +13163,18 @@ impl<'program> HIRTreeDumper<'program> {
                 format_diagnostic_display(&self.types.display(binding.stored_type())),
             )),
             HIRBindingPattern::Wildcard { .. } => self.line("binding _"),
+            HIRBindingPattern::Tuple(tuple) => {
+                self.line(format_args!(
+                    "binding tuple : {}",
+                    format_diagnostic_display(&self.types.display(tuple.checked_type())),
+                ));
+                self.indented(|dumper| {
+                    for element in tuple.elements() {
+                        dumper.dump_binding_pattern(element);
+                    }
+                });
+            }
         }
-        self.indented(|dumper| dumper.dump_expression(statement.initializer()));
     }
 
     fn dump_assignment_statement(&mut self, statement: &HIRAssignmentStatement) {
@@ -13665,7 +13711,7 @@ mod tests {
             generic_requirements: &[],
             function_parameters: &[],
             local_bindings: None,
-            current_local_introduction: None,
+            current_local_introductions: &[],
         }
     }
 

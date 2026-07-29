@@ -343,7 +343,15 @@ fn contextual_if_and_else_spellings_remain_identifiers_when_no_construct_claims_
     else {
         panic!("the function should retain both contextual-name expressions");
     };
-    assert_eq!(binding.pattern().atom().token().text(), "else");
+    assert_eq!(
+        binding
+            .pattern()
+            .kind()
+            .leaf_token()
+            .expect("the contextual binding name is a leaf")
+            .text(),
+        "else"
+    );
     assert_identifier(else_use.expression(), "else");
     assert_identifier(value_use.expression(), "value");
     let Some(ExpressionSyntax::Call(call)) = returned.expression() else {

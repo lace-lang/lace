@@ -51,6 +51,13 @@ case (0, 0): ...
 case (let x, 0): ...
 ```
 
+A tuple pattern has the same arity as the tuple value presented to it. Its
+sub-patterns receive the corresponding element types and values in ordinal
+order. Decomposition itself performs no element-wise conversions. In
+particular, a whole-pattern ascription first checks and, when required,
+converts the initializer once to the ascribed tuple type; only then are that
+tuple's elements presented to the child patterns.
+
 ### Constructor Patterns
 
 A type name followed by a parenthesized list of labeled sub-patterns destructures a value by its properties:
@@ -129,6 +136,10 @@ An identifier introduces one binding, while `_` introduces none. The
 ascription's type expression must denote a [data type](./types.md#data-types).
 Tuple, constructor, and other compound binding patterns remain part of the
 language; their decomposition rules build on these simple leaves.
+
+The `let` or `var` introducer of an enclosing binding statement applies to
+every identifier leaf in the pattern. A wildcard leaf neither introduces a
+name nor creates a local place.
 
 ### Identifier Patterns
 

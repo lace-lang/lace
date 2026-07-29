@@ -91,6 +91,15 @@ The wildcard pattern `_` may be used to ignore a component:
 let (_, second) = pair
 ```
 
+The initializer is checked and evaluated exactly once before decomposition.
+Tuple elements are then presented to their child patterns in ordinal order;
+the act of destructuring does not invoke an element-wise conversion. A
+whole-pattern ascription may contextually convert the initializer once before
+that decomposition. Every identifier leaf under `let` introduces an immutable
+local place, while every identifier leaf under `var` introduces an independent
+writable local place. A wildcard leaf introduces no place and does not require
+the compiler to materialize an otherwise-unused element projection.
+
 See the [Patterns](./patterns.md) chapter for the full grammar of binding patterns.
 
 ### Mutability

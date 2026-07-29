@@ -2324,7 +2324,7 @@ impl ParsedScrapDefinitionBody {
 pub enum StatementSyntax {
     /// An ordinary expression used as a statement.
     Expression(ExpressionStatementSyntax),
-    /// A simple binding introduced by `let` or `var`.
+    /// A binding introduced by `let` or `var`.
     Binding(Box<BindingStatementSyntax>),
     /// A source destination and value separated by assignment punctuation.
     Assignment(Box<AssignmentStatementSyntax>),
@@ -2598,7 +2598,7 @@ impl AssignmentStatementSyntax {
     }
 }
 
-/// Source-exact introducer for one simple binding statement.
+/// Source-exact introducer for one binding statement.
 ///
 /// Lace's declaration-like spellings are contextual identifiers rather than
 /// globally reserved tokens. This enum records which binding grammar claimed
@@ -2626,18 +2626,19 @@ impl BindingIntroducerSyntax {
     }
 }
 
-/// Concrete syntax for one simple binding statement.
+/// Concrete syntax for one binding statement.
 ///
 /// The node preserves the typed binding introducer independently from its
 /// pattern so immutable and mutable bindings share one statement shape without
 /// losing their semantic distinction. Semantic checking decides whether the
-/// pattern introduces a name or explicitly discards the initializer.
+/// pattern introduces local places, decomposes a product, or explicitly
+/// discards all or part of the initializer.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BindingStatementSyntax {
     span: Span,
     introducer: BindingIntroducerSyntax,
-    pattern: SimpleBindingPatternSyntax,
+    pattern: BindingPatternSyntax,
     equals: SyntaxToken,
     initializer: ExpressionSyntax,
     terminator: StatementTerminatorSyntax,
@@ -2654,8 +2655,8 @@ impl BindingStatementSyntax {
         &self.introducer
     }
 
-    /// Returns the simple pattern that receives the initializer.
-    pub fn pattern(&self) -> &SimpleBindingPatternSyntax {
+    /// Returns the binding pattern that receives the initializer.
+    pub fn pattern(&self) -> &BindingPatternSyntax {
         &self.pattern
     }
 
@@ -2675,29 +2676,28 @@ impl BindingStatementSyntax {
     }
 }
 
-/// Concrete syntax for an identifier-or-wildcard binding pattern.
+/// Concrete syntax for one irrefutable binding pattern.
 ///
-/// A **simple binding pattern** has one atomic receiver and an optional type
-/// ascription over that entire receiver. Keeping the ascription outside the
-/// atom preserves the common structure of `name: T` and `_: T` without
-/// confusing source syntax with either form's eventual semantic meaning.
-///
+/// A **binding pattern** has one receiver shape and an optional type ascription
+/// over that complete shape. Tuple children are binding patterns in their own
+/// right, so syntax preserves nested structure even while the first semantic
+/// implementation deliberately accepts only one outer product.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SimpleBindingPatternSyntax {
+pub struct BindingPatternSyntax {
     span: Span,
-    atom: SimpleBindingPatternAtomSyntax,
+    kind: BindingPatternKindSyntax,
     type_ascription: Option<BindingPatternTypeAscriptionSyntax>,
 }
 
-impl SimpleBindingPatternSyntax {
-    /// Returns the source span covered by this complete simple pattern.
+impl BindingPatternSyntax {
+    /// Returns the source span covered by this complete pattern.
     pub fn span(&self) -> Span {
         self.span
     }
 
-    /// Returns the identifier or wildcard at the center of this pattern.
-    pub fn atom(&self) -> &SimpleBindingPatternAtomSyntax {
-        &self.atom
+    /// Returns the source-exact receiver shape.
+    pub fn kind(&self) -> &BindingPatternKindSyntax {
+        &self.kind
     }
 
     /// Returns the whole-pattern type ascription, when one was written.
@@ -2706,28 +2706,71 @@ impl SimpleBindingPatternSyntax {
     }
 }
 
-/// The atomic receiver of a simple binding pattern.
-///
+/// The source-exact receiver shape of one binding pattern.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum SimpleBindingPatternAtomSyntax {
+pub enum BindingPatternKindSyntax {
     /// The identifier token written as this pattern atom.
     Identifier(SyntaxToken),
     /// The `_` token written as this pattern atom.
     Wildcard(SyntaxToken),
+    /// A structural tuple decomposed by source-order child patterns.
+    Tuple(TupleBindingPatternSyntax),
 }
 
-impl SimpleBindingPatternAtomSyntax {
-    /// Returns the source token that spells this pattern atom.
-    pub fn token(&self) -> &SyntaxToken {
+impl BindingPatternKindSyntax {
+    /// Returns the identifier or wildcard token for a leaf pattern.
+    pub fn leaf_token(&self) -> Option<&SyntaxToken> {
         match self {
-            SimpleBindingPatternAtomSyntax::Identifier(token)
-            | SimpleBindingPatternAtomSyntax::Wildcard(token) => token,
+            BindingPatternKindSyntax::Identifier(token)
+            | BindingPatternKindSyntax::Wildcard(token) => Some(token),
+            BindingPatternKindSyntax::Tuple(_) => None,
         }
     }
 
-    /// Returns the source span covered by this pattern atom.
+    /// Returns the source span covered by this receiver shape.
     pub fn span(&self) -> Span {
-        self.token().span()
+        match self {
+            BindingPatternKindSyntax::Identifier(token)
+            | BindingPatternKindSyntax::Wildcard(token) => token.span(),
+            BindingPatternKindSyntax::Tuple(tuple) => tuple.span(),
+        }
+    }
+}
+
+/// Source-exact punctuation and children of one tuple binding pattern.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TupleBindingPatternSyntax {
+    span: Span,
+    left_parenthesis: SyntaxToken,
+    elements: Vec<BindingPatternSyntax>,
+    comma_tokens: Vec<SyntaxToken>,
+    right_parenthesis: SyntaxToken,
+}
+
+impl TupleBindingPatternSyntax {
+    /// Returns the complete parenthesized source extent.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the opening parenthesis.
+    pub fn left_parenthesis(&self) -> &SyntaxToken {
+        &self.left_parenthesis
+    }
+
+    /// Returns child binding patterns in logical tuple order.
+    pub fn elements(&self) -> &[BindingPatternSyntax] {
+        &self.elements
+    }
+
+    /// Returns written comma punctuation in source order.
+    pub fn comma_tokens(&self) -> &[SyntaxToken] {
+        &self.comma_tokens
+    }
+
+    /// Returns the closing parenthesis.
+    pub fn right_parenthesis(&self) -> &SyntaxToken {
+        &self.right_parenthesis
     }
 }
 
@@ -5894,7 +5937,7 @@ impl<'code> Parser<'code> {
         self.parse_block()
     }
 
-    /// Parses one source-exact simple binding statement.
+    /// Parses one source-exact binding statement.
     ///
     /// Statement recognition has already selected a registered `let` or `var`
     /// introducer. Parsing then separates the receiver pattern, its optional
@@ -5909,7 +5952,7 @@ impl<'code> Parser<'code> {
             "var" => BindingIntroducerSyntax::Var(introducer_token),
             _ => unreachable!("only registered binding introducers reach binding parsing"),
         };
-        let pattern = self.parse_simple_binding_pattern()?;
+        let pattern = self.parse_binding_pattern()?;
         let equals = self.expect_token_kind(TokenKind::Equals, "`=` after binding pattern")?;
         if !self.current_token_can_start_primary_expression() {
             return Err(self.error_at_span(
@@ -5936,38 +5979,56 @@ impl<'code> Parser<'code> {
         })
     }
 
-    /// Parses the shared identifier-or-wildcard binding-pattern subset.
+    /// Parses one binding pattern and its optional whole-pattern ascription.
     ///
     /// The optional type expression uses the ordinary expression grammar. The
     /// following `=` is not an expression operator, so it provides an exact
-    /// natural boundary without a second type-expression parser.
-    ///
-    fn parse_simple_binding_pattern(&mut self) -> Result<SimpleBindingPatternSyntax, ParseError> {
-        let atom = match self.current_token_kind() {
+    /// natural boundary at statement scope. Recursive tuple children instead
+    /// stop at their comma or closing parenthesis.
+    fn parse_binding_pattern(&mut self) -> Result<BindingPatternSyntax, ParseError> {
+        self.parse_binding_pattern_with_boundary_check(true)
+    }
+
+    /// Parses one pattern while its enclosing grammar owns the next separator.
+    fn parse_binding_pattern_with_boundary_check(
+        &mut self,
+        validate_successor: bool,
+    ) -> Result<BindingPatternSyntax, ParseError> {
+        let kind = match self.current_token_kind() {
             Some(TokenKind::Identifier) => {
                 let name = self.consume_current_token()?;
-                SimpleBindingPatternAtomSyntax::Identifier(
+                BindingPatternKindSyntax::Identifier(
                     self.validate_user_defined_name(name, "binding name")?,
                 )
             }
             Some(TokenKind::Wildcard) => {
-                SimpleBindingPatternAtomSyntax::Wildcard(self.consume_current_token()?)
+                BindingPatternKindSyntax::Wildcard(self.consume_current_token()?)
+            }
+            Some(TokenKind::LeftParenthesis) => {
+                BindingPatternKindSyntax::Tuple(self.parse_tuple_binding_pattern()?)
             }
             _ => {
                 return Err(self.error_at_current(
-                    "expected a simple binding pattern",
-                    "expected an identifier or `_` after the binding introducer",
+                    "expected a binding pattern",
+                    "expected an identifier, `_`, or tuple pattern",
                 ));
             }
         };
 
-        if !matches!(
-            self.current_token_kind(),
-            Some(TokenKind::Colon | TokenKind::Equals)
-        ) {
+        if validate_successor
+            && !matches!(
+                self.current_token_kind(),
+                Some(
+                    TokenKind::Colon
+                        | TokenKind::Equals
+                        | TokenKind::Comma
+                        | TokenKind::RightParenthesis
+                )
+            )
+        {
             return Err(self.error_at_current(
-                "expected `:` or `=` after binding pattern",
-                "this token cannot continue a simple binding pattern",
+                "expected binding-pattern punctuation",
+                "expected `:`, `=`, `,`, or `)` after this binding pattern",
             ));
         }
 
@@ -5992,13 +6053,74 @@ impl<'code> Parser<'code> {
         };
         let end_span = type_ascription
             .as_ref()
-            .map_or_else(|| atom.span(), BindingPatternTypeAscriptionSyntax::span);
-        let span = span_between(atom.span(), end_span);
+            .map_or_else(|| kind.span(), BindingPatternTypeAscriptionSyntax::span);
+        let span = span_between(kind.span(), end_span);
 
-        Ok(SimpleBindingPatternSyntax {
+        Ok(BindingPatternSyntax {
             span,
-            atom,
+            kind,
             type_ascription,
+        })
+    }
+
+    /// Parses a tuple's source-order binding children.
+    ///
+    /// Empty and singleton products have precise structural meanings, but this
+    /// first binding surface accepts neither spelling. Rejecting them here
+    /// keeps semantic checking focused on actual decomposition while retaining
+    /// room to admit those cases later without changing valid programs.
+    fn parse_tuple_binding_pattern(&mut self) -> Result<TupleBindingPatternSyntax, ParseError> {
+        let left_parenthesis =
+            self.expect_token_kind(TokenKind::LeftParenthesis, "tuple binding pattern")?;
+        if self.current_token_kind() == Some(&TokenKind::RightParenthesis) {
+            return Err(self.error_at_current(
+                "empty tuple binding patterns are not implemented yet",
+                "write `_` to discard a Unit value",
+            ));
+        }
+
+        let mut elements = Vec::new();
+        let mut comma_tokens = Vec::new();
+        let right_parenthesis = loop {
+            elements.push(self.parse_binding_pattern_with_boundary_check(false)?);
+            match self.current_token_kind() {
+                Some(TokenKind::Comma) => {
+                    comma_tokens.push(self.consume_current_token()?);
+                    if self.current_token_kind() == Some(&TokenKind::RightParenthesis) {
+                        if elements.len() == 1 {
+                            return Err(self.error_at_current(
+                                "singleton tuple binding patterns are not implemented yet",
+                                "the first tuple binding surface requires at least two elements",
+                            ));
+                        }
+                        break self.consume_current_token()?;
+                    }
+                }
+                Some(TokenKind::RightParenthesis) if elements.len() >= 2 => {
+                    break self.consume_current_token()?;
+                }
+                Some(TokenKind::RightParenthesis) => {
+                    return Err(self.error_at_current(
+                        "singleton tuple binding patterns are not implemented yet",
+                        "the first tuple binding surface requires at least two elements",
+                    ));
+                }
+                _ => {
+                    return Err(self.error_at_current(
+                        "expected `,` or `)` after tuple binding element",
+                        "this token cannot separate tuple binding elements",
+                    ));
+                }
+            }
+        };
+        let span = span_between(left_parenthesis.span(), right_parenthesis.span());
+
+        Ok(TupleBindingPatternSyntax {
+            span,
+            left_parenthesis,
+            elements,
+            comma_tokens,
+            right_parenthesis,
         })
     }
 
@@ -7379,8 +7501,12 @@ impl<'code> Parser<'code> {
         // and so on), not to a malformed binding. Binding-shaped successors
         // still let the statement grammar claim the spelling and produce its
         // focused diagnostics.
+        let trivia_separated_tuple_pattern = construct == SyntaxConstruct::BindingStatement
+            && self.next_token_kind() == Some(&TokenKind::LeftParenthesis)
+            && self.current_and_next_tokens_have_trivia_gap();
         if construct == SyntaxConstruct::BindingStatement
             && self.next_token_can_continue_identifier_expression()
+            && !trivia_separated_tuple_pattern
         {
             return None;
         }
@@ -7765,7 +7891,7 @@ impl<'code> Parser<'code> {
     /// Reports whether the current `let` begins a binding-shaped condition.
     ///
     /// `let` remains an ordinary identifier in conditions such as `let()`.
-    /// Probing the shared simple-pattern grammar distinguishes that call from
+    /// Probing the shared recursive pattern grammar distinguishes that call from
     /// the currently deferred `let pattern = initializer` surface without
     /// reserving the spelling or maintaining a second pattern approximation.
     fn current_tokens_begin_binding_condition(&self) -> bool {
@@ -7777,7 +7903,7 @@ impl<'code> Parser<'code> {
         probe
             .consume_current_token()
             .expect("a classified let introducer must be consumable");
-        probe.parse_simple_binding_pattern().is_ok()
+        probe.parse_binding_pattern().is_ok()
             && probe.current_token_kind() == Some(&TokenKind::Equals)
     }
 
@@ -8548,8 +8674,7 @@ mod tests {
         let StatementSyntax::Binding(binding) = &function.body().statements()[0] else {
             panic!("function body statement should be a binding");
         };
-        let SimpleBindingPatternAtomSyntax::Identifier(identifier) = binding.pattern().atom()
-        else {
+        let BindingPatternKindSyntax::Identifier(identifier) = binding.pattern().kind() else {
             panic!("binding pattern should retain its identifier");
         };
 

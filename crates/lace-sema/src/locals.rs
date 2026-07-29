@@ -14,6 +14,13 @@
 //! places, so mutability is durable semantic meaning rather than a parser-only
 //! spelling.
 //!
+//! A binding pattern retains the relationship between one evaluated
+//! initializer and the local places extracted from it. Tuple patterns preserve
+//! the structural product type and ordinal child order; named leaves preserve
+//! their exact stored types and identities; wildcard leaves preserve only
+//! source extent. Later phases can therefore traverse checked pattern meaning
+//! without reconstructing it from source syntax or repeating type analysis.
+//!
 //! Aggregate places retain a flattened, local-rooted path rather than
 //! collapsing member access into a value. Every root-to-leaf edge carries its
 //! exact nominal field or tuple ordinal, input and output types, and source
@@ -202,18 +209,22 @@ impl HIRLocalBinding {
     }
 }
 
-/// The checked pattern of one simple binding statement.
+/// The checked pattern of one binding statement.
 ///
 /// A named pattern contains the local storage introduced after its initializer
 /// finishes. A wildcard pattern records only its source extent: it evaluates
 /// the same kind of initializer but structurally cannot allocate local identity
-/// or storage.
+/// or storage. A tuple pattern retains its canonical structural type and child
+/// order so lowering can decompose one initializer value without re-running
+/// source type analysis.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HIRBindingPattern {
     /// A source name that introduces one typed, identity-bearing local place.
     Named(HIRLocalBinding),
     /// An explicit request to evaluate an initializer without storing its value.
     Wildcard { span: Span },
+    /// An irrefutable structural product decomposition.
+    Tuple(HIRTupleBindingPattern),
 }
 
 impl HIRBindingPattern {
@@ -222,19 +233,91 @@ impl HIRBindingPattern {
         match self {
             Self::Named(binding) => binding.pattern_span(),
             Self::Wildcard { span } => *span,
+            Self::Tuple(tuple) => tuple.span(),
         }
     }
 
-    /// Returns the local introduced by this pattern, if it has a source name.
+    /// Returns the local introduced by this pattern when it is one named leaf.
     pub fn introduced_local(&self) -> Option<&HIRLocalBinding> {
         match self {
             Self::Named(binding) => Some(binding),
+            Self::Wildcard { .. } | Self::Tuple(_) => None,
+        }
+    }
+
+    /// Returns all named leaves in source pattern order.
+    pub fn introduced_locals(&self) -> Vec<&HIRLocalBinding> {
+        let mut locals = Vec::new();
+        self.collect_introduced_locals(&mut locals);
+        locals
+    }
+
+    fn collect_introduced_locals<'pattern>(
+        &'pattern self,
+        locals: &mut Vec<&'pattern HIRLocalBinding>,
+    ) {
+        match self {
+            Self::Named(binding) => locals.push(binding),
+            Self::Wildcard { .. } => {}
+            Self::Tuple(tuple) => {
+                for element in tuple.elements() {
+                    element.collect_introduced_locals(locals);
+                }
+            }
+        }
+    }
+
+    /// Returns the canonical data type demanded by a value-bearing pattern.
+    ///
+    /// Wildcards deliberately return `None`: they neither create storage nor
+    /// need a projected runtime value when nested in a tuple.
+    pub fn checked_type(&self) -> Option<CheckedTypeTerm> {
+        match self {
+            Self::Named(binding) => Some(binding.stored_type()),
             Self::Wildcard { .. } => None,
+            Self::Tuple(tuple) => Some(tuple.checked_type()),
         }
     }
 }
 
-/// A checked simple binding pattern and initializer.
+/// Checked structure of one tuple binding pattern.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HIRTupleBindingPattern {
+    span: Span,
+    checked_type: CheckedTypeTerm,
+    elements: Vec<HIRBindingPattern>,
+}
+
+impl HIRTupleBindingPattern {
+    pub(super) fn new(
+        span: Span,
+        checked_type: CheckedTypeTerm,
+        elements: Vec<HIRBindingPattern>,
+    ) -> Self {
+        Self {
+            span,
+            checked_type,
+            elements,
+        }
+    }
+
+    /// Returns the source extent of the complete tuple pattern.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the exact canonical structural tuple type being decomposed.
+    pub fn checked_type(&self) -> CheckedTypeTerm {
+        self.checked_type
+    }
+
+    /// Returns checked child patterns in logical tuple order.
+    pub fn elements(&self) -> &[HIRBindingPattern] {
+        &self.elements
+    }
+}
+
+/// A checked binding pattern and initializer.
 ///
 /// The pattern determines whether a data-valued initializer is stored or
 /// discarded. A wildcard may also retain a checked compile-time term because
@@ -269,7 +352,7 @@ impl HIRBindingStatement {
         self.span
     }
 
-    /// Returns the checked named or wildcard pattern applied to the initializer.
+    /// Returns the complete checked binding pattern applied to the initializer.
     pub fn pattern(&self) -> &HIRBindingPattern {
         &self.pattern
     }
