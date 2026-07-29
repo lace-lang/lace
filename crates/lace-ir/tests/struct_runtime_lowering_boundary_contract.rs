@@ -6,10 +6,11 @@
 //! lowerable returns a structured capability error. Neither path fabricates a
 //! source-language restriction or exposes a partial program.
 //!
-//! Runtime-readiness gaps are transitive through by-value fields. Several root
-//! structs can therefore lead to the same unsupported terminal field. The
-//! boundary diagnoses that terminal source fact once, using its retained field
-//! annotation and checked type instead of repeating one error per traversal.
+//! Runtime-readiness gaps are transitive through by-value fields and structural
+//! tuple elements. Several root structs can therefore lead to the same
+//! unsupported leaf contained by one terminal field. The boundary diagnoses
+//! that terminal source fact once, using its retained field annotation and leaf
+//! type instead of repeating one error per traversal.
 //!
 
 use lace_ir::{lower_checked_program, GenericLIRDeclarationKind};
@@ -74,11 +75,42 @@ fn transitive_unsupported_readiness_diagnoses_each_terminal_field_once() {
     };
     assert_eq!(
         diagnostic.message(),
-        "generic LIR cannot represent a struct field's runtime type"
+        "generic LIR cannot represent a runtime type contained by a struct field"
     );
     assert_eq!(
         diagnostic.primary().message(),
-        "field type `Int` is outside the current generic-LIR runtime vocabulary"
+        "this field contains runtime type `Int`, which is outside the current generic-LIR runtime vocabulary"
+    );
+    assert_eq!(
+        diagnostic.primary().span(),
+        terminal_field.annotation_span()
+    );
+}
+
+#[test]
+fn tuple_transparent_gaps_diagnose_the_contained_leaf_at_its_owning_field_once() {
+    let checked = checked_program(
+        "struct Payload {\n\
+             let values: Tuple<Int32, Tuple<Unit, Int>>\n\
+         }\n\
+         struct First { let payload: Payload }\n\
+         struct Second { let payload: Payload }\n",
+    );
+    let terminal_field = &struct_named(&checked, "Payload").fields()[0];
+
+    let error = lower_checked_program(&checked)
+        .expect_err("an unsupported tuple element must prevent LIR publication");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("all tuple-transparent paths should converge on one field diagnostic");
+    };
+
+    assert_eq!(
+        diagnostic.message(),
+        "generic LIR cannot represent a runtime type contained by a struct field"
+    );
+    assert_eq!(
+        diagnostic.primary().message(),
+        "this field contains runtime type `Int`, which is outside the current generic-LIR runtime vocabulary"
     );
     assert_eq!(
         diagnostic.primary().span(),

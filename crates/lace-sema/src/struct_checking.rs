@@ -20,8 +20,10 @@ use super::*;
 
 /// One owner-qualified by-value edge in the checked containment graph.
 ///
-/// The field identity supplies both source provenance and a stable ordering;
-/// the target is already alias-normalized by signature checking.
+/// The field identity supplies source provenance. Stable edge order comes from
+/// field declaration order followed by tuple-element preorder; multiple edges
+/// may therefore share one field identity. The target is already
+/// alias-normalized by signature checking.
 ///
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct StructContainmentEdge {
@@ -47,9 +49,10 @@ impl StructContainmentGraph {
     fn new(types: &TypeStore, signatures: Vec<StructSignature>) -> Self {
         let mut edges = vec![Vec::new(); signatures.len()];
 
-        // Field order is the canonical edge order. Retaining it here makes SCC
-        // witnesses and the first unsupported path independent of hash-table
-        // iteration or source-query demand order.
+        // Field declaration order followed by recursive tuple-element preorder
+        // is the canonical edge order. Retaining it here makes SCC witnesses
+        // and the first unsupported path independent of hash-table iteration
+        // or source-query demand order.
         //
         for (expected_index, signature) in signatures.iter().enumerate() {
             let owner = signature.structure().index();
@@ -58,16 +61,13 @@ impl StructContainmentGraph {
                 "containment graphs require signatures in nominal identity order"
             );
             for field in signature.fields() {
-                if let Some(TypeData::Struct(target)) = types.data(field.checked_type().type_id()) {
-                    assert!(
-                        target.index() < signatures.len(),
-                        "a checked struct field targets a local indexed nominal identity"
-                    );
-                    edges[owner].push(StructContainmentEdge {
-                        field: field.field(),
-                        target,
-                    });
-                }
+                collect_struct_containment_edges(
+                    types,
+                    field.checked_type(),
+                    field.field(),
+                    signatures.len(),
+                    &mut edges[owner],
+                );
             }
         }
 
@@ -150,6 +150,41 @@ impl StructContainmentGraph {
             "a cyclic strongly connected component has a canonical witness"
         );
         path
+    }
+}
+
+/// Collects nominal children reached through transparent tuple structure.
+///
+/// Tuples contribute no nominal edge identity of their own, so every nested
+/// struct reached through one stored field retains that owning `FieldID`.
+/// Element preorder is significant: it defines deterministic traversal and
+/// cycle-witness choice without exposing tuple ordinals in field-path evidence.
+/// Target pointer pointees deliberately remain outside this by-value walk.
+///
+fn collect_struct_containment_edges(
+    types: &TypeStore,
+    checked_type: CheckedTypeTerm,
+    field: FieldID,
+    structure_count: usize,
+    edges: &mut Vec<StructContainmentEdge>,
+) {
+    match types.data(checked_type.type_id()) {
+        Some(TypeData::Struct(target)) => {
+            assert!(
+                target.index() < structure_count,
+                "a checked struct field targets a local indexed nominal identity"
+            );
+            edges.push(StructContainmentEdge { field, target });
+        }
+        Some(TypeData::Tuple(tuple)) => {
+            let tuple = types
+                .tuple_type(tuple)
+                .expect("a checked tuple type retains program-owned structure");
+            for element in tuple.elements() {
+                collect_struct_containment_edges(types, *element, field, structure_count, edges);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -587,75 +622,42 @@ fn classify_runtime_structure(
     let mut first_gap = None;
     let mut has_poisoned_dependency = signature.contains_error();
 
-    // Next, inspect fields in declaration order. Built-in and authenticated
-    // target carrier values close immediately. A nominal child contributes its
-    // transitive result; only the first unsupported path is retained so
-    // diagnostics remain deterministic. Every other valid data type is a
-    // checked source type outside the current runtime-ready closure.
+    // Next, inspect fields in declaration order and tuple elements in preorder.
+    // A nominal child contributes its transitive field suffix, while structural
+    // tuple layers deliberately add no public path component. Only the first
+    // unsupported leaf is retained, but traversal continues so poison from a
+    // later child can dominate that backend capability gap.
     //
     for field in signature.fields() {
-        let checked_type = field.checked_type();
-        if checked_type.contains_error() {
-            has_poisoned_dependency = true;
-            continue;
-        }
-        if types.is_builtin(checked_type, BuiltinType::Unit)
-            || types.is_builtin(checked_type, BuiltinType::Bool)
-            || types.is_builtin(checked_type, BuiltinType::Int32)
-        {
-            continue;
-        }
-
-        match types.data(checked_type.type_id()) {
-            Some(TypeData::TargetCarrier(_) | TypeData::TargetPointer(_)) => {
-                // Authenticated target carriers now belong to the executable
-                // runtime closure. Pointer pointees are type evidence rather
-                // than by-value containment edges, so the pointer value closes
-                // this field without traversing its pointee.
-            }
-            Some(TypeData::Struct(child)) => {
-                match classify_runtime_structure(
-                    child.index(),
-                    graph,
-                    cyclic,
-                    types,
-                    structures,
-                    memo,
-                    active,
-                ) {
-                    StructRuntimeReadiness::Ready => {}
-                    StructRuntimeReadiness::Unsupported(child_gap) => {
-                        if first_gap.is_none() {
-                            let mut field_path =
-                                Vec::with_capacity(child_gap.field_path().len() + 1);
-                            field_path.push(field.field());
-                            field_path.extend_from_slice(child_gap.field_path());
-                            first_gap = Some(StructRuntimeGap::new(
-                                structures,
-                                types,
-                                &graph.signatures,
-                                signature.structure(),
-                                field_path,
-                                child_gap.unsupported_type(),
-                            ));
-                        }
-                    }
-                    StructRuntimeReadiness::Poisoned => has_poisoned_dependency = true,
-                }
-            }
-            _ if types.is_data_type(checked_type) => {
+        match classify_runtime_type(
+            field.checked_type(),
+            graph,
+            cyclic,
+            types,
+            structures,
+            memo,
+            active,
+        ) {
+            RuntimeTypeReadiness::Ready => {}
+            RuntimeTypeReadiness::Unsupported {
+                field_path,
+                unsupported_type,
+            } => {
                 if first_gap.is_none() {
+                    let mut rooted_path = Vec::with_capacity(field_path.len() + 1);
+                    rooted_path.push(field.field());
+                    rooted_path.extend(field_path);
                     first_gap = Some(StructRuntimeGap::new(
                         structures,
                         types,
                         &graph.signatures,
                         signature.structure(),
-                        vec![field.field()],
-                        checked_type,
+                        rooted_path,
+                        unsupported_type,
                     ));
                 }
             }
-            _ => has_poisoned_dependency = true,
+            RuntimeTypeReadiness::Poisoned => has_poisoned_dependency = true,
         }
     }
 
@@ -674,6 +676,97 @@ fn classify_runtime_structure(
     };
     memo[index] = Some(readiness.clone());
     readiness
+}
+
+/// Runtime-readiness evidence for one structural type subtree.
+///
+/// The retained field path begins only after any tuple layers at the current
+/// position. An empty path therefore means that the unsupported leaf occurs
+/// directly inside the owning field's tuple structure.
+///
+enum RuntimeTypeReadiness {
+    Ready,
+    Unsupported {
+        field_path: Vec<FieldID>,
+        unsupported_type: CheckedTypeTerm,
+    },
+    Poisoned,
+}
+
+/// Classifies one type recursively without crossing pointer pointees.
+///
+fn classify_runtime_type(
+    checked_type: CheckedTypeTerm,
+    graph: &StructContainmentGraph,
+    cyclic: &[bool],
+    types: &TypeStore,
+    structures: &StructStore,
+    memo: &mut [Option<StructRuntimeReadiness>],
+    active: &mut [bool],
+) -> RuntimeTypeReadiness {
+    if checked_type.contains_error() {
+        return RuntimeTypeReadiness::Poisoned;
+    }
+    if types.is_builtin(checked_type, BuiltinType::Unit)
+        || types.is_builtin(checked_type, BuiltinType::Bool)
+        || types.is_builtin(checked_type, BuiltinType::Int32)
+    {
+        return RuntimeTypeReadiness::Ready;
+    }
+
+    match types.data(checked_type.type_id()) {
+        Some(TypeData::TargetCarrier(_) | TypeData::TargetPointer(_)) => {
+            // A pointer value is a ready carrier; its pointee is type evidence,
+            // not by-value storage nested inside this aggregate.
+            RuntimeTypeReadiness::Ready
+        }
+        Some(TypeData::Struct(child)) => match classify_runtime_structure(
+            child.index(),
+            graph,
+            cyclic,
+            types,
+            structures,
+            memo,
+            active,
+        ) {
+            StructRuntimeReadiness::Ready => RuntimeTypeReadiness::Ready,
+            StructRuntimeReadiness::Unsupported(gap) => RuntimeTypeReadiness::Unsupported {
+                field_path: gap.field_path().to_vec(),
+                unsupported_type: gap.unsupported_type(),
+            },
+            StructRuntimeReadiness::Poisoned => RuntimeTypeReadiness::Poisoned,
+        },
+        Some(TypeData::Tuple(tuple)) => {
+            let tuple = types
+                .tuple_type(tuple)
+                .expect("runtime classification follows a program-owned tuple");
+            let mut first_gap = None;
+            let mut has_poisoned_element = false;
+            for element in tuple.elements() {
+                match classify_runtime_type(
+                    *element, graph, cyclic, types, structures, memo, active,
+                ) {
+                    RuntimeTypeReadiness::Ready => {}
+                    gap @ RuntimeTypeReadiness::Unsupported { .. } => {
+                        if first_gap.is_none() {
+                            first_gap = Some(gap);
+                        }
+                    }
+                    RuntimeTypeReadiness::Poisoned => has_poisoned_element = true,
+                }
+            }
+            if has_poisoned_element {
+                RuntimeTypeReadiness::Poisoned
+            } else {
+                first_gap.unwrap_or(RuntimeTypeReadiness::Ready)
+            }
+        }
+        _ if types.is_data_type(checked_type) => RuntimeTypeReadiness::Unsupported {
+            field_path: Vec::new(),
+            unsupported_type: checked_type,
+        },
+        _ => RuntimeTypeReadiness::Poisoned,
+    }
 }
 
 /// Recursively classifies one acyclic root under the initial copyable closure.
@@ -712,74 +805,40 @@ fn classify_copyable_structure(
     let mut first_gap = None;
     let mut has_poisoned_dependency = signature.contains_error();
 
-    // Traverse fields in their stable declaration order. Initial built-ins and
-    // authenticated target carriers close immediately; nominal members
-    // contribute their transitive proof. Retaining only the first outside path
-    // makes the proof boundary deterministic without claiming that later
-    // fields belong to the closure.
+    // Traverse fields in declaration order and tuple elements in preorder.
+    // Tuple structure is transparent to the public field path, but each
+    // element participates recursively in the copyability proof.
     //
     for field in signature.fields() {
-        let checked_type = field.checked_type();
-        if checked_type.contains_error() {
-            has_poisoned_dependency = true;
-            continue;
-        }
-        if types.is_builtin(checked_type, BuiltinType::Unit)
-            || types.is_builtin(checked_type, BuiltinType::Bool)
-            || types.is_builtin(checked_type, BuiltinType::Int32)
-        {
-            continue;
-        }
-
-        match types.data(checked_type.type_id()) {
-            Some(TypeData::TargetCarrier(_) | TypeData::TargetPointer(_)) => {
-                // Target integers and opaque pointer carrier values are
-                // copyable. Copying a pointer does not recursively copy or
-                // otherwise classify its foreign pointee.
-            }
-            Some(TypeData::Struct(child)) => {
-                match classify_copyable_structure(
-                    child.index(),
-                    graph,
-                    cyclic,
-                    types,
-                    structures,
-                    memo,
-                    active,
-                ) {
-                    StructCopyableClosureMembership::Member => {}
-                    StructCopyableClosureMembership::Outside(child_gap) => {
-                        if first_gap.is_none() {
-                            let mut field_path =
-                                Vec::with_capacity(child_gap.field_path().len() + 1);
-                            field_path.push(field.field());
-                            field_path.extend_from_slice(child_gap.field_path());
-                            first_gap = Some(StructCopyableClosureGap::new(
-                                structures,
-                                types,
-                                &graph.signatures,
-                                signature.structure(),
-                                field_path,
-                                child_gap.outside_type(),
-                            ));
-                        }
-                    }
-                    StructCopyableClosureMembership::Poisoned => has_poisoned_dependency = true,
-                }
-            }
-            _ if types.is_data_type(checked_type) => {
+        match classify_copyable_type(
+            field.checked_type(),
+            graph,
+            cyclic,
+            types,
+            structures,
+            memo,
+            active,
+        ) {
+            CopyableTypeMembership::Member => {}
+            CopyableTypeMembership::Outside {
+                field_path,
+                outside_type,
+            } => {
                 if first_gap.is_none() {
+                    let mut rooted_path = Vec::with_capacity(field_path.len() + 1);
+                    rooted_path.push(field.field());
+                    rooted_path.extend(field_path);
                     first_gap = Some(StructCopyableClosureGap::new(
                         structures,
                         types,
                         &graph.signatures,
                         signature.structure(),
-                        vec![field.field()],
-                        checked_type,
+                        rooted_path,
+                        outside_type,
                     ));
                 }
             }
-            _ => has_poisoned_dependency = true,
+            CopyableTypeMembership::Poisoned => has_poisoned_dependency = true,
         }
     }
 
@@ -798,4 +857,95 @@ fn classify_copyable_structure(
     };
     memo[index] = Some(membership.clone());
     membership
+}
+
+/// Copyability evidence for one structural type subtree.
+///
+enum CopyableTypeMembership {
+    Member,
+    Outside {
+        field_path: Vec<FieldID>,
+        outside_type: CheckedTypeTerm,
+    },
+    Poisoned,
+}
+
+/// Classifies one type under the initial recursive copyable closure.
+///
+/// This remains separate from runtime readiness even though the present leaf
+/// sets coincide. A later runtime-supported move-only carrier can then change
+/// copyability without altering representation readiness.
+///
+fn classify_copyable_type(
+    checked_type: CheckedTypeTerm,
+    graph: &StructContainmentGraph,
+    cyclic: &[bool],
+    types: &TypeStore,
+    structures: &StructStore,
+    memo: &mut [Option<StructCopyableClosureMembership>],
+    active: &mut [bool],
+) -> CopyableTypeMembership {
+    if checked_type.contains_error() {
+        return CopyableTypeMembership::Poisoned;
+    }
+    if types.is_builtin(checked_type, BuiltinType::Unit)
+        || types.is_builtin(checked_type, BuiltinType::Bool)
+        || types.is_builtin(checked_type, BuiltinType::Int32)
+    {
+        return CopyableTypeMembership::Member;
+    }
+
+    match types.data(checked_type.type_id()) {
+        Some(TypeData::TargetCarrier(_) | TypeData::TargetPointer(_)) => {
+            // Copying the pointer carrier copies no pointee storage and grants
+            // no ownership of the foreign object.
+            CopyableTypeMembership::Member
+        }
+        Some(TypeData::Struct(child)) => match classify_copyable_structure(
+            child.index(),
+            graph,
+            cyclic,
+            types,
+            structures,
+            memo,
+            active,
+        ) {
+            StructCopyableClosureMembership::Member => CopyableTypeMembership::Member,
+            StructCopyableClosureMembership::Outside(gap) => CopyableTypeMembership::Outside {
+                field_path: gap.field_path().to_vec(),
+                outside_type: gap.outside_type(),
+            },
+            StructCopyableClosureMembership::Poisoned => CopyableTypeMembership::Poisoned,
+        },
+        Some(TypeData::Tuple(tuple)) => {
+            let tuple = types
+                .tuple_type(tuple)
+                .expect("copyability classification follows a program-owned tuple");
+            let mut first_gap = None;
+            let mut has_poisoned_element = false;
+            for element in tuple.elements() {
+                match classify_copyable_type(
+                    *element, graph, cyclic, types, structures, memo, active,
+                ) {
+                    CopyableTypeMembership::Member => {}
+                    gap @ CopyableTypeMembership::Outside { .. } => {
+                        if first_gap.is_none() {
+                            first_gap = Some(gap);
+                        }
+                    }
+                    CopyableTypeMembership::Poisoned => has_poisoned_element = true,
+                }
+            }
+            if has_poisoned_element {
+                CopyableTypeMembership::Poisoned
+            } else {
+                first_gap.unwrap_or(CopyableTypeMembership::Member)
+            }
+        }
+        _ if types.is_data_type(checked_type) => CopyableTypeMembership::Outside {
+            field_path: Vec::new(),
+            outside_type: checked_type,
+        },
+        _ => CopyableTypeMembership::Poisoned,
+    }
 }

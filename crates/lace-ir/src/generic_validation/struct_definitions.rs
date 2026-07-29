@@ -5,11 +5,13 @@
 //! validator independently seals that translated graph: declarations and type
 //! terms must point back to their exact nominal definition, fields must match
 //! their owner-local positions, and every logical layout path must end in an
-//! admitted logical leaf without a by-value containment cycle. `Unit`, `Bool`,
-//! `Int32`, authenticated target integers, and opaque raw or recursively typed
-//! target pointers can enter sealed monomorphic LIR. Pointer pointees are not
-//! by-value containment edges: this validator preserves their authenticated
-//! recursive type terms without treating them as stored nominal children.
+//! admitted logical leaf without a by-value containment cycle. Structural
+//! tuples recurse through their elements in order while retaining no nominal
+//! identity of their own. `Unit`, `Bool`, `Int32`, authenticated target
+//! integers, and opaque raw or recursively typed target pointers can enter
+//! sealed monomorphic LIR. Pointer pointees are not by-value containment edges:
+//! this validator preserves their authenticated recursive type terms without
+//! treating them as stored nominal children.
 //!
 //! Readiness is proved from the retained definitions rather than copied as a
 //! boolean. That keeps this boundary capable of detecting a lowering bug that
@@ -234,16 +236,7 @@ fn assert_stored_field<'name>(
         field.annotation_span(),
         "a stored-field declaration span contains its type annotation",
     );
-    if let RuntimeCarrier::Struct(child) = runtime_carrier(program, field.declared_type()) {
-        let child_definition = program
-            .struct_definition(child)
-            .expect("a struct-valued field names a local nominal definition");
-        assert_eq!(
-            field.declared_type(),
-            child_definition.type_(),
-            "a struct-valued field uses its target's canonical nominal type"
-        );
-    }
+    assert_runtime_type_is_well_formed(program, field.declared_type());
 }
 
 /// Recomputes and proves the complete by-value containment graph acyclic.
@@ -281,6 +274,8 @@ enum RuntimeCarrier {
     /// A target-owned logical leaf with no nominal by-value containment edge.
     TargetOwned,
     Struct(GenericLIRStructID),
+    /// A structural product whose elements require recursive validation.
+    Tuple,
 }
 
 /// Classifies one retained type term or rejects a residual unsupported shape.
@@ -318,13 +313,55 @@ fn runtime_carrier(program: &GenericLIRProgram, type_: GenericLIRType) -> Runtim
         GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::NominalStructType(
             structure,
         )) => RuntimeCarrier::Struct(*structure),
+        GenericLIRCompileTimeTermKind::TupleType { .. } => RuntimeCarrier::Tuple,
         GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::TargetCarrierType(_))
         | GenericLIRCompileTimeTermKind::TargetPointerType { .. } => RuntimeCarrier::TargetOwned,
         _ => {
             panic!(
-                "stored-field types are alias-normalized Unit, Bool, Int32, authenticated target carriers or pointers, or nominal structs"
+                "stored-field types are alias-normalized Unit, Bool, Int32, authenticated target carriers or pointers, nominal structs, or structural tuples over those types"
             )
         }
+    }
+}
+
+/// Proves one complete stored type tree belongs to the admitted runtime subset.
+///
+/// Nominal leaves must be the exact canonical type of a retained definition.
+/// Tuple nodes recursively validate every ordered child. Pointer nodes close
+/// without visiting their pointee because pointee structure is not stored by
+/// value in the enclosing aggregate.
+///
+fn assert_runtime_type_is_well_formed(program: &GenericLIRProgram, type_: GenericLIRType) {
+    match runtime_carrier(program, type_) {
+        RuntimeCarrier::Struct(child) => {
+            let child_definition = program
+                .struct_definition(child)
+                .expect("a struct-valued field names a local nominal definition");
+            assert_eq!(
+                type_,
+                child_definition.type_(),
+                "a struct-valued field uses its target's canonical nominal type"
+            );
+        }
+        RuntimeCarrier::Tuple => {
+            let term = program
+                .term(type_.term())
+                .expect("a tuple-valued field type belongs to its generic LIR program");
+            let GenericLIRCompileTimeTermKind::TupleType { elements } = term.kind() else {
+                unreachable!("runtime carrier classification identified tuple structure")
+            };
+            assert!(
+                !elements.is_empty(),
+                "Unit is the only generic-LIR representation of the empty tuple type"
+            );
+            for element in elements {
+                assert_runtime_type_is_well_formed(program, *element);
+            }
+        }
+        RuntimeCarrier::Unit
+        | RuntimeCarrier::Bool
+        | RuntimeCarrier::Int32
+        | RuntimeCarrier::TargetOwned => {}
     }
 }
 
@@ -354,14 +391,41 @@ fn assert_acyclic_layout(
         .struct_definition(structure)
         .expect("layout traversal follows local nominal definitions");
     for field in definition.fields() {
-        if let RuntimeCarrier::Struct(child) = runtime_carrier(program, field.declared_type()) {
+        assert_acyclic_type(program, field.declared_type(), states);
+    }
+    states[structure.index()] = TraversalState::Complete;
+}
+
+/// Traverses nominal children through tuple structure and no other carrier.
+///
+fn assert_acyclic_type(
+    program: &GenericLIRProgram,
+    type_: GenericLIRType,
+    states: &mut [TraversalState],
+) {
+    match runtime_carrier(program, type_) {
+        RuntimeCarrier::Struct(child) => {
             program
                 .struct_definition(child)
                 .expect("layout containment edges resolve local nominal definitions");
             assert_acyclic_layout(program, child, states);
         }
+        RuntimeCarrier::Tuple => {
+            let term = program
+                .term(type_.term())
+                .expect("layout traversal follows program-owned tuple structure");
+            let GenericLIRCompileTimeTermKind::TupleType { elements } = term.kind() else {
+                unreachable!("runtime carrier classification identified tuple structure")
+            };
+            for element in elements {
+                assert_acyclic_type(program, *element, states);
+            }
+        }
+        RuntimeCarrier::Unit
+        | RuntimeCarrier::Bool
+        | RuntimeCarrier::Int32
+        | RuntimeCarrier::TargetOwned => {}
     }
-    states[structure.index()] = TraversalState::Complete;
 }
 
 #[cfg(test)]
@@ -451,8 +515,40 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "nominal struct by-value containment is acyclic")]
+    fn publication_recomputes_layout_through_tuple_structure() {
+        let mut program = lower(
+            "struct Value { let item: Int32 }\n\
+             func carry(value: Tuple<Value>) -> Unit { return }\n",
+        );
+        let tuple_type = program.functions()[0].parameters()[0].type_();
+        let mut definition = program.struct_definitions()[0].clone();
+        definition.fields[0].declared_type = tuple_type;
+        program.replace_test_struct_definition(definition);
+
+        assert_struct_definitions_are_well_formed(&program);
+    }
+
+    #[test]
     #[should_panic(
-        expected = "stored-field types are alias-normalized Unit, Bool, Int32, authenticated target carriers or pointers, or nominal structs"
+        expected = "stored-field types are alias-normalized Unit, Bool, Int32, authenticated target carriers or pointers, nominal structs, or structural tuples over those types"
+    )]
+    fn publication_rejects_an_unsupported_tuple_element() {
+        let mut program = lower(
+            "struct Value { let item: Int32 }\n\
+             func carry(value: Tuple<Int>) -> Unit { return }\n",
+        );
+        let tuple_type = program.functions()[0].parameters()[0].type_();
+        let mut definition = program.struct_definitions()[0].clone();
+        definition.fields[0].declared_type = tuple_type;
+        program.replace_test_struct_definition(definition);
+
+        assert_struct_definitions_are_well_formed(&program);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "stored-field types are alias-normalized Unit, Bool, Int32, authenticated target carriers or pointers, nominal structs, or structural tuples over those types"
     )]
     fn publication_rejects_an_unsupported_field_that_bypasses_semantic_preflight() {
         let mut program = lower(

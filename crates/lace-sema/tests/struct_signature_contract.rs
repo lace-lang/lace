@@ -4,9 +4,11 @@
 //! conflating nominal containment with physical layout. The resulting facts
 //! preserve field order and identity, define a dedicated labeled memberwise
 //! constructor, and feed whole-program analyses for the initial runtime and
-//! copyable closures. Invalid annotations and containment cycles remain source
-//! diagnostics; a valid type outside either prototype closure remains checked
-//! semantic meaning and is classified by the corresponding closure fact.
+//! copyable closures. Those analyses recurse through tuple structure while
+//! retaining only nominal fields in public gap evidence. Invalid annotations
+//! and containment cycles remain source diagnostics; a valid type outside
+//! either prototype closure remains checked semantic meaning and is classified
+//! by the corresponding closure fact.
 //!
 
 #[path = "support/kernel_environment.rs"]
@@ -238,6 +240,28 @@ fn a_zero_field_struct_is_ready_copyable_and_has_a_zero_parameter_constructor() 
 }
 
 #[test]
+fn tuple_fields_recursively_admit_ready_nominal_and_zero_sized_elements() {
+    let checked = check(
+        "struct Leaf { let value: Int32 }\n\
+         struct Product {\n\
+             let mixed: Tuple<Int32, Unit, Leaf>\n\
+             let markers: Tuple<Unit, Unit>\n\
+             let nested: Tuple<Tuple<Leaf>, Bool>\n\
+         }\n",
+    );
+    let (_, product) = unique_struct_named(&checked, "Product");
+
+    assert_eq!(
+        checked.struct_runtime_readiness(product),
+        Some(&StructRuntimeReadiness::Ready)
+    );
+    assert_eq!(
+        checked.struct_copyable_closure_membership(product),
+        Some(&StructCopyableClosureMembership::Member)
+    );
+}
+
+#[test]
 fn a_valid_int_field_remains_semantic_meaning_outside_both_prototype_closures() {
     let checked = check(
         "struct Root { let leaf: Leaf }\n\
@@ -273,6 +297,44 @@ fn a_valid_int_field_remains_semantic_meaning_outside_both_prototype_closures() 
         panic!("Root should remain outside the initial copyable closure through Leaf.Int");
     };
     assert_eq!(copyable_gap.root(), root);
+    assert_eq!(copyable_gap.field_path(), &expected_path);
+    assert_eq!(copyable_gap.outside_type(), checked.types().int());
+}
+
+#[test]
+fn tuple_elements_preserve_the_first_unsupported_leaf_and_nominal_field_path() {
+    let checked = check(
+        "struct Root { let payload: Tuple<Unit, Leaf> }\n\
+         struct Leaf { let values: Tuple<Bool, Int, Int32> }\n",
+    );
+    let (_, root) = unique_struct_named(&checked, "Root");
+    let (_, leaf) = unique_struct_named(&checked, "Leaf");
+    let root_definition = checked
+        .structs()
+        .definition(root)
+        .expect("Root should retain its tuple-valued field");
+    let leaf_definition = checked
+        .structs()
+        .definition(leaf)
+        .expect("Leaf should retain its tuple-valued field");
+    let expected_path = [
+        root_definition.fields()[0].id(),
+        leaf_definition.fields()[0].id(),
+    ];
+
+    let Some(StructRuntimeReadiness::Unsupported(runtime_gap)) =
+        checked.struct_runtime_readiness(root)
+    else {
+        panic!("Root should retain the first unsupported tuple element through Leaf");
+    };
+    assert_eq!(runtime_gap.field_path(), &expected_path);
+    assert_eq!(runtime_gap.unsupported_type(), checked.types().int());
+
+    let Some(StructCopyableClosureMembership::Outside(copyable_gap)) =
+        checked.struct_copyable_closure_membership(root)
+    else {
+        panic!("Root should retain the first outside-copyable tuple element through Leaf");
+    };
     assert_eq!(copyable_gap.field_path(), &expected_path);
     assert_eq!(copyable_gap.outside_type(), checked.types().int());
 }
@@ -384,6 +446,51 @@ fn direct_mutual_and_alias_exposed_cycles_choose_deterministic_closing_annotatio
          struct Node { let next: AliasToNode }\n",
         "AliasToNode",
         "containment cycle: Node -> Node",
+    );
+}
+
+#[test]
+fn tuple_mediated_cycles_choose_the_owning_field_annotations() {
+    assert_containment_cycle(
+        "struct Direct { let next: Tuple<Direct> }\n",
+        "Tuple<Direct>",
+        "containment cycle: Direct -> Direct",
+    );
+    assert_containment_cycle(
+        "struct Left { let right: Tuple<Unit, Right> }\n\
+         struct Right { let left: Tuple<Left, Bool> }\n",
+        "Tuple<Left, Bool>",
+        "containment cycle: Left -> Right -> Left",
+    );
+    assert_containment_cycle(
+        "alias WrappedNode = Tuple<Unit, Node>\n\
+         struct Node { let next: WrappedNode }\n",
+        "WrappedNode",
+        "containment cycle: Node -> Node",
+    );
+}
+
+#[test]
+fn tuple_mediated_cycle_poison_dominates_an_earlier_runtime_gap() {
+    let source = "struct Loop {\n\
+                      let unsupported: Int\n\
+                      let next: Tuple<Loop>\n\
+                  }\n";
+    let module = parse_module(source);
+    let error = check_module(module.kernel_input(), module.module())
+        .expect_err("the tuple-mediated cycle should invalidate the declaration");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("the source-invalid cycle should remain the sole diagnostic");
+    };
+
+    assert_eq!(
+        diagnostic.message(),
+        "recursive by-value struct containment"
+    );
+    assert_source_extent(
+        diagnostic.primary().span(),
+        source.rfind("Tuple<Loop>").unwrap(),
+        "Tuple<Loop>",
     );
 }
 

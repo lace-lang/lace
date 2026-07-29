@@ -698,7 +698,7 @@ fn json_generic_lir_lowering_failure_has_its_own_unsupported_domain() {
     assert_eq!(
         failure["message"],
         format!(
-            "failed to lower checked program for {}: generic-LIR lowering failed: generic LIR cannot represent a struct field's runtime type",
+            "failed to lower checked program for {}: generic-LIR lowering failed: generic LIR cannot represent a runtime type contained by a struct field",
             path.display()
         )
     );
@@ -707,11 +707,11 @@ fn json_generic_lir_lowering_failure_has_its_own_unsupported_domain() {
     };
     assert_eq!(
         diagnostic["message"],
-        "generic LIR cannot represent a struct field's runtime type"
+        "generic LIR cannot represent a runtime type contained by a struct field"
     );
     assert_eq!(
         diagnostic["primary"]["message"],
-        "field type `Int` is outside the current generic-LIR runtime vocabulary"
+        "this field contains runtime type `Int`, which is outside the current generic-LIR runtime vocabulary"
     );
     assert_eq!(
         diagnostic["primary"]["source"]["name"],

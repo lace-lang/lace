@@ -374,11 +374,11 @@ fn a_target_pointer_before_an_unsupported_field_preserves_the_real_gap() {
     };
     assert_eq!(
         diagnostic.message(),
-        "generic LIR cannot represent a struct field's runtime type",
+        "generic LIR cannot represent a runtime type contained by a struct field",
     );
     assert_eq!(
         diagnostic.primary().message(),
-        "field type `Int` is outside the current generic-LIR runtime vocabulary",
+        "this field contains runtime type `Int`, which is outside the current generic-LIR runtime vocabulary",
     );
 }
 

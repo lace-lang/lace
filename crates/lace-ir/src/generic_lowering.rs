@@ -111,9 +111,11 @@ pub fn lower_checked_program(
 /// Returns diagnostics for checked constructs generic LIR cannot represent.
 ///
 /// Struct readiness remains transitive: several enclosing structs may report
-/// the same unsupported terminal field. The terminal [`lace_sema::FieldID`] is
-/// the source fact that needs a remedy, so deduplicating that identity produces
-/// one diagnostic without discarding its exact annotation or checked type.
+/// the same unsupported type contained by one terminal field. Tuple layers are
+/// transparent in the retained nominal field path, so the leaf need not be the
+/// field's exact declared type. The terminal [`lace_sema::FieldID`] is still the
+/// source fact that needs a remedy; deduplicating that identity produces one
+/// diagnostic without discarding its exact annotation or unsupported leaf.
 ///
 fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic> {
     let mut diagnosed_terminal_fields = HashSet::new();
@@ -148,11 +150,11 @@ fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic
                     format_diagnostic_display(&program.types().display(gap.unsupported_type()));
                 diagnostics.push(Diagnostic::new(
                     Severity::Error,
-                    "generic LIR cannot represent a struct field's runtime type",
+                    "generic LIR cannot represent a runtime type contained by a struct field",
                     Label::new(
                         field.annotation_span(),
                         format!(
-                            "field type `{unsupported_type}` is outside the current generic-LIR runtime vocabulary"
+                            "this field contains runtime type `{unsupported_type}`, which is outside the current generic-LIR runtime vocabulary"
                         ),
                     ),
                 )

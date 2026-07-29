@@ -1,9 +1,11 @@
 //! Public contracts for complete nominal struct definitions in generic LIR.
 //!
-//! These tests observe the semantic-to-LIR boundary rather than future
-//! aggregate operations. They prove that definition identity, canonical type
-//! terms, field order, source evidence, mutability, and module presentation all
-//! survive translation before construction or projection instructions exist.
+//! These tests observe the semantic-to-LIR definition boundary independently
+//! from aggregate value operations. They prove that definition identity,
+//! canonical nominal and structural type terms, field order, source evidence,
+//! mutability, and module presentation all survive translation. Recursive tuple
+//! fields additionally prove that structural layers neither erase nominal
+//! children nor collapse nonempty all-Unit products.
 //!
 
 use lace_frontend_test_support::ParsedPlainModule;
@@ -149,6 +151,78 @@ fn ready_definitions_preserve_forward_nominal_fields_and_logical_order() {
         monomorphic.functions()[0].return_type(),
         lace_ir::MonomorphicLIRType::Struct(definition.id())
     );
+}
+
+#[test]
+fn tuple_valued_fields_retain_recursive_structural_types_and_nominal_children() {
+    let lir = lower(
+        "struct Leaf { let value: Int32 }\n\
+         struct Product {\n\
+             let mixed: Tuple<Int32, Unit, Leaf>\n\
+             let markers: Tuple<Unit, Unit>\n\
+             let nested: Tuple<Tuple<Leaf>, Bool>\n\
+         }\n",
+    );
+    let [leaf, product] = lir.struct_definitions() else {
+        panic!("both source structs should retain complete generic-LIR definitions");
+    };
+    let [mixed, markers, nested] = product.fields() else {
+        panic!("Product should preserve all three tuple-valued fields");
+    };
+
+    let GenericLIRCompileTimeTermKind::TupleType {
+        elements: mixed_elements,
+    } = lir
+        .term(mixed.declared_type().term())
+        .expect("the mixed field type should resolve")
+        .kind()
+    else {
+        panic!("the mixed field should retain one structural tuple type");
+    };
+    assert_eq!(mixed_elements.len(), 3);
+    assert_builtin_type(&lir, mixed_elements[0], GenericLIRBuiltinType::Int32);
+    assert_builtin_type(&lir, mixed_elements[1], GenericLIRBuiltinType::Unit);
+    assert_eq!(mixed_elements[2], leaf.type_());
+
+    let GenericLIRCompileTimeTermKind::TupleType {
+        elements: marker_elements,
+    } = lir
+        .term(markers.declared_type().term())
+        .expect("the marker field type should resolve")
+        .kind()
+    else {
+        panic!("the marker field should retain one nonempty structural tuple type");
+    };
+    assert_eq!(marker_elements.len(), 2);
+    assert!(marker_elements.iter().all(|element| {
+        lir.term(element.term()).is_some_and(|term| {
+            term.kind()
+                == &GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::BuiltinType(
+                    GenericLIRBuiltinType::Unit,
+                ))
+        })
+    }));
+
+    let GenericLIRCompileTimeTermKind::TupleType {
+        elements: nested_elements,
+    } = lir
+        .term(nested.declared_type().term())
+        .expect("the nested field type should resolve")
+        .kind()
+    else {
+        panic!("the nested field should retain one outer tuple type");
+    };
+    let GenericLIRCompileTimeTermKind::TupleType {
+        elements: nested_leaf,
+    } = lir
+        .term(nested_elements[0].term())
+        .expect("the nested tuple element type should resolve")
+        .kind()
+    else {
+        panic!("the first outer element should retain its singleton tuple type");
+    };
+    assert_eq!(nested_leaf, &[leaf.type_()]);
+    assert_builtin_type(&lir, nested_elements[1], GenericLIRBuiltinType::Bool);
 }
 
 #[test]

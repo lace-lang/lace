@@ -115,6 +115,59 @@ fn tuple_control_flow_joins_use_materialized_aggregate_phis() {
 }
 
 #[test]
+fn a_struct_tuple_and_nested_struct_form_one_aggregate_layout() {
+    let program = monomorphic_program(
+        "struct Leaf { let value: Int32 }\n\
+         struct Envelope { let payload: Tuple<Unit, Leaf> }\n\
+         func make_leaf(value: Int32) -> Leaf { return Leaf(value: value) }\n\
+         func make_envelope(value: Int32) -> Envelope {\n\
+             return Envelope(payload: ((), make_leaf(value)))\n\
+         }\n\
+         func read(input: Envelope) -> Int32 { return input.payload.1.value }\n",
+    );
+    let llvm_ir = generate_llvm_ir(&program);
+    let object = generate_object(&program);
+    let context = Context::create();
+    let module = parse_llvm_module(&context, &llvm_ir);
+    let leaf_type = llvm_function(
+        &module,
+        function_named(&program, "make_leaf").linkage_name(),
+    )
+    .get_type()
+    .get_return_type()
+    .expect("make_leaf returns one materialized nominal value")
+    .into_struct_type();
+    let envelope_type = llvm_function(
+        &module,
+        function_named(&program, "make_envelope").linkage_name(),
+    )
+    .get_type()
+    .get_return_type()
+    .expect("make_envelope returns one materialized nominal value")
+    .into_struct_type();
+    let envelope_fields = envelope_type.get_field_types();
+    let [payload_type] = envelope_fields.as_slice() else {
+        panic!("Envelope should retain its one logical payload field")
+    };
+    let payload_type = payload_type.into_struct_type();
+    let payload_elements = payload_type.get_field_types();
+    let [unit_type, payload_leaf_type] = payload_elements.as_slice() else {
+        panic!("the structural payload should retain both logical elements")
+    };
+
+    assert_eq!(unit_type.into_struct_type().count_fields(), 0);
+    assert_eq!(
+        payload_leaf_type.into_struct_type(),
+        leaf_type,
+        "a tuple element should retain the exact contained nominal identity"
+    );
+    assert!(
+        !object.is_empty(),
+        "a struct containing a tuple containing a struct should form host object code"
+    );
+}
+
+#[test]
 fn nonempty_all_unit_tuples_keep_distinct_zero_sized_shapes() {
     let program = monomorphic_program(
         "func make_singleton() -> Tuple<Unit> { return Tuple(()) }\n\

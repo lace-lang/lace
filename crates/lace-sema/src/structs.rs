@@ -749,10 +749,11 @@ impl StructSignature {
 ///
 /// Gap values are published semantic evidence, so an owner-safe list of field
 /// identities is insufficient: every edge must be actual by-value containment,
-/// and the terminal field must have the retained checked type. Centralizing the
-/// proof here gives runtime-readiness and copyability gaps the same path
-/// invariant while leaving their distinct closure policies in semantic
-/// checking.
+/// possibly through tuple layers, and the terminal field must contain the
+/// retained checked type through tuple structure alone. Tuple ordinals remain
+/// intentionally absent from this public evidence. Centralizing the proof here
+/// gives runtime-readiness and copyability gaps the same path invariant while
+/// leaving their distinct closure policies in semantic checking.
 ///
 fn assert_checked_struct_field_path(
     structures: &StructStore,
@@ -769,8 +770,9 @@ fn assert_checked_struct_field_path(
     );
 
     // Interpret each field through its owner's identity-ordered signature.
-    // A nonterminal field must name the next owner as its exact nominal type;
-    // the last field must carry the reported terminal type.
+    // A tuple-transparent nonterminal field must contain the next owner by
+    // value; the last field must similarly contain the reported terminal type
+    // without crossing another nominal boundary.
     //
     for (position, field) in field_path.iter().copied().enumerate() {
         let signature = &signatures[field.owner().index()];
@@ -791,16 +793,19 @@ fn assert_checked_struct_field_path(
         );
 
         if let Some(next_field) = field_path.get(position + 1) {
-            assert_eq!(
-                types.data(field_signature.checked_type().type_id()),
-                Some(TypeData::Struct(next_field.owner())),
-                "each nonterminal field must contain the next path owner by value"
+            let next_signature = &signatures[next_field.owner().index()];
+            assert!(
+                type_contains_through_tuples(
+                    types,
+                    field_signature.checked_type(),
+                    next_signature.checked_type(),
+                ),
+                "each nonterminal field must contain the next path owner by value through tuple structure"
             );
         } else {
-            assert_eq!(
-                field_signature.checked_type(),
-                terminal_type,
-                "the terminal field must have the retained checked type"
+            assert!(
+                type_contains_through_tuples(types, field_signature.checked_type(), terminal_type,),
+                "the terminal field must contain the retained checked type through tuple structure"
             );
         }
     }
@@ -812,13 +817,42 @@ fn assert_checked_struct_field_path(
     );
 }
 
+/// Returns whether tuple-only descent reaches one exact checked type.
+///
+/// Nominal structs are opaque to this helper because each nominal transition
+/// must remain explicit in the public `FieldID` path. Pointer pointees are
+/// likewise excluded: they are not by-value containment.
+///
+fn type_contains_through_tuples(
+    types: &TypeStore,
+    containing_type: CheckedTypeTerm,
+    sought_type: CheckedTypeTerm,
+) -> bool {
+    if containing_type == sought_type {
+        return true;
+    }
+
+    let Some(TypeData::Tuple(tuple)) = types.data(containing_type.type_id()) else {
+        return false;
+    };
+    let tuple = types
+        .tuple_type(tuple)
+        .expect("a checked tuple field retains program-owned structure");
+    tuple
+        .elements()
+        .iter()
+        .any(|element| type_contains_through_tuples(types, *element, sought_type))
+}
+
 /// A root-to-leaf path to the first field type outside runtime readiness.
 ///
 /// `field_path` starts with a field owned by `root` and proceeds through nested
-/// by-value struct fields toward the unsupported leaf. The terminal field's
-/// checked type is retained even when that type is valid Lace source surface;
-/// a later lowering diagnostic can therefore explain the current backend gap
-/// without reclassifying the source declaration as ill-typed.
+/// by-value struct fields toward the unsupported leaf. Tuple layers between
+/// those fields are transparent and add no path identity. The terminal field
+/// contains the retained checked type through tuple structure alone, even when
+/// that type is valid Lace source surface; a later lowering diagnostic can
+/// therefore explain the current backend gap without reclassifying the source
+/// declaration as ill-typed.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StructRuntimeGap {
@@ -831,8 +865,9 @@ impl StructRuntimeGap {
     /// Builds a checked, nonempty containment path to one unsupported field type.
     ///
     /// `signatures` must contain every local struct in identity order. Each
-    /// nonterminal field must have the next path owner's nominal type, and the
-    /// final field must have `unsupported_type` exactly.
+    /// nonterminal field must contain the next path owner's nominal type
+    /// through tuple structure, and the final field must similarly contain
+    /// `unsupported_type`.
     ///
     pub(crate) fn new(
         structures: &StructStore,
@@ -899,7 +934,7 @@ impl StructRuntimeGap {
     /// Returns owner-qualified field edges from the root toward the unsupported leaf.
     ///
     /// The path is always nonempty. Its final identity selects the field whose
-    /// checked type equals [`Self::unsupported_type`].
+    /// checked type contains [`Self::unsupported_type`] through tuple structure.
     ///
     pub fn field_path(&self) -> &[FieldID] {
         &self.field_path
@@ -1066,8 +1101,9 @@ impl StructCopyableClosureGap {
     /// Builds a checked path to a type outside the initial copyable closure.
     ///
     /// `signatures` must contain every local struct in identity order. Each
-    /// nonterminal field must have the next path owner's nominal type, and the
-    /// final field must have `outside_type` exactly.
+    /// nonterminal field must contain the next path owner's nominal type
+    /// through tuple structure, and the final field must similarly contain
+    /// `outside_type`.
     ///
     pub(crate) fn new(
         structures: &StructStore,
@@ -1133,8 +1169,8 @@ impl StructCopyableClosureGap {
 
     /// Returns field edges from the root to the first type outside the initial copyable closure.
     ///
-    /// The path is always nonempty, and its final field has
-    /// [`Self::outside_type`] as its checked type.
+    /// The path is always nonempty, and its final field contains
+    /// [`Self::outside_type`] through tuple structure.
     ///
     pub fn field_path(&self) -> &[FieldID] {
         &self.field_path
