@@ -1,0 +1,55 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input}
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 0 -- %{artifact}
+// STDOUT: ""
+// STDERR: ""
+
+// Tuple construction must execute each initializer exactly once in written
+// order before publishing the product value. The explicitly linked sidecar
+// observes value-producing and Unit-producing calls across parenthesized and
+// named construction, while the projections keep every materialized result
+// observable after construction.
+
+import C
+
+foreign("C", symbol: "lace_fixture_observe_tuple_value")
+unsafe func observe_tuple_value(
+    position expected_position: C.Int,
+    value result: C.Int
+) -> C.Int;
+
+foreign("C", symbol: "lace_fixture_observe_tuple_unit")
+unsafe func observe_tuple_unit(position expected_position: C.Int);
+
+foreign("C", symbol: "lace_fixture_tuple_initializer_status")
+unsafe func tuple_initializer_status() -> C.Int;
+
+func main() -> Int32
+{
+    let parenthesized = (
+        unsafe observe_tuple_value(position: 0, value: 11),
+        unsafe observe_tuple_unit(position: 1),
+        unsafe observe_tuple_value(position: 2, value: 13)
+    )
+    let named = Tuple(
+        unsafe observe_tuple_value(position: 3, value: 17),
+        unsafe observe_tuple_unit(position: 4),
+        unsafe observe_tuple_value(position: 5, value: 19)
+    )
+
+    if C.equal(left: parenthesized.0, right: 11) {} else { return 1 }
+    if C.equal(left: parenthesized.2, right: 13) {} else { return 2 }
+    if C.equal(left: named.0, right: 17) {} else { return 3 }
+    if C.equal(left: named.2, right: 19) {} else { return 4 }
+
+    if C.equal(left: unsafe tuple_initializer_status(), right: 0) { return 0 }
+    return 5
+}
