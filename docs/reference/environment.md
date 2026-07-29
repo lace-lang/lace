@@ -64,6 +64,22 @@ type, and a core module is an environment layer. Those uses do not
 by themselves imply that Rust code synthesized a declaration or that generated
 object code needs a host library.
 
+### Aggregate Placement
+
+The structural tuple family's irreducible variable-arity representation role
+is a kernel facility attached to one authenticated, source-backed `Tuple`
+declaration identity. Structural tuple construction and positional projection
+are part of that compiler-owned role because ordinary source has no general
+variadic mechanism with which to express them. Higher-level tuple operations
+that do not require structural privilege belong in ordinary core or library
+source. This narrow boundary does not introduce general generic packs.
+
+`Result` and array declarations and their ordinary operations are core-module
+facilities. A profile may import them automatically, but that policy grants no
+kernel or prelude authority and introduces no native dependency by itself.
+Fixed `Array<N, T>` requires neither an allocator nor a runtime provider;
+future unknown-count storage may add a separately selected runtime contract.
+
 Independent Dependency Axes
 ---------------------------
 

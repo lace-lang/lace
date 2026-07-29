@@ -307,6 +307,13 @@ construction semantics. Code that can see all fields may still use the
 complete constructor, and a public associated function may deliberately
 provide a narrower construction API.
 
+The same provenance rule applies to enum cases contributed by opaque private
+definitions. The implementation still knows one closed case inventory, but a
+client cannot name or inspect a hidden case. A client match therefore requires
+a wildcard or `default` arm unless every inhabited case is visible. Diagnostics
+must account for hidden cases without revealing their names, payload shapes,
+count, source text, or source locations.
+
 ### Module Visibility
 
 Code in module A can see code in module B (within the same package) if B is reachable from A by:

@@ -736,31 +736,51 @@ When multiple `case` labels introduce bindings, the names and types of those bin
 
 ### Exhaustiveness
 
-A `match` must be exhaustive: for every possible value of the matched expression's type, there must be at least one `case` whose pattern matches it.
-If the compiler cannot verify exhaustiveness from the listed patterns, a `default` arm must be provided.
+A `match` must be exhaustive: for every possible value of the matched
+expression's type, there must be at least one `case` whose pattern matches it.
+Alternatives with uninhabited payloads cannot occur and do not require an arm.
+Consequently, an empty `match` is exhaustive when its scrutinee type is
+uninhabited:
+
+```
+match impossible
+{
+}
+```
+
+If the compiler cannot verify exhaustiveness from the listed structural
+patterns, a `default` arm must be provided. A client that cannot see every case
+of an enum must use `default` or `case _` without receiving diagnostics that
+leak private case names, payloads, counts, or source locations.
+
+Duplicate or equivalent arms and arms that can never match are errors rather
+than silent dead code.
 
 ### Case Ordering and Specificity
 
-When all `case` arms of a `match` are written directly (no scrap references), Lace uses **first-match-wins** semantics: the arms are tried in the order they appear, and the first matching arm is taken.
-This is the standard behavior that most programmers expect.
+Lace uses **best-match** semantics. It determines every applicable arm and
+selects the unique arm whose pattern is more specific than every competing
+applicable pattern. Pattern `P` is more specific than pattern `Q` when every
+value matched by `P` is also matched by `Q`, but not vice versa. For example,
+an exact enum-case pattern is more specific than a wildcard or `default`, while
+distinct exact cases are disjoint.
 
-When a `match` contains any scrap-reference arms, the compiler uses **automatic ordering** to determine the evaluation order of all arms (including those not introduced via scraps).
-The compiler finds a total ordering of arms such that:
-
-1. The relative order of arms within each directly-written code block is preserved.
-2. The relative order of scrap definitions for each scrap reference is preserved.
-3. No less-specific arm precedes a more-specific arm in the resulting order (where pattern P is more specific than pattern Q if every value matching P would also match Q, but not vice versa).
-
-If no valid ordering exists that satisfies all three constraints, the compiler reports an ambiguity error.
-When a valid ordering exists, the result is equivalent to first-match-wins with that ordering.
-
-In the common case, this is a "do what I mean" feature: the compiler arranges the arms so that the most specific patterns are tried first, and the programmer can think of the behavior as first-match-wins without worrying about how scrap-contributed arms are interleaved.
+If two or more applicable patterns are incomparable maximal matches, the
+`match` is ambiguous and the compiler rejects it. Source order never breaks the
+tie.
 
 > Note:
 >
-> This hybrid approach is motivated by the literate programming model, where the arms of a `match` may be assembled from scrap definitions in different parts of a document.
-> In that context, the textual order of arms is not necessarily meaningful, and the compiler's automatic ordering provides deterministic behavior regardless of assembly order.
-> For `match` statements written entirely in a single code block, the behavior is simply first-match-wins.
+> Best-match semantics make a `match` independent of whether its arms were
+> written directly or assembled from homogeneous scrap contributions. Idiomatic
+> source still places more-specific patterns before more-general ones so a
+> reader expecting first-match behavior reaches the same conclusion. The
+> on-by-default linter diagnoses misleading order, but reordering arms does not
+> change program meaning.
+
+The initial `match` surface contains statically comparable structural patterns.
+Code that needs predicate tests or guards must use an `if`/`else` cascade until
+those constructs receive a design compatible with best-match selection.
 
 ### No Fall-Through
 
@@ -1056,7 +1076,7 @@ Scrap Reference Statements
 Within a Lace document, a *scrap reference* may appear where a statement or sequence of statements is expected:
 
 ```
-func process(items: Array<_, Item>)
+func process<N: Int>(items: Array<N, Item>)
 {
     <<validate items>>
     <<transform items>>

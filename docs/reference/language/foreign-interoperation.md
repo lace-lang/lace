@@ -148,8 +148,9 @@ does not create source visibility: the initial surface requires an explicit
 a type with a defined foreign object representation. The initial admitted set
 is the authenticated C and POSIX scalar or raw-pointer carriers, aliases that
 normalize to those identities, and recursively validated `C.Ptr<...>` types.
-Ordinary Lace scalars, structs, function types, classifiers, and unconstrained
-generic type parameters do not acquire foreign representation by resemblance.
+Ordinary Lace scalars, tuples, structs, enums, `Result` values, arrays,
+function types, classifiers, and unconstrained generic type parameters do not
+acquire foreign representation by resemblance.
 The argument also cannot be a borrow type, memory-reference type, or access
 qualifier. The initial type is an opaque carrier: Lace can receive it from one
 foreign call and pass it to another, but cannot construct an arbitrary address,
@@ -220,8 +221,10 @@ The corresponding Lace callable types `Func () unsafe -> Unit` and
 Stored Unit is different from a direct value position. It uses a non-`void`,
 zero-sized native storage representation when embedded in an internal Lace
 aggregate. Ordinary Lace aggregate layout is not a C ABI, and the initial
-foreign subset admits neither Unit fields nor Lace structs in foreign
-signatures.
+foreign subset admits neither Unit fields nor Lace tuples, structs, enums,
+results, or arrays in foreign signatures. Inline storage for a fixed array does
+not imply C array layout or pointer decay, and zero-sized Unit elements create
+no foreign address bridge.
 
 ABI Normalization And Symbol Identity
 -------------------------------------
@@ -347,6 +350,8 @@ func unmarked_call(pointer: C.RawPtr) -> Unit
 This first surface does not specify C variadics, aggregate layout, unions,
 bitfields, callbacks, exported Lace functions, C++ ABIs, pointer dereference or
 arithmetic, const qualification, safe lifetime wrappers, or POSIX error
-handling. Later features must extend the checked ABI vocabulary and safety
-obligations explicitly rather than inferring them from C spelling or LLVM
-types.
+handling. A tuple, generic struct, enum, `Result`, or array therefore remains
+outside the foreign-signature closure even when its current LLVM layout
+resembles a C type. Later features must extend the checked ABI vocabulary and
+safety obligations explicitly rather than inferring them from C spelling or
+LLVM types.

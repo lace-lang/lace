@@ -375,7 +375,16 @@ Tuple Types
 -----------
 
 A tuple type groups a fixed number of values of potentially different types into a single compound value.
-The parenthesized syntax `(A, B, C)` is sugar for the named generic type `Tuple<A, B, C>` in the standard library; the two notations are fully interchangeable.
+Lace has one canonical structural tuple family, keyed by the ordered sequence of
+its element types. The parenthesized syntax `(A, B, C)` and the named spelling
+`Tuple<A, B, C>` denote the same canonical type.
+
+`Tuple` is not an ordinary variadic generic. It resolves to one authenticated,
+source-backed declaration whose variable-arity representation role is owned by
+the compiler. Recognizing that declaration by identity rather than spelling
+prevents a user declaration named `Tuple` from acquiring this privilege. The
+tuple facility does not imply general generic packs or user-definable variadic
+types.
 
 ```
 let pair: (Int, String) = (42, "answer")
@@ -394,7 +403,15 @@ All elements are identified by index alone.
 
 A two-or-more-element comma-separated list inside parentheses forms a tuple.
 A single expression in parentheses is a parenthesized expression, not a one-element tuple.
-If a one-element tuple is needed, the explicit `Tuple` constructor can be used: `Tuple(value)`.
+If a one-element tuple is needed, the explicit compiler-owned `Tuple`
+construction operation can be used: `Tuple(value)`.
+
+Tuple construction evaluates every element initializer exactly once, from left
+to right. A tuple value exists only after every initializer continues normally.
+Copying a tuple recursively copies each copyable element and gives the
+destination independent value semantics. Neither the logical element order nor
+the canonical structural identity promises physical offsets, padding, a stable
+Lace calling convention, or a C aggregate ABI.
 
 > Note:
 >
@@ -445,18 +462,9 @@ let rgb: Array<3, Float> = [0.2, 0.5, 0.8]
 let matrix: Array<3, Array<3, Float>> = [[1,0,0], [0,1,0], [0,0,1]]
 ```
 
-The element count `N` is part of the type: `Array<3, Float>` and `Array<4, Float>` are distinct types.
-
-When the element count is not statically known, the wildcard `_` can be used in place of `N`:
-
-```
-let numbers: Array<_, Int> = [1, 2, 3]
-var items: Array<_, String> = ["hello", "world"]
-items.append("!")
-```
-
-`Array<_, T>` is syntactic sugar for an existentially quantified type: it is equivalent to writing `exists N: Int . Array<N, T>`.
-Under this interpretation, the specific element count is part of the *value* rather than part of the type of the variable, so operations that change the element count (such as appending) are permitted.
+The count `N` is a compile-time value of type `Int`, must be nonnegative, and is
+part of the type: `Array<3, Float>` and `Array<4, Float>` are distinct types.
+The array's `count` is an `Int` value equal to `N`.
 
 When an array literal appears in a context without a specific element-count
 constraint, its element count is inferred from the literal. For a non-empty
@@ -466,10 +474,49 @@ count is zero, but it has no element from which to infer an element type and
 therefore requires that type from context:
 
 ```
-let pair = [10, 20]           // Array<2, Int>
-let empty: Array<_, Int> = [] // Array<_, Int>
-let missing = []              // error: no expected element type
+let pair = [10, 20]          // Array<2, Int>
+let empty: Array<0, Int> = []
+let missing = []             // error: no expected element type
 ```
+
+When a fixed-count type is expected, the literal count must equal that count.
+Every element initializer and its required conversion evaluates exactly once,
+from left to right. An array value exists only after all initializers continue
+normally.
+
+Copying an array recursively copies its copyable elements. Later mutation
+through one copy cannot affect another, although an implementation may use
+copy-on-write or another sharing strategy to preserve that behavior.
+
+Ordinary indexing projects an element value or place and performs a bounds
+check. A dynamically out-of-range index traps or panics; it does not return an
+optional or `Result`, and it is not undefined behavior. If the compiler proves
+that an indexing expression must be out of range whenever execution reaches
+it, the program is statically invalid. A separately named fallible operation
+may be added in the future without changing ordinary indexing.
+
+For unequal indices, the projected element storage locations are guaranteed
+not to overlap. This remains true for `Array<N, Unit>`, but it does not require
+zero-sized elements to have distinct storage identities, bytes, addresses, or
+memory locations. The same zero-sized memory location may satisfy the
+non-overlap guarantee because it contains no byte offsets.
+
+The physical array representation may be inline, indirect, shared, or selected
+from `N` and `T`. None of those choices is observable as pointer decay, a
+stable element address, a C array or aggregate ABI, or permission to expose
+Lace-owned storage to foreign code.
+
+#### Unknown-Count Arrays
+
+`Array<_, T>` and `Array [] T` are reserved as the intended unknown-count
+surface of the same broad array abstraction. Their exact semantics are not yet
+specified. In particular, Lace has not selected the rules for existential
+packaging and opening, count-changing repackaging, multidimensional unknown
+counts, storage, allocation, or operations such as `append`.
+
+Until those rules are specified, unknown-count forms are not valid ordinary
+array types. Code should use a fixed `Array<N, T>` or another collection whose
+contract is already defined.
 
 > Note:
 >
@@ -483,13 +530,12 @@ In addition to the generic spelling `Array<N, T>`, Lace provides a bracket synta
 |--------|---------|
 | `Array [N] T` | Fixed-length array of `N` elements of type `T`. Equivalent to `Array<N, T>`. |
 | `Array [N][M] T` | 2D fixed-length array. Sugar for `Array [N] (Array [M] T)` (equivalently, `Array<N, Array<M, T>>`). Dimension order matches indexing order: `a[i][j]` indexes with `i` along `N` and `j` along `M`. |
-| `Array [] T` | Unknown-length array. Sugar for `Array<_, T>`. |
-| `Array [][] T` | 2D unknown-length, **non-ragged**: the implied existentials for unknown dimension lengths are floated all the way out, i.e., `exists N, M . Array [N][M] T`. For a ragged array, use explicit nesting: `Array [] (Array [] T)`. |
+| `Array [] T` | Reserved unknown-count spelling; semantics deferred. |
+| `Array [][] T` | Reserved multidimensional unknown-count spelling; semantics deferred. |
 
 ```
 let rgb: Array [3] Float = [0.2, 0.5, 0.8]
 let identity: Array [3][3] Float = [[1,0,0], [0,1,0], [0,0,1]]
-var items: Array [] String = ["hello", "world"]
 ```
 
 `Array` acts as a semi-keyword (like `Func`), triggering special parsing behavior.
@@ -593,6 +639,12 @@ Examples of uninhabited types:
 
 * An `enum` type with no `case`s.
 * A `struct` or `record` type where the type of any field is uninhabited.
+* An enum specialization for which every case payload is uninhabited.
+
+An enum case with an uninhabited payload cannot occur. Exhaustiveness checking
+therefore ignores that alternative, and an enum with no inhabited cases is
+itself uninhabited. A `match` over any statically uninhabited scrutinee may have
+no arms and is still exhaustive.
 
 Evaluation of an expression whose source type is statically known to be uninhabited cannot produce a value or continue normally.
 Such an expression is implicitly convertible to every other type because the conversion can never execute at runtime.
@@ -618,6 +670,9 @@ func stop() -> Never
 
 let value: Int = stop()
 ```
+
+The special effect normalization involving `Never` does not extend to every
+user-defined uninhabited type. Such a type remains distinct from `Never`.
 
 Function Types
 --------------
@@ -709,7 +764,7 @@ The result type may be a reference or borrow type when the function yields a ref
 This arises most commonly with `property` and `subscript` accessor functions:
 
 ```
-Func (this: Array<_, Int>, index: Int) -> borrow Int
+Func (this: Array<4, Int>, index: Int) -> borrow Int
 ```
 
 ### Effect Clauses
@@ -718,7 +773,7 @@ Between the parameter list and `->`, a function type may include zero or more *e
 
 | Clause | Meaning |
 |--------|---------|
-| `raises X` | The function may raise errors of type `X`. A function type with `raises Never` is equivalent to one without a `raises` clause. |
+| `raises X` | The function may raise errors of type `X`. `Func (X) -> Y` is the canonical shorthand for, and is definitionally equal to, `Func (X) raises Never -> Y`. |
 | `async` | The function may suspend execution (i.e., it may `await` internally). |
 | `accessor` | The function is a coroutine that `yield`s exactly once, as used by `property` and `subscript` accessors. |
 | `unsafe` | Calling the function requires an explicit `unsafe` expression that accepts its documented safety obligations. |
@@ -735,6 +790,12 @@ synchronous, cannot raise, and does not require unsafe authorization merely to
 call it. See [Unsafe Callable Contracts And
 Calls](./foreign-interoperation.md#unsafe-callable-contracts-and-calls) for the
 initial unsafe effect.
+
+The no-`raises` normalization is specific to the canonical `Never` type. It
+does not make `raises SomeOtherUninhabitedType` equivalent to no `raises`
+clause. Nor does it make `Func (X) raises E -> Y` equivalent to
+`Func (X) -> Result<Y, E>`; a future explicit adapter between those signatures
+would be an operation, even if an implementation can eventually make it cheap.
 
 > **TODO:**
 >
@@ -794,13 +855,16 @@ Declarations](./declarations.md#struct-declarations).
 
 #### By-Value Containment
 
-A field of one non-generic struct may store another non-generic struct by
-value. Containment uses the field type's nominal identity and may refer
-forward to a declaration that appears later in the same scope. After aliases
-are resolved, the complete by-value containment graph must be acyclic. A
-direct, mutual, or alias-exposed cycle would require a value to contain itself
-at unbounded depth and is therefore invalid. See [Forward Containment and
-Layout Cycles](./declarations.md#forward-containment-and-layout-cycles).
+An aggregate may store another aggregate by value. Containment uses nominal or
+structural type identity after compile-time arguments are substituted and may
+refer forward to a declaration that appears later in the same scope. After
+aliases are resolved, every required finite by-value layout must be acyclic. A
+direct, mutual, generic-specialization, or alias-exposed cycle would require a
+value to contain itself at unbounded depth and is therefore invalid. The
+initial rule is intentionally conservative even where a zero-count or
+uninhabited component might permit a more refined analysis. See [Forward
+Containment and Layout
+Cycles](./declarations.md#forward-containment-and-layout-cycles).
 
 #### Struct Value Semantics
 
@@ -824,7 +888,7 @@ func demonstrate_copy_independence() -> Int32
 }
 ```
 
-The initial *copyable-type closure* contains `Unit`, `Bool`, `Int32`, the
+The initial executable *copyable-type closure* contains `Unit`, `Bool`, `Int32`, the
 authenticated target-integer carriers `C.Int`, `C.Size`, and `POSIX.SSize`, the
 opaque C pointer carriers `C.RawPtr` and every admitted `C.Ptr<T>`, and every
 struct whose fields all recursively belong to that closure. Pointer
@@ -845,6 +909,13 @@ copies, moves, or borrows. A future pointer- or handle-like data field is
 itself copied according to that data type's semantics; struct value semantics
 do not imply a recursive deep copy of storage reached through the pointer or
 handle.
+
+The language-level rule applies recursively to all aggregate forms. A tuple or
+array is copyable when all of its elements are copyable; a struct
+specialization is copyable when all of its fields are copyable; and an enum
+specialization, including an ordinary `Result`, is copyable when every
+inhabited case payload is copyable. Copying duplicates the aggregate's logical
+values, not storage reached through a pointer or handle.
 
 #### Struct Layout
 
@@ -875,10 +946,42 @@ misdiagnose such source as an invalid field annotation.
 
 ### Enum Types
 
-An `enum` declaration introduces a nominal type with a closed set of cases, optionally carrying associated values.
-Enum types support pattern matching via `match`.
+An `enum` declaration introduces one nominal closed-sum type for each generic
+specialization. Its cases form a stable closed inventory of tags and
+construction operations. Cases are not record subtypes, refinement types, or
+separately nameable data types. Constructing any case produces a value of the
+owning enum specialization.
+
+A payload-bearing case associates its tag with an ordered product of payload
+values. The active tag determines which product is present. Payload labels
+control construction syntax but create neither fields nor distinct payload
+types. The tag encoding, payload layout, padding, and calling convention are
+implementation details and do not establish a stable Lace or C ABI.
+
+Enum types support inhabitation-aware pattern matching via `match` and obey the
+recursive value-copy rule above. A future design may explore reducing enums and
+records to more general shared machinery, but that direction does not change
+the current single-nominal-sum semantics.
+
 An enum body contains only `case` declarations; functions and other declarations associated with the type are placed in `implement` blocks.
 See [Declarations](./declarations.md#enum-declarations).
+
+### Result Types
+
+`Result<Value, Error>` is an ordinary generic nominal enum in a core module. It
+represents an explicit success-or-error value; it is not hidden compiler
+control flow and does not require `raise`, `try`, or `catch`. The core
+declaration's exact case names and a profile's choice to import it automatically
+are specified with the library and environment APIs rather than by this general
+type contract.
+
+`Result<T, Never>` remains nominally distinct from `T`. There is no
+definitional equality or general implicit conversion between them. An
+implementation may eventually give them the same internal layout or calling
+convention because the error alternative is uninhabited, but Lace currently
+promises neither that optimization nor a source-visible layout or stable ABI.
+Likewise, a future explicit adapter between raising and result-returning
+functions does not make their function types equivalent.
 
 ### Record Types
 
@@ -991,9 +1094,8 @@ An `any` type is an existential type that can hold a value of *any* ordinary typ
 For example, `any Printable` can hold a `String`, an `Int`, or a value of any other type that implements `Printable`.
 
 ```
-var items: Array<_, any Printable> = []
-items.append(42)
-items.append("hello")
+let printable_number: any Printable = 42
+let printable_text: any Printable = "hello"
 ```
 
 Semantically, `any Printable` is equivalent to the existential quantification `exists T: Printable . T`.
@@ -1288,7 +1390,11 @@ All of the types described earlier in this chapter---scalar types, strings, tupl
 
 Data types are the stored types of places, including places backed by memory,
 because they describe the values that can be stored there.
-The types of local variables (`let` and `var`), fields of `struct`s and `record`s, payload values of `enum` `case`s, and the generic type arguments of types like `Array`, `Tuple`, `Dictionary`, etc. must all be data types.
+The types of local variables (`let` and `var`), fields of `struct`s and
+`record`s, payload values of `enum` `case`s, and ordinary generic type
+arguments must all be data types. Tuple element arguments likewise must be data
+types, although the authenticated structural `Tuple` constructor is not an
+ordinary variadic generic.
 
 ### Borrow Types
 

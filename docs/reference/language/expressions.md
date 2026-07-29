@@ -154,6 +154,11 @@ let empty: Array<0, Int> = []
 let _ = [] // error: the empty array has no expected element type
 ```
 
+When an expected fixed-array type supplies `N`, the literal must contain
+exactly `N` elements. Array element initializers and their required conversions
+evaluate exactly once in written order, from left to right. The array value
+exists only after every element continues normally.
+
 ### Tuple Expressions
 
 Parenthesized, comma-separated expressions form tuple values:
@@ -178,7 +183,13 @@ Tuple elements are accessed by index using dot syntax; see [Tuple Element Access
 Tuple syntax does not support labels on elements.
 Tuple elements always have numeric indices, not names.
 
-If a single-element tuple is needed, it must be constructed explicitly using the built-in `Tuple` type name: `Tuple(some_value)`.
+Tuple expressions use the authenticated structural `Tuple` facility rather
+than an ordinary variadic generic or function call. Their element initializers
+evaluate exactly once from left to right, and the tuple value exists only after
+all elements continue normally.
+
+If a single-element tuple is needed, it must be constructed explicitly using
+the compiler-owned `Tuple` operation: `Tuple(some_value)`.
 The Python-style trailing-comma syntax `(a,)` is not supported and will be diagnosed as an error, because it is ambiguous whether the author intended a single-element tuple (per Python conventions) or was relying on general trailing-comma support (which Lace provides elsewhere, but not here where confusion is too likely).
 
 Built-In Literals
@@ -691,6 +702,32 @@ are visible at the call site. Field defaults, omitted fields, user-defined
 constructors, and record construction are deferred; none changes this matching
 or completion rule.
 
+### Enum Case Construction
+
+Calling a qualified enum case invokes that case's stable construction
+operation:
+
+```
+let shape = Shape.Rectangle(width: 4.0, height: 3.0)
+let segment = Shape.Segment(start, end)
+```
+
+The arguments must reproduce the case declaration's exact ordered sequence of
+labeled and unlabeled payload slots. A label validates its position; it never
+permits reordering. Each payload expression and required conversion evaluates
+exactly once from left to right. The owning enum value exists only after every
+payload initializer continues normally.
+
+Case construction returns the owning enum specialization, not a case-specific
+subtype. It selects the case identity directly rather than searching an
+unrelated function overload set. The case operation is not itself a
+first-class `Func` value; code that needs one must write an anonymous `func`
+wrapper.
+
+Tuple, array, struct, and enum-payload construction all follow reading order.
+A future construct that evaluates operands conditionally, lazily, repeatedly,
+or in another order must document that exception explicitly.
+
 Member Access Expressions
 ------------------------
 
@@ -868,6 +905,27 @@ The base expression `a` is matched to the `this` parameter of the subscript decl
 
 See [Subscripts](./declarations.md#subscripts) in the Declarations chapter for how subscripts are declared.
 
+### Fixed-Array Indexing
+
+For `Array<N, T>`, a one-index subscript produces a `T` value in value context
+and projects the corresponding element place in a place context. The base and
+index expressions each evaluate exactly once, in that order.
+
+An index proven to be out of range whenever execution reaches the expression is
+a compile-time error. Otherwise the operation performs a dynamic bounds check
+and traps or panics before any read or write when the index is invalid.
+Ordinary indexing is never unchecked, undefined, or implicitly
+optional/`Result`-returning.
+
+Element places for unequal indices are non-overlapping, which permits
+simultaneous mutable access when inequality can be proved and the other
+exclusivity rules are satisfied. This rule is logical rather than
+address-based: unequal elements of an `Array<N, Unit>` need not have distinct
+addresses or memory locations.
+
+These rules are structural behavior of fixed arrays and do not depend on the
+future general property/subscript accessor-overload design.
+
 ### Borrowing and Context Sensitivity
 
 As with [property access](#borrowing-and-context-sensitivity), the context in which a subscript expression appears influences overload resolution.
@@ -965,7 +1023,8 @@ Any bindings introduced by the pattern are available on the true path of the enc
 >
 > The exact subset of patterns allowed as predicates has not been finalized.
 > At minimum, enum case patterns, record subtype patterns, tuple patterns, and literal patterns will be supported.
-> The interaction between pattern predicates and exhaustiveness checking in `match` statements (via `case is <predicate>`) is discussed in [Statements](./statements.md#match-statements).
+> Predicate expressions remain a conditional feature and are not initial
+> `match` arms.
 
 #### Compound Predicates
 
@@ -994,7 +1053,7 @@ For `or`, at least one sub-predicate must hold; the resulting propositions are l
 
 #### Predicates in Match Arms
 
-The `case is` form allows a predicate to be used in a `match` arm:
+The `case is` form is reserved for a possible future extension:
 
 ```
 match value
@@ -1008,8 +1067,10 @@ case is null:
 }
 ```
 
-When a `match` arm uses `case is <predicate>`, the exhaustiveness checker treats the arm according to the propositions the predicate implies.
-Arms that use predicates the compiler cannot reason about for exhaustiveness (such as membership predicates or compound predicates with `or`) may require a `default` arm to be present.
+It is not currently valid. Initial `match` arms must be statically comparable
+under unique-best-match semantics, while arbitrary predicates and guards are
+written as an `if`/`else` cascade. A future design must explain both specificity
+and exhaustiveness before admitting predicates as match arms.
 
 > Note:
 >
@@ -1126,6 +1187,10 @@ case .West: "West"
 ```
 
 Each arm must produce a value, and the `match` must be exhaustive.
+Match expressions use the same inhabitation-aware exhaustiveness,
+positional enum-payload patterns, and unique-best-match semantics as [match
+statements](./statements.md#match-statements). Arm order and scrap contribution
+order do not select the result.
 
 Unsafe Expressions
 ------------------

@@ -87,15 +87,24 @@ let _(x: px, y: py) = some_point
 
 #### Enum Case Patterns
 
-An enum case with a payload can be destructured using constructor-pattern syntax, because enum cases with payloads are, in practice, record subtypes of their enum:
+An enum case pattern tests the owning enum's stable case identity and then
+destructures that case's ordered payload product:
 
 ```
-let Color.RGB(r: r, g: g, b: b) = some_rgb_color
 case .Circle(let radius): ...
+case .RGB(let red, let green, let blue): ...
 ```
 
-In a binding context, this requires the static type to already be the specific case rather than the broader enum type, which limits how often it arises.
-In a matching context, enum case patterns are most commonly written using [implicit member syntax](#implicit-member-patterns).
+The scrutinee retains the owning enum type; a case is not a record subtype or a
+separately nameable data type. Initial enum payload patterns are
+positional-only. Declaration-site construction labels are not repeated or
+accepted in a pattern, and names introduced by `let` sub-patterns are
+independent of those labels.
+
+Enum case patterns are refutable and therefore belong in matching contexts,
+most commonly using [implicit member syntax](#implicit-member-patterns).
+Labeled constructor patterns for structs and records remain a separate,
+property-oriented form.
 
 
 Binding-Only Pattern Forms
@@ -213,7 +222,9 @@ case .Some(let value): ...
 
 ### Predicate Patterns
 
-The keyword `is` followed by a predicate (as defined in [Is Expressions](./expressions.md#is-expressions)) tests the value against that predicate:
+Predicate patterns are a future extension to the structural `match` subset.
+The intended spelling uses `is` followed by a predicate (as defined in [Is
+Expressions](./expressions.md#is-expressions)):
 
 ```
 case is not null: ...
@@ -221,8 +232,9 @@ case is a Shape: ...
 case is in valid_range: ...
 ```
 
-Predicate patterns are useful when the test does not correspond cleanly to a structural pattern.
-When a `match` includes predicate patterns that the compiler cannot fully reason about for exhaustiveness, a `default` arm is required.
+For now, code that needs arbitrary predicates or guard expressions must use an
+`if`/`else` cascade. Deferring this surface keeps every initial `match` arm
+statically comparable under the language's best-match rule.
 
 ### Binding Sub-Patterns
 
@@ -240,7 +252,7 @@ This is the mechanism by which variables are introduced in matching patterns.
 A `let` can wrap a larger binding pattern to bind multiple names at once:
 
 ```
-case .Rectangle(let (width, height)): ...
+case .Rectangle(let width, let height): ...
 case let Point(x: px, y: py): ...
 ```
 
@@ -259,7 +271,8 @@ In matching patterns, bare identifiers are interpreted based on Lace's naming co
 
 * **Bare lower-case identifiers** are diagnosed as an error.
   To introduce a binding, the programmer must write `let x`.
-  To match against an in-scope variable's value, a predicate pattern or guard clause must be used.
+  To compare with an in-scope variable's value in the initial language, use an
+  `if`/`else` cascade outside `match`.
 
 This rule ensures that the intent of every identifier in a matching pattern is unambiguous.
 The common cases are unaffected: matching against `true`, `false`, `null`, or constants like `EOF` requires no extra syntax, and introducing bindings via `let` is already the idiomatic form in matching patterns.
@@ -277,39 +290,42 @@ case let (x, y):
     // let -- introduces bindings via binding-pattern rules
 case count:
     // ERROR: bare lower-case identifier in matching pattern;
-    //   write `let count` to bind, or use a predicate/guard to match a value
+    //   write `let count` to bind, or use `if`/`else` to compare a value
 }
 ```
 
-Note that labels in constructor patterns (e.g., the `x:` and `y:` in `case Point(x: 0, y: let py):`) are property names, not identifiers being bound or matched.
+Note that labels in struct or record constructor patterns (e.g., the `x:` and
+`y:` in `case Point(x: 0, y: let py):`) are property names, not identifiers
+being bound or matched. Enum payload patterns are positional and do not accept
+such labels.
 They are not subject to the bare-identifier rule.
 
 ### Matching Against a Value
 
 Matching against the *value* of a lower-case variable in scope is an uncommon operation.
-When it is needed, a predicate pattern can express the intent:
+The initial `match` surface does not admit a runtime value predicate or guard.
+Use an `if`/`else` cascade:
 
 ```
-case is threshold: ...
-```
-
-Alternatively, a guard clause can be used:
-
-```
-case let x where x == threshold: ...
+if value == threshold { ... } else { ... }
 ```
 
 > Note:
 >
 > A potential future shorthand for value-matching within patterns is `_ == <expr>`, so that one could write `case _ == threshold:` to match against the value of `threshold`.
-> This syntax is not currently part of the language; it would only be added if there is clear evidence of demand for a more concise form than predicate or guard-based alternatives.
+> This syntax is not currently part of the language; it would only be added if there is clear evidence of demand for a more concise form than a conditional.
 
 ### Interaction with Match Ordering
 
-The requirement that lower-case identifiers use `let` (rather than silently introducing bindings) is reinforced by Lace's `match` semantics, in which the compiler may need to reason about [arm specificity](./statements.md#case-ordering-and-specificity) when scrap references are involved.
+The requirement that lower-case identifiers use `let` (rather than silently
+introducing bindings) is reinforced by Lace's uniform best-match semantics, in
+which the compiler must reason about [arm
+specificity](./statements.md#case-ordering-and-specificity) independently of
+source or scrap order.
 
 A pattern that matches against the runtime value of a variable (as opposed to a compile-time constant or literal) is inherently difficult to rank in a specificity partial ordering, because the compiler generally cannot know what values the variable might hold.
-In practice, arms that compare against variable values are better expressed as guard clauses, which are already excluded from the specificity analysis and instead require a `default` or wildcard arm to ensure exhaustiveness.
+For now, comparisons against runtime variable values belong in `if`/`else`
+cascades rather than escaping the specificity analysis.
 
 This means the most natural matching-pattern forms---literals, built-in literals (`true`, `false`, `null`), constants, constructor patterns, and implicit member patterns---are all forms that the compiler *can* reason about statically for specificity and exhaustiveness.
 
@@ -322,7 +338,9 @@ Whether `<matching-pattern> : <type-expression>` should be allowed in matching p
 In binding patterns, `: T` is a compile-time annotation that does not perform a runtime test.
 If matching patterns were to support the same syntax, a question arises: should `: T` in a matching pattern perform a runtime type test (which would be a semantic divergence from the binding case), or should it remain a compile-time annotation (which limits its usefulness in a refutable context)?
 
-For the initial version, type tests in matching patterns should use constructor patterns (`AddExpr(...)`) or predicate patterns (`is a Shape`).
+For the initial version, structural type tests in matching patterns use
+constructor patterns such as `AddExpr(...)`. General predicate tests such as
+`is a Shape` remain available in conditional expressions, not `match` arms.
 
 > Note:
 >

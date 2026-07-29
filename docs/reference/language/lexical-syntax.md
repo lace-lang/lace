@@ -130,7 +130,9 @@ func symbolic(+ value: Int32) { ... }     // `+` is not a word label
 
 The identifiers `Func` and `Array` are *semi-keywords*: they trigger special parsing behavior when followed by specific tokens (a parenthesized parameter list for `Func`, or a square bracket for `Array`), but may otherwise appear as ordinary identifiers in contexts where the special syntax is not triggered.
 
-`Array` followed by `[` triggers the bracket type syntax (`Array [N] T`, `Array [] T`, etc.) rather than subscript expressions.
+`Array` followed by `[` triggers the bracket type syntax rather than subscript
+expressions. Fixed `Array [N] T` is normative; unknown-count forms such as
+`Array [] T` are reserved syntax whose semantics remain deferred.
 See [Bracket Syntax for Arrays](./types.md#bracket-syntax-for-arrays).
 
 > Note:

@@ -135,7 +135,7 @@ Variable and parameter names use `snake_case`:
 ```
 let file_path = "/tmp/data.txt"
 var retry_count = 0
-func process(input_buffer: Array<_, Byte>) { ... }
+func process<N: Int>(input_buffer: Array<N, Byte>) { ... }
 ```
 
 External labels for parameters follow the same convention:
@@ -178,5 +178,7 @@ enum Shape
 }
 ```
 
-This convention is consistent: enum cases are always type-like entities (each case is akin to a variant constructor), so they share the `UpperCamelCase` convention with type names.
+This convention reflects that enum cases are stable tag and construction names
+associated with a nominal enum. They are not themselves types, despite sharing
+the `UpperCamelCase` convention with type names.
 `SCREAMING_SNAKE_CASE` is reserved for `constant` declarations.

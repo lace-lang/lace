@@ -462,16 +462,20 @@ Struct Declarations
 -------------------
 
 A `struct` declaration introduces a nominal value type with a fixed, ordered
-set of stored fields. The initially specified declaration form is
-non-generic:
+set of stored fields. A struct may declare ordinary generic parameters:
 
 ```
-struct Point
+struct Point<Coordinate>
 {
-    var x: Int32
-    var y: Int32
+    var x: Coordinate
+    var y: Coordinate
 }
 ```
+
+Each specialization retains the struct declaration's nominal identity together
+with its compile-time arguments. Generic fields are checked using the rigid
+parameters declared by the struct; representation is selected only after those
+parameters are specialized.
 
 A struct body contains only field declarations. Functions and other
 declarations associated with a struct type belong in `implement` blocks; a
@@ -527,8 +531,8 @@ Layout](./types.md#struct-layout).
 ### Forward Containment and Layout Cycles
 
 Field annotations may refer to structs declared later in the same declaration
-scope. A struct may therefore contain values of another non-generic struct by
-value without requiring source-order sorting:
+scope. A struct may therefore contain values of another struct specialization
+by value without requiring source-order sorting:
 
 ```
 struct Segment
@@ -544,10 +548,11 @@ struct Point
 }
 ```
 
-The resulting by-value containment graph must be acyclic after aliases have
-been resolved. Cycle validity is determined from all nominal declarations in
-the scope, so every direct, mutual, or alias-exposed cycle is an error and
-declaration order cannot make a cycle valid:
+The resulting by-value containment graph must be acyclic after aliases are
+resolved and compile-time arguments are substituted. Cycle validity is
+determined from all required specializations, so every direct, mutual,
+generic-specialization, or alias-exposed cycle is an error and declaration
+order cannot make a cycle valid:
 
 ```
 struct Direct
@@ -592,13 +597,12 @@ func make_empty() -> Empty
 
 ### Deferred Struct Surface
 
-Field default expressions, generic struct parameter clauses, conformance lists
-in struct headers, user-defined constructors, and field-level access modifiers
-are not part of this struct contract. Conformance is expressed with a separate
-`implement Interface for Type` declaration. Visibility instead follows the
-literate document that contributed each declaration; in particular, a field
-supplied by a private scrap remains hidden from clients of an otherwise visible
-struct. See [The Public
+Field default expressions, conformance lists in struct headers, user-defined
+constructors, and field-level access modifiers are not part of this struct
+contract. Conformance is expressed with a separate `implement Interface for
+Type` declaration. Visibility instead follows the literate document that
+contributed each declaration; in particular, a field supplied by a private
+scrap remains hidden from clients of an otherwise visible struct. See [The Public
 Interface](../literate/packages.md#the-public-interface).
 
 Structs have value semantics. Copying, moving, and borrowing remain ownership
@@ -622,18 +626,54 @@ enum Direction
 
 ### Associated Values
 
-Each case of an enum may carry associated values:
+Each case of an enum may carry an ordered payload:
 
 ```
 enum Shape
 {
     case Circle(radius: Float)
     case Rectangle(width: Float, height: Float)
+    case Segment(Point, Point)
+    case Marker(_: Point)
 }
 ```
 
-Enum types, like structs, have value semantics.
-The set of cases is closed: all cases must be listed in the enum declaration, and exhaustiveness checking in `match` statements takes all cases into account.
+`label: Type` introduces an externally labeled construction slot. Bare `Type`
+introduces an unlabeled slot, and `_: Type` is an explicitly unlabeled spelling
+with the same meaning. The initial language rejects and reserves two-name forms
+such as `external internal: Type` and `external _: Type`; payload slots have no
+internal parameter names to declare.
+
+This one-name rule deliberately differs from function parameters, where one
+name denotes the internal binding and an external label is a separate slot.
+An enum payload declaration has no case-body scope in which an internal name
+could mean anything, so interpreting its useful name as the construction label
+makes the common call read fluently without inventing a dead binding. Bare
+`Type` remains the concise unlabeled form.
+
+The shorthand is provisional because the context-dependent difference is
+subtle. Tooling and empirical use should track mistaken parameter-list
+copying, surprising construction calls, and pressure for more explicit forms.
+The language may refine the surface if evidence outweighs the readability
+benefit; it does not preemptively accept meaningless two-name syntax merely to
+improve diagnostics.
+
+Construction must reproduce the exact ordered sequence of labeled and
+unlabeled slots. Labels validate the source spelling but never reorder payload
+evaluation. Every payload expression and required conversion evaluates exactly
+once from left to right, and the enum value exists only after all of them
+continue normally.
+
+Payload labels do not introduce fields, properties, record members, or case
+subtypes. The result of every case construction has the owning enum
+specialization's type. Initial case patterns destructure payloads positionally,
+so names bound by a pattern are independent of declaration-site labels.
+
+Enum types, like structs, have value semantics. The set of cases is closed:
+all cases are known to the implementation, and exhaustiveness checking in
+`match` statements accounts for every inhabited case. A client that cannot see
+all cases must use a wildcard or `default` arm without learning private case
+details.
 
 An enum body contains only `case` declarations.
 Functions and other declarations associated with an enum type are placed in `implement` blocks.
@@ -1104,7 +1144,7 @@ Alias Declarations
 An `alias` declaration introduces an alternative name for a type:
 
 ```
-alias StringList = Array<_, String>
+alias StringTriple = Array<3, String>
 ```
 
 Aliases are transparent: the alias and its underlying type are interchangeable in all contexts.
@@ -1112,7 +1152,7 @@ Aliases are transparent: the alias and its underlying type are interchangeable i
 An `alias` declaration may include a type annotation, though it is typically elided:
 
 ```
-alias StringList: Type = Array<_, String>
+alias StringTriple: Type = Array<3, String>
 ```
 
 An `alias` may be generic:
@@ -1655,15 +1695,14 @@ Generic Declarations
 Several declaration forms may be parameterized with *generic parameters*.
 This section describes the shared syntax for declaring and constraining those
 parameters. Each declaration form separately determines whether it accepts a
-generic parameter clause; the initial [struct](#struct-declarations) form does
-not.
+generic parameter clause.
 
 ### Generic Parameter Clauses
 
 A *generic parameter clause* is a comma-separated list of parameter declarations enclosed in angle brackets (`<` ... `>`), placed after the name of the declaration:
 
 ```
-func first<T>(items: Array<_, T>) -> T { ... }
+func first<N: Int, T>(items: Array<N, T>) -> T { ... }
 
 func preserve<N: Int32, T: Type>(value: T) -> T
 {
@@ -1779,7 +1818,9 @@ Types as Namespaces
 Every type declaration (`struct`, `enum`, `record`) defines a *namespace*.
 Declarations are placed in a type's namespace in two ways:
 
-1. **Auto-generated members**: the synthetic memberwise constructor for a `struct` and the cases of an `enum` are automatically part of the type's namespace.
+1. **Auto-generated members**: the synthetic memberwise constructor for a
+   `struct` and the case construction operations of an `enum` are automatically
+   part of the type's namespace.
 2. **`implement` blocks**: declarations inside an `implement Type { ... }` or `implement Interface for Type { ... }` block are placed in the type's namespace.
 
 Type bodies themselves contain only data: fields for `struct` and `record`, cases for `enum`.
@@ -1862,6 +1903,13 @@ it does not search an unrelated ordinary function overload set. User-defined
 constructors and record construction are deferred, so they neither add
 candidates nor replace the synthetic constructor in the currently specified
 language.
+
+Enum cases follow the same construction-operation boundary: qualification by
+the owning enum selects a stable case identity, and invoking it produces the
+owning enum type. Neither a synthesized struct constructor nor an enum case
+operation is a first-class `Func` value. Code that needs a callable value must
+write an explicit anonymous `func` wrapper, which leaves the selected
+construction and parameter labels visible in source.
 
 The constructor is visible at a call site only when the struct and every one of
 its fields are visible there. A private field therefore hides the complete
