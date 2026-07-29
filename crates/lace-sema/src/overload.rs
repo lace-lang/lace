@@ -605,7 +605,9 @@ impl ConversionQuality {
             }
             PreparedCoercion::Checked(TypeConvertibilityWitness::UserDefined(_))
             | PreparedCoercion::UserDefined(_) => Self::UserDefined,
-            PreparedCoercion::IntegerLiteral { .. } => Self::ContextualMaterialization,
+            PreparedCoercion::IntegerLiteral { .. } | PreparedCoercion::Tuple { .. } => {
+                Self::ContextualMaterialization
+            }
         }
     }
 
@@ -2629,6 +2631,12 @@ impl<'syntax> SemanticChecker<'syntax> {
             ) => format!("overload set `{}`", overloads.name()),
             PrecheckedExpression::Deferred(super::elaboration::DeferredExpression::Call(_)) => {
                 "deferred call".to_owned()
+            }
+            PrecheckedExpression::Deferred(super::elaboration::DeferredExpression::Tuple {
+                elements,
+                ..
+            }) => {
+                format!("{}-element tuple", elements.len())
             }
         }
     }

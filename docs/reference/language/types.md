@@ -401,10 +401,14 @@ let y = pair.1    // "answer"
 Tuples do not support named labels on their elements.
 All elements are identified by index alone.
 
-A two-or-more-element comma-separated list inside parentheses forms a tuple.
+A two-or-more-element comma-separated list inside parentheses forms a tuple
+and may carry the ordinary optional trailing comma.
 A single expression in parentheses is a parenthesized expression, not a one-element tuple.
-If a one-element tuple is needed, the explicit compiler-owned `Tuple`
-construction operation can be used: `Tuple(value)`.
+The authenticated `Tuple` construction operation accepts every arity.
+`Tuple()` constructs the same Unit value as `()`, while `Tuple(a, b, ...)`
+constructs the same structural tuple value as `(a, b, ...)`. Parenthesized
+syntax is preferred except for `Tuple(value)`, where the named operation is
+required to express a one-element tuple.
 
 Tuple construction evaluates every element initializer exactly once, from left
 to right. A tuple value exists only after every initializer continues normally.

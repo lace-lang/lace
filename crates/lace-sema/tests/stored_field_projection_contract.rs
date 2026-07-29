@@ -144,7 +144,7 @@ fn aliases_keyword_members_unit_and_equal_shapes_keep_canonical_identity() {
 }
 
 #[test]
-fn unknown_non_struct_and_positional_members_have_focused_source_evidence() {
+fn unknown_named_and_non_tuple_positional_members_have_focused_source_evidence() {
     struct Case {
         source: &'static str,
         message: &'static str,
@@ -166,8 +166,8 @@ fn unknown_non_struct_and_positional_members_have_focused_source_evidence() {
         },
         Case {
             source: "struct Point { let x: Int32 }\nfunc bad(value: Point) -> Int32 { return value.0 }\n",
-            message: "tuple-element access is not implemented yet",
-            primary_text: "0",
+            message: "positional member access requires a tuple value",
+            primary_text: "value",
             secondary_text: None,
         },
     ];

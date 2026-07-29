@@ -174,6 +174,9 @@ The rules for parenthesized expressions and tuples are:
 * An empty pair of parentheses `()` is the unique value of the zero-element tuple type. In type position, `()`, `Unit`, and `Tuple<>` are definitionally equal spellings of that same [unit type](./types.md#unit).
 * A single expression inside parentheses is a parenthesized expression, not a tuple. `(x + y)` is equivalent to `x + y`.
 * Two or more comma-separated expressions inside parentheses form an N-element tuple (N >= 2).
+* A tuple with two or more elements may use the ordinary trailing-list comma,
+  so `(a, b,)` is equivalent to `(a, b)`. The superficially similar `(a,)`
+  form remains invalid for the distinct reason described below.
 
 When a tuple expression appears in a context where a type is expected, it represents a tuple type.
 For example, in `let pair: (Int, String) = (42, "hello")`, the `(Int, String)` resolves to a tuple type equivalent to `Tuple<Int, String>`.
@@ -188,8 +191,11 @@ than an ordinary variadic generic or function call. Their element initializers
 evaluate exactly once from left to right, and the tuple value exists only after
 all elements continue normally.
 
-If a single-element tuple is needed, it must be constructed explicitly using
-the compiler-owned `Tuple` operation: `Tuple(some_value)`.
+The compiler-owned `Tuple` construction operation accepts any arity:
+`Tuple()` is the Unit value, `Tuple(some_value)` is the one-element form, and
+`Tuple(a, b, ...)` denotes the same structural value as the corresponding
+parenthesized tuple. The named form is required only for the one-element case;
+the parenthesized forms are preferred for zero and two-or-more elements.
 The Python-style trailing-comma syntax `(a,)` is not supported and will be diagnosed as an error, because it is ambiguous whether the author intended a single-element tuple (per Python conventions) or was relying on general trailing-comma support (which Lace provides elsewhere, but not here where confusion is too likely).
 
 Built-In Literals

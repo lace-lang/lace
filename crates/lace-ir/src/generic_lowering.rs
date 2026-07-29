@@ -2583,6 +2583,14 @@ impl<'program> Lowerer<'program> {
                 self.lower_struct_field(projection.field());
                 self.discover_expression(projection.base());
             }
+            HIRExpression::TupleElementProjection(projection) => {
+                self.discover_expression(projection.base());
+            }
+            HIRExpression::Tuple(tuple) => {
+                for element in tuple.elements() {
+                    self.discover_expression(element);
+                }
+            }
             HIRExpression::Coercion(coercion) => {
                 self.discover_expression(coercion.operand());
                 if let TypeConvertibilityWitness::UserDefined(witness) = coercion.witness() {

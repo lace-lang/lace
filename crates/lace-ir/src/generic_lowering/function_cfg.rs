@@ -900,6 +900,9 @@ impl CheckedFunctionCFGLowerer {
                     lowerer,
                 )
             }
+            HIRExpression::TupleElementProjection(_) | HIRExpression::Tuple(_) => {
+                panic!("structural tuple HIR requires the tuple LIR lowering increment")
+            }
         }
     }
 

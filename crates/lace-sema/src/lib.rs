@@ -127,6 +127,7 @@ mod struct_construction;
 mod struct_visibility;
 mod structs;
 mod target_facilities;
+mod tuples;
 mod types;
 mod while_checking;
 
@@ -241,6 +242,7 @@ pub use target_facilities::{
     CheckedTargetPointerConstructor, TargetCarrier, TargetIntegerLiteralContract, TargetOperation,
     TargetOperationID, TargetPointerConstructorID,
 };
+pub use tuples::{HIRTupleElementProjectionExpression, HIRTupleExpression};
 pub use types::{
     BuiltinType, CallableEffects, CallableParameterSignature, ForeignObjectRepresentation,
     ForeignObjectTypeClassification, ForeignObjectTypeWitness, ForeignTypeID, FunctionTypeData,
@@ -1827,10 +1829,14 @@ pub enum HIRExpression {
     PlaceRead(Box<HIRPlaceReadExpression>),
     /// A field value selected from a value-producing nominal aggregate base.
     StoredFieldProjection(Box<HIRStoredFieldProjectionExpression>),
+    /// One element selected by ordinal from a structural tuple value.
+    TupleElementProjection(Box<HIRTupleElementProjectionExpression>),
     /// A direct call whose selected declaration is preserved by identity.
     Call(Box<HIRCallExpression>),
     /// A nominal product value initialized through its synthetic constructor.
     StructConstruction(Box<HIRStructConstructionExpression>),
+    /// A structural product value whose children remain in evaluation order.
+    Tuple(Box<HIRTupleExpression>),
 }
 
 impl HIRExpression {
@@ -1845,8 +1851,10 @@ impl HIRExpression {
             HIRExpression::ParameterReference(expression) => expression.span(),
             HIRExpression::PlaceRead(expression) => expression.span(),
             HIRExpression::StoredFieldProjection(expression) => expression.span(),
+            HIRExpression::TupleElementProjection(expression) => expression.span(),
             HIRExpression::Call(expression) => expression.span(),
             HIRExpression::StructConstruction(expression) => expression.span(),
+            HIRExpression::Tuple(expression) => expression.span(),
         }
     }
 
@@ -1861,8 +1869,10 @@ impl HIRExpression {
             HIRExpression::ParameterReference(expression) => expression.checked_type(),
             HIRExpression::PlaceRead(expression) => expression.checked_type(),
             HIRExpression::StoredFieldProjection(expression) => expression.checked_type(),
+            HIRExpression::TupleElementProjection(expression) => expression.checked_type(),
             HIRExpression::Call(expression) => expression.checked_type(),
             HIRExpression::StructConstruction(expression) => expression.checked_type(),
+            HIRExpression::Tuple(expression) => expression.checked_type(),
         }
     }
 
@@ -1876,11 +1886,13 @@ impl HIRExpression {
             Self::Error(_) => true,
             Self::Coercion(expression) => expression.operand.contains_error(),
             Self::StoredFieldProjection(expression) => expression.base().contains_error(),
+            Self::TupleElementProjection(expression) => expression.base().contains_error(),
             Self::Call(expression) => expression.arguments.iter().any(Self::contains_error),
             Self::StructConstruction(expression) => expression
                 .initializers
                 .iter()
                 .any(|initializer| initializer.value.contains_error()),
+            Self::Tuple(expression) => expression.elements().iter().any(Self::contains_error),
             Self::Unit(_)
             | Self::BooleanLiteral(_)
             | Self::IntegerLiteral(_)
@@ -8054,8 +8066,8 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     /// Resolves the recursively closed type-expression subset.
     ///
-    /// Parentheses and `()` have their ordinary grouping and `Unit` meanings.
-    /// Identifiers use the selected lexical environment. A single member access
+    /// Parentheses, `()`, and nonempty tuple types have their ordinary structural
+    /// meanings. Identifiers use the selected lexical environment. A single member access
     /// whose unshadowed head resolves to a module uses exact direct-member type
     /// lookup; other member bases retain their ordinary value or unsupported
     /// type-member meaning. The one admitted generic application selects the
@@ -8063,7 +8075,9 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// foreign object representation; it does not enable general generic type
     /// application. Function types recursively preserve the same environment
     /// for every parameter and result, including body-local and telescope
-    /// shadowing. Other expression categories remain explicit capability
+    /// shadowing. Generic application admits the exact authenticated `Tuple`
+    /// family and target-owned `C.Ptr` constructor; same-spelled declarations
+    /// receive no compiler privilege. Other expression categories remain explicit capability
     /// diagnostics rather than being reinterpreted as types.
     ///
     fn resolve_type_expression(
@@ -8078,6 +8092,9 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
 
         match expression {
+            ExpressionSyntax::Tuple(tuple) => {
+                self.resolve_tuple_type_elements(inference_root, tuple.elements(), environment)
+            }
             ExpressionSyntax::Identifier(identifier) => {
                 if let Some(local) = environment.active_local_type_shadow(identifier.name().text())
                 {
@@ -8107,6 +8124,48 @@ impl<'syntax> SemanticChecker<'syntax> {
                     environment,
                 ),
             _ => self.diagnose_unsupported_type_expression(inference_root, expression),
+        }
+    }
+
+    /// Resolves and canonicalizes one written structural tuple type.
+    ///
+    /// Element expressions retain their source positions until the type store
+    /// has classified every result as a data type. This keeps a user-authored
+    /// universe or other non-runtime type from crossing a fallible semantic
+    /// boundary through an internal assertion.
+    fn resolve_tuple_type_elements(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        elements: &[ExpressionSyntax],
+        environment: TypeExpressionResolutionEnvironment<'_>,
+    ) -> CheckedTypeTerm {
+        let checked_elements = elements
+            .iter()
+            .map(|element| self.resolve_type_expression(inference_root, element, environment))
+            .collect::<Vec<_>>();
+        match self.types.intern_tuple_type(checked_elements) {
+            Ok(tuple) => tuple,
+            Err(TypeStoreError::TupleElementIsNotDataType {
+                ordinal,
+                element_type,
+            }) => {
+                let type_name = format_diagnostic_display(&self.types.display(*element_type));
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "tuple types require data-type elements",
+                        Label::new(
+                            elements[ordinal].span(),
+                            format!("`{type_name}` does not classify runtime data values"),
+                        ),
+                    ),
+                );
+                self.types.error()
+            }
+            Err(error) => {
+                panic!("resolved tuple type elements share one semantic owner: {error}")
+            }
         }
     }
 
@@ -8356,7 +8415,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         self.types.error()
     }
 
-    /// Resolves the one target-owned type application admitted by this epoch.
+    /// Resolves the authenticated structural and target-owned type families.
     fn resolve_target_pointer_type_application(
         &mut self,
         inference_root: &ActiveInferenceRoot,
@@ -8364,6 +8423,25 @@ impl<'syntax> SemanticChecker<'syntax> {
         enclosing_expression: &ExpressionSyntax,
         environment: TypeExpressionResolutionEnvironment<'_>,
     ) -> CheckedTypeTerm {
+        if let ExpressionSyntax::Identifier(base) = application.base().unparenthesized() {
+            if let Some(local) = environment.active_local_type_shadow(base.name().text()) {
+                return self.diagnose_local_type_shadow(inference_root, base, local);
+            }
+            if let NameLookup::Unique(candidate) = self
+                .declarations
+                .lookup(environment.starting_scope(), base.name().text())
+            {
+                if self.is_authenticated_tuple_family_declaration(candidate.declaration()) {
+                    return self.resolve_tuple_type_elements(
+                        inference_root,
+                        application.arguments(),
+                        environment,
+                    );
+                }
+            }
+            return self.diagnose_unsupported_type_expression(inference_root, enclosing_expression);
+        }
+
         let ExpressionSyntax::MemberAccess(member) = application.base().unparenthesized() else {
             return self.diagnose_unsupported_type_expression(inference_root, enclosing_expression);
         };
@@ -9497,6 +9575,21 @@ impl<'syntax> SemanticChecker<'syntax> {
             .kind()
             .clone();
 
+        if self.is_authenticated_tuple_family_declaration(declaration) {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "structural type family `Tuple` requires a type argument list",
+                    Label::new(
+                        identifier.span(),
+                        "write `Tuple<>` for Unit or supply one type per tuple element",
+                    ),
+                ),
+            );
+            return self.types.error();
+        }
+
         if matches!(content_kind, DeclContentKind::GenericParameter(_)) {
             let parameter = generic_parameters
                 .iter()
@@ -10419,11 +10512,21 @@ impl<'syntax> SemanticChecker<'syntax> {
             HIRExpression::StoredFieldProjection(expression) => self
                 .summarize_expression_control_flow(expression.base())
                 .then(&self.summarize_expression_result_control_flow(expression.checked_type())),
+            HIRExpression::TupleElementProjection(expression) => self
+                .summarize_expression_control_flow(expression.base())
+                .then(&self.summarize_expression_result_control_flow(expression.checked_type())),
             HIRExpression::StructConstruction(expression) => expression
                 .initializers()
                 .iter()
                 .fold(HIRControlFlowSummary::normal(), |summary, initializer| {
                     summary.then(&self.summarize_expression_control_flow(initializer.value()))
+                })
+                .then(&self.summarize_expression_result_control_flow(expression.checked_type())),
+            HIRExpression::Tuple(expression) => expression
+                .elements()
+                .iter()
+                .fold(HIRControlFlowSummary::normal(), |summary, element| {
+                    summary.then(&self.summarize_expression_control_flow(element))
                 })
                 .then(&self.summarize_expression_result_control_flow(expression.checked_type())),
             HIRExpression::Unit(_)
@@ -11009,6 +11112,14 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .declarations
                     .lookup(environment.body_scope, callee.name().text())
                 {
+                    if self.is_authenticated_tuple_family_declaration(candidate.declaration()) {
+                        return self.precheck_named_tuple_construction(
+                            inference_root,
+                            expression,
+                            authorization,
+                            environment,
+                        );
+                    }
                     let is_function_typed_value = self
                         .body_value_declaration(candidate.declaration(), environment)
                         .is_some_and(|(_, checked_type)| self.types.is_function_type(checked_type));
@@ -12429,7 +12540,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             HIRExpression::Unit(_)
             | HIRExpression::BooleanLiteral(_)
             | HIRExpression::StoredFieldProjection(_)
+            | HIRExpression::TupleElementProjection(_)
             | HIRExpression::StructConstruction(_)
+            | HIRExpression::Tuple(_)
             | HIRExpression::PlaceRead(_) => Some(SpecializationArgument::RuntimeOnly {
                 checked_type: expression.checked_type(),
             }),
@@ -13092,6 +13205,14 @@ impl<'program> HIRTreeDumper<'program> {
                 ));
                 self.indented(|dumper| dumper.dump_expression(expression.base()));
             }
+            HIRExpression::TupleElementProjection(expression) => {
+                self.line(format_args!(
+                    "project tuple element {} : {}",
+                    expression.ordinal(),
+                    format_diagnostic_display(&self.types.display(expression.checked_type()))
+                ));
+                self.indented(|dumper| dumper.dump_expression(expression.base()));
+            }
             HIRExpression::Call(expression) => {
                 let callee = self.format_call_callee(expression);
                 let evidence = self.format_call_evidence(expression.evidence_arguments());
@@ -13123,6 +13244,17 @@ impl<'program> HIRTreeDumper<'program> {
                             .expect("checked construction initializers retain local fields");
                         dumper.line(format_args!("field {}", field.name()));
                         dumper.indented(|dumper| dumper.dump_expression(initializer.value()));
+                    }
+                });
+            }
+            HIRExpression::Tuple(expression) => {
+                self.line(format_args!(
+                    "tuple : {}",
+                    format_diagnostic_display(&self.types.display(expression.checked_type()))
+                ));
+                self.indented(|dumper| {
+                    for element in expression.elements() {
+                        dumper.dump_expression(element);
                     }
                 });
             }
