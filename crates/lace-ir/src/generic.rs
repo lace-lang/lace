@@ -16,6 +16,10 @@
 //! preserves their ordered, label-sensitive identity through specialization
 //! without claiming that executable function values, indirect calls, or a
 //! native function-value ABI are available.
+//! Structural tuple types use the same recursive term model without acquiring a
+//! declaration identity. Their executable operations retain ordered logical
+//! elements and ordinals, while physical product layout remains outside generic
+//! LIR.
 //! Target-owned type identities follow the same metadata/runtime split.
 //! Generic LIR preserves carriers and recursive `C.Ptr<T>` applications as
 //! structural compile-time terms, while the authenticated declarations that
@@ -1384,6 +1388,16 @@ impl GenericLIRProgram {
                 self.environment(reference.environment())
                     .expect("binder-term environments belong to their generic LIR program");
             }
+            GenericLIRCompileTimeTermKind::TupleType { elements } => {
+                assert!(
+                    !elements.is_empty(),
+                    "Unit is the only generic-LIR representation of the empty tuple type"
+                );
+                for element in elements {
+                    self.term(element.term())
+                        .expect("tuple element types belong to their generic LIR program");
+                }
+            }
             GenericLIRCompileTimeTermKind::TargetPointerType {
                 constructor,
                 pointee,
@@ -1458,6 +1472,11 @@ impl GenericLIRProgram {
             }) => self.assert_term_is_acyclic(type_.term(), states),
             GenericLIRCompileTimeTermKind::TargetPointerType { pointee, .. } => {
                 self.assert_term_is_acyclic(pointee.term(), states)
+            }
+            GenericLIRCompileTimeTermKind::TupleType { elements } => {
+                for element in elements {
+                    self.assert_term_is_acyclic(element.term(), states);
+                }
             }
             GenericLIRCompileTimeTermKind::IntrinsicApplication { arguments, .. }
             | GenericLIRCompileTimeTermKind::Specialization { arguments, .. } => {
@@ -2011,6 +2030,9 @@ fn foreign_abi_value_type_for_logical_type(
                     .pointer(),
             ))
         }
+        GenericLIRCompileTimeTermKind::TupleType { .. } => {
+            panic!("checked foreign signatures exclude structural tuple types")
+        }
         _ => panic!("checked foreign signatures contain only Unit or target-owned object types"),
     }
 }
@@ -2382,6 +2404,15 @@ impl GenericLIRFunctionTypeParameter {
 pub enum GenericLIRCompileTimeTermKind {
     Concrete(GenericLIRConcreteValue),
     Binder(GenericLIRBinderReference),
+    /// A nonempty structural tuple type whose ordered children determine identity.
+    ///
+    /// Unit remains the concrete built-in type rather than an empty instance of
+    /// this form. Keeping children as [`GenericLIRType`] values preserves rigid
+    /// binders for ordinary generic specialization.
+    TupleType {
+        /// Ordered logical element types.
+        elements: Vec<GenericLIRType>,
+    },
     /// A structural application of an authenticated target-pointer constructor.
     ///
     /// Unlike a concrete value, the recursive pointee may retain rigid binders
@@ -3598,6 +3629,22 @@ pub enum GenericLIRInstructionKind {
     BooleanConstant(bool),
     /// Defines a mathematical integer interpreted by its exact logical result type.
     IntegerConstant(i128),
+    /// Produces one complete nonempty structural tuple after its operands.
+    ///
+    /// Elements retain source evaluation order. Their result type carries the
+    /// corresponding structural element types, so no nominal constructor or
+    /// field identity is needed.
+    ConstructTuple {
+        /// Ordered logical element values.
+        elements: Vec<GenericLIRValueID>,
+    },
+    /// Selects one logical element from an already-evaluated tuple value.
+    ProjectTupleElement {
+        /// The complete structural tuple value being projected.
+        base: GenericLIRValueID,
+        /// The selected zero-based logical element position.
+        ordinal: usize,
+    },
     /// Produces one complete nominal product from declaration-ordered fields.
     ///
     ConstructStruct {

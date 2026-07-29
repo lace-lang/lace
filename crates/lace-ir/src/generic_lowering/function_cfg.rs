@@ -61,7 +61,8 @@ use lace_sema::{
     HIRCoercionExpression, HIRConditionalStatement, HIRControlTransferTargetID, HIRExpression,
     HIRFunctionCompletion, HIRIntegerLiteralExpression, HIRLocalBinding,
     HIRParameterReferenceExpression, HIRPlace, HIRPlaceReadExpression, HIRStatement,
-    HIRUnitExpression, LocalBindingID, NormalizationEnvironment, TypeConvertibilityWitness,
+    HIRTupleElementProjectionExpression, HIRTupleExpression, HIRUnitExpression, LocalBindingID,
+    NormalizationEnvironment, TypeConvertibilityWitness,
 };
 use lace_source::Span;
 
@@ -900,10 +901,54 @@ impl CheckedFunctionCFGLowerer {
                     lowerer,
                 )
             }
-            HIRExpression::TupleElementProjection(_) | HIRExpression::Tuple(_) => {
-                panic!("structural tuple HIR requires the tuple LIR lowering increment")
+            HIRExpression::TupleElementProjection(projection) => {
+                self.lower_tuple_element_projection(projection, lowerer)
             }
+            HIRExpression::Tuple(tuple) => self.lower_tuple(tuple, lowerer),
         }
+    }
+
+    /// Lowers every tuple element before publishing the complete product.
+    ///
+    /// HIR stores elements in source evaluation order. Collecting their SSA
+    /// values before appending construction makes that order visible in the
+    /// instruction stream and ensures no completed tuple precedes a later
+    /// operand.
+    fn lower_tuple(
+        &mut self,
+        tuple: &HIRTupleExpression,
+        lowerer: &mut Lowerer<'_>,
+    ) -> GenericLIRValueID {
+        let elements = tuple
+            .elements()
+            .iter()
+            .map(|element| self.lower_expression(element, lowerer))
+            .collect();
+        let result_type = lowerer.lower_checked_type(tuple.checked_type(), &self.normalization);
+        self.emit_instruction(
+            result_type,
+            Some(tuple.span()),
+            GenericLIRInstructionKind::ConstructTuple { elements },
+        )
+    }
+
+    /// Lowers an already-selected ordinal after evaluating its tuple base once.
+    fn lower_tuple_element_projection(
+        &mut self,
+        projection: &HIRTupleElementProjectionExpression,
+        lowerer: &mut Lowerer<'_>,
+    ) -> GenericLIRValueID {
+        let base = self.lower_expression(projection.base(), lowerer);
+        let result_type =
+            lowerer.lower_checked_type(projection.checked_type(), &self.normalization);
+        self.emit_instruction(
+            result_type,
+            Some(projection.span()),
+            GenericLIRInstructionKind::ProjectTupleElement {
+                base,
+                ordinal: projection.ordinal(),
+            },
+        )
     }
 
     /// Reads the current root SSA value and projects every retained field edge.

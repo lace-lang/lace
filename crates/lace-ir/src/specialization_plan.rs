@@ -1597,7 +1597,9 @@ impl<'program> Planner<'program> {
                     GenericLIRInstructionKind::UnitConstant
                     | GenericLIRInstructionKind::BooleanConstant(_)
                     | GenericLIRInstructionKind::IntegerConstant(_)
-                    | GenericLIRInstructionKind::Call { .. } => {}
+                    | GenericLIRInstructionKind::Call { .. }
+                    | GenericLIRInstructionKind::ConstructTuple { .. }
+                    | GenericLIRInstructionKind::ProjectTupleElement { .. } => {}
                     GenericLIRInstructionKind::ConstructStruct {
                         structure,
                         initializers,
@@ -2075,6 +2077,14 @@ impl<'program> Planner<'program> {
                             arguments,
                         }
                     }
+                }
+                GenericLIRCompileTimeTermKind::TupleType { .. } => {
+                    return Err(self.diagnostic(
+                        "monomorphization does not support structural tuple types yet",
+                        span,
+                        "this generic-LIR tuple type requires tuple specialization before \
+                         monomorphic LIR",
+                    ));
                 }
                 GenericLIRCompileTimeTermKind::TargetPointerType {
                     constructor,

@@ -1924,10 +1924,28 @@ impl<'program> Lowerer<'program> {
                     },
                 )
             }
-            TypeData::Tuple(_) => {
-                unreachable!(
-                    "tuple types cannot enter checked HIR before their tuple-expression and \
-                     generic-LIR representations are introduced"
+            TypeData::Tuple(tuple_type) => {
+                // Tuple identity is recursive structure rather than a nominal
+                // declaration. Rehoming every child type preserves rigid
+                // binders while the generic-LIR interner gives equal ordered
+                // shapes one program-owned term identity.
+                //
+                let tuple_type = self
+                    .program
+                    .types()
+                    .tuple_type(tuple_type)
+                    .expect("tuple-type data belongs to the checked program");
+                let elements = tuple_type
+                    .elements()
+                    .iter()
+                    .map(|element| GenericLIRType::new(self.lower_type_value(element.type_id())))
+                    .collect();
+                let descriptor = GenericLIRCompileTimeTermType::Known(GenericLIRType::new(
+                    self.builtin_term(GenericLIRBuiltinType::Type),
+                ));
+                self.intern_term(
+                    descriptor,
+                    GenericLIRCompileTimeTermKind::TupleType { elements },
                 )
             }
             TypeData::TargetPointer(pointer) => {

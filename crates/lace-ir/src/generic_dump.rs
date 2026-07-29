@@ -542,6 +542,20 @@ impl<'program> GenericLIRTreeDumper<'program> {
             GenericLIRInstructionKind::IntegerConstant(value) => {
                 self.line(format_args!("{result} = integer {value} : {result_type}"))
             }
+            GenericLIRInstructionKind::ConstructTuple { elements } => {
+                let elements = elements
+                    .iter()
+                    .map(|element| value_name(*element))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.line(format_args!("{result} = tuple({elements}) : {result_type}"));
+            }
+            GenericLIRInstructionKind::ProjectTupleElement { base, ordinal } => {
+                self.line(format_args!(
+                    "{result} = project tuple[{ordinal}] from {} : {result_type}",
+                    value_name(*base),
+                ));
+            }
             GenericLIRInstructionKind::ConstructStruct {
                 structure,
                 initializers,
@@ -696,6 +710,14 @@ impl<'program> GenericLIRTreeDumper<'program> {
                     .binder(reference.binder())
                     .expect("binder terms resolve their binder in the same program");
                 self.render_under_environment(self.binder_name(binder), reference.environment())
+            }
+            GenericLIRCompileTimeTermKind::TupleType { elements } => {
+                let elements = elements
+                    .iter()
+                    .map(|element| self.render_type(*element))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("Tuple<{elements}>")
             }
             GenericLIRCompileTimeTermKind::TargetPointerType {
                 constructor,

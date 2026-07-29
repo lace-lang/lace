@@ -1139,6 +1139,13 @@ fn materialize_instruction(
             assert!(closed.aggregate.is_none());
             TypeSpecializedInstructionKind::IntegerConstant(*value)
         }
+        GenericLIRInstructionKind::ConstructTuple { .. }
+        | GenericLIRInstructionKind::ProjectTupleElement { .. } => {
+            unreachable!(
+                "runtime tuple types stop at the monomorphic-readiness boundary before \
+                 type-specialized LIR is materialized"
+            )
+        }
         GenericLIRInstructionKind::ConstructStruct { initializers, .. } => {
             assert!(closed.materialization.is_none());
             let Some(PlannedAggregateOperation::Construct { structure, fields }) =

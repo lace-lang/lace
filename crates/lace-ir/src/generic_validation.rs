@@ -345,6 +345,16 @@ impl<'program> FunctionValidator<'program> {
                 result_type.is_integer_carrier(),
                 "an integer constant has a language or target integer-carrier type"
             ),
+            GenericLIRInstructionKind::ConstructTuple { elements } => {
+                self.validate_tuple_construction(instruction.result_type(), elements, use_location)
+            }
+            GenericLIRInstructionKind::ProjectTupleElement { base, ordinal } => self
+                .validate_tuple_element_projection(
+                    instruction.result_type(),
+                    *base,
+                    *ordinal,
+                    use_location,
+                ),
             GenericLIRInstructionKind::ConstructStruct {
                 structure,
                 initializers,
@@ -384,6 +394,60 @@ impl<'program> FunctionValidator<'program> {
                 use_location,
             ),
         }
+    }
+
+    /// Proves complete ordered initialization against one structural tuple type.
+    ///
+    /// The result type is the sole shape authority: each operand corresponds to
+    /// the child at the same ordinal. Availability checks simultaneously prove
+    /// that lowering evaluated every child before publishing construction.
+    fn validate_tuple_construction(
+        &self,
+        result_type: GenericLIRType,
+        elements: &[GenericLIRValueID],
+        use_location: ValueUseLocation,
+    ) {
+        let RuntimeType(TermShape::TupleType {
+            elements: element_types,
+        }) = self.type_shape(result_type)
+        else {
+            panic!("a tuple construction result has a structural tuple type")
+        };
+        assert_eq!(
+            elements.len(),
+            element_types.len(),
+            "a tuple construction supplies one value per structural element type",
+        );
+        for (element, expected_type) in elements.iter().zip(element_types) {
+            let actual_type = self.require_available_value(*element, use_location);
+            assert_eq!(
+                self.type_shape(actual_type).0,
+                expected_type,
+                "a tuple construction element has its ordinal's exact structural type",
+            );
+        }
+    }
+
+    /// Proves an in-range ordinal and its exact structural result type.
+    fn validate_tuple_element_projection(
+        &self,
+        result_type: GenericLIRType,
+        base: GenericLIRValueID,
+        ordinal: usize,
+        use_location: ValueUseLocation,
+    ) {
+        let base_type = self.require_available_value(base, use_location);
+        let RuntimeType(TermShape::TupleType { elements }) = self.type_shape(base_type) else {
+            panic!("a tuple-element projection base has a structural tuple type")
+        };
+        let expected_type = elements
+            .get(ordinal)
+            .expect("a tuple-element projection ordinal is in range");
+        assert_eq!(
+            &self.type_shape(result_type).0,
+            expected_type,
+            "a tuple-element projection result has its selected element type",
+        );
     }
 
     /// Proves complete, ordered, and well-typed nominal initialization.
@@ -1016,6 +1080,9 @@ impl RuntimeType {
 enum TermShape {
     Concrete(ConcreteShape),
     Binder(GenericLIRBinderID),
+    TupleType {
+        elements: Vec<TermShape>,
+    },
     TargetPointerType {
         constructor: crate::GenericLIRTargetPointerConstructorDeclarationID,
         pointee: Box<TermShape>,
@@ -1166,6 +1233,12 @@ impl<'program, 'substitutions> TermInstantiator<'program, 'substitutions> {
                 self.resolving_binders.remove(&binder);
                 result
             }
+            GenericLIRCompileTimeTermKind::TupleType { elements } => TermShape::TupleType {
+                elements: elements
+                    .iter()
+                    .map(|element| self.instantiate(element.term()))
+                    .collect(),
+            },
             GenericLIRCompileTimeTermKind::TargetPointerType {
                 constructor,
                 pointee,
@@ -1371,6 +1444,105 @@ mod tests {
             function_named(&program, "integer").return_type();
 
         assert_function_is_well_formed(&program, &truth);
+    }
+
+    #[test]
+    #[should_panic(expected = "a tuple construction result has a structural tuple type")]
+    fn tuple_construction_rejects_a_non_tuple_result_type() {
+        let program = lower(tuple_validation_fixture());
+        let mut make = function_named(&program, "make").clone();
+        make.blocks[0].instructions[0].result_type =
+            function_named(&program, "integer").return_type();
+
+        assert_function_is_well_formed(&program, &make);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a tuple construction supplies one value per structural element type"
+    )]
+    fn tuple_construction_rejects_the_wrong_arity() {
+        let program = lower(tuple_validation_fixture());
+        let mut make = function_named(&program, "make").clone();
+        tuple_elements_mut(&mut make).pop();
+
+        assert_function_is_well_formed(&program, &make);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a tuple construction element has its ordinal's exact structural type"
+    )]
+    fn tuple_construction_rejects_an_operand_with_the_wrong_ordinal_type() {
+        let program = lower(tuple_validation_fixture());
+        let mut make = function_named(&program, "make").clone();
+        tuple_elements_mut(&mut make).swap(0, 1);
+
+        assert_function_is_well_formed(&program, &make);
+    }
+
+    #[test]
+    #[should_panic(expected = "a runtime operand belongs to its enclosing function")]
+    fn tuple_construction_rejects_a_foreign_function_operand() {
+        let program = lower(tuple_validation_fixture());
+        let foreign_value = function_named(&program, "read").parameters[1].value;
+        let mut make = function_named(&program, "make").clone();
+        tuple_elements_mut(&mut make)[0] = foreign_value;
+
+        assert_function_is_well_formed(&program, &make);
+    }
+
+    #[test]
+    #[should_panic(expected = "an instruction result precedes every use in its block")]
+    fn tuple_construction_rejects_its_own_unavailable_result() {
+        let program = lower(tuple_validation_fixture());
+        let mut make = function_named(&program, "make").clone();
+        let construction = make.blocks[0].instructions[0].result;
+        tuple_elements_mut(&mut make)[0] = construction;
+
+        assert_function_is_well_formed(&program, &make);
+    }
+
+    #[test]
+    #[should_panic(expected = "a tuple-element projection base has a structural tuple type")]
+    fn tuple_projection_rejects_a_non_tuple_base() {
+        let program = lower(tuple_validation_fixture());
+        let mut read = function_named(&program, "read").clone();
+        let non_tuple = read.parameters[1].value;
+        *tuple_projection_mut(&mut read).0 = non_tuple;
+
+        assert_function_is_well_formed(&program, &read);
+    }
+
+    #[test]
+    #[should_panic(expected = "a tuple-element projection ordinal is in range")]
+    fn tuple_projection_rejects_an_out_of_range_ordinal() {
+        let program = lower(tuple_validation_fixture());
+        let mut read = function_named(&program, "read").clone();
+        *tuple_projection_mut(&mut read).1 = 2;
+
+        assert_function_is_well_formed(&program, &read);
+    }
+
+    #[test]
+    #[should_panic(expected = "a tuple-element projection result has its selected element type")]
+    fn tuple_projection_rejects_the_wrong_result_type() {
+        let program = lower(tuple_validation_fixture());
+        let mut read = function_named(&program, "read").clone();
+        read.blocks[0].instructions[0].result_type = function_named(&program, "unit").return_type();
+
+        assert_function_is_well_formed(&program, &read);
+    }
+
+    #[test]
+    #[should_panic(expected = "an instruction result precedes every use in its block")]
+    fn tuple_projection_rejects_its_own_unavailable_result() {
+        let program = lower(tuple_validation_fixture());
+        let mut read = function_named(&program, "read").clone();
+        let projection = read.blocks[0].instructions[0].result;
+        *tuple_projection_mut(&mut read).0 = projection;
+
+        assert_function_is_well_formed(&program, &read);
     }
 
     #[test]
@@ -1977,6 +2149,26 @@ mod tests {
         initializers
     }
 
+    fn tuple_elements_mut(function: &mut GenericLIRFunction) -> &mut Vec<GenericLIRValueID> {
+        let GenericLIRInstructionKind::ConstructTuple { elements } =
+            &mut function.blocks[0].instructions[0].kind
+        else {
+            panic!("the tuple fixture should contain one tuple construction")
+        };
+        elements
+    }
+
+    fn tuple_projection_mut(
+        function: &mut GenericLIRFunction,
+    ) -> (&mut GenericLIRValueID, &mut usize) {
+        let GenericLIRInstructionKind::ProjectTupleElement { base, ordinal } =
+            &mut function.blocks[0].instructions[0].kind
+        else {
+            panic!("the tuple fixture should contain one tuple projection")
+        };
+        (base, ordinal)
+    }
+
     fn projection_kind_mut(
         function: &mut GenericLIRFunction,
     ) -> (&mut GenericLIRValueID, &mut crate::GenericLIRFieldID) {
@@ -2009,6 +2201,17 @@ mod tests {
          func make(value: Int32, marker: Unit) -> Pair {\n\
              return Pair(value: value, marker: marker)\n\
          }\n"
+    }
+
+    fn tuple_validation_fixture() -> &'static str {
+        "func make(value: Int32, marker: Unit) -> Tuple<Int32, Unit> {\n\
+             return (value, marker)\n\
+         }\n\
+         func read(pair: Tuple<Int32, Unit>, non_tuple: Int32) -> Int32 {\n\
+             return pair.0\n\
+         }\n\
+         func unit() -> Unit { return () }\n\
+         func integer() -> Int32 { return 0 }\n"
     }
 
     fn field_projection_fixture() -> &'static str {

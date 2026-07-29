@@ -198,6 +198,8 @@ fn generic_function_calls(function: &GenericLIRFunction) -> Vec<GenericLIRFuncti
             GenericLIRInstructionKind::UnitConstant
             | GenericLIRInstructionKind::BooleanConstant(_)
             | GenericLIRInstructionKind::IntegerConstant(_)
+            | GenericLIRInstructionKind::ConstructTuple { .. }
+            | GenericLIRInstructionKind::ProjectTupleElement { .. }
             | GenericLIRInstructionKind::ConstructStruct { .. }
             | GenericLIRInstructionKind::ProjectField { .. }
             | GenericLIRInstructionKind::UpdateField { .. }
