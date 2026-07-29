@@ -3130,9 +3130,9 @@ impl BooleanLiteralExpressionSyntax {
 /// Concrete syntax for a parenthesized tuple expression.
 ///
 /// Tuple delimiters, elements, and separating commas have independent source
-/// provenance. The current parser constructs only the zero-element case, while
-/// the representation admits later non-empty tuple parsing without replacing
-/// the Unit syntax node or reconstructing punctuation.
+/// provenance. A trailing comma belongs to the tuple's separator sequence
+/// without creating another element, so clients can distinguish `(a, b)` from
+/// `(a, b,)` without reconstructing punctuation.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TupleExpressionSyntax {
@@ -3159,7 +3159,7 @@ impl TupleExpressionSyntax {
         &self.elements
     }
 
-    /// Returns comma separators in source order.
+    /// Returns comma separators in source order, including a trailing comma.
     pub fn comma_tokens(&self) -> &[SyntaxToken] {
         &self.comma_tokens
     }
@@ -6813,13 +6813,14 @@ impl<'code> Parser<'code> {
         }
     }
 
-    /// Parses the two implemented meanings of a parenthesis-delimited prefix.
+    /// Parses the two meanings of a parenthesis-delimited prefix.
     ///
     /// Empty parentheses are the zero-element tuple that denotes Unit. A
-    /// nonempty pair instead groups one complete expression, including an
-    /// independently collected infix sequence. A comma distinguishes the
-    /// still-unsupported nonempty tuple grammar after that first expression;
-    /// diagnosing it here avoids misrepresenting a tuple as grouping.
+    /// nonempty pair first parses one complete expression, including an
+    /// independently collected infix sequence. The following token then
+    /// disambiguates the form: `)` completes grouping, while `,` commits to a
+    /// tuple whose remaining elements and optional trailing comma are parsed
+    /// separately.
     ///
     fn parse_parenthesized_or_tuple_expression(&mut self) -> Result<ExpressionSyntax, ParseError> {
         let left_parenthesis =
@@ -6839,10 +6840,7 @@ impl<'code> Parser<'code> {
 
         let expression = self.parse_expression()?;
         if self.current_token_kind() == Some(&TokenKind::Comma) {
-            return Err(self.error_at_current(
-                "non-empty tuple expressions are not implemented yet",
-                "this comma starts a non-empty tuple",
-            ));
+            return self.parse_nonempty_tuple_expression(left_parenthesis, expression);
         }
         if self.current_token_kind() != Some(&TokenKind::RightParenthesis) {
             return Err(self.error_at_current(
@@ -6861,6 +6859,59 @@ impl<'code> Parser<'code> {
                 right_parenthesis,
             },
         )))
+    }
+
+    /// Parses the element sequence after the first comma commits to tuple syntax.
+    ///
+    /// Tuple syntax needs at least two elements, so a closing parenthesis
+    /// immediately after the first comma receives the one-element diagnostic.
+    /// Once a second element exists, every later comma is retained and a final
+    /// comma may directly precede the closing parenthesis.
+    ///
+    fn parse_nonempty_tuple_expression(
+        &mut self,
+        left_parenthesis: SyntaxToken,
+        first_element: ExpressionSyntax,
+    ) -> Result<ExpressionSyntax, ParseError> {
+        let first_comma = self.expect_token_kind(TokenKind::Comma, "tuple comma")?;
+        if self.current_token_kind() == Some(&TokenKind::RightParenthesis) {
+            return Err(self.error_at_span(
+                first_comma.span(),
+                "a one-element tuple requires `Tuple(value)`",
+                "this trailing comma cannot form a one-element tuple",
+            ));
+        }
+
+        let mut elements = vec![first_element];
+        let mut comma_tokens = vec![first_comma];
+        loop {
+            elements.push(self.parse_expression()?);
+            if self.current_token_kind() != Some(&TokenKind::Comma) {
+                break;
+            }
+
+            comma_tokens.push(self.consume_current_token()?);
+            if self.current_token_kind() == Some(&TokenKind::RightParenthesis) {
+                break;
+            }
+        }
+
+        if self.current_token_kind() != Some(&TokenKind::RightParenthesis) {
+            return Err(self.error_at_current(
+                "expected `)` to close tuple expression",
+                "this tuple expression has no closing delimiter",
+            ));
+        }
+        let right_parenthesis = self.consume_current_token()?;
+        let span = span_between(left_parenthesis.span(), right_parenthesis.span());
+
+        Ok(ExpressionSyntax::Tuple(Box::new(TupleExpressionSyntax {
+            span,
+            left_parenthesis,
+            elements,
+            comma_tokens,
+            right_parenthesis,
+        })))
     }
 
     fn parse_empty_array_literal_expression(

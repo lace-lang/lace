@@ -1,9 +1,15 @@
-//! Public CST contracts for parenthesized expressions.
+//! Public CST contracts for parenthesized and tuple expressions.
 //!
 //! A **parenthesized expression** groups one complete expression without
 //! creating a tuple or changing the grouped expression's meaning. The CST
 //! therefore gives this form its own node, retaining both delimiters and the
 //! nested expression rather than representing it as a one-element tuple.
+//!
+//! A **tuple expression** contains either zero elements or at least two
+//! comma-separated elements. Its CST retains every element, delimiter, and
+//! comma in source order, including the optional trailing comma of a
+//! multi-element tuple. A comma after only one element is diagnosed instead of
+//! changing the grouped expression into Python-style one-element tuple syntax.
 //!
 //! Grouping also forms a syntax boundary for declaration-backed operators.
 //! An infix sequence inside parentheses remains independent, while the
@@ -181,26 +187,112 @@ fn empty_parentheses_remain_the_zero_element_tuple() {
 }
 
 #[test]
-fn comma_bearing_nonempty_tuples_receive_a_focused_unsupported_diagnostic() {
-    for text in [
-        "func malformed() { return (value,) }\n",
-        "func malformed() { return (value, other) }\n",
-    ] {
-        let error = parse_module_result(text)
-            .expect_err("a comma-bearing nonempty tuple should remain outside this epoch");
-        let diagnostic = error.diagnostic();
-        let comma = text.find(',').unwrap();
+fn comma_separated_expressions_form_a_source_faithful_tuple() {
+    let text = "func pair() { return (first, second) }\n";
+    let module = parse_module(text);
+    let ExpressionSyntax::Tuple(tuple) = only_return_expression(&module) else {
+        panic!("two comma-separated expressions should form a tuple");
+    };
+    let [ExpressionSyntax::Identifier(first), ExpressionSyntax::Identifier(second)] =
+        tuple.elements()
+    else {
+        panic!("the tuple should retain both identifier elements in source order");
+    };
+    let [comma] = tuple.comma_tokens() else {
+        panic!("the tuple should retain its separating comma");
+    };
 
-        assert_eq!(
-            diagnostic.message(),
-            "non-empty tuple expressions are not implemented yet"
-        );
-        assert_eq!(
-            diagnostic.primary().message(),
-            "this comma starts a non-empty tuple"
-        );
-        assert_span(diagnostic.primary().span(), comma, comma + 1);
-    }
+    let left_parenthesis = text.find("(first").unwrap();
+    let first_start = text.find("first").unwrap();
+    let comma_start = text.find(',').unwrap();
+    let second_start = text.find("second").unwrap();
+    let right_parenthesis = text.rfind(')').unwrap();
+    assert_eq!(first.name().text(), "first");
+    assert_eq!(second.name().text(), "second");
+    assert_token(tuple.left_parenthesis(), TokenKind::LeftParenthesis, "(");
+    assert_token(comma, TokenKind::Comma, ",");
+    assert_token(tuple.right_parenthesis(), TokenKind::RightParenthesis, ")");
+    assert_span(tuple.span(), left_parenthesis, right_parenthesis + 1);
+    assert_span(first.span(), first_start, first_start + "first".len());
+    assert_span(comma.span(), comma_start, comma_start + 1);
+    assert_span(second.span(), second_start, second_start + "second".len());
+}
+
+#[test]
+fn a_multi_element_tuple_preserves_its_trailing_comma() {
+    let text = "func pair() { return (first, second,) }\n";
+    let module = parse_module(text);
+    let ExpressionSyntax::Tuple(tuple) = only_return_expression(&module) else {
+        panic!("a trailing comma should preserve a tuple with two elements");
+    };
+    let [ExpressionSyntax::Identifier(first), ExpressionSyntax::Identifier(second)] =
+        tuple.elements()
+    else {
+        panic!("the trailing comma should not create or discard a tuple element");
+    };
+    let [separator, trailing_comma] = tuple.comma_tokens() else {
+        panic!("the tuple should retain its separator and trailing comma");
+    };
+
+    let left_parenthesis = text.find("(first").unwrap();
+    let first_start = text.find("first").unwrap();
+    let separator_start = text.find(',').unwrap();
+    let second_start = text.find("second").unwrap();
+    let trailing_comma_start = text.rfind(',').unwrap();
+    let right_parenthesis = text.rfind(')').unwrap();
+    assert_eq!(first.name().text(), "first");
+    assert_eq!(second.name().text(), "second");
+    assert_token(tuple.left_parenthesis(), TokenKind::LeftParenthesis, "(");
+    assert_token(separator, TokenKind::Comma, ",");
+    assert_token(trailing_comma, TokenKind::Comma, ",");
+    assert_token(tuple.right_parenthesis(), TokenKind::RightParenthesis, ")");
+    assert_span(tuple.span(), left_parenthesis, right_parenthesis + 1);
+    assert_span(first.span(), first_start, first_start + "first".len());
+    assert_span(separator.span(), separator_start, separator_start + 1);
+    assert_span(second.span(), second_start, second_start + "second".len());
+    assert_span(
+        trailing_comma.span(),
+        trailing_comma_start,
+        trailing_comma_start + 1,
+    );
+}
+
+#[test]
+fn tuple_commas_separate_complete_infix_expressions() {
+    let text = "func pair() { return (1 + 2, 3 * 4) }\n";
+    let module = parse_module(text);
+    let ExpressionSyntax::Tuple(tuple) = only_return_expression(&module) else {
+        panic!("the comma-separated expressions should form a tuple");
+    };
+    let [ExpressionSyntax::InfixOperatorSequence(first), ExpressionSyntax::InfixOperatorSequence(second)] =
+        tuple.elements()
+    else {
+        panic!("each tuple element should retain its complete infix sequence");
+    };
+
+    assert_eq!(operator_spellings(first), ["+"]);
+    assert_eq!(operator_spellings(second), ["*"]);
+    assert_span_text(first.span(), text, "1 + 2");
+    assert_span_text(second.span(), text, "3 * 4");
+}
+
+#[test]
+fn a_trailing_comma_cannot_create_a_one_element_tuple() {
+    let text = "func malformed() { return (value,) }\n";
+    let error =
+        parse_module_result(text).expect_err("one-element tuple shorthand should be rejected");
+    let diagnostic = error.diagnostic();
+    let comma = text.find(',').unwrap();
+
+    assert_eq!(
+        diagnostic.message(),
+        "a one-element tuple requires `Tuple(value)`"
+    );
+    assert_eq!(
+        diagnostic.primary().message(),
+        "this trailing comma cannot form a one-element tuple"
+    );
+    assert_span(diagnostic.primary().span(), comma, comma + 1);
 }
 
 #[test]
@@ -255,6 +347,13 @@ fn assert_token(token: &lace_syntax::SyntaxToken, kind: TokenKind, text: &str) {
 fn assert_span(span: Span, expected_start: usize, expected_end: usize) {
     assert_eq!(span.start().offset(), expected_start);
     assert_eq!(span.end().offset(), expected_end);
+}
+
+fn assert_span_text(span: Span, source: &str, expected: &str) {
+    assert_eq!(
+        &source[span.start().offset()..span.end().offset()],
+        expected
+    );
 }
 
 fn parse_module(text: &str) -> ModuleSyntax {
