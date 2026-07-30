@@ -460,6 +460,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                 self.precheck_tuple_element_projection(inference_root, expression, environment)
             }
             ExpressionSyntax::MemberAccess(expression) => {
+                if let Some(case) =
+                    self.precheck_bare_enum_case_access(inference_root, expression, environment)
+                {
+                    return case;
+                }
                 self.precheck_stored_field_projection(inference_root, expression, environment)
             }
             ExpressionSyntax::FunctionType(expression) => {

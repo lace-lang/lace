@@ -1,0 +1,10 @@
+// PROFILE: minimal-host-test
+// RUN: compiler-failure -- %{lace} compile %s --environment-profile %{profile} --emit lir 2>&1 | %{filecheck} %s
+
+enum Direction
+{
+    case North
+}
+
+// CHECK: error: generic LIR does not lower nominal enums yet
+// CHECK-NEXT: unsupported-enum-lowering.lace:4:6: this enum is valid checked source but is outside the current generic-LIR vocabulary

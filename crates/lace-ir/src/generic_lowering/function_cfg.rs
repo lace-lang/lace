@@ -920,6 +920,9 @@ impl CheckedFunctionCFGLowerer {
                     },
                 )
             }
+            HIRExpression::EnumCaseConstruction(_) => {
+                unreachable!("enum construction stops at generic-LIR readiness preflight")
+            }
             HIRExpression::StoredFieldProjection(projection) => {
                 let base = self.lower_expression(projection.base(), lowerer);
                 self.emit_stored_field_projection(

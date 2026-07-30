@@ -1,0 +1,26 @@
+// PROFILE: minimal-host-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit hir | %{filecheck} %s
+
+enum Direction
+{
+    case North
+    case South
+}
+
+func relay(value: Direction) -> Direction
+{
+    return value
+}
+
+func choose() -> Direction
+{
+    let original = Direction.North()
+    let copy = original
+    return relay(copy)
+}
+
+// CHECK-LABEL: module
+// CHECK: function relay(value: Direction) -> Direction
+// CHECK: function choose -> Direction
+// CHECK: construct case Direction.North : Direction
+// CHECK: call relay : Direction

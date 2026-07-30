@@ -4,9 +4,9 @@
 //! created it. [`TypeStore`] supplies that owner boundary and gives canonical
 //! meaning to each [`TypeID`]. Builtin types and universes use
 //! structural addresses because their identity is already determined by a
-//! small value. Interned indexes give nominal struct applications, symbolic
-//! generic-parameter types, and recursively structural function and tuple
-//! types canonical identities.
+//! small value. Interned indexes give nominal struct applications, nominal
+//! enums, symbolic generic-parameter types, and recursively structural
+//! function and tuple types canonical identities.
 //!
 //! This module deliberately separates three questions that superficially look
 //! similar. A checked type term *denotes* a type. Projecting the most specific
@@ -27,10 +27,10 @@ use crate::compile_time::{
     CheckedTypeTerm, CompileTimeNormalForm, CompileTimeTerm, CompileTimeTermStore, ConcreteValue,
     NeutralCompileTimeTerm,
 };
-use crate::declarations::{DeclRef, StructTypeSelection};
+use crate::declarations::{DeclRef, EnumTypeSelection, StructTypeSelection};
 use crate::identity::{
-    FunctionTypeID, ProtocolPropositionID, SemanticProgramID, StructID, TupleTypeID, TypeAddress,
-    TypeID,
+    EnumID, FunctionTypeID, ProtocolPropositionID, SemanticProgramID, StructID, TupleTypeID,
+    TypeAddress, TypeID,
 };
 use crate::target_facilities::{TargetCarrier, TargetPointerConstructorID};
 
@@ -123,6 +123,11 @@ pub enum TypeData {
     /// stages rather than this type identity.
     ///
     Struct(StructTypeData),
+    /// One non-generic nominal enum in this semantic program.
+    ///
+    /// Case identities and source order remain in the enum store; this compact
+    /// descriptor joins the nominal owner with its exact declaration content.
+    Enum(EnumTypeData),
     /// One target-owned carrier authenticated from a compiler environment module.
     ///
     /// This variant preserves semantic identity only. Its ABI layout remains a
@@ -160,6 +165,32 @@ pub struct TargetPointerTypeData {
 pub struct StructTypeData {
     structure: StructID,
     declaration: DeclRef,
+}
+
+/// Canonical semantic identity of one non-generic nominal enum.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct EnumTypeData {
+    enumeration: EnumID,
+    declaration: DeclRef,
+}
+
+impl EnumTypeData {
+    fn new(enumeration: EnumID, declaration: DeclRef) -> Self {
+        Self {
+            enumeration,
+            declaration,
+        }
+    }
+
+    /// Returns the source nominal enum that owns the cases.
+    pub fn enum_id(self) -> EnumID {
+        self.enumeration
+    }
+
+    /// Returns the exact selected enum declaration and empty environment.
+    pub fn declaration(self) -> DeclRef {
+        self.declaration
+    }
 }
 
 impl StructTypeData {
@@ -579,6 +610,9 @@ pub struct TypeStore {
     struct_types_by_term: HashMap<CompileTimeTerm, StructTypeData>,
     struct_types_by_normal_form: HashMap<CompileTimeNormalForm, StructTypeData>,
     struct_type_names: HashMap<StructTypeData, String>,
+    enum_names: HashMap<EnumID, String>,
+    enum_type_terms: HashMap<EnumTypeData, CompileTimeTerm>,
+    enum_type_names: HashMap<EnumTypeData, String>,
 }
 
 /// Mutually indexed storage for canonical type identities and descriptors.
@@ -609,6 +643,9 @@ impl TypeStore {
             struct_types_by_term: HashMap::new(),
             struct_types_by_normal_form: HashMap::new(),
             struct_type_names: HashMap::new(),
+            enum_names: HashMap::new(),
+            enum_type_terms: HashMap::new(),
+            enum_type_names: HashMap::new(),
         }
     }
 
@@ -971,6 +1008,61 @@ impl TypeStore {
         Some(CheckedTypeTerm::new(term, type_id))
     }
 
+    /// Canonicalizes the type denoted by one exact non-generic enum selection.
+    pub(crate) fn intern_enum_type(
+        &mut self,
+        selection: EnumTypeSelection,
+        source_name: &str,
+        display_name: impl Into<String>,
+    ) -> CheckedTypeTerm {
+        let enumeration = selection.enum_id();
+        let declaration = selection.declaration();
+        assert!(
+            enumeration.belongs_to(self.program),
+            "a nominal enum type must share its type store's semantic owner"
+        );
+        self.validate_declaration(declaration)
+            .expect("a nominal enum requires a same-program declaration reference");
+        match self.enum_names.entry(enumeration) {
+            Entry::Occupied(previous) => assert_eq!(
+                previous.get(),
+                source_name,
+                "one nominal enum identity cannot acquire a different source name"
+            ),
+            Entry::Vacant(entry) => {
+                entry.insert(source_name.to_owned());
+            }
+        }
+
+        let data = EnumTypeData::new(enumeration, declaration);
+        let type_id = self.intern(TypeData::Enum(data));
+        let term = CompileTimeTerm::Concrete(ConcreteValue::type_value(type_id));
+        let canonical_term = *self.enum_type_terms.entry(data).or_insert(term);
+        self.enum_type_names
+            .entry(data)
+            .or_insert_with(|| display_name.into());
+        CheckedTypeTerm::new(canonical_term, type_id)
+    }
+
+    /// Resolves one already-registered enum type by exact declaration.
+    pub fn enum_type_for_declaration(
+        &self,
+        enumeration: EnumID,
+        declaration: DeclRef,
+    ) -> Option<CheckedTypeTerm> {
+        let data = EnumTypeData::new(enumeration, declaration);
+        let index = *self
+            .interner
+            .borrow()
+            .addresses
+            .get(&TypeData::Enum(data))?;
+        let term = *self.enum_type_terms.get(&data)?;
+        Some(CheckedTypeTerm::new(
+            term,
+            self.type_id(TypeAddress::Interned(index)),
+        ))
+    }
+
     /// Projects an already-normalized generic application to a known type.
     ///
     /// Speculative generic-call matching may instantiate a callable signature
@@ -1100,7 +1192,7 @@ impl TypeStore {
     /// Returns whether this semantic type describes values that may be stored in a place.
     ///
     /// Data-ness is a property of the denoted type, not of place access. The
-    /// bootstrap scalar types, structural tuples, nominal structs,
+    /// bootstrap scalar types, structural tuples, nominal structs and enums,
     /// authenticated target carriers, and a rigid parameter proven to denote a
     /// type are data types. Function values do not enter this storage-capable
     /// set until the prototype has a first-class representation. Classifiers,
@@ -1120,6 +1212,7 @@ impl TypeStore {
                     BuiltinType::Unit | BuiltinType::Bool | BuiltinType::Int | BuiltinType::Int32
                 ) | TypeData::Tuple(_)
                     | TypeData::Struct(_)
+                    | TypeData::Enum(_)
                     | TypeData::TargetCarrier(_)
                     | TypeData::TargetPointer(_)
                     | TypeData::RigidParameterType(_)
@@ -1165,6 +1258,7 @@ impl TypeStore {
             TypeData::Function(_) => Ok(self.type_classifier()),
             TypeData::Tuple(_) => Ok(self.type_classifier()),
             TypeData::Struct(_) => Ok(self.type_classifier()),
+            TypeData::Enum(_) => Ok(self.type_classifier()),
             TypeData::TargetCarrier(_) => Ok(self.type_classifier()),
             TypeData::TargetPointer(_) => Ok(self.type_classifier()),
             TypeData::RigidParameterType(_) => Ok(self.type_classifier()),
@@ -1335,7 +1429,8 @@ impl TypeStore {
             | TypeData::ProtocolProposition(_)
             | TypeData::Function(_)
             | TypeData::Tuple(_)
-            | TypeData::Struct(_) => {
+            | TypeData::Struct(_)
+            | TypeData::Enum(_) => {
                 return Ok(ForeignObjectTypeClassification::NotRepresentable);
             }
         };
@@ -1595,6 +1690,13 @@ impl DiagnosticDisplay for TypeDisplay<'_> {
                     .map(String::as_str)
                     .unwrap_or("<struct>"),
             ),
+            Some(TypeData::Enum(enumeration)) => formatter.write_str(
+                self.store
+                    .enum_type_names
+                    .get(&enumeration)
+                    .map(String::as_str)
+                    .unwrap_or("<enum>"),
+            ),
             Some(TypeData::TargetCarrier(carrier)) => formatter.write_str(carrier.qualified_name()),
             Some(TypeData::TargetPointer(pointer)) => {
                 formatter.write_str(pointer.constructor().qualified_name())?;
@@ -1632,6 +1734,13 @@ impl fmt::Display for TypeDisplay<'_> {
                     .get(&structure)
                     .map(String::as_str)
                     .unwrap_or("<struct>"),
+            ),
+            Some(TypeData::Enum(enumeration)) => formatter.write_str(
+                self.store
+                    .enum_type_names
+                    .get(&enumeration)
+                    .map(String::as_str)
+                    .unwrap_or("<enum>"),
             ),
             Some(TypeData::TargetCarrier(carrier)) => formatter.write_str(carrier.qualified_name()),
             Some(TypeData::TargetPointer(pointer)) => write!(

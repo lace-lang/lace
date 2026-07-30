@@ -29,12 +29,12 @@
 //! # Ownership and invariants
 //!
 //! One [`CheckedProgram`] owns every semantic identity that gives its HIR
-//! meaning. [`TypeID`], [`DeclBindingID`], [`DeclContentID`], [`StructID`],
-//! protocol identities, substitution environments, and related handles are
-//! valid only with the stores from that exact program. Spelling and arena index
-//! alone are never semantic identity. Public accessors resolve or inspect those
-//! handles; clients do not construct HIR nodes or combine stores from independent
-//! checks.
+//! meaning. [`TypeID`], [`DeclBindingID`], [`DeclContentID`], [`EnumID`],
+//! [`EnumCaseID`], [`StructID`], protocol identities, substitution environments,
+//! and related handles are valid only with the stores from that exact program.
+//! Spelling and arena index alone are never semantic identity. Public accessors
+//! resolve or inspect those handles; clients do not construct HIR nodes or
+//! combine stores from independent checks.
 //!
 //! HIR is checked semantic evidence, not a second syntax tree and not a stable
 //! interchange format. It retains the selected declaration reference, normalized
@@ -81,7 +81,7 @@
 //! Start with the checking entry points and [`CheckedProgram`] below, then read
 //! the HIR definitions beginning at [`HIRModule`]. For the identities behind
 //! those nodes, continue with [`DeclarationIndex`], [`TypeStore`],
-//! [`SemanticDatabase`], [`StructStore`], [`ProtocolStore`], and
+//! [`SemanticDatabase`], [`EnumStore`], [`StructStore`], [`ProtocolStore`], and
 //! [`ForeignFunctionStore`] in their focused modules. Read the checker
 //! implementation and its foreign, elaboration, solver, overload, protocol,
 //! and control-flow helpers last: those are construction algorithms for the
@@ -95,8 +95,11 @@ mod compile_time;
 mod conformance_resolution;
 mod control_flow;
 mod convertibility;
+mod declaration_visibility;
 mod declarations;
 mod elaboration;
+mod enum_construction;
+mod enums;
 mod foreign_checking;
 mod foreign_functions;
 mod foreign_symbol_contracts;
@@ -125,7 +128,6 @@ mod specialization;
 mod stored_field_projection;
 mod struct_checking;
 mod struct_construction;
-mod struct_visibility;
 mod structs;
 mod target_facilities;
 mod tuples;
@@ -147,18 +149,24 @@ pub use control_flow::{
 pub use convertibility::{
     TypeConvertibilityClassification, TypeConvertibilityWitness, UserDefinedTypeConversionWitness,
 };
+pub use declaration_visibility::DeclarationVisibility;
 pub use declarations::{
     AliasDeclContent, BuiltinTypeDeclContent, DeclBinding, DeclContent, DeclContentKind, DeclName,
-    DeclOrigin, DeclRef, DeclarationIndex, DeclarationSelectionError, ForeignFunctionDeclContent,
-    FunctionDeclContent, FunctionParameterDeclContent, FunctionRequirementDeclContent,
-    FunctionRequirementParameterDeclContent, GenericDeclContent, GenericParameterDeclContent,
-    ImplementationDeclContent, ImplementationKind, ImplementationMemberError, IndexedSyntax,
-    IndexedSyntaxKind, KernelIntrinsicDeclContent, KernelStructuralTypeDeclContent,
-    LookupCandidate, NameLookup, NamedDeclName, OverloadSet, ProtocolDeclContent,
-    ReservedInterfaceThisBinding, Scope, SourceSyntaxOrigin, StructDeclContent,
-    SubstitutionEnvironment, SubstitutionEnvironmentError, SynthesizedDeclOrigin,
-    SynthesizedDeclRole, TargetCarrierDeclContent, TargetOperationDeclContent,
-    TargetPointerConstructorDeclContent,
+    DeclOrigin, DeclRef, DeclarationIndex, DeclarationSelectionError, EnumDeclContent,
+    ForeignFunctionDeclContent, FunctionDeclContent, FunctionParameterDeclContent,
+    FunctionRequirementDeclContent, FunctionRequirementParameterDeclContent, GenericDeclContent,
+    GenericParameterDeclContent, ImplementationDeclContent, ImplementationKind,
+    ImplementationMemberError, IndexedSyntax, IndexedSyntaxKind, KernelIntrinsicDeclContent,
+    KernelStructuralTypeDeclContent, LookupCandidate, NameLookup, NamedDeclName, OverloadSet,
+    ProtocolDeclContent, ReservedInterfaceThisBinding, Scope, SourceSyntaxOrigin,
+    StructDeclContent, SubstitutionEnvironment, SubstitutionEnvironmentError,
+    SynthesizedDeclOrigin, SynthesizedDeclRole, TargetCarrierDeclContent,
+    TargetOperationDeclContent, TargetPointerConstructorDeclContent,
+};
+pub use enum_construction::HIREnumCaseConstructionExpression;
+pub use enums::{
+    EnumCase, EnumCaseScrapDefinitionSource, EnumCaseScrapExpansion, EnumCaseScrapReferenceSource,
+    EnumCaseSource, EnumCaseUseSiteInventory, EnumDefinition, EnumStore, EnumStoreError,
 };
 use foreign_checking::IndexedForeignFunction;
 pub use foreign_functions::{
@@ -176,10 +184,11 @@ pub use generic_constraints::{
     ConformanceEvidence, GenericConformanceRequirement, GenericConformanceRequirementRef,
 };
 pub use identity::{
-    ConformanceWitnessID, DeclBindingID, DeclContentID, FieldID, FunctionTypeID, ModuleID,
-    ModuleProviderClosureID, OperatorDeclarationID, OperatorMetadataProviderID, PrecedenceGroupID,
-    ProtocolConstructorID, ProtocolPropositionID, ScopeID, SemanticProgramID, StructConstructorID,
-    StructID, SubstitutionEnvironmentID, SyntaxID, TupleTypeID, TypeID,
+    ConformanceWitnessID, DeclBindingID, DeclContentID, EnumCaseID, EnumID, FieldID,
+    FunctionTypeID, ModuleID, ModuleProviderClosureID, OperatorDeclarationID,
+    OperatorMetadataProviderID, PrecedenceGroupID, ProtocolConstructorID, ProtocolPropositionID,
+    ScopeID, SemanticProgramID, StructConstructorID, StructID, SubstitutionEnvironmentID, SyntaxID,
+    TupleTypeID, TypeID,
 };
 pub use kernel::{
     CheckedKernel, CheckedKernelIntrinsicParameter, CheckedKernelIntrinsicSignature,
@@ -232,7 +241,7 @@ pub use stored_field_projection::HIRStoredFieldProjectionExpression;
 use struct_construction::StructConstructionCallee;
 pub use struct_construction::{HIRStructConstructionExpression, HIRStructFieldInitializer};
 pub use structs::{
-    DeclarationVisibility, MemberwiseConstructorParameterSignature, MemberwiseConstructorSignature,
+    MemberwiseConstructorParameterSignature, MemberwiseConstructorSignature,
     MemberwiseConstructorVisibility, MemberwiseConstructorVisibilityBlocker, StoredField,
     StoredFieldMutability, StructClosureLookupError, StructCopyableClosure,
     StructCopyableClosureGap, StructCopyableClosureMembership, StructDefinition,
@@ -247,11 +256,11 @@ pub use target_facilities::{
 };
 pub use tuples::{HIRTupleElementProjectionExpression, HIRTupleExpression};
 pub use types::{
-    BuiltinType, CallableEffects, CallableParameterSignature, ForeignObjectRepresentation,
-    ForeignObjectTypeClassification, ForeignObjectTypeWitness, ForeignTypeID, FunctionTypeData,
-    StructTypeData, TargetPointerTypeData, TrueSubtypeRelation, TrueSubtypeWitness, TupleTypeData,
-    TypeData, TypeIdentityWitness, TypeProjectionError, TypeStore, TypeStoreError, UniverseLevel,
-    UniverseLevelOverflow,
+    BuiltinType, CallableEffects, CallableParameterSignature, EnumTypeData,
+    ForeignObjectRepresentation, ForeignObjectTypeClassification, ForeignObjectTypeWitness,
+    ForeignTypeID, FunctionTypeData, StructTypeData, TargetPointerTypeData, TrueSubtypeRelation,
+    TrueSubtypeWitness, TupleTypeData, TypeData, TypeIdentityWitness, TypeProjectionError,
+    TypeStore, TypeStoreError, UniverseLevel, UniverseLevelOverflow,
 };
 
 use argument_matching::{
@@ -287,11 +296,12 @@ use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_source::Span;
 use lace_syntax::{
     AliasDeclarationSyntax, BindingPatternKindSyntax, BindingPatternSyntax, BindingStatementSyntax,
-    BlockSyntax, CallExpressionSyntax, DeclarationSyntax, ExpressionStatementSyntax,
-    ExpressionSyntax, ForeignFunctionDeclarationSyntax, FunctionDeclarationSyntax,
-    FunctionRequirementSyntax, FunctionSignatureSyntax, FunctionTypeExpressionSyntax,
-    GenericApplicationExpressionSyntax, GenericParameterSyntax, IdentifierExpressionSyntax,
-    IfStatementSyntax, ImplementationDeclarationSyntax, ImportDeclarationSyntax,
+    BlockSyntax, CallExpressionSyntax, DeclarationSyntax, EnumBodyElementSyntax,
+    EnumDeclarationSyntax, ExpressionStatementSyntax, ExpressionSyntax,
+    ForeignFunctionDeclarationSyntax, FunctionDeclarationSyntax, FunctionRequirementSyntax,
+    FunctionSignatureSyntax, FunctionTypeExpressionSyntax, GenericApplicationExpressionSyntax,
+    GenericParameterSyntax, IdentifierExpressionSyntax, IfStatementSyntax,
+    ImplementationDeclarationSyntax, ImportDeclarationSyntax,
     InfixOperatorSequenceExpressionSyntax, InterfaceDeclarationSyntax, InterfaceRequirementSyntax,
     KernelDeclarationSyntax, MemberAccessExpressionSyntax, ModuleSyntax, ParameterSyntax,
     ParsedDeclarationScrapReference, ParsedEnumBodyScrapReference, ParsedStatementScrapReference,
@@ -594,6 +604,7 @@ pub struct CheckedProgram {
     target_description: TargetDescription,
     types: TypeStore,
     declarations: DeclarationIndex,
+    enums: EnumStore,
     structs: StructStore,
     operator_metadata: OperatorMetadataStore,
     protocols: ProtocolStore,
@@ -667,6 +678,11 @@ impl CheckedProgram {
     /// Returns the program-owned declaration inventory.
     pub fn declarations(&self) -> &DeclarationIndex {
         &self.declarations
+    }
+
+    /// Returns nominal enum definitions and owner-qualified payload-free cases.
+    pub fn enums(&self) -> &EnumStore {
+        &self.enums
     }
 
     /// Returns nominal struct definitions and their owner-qualified fields.
@@ -922,7 +938,12 @@ pub fn dump_hir_module(program: &CheckedProgram, module: &HIRModule) -> String {
         program.module(module.module()).is_some(),
         "an HIR module can only be dumped through its owning checked program",
     );
-    let mut dumper = HIRTreeDumper::new(program.types(), program.declarations(), program.structs());
+    let mut dumper = HIRTreeDumper::new(
+        program.types(),
+        program.declarations(),
+        program.enums(),
+        program.structs(),
+    );
 
     dumper.dump_module(module);
 
@@ -1034,17 +1055,18 @@ impl<'syntax> ParsedScrapSyntaxInput<'syntax> {
 
 /// Checked presentation membership for one logical module.
 ///
-/// Nominal structs, authenticated target carriers, target constructors,
-/// target operations, foreign declarations, and executable declarations
-/// remain separate semantic kinds. This module therefore retains six stable,
-/// kind-local inventories without inventing a cross-kind source order. Struct
-/// membership records the module selected by indexing across all of its
-/// physical chunks, including literate declaration syntax defined in a
+/// Nominal enums, nominal structs, authenticated target carriers, target
+/// constructors, target operations, foreign declarations, and executable
+/// declarations remain separate semantic kinds. This module therefore retains
+/// seven stable, kind-local inventories without inventing a cross-kind source
+/// order. Nominal membership records the module selected by indexing across all
+/// of its physical chunks, including literate declaration syntax defined in a
 /// separate scrap block.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRModule {
     module: ModuleID,
+    nominal_enums: Vec<EnumID>,
     nominal_structs: Vec<StructID>,
     target_carriers: Vec<DeclRef>,
     target_pointer_constructors: Vec<TargetPointerConstructorID>,
@@ -1059,15 +1081,24 @@ impl HIRModule {
         self.module
     }
 
-    /// Returns checked nominal structs owned by this module in kind-local order.
+    /// Returns checked nominal enums owned by this module in kind-local order.
     ///
-    /// Structs remain semantic definitions rather than executable HIR
+    /// Enums remain semantic definitions rather than executable HIR
     /// declarations. Keeping their presentation membership beside executable
     /// declarations preserves the exact module selected during indexing,
     /// including when literate scrap syntax lives in another source block. The
     /// two lists deliberately do not claim a fabricated cross-kind source
     /// order.
     ///
+    pub fn nominal_enums(&self) -> &[EnumID] {
+        &self.nominal_enums
+    }
+
+    /// Returns checked nominal structs owned by this module in kind-local order.
+    ///
+    /// Structs share the nominal-definition presentation boundary described by
+    /// [`Self::nominal_enums`], while their fields and signatures remain in the
+    /// program-owned struct and semantic-fact stores.
     pub fn nominal_structs(&self) -> &[StructID] {
         &self.nominal_structs
     }
@@ -1872,6 +1903,8 @@ pub enum HIRExpression {
     Call(Box<HIRCallExpression>),
     /// A nominal product value initialized through its synthetic constructor.
     StructConstruction(Box<HIRStructConstructionExpression>),
+    /// A payload-free nominal sum value selected by owner-qualified case.
+    EnumCaseConstruction(HIREnumCaseConstructionExpression),
     /// A structural product value whose children remain in evaluation order.
     Tuple(Box<HIRTupleExpression>),
 }
@@ -1891,6 +1924,7 @@ impl HIRExpression {
             HIRExpression::TupleElementProjection(expression) => expression.span(),
             HIRExpression::Call(expression) => expression.span(),
             HIRExpression::StructConstruction(expression) => expression.span(),
+            HIRExpression::EnumCaseConstruction(expression) => expression.span(),
             HIRExpression::Tuple(expression) => expression.span(),
         }
     }
@@ -1909,6 +1943,7 @@ impl HIRExpression {
             HIRExpression::TupleElementProjection(expression) => expression.checked_type(),
             HIRExpression::Call(expression) => expression.checked_type(),
             HIRExpression::StructConstruction(expression) => expression.checked_type(),
+            HIRExpression::EnumCaseConstruction(expression) => expression.checked_type(),
             HIRExpression::Tuple(expression) => expression.checked_type(),
         }
     }
@@ -1929,6 +1964,7 @@ impl HIRExpression {
                 .initializers
                 .iter()
                 .any(|initializer| initializer.value.contains_error()),
+            Self::EnumCaseConstruction(_) => false,
             Self::Tuple(expression) => expression.elements().iter().any(Self::contains_error),
             Self::Unit(_)
             | Self::BooleanLiteral(_)
@@ -2385,6 +2421,44 @@ struct IndexedAlias<'syntax> {
     content: DeclContentID,
     implementation: Option<DeclContentID>,
     syntax: &'syntax AliasDeclarationSyntax,
+}
+
+/// Checker-local placement and health for one indexed nominal enum.
+#[derive(Clone)]
+struct IndexedEnum<'syntax> {
+    enumeration: EnumID,
+    content: DeclContentID,
+    has_structural_error: bool,
+    placement: IndexedEnumPlacement,
+    syntax: &'syntax EnumDeclarationSyntax,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IndexedEnumPlacement {
+    Prelude,
+    Module(ModuleID),
+    Implementation,
+}
+
+/// Correlated state for flattening one enum's effective case sequence.
+struct EnumCaseIndexingState {
+    owner: EnumID,
+    expansion_path: Vec<EnumCaseScrapExpansion>,
+    first_name_spans: HashMap<String, Span>,
+    cases: Vec<EnumCase>,
+    is_structurally_valid: bool,
+}
+
+impl EnumCaseIndexingState {
+    fn new(owner: EnumID) -> Self {
+        Self {
+            owner,
+            expansion_path: Vec::new(),
+            first_name_spans: HashMap::new(),
+            cases: Vec::new(),
+            is_structurally_valid: true,
+        }
+    }
 }
 
 /// Checker-local bridge from indexed struct identities to unvalidated syntax.
@@ -3686,6 +3760,7 @@ struct SemanticChecker<'syntax> {
     types: TypeStore,
     solver: solver::Solver,
     declarations: DeclarationIndex,
+    enums: EnumStore,
     structs: StructStore,
     /// Syntax-backed metadata shells consumed by the eager sealing phase.
     operator_metadata_indexer: Option<OperatorMetadataIndexer<'syntax>>,
@@ -3738,6 +3813,7 @@ struct SemanticChecker<'syntax> {
     /// for its own result before the member has become valid knowledge.
     active_implicit_conversion_providers: Vec<DeclRef>,
     indexed_aliases: Vec<IndexedAlias<'syntax>>,
+    indexed_enums: Vec<IndexedEnum<'syntax>>,
     indexed_structs: Vec<IndexedStruct<'syntax>>,
     /// Struct identities whose signature queries are valid semantic roots.
     ///
@@ -3767,6 +3843,8 @@ struct SemanticChecker<'syntax> {
     /// receives a distinct owner-qualified [`FieldID`].
     ///
     indexed_stored_field_syntaxes: HashMap<(ModuleID, Span), SyntaxID>,
+    /// Stable syntax identity for each enum-case leaf occurrence.
+    indexed_enum_case_syntaxes: HashMap<(ModuleID, Span), SyntaxID>,
     /// Source declarations already indexed or rejected during discovery.
     ///
     /// Literate traversal may present the same syntax occurrence through more
@@ -3981,6 +4059,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let types = TypeStore::new(program);
         let solver = solver::Solver::new(&types);
         let declarations = DeclarationIndex::new_with_module_layout(program, &module_layout);
+        let enums = EnumStore::new(program);
         let structs = StructStore::new(program);
         let protocols = ProtocolStore::new(program);
         Self {
@@ -3992,6 +4071,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             types,
             solver,
             declarations,
+            enums,
             structs,
             operator_metadata_indexer: Some(OperatorMetadataIndexer::new(program)),
             operator_metadata: None,
@@ -4008,6 +4088,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             active_redeclaration_validations: Vec::new(),
             active_implicit_conversion_providers: Vec::new(),
             indexed_aliases: Vec::new(),
+            indexed_enums: Vec::new(),
             indexed_structs: Vec::new(),
             struct_signature_roots: Vec::new(),
             indexed_functions: Vec::new(),
@@ -4018,6 +4099,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             indexed_foreign_functions: Vec::new(),
             invalid_foreign_placement: false,
             indexed_stored_field_syntaxes: HashMap::new(),
+            indexed_enum_case_syntaxes: HashMap::new(),
             claimed_declaration_spans: HashSet::new(),
             diagnostics: Vec::new(),
             declaration_scrap_references: scraps.declaration_references(),
@@ -4464,6 +4546,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let mut allocate = |module: ModuleID| {
             hir_modules[module.index()] = Some(HIRModule {
                 module,
+                nominal_enums: Vec::new(),
                 nominal_structs: Vec::new(),
                 target_carriers: Vec::new(),
                 target_pointer_constructors: Vec::new(),
@@ -4783,6 +4866,44 @@ impl<'syntax> SemanticChecker<'syntax> {
             validations.insert(scope, validation);
         }
         validations
+    }
+
+    /// Records valid enum definitions in their kind-local HIR inventories.
+    fn check_enum_roots(
+        &mut self,
+        redeclaration_validations: &HashMap<ScopeID, RedeclarationValidation>,
+        hir_modules: &mut [Option<HIRModule>],
+    ) {
+        for indexed in self.indexed_enums.clone() {
+            if indexed.has_structural_error
+                || self.redeclaration_is_invalid(redeclaration_validations, indexed.content)
+            {
+                continue;
+            }
+            let module = match indexed.placement {
+                IndexedEnumPlacement::Prelude => self
+                    .module_layout
+                    .prelude
+                    .expect("prelude enum placement requires a module identity"),
+                IndexedEnumPlacement::Module(module) => module,
+                IndexedEnumPlacement::Implementation => {
+                    self.emit_diagnostic(Diagnostic::new(
+                        Severity::Error,
+                        "enum declarations inside implementations are not checked yet",
+                        Label::new(
+                            indexed.syntax.enum_token().span(),
+                            "move this enum to module scope for the current prototype",
+                        ),
+                    ));
+                    continue;
+                }
+            };
+            hir_modules[module.index()]
+                .as_mut()
+                .expect("enum placement requires one HIR owner")
+                .nominal_enums
+                .push(indexed.enumeration);
+        }
     }
 
     /// Checks nominal struct roots and records module-owned HIR membership.
@@ -5449,6 +5570,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let redeclaration_validations =
             self.validate_declaration_namespaces(prelude.is_some(), primary_scope);
 
+        self.check_enum_roots(&redeclaration_validations, &mut hir_modules);
         self.check_struct_roots(&redeclaration_validations, &mut hir_modules);
         self.check_alias_roots(&redeclaration_validations);
         self.check_protocol_roots(&redeclaration_validations);
@@ -5768,24 +5890,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     self.index_alias(context, alias);
                 }
                 DeclarationSyntax::Enum(enumeration) => {
-                    if self.claim_declaration_span(context.declaration_scope, enumeration.span()) {
-                        let (message, label) = if enumeration.generic_parameters().is_some() {
-                            (
-                                "generic enum declarations are not implemented yet",
-                                "the parser preserves this telescope for its later semantic milestone",
-                            )
-                        } else {
-                            (
-                                "enum semantic checking is not implemented yet",
-                                "syntax preserves this enum and its case-position scraps",
-                            )
-                        };
-                        self.emit_diagnostic(Diagnostic::new(
-                            Severity::Error,
-                            message,
-                            Label::new(enumeration.enum_token().span(), label),
-                        ));
-                    }
+                    self.index_enum(context, enumeration);
                 }
                 DeclarationSyntax::Function(function) => {
                     self.index_function(context, function);
@@ -5973,6 +6078,201 @@ impl<'syntax> SemanticChecker<'syntax> {
                 "move this metadata declaration outside the `implement` body",
             ),
         ));
+    }
+
+    /// Indexes one non-generic nominal enum and its flattened case sequence.
+    fn index_enum(
+        &mut self,
+        context: DeclarationIndexingContext,
+        syntax: &'syntax EnumDeclarationSyntax,
+    ) {
+        if !self.claim_declaration_span(context.declaration_scope, syntax.span()) {
+            return;
+        }
+        if syntax.generic_parameters().is_some() {
+            self.emit_diagnostic(Diagnostic::new(
+                Severity::Error,
+                "generic enum declarations are not implemented yet",
+                Label::new(
+                    syntax.enum_token().span(),
+                    "the parser preserves this telescope for its later semantic milestone",
+                ),
+            ));
+            return;
+        }
+
+        let enumeration = self.enums.reserve_enum();
+        let indexed = self.declarations.index_enum_in_domain(
+            context.domain,
+            context.code_block_index,
+            context.declaration_scope,
+            enumeration,
+            syntax,
+        );
+        let declaration = self.declarations.reference_to_content(indexed.content());
+        let selection = self
+            .declarations
+            .select_enum_type(enumeration, declaration)
+            .expect("a direct indexed enum has one empty-environment selection");
+        self.types
+            .intern_enum_type(selection, syntax.name().text(), syntax.name().text());
+        self.record_direct_implementation_member(context.implementation_content, indexed.binding());
+
+        let module = self
+            .declarations
+            .scope(context.declaration_scope)
+            .expect("an enum declaration retains its lexical scope")
+            .owning_module();
+        let mut state = EnumCaseIndexingState::new(enumeration);
+        self.index_enum_body_elements(
+            module,
+            context.code_block_index,
+            syntax.body().elements(),
+            &mut state,
+        );
+        let has_structural_error = !state.is_structurally_valid;
+        if state.is_structurally_valid {
+            self.enums
+                .define_enum(EnumDefinition::new(
+                    enumeration,
+                    indexed.syntax(),
+                    syntax.name().text().to_owned(),
+                    syntax.span(),
+                    syntax.name().span(),
+                    state.cases,
+                ))
+                .expect("a structurally validated enum must satisfy store invariants");
+        }
+
+        self.indexed_enums.push(IndexedEnum {
+            enumeration,
+            content: indexed.content(),
+            has_structural_error,
+            placement: match context.implementation_content {
+                Some(_) => IndexedEnumPlacement::Implementation,
+                None => match context.top_level_placement {
+                    IndexedTopLevelPlacement::Prelude => IndexedEnumPlacement::Prelude,
+                    IndexedTopLevelPlacement::Module(module) => {
+                        IndexedEnumPlacement::Module(module)
+                    }
+                },
+            },
+            syntax,
+        });
+    }
+
+    /// Flattens direct and literate enum cases in resolver definition order.
+    fn index_enum_body_elements(
+        &mut self,
+        module: ModuleID,
+        code_block_index: usize,
+        elements: &[EnumBodyElementSyntax],
+        state: &mut EnumCaseIndexingState,
+    ) {
+        for element in elements {
+            match element {
+                EnumBodyElementSyntax::Case(case) => {
+                    let id = EnumCaseID::new(state.owner, state.cases.len());
+                    let syntax = if let Some(syntax) = self
+                        .indexed_enum_case_syntaxes
+                        .get(&(module, case.span()))
+                        .copied()
+                    {
+                        let indexed = self
+                            .declarations
+                            .syntax(syntax)
+                            .expect("a remembered enum-case syntax identity resolves");
+                        assert_eq!(
+                            indexed.origin().code_block_index(),
+                            code_block_index,
+                            "one enum-case occurrence has one code-block origin"
+                        );
+                        syntax
+                    } else {
+                        let syntax = self
+                            .declarations
+                            .register_enum_case_syntax(code_block_index, case);
+                        self.indexed_enum_case_syntaxes
+                            .insert((module, case.span()), syntax);
+                        syntax
+                    };
+
+                    if let Some(first_span) =
+                        state.first_name_spans.get(case.name().text()).copied()
+                    {
+                        state.is_structurally_valid = false;
+                        self.emit_diagnostic(
+                            Diagnostic::new(
+                                Severity::Error,
+                                format!("duplicate enum case `{}`", case.name().text()),
+                                Label::new(
+                                    case.name().span(),
+                                    "this case name is already used by the same enum",
+                                ),
+                            )
+                            .with_secondary_label(Label::new(first_span, "first declared here")),
+                        );
+                    } else {
+                        state
+                            .first_name_spans
+                            .insert(case.name().text().to_owned(), case.name().span());
+                    }
+
+                    state.cases.push(EnumCase::new(
+                        id,
+                        EnumCaseSource::new(syntax, state.expansion_path.clone()),
+                        case.name().text().to_owned(),
+                        case.span(),
+                        case.name().span(),
+                    ));
+                }
+                EnumBodyElementSyntax::ScrapReference(reference) => {
+                    let Some(parsed) = self
+                        .parsed_enum_body_scrap_reference(module, code_block_index, reference)
+                        .cloned()
+                    else {
+                        state.is_structurally_valid = false;
+                        self.emit_diagnostic(Diagnostic::new(
+                            Severity::Error,
+                            format!(
+                                "unresolved enum-body scrap reference `{}`",
+                                reference.raw_name()
+                            ),
+                            Label::new(
+                                reference.span(),
+                                "semantic analysis needs parsed enum-body definitions",
+                            ),
+                        ));
+                        continue;
+                    };
+
+                    for definition in parsed.definition_bodies() {
+                        state.expansion_path.push(EnumCaseScrapExpansion::new(
+                            EnumCaseScrapReferenceSource::new(
+                                code_block_index,
+                                reference.span(),
+                                reference.token().token_index(),
+                                reference.raw_name().to_owned(),
+                            ),
+                            EnumCaseScrapDefinitionSource::new(
+                                definition.code_block_index(),
+                                definition.introduction_token_index(),
+                                definition.introduction_span(),
+                                definition.raw_name().to_owned(),
+                                definition.body().span(),
+                            ),
+                        ));
+                        self.index_enum_body_elements(
+                            module,
+                            definition.code_block_index(),
+                            definition.body().elements(),
+                            state,
+                        );
+                        state.expansion_path.pop();
+                    }
+                }
+            }
+        }
     }
 
     /// Indexes one nominal struct and its flattened owner-local field sequence.
@@ -6709,6 +7009,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .types
                 .struct_type_for_declaration(structure.struct_id(), declaration)
                 .expect("a selected struct declaration retains its canonical type")
+                .as_compile_time_term(),
+            DeclContentKind::Enum(enumeration) => self
+                .types
+                .enum_type_for_declaration(enumeration.enum_id(), declaration)
+                .expect("a selected enum declaration retains its canonical type")
                 .as_compile_time_term(),
             DeclContentKind::TargetCarrier(carrier) => {
                 carrier.checked_type().as_compile_time_term()
@@ -7534,6 +7839,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         {
             DeclContentKind::BuiltinType(_)
             | DeclContentKind::Struct(_)
+            | DeclContentKind::Enum(_)
             | DeclContentKind::TargetCarrier(_)
             | DeclContentKind::Alias(_) => true,
             DeclContentKind::GenericParameter(_) => parameters.iter().any(|parameter| {
@@ -8881,6 +9187,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::Struct(structure) => self
                 .types
                 .struct_type_for_declaration(structure.struct_id(), declaration),
+            DeclContentKind::Enum(enumeration) => self
+                .types
+                .enum_type_for_declaration(enumeration.enum_id(), declaration),
             DeclContentKind::TargetCarrier(carrier) => Some(carrier.checked_type()),
             DeclContentKind::Alias(_) => {
                 let value = self.query_alias_value(Some(inference_root), declaration);
@@ -9435,6 +9744,10 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         if self.diagnostics.is_empty() {
             assert!(
+                self.enums.all_reserved_enums_are_defined(),
+                "successful semantic output cannot retain a partly indexed enum"
+            );
+            assert!(
                 self.structs.all_reserved_structures_are_defined(),
                 "successful semantic output cannot retain a partly indexed struct"
             );
@@ -9442,6 +9755,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 target_description: self.target_description,
                 types: self.types,
                 declarations: self.declarations,
+                enums: self.enums,
                 structs: self.structs,
                 operator_metadata: self
                     .operator_metadata
@@ -9493,6 +9807,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 Box::new([]),
                 Some(HIRModule {
                     module: self.module_layout.primary,
+                    nominal_enums: Vec::new(),
                     nominal_structs: Vec::new(),
                     target_carriers: Vec::new(),
                     target_pointer_constructors: Vec::new(),
@@ -10888,6 +11203,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .then(&self.summarize_expression_result_control_flow(expression.checked_type())),
             HIRExpression::Unit(_)
             | HIRExpression::BooleanLiteral(_)
+            | HIRExpression::EnumCaseConstruction(_)
             | HIRExpression::IntegerLiteral(_)
             | HIRExpression::ParameterReference(_)
             | HIRExpression::PlaceRead(_) => {
@@ -10909,11 +11225,16 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     /// Reports whether a checked source type is statically known to have no values.
     ///
-    /// The current semantic vocabulary has no source-expressible uninhabited
-    /// type. later implementation extends this single policy boundary when `Never` and
-    /// structural uninhabitedness acquire checked type representations.
-    fn source_type_is_statically_uninhabited(&self, _source_type: CheckedTypeTerm) -> bool {
-        false
+    /// An empty closed enum has no constructible case and is therefore
+    /// uninhabited. later implementation extends this boundary when `Never` and broader
+    /// structural uninhabitedness acquire checked representations.
+    fn source_type_is_statically_uninhabited(&self, source_type: CheckedTypeTerm) -> bool {
+        let Some(TypeData::Enum(data)) = self.types.data(source_type.type_id()) else {
+            return false;
+        };
+        self.enums
+            .definition(data.enum_id())
+            .is_ok_and(|definition| definition.cases().is_empty())
     }
 
     /// Supplies the lexical view appropriate to one binding pattern.
@@ -11095,6 +11416,27 @@ impl<'syntax> SemanticChecker<'syntax> {
             })
     }
 
+    /// Finds parsed definitions selected for one enum-case-position reference.
+    fn parsed_enum_body_scrap_reference(
+        &self,
+        module: ModuleID,
+        code_block_index: usize,
+        reference: &ScrapReferenceSyntax,
+    ) -> Option<&'syntax ParsedEnumBodyScrapReference> {
+        if module != self.module_layout.primary {
+            return None;
+        }
+        self.enum_body_scrap_references
+            .iter()
+            .find(|parsed_reference| {
+                parsed_reference.reference_code_block_index() == code_block_index
+                    && parsed_reference.reference().token().token_index()
+                        == reference.token().token_index()
+                    && parsed_reference.reference().token().span().source_id()
+                        == reference.token().span().source_id()
+            })
+    }
+
     fn check_return_statement(
         &mut self,
         statement_root: &ActiveInferenceRoot,
@@ -11205,6 +11547,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::BuiltinType(_)
             | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::Struct(_)
+            | DeclContentKind::Enum(_)
             | DeclContentKind::TargetCarrier(_)
             | DeclContentKind::TargetPointerConstructor(_)
             | DeclContentKind::GenericParameter(_)
@@ -11301,6 +11644,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::BuiltinType(_)
             | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::Struct(_)
+            | DeclContentKind::Enum(_)
             | DeclContentKind::TargetCarrier(_)
             | DeclContentKind::TargetPointerConstructor(_)
             | DeclContentKind::Function(_)
@@ -11892,6 +12236,15 @@ impl<'syntax> SemanticChecker<'syntax> {
                 );
             }
             ExpressionSyntax::MemberAccess(member) => {
+                if let Some(construction) = self.precheck_enum_case_construction(
+                    inference_root,
+                    expression,
+                    member,
+                    authorization,
+                    environment,
+                ) {
+                    return construction;
+                }
                 return self.precheck_qualified_module_call(
                     inference_root,
                     source,
@@ -12753,6 +13106,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .types
                 .struct_type_for_declaration(structure.struct_id(), declaration)
                 .map(|type_| SpecializationArgument::CompileTime(type_.as_compile_time_term())),
+            DeclContentKind::Enum(enumeration) => self
+                .types
+                .enum_type_for_declaration(enumeration.enum_id(), declaration)
+                .map(|type_| SpecializationArgument::CompileTime(type_.as_compile_time_term())),
             DeclContentKind::TargetCarrier(carrier) => Some(SpecializationArgument::CompileTime(
                 carrier.checked_type().as_compile_time_term(),
             )),
@@ -12938,6 +13295,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | HIRExpression::StoredFieldProjection(_)
             | HIRExpression::TupleElementProjection(_)
             | HIRExpression::StructConstruction(_)
+            | HIRExpression::EnumCaseConstruction(_)
             | HIRExpression::Tuple(_)
             | HIRExpression::PlaceRead(_) => Some(SpecializationArgument::RuntimeOnly {
                 checked_type: expression.checked_type(),
@@ -13152,6 +13510,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::BuiltinType(_)
             | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::Struct(_)
+            | DeclContentKind::Enum(_)
             | DeclContentKind::TargetCarrier(_)
             | DeclContentKind::TargetPointerConstructor(_) => {
                 self.emit_inference_diagnostic(
@@ -13265,6 +13624,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 struct HIRTreeDumper<'program> {
     types: &'program TypeStore,
     declarations: &'program DeclarationIndex,
+    enums: &'program EnumStore,
     structs: &'program StructStore,
     output: String,
     indent: usize,
@@ -13274,11 +13634,13 @@ impl<'program> HIRTreeDumper<'program> {
     fn new(
         types: &'program TypeStore,
         declarations: &'program DeclarationIndex,
+        enums: &'program EnumStore,
         structs: &'program StructStore,
     ) -> Self {
         Self {
             types,
             declarations,
+            enums,
             structs,
             output: String::new(),
             indent: 0,
@@ -13666,6 +14028,22 @@ impl<'program> HIRTreeDumper<'program> {
                         dumper.indented(|dumper| dumper.dump_expression(initializer.value()));
                     }
                 });
+            }
+            HIRExpression::EnumCaseConstruction(expression) => {
+                let case = self
+                    .enums
+                    .case(expression.case())
+                    .expect("checked enum construction retains one local case");
+                let owner = self
+                    .enums
+                    .definition(expression.case().owner())
+                    .expect("checked enum construction retains one local owner");
+                self.line(format_args!(
+                    "construct case {}.{} : {}",
+                    owner.name(),
+                    case.name(),
+                    format_diagnostic_display(&self.types.display(expression.checked_type()))
+                ));
             }
             HIRExpression::Tuple(expression) => {
                 self.line(format_args!(

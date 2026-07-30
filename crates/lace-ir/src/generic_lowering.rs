@@ -21,14 +21,15 @@
 //! # Approach
 //!
 //! [`lower_checked_program`] first consults semantic runtime readiness for
-//! concrete non-generic structs. Generic structs instead cross this boundary as
-//! binder-bearing templates: their eventual runtime shape depends on the closed
-//! application selected by a reachable use, so the specialization planner owns
-//! that later readiness judgment. Target carriers and pointers likewise enter
-//! generic LIR losslessly so planning can close them without consulting
-//! semantic arenas. Admitted structs then enter a two-phase translation: every
-//! nominal identity is reserved before any checked field type is lowered, and
-//! complete definitions are populated afterward.
+//! concrete non-generic structs and rejects nominal enums until generic LIR has
+//! independent enum/case identities. Generic structs instead cross this
+//! boundary as binder-bearing templates: their eventual runtime shape depends
+//! on the closed application selected by a reachable use, so the specialization
+//! planner owns that later readiness judgment. Target carriers and pointers
+//! likewise enter generic LIR losslessly so planning can close them without
+//! consulting semantic arenas. Admitted structs then enter a two-phase
+//! translation: every nominal identity is reserved before any checked field
+//! type is lowered, and complete definitions are populated afterward.
 //!
 //! Once preflight succeeds, [`Lowerer::lower`] makes inventory and graph
 //! dependencies explicit as an atomic sequence:
@@ -123,6 +124,21 @@ pub fn lower_checked_program(
 fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic> {
     let mut diagnosed_terminal_fields = HashSet::new();
     let mut diagnostics = Vec::new();
+
+    // Semantic HIR owns payload-free enum meaning before the generic-LIR
+    // vocabulary owns stable enum and case identities. Reject that complete
+    // inventory here so later lowering never silently erases a nominal sum or
+    // mistakes its eventual physical tag for semantic identity.
+    for definition in program.enums().definitions() {
+        diagnostics.push(Diagnostic::new(
+            Severity::Error,
+            "generic LIR does not lower nominal enums yet",
+            Label::new(
+                definition.name_span(),
+                "this enum is valid checked source but is outside the current generic-LIR vocabulary",
+            ),
+        ));
+    }
 
     for definition in program.structs().definitions() {
         let signature = program
@@ -966,6 +982,9 @@ impl<'program> Lowerer<'program> {
             DeclContentKind::Struct(structure) => {
                 self.ensure_struct(structure.struct_id());
             }
+            DeclContentKind::Enum(_) => {
+                unreachable!("enum declarations stop at generic-LIR readiness preflight")
+            }
             DeclContentKind::Function(function) => {
                 self.ensure_function(key);
                 for binding in function.parameters() {
@@ -1345,6 +1364,9 @@ impl<'program> Lowerer<'program> {
                 DeclContentKind::Alias(_) => GenericLIRDeclarationKind::Alias,
                 DeclContentKind::Struct(structure) => {
                     GenericLIRDeclarationKind::Struct(self.ensure_struct(structure.struct_id()))
+                }
+                DeclContentKind::Enum(_) => {
+                    unreachable!("enum declarations stop at generic-LIR readiness preflight")
                 }
                 DeclContentKind::Function(_) => {
                     GenericLIRDeclarationKind::Function(self.ensure_function(key))
@@ -2047,6 +2069,9 @@ impl<'program> Lowerer<'program> {
                     ),
                 )
             }
+            TypeData::Enum(_) => {
+                unreachable!("enum types stop at generic-LIR readiness preflight")
+            }
             TypeData::TargetCarrier(carrier) => {
                 let descriptor = GenericLIRCompileTimeTermType::Known(GenericLIRType::new(
                     self.builtin_term(GenericLIRBuiltinType::Type),
@@ -2662,6 +2687,9 @@ impl<'program> Lowerer<'program> {
                     self.lower_struct_field(initializer.field());
                     self.discover_expression(initializer.value());
                 }
+            }
+            HIRExpression::EnumCaseConstruction(_) => {
+                unreachable!("enum construction stops at generic-LIR readiness preflight")
             }
             HIRExpression::StoredFieldProjection(projection) => {
                 self.lower_struct_field(projection.field());

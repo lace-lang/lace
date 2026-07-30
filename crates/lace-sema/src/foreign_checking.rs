@@ -562,6 +562,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::ForeignFunction(_)
             | DeclContentKind::Alias(_)
             | DeclContentKind::Struct(_)
+            | DeclContentKind::Enum(_)
             | DeclContentKind::FunctionParameter(_)
             | DeclContentKind::GenericParameter(_)
             | DeclContentKind::Protocol(_)

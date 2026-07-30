@@ -5522,12 +5522,22 @@ mod tests {
     }
 
     #[test]
-    fn compile_hir_reports_each_enum_and_match_capability_boundary() {
+    fn compile_hir_accepts_payload_free_enums_and_reports_later_capability_boundaries() {
+        let enum_path = temporary_path("lace");
+        fs::write(&enum_path, "enum Direction { case North }\n").unwrap();
+        let enum_result =
+            compile_source_files_for_hosted_test(vec![enum_path.clone()], EmitKind::HIR).unwrap();
+        fs::remove_file(&enum_path).unwrap();
+        let enum_definitions = enum_result.checked_programs[0]
+            .enums()
+            .definitions()
+            .collect::<Vec<_>>();
+        let [direction] = enum_definitions.as_slice() else {
+            panic!("payload-free enum HIR should retain one nominal definition")
+        };
+        assert_eq!(direction.name(), "Direction");
+
         let cases = [
-            (
-                "enum Direction { case North }\n",
-                "enum semantic checking is not implemented yet",
-            ),
             (
                 "enum Generic<T> { case Empty }\n",
                 "generic enum declarations are not implemented yet",
@@ -5557,7 +5567,7 @@ mod tests {
             fs::remove_file(&path).unwrap();
 
             let CompileError::CheckSource { source, .. } = error.error() else {
-                panic!("enum and match syntax should reach its semantic capability boundary")
+                panic!("generic enum and match syntax should reach their semantic capability boundaries")
             };
             let [diagnostic] = source.diagnostics() else {
                 panic!("each unsupported construct should produce one focused diagnostic")

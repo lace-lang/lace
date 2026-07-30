@@ -18,10 +18,10 @@ use lace_syntax::{ExpressionSyntax, MemberAccessExpressionSyntax};
 
 use super::struct_checking::StructSignatureInstantiationError;
 use super::{
-    elaboration::PrecheckedExpression, solver::ActiveInferenceRoot,
-    struct_visibility::IndexedDeclarationAvailability, CheckedTypeTerm, FieldID,
-    FunctionBodyEnvironment, HIRErrorExpression, HIRExpression, HIRStoredFieldPlaceProjection,
-    SemanticChecker, StoredFieldMutability, StructStore, TypeData, TypeStore,
+    declaration_visibility::IndexedDeclarationAvailability, elaboration::PrecheckedExpression,
+    solver::ActiveInferenceRoot, CheckedTypeTerm, FieldID, FunctionBodyEnvironment,
+    HIRErrorExpression, HIRExpression, HIRStoredFieldPlaceProjection, SemanticChecker,
+    StoredFieldMutability, StructStore, TypeData, TypeStore,
 };
 
 /// The exact checked facts selected for one stored-field edge.

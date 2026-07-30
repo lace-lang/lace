@@ -13,12 +13,13 @@
 //! share one body scope because they become visible together when checking the
 //! function body.
 //!
-//! A nominal struct contributes one ordinary type name and an inner
-//! type-denoting content layer, with the same generic wrapper used by other
-//! parameterized declarations when a telescope is present. Its stored fields
-//! retain indexed syntax provenance, but they stay out of lexical declaration
-//! scopes because the struct store gives each field an owner-qualified
-//! identity and preserves field order.
+//! Nominal structs and enums each contribute one ordinary type name and an
+//! inner type-denoting content layer. Structs use the same generic wrapper as
+//! other parameterized declarations when a telescope is present; this enum
+//! checkpoint is non-generic. Stored fields and enum cases retain indexed
+//! syntax provenance, but stay out of lexical declaration scopes because their
+//! owning nominal stores give them owner-qualified identities and preserve
+//! flattened source order.
 //!
 //! The inventory is intentionally not a semantic query engine.  It is frozen
 //! before checking and supplies stable keys to the demand-driven facts retained
@@ -31,9 +32,10 @@ use std::fmt;
 
 use lace_source::Span;
 use lace_syntax::{
-    AliasDeclarationSyntax, ExpressionSyntax, FunctionDeclarationSyntax, FunctionRequirementSyntax,
-    GenericParameterClauseSyntax, ImplementationDeclarationSyntax, InterfaceDeclarationSyntax,
-    InterfaceRequirementSyntax, StoredFieldDeclarationSyntax, StructDeclarationSyntax,
+    AliasDeclarationSyntax, EnumCaseDeclarationSyntax, EnumDeclarationSyntax, ExpressionSyntax,
+    FunctionDeclarationSyntax, FunctionRequirementSyntax, GenericParameterClauseSyntax,
+    ImplementationDeclarationSyntax, InterfaceDeclarationSyntax, InterfaceRequirementSyntax,
+    StoredFieldDeclarationSyntax, StructDeclarationSyntax,
 };
 
 use crate::foreign_functions::{ForeignFunctionID, ValidatedForeignFunctionDraft};
@@ -48,7 +50,7 @@ use crate::target_facilities::{
 };
 use crate::{
     CheckedKernelIntrinsicSignature, CheckedTypeTerm, CompileTimeNormalForm, ConformanceEvidence,
-    DeclBindingID, DeclContentID, KernelIntrinsic, KernelPrimitiveTypeRole,
+    DeclBindingID, DeclContentID, EnumID, KernelIntrinsic, KernelPrimitiveTypeRole,
     KernelStructuralTypeRole, ModuleID, ScopeID, SemanticProgramID, StructID,
     SubstitutionEnvironmentID, SyntaxID, TypeStore,
 };
@@ -108,6 +110,12 @@ pub enum IndexedSyntaxKind {
     /// A nominal struct declaration occurrence.
     ///
     StructDeclaration,
+    /// A nominal enum declaration occurrence.
+    EnumDeclaration,
+    /// A payload-free case occurrence inside a nominal enum body.
+    ///
+    /// Cases retain exact syntax provenance but never enter lexical lookup.
+    EnumCaseDeclaration,
     /// A stored-field occurrence inside a nominal struct body.
     ///
     /// Stored fields enter the syntax inventory for exact provenance, but do
@@ -399,6 +407,8 @@ pub enum DeclContentKind {
     /// A nominal struct declaration's type-denoting content.
     ///
     Struct(StructDeclContent),
+    /// A nominal payload-free enum declaration's type-denoting content.
+    Enum(EnumDeclContent),
     /// One runtime parameter introduced by function content.
     FunctionParameter(FunctionParameterDeclContent),
     /// A generic binder layer wrapping another content layer.
@@ -472,6 +482,22 @@ impl StructDeclContent {
     /// Returns the nominal struct identity denoted by this declaration.
     pub fn struct_id(self) -> StructID {
         self.structure
+    }
+}
+
+/// Type-denoting content for one non-generic nominal enum declaration.
+///
+/// Cases are owner-qualified members in [`crate::EnumStore`], not declaration
+/// content or lexical bindings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EnumDeclContent {
+    enumeration: EnumID,
+}
+
+impl EnumDeclContent {
+    /// Returns the nominal enum identity denoted by this declaration.
+    pub fn enum_id(self) -> EnumID {
+        self.enumeration
     }
 }
 
@@ -939,6 +965,31 @@ impl IndexedStructDeclaration {
     }
 }
 
+/// Stable declaration-graph identities allocated for one nominal enum.
+///
+/// This checkpoint admits only non-generic enums, so the named binding selects
+/// its type-denoting content directly. Cases remain solely in the enum store.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct IndexedEnumDeclaration {
+    syntax: SyntaxID,
+    binding: DeclBindingID,
+    content: DeclContentID,
+}
+
+impl IndexedEnumDeclaration {
+    pub(crate) fn syntax(self) -> SyntaxID {
+        self.syntax
+    }
+
+    pub(crate) fn binding(self) -> DeclBindingID {
+        self.binding
+    }
+
+    pub(crate) fn content(self) -> DeclContentID {
+        self.content
+    }
+}
+
 /// Stable identities allocated for one bodyless function requirement.
 ///
 /// Requirements deliberately do not reuse [`FunctionDeclContent`]. Although
@@ -1175,6 +1226,27 @@ pub(crate) struct StructTypeSelection {
     structure: StructID,
     declaration: DeclRef,
     application: Option<StructTypeApplicationSelection>,
+}
+
+/// Declaration-graph proof for one non-generic nominal enum type.
+///
+/// Only [`DeclarationIndex::select_enum_type`] constructs this evidence,
+/// proving that the exact declaration reference selects the requested enum
+/// content under the canonical empty substitution environment.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct EnumTypeSelection {
+    enumeration: EnumID,
+    declaration: DeclRef,
+}
+
+impl EnumTypeSelection {
+    pub(crate) fn enum_id(self) -> EnumID {
+        self.enumeration
+    }
+
+    pub(crate) fn declaration(self) -> DeclRef {
+        self.declaration
+    }
 }
 
 /// Canonical application data proven by the declaration environment.
@@ -1476,6 +1548,13 @@ pub enum DeclarationSelectionError {
         structure: StructID,
         declaration: DeclRef,
     },
+    /// The selected content does not denote the requested source enum.
+    ExpectedEnumContent {
+        enumeration: EnumID,
+        declaration: DeclRef,
+    },
+    /// A non-generic enum was selected under a nonempty environment.
+    UnexpectedEnumSpecialization { declaration: DeclRef },
     /// A non-generic struct was selected under a nonempty environment.
     UnexpectedStructSpecialization { declaration: DeclRef },
     /// A generic struct was not selected under its exact application frame.
@@ -1499,6 +1578,17 @@ impl fmt::Display for DeclarationSelectionError {
             } => write!(
                 formatter,
                 "declaration reference {declaration:?} does not select source struct {structure:?}"
+            ),
+            Self::ExpectedEnumContent {
+                enumeration,
+                declaration,
+            } => write!(
+                formatter,
+                "declaration reference {declaration:?} does not select source enum {enumeration:?}"
+            ),
+            Self::UnexpectedEnumSpecialization { declaration } => write!(
+                formatter,
+                "non-generic enum declaration {declaration:?} must use the empty environment"
             ),
             Self::UnexpectedStructSpecialization { declaration } => write!(
                 formatter,
@@ -2039,6 +2129,44 @@ impl DeclarationIndex {
         })
     }
 
+    /// Validates one exact non-generic enum selection for type interning.
+    pub(crate) fn select_enum_type(
+        &self,
+        enumeration: EnumID,
+        declaration: DeclRef,
+    ) -> Result<EnumTypeSelection, DeclarationSelectionError> {
+        let content = self.content(declaration.content()).ok_or(
+            DeclarationSelectionError::UnknownContent {
+                content: declaration.content(),
+            },
+        )?;
+        let environment = self
+            .substitution_environment(declaration.substitutions())
+            .ok_or(DeclarationSelectionError::UnknownSubstitutionEnvironment {
+                environment: declaration.substitutions(),
+            })?;
+        let DeclContentKind::Enum(data) = content.kind() else {
+            return Err(DeclarationSelectionError::ExpectedEnumContent {
+                enumeration,
+                declaration,
+            });
+        };
+        if data.enum_id() != enumeration {
+            return Err(DeclarationSelectionError::ExpectedEnumContent {
+                enumeration,
+                declaration,
+            });
+        }
+        if content.outer_content().is_some() || !environment.is_empty() {
+            return Err(DeclarationSelectionError::UnexpectedEnumSpecialization { declaration });
+        }
+
+        Ok(EnumTypeSelection {
+            enumeration,
+            declaration,
+        })
+    }
+
     /// Returns the canonical environment containing no generic substitutions.
     ///
     /// Compile-time normalization starts from this environment before later
@@ -2310,6 +2438,85 @@ impl DeclarationIndex {
             return false;
         };
         matches!(content.kind(), DeclContentKind::KernelIntrinsic(_))
+    }
+
+    /// Indexes one non-generic enum name into an explicit containing scope.
+    ///
+    /// Cases remain owner-qualified enum members and never become lexical
+    /// declaration bindings.
+    pub(crate) fn index_enum_in_domain(
+        &mut self,
+        domain: DeclarationSyntaxDomain,
+        code_block_index: usize,
+        declaration_scope: ScopeID,
+        enumeration: EnumID,
+        syntax: &EnumDeclarationSyntax,
+    ) -> IndexedEnumDeclaration {
+        assert!(
+            syntax.generic_parameters().is_none(),
+            "generic enums are rejected before declaration indexing"
+        );
+        assert!(
+            self.scope(declaration_scope).is_some(),
+            "an enum requires an indexed same-program containing scope"
+        );
+        assert!(
+            enumeration.belongs_to(self.program),
+            "an enum declaration requires a same-program nominal identity"
+        );
+
+        let site = SyntaxDeclarationSite::new(domain, code_block_index, declaration_scope);
+        let module = self
+            .scope(declaration_scope)
+            .expect("an enum syntax site retains its declaration scope")
+            .owning_module();
+        let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+        self.syntaxes.push(IndexedSyntax {
+            origin: SourceSyntaxOrigin {
+                code_block_index,
+                span: syntax.span(),
+            },
+            kind: IndexedSyntaxKind::EnumDeclaration,
+        });
+
+        let binding = DeclBindingID::new(self.program, self.bindings.len());
+        let content = DeclContentID::new(self.program, self.contents.len());
+        self.bindings.push(DeclBinding {
+            origin: site.origin(syntax_id),
+            module,
+            name: DeclName::named(syntax.name().text(), Some(syntax.name().span())),
+            containing_scope: declaration_scope,
+            outermost_content: content,
+        });
+        self.contents.push(DeclContent {
+            binding,
+            outer_content: None,
+            kind: DeclContentKind::Enum(EnumDeclContent { enumeration }),
+        });
+        self.insert_binding_into_scope(binding);
+
+        IndexedEnumDeclaration {
+            syntax: syntax_id,
+            binding,
+            content,
+        }
+    }
+
+    /// Registers one enum-case leaf occurrence without a lexical binding.
+    pub(crate) fn register_enum_case_syntax(
+        &mut self,
+        code_block_index: usize,
+        case: &EnumCaseDeclarationSyntax,
+    ) -> SyntaxID {
+        let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+        self.syntaxes.push(IndexedSyntax {
+            origin: SourceSyntaxOrigin {
+                code_block_index,
+                span: case.span(),
+            },
+            kind: IndexedSyntaxKind::EnumCaseDeclaration,
+        });
+        syntax_id
     }
 
     /// Looks up one name without consulting any enclosing lexical scope.

@@ -43,8 +43,8 @@ use std::fmt;
 use lace_source::Span;
 
 use crate::{
-    CheckedTypeTerm, DeclRef, FieldID, SemanticProgramID, StructConstructorID, StructID, SyntaxID,
-    TypeData, TypeStore,
+    CheckedTypeTerm, DeclRef, DeclarationVisibility, FieldID, SemanticProgramID,
+    StructConstructorID, StructID, SyntaxID, TypeData, TypeStore,
 };
 
 /// Source coordinates for one struct-body scrap reference.
@@ -1308,26 +1308,6 @@ impl StructCopyableClosure {
             .enumerate()
             .map(|(index, membership)| (StructID::new(self.program, index), membership))
     }
-}
-
-// Visibility is a property of a declaration's original document rather than
-// the lexical position where a scrap is expanded. The struct store retains the
-// exact leaf syntax for each field, so one syntax-based seam can serve member
-// lookup and constructor candidate filtering without embedding a provisional
-// package graph in nominal identities.
-//
-
-/// Answers whether declaration syntax is visible from one semantic use site.
-///
-/// Implementations interpret a program-owned [`SyntaxID`] using the document
-/// and module graph appropriate to the use site. Struct visibility operations
-/// invoke this same seam for the owning declaration and for stored-field leaf
-/// syntax, including fields contributed by literate scraps.
-///
-pub trait DeclarationVisibility {
-    /// Reports whether the declaration introduced by `syntax` is visible.
-    ///
-    fn is_declaration_visible(&self, syntax: SyntaxID) -> bool;
 }
 
 /// The first source declaration that hides a memberwise constructor.

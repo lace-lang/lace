@@ -1454,6 +1454,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
             DeclContentKind::Alias(_)
             | DeclContentKind::Struct(_)
+            | DeclContentKind::Enum(_)
             | DeclContentKind::Generic(_)
             | DeclContentKind::FunctionParameter(_)
             | DeclContentKind::GenericParameter(_)

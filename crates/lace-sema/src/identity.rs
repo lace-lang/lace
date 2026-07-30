@@ -154,6 +154,64 @@ impl SyntaxID {
     }
 }
 
+// ## Nominal Enum Identity
+//
+// An enum declaration and each of its cases have source-stable semantic
+// identities before lowering chooses a runtime tag representation. The enum's
+// append-only index provides nominal equality. A case is addressed by its
+// owner and flattened source-order ordinal, keeping similarly named cases in
+// unrelated enums distinct without creating lexical case declarations.
+//
+
+/// Identifies one nominal enum declaration in a semantic-program revision.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct EnumID {
+    program: SemanticProgramID,
+    index: usize,
+}
+
+impl EnumID {
+    pub(crate) fn new(program: SemanticProgramID, index: usize) -> Self {
+        Self { program, index }
+    }
+
+    pub(crate) fn belongs_to(self, program: SemanticProgramID) -> bool {
+        self.program == program
+    }
+
+    /// Returns the table index used for directed debugging.
+    pub fn index(self) -> usize {
+        self.index
+    }
+}
+
+/// Identifies one case by its owning enum and flattened source-order ordinal.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct EnumCaseID {
+    owner: EnumID,
+    ordinal: usize,
+}
+
+impl EnumCaseID {
+    pub(crate) fn new(owner: EnumID, ordinal: usize) -> Self {
+        Self { owner, ordinal }
+    }
+
+    pub(crate) fn belongs_to(self, program: SemanticProgramID) -> bool {
+        self.owner.belongs_to(program)
+    }
+
+    /// Returns the nominal enum that owns this case.
+    pub fn owner(self) -> EnumID {
+        self.owner
+    }
+
+    /// Returns the case's zero-based position after scrap flattening.
+    pub fn ordinal(self) -> usize {
+        self.ordinal
+    }
+}
+
 // ## Nominal Struct Identity
 //
 // A struct is nominal: its source spelling and field shape do not determine
