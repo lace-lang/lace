@@ -1,0 +1,179 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: exit 0 -- %{artifact}
+
+// This proof sends one closed payload-free sum through construction, copying,
+// calls, returns, statement and expression joins, nested tuple/struct storage,
+// and exhaustive selection.
+// General arms intentionally appear first: exact cases win by specificity,
+// never textual order.
+
+enum Direction
+{
+    case North
+    case South
+    case East
+    case West
+}
+
+enum Empty {}
+
+struct Compass
+{
+    var primary: Direction
+    var pair: Tuple<Direction, Direction>
+}
+
+struct EmptyBox
+{
+    let value: Empty
+}
+
+func relay(value: Direction) -> Direction
+{
+    return value
+}
+
+func choose(
+    condition: Bool,
+    left: Direction,
+    right: Direction
+) -> Direction
+{
+    var selected = left
+    if condition { selected = right }
+    return selected
+}
+
+func selectDirection(value: Direction) -> Direction
+{
+    return match value
+    {
+    default: Direction.East()
+    case .North: Direction.South()
+    }
+}
+
+func classifyExpression(value: Direction) -> Int32
+{
+    return match value
+    {
+    default: 9
+    case .North: 1
+    case .South: 2
+    }
+}
+
+func classifyStatement(value: Direction) -> Int32
+{
+    var result: Int32 = 0
+    match value
+    {
+    default:
+        result = 9
+    case .North:
+        result = 1
+    case .South:
+        result = 2
+    }
+    return result
+}
+
+func observeMatch(value: Direction) -> Unit
+{
+    return match value
+    {
+    default: ()
+    case .North: ()
+    }
+}
+
+func makeCompass(
+    primary: Direction,
+    secondary: Direction
+) -> Compass
+{
+    return Compass(primary: primary, pair: (primary, secondary))
+}
+
+func inspectCompass(value: Compass) -> Int32
+{
+    return classifyExpression(value.pair.1)
+}
+
+func redirect(value: Compass, replacement: Direction) -> Compass
+{
+    var copy = value
+    copy.primary = replacement
+    return copy
+}
+
+func replacePair(
+    value: Tuple<Direction, Direction>,
+    replacement: Direction
+) -> Tuple<Direction, Direction>
+{
+    var copy = value
+    copy.1 = replacement
+    return copy
+}
+
+func absurd(value: Empty) -> Int32
+{
+    return match value {}
+}
+
+func absurdBox(value: EmptyBox) -> Int32
+{
+    return match value.value {}
+}
+
+func absurdTuple(value: Tuple<Empty, Direction>) -> Int32
+{
+    return match value.0 {}
+}
+
+func equal(left: Int32, right: Int32) -> Bool
+{
+    if left < right { return false }
+    if right < left { return false }
+    return true
+}
+
+func main() -> Int32
+{
+    let original = Direction.North()
+    let copy = original
+    let north = relay(copy)
+    let south = relay(Direction.South())
+    let east = relay(Direction.East())
+    let west = relay(Direction.West())
+
+    if equal(classifyExpression(north), 1) {} else { return 1 }
+    if equal(classifyExpression(south), 2) {} else { return 2 }
+    if equal(classifyExpression(east), 9) {} else { return 3 }
+    if equal(classifyExpression(west), 9) {} else { return 4 }
+    if equal(classifyStatement(north), 1) {} else { return 5 }
+    if equal(classifyStatement(south), 2) {} else { return 6 }
+    if equal(classifyStatement(east), 9) {} else { return 7 }
+
+    if equal(classifyExpression(choose(false, north, south)), 1) {} else { return 8 }
+    if equal(classifyExpression(choose(true, north, south)), 2) {} else { return 9 }
+    if equal(classifyExpression(selectDirection(north)), 2) {} else { return 10 }
+    if equal(classifyExpression(selectDirection(west)), 9) {} else { return 11 }
+
+    let compass = makeCompass(north, west)
+    observeMatch(compass.primary)
+    if equal(classifyExpression(compass.primary), 1) {} else { return 12 }
+    if equal(inspectCompass(compass), 9) {} else { return 13 }
+
+    let redirected = redirect(compass, south)
+    if equal(classifyExpression(redirected.primary), 2) {} else { return 14 }
+    if equal(classifyExpression(compass.primary), 1) {} else { return 15 }
+
+    let replacedPair = replacePair(compass.pair, east)
+    if equal(classifyExpression(replacedPair.0), 1) {} else { return 16 }
+    if equal(classifyExpression(replacedPair.1), 9) {} else { return 17 }
+    if equal(inspectCompass(compass), 9) {} else { return 18 }
+    return 0
+}

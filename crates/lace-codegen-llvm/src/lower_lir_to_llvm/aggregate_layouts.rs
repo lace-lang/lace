@@ -1,13 +1,24 @@
-//! Physical LLVM layouts for sealed structural and nominal aggregates.
+//! Physical LLVM layouts for sealed structural and nominal values.
 //!
-//! Monomorphic LIR has already established canonical tuple shapes, nominal
-//! ownership, complete ordered fields, and acyclic by-value containment. This
-//! module consumes those facts without rediscovering source meaning. It first
-//! creates an opaque identified LLVM type for every reachable nominal
-//! definition, then forms child-before-parent literal tuple types, and finally
-//! fills all nominal bodies. Forward acyclic containment therefore works
-//! independently of definition order, equal-shaped nominal structs remain
-//! distinct, and equal structural tuple shapes share one physical type.
+//! Monomorphic LIR has already established canonical tuple shapes, nominal enum
+//! and struct ownership, complete ordered cases and fields, and acyclic
+//! by-value containment. This module consumes those facts without rediscovering
+//! source meaning. It first creates an opaque identified LLVM type for every
+//! reachable nominal definition, defines private payload-free enum tags, then
+//! forms child-before-parent literal tuple types and fills nominal struct
+//! bodies. Forward acyclic containment therefore works independently of
+//! definition order, equal-shaped nominal definitions remain distinct, and
+//! equal structural tuple shapes share one physical type.
+//!
+//! A **physical enum tag** is the private integer assigned to one sealed enum
+//! case. Its value is the case's source-definition ordinal, while its width is
+//! the smallest nonzero LLVM integer width that represents the definition's
+//! complete case inventory. Each inhabited enum wraps that tag in its own
+//! identified LLVM struct. An empty enum instead has an empty identified body:
+//! it remains a legal internal parameter, result, and stored type, but there is
+//! no case operation that can construct one. These choices are backend
+//! implementation details, not Lace semantics, stable native layout, or a C
+//! ABI.
 //!
 //! Logical `Unit` aggregate elements need special treatment. LLVM `void` is not
 //! a legal element type, even though direct Unit values erase at this backend
@@ -21,12 +32,14 @@
 //! layout completion.
 
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 
 use inkwell::context::Context;
-use inkwell::types::{BasicType, BasicTypeEnum, StructType};
+use inkwell::types::{BasicType, BasicTypeEnum, IntType, StructType};
+use inkwell::values::{BasicValue, IntValue, StructValue};
 use lace_ir::{
-    MonomorphicLIRFieldID, MonomorphicLIRProgram, MonomorphicLIRStructID, MonomorphicLIRTupleID,
-    MonomorphicLIRType,
+    MonomorphicLIREnumCaseID, MonomorphicLIREnumID, MonomorphicLIRFieldID, MonomorphicLIRProgram,
+    MonomorphicLIRStructID, MonomorphicLIRTupleID, MonomorphicLIRType,
 };
 
 use crate::backend_target::LLVMBackendTarget;
@@ -34,8 +47,23 @@ use crate::backend_target::LLVMBackendTarget;
 /// The complete physical aggregate inventory for one sealed LIR program.
 pub(super) struct LLVMAggregateLayouts<'ctx> {
     unit_storage_type: StructType<'ctx>,
+    enums: HashMap<MonomorphicLIREnumID, LLVMEnumLayout<'ctx>>,
     tuples: HashMap<MonomorphicLIRTupleID, LLVMTupleLayout<'ctx>>,
     structs: HashMap<MonomorphicLIRStructID, LLVMNominalStructLayout<'ctx>>,
+}
+
+/// One identified enum carrier and its exact owner-local case tags.
+struct LLVMEnumLayout<'ctx> {
+    llvm_type: StructType<'ctx>,
+    tag_type: Option<IntType<'ctx>>,
+    cases: Vec<LLVMEnumCaseLayout<'ctx>>,
+}
+
+/// One owner-qualified logical case and its backend-private physical tag.
+#[derive(Clone, Copy)]
+struct LLVMEnumCaseLayout<'ctx> {
+    id: MonomorphicLIREnumCaseID,
+    tag: IntValue<'ctx>,
 }
 
 /// One literal LLVM aggregate and its ordered structural element types.
@@ -78,11 +106,29 @@ impl<'ctx> LLVMAggregateLayouts<'ctx> {
         backend_target: &LLVMBackendTarget<'ctx>,
     ) -> Self {
         let unit_storage_type = context.struct_type(&[], false);
+        let mut enums = HashMap::with_capacity(program.enum_definitions().len());
         let mut structs = HashMap::with_capacity(program.struct_definitions().len());
 
         // Stable program-local indices are identity, while source display names
         // are diagnostic metadata and may collide. Keeping LLVM names based on
         // indices makes same-named source definitions unambiguous.
+        for definition in program.enum_definitions() {
+            let llvm_name = format!("lace.enum.{}", definition.id().index());
+            let llvm_type = context.opaque_struct_type(&llvm_name);
+            assert!(
+                enums
+                    .insert(
+                        definition.id(),
+                        LLVMEnumLayout {
+                            llvm_type,
+                            tag_type: None,
+                            cases: Vec::new(),
+                        },
+                    )
+                    .is_none(),
+                "sealed enum definitions have unique program-owned identities"
+            );
+        }
         for definition in program.struct_definitions() {
             let llvm_name = format!("lace.struct.{}", definition.id().index());
             let llvm_type = context.opaque_struct_type(&llvm_name);
@@ -102,12 +148,43 @@ impl<'ctx> LLVMAggregateLayouts<'ctx> {
 
         let mut layouts = Self {
             unit_storage_type,
+            enums,
             tuples: HashMap::with_capacity(program.tuple_types().len()),
             structs,
         };
+        layouts.define_enum_bodies(context, program);
         layouts.define_tuples(context, program, backend_target);
-        layouts.define_bodies(context, program, backend_target);
+        layouts.define_struct_bodies(context, program, backend_target);
         layouts
+    }
+
+    /// Returns the identified LLVM value type for one exact nominal enum.
+    pub(super) fn enum_type(&self, id: MonomorphicLIREnumID) -> StructType<'ctx> {
+        self.enums
+            .get(&id)
+            .expect("every sealed enum identity was predeclared")
+            .llvm_type
+    }
+
+    /// Returns the constant identified value for one exact payload-free case.
+    pub(super) fn enum_case_value(&self, id: MonomorphicLIREnumCaseID) -> StructValue<'ctx> {
+        let layout = self.enum_case(id);
+        self.enum_type(id.enumeration())
+            .const_named_struct(&[layout.tag.as_basic_value_enum()])
+    }
+
+    /// Returns the physical tag selected for one exact payload-free case.
+    pub(super) fn enum_case_tag(&self, id: MonomorphicLIREnumCaseID) -> IntValue<'ctx> {
+        self.enum_case(id).tag
+    }
+
+    /// Returns the physical tag type for an inhabited enum.
+    pub(super) fn enum_tag_type(&self, id: MonomorphicLIREnumID) -> IntType<'ctx> {
+        self.enums
+            .get(&id)
+            .expect("every sealed enum identity was predeclared")
+            .tag_type
+            .expect("only an inhabited enum has a physical tag field")
     }
 
     /// Returns the literal LLVM value type for one exact structural identity.
@@ -157,6 +234,51 @@ impl<'ctx> LLVMAggregateLayouts<'ctx> {
             .expect("a sealed field identity resolves at its exact owner-relative ordinal")
     }
 
+    /// Defines every private enum body and its exact source-ordinal tags.
+    fn define_enum_bodies(&mut self, context: &'ctx Context, program: &MonomorphicLIRProgram) {
+        for definition in program.enum_definitions() {
+            let case_count = definition.cases().len();
+            let tag_type = (case_count != 0).then(|| {
+                let greatest_ordinal = case_count - 1;
+                let required_bits = usize::BITS - greatest_ordinal.leading_zeros();
+                context
+                    .custom_width_int_type(
+                        NonZeroU32::new(required_bits.max(1))
+                            .expect("the physical enum tag width is nonzero"),
+                    )
+                    .expect("LLVM accepts every nonzero enum tag width from a source ordinal")
+            });
+            let cases = definition
+                .cases()
+                .iter()
+                .map(|case| {
+                    let tag_type =
+                        tag_type.expect("every case belongs to an inhabited enum definition");
+                    let ordinal = u64::try_from(case.id().ordinal())
+                        .expect("a source enum case ordinal fits LLVM's constant carrier");
+                    LLVMEnumCaseLayout {
+                        id: case.id(),
+                        tag: tag_type.const_int(ordinal, false),
+                    }
+                })
+                .collect::<Vec<_>>();
+            let physical_fields = tag_type
+                .map(|tag_type| vec![tag_type.into()])
+                .unwrap_or_default();
+
+            let layout = self
+                .enums
+                .get_mut(&definition.id())
+                .expect("every enum body has a predeclared LLVM identity");
+            assert!(
+                layout.llvm_type.set_body(&physical_fields, false),
+                "each opaque LLVM enum type receives exactly one body"
+            );
+            layout.tag_type = tag_type;
+            layout.cases = cases;
+        }
+    }
+
     /// Forms canonical structural aggregates in child-before-parent order.
     ///
     /// Nominal identities are already opaque LLVM types, so a tuple may name a
@@ -187,7 +309,7 @@ impl<'ctx> LLVMAggregateLayouts<'ctx> {
     }
 
     /// Completes predeclared types after every referenced identity is available.
-    fn define_bodies(
+    fn define_struct_bodies(
         &mut self,
         context: &'ctx Context,
         program: &MonomorphicLIRProgram,
@@ -234,6 +356,21 @@ impl<'ctx> LLVMAggregateLayouts<'ctx> {
                 "sealed acyclic by-value containment has a sized LLVM layout"
             );
         }
+        for layout in self.enums.values() {
+            assert!(
+                !layout.llvm_type.is_opaque(),
+                "every predeclared enum LLVM type received a body"
+            );
+            assert!(
+                layout.llvm_type.is_sized(),
+                "every payload-free enum has a sized private LLVM layout"
+            );
+            assert_eq!(
+                layout.llvm_type.count_fields(),
+                u32::from(layout.tag_type.is_some()),
+                "an inhabited enum has exactly one private tag field"
+            );
+        }
         for layout in self.tuples.values() {
             assert_eq!(
                 layout.llvm_type.count_fields() as usize,
@@ -264,10 +401,20 @@ impl<'ctx> LLVMAggregateLayouts<'ctx> {
             MonomorphicLIRType::TargetInteger(type_) => backend_target.integer_type(type_).into(),
             MonomorphicLIRType::TargetPointer(type_) => backend_target.pointer_type(type_).into(),
             MonomorphicLIRType::Tuple(tuple) => self.tuple_type(tuple).into(),
-            MonomorphicLIRType::Enum(_) => {
-                unreachable!("LLVM enum readiness rejects enum storage")
-            }
+            MonomorphicLIRType::Enum(enumeration) => self.enum_type(enumeration).into(),
             MonomorphicLIRType::Struct(structure) => self.struct_type(structure).into(),
         }
+    }
+
+    /// Resolves one case through its exact owner and source ordinal.
+    fn enum_case(&self, id: MonomorphicLIREnumCaseID) -> LLVMEnumCaseLayout<'ctx> {
+        *self
+            .enums
+            .get(&id.enumeration())
+            .expect("a sealed enum case has a predeclared nominal owner")
+            .cases
+            .get(id.ordinal())
+            .filter(|case| case.id == id)
+            .expect("a sealed enum case resolves at its exact owner-relative ordinal")
     }
 }

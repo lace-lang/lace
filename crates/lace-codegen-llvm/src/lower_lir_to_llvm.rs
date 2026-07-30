@@ -35,6 +35,17 @@
 //! values erase. A nonempty tuple is always materialized, including singleton
 //! and all-Unit shapes whose target store size is zero.
 //!
+//! Payload-free enums cross as distinct identified LLVM structs. An inhabited
+//! enum contains the private tag selected by the aggregate-layout boundary;
+//! construction materializes that definition-owned carrier, while internal
+//! calls, returns, aggregates, and phis transport it without learning its tag
+//! policy. A logical enum switch extracts the tag and uses one backend-only
+//! trampoline per logical case group so downstream phis see the same edge
+//! structure as monomorphic LIR. LLVM's required physical default instead ends
+//! in `unreachable` and is never a Lace wildcard/default arm. Empty enums have
+//! a legal empty carrier but no construction; their grounded LIR terminator
+//! emits `unreachable` without producing a value.
+//!
 //! Bool carries one bit of runtime information and maps to LLVM `i1` throughout
 //! this generated module. That backend representation is not a promise about a
 //! stable Lace ABI, C `_Bool`, argument extension attributes, or storage layout.
@@ -489,8 +500,8 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 Some(self.backend_target.pointer_type(type_).into())
             }
             MonomorphicLIRType::Tuple(tuple) => Some(self.aggregates.tuple_type(tuple).into()),
-            MonomorphicLIRType::Enum(_) => {
-                unreachable!("LLVM enum readiness rejects reachable enum types")
+            MonomorphicLIRType::Enum(enumeration) => {
+                Some(self.aggregates.enum_type(enumeration).into())
             }
             MonomorphicLIRType::Struct(structure) => {
                 Some(self.aggregates.struct_type(structure).into())
@@ -571,7 +582,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             .builder
             .get_insert_block()
             .expect("instruction lowering leaves the builder at the LIR block's physical tail");
-        self.lower_terminator(physical_tail, block.lir.terminator(), state);
+        self.lower_terminator(block_id, physical_tail, block.lir.terminator(), state);
     }
 
     /// Translates one sealed instruction without performing semantic lookup.
@@ -636,8 +647,15 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 initializers,
                 values_by_id,
             ),
-            MonomorphicLIRInstructionKind::ConstructEnumCase { .. } => {
-                unreachable!("LLVM enum readiness rejects enum construction")
+            MonomorphicLIRInstructionKind::ConstructEnumCase { case } => {
+                assert_eq!(
+                    instruction.result_type(),
+                    MonomorphicLIRType::Enum(case.enumeration()),
+                    "a sealed enum construction returns its case's exact nominal owner"
+                );
+                LoweredRuntimeValue::Materialized(
+                    self.aggregates.enum_case_value(*case).as_basic_value_enum(),
+                )
             }
             MonomorphicLIRInstructionKind::ProjectField { base, field } => {
                 self.lower_field_projection(instruction, *base, *field, values_by_id)
@@ -701,6 +719,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     | MonomorphicLIRType::TargetInteger(_)
                     | MonomorphicLIRType::TargetPointer(_)
                     | MonomorphicLIRType::Tuple(_)
+                    | MonomorphicLIRType::Enum(_)
                     | MonomorphicLIRType::Struct(_),
                     LoweredRuntimeValue::Materialized(value),
                 ) => {
@@ -793,6 +812,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 | MonomorphicLIRType::TargetInteger(_)
                 | MonomorphicLIRType::TargetPointer(_)
                 | MonomorphicLIRType::Tuple(_)
+                | MonomorphicLIRType::Enum(_)
                 | MonomorphicLIRType::Struct(_),
                 LoweredRuntimeValue::Materialized(base),
                 LoweredRuntimeValue::Materialized(value),
@@ -851,6 +871,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     | MonomorphicLIRType::TargetInteger(_)
                     | MonomorphicLIRType::TargetPointer(_)
                     | MonomorphicLIRType::Tuple(_)
+                    | MonomorphicLIRType::Enum(_)
                     | MonomorphicLIRType::Struct(_),
                     LoweredRuntimeValue::Materialized(value),
                 ) => {
@@ -950,6 +971,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 | MonomorphicLIRType::TargetInteger(_)
                 | MonomorphicLIRType::TargetPointer(_)
                 | MonomorphicLIRType::Tuple(_)
+                | MonomorphicLIRType::Enum(_)
                 | MonomorphicLIRType::Struct(_),
                 LoweredRuntimeValue::Materialized(base),
                 LoweredRuntimeValue::Materialized(value),
@@ -1184,6 +1206,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
     /// Emits one LLVM terminator and records its ordered LIR edge occurrences.
     fn lower_terminator(
         &self,
+        logical_block: MonomorphicLIRBlockID,
         predecessor: BasicBlock<'ctx>,
         terminator: &MonomorphicLIRTerminator,
         state: &mut LLVMFunctionLoweringState<'_, 'ctx>,
@@ -1231,10 +1254,94 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 state.record_edge(predecessor, true_destination);
                 state.record_edge(predecessor, false_destination);
             }
-            MonomorphicLIRTerminatorKind::SwitchEnum { .. } => {
-                unreachable!("LLVM enum readiness rejects logical enum switches")
+            MonomorphicLIRTerminatorKind::SwitchEnum {
+                scrutinee,
+                case_groups,
+            } => {
+                let LoweredRuntimeValue::Materialized(scrutinee) = state.value(*scrutinee) else {
+                    panic!("a sealed enum switch scrutinee is materialized in LLVM")
+                };
+                let first_case = case_groups
+                    .first()
+                    .and_then(|group| group.cases().first())
+                    .copied()
+                    .expect("a sealed inhabited enum switch has at least one exact case");
+                let enumeration = first_case.enumeration();
+                assert_eq!(
+                    scrutinee.get_type(),
+                    self.aggregates.enum_type(enumeration).into(),
+                    "a sealed enum switch scrutinee has its cases' exact nominal type"
+                );
+                let tag_name = format!("lace.enum.tag.{}", logical_block.index());
+                let tag = expect_llvm_builder_result(
+                    "enum tag extraction",
+                    self.builder
+                        .build_extract_value(scrutinee.into_struct_value(), 0, &tag_name),
+                )
+                .into_int_value();
+                assert_eq!(
+                    tag.get_type(),
+                    self.aggregates.enum_tag_type(enumeration),
+                    "enum tag extraction preserves the definition's private tag type"
+                );
+
+                // LLVM requires a default even though sealed LIR has already
+                // proved this logical switch exhaustive. The private block
+                // covers only a corrupted or otherwise impossible physical
+                // tag. It is not a Lace arm and receives no LIR edge arguments.
+                let invalid_name = format!("lace.enum.invalid.{}", logical_block.index());
+                let invalid = self
+                    .context
+                    .append_basic_block(state.llvm_function, &invalid_name);
+                let mut physical_cases = Vec::new();
+                let mut group_trampolines = Vec::with_capacity(case_groups.len());
+                for (group_ordinal, group) in case_groups.iter().enumerate() {
+                    let group_name = format!(
+                        "lace.enum.group.{}.{}",
+                        logical_block.index(),
+                        group_ordinal
+                    );
+                    let trampoline = self
+                        .context
+                        .append_basic_block(state.llvm_function, &group_name);
+                    for case in group.cases() {
+                        assert_eq!(
+                            case.enumeration(),
+                            enumeration,
+                            "every sealed physical switch case belongs to one exact enum"
+                        );
+                        physical_cases.push((self.aggregates.enum_case_tag(*case), trampoline));
+                    }
+                    group_trampolines.push((trampoline, group.destination()));
+                }
+                expect_llvm_builder_result(
+                    "enum switch terminator",
+                    self.builder.build_switch(tag, invalid, &physical_cases),
+                );
+                for (trampoline, destination) in group_trampolines {
+                    // Several physical tags can select one grouped source arm.
+                    // The trampoline turns those parallel switch edges into
+                    // the group's one physical predecessor for downstream
+                    // phis, matching the one edge represented in sealed LIR.
+                    self.builder.position_at_end(trampoline);
+                    let target = state.block(destination.target()).llvm;
+                    expect_llvm_builder_result(
+                        "enum case-group trampoline",
+                        self.builder.build_unconditional_branch(target),
+                    );
+                    state.record_edge(trampoline, destination);
+                }
+
+                self.builder.position_at_end(invalid);
+                expect_llvm_builder_result(
+                    "invalid enum tag terminator",
+                    self.builder.build_unreachable(),
+                );
             }
-            MonomorphicLIRTerminatorKind::Unreachable { .. } => {
+            MonomorphicLIRTerminatorKind::Unreachable { source } => {
+                let LoweredRuntimeValue::Materialized(_) = state.value(*source) else {
+                    panic!("sealed uninhabited evidence remains materialized at LLVM lowering")
+                };
                 expect_llvm_builder_result(
                     "unreachable terminator",
                     self.builder.build_unreachable(),
@@ -1293,6 +1400,11 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     )
                     | (
                         MonomorphicLIRType::Tuple(_),
+                        LoweredRuntimeValue::Materialized(_),
+                        LoweredRuntimeValue::Materialized(incoming),
+                    )
+                    | (
+                        MonomorphicLIRType::Enum(_),
                         LoweredRuntimeValue::Materialized(_),
                         LoweredRuntimeValue::Materialized(incoming),
                     )
