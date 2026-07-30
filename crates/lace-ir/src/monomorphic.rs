@@ -1810,6 +1810,10 @@ pub enum MonomorphicLIRKernelIntrinsic {
     ///
     /// Comparison uses signed mathematical ordering and cannot overflow.
     SignedLessThanInt32,
+    /// Returns true exactly when the left target-resolved Int is less than the right one.
+    ///
+    /// Comparison uses signed mathematical ordering and cannot overflow.
+    SignedLessThanInt,
 }
 
 /// A block's mandatory final control-flow operation and source metadata.

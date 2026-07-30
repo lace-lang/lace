@@ -16,6 +16,8 @@ use crate::{
 const WIDEN_INT32_TO_INT_PARAMETERS: &[LIRKernelValueType] = &[LIRKernelValueType::Int32];
 const INT32_BINARY_PARAMETERS: &[LIRKernelValueType] =
     &[LIRKernelValueType::Int32, LIRKernelValueType::Int32];
+const INT_BINARY_PARAMETERS: &[LIRKernelValueType] =
+    &[LIRKernelValueType::Int, LIRKernelValueType::Int];
 
 /// A built-in runtime type appearing in a kernel callable's LIR contract.
 ///
@@ -167,6 +169,9 @@ impl GenericLIRKernelIntrinsic {
             Self::SignedLessThanInt32 => {
                 LIRKernelCallContract::new(INT32_BINARY_PARAMETERS, LIRKernelValueType::Bool)
             }
+            Self::SignedLessThanInt => {
+                LIRKernelCallContract::new(INT_BINARY_PARAMETERS, LIRKernelValueType::Bool)
+            }
         }
     }
 
@@ -187,6 +192,7 @@ impl GenericLIRKernelIntrinsic {
             Self::CheckedDivideInt32 => "checked_divide_int32",
             Self::CheckedRemainderInt32 => "checked_remainder_int32",
             Self::SignedLessThanInt32 => "signed_less_than_int32",
+            Self::SignedLessThanInt => "signed_less_than_int",
         }
     }
 }
@@ -203,6 +209,7 @@ impl MonomorphicLIRKernelIntrinsic {
             GenericLIRKernelIntrinsic::CheckedDivideInt32 => Self::CheckedDivideInt32,
             GenericLIRKernelIntrinsic::CheckedRemainderInt32 => Self::CheckedRemainderInt32,
             GenericLIRKernelIntrinsic::SignedLessThanInt32 => Self::SignedLessThanInt32,
+            GenericLIRKernelIntrinsic::SignedLessThanInt => Self::SignedLessThanInt,
         }
     }
 
@@ -217,6 +224,7 @@ impl MonomorphicLIRKernelIntrinsic {
             Self::CheckedDivideInt32 => GenericLIRKernelIntrinsic::CheckedDivideInt32,
             Self::CheckedRemainderInt32 => GenericLIRKernelIntrinsic::CheckedRemainderInt32,
             Self::SignedLessThanInt32 => GenericLIRKernelIntrinsic::SignedLessThanInt32,
+            Self::SignedLessThanInt => GenericLIRKernelIntrinsic::SignedLessThanInt,
         }
     }
 

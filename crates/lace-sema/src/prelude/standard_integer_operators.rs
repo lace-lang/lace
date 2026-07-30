@@ -1,4 +1,4 @@
-//! Validation of the prelude's standard `Int32` operator identities.
+//! Validation of the prelude's standard integer-operator identities.
 //!
 //! Operator syntax has two independently meaningful layers. Precedence groups
 //! and operator declarations determine how tokens associate, while ordinary
@@ -25,12 +25,12 @@ use crate::{
 /// overload candidate whose checked body delegates to the required kernel
 /// operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct StandardInt32OperatorRole {
+pub struct StandardOperatorRole {
     operator: OperatorDeclarationID,
     function: DeclRef,
 }
 
-impl StandardInt32OperatorRole {
+impl StandardOperatorRole {
     fn new(operator: OperatorDeclarationID, function: DeclRef) -> Self {
         Self { operator, function }
     }
@@ -57,12 +57,12 @@ pub struct StandardInt32OperatorRoles {
     multiplication_precedence: PrecedenceGroupID,
     addition_precedence: PrecedenceGroupID,
     comparison_precedence: PrecedenceGroupID,
-    addition: StandardInt32OperatorRole,
-    subtraction: StandardInt32OperatorRole,
-    multiplication: StandardInt32OperatorRole,
-    division: StandardInt32OperatorRole,
-    remainder: StandardInt32OperatorRole,
-    less_than: StandardInt32OperatorRole,
+    addition: StandardOperatorRole,
+    subtraction: StandardOperatorRole,
+    multiplication: StandardOperatorRole,
+    division: StandardOperatorRole,
+    remainder: StandardOperatorRole,
+    less_than: StandardOperatorRole,
 }
 
 impl StandardInt32OperatorRoles {
@@ -82,32 +82,51 @@ impl StandardInt32OperatorRoles {
     }
 
     /// Returns the standard checked `Int32 + Int32 -> Int32` role.
-    pub fn addition(self) -> StandardInt32OperatorRole {
+    pub fn addition(self) -> StandardOperatorRole {
         self.addition
     }
 
     /// Returns the standard checked `Int32 - Int32 -> Int32` role.
-    pub fn subtraction(self) -> StandardInt32OperatorRole {
+    pub fn subtraction(self) -> StandardOperatorRole {
         self.subtraction
     }
 
     /// Returns the standard checked `Int32 * Int32 -> Int32` role.
-    pub fn multiplication(self) -> StandardInt32OperatorRole {
+    pub fn multiplication(self) -> StandardOperatorRole {
         self.multiplication
     }
 
     /// Returns the standard checked `Int32 / Int32 -> Int32` role.
-    pub fn division(self) -> StandardInt32OperatorRole {
+    pub fn division(self) -> StandardOperatorRole {
         self.division
     }
 
     /// Returns the standard checked `Int32 % Int32 -> Int32` role.
-    pub fn remainder(self) -> StandardInt32OperatorRole {
+    pub fn remainder(self) -> StandardOperatorRole {
         self.remainder
     }
 
     /// Returns the standard checked `Int32 < Int32 -> Bool` role.
-    pub fn less_than(self) -> StandardInt32OperatorRole {
+    pub fn less_than(self) -> StandardOperatorRole {
+        self.less_than
+    }
+}
+
+/// Complete compiler-known role for the currently executable `Int` operators.
+///
+/// This family is intentionally separate from [`StandardInt32OperatorRoles`].
+/// Sharing an operator declaration determines token association, but an exact
+/// wrapper identity determines which logical integer operation was selected.
+/// Extending this record therefore requires a source-backed kernel contract;
+/// it is not a claim that general `Int` arithmetic is executable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StandardIntOperatorRoles {
+    less_than: StandardOperatorRole,
+}
+
+impl StandardIntOperatorRoles {
+    /// Returns the standard signed `Int < Int -> Bool` role.
+    pub fn less_than(self) -> StandardOperatorRole {
         self.less_than
     }
 }
@@ -117,8 +136,15 @@ impl StandardInt32OperatorRoles {
 struct StandardOperatorContract {
     spelling: &'static str,
     role_name: &'static str,
+    operand: StandardIntegerType,
     result: StandardOperatorResult,
     intrinsic: KernelIntrinsic,
+}
+
+#[derive(Clone, Copy)]
+enum StandardIntegerType {
+    Int,
+    Int32,
 }
 
 #[derive(Clone, Copy)]
@@ -130,38 +156,51 @@ enum StandardOperatorResult {
 const ADDITION: StandardOperatorContract = StandardOperatorContract {
     spelling: "+",
     role_name: "Int32.+",
+    operand: StandardIntegerType::Int32,
     result: StandardOperatorResult::Int32,
     intrinsic: KernelIntrinsic::CheckedAddInt32,
 };
 const SUBTRACTION: StandardOperatorContract = StandardOperatorContract {
     spelling: "-",
     role_name: "Int32.-",
+    operand: StandardIntegerType::Int32,
     result: StandardOperatorResult::Int32,
     intrinsic: KernelIntrinsic::CheckedSubtractInt32,
 };
 const MULTIPLICATION: StandardOperatorContract = StandardOperatorContract {
     spelling: "*",
     role_name: "Int32.*",
+    operand: StandardIntegerType::Int32,
     result: StandardOperatorResult::Int32,
     intrinsic: KernelIntrinsic::CheckedMultiplyInt32,
 };
 const DIVISION: StandardOperatorContract = StandardOperatorContract {
     spelling: "/",
     role_name: "Int32./",
+    operand: StandardIntegerType::Int32,
     result: StandardOperatorResult::Int32,
     intrinsic: KernelIntrinsic::CheckedDivideInt32,
 };
 const REMAINDER: StandardOperatorContract = StandardOperatorContract {
     spelling: "%",
     role_name: "Int32.%",
+    operand: StandardIntegerType::Int32,
     result: StandardOperatorResult::Int32,
     intrinsic: KernelIntrinsic::CheckedRemainderInt32,
 };
 const LESS_THAN: StandardOperatorContract = StandardOperatorContract {
     spelling: "<",
     role_name: "Int32.<",
+    operand: StandardIntegerType::Int32,
     result: StandardOperatorResult::Bool,
     intrinsic: KernelIntrinsic::SignedLessThanInt32,
+};
+const INT_LESS_THAN: StandardOperatorContract = StandardOperatorContract {
+    spelling: "<",
+    role_name: "Int.<",
+    operand: StandardIntegerType::Int,
+    result: StandardOperatorResult::Bool,
+    intrinsic: KernelIntrinsic::SignedLessThanInt,
 };
 
 impl SemanticChecker<'_> {
@@ -264,6 +303,28 @@ impl SemanticChecker<'_> {
         })
     }
 
+    /// Validates the currently executable standard `Int` wrapper family.
+    ///
+    /// The caller supplies the already-authenticated comparison group from the
+    /// `Int32` family. Both overloads must consequently share syntax metadata,
+    /// while this pass independently authenticates the `Int` callable identity
+    /// and its exact delegation to the `Int` kernel operation.
+    pub(super) fn validate_standard_int_operator_roles(
+        &mut self,
+        prelude_span: Span,
+        comparison_precedence: PrecedenceGroupID,
+    ) -> Option<StandardIntOperatorRoles> {
+        self.operator_metadata.as_ref()?;
+        let visibility = self.provider_visibility_context(self.declarations.prelude_scope());
+        let less_than = self.validate_standard_operator_wrapper(
+            visibility,
+            prelude_span,
+            INT_LESS_THAN,
+            comparison_precedence,
+        )?;
+        Some(StandardIntOperatorRoles { less_than })
+    }
+
     fn validate_standard_precedence_group(
         &mut self,
         visibility: ProviderVisibilityContext,
@@ -336,7 +397,7 @@ impl SemanticChecker<'_> {
         prelude_span: Span,
         contract: StandardOperatorContract,
         expected_precedence: PrecedenceGroupID,
-    ) -> Option<StandardInt32OperatorRole> {
+    ) -> Option<StandardOperatorRole> {
         let (operator, declaration_span, providers, callables) = {
             let metadata = self
                 .operator_metadata
@@ -422,7 +483,7 @@ impl SemanticChecker<'_> {
             return None;
         }
 
-        Some(StandardInt32OperatorRole::new(operator, function))
+        Some(StandardOperatorRole::new(operator, function))
     }
 
     fn standard_wrapper_candidate(
@@ -448,6 +509,10 @@ impl SemanticChecker<'_> {
         }
 
         let signature = self.query_callable_signature(None, declaration);
+        let expected_operand = match contract.operand {
+            StandardIntegerType::Int => self.types.int(),
+            StandardIntegerType::Int32 => self.types.int32(),
+        };
         let expected_result = match contract.result {
             StandardOperatorResult::Int32 => self.types.int32(),
             StandardOperatorResult::Bool => self.types.bool_type(),
@@ -456,7 +521,7 @@ impl SemanticChecker<'_> {
             && signature
                 .parameters()
                 .iter()
-                .all(|parameter| parameter.checked_type() == self.types.int32())
+                .all(|parameter| parameter.checked_type() == expected_operand)
             && signature.return_type() == expected_result)
             .then_some(declaration)
     }

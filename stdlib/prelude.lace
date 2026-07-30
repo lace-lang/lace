@@ -57,6 +57,11 @@ infix func <(left: Int32, right: Int32) -> Bool
     return __lace_signed_less_than_int32(left, right)
 }
 
+infix func <(left: Int, right: Int) -> Bool
+{
+    return __lace_signed_less_than_int(left, right)
+}
+
 implement ImplicitlyConvertibleTo<Int> for Int32
 {
     func convert_implicitly(this) -> Int

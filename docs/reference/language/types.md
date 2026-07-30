@@ -210,8 +210,9 @@ The default policy intended for standard fixed-width and platform-integer
 arithmetic is checked arithmetic. The currently specified executable contract
 is narrower: it covers the exact standard-library function declaration
 identities for `Int32` addition, subtraction, multiplication, division,
-remainder, and less-than comparison. Ordinary association and overload
-resolution must first select one of those declarations:
+remainder, and less-than comparison, plus target-resolved `Int` less-than
+comparison. Ordinary association and overload resolution must first select one
+of those declarations:
 
 ```
 infix func +(left: Int32, right: Int32) -> Int32
@@ -220,13 +221,16 @@ infix func *(left: Int32, right: Int32) -> Int32
 infix func /(left: Int32, right: Int32) -> Int32
 infix func %(left: Int32, right: Int32) -> Int32
 infix func <(left: Int32, right: Int32) -> Bool
+infix func <(left: Int, right: Int) -> Bool
 ```
 
 Spelling, operand type, or result type alone does not confer checked-intrinsic
 semantics. A user overload named `+` has the contract expressed by that
-function, not the standard `Int32` addition contract. Broader checked behavior
-for `Int`, the other fixed-width types, and other operations remains intended
-but is not specified by this initial executable subset.
+function, not the standard `Int32` addition contract. Broader checked
+arithmetic for `Int`, behavior for the other fixed-width types, and other
+operations remains intended but is not specified by this initial executable
+subset. The standard `Int` comparison uses signed mathematical ordering at the
+selected target's ordinary Lace integer width and cannot overflow.
 
 Of these initial declarations, only standard `Int32` addition is designated as
 compile-time evaluable. In a context that requires a compile-time term, a
@@ -236,7 +240,7 @@ an operand remains symbolic, as in `N + 1` inside a generic declaration
 parameterized by `N: Int32`, the selected addition remains a symbolic
 compile-time term. Substitution that makes the operands concrete performs the
 same checked evaluation and can diagnose overflow then. Subtraction,
-multiplication, division, remainder, and less-than comparison remain
+multiplication, division, remainder, and both less-than comparisons remain
 runtime-only in this initial executable subset.
 
 For example:
@@ -913,7 +917,8 @@ func demonstrate_copy_independence() -> Int32
 }
 ```
 
-The initial executable *copyable-type closure* contains `Unit`, `Bool`, `Int32`, the
+The initial executable *copyable-type closure* contains `Unit`, `Bool`, `Int`,
+`Int32`, the
 authenticated target-integer carriers `C.Int`, `C.Size`, and `POSIX.SSize`, the
 opaque C pointer carriers `C.RawPtr` and every admitted `C.Ptr<T>`, and every
 nonempty structural tuple whose elements all recursively belong to that
@@ -959,7 +964,7 @@ behavior, and value semantics.
 
 Native specialization planning admits a reachable closed struct application
 only when every stored field belongs to the recursive runtime closure generated
-by `Unit`, `Bool`, `Int32`, the authenticated target integers and opaque C
+by `Unit`, `Bool`, `Int`, `Int32`, the authenticated target integers and opaque C
 pointer carriers listed above, nonempty structural tuples whose elements all
 belong to the closure, and finite closed struct applications whose fields all
 belong to the closure. Equal applications share one planned instance; distinct

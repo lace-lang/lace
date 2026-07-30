@@ -23,8 +23,8 @@ use lace_literate::TokenRange;
 use lace_sema::{
     check_modules_with_prelude_and_scraps, CheckedProgram, HIRCallExpression, HIRDeclaration,
     HIRExpression, HIRFunction, HIRStatement, KernelSyntaxInput, ModuleSyntaxInput,
-    PreludeSyntaxInput, StandardInt32OperatorRole, TypeConvertibilityWitness,
-    EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
+    PreludeSyntaxInput, StandardOperatorRole, TypeConvertibilityWitness, EMBEDDED_PRELUDE_SOURCE,
+    EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 use lace_source::{BytePosition, SourceID, SourceManager};
 use lace_syntax::ModuleSyntax;
@@ -160,7 +160,7 @@ fn assert_exact_factorial_hir(checked: &CheckedProgram) {
     );
 }
 
-fn assert_operator_call(call: &HIRCallExpression, role: StandardInt32OperatorRole) {
+fn assert_operator_call(call: &HIRCallExpression, role: StandardOperatorRole) {
     assert_eq!(call.callee(), role.function());
     assert_eq!(
         call.call_site().operator_declaration(),

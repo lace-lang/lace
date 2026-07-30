@@ -27,6 +27,7 @@ const COMPLETE_KERNEL: &str = concat!(
     "kernel(checked_divide_int32) func __lace_checked_divide_int32(left: Int32, right: Int32) -> Int32;\n",
     "kernel(checked_remainder_int32) func __lace_checked_remainder_int32(left: Int32, right: Int32) -> Int32;\n",
     "kernel(signed_less_than_int32) func __lace_signed_less_than_int32(left: Int32, right: Int32) -> Bool;\n",
+    "kernel(signed_less_than_int) func __lace_signed_less_than_int(left: Int, right: Int) -> Bool;\n",
 );
 
 #[test]
@@ -270,7 +271,7 @@ struct IntrinsicContract {
     written_declaration: &'static str,
 }
 
-fn intrinsic_contracts() -> [IntrinsicContract; 7] {
+fn intrinsic_contracts() -> [IntrinsicContract; 8] {
     use KernelPrimitiveTypeRole::{Bool, Int, Int32};
 
     [
@@ -322,6 +323,13 @@ fn intrinsic_contracts() -> [IntrinsicContract; 7] {
             parameter_roles: &[Int32, Int32],
             return_role: Bool,
             written_declaration: "kernel(signed_less_than_int32) func __lace_signed_less_than_int32(left: Int32, right: Int32) -> Bool;",
+        },
+        IntrinsicContract {
+            intrinsic: KernelIntrinsic::SignedLessThanInt,
+            declaration_name: "__lace_signed_less_than_int",
+            parameter_roles: &[Int, Int],
+            return_role: Bool,
+            written_declaration: "kernel(signed_less_than_int) func __lace_signed_less_than_int(left: Int, right: Int) -> Bool;",
         },
     ]
 }

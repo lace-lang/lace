@@ -2406,6 +2406,10 @@ pub enum GenericLIRKernelIntrinsic {
     ///
     /// Comparison uses signed mathematical ordering and cannot overflow.
     SignedLessThanInt32,
+    /// Returns true exactly when the left target-resolved `Int` is less than the right one.
+    ///
+    /// Comparison uses signed mathematical ordering and cannot overflow.
+    SignedLessThanInt,
 }
 
 /// One exact declaration-content layer.

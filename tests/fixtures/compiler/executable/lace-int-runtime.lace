@@ -1,0 +1,85 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: exit 0 -- %{artifact}
+// STDOUT: ""
+// STDERR: ""
+
+// This program is deliberately self-contained: it has no import, foreign
+// declaration, sidecar, or native input. Reaching normal exit zero therefore
+// proves that ordinary target-resolved Lace Int traffic and comparison need no
+// environment-owned callable to complete execution.
+
+struct IntBox
+{
+    var value: Int
+}
+
+func value<N: Int>() -> Int
+{
+    return N
+}
+
+func widen(source: Int32) -> Int
+{
+    return source
+}
+
+func relay(source: Int) -> Int
+{
+    let local = source
+    return local
+}
+
+func replace_local(original: Int, replacement: Int) -> Int
+{
+    var local = original
+    local = replacement
+    return local
+}
+
+func make_box(value: Int) -> IntBox
+{
+    return IntBox(value: value)
+}
+
+func read_box(box: IntBox) -> Int
+{
+    return box.value
+}
+
+func replace_box(box: IntBox, replacement: Int) -> IntBox
+{
+    var copy = box
+    copy.value = replacement
+    return copy
+}
+
+func main() -> Int32
+{
+    let negative = relay(value<-37>())
+    let zero = value<0>()
+    let positive = value<42>()
+
+    // These checks distinguish signed ordering from either unsigned ordering
+    // or accidental truncation of the negative generic Int materialization.
+    if negative < zero {} else { return 1 }
+    if zero < positive {} else { return 2 }
+    if positive < negative { return 3 }
+
+    let widened_negative = widen(-7)
+    if widened_negative < zero {} else { return 4 }
+    if zero < widened_negative { return 5 }
+
+    // Mutation and nominal-product traffic must preserve the same logical Int
+    // values observed by parameters, results, and immutable local bindings.
+    let replaced = replace_local(positive, zero)
+    if negative < replaced {} else { return 6 }
+    if replaced < positive {} else { return 7 }
+
+    let original_box = make_box(negative)
+    if read_box(original_box) < zero {} else { return 8 }
+    let positive_box = replace_box(original_box, positive)
+    if zero < read_box(positive_box) {} else { return 9 }
+
+    return 0
+}

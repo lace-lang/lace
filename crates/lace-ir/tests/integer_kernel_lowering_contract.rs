@@ -1,18 +1,21 @@
-//! Cross-phase contracts for standard `Int32` operator wrappers.
+//! Cross-phase contracts for standard integer-operator wrappers.
 //!
 //! Ordinary source association and overload resolution select declarations in
 //! the embedded Lace prelude. Generic LIR must preserve that ordinary function
 //! edge, while each selected prelude body retains its exact hidden kernel call.
 //! Specialization and monomorphic sealing must preserve both identities rather
-//! than rediscovering either meaning from a symbolic spelling.
+//! than rediscovering either meaning from a symbolic spelling. `Int32` and
+//! target-resolved `Int` share syntax metadata but retain different exact
+//! wrapper and kernel identities.
 
 use lace_ir::{
     dump_monomorphic_lir, dump_monomorphization_plan, dump_type_specialized_lir,
     lower_checked_program, monomorphize_lir, plan_monomorphic_specializations, GenericLIRBinding,
-    GenericLIRBindingOrigin, GenericLIRCallableReference, GenericLIRDeclarationKind,
+    GenericLIRBindingOrigin, GenericLIRBuiltinType, GenericLIRCallableReference,
+    GenericLIRCompileTimeTermKind, GenericLIRConcreteValue, GenericLIRDeclarationKind,
     GenericLIRFunction, GenericLIRInstructionKind, GenericLIRKernelIntrinsic, GenericLIRProgram,
-    MonomorphicLIRCallable, MonomorphicLIRFunction, MonomorphicLIRInstructionKind,
-    MonomorphicLIRKernelIntrinsic,
+    GenericLIRType, MonomorphicLIRCallable, MonomorphicLIRFunction, MonomorphicLIRInstructionKind,
+    MonomorphicLIRKernelIntrinsic, MonomorphicLIRType,
 };
 use lace_literate::TokenRange;
 use lace_sema::{
@@ -29,8 +32,8 @@ mod kernel_environment;
 use kernel_environment::parse_standard_kernel;
 
 #[test]
-fn standard_int32_operators_preserve_wrapper_and_kernel_identities_through_every_lir() {
-    let (generic, kernel_source) = standard_int32_operator_program();
+fn standard_integer_operators_preserve_wrapper_and_kernel_identities_through_every_lir() {
+    let (generic, kernel_source) = standard_integer_operator_program();
     let cases = [
         (
             "add",
@@ -74,6 +77,13 @@ fn standard_int32_operators_preserve_wrapper_and_kernel_identities_through_every
             MonomorphicLIRKernelIntrinsic::SignedLessThanInt32,
             "signed_less_than_int32",
         ),
+        (
+            "compare_int",
+            "<",
+            GenericLIRKernelIntrinsic::SignedLessThanInt,
+            MonomorphicLIRKernelIntrinsic::SignedLessThanInt,
+            "signed_less_than_int",
+        ),
     ];
 
     for (name, intrinsic) in [
@@ -105,27 +115,44 @@ fn standard_int32_operators_preserve_wrapper_and_kernel_identities_through_every
             "__lace_signed_less_than_int32",
             GenericLIRKernelIntrinsic::SignedLessThanInt32,
         ),
+        (
+            "__lace_signed_less_than_int",
+            GenericLIRKernelIntrinsic::SignedLessThanInt,
+        ),
     ] {
         assert_source_backed_kernel_binding(&generic, kernel_source, name, intrinsic);
     }
 
     for (user_name, wrapper_name, expected_kernel, _, _) in cases {
-        let wrapper = generic_function_named(&generic, wrapper_name);
         let user = generic_function_named(&generic, user_name);
+        let wrapper = generic_wrapper_called_by(&generic, user);
+        assert_eq!(generic_function_name(&generic, wrapper), wrapper_name);
         assert_generic_ordinary_call(user, wrapper);
         assert_generic_kernel_wrapper(wrapper, expected_kernel);
+        if expected_kernel == GenericLIRKernelIntrinsic::SignedLessThanInt {
+            assert!(
+                user.parameters()
+                    .iter()
+                    .chain(wrapper.parameters())
+                    .all(|parameter| has_builtin_type(
+                        &generic,
+                        parameter.type_(),
+                        GenericLIRBuiltinType::Int,
+                    )),
+                "the Int comparison edge must not inherit the Int32 operand contract",
+            );
+        }
     }
 
     let plan = plan_monomorphic_specializations(&generic)
         .expect("the standard operator call graph should form a finite closed plan");
     let monomorphic = monomorphize_lir(&generic)
-        .expect("every standard Int32 operator belongs to monomorphic LIR");
+        .expect("every standard integer operator belongs to monomorphic LIR");
     let plan_dump = dump_monomorphization_plan(&generic, &plan);
     let specialized_dump = dump_type_specialized_lir(&generic, &plan);
     let monomorphic_dump = dump_monomorphic_lir(&monomorphic);
 
     for (user_name, wrapper_name, _, expected_kernel, stable_code) in cases {
-        let wrapper = monomorphic_function_named(&monomorphic, wrapper_name);
         let user = monomorphic_function_named(&monomorphic, user_name);
         let [user_instruction] = user.blocks()[0].instructions() else {
             panic!("`{user_name}` should retain one ordinary wrapper call")
@@ -137,7 +164,20 @@ fn standard_int32_operators_preserve_wrapper_and_kernel_identities_through_every
         else {
             panic!("`{user_name}` must not become a direct kernel call")
         };
-        assert_eq!(*actual_wrapper, wrapper.id());
+        let wrapper = monomorphic
+            .function(*actual_wrapper)
+            .expect("an ordinary call target belongs to the sealed program");
+        assert_eq!(wrapper.display_name(), wrapper_name);
+        if expected_kernel == MonomorphicLIRKernelIntrinsic::SignedLessThanInt {
+            assert!(
+                user.parameters()
+                    .iter()
+                    .chain(wrapper.parameters())
+                    .all(|parameter| parameter.type_() == MonomorphicLIRType::Int),
+                "the sealed Int comparison must carry exact Int operands",
+            );
+            assert_eq!(wrapper.return_type(), MonomorphicLIRType::Bool);
+        }
 
         let [wrapper_instruction] = wrapper.blocks()[0].instructions() else {
             panic!("the standard `{wrapper_name}` wrapper should retain one kernel call")
@@ -207,7 +247,7 @@ fn assert_generic_kernel_wrapper(
     assert_eq!(instruction.result_type(), wrapper.return_type());
 }
 
-fn standard_int32_operator_program() -> (GenericLIRProgram, SourceID) {
+fn standard_integer_operator_program() -> (GenericLIRProgram, SourceID) {
     let mut sources = SourceManager::new();
     let kernel = parse_standard_kernel(&mut sources);
     let kernel_source = kernel.source_id();
@@ -216,9 +256,10 @@ fn standard_int32_operator_program() -> (GenericLIRProgram, SourceID) {
                      func multiply(left: Int32, right: Int32) -> Int32 { return left * right }\n\
                      func divide(left: Int32, right: Int32) -> Int32 { return left / right }\n\
                      func remainder(left: Int32, right: Int32) -> Int32 { return left % right }\n\
-                     func compare(left: Int32, right: Int32) -> Bool { return left < right }\n";
+                     func compare(left: Int32, right: Int32) -> Bool { return left < right }\n\
+                     func compare_int(left: Int, right: Int) -> Bool { return left < right }\n";
     let prelude_source = sources.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE);
-    let user_source = sources.add_source("int32-kernel-lowering-contract.lace", user_text);
+    let user_source = sources.add_source("integer-kernel-lowering-contract.lace", user_text);
     let prelude = parse_module(&sources, prelude_source);
     let user = parse_module(&sources, user_source);
     let checked = check_modules_with_prelude_and_scraps(
@@ -228,7 +269,7 @@ fn standard_int32_operator_program() -> (GenericLIRProgram, SourceID) {
         &[],
         &[],
     )
-    .expect("the embedded prelude should install every standard Int32 operator");
+    .expect("the embedded prelude should install every standard integer operator");
     (
         lower_checked_program(&checked)
             .expect("the struct-free kernel fixture should lower to generic LIR"),
@@ -305,11 +346,59 @@ fn kernel_declaration_extent(name: &str) -> (usize, usize) {
 }
 
 fn kernel_callable_name_start(name: &str) -> usize {
-    let function_head = format!("func {name}");
+    // Include the parameter-list opener so one intrinsic whose name prefixes
+    // another (the Int spelling versus its Int32 peer) cannot impersonate it.
+    let function_head = format!("func {name}(");
     EMBEDDED_KERNEL_SOURCE
         .find(&function_head)
         .map(|head_start| head_start + "func ".len())
         .unwrap_or_else(|| panic!("the standard kernel should declare `{name}`"))
+}
+
+fn generic_wrapper_called_by<'program>(
+    program: &'program GenericLIRProgram,
+    user: &GenericLIRFunction,
+) -> &'program GenericLIRFunction {
+    let [instruction] = user.blocks()[0].instructions() else {
+        panic!("the user operator function should contain one ordinary wrapper call")
+    };
+    let GenericLIRInstructionKind::Call {
+        callable: GenericLIRCallableReference::Function(wrapper),
+        ..
+    } = instruction.kind()
+    else {
+        panic!("operator source should retain its selected ordinary wrapper")
+    };
+    program
+        .function(wrapper.template())
+        .expect("the selected wrapper belongs to the same generic program")
+}
+
+fn generic_function_name<'program>(
+    program: &'program GenericLIRProgram,
+    function: &GenericLIRFunction,
+) -> &'program str {
+    let declaration = program
+        .declaration(function.declaration())
+        .expect("a function declaration belongs to its generic program");
+    program
+        .binding(declaration.binding())
+        .and_then(|binding| binding.name().text())
+        .expect("source functions retain their diagnostic spelling")
+}
+
+fn has_builtin_type(
+    program: &GenericLIRProgram,
+    type_: GenericLIRType,
+    expected: GenericLIRBuiltinType,
+) -> bool {
+    program.term(type_.term()).is_some_and(|term| {
+        matches!(
+            term.kind(),
+            GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::BuiltinType(actual))
+                if *actual == expected
+        )
+    })
 }
 
 fn generic_function_named<'program>(
@@ -319,13 +408,7 @@ fn generic_function_named<'program>(
     program
         .functions()
         .iter()
-        .find(|function| {
-            program
-                .declaration(function.declaration())
-                .and_then(|declaration| program.binding(declaration.binding()))
-                .and_then(|binding| binding.name().text())
-                == Some(name)
-        })
+        .find(|function| generic_function_name(program, function) == name)
         .unwrap_or_else(|| panic!("`{name}` should lower to generic LIR"))
 }
 

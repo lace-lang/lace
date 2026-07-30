@@ -7,9 +7,11 @@
 //! operations to exact program-owned identities. Downstream code consumes
 //! this registry; it never treats a matching source spelling as authority.
 
-mod standard_int32_operators;
+mod standard_integer_operators;
 
-pub use standard_int32_operators::{StandardInt32OperatorRole, StandardInt32OperatorRoles};
+pub use standard_integer_operators::{
+    StandardInt32OperatorRoles, StandardIntOperatorRoles, StandardOperatorRole,
+};
 
 use lace_diagnostics::{Diagnostic, Label, Severity};
 use lace_source::Span;
@@ -102,16 +104,19 @@ impl CheckedPrelude {
 pub struct CompilerPreludeRoles {
     implicit_conversion: ImplicitConvertibilityRole,
     standard_int32_operators: StandardInt32OperatorRoles,
+    standard_int_operators: StandardIntOperatorRoles,
 }
 
 impl CompilerPreludeRoles {
     pub(crate) fn new(
         implicit_conversion: ImplicitConvertibilityRole,
         standard_int32_operators: StandardInt32OperatorRoles,
+        standard_int_operators: StandardIntOperatorRoles,
     ) -> Self {
         Self {
             implicit_conversion,
             standard_int32_operators,
+            standard_int_operators,
         }
     }
 
@@ -123,6 +128,11 @@ impl CompilerPreludeRoles {
     /// Returns the standard operator identities and `Int32` implementations.
     pub fn standard_int32_operators(self) -> StandardInt32OperatorRoles {
         self.standard_int32_operators
+    }
+
+    /// Returns the currently executable standard `Int` operator identities.
+    pub fn standard_int_operators(self) -> StandardIntOperatorRoles {
+        self.standard_int_operators
     }
 }
 
@@ -446,9 +456,14 @@ impl SemanticChecker<'_> {
             Ok(implicit_conversion) => {
                 let standard_int32_operators =
                     self.validate_standard_int32_operator_roles(prelude_span)?;
+                let standard_int_operators = self.validate_standard_int_operator_roles(
+                    prelude_span,
+                    standard_int32_operators.comparison_precedence(),
+                )?;
                 Some(CompilerPreludeRoles::new(
                     implicit_conversion,
                     standard_int32_operators,
+                    standard_int_operators,
                 ))
             }
             Err((span, detail)) => {

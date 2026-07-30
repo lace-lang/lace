@@ -444,8 +444,9 @@ fn source_standard_int32_wrappers_retain_ordinary_calls_and_checked_llvm_operati
                     );
                 }
             }
-            MonomorphicLIRKernelIntrinsic::WidenInt32ToInt => {
-                unreachable!("the standard executable operator family has no widening role")
+            MonomorphicLIRKernelIntrinsic::WidenInt32ToInt
+            | MonomorphicLIRKernelIntrinsic::SignedLessThanInt => {
+                unreachable!("the Int32 operator fixture cannot select this kernel role")
             }
         }
     }

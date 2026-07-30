@@ -144,6 +144,10 @@ const INT32_BINARY_PARAMETERS: &[KernelIntrinsicParameterContract] = &[
     KernelIntrinsicParameterContract::unlabeled(KernelPrimitiveTypeRole::Int32),
     KernelIntrinsicParameterContract::unlabeled(KernelPrimitiveTypeRole::Int32),
 ];
+const INT_BINARY_PARAMETERS: &[KernelIntrinsicParameterContract] = &[
+    KernelIntrinsicParameterContract::unlabeled(KernelPrimitiveTypeRole::Int),
+    KernelIntrinsicParameterContract::unlabeled(KernelPrimitiveTypeRole::Int),
+];
 
 /// Identifies one irreducible callable exposed to embedded prelude source.
 ///
@@ -172,6 +176,11 @@ pub enum KernelIntrinsic {
     ///
     /// Comparison uses signed mathematical ordering and cannot overflow.
     SignedLessThanInt32,
+    /// Returns true exactly when the left `Int` is less than the right one.
+    ///
+    /// Comparison uses signed mathematical ordering at the selected target's
+    /// ordinary Lace integer width and cannot overflow.
+    SignedLessThanInt,
 }
 
 impl KernelIntrinsic {
@@ -184,6 +193,7 @@ impl KernelIntrinsic {
         Self::CheckedDivideInt32,
         Self::CheckedRemainderInt32,
         Self::SignedLessThanInt32,
+        Self::SignedLessThanInt,
     ];
 
     /// Returns the exact spelling accepted inside `kernel(role)`.
@@ -196,6 +206,7 @@ impl KernelIntrinsic {
             Self::CheckedDivideInt32 => "checked_divide_int32",
             Self::CheckedRemainderInt32 => "checked_remainder_int32",
             Self::SignedLessThanInt32 => "signed_less_than_int32",
+            Self::SignedLessThanInt => "signed_less_than_int",
         }
     }
 
@@ -209,6 +220,7 @@ impl KernelIntrinsic {
             Self::CheckedDivideInt32 => "__lace_checked_divide_int32",
             Self::CheckedRemainderInt32 => "__lace_checked_remainder_int32",
             Self::SignedLessThanInt32 => "__lace_signed_less_than_int32",
+            Self::SignedLessThanInt => "__lace_signed_less_than_int",
         }
     }
 
@@ -231,6 +243,9 @@ impl KernelIntrinsic {
                 INT32_BINARY_PARAMETERS,
                 KernelPrimitiveTypeRole::Bool,
             ),
+            Self::SignedLessThanInt => {
+                KernelIntrinsicSignature::new(INT_BINARY_PARAMETERS, KernelPrimitiveTypeRole::Bool)
+            }
         }
     }
 
@@ -243,6 +258,7 @@ impl KernelIntrinsic {
             Self::CheckedDivideInt32 => 4,
             Self::CheckedRemainderInt32 => 5,
             Self::SignedLessThanInt32 => 6,
+            Self::SignedLessThanInt => 7,
         }
     }
 

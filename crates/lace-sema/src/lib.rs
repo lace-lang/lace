@@ -232,8 +232,8 @@ pub use operator_metadata::{
 };
 pub use prelude::{
     CheckedPrelude, CompilerPreludeRoles, ImplicitConvertibilityRole, PreludeSyntaxInput,
-    StandardInt32OperatorRole, StandardInt32OperatorRoles, EMBEDDED_PRELUDE_SOURCE,
-    EMBEDDED_PRELUDE_SOURCE_NAME,
+    StandardInt32OperatorRoles, StandardIntOperatorRoles, StandardOperatorRole,
+    EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 pub use protocol_checking::{
     ConformanceTemplate, ConformanceTemplateMapping, ImplementationSignature,

@@ -298,6 +298,57 @@ fn checked_prelude_publishes_exact_standard_int32_operator_roles() {
 }
 
 #[test]
+fn checked_prelude_publishes_the_exact_standard_int_comparison_role() {
+    let fixture = Fixture::new(STANDARD_PRELUDE, "");
+    let checked = fixture.check().expect("the standard prelude should check");
+    let compiler_roles = checked
+        .prelude()
+        .expect("prelude checking should publish complete roles")
+        .roles();
+    let int32_roles = compiler_roles.standard_int32_operators();
+    let int_role = compiler_roles.standard_int_operators().less_than();
+    let closure = checked
+        .provider_visibility_context(
+            checked
+                .prelude_module()
+                .expect("the fixture supplies a prelude module")
+                .declaration_scope(),
+        )
+        .expect("the prelude scope owns one provider closure")
+        .module_closure();
+    let metadata = checked.operator_metadata();
+
+    assert_eq!(
+        int_role.operator(),
+        int32_roles.less_than().operator(),
+        "both overloads share the one authenticated comparison token",
+    );
+    assert_eq!(
+        metadata
+            .operator(int_role.operator())
+            .expect("the role's operator belongs to this program")
+            .precedence_group(),
+        Some(int32_roles.comparison_precedence()),
+    );
+    assert_eq!(
+        metadata
+            .operator_declared(closure, OperatorFixity::Infix, "<")
+            .unwrap(),
+        Some(int_role.operator()),
+    );
+    assert_eq!(
+        metadata.operator_for_callable(int_role.function()).unwrap(),
+        Some(int_role.operator()),
+    );
+    assert_prelude_origin(&checked, int_role.function(), fixture.prelude_source);
+    assert_exact_kernel_wrapper(
+        &checked,
+        checked_function(&checked, int_role.function()),
+        KernelIntrinsic::SignedLessThanInt,
+    );
+}
+
+#[test]
 fn runtime_standard_operators_select_the_exact_prelude_role_functions() {
     let fixture = Fixture::new(
         STANDARD_PRELUDE,
@@ -332,6 +383,30 @@ fn runtime_standard_operators_select_the_exact_prelude_role_functions() {
             Some(role.operator())
         );
     }
+}
+
+#[test]
+fn runtime_int_comparison_selects_only_the_exact_int_prelude_wrapper() {
+    let fixture = Fixture::new(
+        STANDARD_PRELUDE,
+        "func less_than(left: Int, right: Int) -> Bool { return left < right }\n",
+    );
+    let checked = fixture
+        .check()
+        .expect("ordinary Int comparison should select the standard wrapper");
+    let role = checked
+        .prelude()
+        .expect("standard checking should publish prelude roles")
+        .roles()
+        .standard_int_operators()
+        .less_than();
+    let call = returned_call(user_function_named(&checked, "less_than"));
+
+    assert_eq!(call.callee(), role.function());
+    assert_eq!(
+        call.call_site().operator_declaration(),
+        Some(role.operator()),
+    );
 }
 
 #[test]

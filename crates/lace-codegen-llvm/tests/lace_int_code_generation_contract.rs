@@ -4,8 +4,8 @@
 //! selected target's ordinary Lace data layout. It is neither an alias for
 //! `Int32` nor a foreign-ABI carrier. These tests carry that distinction through
 //! contextual generic-value materialization, ordinary SSA traffic, aggregate
-//! storage, the standard `Int32`-to-`Int` conversion, verified LLVM IR, and
-//! object emission.
+//! storage, the standard `Int32`-to-`Int` conversion, exact signed comparison,
+//! verified LLVM IR, and object emission.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
@@ -48,7 +48,10 @@ const SOURCE: &str = "struct IntBox { var value: Int }\n\
                           return copy\n\
                       }\n\
                       func widen(value: Int32) -> Int { return value }\n\
-                      func widen_negative() -> Int { return widen(-7) }\n";
+                      func widen_negative() -> Int { return widen(-7) }\n\
+                      func less_than(left: Int, right: Int) -> Bool {\n\
+                          return left < right\n\
+                      }\n";
 
 #[test]
 fn target_resolved_int_values_cross_the_complete_native_pipeline() {
@@ -98,8 +101,16 @@ fn target_resolved_int_values_cross_the_complete_native_pipeline() {
     assert!(replace_local
         .parameters()
         .iter()
-        .all(|parameter| parameter.type_() == MonomorphicLIRType::Int),);
+        .all(|parameter| parameter.type_() == MonomorphicLIRType::Int));
     assert_eq!(replace_local.return_type(), MonomorphicLIRType::Int);
+    assert!(
+        program.foreign_functions().is_empty(),
+        "ordinary Lace Int execution must not acquire a foreign dependency",
+    );
+    assert!(
+        program.target_operations().is_empty(),
+        "ordinary Lace Int execution must not leak through an environment operation",
+    );
 
     let [box_definition] = program.struct_definitions() else {
         panic!("the program should retain exactly one nominal product")
@@ -129,6 +140,37 @@ fn target_resolved_int_values_cross_the_complete_native_pipeline() {
         .expect("the selected conversion retains its exact widening intrinsic");
     assert_eq!(widening.result_type(), MonomorphicLIRType::Int);
 
+    // Ordinary overload resolution first selects the source-backed prelude
+    // wrapper. That wrapper then retains the exact Int kernel identity and
+    // exact monomorphic operand/result contract.
+    //
+    let less_than = only_function_named(&program, "less_than");
+    let comparison_wrapper = only_called_function(&program, less_than);
+    assert_eq!(comparison_wrapper.display_name(), "<");
+    assert!(less_than
+        .parameters()
+        .iter()
+        .chain(comparison_wrapper.parameters())
+        .all(|parameter| parameter.type_() == MonomorphicLIRType::Int));
+    assert_eq!(comparison_wrapper.return_type(), MonomorphicLIRType::Bool);
+    let comparison = comparison_wrapper
+        .blocks()
+        .iter()
+        .flat_map(|block| block.instructions())
+        .find(|instruction| {
+            matches!(
+                instruction.kind(),
+                MonomorphicLIRInstructionKind::Call {
+                    callable: MonomorphicLIRCallable::KernelIntrinsic(
+                        MonomorphicLIRKernelIntrinsic::SignedLessThanInt
+                    ),
+                    ..
+                }
+            )
+        })
+        .expect("the selected Int wrapper retains its exact comparison intrinsic");
+    assert_eq!(comparison.result_type(), MonomorphicLIRType::Bool);
+
     let llvm = textual_llvm(&program);
     for (value, function) in &materializations {
         let definition = llvm_function_definition(&llvm, function.linkage_name());
@@ -157,6 +199,18 @@ fn target_resolved_int_values_cross_the_complete_native_pipeline() {
     assert!(
         widen_negative.contains("i32 -7"),
         "the source-negative operand should reach the widening call as Int32:\n{widen_negative}",
+    );
+    let comparison_definition = llvm_function_definition(&llvm, comparison_wrapper.linkage_name());
+    let int_llvm_type = format!("i{}", int_layout.bit_width());
+    assert!(
+        comparison_definition.contains(&format!("icmp slt {int_llvm_type} %left, %right")),
+        "Int comparison must use signed ordering at the selected Lace Int width:\n\
+         {comparison_definition}",
+    );
+    assert!(
+        !comparison_definition.contains("icmp ult"),
+        "ordinary Lace Int comparison must never use unsigned ordering:\n\
+         {comparison_definition}",
     );
 
     let object = generate_target_artifact_with_llvm(&program, TargetArtifactFormat::ObjectCode)
@@ -199,6 +253,28 @@ fn functions_named<'program>(
         .iter()
         .filter(|function| function.display_name() == display_name)
         .collect()
+}
+
+fn only_called_function<'program>(
+    program: &'program MonomorphicLIRProgram,
+    caller: &MonomorphicLIRFunction,
+) -> &'program MonomorphicLIRFunction {
+    let [block] = caller.blocks() else {
+        panic!("the straight-line caller should retain one block")
+    };
+    let [instruction] = block.instructions() else {
+        panic!("the straight-line caller should retain one call")
+    };
+    let MonomorphicLIRInstructionKind::Call {
+        callable: MonomorphicLIRCallable::Function(callee),
+        ..
+    } = instruction.kind()
+    else {
+        panic!("ordinary operator source should call its selected prelude wrapper")
+    };
+    program
+        .function(*callee)
+        .expect("a sealed direct-call target belongs to the same program")
 }
 
 fn llvm_function_header<'ir>(module: &'ir str, linkage_name: &str) -> &'ir str {

@@ -4740,6 +4740,11 @@ mod tests {
         let intrinsic_bindings = [
             BoundKernelIntrinsicDeclaration::new(
                 program,
+                KernelIntrinsic::SignedLessThanInt,
+                intrinsic_declarations[7],
+            ),
+            BoundKernelIntrinsicDeclaration::new(
+                program,
                 KernelIntrinsic::SignedLessThanInt32,
                 intrinsic_declarations[6],
             ),

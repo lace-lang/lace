@@ -26,6 +26,7 @@ fn the_intrinsic_identity_owns_its_hidden_name_and_primitive_role_signature() {
             KernelIntrinsic::CheckedDivideInt32,
             KernelIntrinsic::CheckedRemainderInt32,
             KernelIntrinsic::SignedLessThanInt32,
+            KernelIntrinsic::SignedLessThanInt,
         ]
     );
 
@@ -72,6 +73,12 @@ fn the_intrinsic_identity_owns_its_hidden_name_and_primitive_role_signature() {
             KernelIntrinsic::SignedLessThanInt32,
             "__lace_signed_less_than_int32",
             &[Int32, Int32][..],
+            Bool,
+        ),
+        (
+            KernelIntrinsic::SignedLessThanInt,
+            "__lace_signed_less_than_int",
+            &[Int, Int][..],
             Bool,
         ),
     ] {
@@ -204,7 +211,7 @@ fn checked_kernel_registries_publish_one_distinct_declaration_per_role() {
     assert_eq!(
         registered_declarations.len(),
         KernelPrimitiveTypeRole::ALL.len() + KernelIntrinsic::ALL.len(),
-        "the published kernel inventory should contain exactly ten authenticated roles",
+        "the published kernel inventory should contain every authenticated primitive and callable role",
     );
 }
 

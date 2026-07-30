@@ -81,12 +81,12 @@ use inkwell::values::{
     BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, IntValue, PhiValue,
 };
 use lace_ir::{
-    MonomorphicLIRBlock, MonomorphicLIRBlockID, MonomorphicLIRBranchDestination,
-    MonomorphicLIRCallable, MonomorphicLIREnumCaseID, MonomorphicLIREnumPayloadInitializer,
-    MonomorphicLIREnumPayloadSlotID, MonomorphicLIRFieldID, MonomorphicLIRFunction,
-    MonomorphicLIRFunctionID, MonomorphicLIRIncomingOperand, MonomorphicLIRInstruction,
-    MonomorphicLIRInstructionKind, MonomorphicLIRKernelIntrinsic, MonomorphicLIRProgram,
-    MonomorphicLIRStructConstructorID, MonomorphicLIRStructFieldInitializer,
+    LIRKernelValueType, MonomorphicLIRBlock, MonomorphicLIRBlockID,
+    MonomorphicLIRBranchDestination, MonomorphicLIRCallable, MonomorphicLIREnumCaseID,
+    MonomorphicLIREnumPayloadInitializer, MonomorphicLIREnumPayloadSlotID, MonomorphicLIRFieldID,
+    MonomorphicLIRFunction, MonomorphicLIRFunctionID, MonomorphicLIRIncomingOperand,
+    MonomorphicLIRInstruction, MonomorphicLIRInstructionKind, MonomorphicLIRKernelIntrinsic,
+    MonomorphicLIRProgram, MonomorphicLIRStructConstructorID, MonomorphicLIRStructFieldInitializer,
     MonomorphicLIRTargetOperationID, MonomorphicLIRTargetOperationKind, MonomorphicLIRTerminator,
     MonomorphicLIRTerminatorKind, MonomorphicLIRType, MonomorphicLIRValueID,
 };
@@ -95,7 +95,7 @@ mod aggregate_layouts;
 mod checked_int32_arithmetic;
 mod checked_int32_division;
 mod foreign_functions;
-mod signed_int32_comparison;
+mod signed_integer_comparison;
 mod target_operations;
 
 use aggregate_layouts::LLVMAggregateLayouts;
@@ -1250,7 +1250,16 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         }
 
         let [left, right] = arguments else {
-            panic!("a sealed binary Int32 kernel call has exactly two operands")
+            panic!("a sealed binary integer kernel call has exactly two operands")
+        };
+        let expected_operand_type = match intrinsic.call_contract().parameter_types() {
+            [LIRKernelValueType::Int32, LIRKernelValueType::Int32] => self.context.i32_type(),
+            [LIRKernelValueType::Int, LIRKernelValueType::Int] => {
+                self.backend_target.lace_int_type()
+            }
+            parameter_types => {
+                panic!("unsupported binary integer kernel contract {parameter_types:?}")
+            }
         };
         let operand = |value| {
             let LoweredRuntimeValue::Materialized(value) = values_by_id
@@ -1258,10 +1267,10 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 .copied()
                 .expect("a monomorphic kernel-call operand is already defined")
             else {
-                panic!("sealed binary Int32 kernel operands are materialized")
+                panic!("sealed binary integer kernel operands are materialized")
             };
             let value = value.into_int_value();
-            assert_eq!(value.get_type().get_bit_width(), 32);
+            assert_eq!(value.get_type(), expected_operand_type);
             value
         };
         let left = operand(left);
@@ -1309,10 +1318,23 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     instruction.result(),
                 ),
             MonomorphicLIRKernelIntrinsic::SignedLessThanInt32 => {
-                let value = signed_int32_comparison::lower_signed_less_than(
+                let value = signed_integer_comparison::lower_signed_less_than(
                     self.builder,
                     left,
                     right,
+                    self.context.i32_type(),
+                    "signed Int32 less-than comparison",
+                    instruction.result(),
+                );
+                LoweredRuntimeValue::Materialized(value.as_basic_value_enum())
+            }
+            MonomorphicLIRKernelIntrinsic::SignedLessThanInt => {
+                let value = signed_integer_comparison::lower_signed_less_than(
+                    self.builder,
+                    left,
+                    right,
+                    self.backend_target.lace_int_type(),
+                    "signed Int less-than comparison",
                     instruction.result(),
                 );
                 LoweredRuntimeValue::Materialized(value.as_basic_value_enum())
