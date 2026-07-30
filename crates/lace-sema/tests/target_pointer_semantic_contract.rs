@@ -222,39 +222,33 @@ fn pointer_applications_preserve_canonical_constructor_and_pointee_identity() {
 }
 
 #[test]
-fn target_carriers_do_not_mask_a_later_struct_closure_gap() {
+fn target_carriers_and_lace_int_share_runtime_readiness_without_sharing_abi_identity() {
     let checked = check_target_program(
         "import C\n\
          struct MixedClosure {\n\
              let admitted: C.RawPtr\n\
-             let unsupported: Int\n\
+             let integer: Int\n\
          }\n",
     );
     let mixed = struct_type(&checked, "MixedClosure");
     let Some(TypeData::Struct(mixed)) = checked.types().data(mixed.type_id()) else {
         panic!("MixedClosure should retain nominal struct identity");
     };
-    let unsupported_field = checked
-        .struct_signature(mixed.structure())
-        .expect("MixedClosure should retain its checked signature")
-        .fields()[1]
-        .field();
-
-    let Some(StructRuntimeReadiness::Unsupported(runtime_gap)) =
-        checked.struct_runtime_readiness(mixed.structure())
-    else {
-        panic!("the later Int field should remain outside runtime readiness");
-    };
-    assert_eq!(runtime_gap.field_path(), &[unsupported_field]);
-    assert_eq!(runtime_gap.unsupported_type(), checked.types().int());
-
-    let Some(StructCopyableClosureMembership::Outside(copyable_gap)) =
-        checked.struct_copyable_closure_membership(mixed.structure())
-    else {
-        panic!("the later Int field should remain outside copyability");
-    };
-    assert_eq!(copyable_gap.field_path(), &[unsupported_field]);
-    assert_eq!(copyable_gap.outside_type(), checked.types().int());
+    assert_eq!(
+        checked.struct_runtime_readiness(mixed.structure()),
+        Some(&StructRuntimeReadiness::Ready),
+    );
+    assert_eq!(
+        checked.struct_copyable_closure_membership(mixed.structure()),
+        Some(&StructCopyableClosureMembership::Member),
+    );
+    assert!(matches!(
+        checked
+            .types()
+            .classify_foreign_object_type(checked.types().int())
+            .expect("Int belongs to this type store"),
+        ForeignObjectTypeClassification::NotRepresentable,
+    ));
 }
 
 #[test]

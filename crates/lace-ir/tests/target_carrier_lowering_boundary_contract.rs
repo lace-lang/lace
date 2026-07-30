@@ -353,33 +353,38 @@ fn unused_target_pointer_storage_is_metadata_not_a_runtime_root() {
     assert!(monomorphic.struct_definitions().is_empty());
 }
 
-// Semantic runtime readiness now admits target carriers directly. A carrier
-// field must therefore not act as a skippable first gap that hides a genuinely
-// unsupported later field from generic-LIR publication.
+// Runtime readiness admits both target pointers and ordinary Lace Int. Their
+// coexistence in one aggregate must not merge their distinct logical identities
+// or grant Int any foreign ABI authority.
 //
 #[test]
-fn a_target_pointer_before_an_unsupported_field_preserves_the_real_gap() {
+fn a_target_pointer_and_lace_int_preserve_distinct_ready_field_types() {
     let checked = check_target_program(
         "import C\n\
          struct MixedClosure {\n\
              let admitted: C.RawPtr\n\
-             let unsupported: Int\n\
+             let integer: Int\n\
          }\n",
         TargetModules::C,
     );
-    let error = lower_checked_program(&checked)
-        .expect_err("the later Int field must prevent generic-LIR publication");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("one unsupported terminal field should produce one diagnostic");
+    let lowered = lower_checked_program(&checked)
+        .expect("target pointers and ordinary Int should both enter generic LIR");
+    let [mixed] = lowered.struct_definitions() else {
+        panic!("MixedClosure should publish one complete nominal definition")
     };
-    assert_eq!(
-        diagnostic.message(),
-        "generic LIR cannot represent a runtime type contained by a struct field",
-    );
-    assert_eq!(
-        diagnostic.primary().message(),
-        "this field contains runtime type `Int`, which is outside the current generic-LIR runtime vocabulary",
-    );
+    let [pointer, int] = mixed.fields() else {
+        panic!("MixedClosure should retain both fields in source order")
+    };
+    assert!(matches!(
+        lowered
+            .term(pointer.declared_type().term())
+            .expect("the pointer field type should resolve")
+            .kind(),
+        GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::TargetCarrierType(
+            GenericLIRTargetCarrier::CRawPointer
+        ))
+    ));
+    assert_builtin_type(&lowered, int.declared_type(), GenericLIRBuiltinType::Int);
 }
 
 // The monomorphic vocabulary preserves every distinction in the initial closed

@@ -546,6 +546,7 @@ impl<'ctx> LLVMAggregateLayouts<'ctx> {
         match type_ {
             MonomorphicLIRType::Unit => self.unit_storage_type.into(),
             MonomorphicLIRType::Bool => context.bool_type().into(),
+            MonomorphicLIRType::Int => backend_target.lace_int_type().into(),
             MonomorphicLIRType::Int32 => context.i32_type().into(),
             MonomorphicLIRType::TargetInteger(type_) => backend_target.integer_type(type_).into(),
             MonomorphicLIRType::TargetPointer(type_) => backend_target.pointer_type(type_).into(),

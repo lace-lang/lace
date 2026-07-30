@@ -20,7 +20,8 @@ use lace_ir::{
     LIRForeignABIValueType, MonomorphicLIRTargetIntegerType, MonomorphicLIRTargetPointerType,
 };
 use lace_target::{
-    ABIIntegerLayout, ABIPointerLayout, ForeignCallingConvention, TargetDescription,
+    ABIIntegerLayout, ABIPointerLayout, ForeignCallingConvention, LaceIntegerLayout,
+    TargetDescription,
 };
 
 use crate::LLVMCodeGenerationError;
@@ -123,9 +124,21 @@ impl<'ctx> LLVMBackendTarget<'ctx> {
         type_: LIRForeignABIValueType,
     ) -> BasicTypeEnum<'ctx> {
         match type_ {
-            LIRForeignABIValueType::Integer(layout) => self.integer_type_for_layout(layout).into(),
+            LIRForeignABIValueType::Integer(layout) => {
+                self.integer_type_for_abi_layout(layout).into()
+            }
             LIRForeignABIValueType::Pointer(layout) => self.pointer_type_for_layout(layout).into(),
         }
+    }
+
+    /// Returns the LLVM integer selected for ordinary Lace `Int`.
+    ///
+    /// This path deliberately consumes [`LaceIntegerLayout`] rather than
+    /// laundering equal width/alignment facts through an ABI carrier. The
+    /// common LLVM construction mechanics below do not merge those distinct
+    /// sources of language authority.
+    pub(super) fn lace_int_type(&self) -> IntType<'ctx> {
+        self.integer_type_for_lace_layout(self.lace_int_layout())
     }
 
     /// Returns the exact-width LLVM integer for one logical target carrier.
@@ -133,7 +146,7 @@ impl<'ctx> LLVMBackendTarget<'ctx> {
     /// The width and alignment checks make the compiler-neutral ABI evidence
     /// and LLVM's selected data layout agree at their first shared boundary.
     pub(super) fn integer_type(&self, type_: MonomorphicLIRTargetIntegerType) -> IntType<'ctx> {
-        self.integer_type_for_layout(self.integer_layout(type_))
+        self.integer_type_for_abi_layout(self.integer_layout(type_))
     }
 
     /// Returns LLVM's opaque default-address-space pointer for one logical type.
@@ -157,9 +170,37 @@ impl<'ctx> LLVMBackendTarget<'ctx> {
         self.pointer_type_for_layout(layout)
     }
 
+    /// Constructs and validates the LLVM integer for ordinary Lace data.
+    fn integer_type_for_lace_layout(&self, layout: LaceIntegerLayout) -> IntType<'ctx> {
+        self.integer_type_for_physical_layout(
+            layout.bit_width(),
+            layout.alignment_in_bytes(),
+            "selected Lace data-layout",
+        )
+    }
+
     /// Constructs and validates the LLVM integer for one retained ABI layout.
-    fn integer_type_for_layout(&self, layout: ABIIntegerLayout) -> IntType<'ctx> {
-        let bit_width = NonZeroU32::new(u32::from(layout.bit_width()))
+    fn integer_type_for_abi_layout(&self, layout: ABIIntegerLayout) -> IntType<'ctx> {
+        self.integer_type_for_physical_layout(
+            layout.bit_width(),
+            layout.alignment_in_bytes(),
+            "retained target ABI",
+        )
+    }
+
+    /// Performs the representation mechanics shared by distinct authorities.
+    ///
+    /// Callers must first classify their input as ordinary Lace data or as a
+    /// foreign ABI carrier. Sharing this final LLVM consistency check is safe
+    /// because it consumes only physical facts and never chooses logical type
+    /// identity.
+    fn integer_type_for_physical_layout(
+        &self,
+        bit_width: u16,
+        alignment_in_bytes: u16,
+        authority: &str,
+    ) -> IntType<'ctx> {
+        let bit_width = NonZeroU32::new(u32::from(bit_width))
             .expect("sealed target integer layouts always have a nonzero width");
         let llvm_type = self
             .context
@@ -168,13 +209,13 @@ impl<'ctx> LLVMBackendTarget<'ctx> {
         let llvm_data = self.machine.get_target_data();
         assert_eq!(
             llvm_data.get_bit_size(&llvm_type),
-            u64::from(layout.bit_width()),
-            "LLVM integer width agrees with retained target ABI evidence"
+            u64::from(bit_width.get()),
+            "LLVM integer width agrees with {authority} evidence"
         );
         assert_eq!(
             llvm_data.get_abi_alignment(&llvm_type),
-            u32::from(layout.alignment_in_bytes()),
-            "LLVM integer alignment agrees with retained target ABI evidence"
+            u32::from(alignment_in_bytes),
+            "LLVM integer alignment agrees with {authority} evidence"
         );
         llvm_type
     }
@@ -239,7 +280,27 @@ impl<'ctx> LLVMBackendTarget<'ctx> {
             "sealed target integer constants fit their selected ABI carrier"
         );
 
-        let word_count = usize::from(layout.bit_width()).div_ceil(u64::BITS as usize);
+        self.signed_integer_constant(self.integer_type(type_), layout.bit_width(), value)
+    }
+
+    /// Encodes one ordinary Lace `Int` with the selected language layout.
+    pub(super) fn lace_int_constant(&self, value: i128) -> IntValue<'ctx> {
+        let layout = self.lace_int_layout();
+        assert!(
+            layout.contains_i128(value),
+            "sealed Int constants fit the selected Lace data layout",
+        );
+        self.signed_integer_constant(self.lace_int_type(), layout.bit_width(), value)
+    }
+
+    /// Encodes one already-range-checked signed value for an exact LLVM width.
+    fn signed_integer_constant(
+        &self,
+        llvm_type: IntType<'ctx>,
+        bit_width: u16,
+        value: i128,
+    ) -> IntValue<'ctx> {
+        let word_count = usize::from(bit_width).div_ceil(u64::BITS as usize);
         let mut words = vec![if value < 0 { u64::MAX } else { 0 }; word_count];
         let bits = value as u128;
         words[0] = bits as u64;
@@ -247,8 +308,15 @@ impl<'ctx> LLVMBackendTarget<'ctx> {
             *high_word = (bits >> u64::BITS) as u64;
         }
 
-        self.integer_type(type_)
-            .const_int_arbitrary_precision(&words)
+        llvm_type.const_int_arbitrary_precision(&words)
+    }
+
+    /// Resolves the language-layout authority for ordinary Lace `Int`.
+    fn lace_int_layout(&self) -> LaceIntegerLayout {
+        self.description
+            .lace_data_layout()
+            .expect("sealed Lace Int has selected target language-layout evidence")
+            .int()
     }
 
     /// Resolves the audited ABI layout for one sealed logical identity.
@@ -284,13 +352,27 @@ mod tests {
     #[test]
     fn retained_host_abi_facts_match_the_single_llvm_machine_data_layout() {
         let description = resolve_target(Target::Host);
-        if description.c_abi().is_none() || description.posix_abi().is_none() {
+        if description.c_abi().is_none()
+            || description.posix_abi().is_none()
+            || description.lace_data_layout().is_none()
+        {
             return;
         }
         let context = Context::create();
         let target = LLVMBackendTarget::new(&context, description)
             .expect("the LLVM build used by backend tests should support its host");
 
+        let lace_int = target.lace_int_type();
+        assert_eq!(
+            lace_int.get_bit_width(),
+            u32::from(
+                description
+                    .lace_data_layout()
+                    .expect("this host exposes Lace data-layout facts")
+                    .int()
+                    .bit_width()
+            ),
+        );
         for type_ in [
             MonomorphicLIRTargetIntegerType::CInt,
             MonomorphicLIRTargetIntegerType::CSize,
@@ -312,18 +394,31 @@ mod tests {
     }
 
     #[test]
-    fn negative_target_integer_constants_preserve_their_signed_value() {
+    fn negative_foreign_and_lace_integer_constants_preserve_their_signed_value() {
         let description = resolve_target(Target::Host);
-        if description.c_abi().is_none() {
+        if description.c_abi().is_none() || description.lace_data_layout().is_none() {
             return;
         }
         let context = Context::create();
         let target = LLVMBackendTarget::new(&context, description)
             .expect("the LLVM build used by backend tests should support its host");
 
-        let negative = target.integer_constant(MonomorphicLIRTargetIntegerType::CInt, -7);
-        assert_eq!(negative.get_type().get_bit_width(), 32);
-        assert_eq!(negative.get_sign_extended_constant(), Some(-7));
+        let negative_c_int = target.integer_constant(MonomorphicLIRTargetIntegerType::CInt, -7);
+        assert_eq!(negative_c_int.get_type().get_bit_width(), 32);
+        assert_eq!(negative_c_int.get_sign_extended_constant(), Some(-7));
+
+        let negative_lace_int = target.lace_int_constant(-7);
+        assert_eq!(
+            negative_lace_int.get_type().get_bit_width(),
+            u32::from(
+                description
+                    .lace_data_layout()
+                    .expect("this host exposes Lace data-layout facts")
+                    .int()
+                    .bit_width()
+            ),
+        );
+        assert_eq!(negative_lace_int.get_sign_extended_constant(), Some(-7));
     }
 
     #[test]

@@ -1,19 +1,17 @@
 //! Checked struct runtime readiness at the generic-LIR publication boundary.
 //!
-//! Semantic checking deliberately accepts more nominal runtime meaning than
-//! generic LIR can preserve. Runtime-ready structs now publish complete nominal
-//! definitions, while a valid struct whose terminal field type is not yet
-//! lowerable returns a structured capability error. Neither path fabricates a
-//! source-language restriction or exposes a partial program.
+//! Runtime-ready structs publish complete nominal definitions without selecting
+//! physical layout. Ordinary Lace Int is one admitted leaf, including through
+//! nominal and structural-tuple containment.
 //!
-//! Runtime-readiness gaps are transitive through by-value fields and structural
-//! tuple elements. Several root structs can therefore lead to the same
-//! unsupported leaf contained by one terminal field. The boundary diagnoses
-//! that terminal source fact once, using its retained field annotation and leaf
-//! type instead of repeating one error per traversal.
+//! The contracts below keep this boundary honest across direct, transitive, and
+//! tuple-mediated uses rather than preserving an obsolete unsupported sentinel.
 //!
 
-use lace_ir::{lower_checked_program, GenericLIRDeclarationKind};
+use lace_ir::{
+    lower_checked_program, GenericLIRBuiltinType, GenericLIRCompileTimeTermKind,
+    GenericLIRConcreteValue, GenericLIRDeclarationKind, GenericLIRProgram, GenericLIRType,
+};
 use lace_sema::{check_module, CheckedProgram};
 
 #[path = "support/kernel_environment.rs"]
@@ -50,7 +48,7 @@ fn a_runtime_ready_struct_publishes_one_complete_nominal_definition() {
 }
 
 #[test]
-fn transitive_unsupported_readiness_diagnoses_each_terminal_field_once() {
+fn transitive_int_fields_publish_every_complete_nominal_definition() {
     let checked = checked_program(
         "struct Payload {\n\
              let value: Int\n\
@@ -65,30 +63,15 @@ fn transitive_unsupported_readiness_diagnoses_each_terminal_field_once() {
              let payload: Payload\n\
          }\n",
     );
-    let terminal_field = &struct_named(&checked, "Payload").fields()[0];
-
-    let error = lower_checked_program(&checked)
-        .expect_err("an unsupported terminal field type must prevent LIR publication");
-
-    let [diagnostic] = error.diagnostics() else {
-        panic!("three transitive gaps should converge on one terminal-field diagnostic");
-    };
-    assert_eq!(
-        diagnostic.message(),
-        "generic LIR cannot represent a runtime type contained by a struct field"
-    );
-    assert_eq!(
-        diagnostic.primary().message(),
-        "this field contains runtime type `Int`, which is outside the current generic-LIR runtime vocabulary"
-    );
-    assert_eq!(
-        diagnostic.primary().span(),
-        terminal_field.annotation_span()
-    );
+    let lir = lower_checked_program(&checked)
+        .expect("transitively contained Int fields should enter generic LIR");
+    assert_eq!(lir.struct_definitions().len(), 4);
+    let payload = &lir.struct_definitions()[0];
+    assert_builtin_int(&lir, payload.fields()[0].declared_type());
 }
 
 #[test]
-fn tuple_transparent_gaps_diagnose_the_contained_leaf_at_its_owning_field_once() {
+fn tuple_containment_preserves_nested_int_as_runtime_data() {
     let checked = checked_program(
         "struct Payload {\n\
              let values: Tuple<Int32, Tuple<Unit, Int>>\n\
@@ -96,37 +79,57 @@ fn tuple_transparent_gaps_diagnose_the_contained_leaf_at_its_owning_field_once()
          struct First { let payload: Payload }\n\
          struct Second { let payload: Payload }\n",
     );
-    let terminal_field = &struct_named(&checked, "Payload").fields()[0];
-
-    let error = lower_checked_program(&checked)
-        .expect_err("an unsupported tuple element must prevent LIR publication");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("all tuple-transparent paths should converge on one field diagnostic");
-    };
-
-    assert_eq!(
-        diagnostic.message(),
-        "generic LIR cannot represent a runtime type contained by a struct field"
-    );
-    assert_eq!(
-        diagnostic.primary().message(),
-        "this field contains runtime type `Int`, which is outside the current generic-LIR runtime vocabulary"
-    );
-    assert_eq!(
-        diagnostic.primary().span(),
-        terminal_field.annotation_span()
-    );
+    let lir =
+        lower_checked_program(&checked).expect("nested tuple Int fields should enter generic LIR");
+    let payload = &lir.struct_definitions()[0];
+    assert_type_tree_contains_int(&lir, payload.fields()[0].declared_type());
 }
 
-fn struct_named<'program>(
-    program: &'program CheckedProgram,
-    expected_name: &str,
-) -> &'program lace_sema::StructDefinition {
-    program
-        .structs()
-        .definitions()
-        .find(|definition| definition.name() == expected_name)
-        .expect("the checked fixture should retain the requested struct definition")
+fn assert_builtin_int(program: &GenericLIRProgram, type_: GenericLIRType) {
+    assert!(matches!(
+        program
+            .term(type_.term())
+            .expect("the checked field type should resolve")
+            .kind(),
+        GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::BuiltinType(
+            GenericLIRBuiltinType::Int
+        ))
+    ));
+}
+
+fn assert_type_tree_contains_int(program: &GenericLIRProgram, type_: GenericLIRType) {
+    let term = program
+        .term(type_.term())
+        .expect("the tuple field type should resolve");
+    match term.kind() {
+        GenericLIRCompileTimeTermKind::TupleType { elements } => {
+            assert!(
+                elements
+                    .iter()
+                    .copied()
+                    .any(|element| type_tree_contains_int(program, element)),
+                "the nested tuple should retain its ordinary Int leaf",
+            );
+        }
+        _ => panic!("the Payload field should retain structural tuple shape"),
+    }
+}
+
+fn type_tree_contains_int(program: &GenericLIRProgram, type_: GenericLIRType) -> bool {
+    match program
+        .term(type_.term())
+        .expect("a nested tuple type should resolve")
+        .kind()
+    {
+        GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::BuiltinType(
+            GenericLIRBuiltinType::Int,
+        )) => true,
+        GenericLIRCompileTimeTermKind::TupleType { elements } => elements
+            .iter()
+            .copied()
+            .any(|element| type_tree_contains_int(program, element)),
+        _ => false,
+    }
 }
 
 fn checked_program(text: &str) -> CheckedProgram {

@@ -19,9 +19,9 @@ const INT32_BINARY_PARAMETERS: &[LIRKernelValueType] =
 
 /// A built-in runtime type appearing in a kernel callable's LIR contract.
 ///
-/// This inventory is wider than [`crate::MonomorphicLIRType`] so a contract can
-/// remain truthful while separately reporting why it cannot yet execute at the
-/// sealed native boundary.
+/// This inventory is independent of [`crate::MonomorphicLIRType`] so generic
+/// contracts remain the source of truth while readiness checks project them
+/// exhaustively into the sealed runtime vocabulary.
 ///
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LIRKernelValueType {
@@ -29,7 +29,7 @@ pub enum LIRKernelValueType {
     Unit,
     /// The built-in Boolean type.
     Bool,
-    /// The platform-default integer type, not yet sealed for native execution.
+    /// The platform-default integer type.
     Int,
     /// The signed, two's-complement 32-bit integer type.
     Int32,
@@ -50,14 +50,14 @@ impl LIRKernelValueType {
     /// Projects a representable contract type into sealed monomorphic LIR.
     ///
     /// `Unit` remains a semantic monomorphic type here and is erased only by
-    /// the later LLVM direct-value boundary. `Int` returns `None` because it has
-    /// no sealed native representation yet.
+    /// the later LLVM direct-value boundary. `Int` retains its distinct logical
+    /// identity; its target-selected layout is resolved only by native lowering.
     ///
     pub(crate) const fn monomorphic_lir_type(self) -> Option<MonomorphicLIRType> {
         match self {
             Self::Unit => Some(MonomorphicLIRType::Unit),
             Self::Bool => Some(MonomorphicLIRType::Bool),
-            Self::Int => None,
+            Self::Int => Some(MonomorphicLIRType::Int),
             Self::Int32 => Some(MonomorphicLIRType::Int32),
         }
     }

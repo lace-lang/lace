@@ -634,7 +634,11 @@ fn json_diagnostic_format_preserves_successful_unit_llvm_ir_stdout() {
 #[test]
 fn json_monomorphization_failure_remains_an_unsupported_failure() {
     let path = temporary_path("lace");
-    fs::write(&path, "func keep(value: Int) -> Int { return value }\n").unwrap();
+    fs::write(
+        &path,
+        "func consume(callback: Func (Int32) -> Int32) -> Unit {}\n",
+    )
+    .unwrap();
 
     let output = lace()
         .args([
@@ -656,29 +660,29 @@ fn json_monomorphization_failure_remains_an_unsupported_failure() {
     assert_eq!(
         failure["message"],
         format!(
-            "failed to monomorphize LIR for {}: monomorphization failed: monomorphic LIR cannot represent this logical runtime type",
+            "failed to monomorphize LIR for {}: monomorphization failed: monomorphic LIR does not support first-class function values yet",
             path.display()
         )
     );
     assert_eq!(failure["diagnostics"].as_array().unwrap().len(), 1);
     assert_eq!(
         failure["diagnostics"][0]["message"],
-        "monomorphic LIR cannot represent this logical runtime type"
+        "monomorphic LIR does not support first-class function values yet"
     );
     assert_eq!(
         failure["diagnostics"][0]["primary"]["message"],
-        "this runtime type is outside the sealed logical runtime subset"
+        "this runtime use of a function type requires function-value representation and ABI lowering"
     );
 
     fs::remove_file(path).unwrap();
 }
 
 #[test]
-fn json_generic_lir_lowering_failure_has_its_own_unsupported_domain() {
+fn json_diagnostic_format_preserves_successful_int_lir_stdout() {
     let path = temporary_path("lace");
     fs::write(&path, "struct Payload { let value: Int }\n").unwrap();
 
-    let output = lace()
+    lace()
         .args([
             "compile",
             "--environment-profile",
@@ -689,34 +693,10 @@ fn json_generic_lir_lowering_failure_has_its_own_unsupported_domain() {
             "--diagnostic-format",
             "json",
         ])
-        .output()
-        .unwrap();
-
-    assert_diagnostics_only_failure(&output);
-    let failure = parse_json_failure(&output);
-    assert_json_failure_identity(&failure, "unsupported", "lowering");
-    assert_eq!(
-        failure["message"],
-        format!(
-            "failed to lower checked program for {}: generic-LIR lowering failed: generic LIR cannot represent a runtime type contained by a struct field",
-            path.display()
-        )
-    );
-    let [diagnostic] = failure["diagnostics"].as_array().unwrap().as_slice() else {
-        panic!("one unsupported field should produce one lowering diagnostic");
-    };
-    assert_eq!(
-        diagnostic["message"],
-        "generic LIR cannot represent a runtime type contained by a struct field"
-    );
-    assert_eq!(
-        diagnostic["primary"]["message"],
-        "this field contains runtime type `Int`, which is outside the current generic-LIR runtime vocabulary"
-    );
-    assert_eq!(
-        diagnostic["primary"]["source"]["name"],
-        path.display().to_string()
-    );
+        .assert()
+        .success()
+        .stdout("module\n  struct Payload\n    let value: Int\n")
+        .stderr("");
 
     fs::remove_file(path).unwrap();
 }

@@ -1608,11 +1608,14 @@ fn materialize_instruction(
         }
         GenericLIRInstructionKind::MaterializeCompileTimeTerm { .. } => {
             assert!(closed.aggregate.is_none());
-            let Some(PlannedRuntimeMaterialization::Int32 { value, .. }) = closed.materialization
-            else {
+            let Some(materialization) = closed.materialization else {
                 panic!("readiness proves every materialization representable")
             };
-            TypeSpecializedInstructionKind::IntegerConstant(i128::from(value))
+            let value = match materialization {
+                PlannedRuntimeMaterialization::Int { value, .. } => value,
+                PlannedRuntimeMaterialization::Int32 { value, .. } => i128::from(value),
+            };
+            TypeSpecializedInstructionKind::IntegerConstant(value)
         }
         GenericLIRInstructionKind::Call {
             callable,

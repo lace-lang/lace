@@ -379,7 +379,7 @@ enum TemplateTypeCarrier {
     Unit,
     Bool,
     Int32,
-    /// The logical integer type is preserved but remains outside native runtime readiness.
+    /// The selected target's ordinary Lace integer.
     Int,
     /// A target-owned logical leaf with no nominal by-value containment edge.
     TargetOwned,
@@ -410,7 +410,7 @@ pub(super) enum NominalTemplateSource {
 ///
 /// Direct definitions have already passed semantic runtime readiness and must
 /// independently retain that strict carrier set. Generic definitions have no
-/// single layout yet, so their template may retain binders, logical `Int`, and
+/// single layout yet, so their template may additionally retain binders and
 /// applied generic nominals for reachable planning to close.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum AggregateTypeBoundary {
@@ -578,11 +578,6 @@ pub(super) fn assert_aggregate_data_type_is_well_formed(
                 assert_aggregate_data_type_is_well_formed(program, *element, boundary);
             }
         }
-        TemplateTypeCarrier::Int => assert_ne!(
-            boundary,
-            AggregateTypeBoundary::DirectStructRuntime,
-            "stored-field types are alias-normalized Unit, Bool, Int32, authenticated target carriers or pointers, nominal structs, or structural tuples over those types",
-        ),
         TemplateTypeCarrier::Binder => assert!(
             matches!(
                 boundary,
@@ -593,6 +588,7 @@ pub(super) fn assert_aggregate_data_type_is_well_formed(
         ),
         TemplateTypeCarrier::Unit
         | TemplateTypeCarrier::Bool
+        | TemplateTypeCarrier::Int
         | TemplateTypeCarrier::Int32
         | TemplateTypeCarrier::TargetOwned => {}
     }
@@ -897,14 +893,25 @@ mod tests {
 
     #[test]
     #[should_panic(
-        expected = "stored-field types are alias-normalized Unit, Bool, Int32, authenticated target carriers or pointers, nominal structs, or structural tuples over those types"
+        expected = "aggregate data types are terms over built-ins, binders, authenticated target carriers or pointers, nominal data types, and structural tuples"
     )]
     fn publication_rejects_an_unsupported_tuple_element() {
         let mut program = lower(
             "struct Value { let item: Int32 }\n\
-             func carry(value: Tuple<Int>) -> Unit { return }\n",
+             func carry(value: Tuple<Int>, function: Func (Int32) -> Int32) -> Unit { return }\n",
         );
         let tuple_type = program.functions()[0].parameters()[0].type_();
+        let function_type = program.functions()[0].parameters()[1].type_();
+        let mut malformed_tuple = program
+            .term(tuple_type.term())
+            .expect("the tuple type belongs to this program")
+            .clone();
+        let GenericLIRCompileTimeTermKind::TupleType { elements } = &mut malformed_tuple.kind
+        else {
+            panic!("the fixture's first parameter should be a structural tuple")
+        };
+        elements[0] = function_type;
+        program.replace_test_term(malformed_tuple);
         let mut definition = program.struct_definitions()[0].clone();
         definition.fields[0].declared_type = tuple_type;
         program.replace_test_struct_definition(definition);
@@ -914,16 +921,16 @@ mod tests {
 
     #[test]
     #[should_panic(
-        expected = "stored-field types are alias-normalized Unit, Bool, Int32, authenticated target carriers or pointers, nominal structs, or structural tuples over those types"
+        expected = "aggregate data types are terms over built-ins, binders, authenticated target carriers or pointers, nominal data types, and structural tuples"
     )]
     fn publication_rejects_an_unsupported_field_that_bypasses_semantic_preflight() {
         let mut program = lower(
             "struct Value { let item: Int32 }\n\
-             func retain(value: Int) -> Int { return value }\n",
+             func retain(value: Func (Int32) -> Int32) -> Unit { return }\n",
         );
-        let int_type = program.functions()[0].parameters()[0].type_();
+        let function_type = program.functions()[0].parameters()[0].type_();
         let mut definition = program.struct_definitions()[0].clone();
-        definition.fields[0].declared_type = int_type;
+        definition.fields[0].declared_type = function_type;
         program.replace_test_struct_definition(definition);
 
         assert_struct_definitions_are_well_formed(&program);

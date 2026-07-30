@@ -1,10 +1,9 @@
 // RUN: not %{lace} compile %s --environment-profile %{profile} --emit llvm-ir 2>&1 | %{filecheck} %s
 
-func keep(value: Int) -> Int
+func consume(callback: Func (Int32) -> Int32) -> Unit
 {
-    return value
 }
 
-// CHECK: error: monomorphic LIR cannot represent this logical runtime type
-// CHECK-NEXT: unsupported-monomorphization.lace:3:1: this runtime type is outside the sealed logical runtime subset
+// CHECK: error: monomorphic LIR does not support first-class function values yet
+// CHECK-NEXT: unsupported-monomorphization.lace:3:1: this runtime use of a function type requires function-value representation and ABI lowering
 // PROFILE: minimal-host-test

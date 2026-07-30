@@ -133,7 +133,7 @@ fn generic_lir_preserves_valid_payload_types_ahead_of_native_readiness() {
 }
 
 #[test]
-fn reachable_unsupported_payload_metadata_fails_at_the_native_boundary() {
+fn reachable_metadata_preserves_int_even_in_a_runtime_impossible_payload() {
     let text = "enum Impossible {}\n\
                 enum Deferred {\n\
                     case Dead(Int, Impossible)\n\
@@ -141,16 +141,14 @@ fn reachable_unsupported_payload_metadata_fails_at_the_native_boundary() {
                 }\n\
                 func make() -> Deferred { return Deferred.Empty() }\n";
     let lir = lower(text);
-    let error = monomorphize_lir(&lir)
-        .expect_err("sealed LIR cannot yet represent the retained logical Int payload");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("one unsupported payload type should produce one focused diagnostic");
+    let program = monomorphize_lir(&lir)
+        .expect("sealed LIR should preserve ordinary Int in complete enum metadata");
+    let deferred = monomorphic_enum_named(&program, "Deferred");
+    let [dead, empty] = deferred.cases() else {
+        panic!("Deferred should retain both source cases")
     };
-    assert_eq!(
-        diagnostic.message(),
-        "monomorphic LIR cannot represent this logical runtime type",
-    );
-    assert_eq!(source_text(diagnostic.primary().span(), text), "Int");
+    assert_eq!(dead.payload()[0].type_(), MonomorphicLIRType::Int);
+    assert_eq!(deferred.runtime_possible_cases(), &[empty.id()]);
 }
 
 #[test]

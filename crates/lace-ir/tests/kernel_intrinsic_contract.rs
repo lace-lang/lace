@@ -3,8 +3,7 @@
 //! The generic identity owns one backend-independent call contract. Its exact
 //! monomorphic counterpart delegates to that authority and separately reports
 //! whether every contract type belongs to the currently sealed runtime subset.
-//! Contract metadata may therefore name `Int` without making `Int` a legal
-//! [`lace_ir::MonomorphicLIRType`].
+//! The readiness projection remains exhaustive as that runtime subset grows.
 //!
 
 use lace_ir::{
@@ -22,9 +21,7 @@ fn widening_has_one_exact_cross_lir_contract_and_stable_identity_map() {
     assert_eq!(generic.stable_code(), "widen_int32_to_int");
     assert_eq!(
         generic.runtime_readiness(),
-        LIRKernelRuntimeReadiness::UnsupportedResultType {
-            type_: LIRKernelValueType::Int,
-        }
+        LIRKernelRuntimeReadiness::Executable,
     );
 
     let monomorphic = MonomorphicLIRKernelIntrinsic::from_generic_lir(generic);
@@ -110,11 +107,13 @@ fn signed_int32_less_than_has_one_exact_executable_cross_lir_contract() {
 fn current_runtime_readiness_accepts_exactly_the_sealed_type_closure() {
     const UNIT_PARAMETER: &[LIRKernelValueType] = &[LIRKernelValueType::Unit];
     const BOOL_PARAMETER: &[LIRKernelValueType] = &[LIRKernelValueType::Bool];
+    const INT_PARAMETER: &[LIRKernelValueType] = &[LIRKernelValueType::Int];
     const INT32_PARAMETER: &[LIRKernelValueType] = &[LIRKernelValueType::Int32];
 
     for (parameter_types, type_) in [
         (UNIT_PARAMETER, LIRKernelValueType::Unit),
         (BOOL_PARAMETER, LIRKernelValueType::Bool),
+        (INT_PARAMETER, LIRKernelValueType::Int),
         (INT32_PARAMETER, LIRKernelValueType::Int32),
     ] {
         let contract = LIRKernelCallContract::new(parameter_types, type_);
@@ -124,14 +123,4 @@ fn current_runtime_readiness_accepts_exactly_the_sealed_type_closure() {
             "{type_:?} should have a sealed monomorphic LIR representation",
         );
     }
-
-    let int_parameter =
-        LIRKernelCallContract::new(&[LIRKernelValueType::Int], LIRKernelValueType::Unit);
-    assert_eq!(
-        int_parameter.runtime_readiness(),
-        LIRKernelRuntimeReadiness::UnsupportedParameterType {
-            parameter_index: 0,
-            type_: LIRKernelValueType::Int,
-        }
-    );
 }

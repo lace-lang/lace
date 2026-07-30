@@ -362,53 +362,47 @@ fn unit_values_survive_sealing_as_ordinary_typed_ssa_values() {
 }
 
 #[test]
-fn unsupported_concrete_runtime_types_fail_before_a_program_is_published() {
+fn ordinary_int_parameters_and_results_cross_monomorphic_publication() {
     const SOURCE: &str = "func keep(value: Int) -> Int { return value }\n";
-    let generic = lower(SOURCE);
-    let error = monomorphize_lir(&generic)
-        .expect_err("the sealed native subset does not yet represent Int");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("unsupported runtime type should produce one focused diagnostic")
+    let program = monomorphize(SOURCE);
+    let keep = function_named(&program, "keep");
+    let [value] = keep.parameters() else {
+        panic!("keep should retain its one ordinary Int parameter")
     };
-
-    assert_eq!(
-        diagnostic.message(),
-        "monomorphic LIR cannot represent this logical runtime type"
-    );
-    assert_eq!(
-        diagnostic.primary().message(),
-        "this runtime type is outside the sealed logical runtime subset"
-    );
-    assert_eq!(diagnostic.primary().span().start().offset(), 0);
-    assert_eq!(
-        diagnostic.primary().span().end().offset(),
-        SOURCE.trim_end().len()
-    );
+    assert_eq!(value.type_(), MonomorphicLIRType::Int);
+    assert_eq!(keep.return_type(), MonomorphicLIRType::Int);
+    assert!(dump_monomorphic_lir(&program).contains("value: Int) -> Int"));
 }
 
 #[test]
-fn widening_reports_its_explicit_kernel_readiness_boundary_at_the_user_call_site() {
+fn widening_seals_as_an_exact_int32_to_int_kernel_call() {
     const SOURCE: &str = "func widen(value: Int32) -> Int { return value }\n";
-    let (generic, user_source) = lower_with_prelude(SOURCE);
-    let error = monomorphize_lir(&generic)
-        .expect_err("widening requires the unsealed native Int representation");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("kernel runtime readiness should produce one focused diagnostic")
+    let (generic, _) = lower_with_prelude(SOURCE);
+    let program = monomorphize_lir(&generic)
+        .expect("the selected widening conversion should seal as monomorphic LIR");
+    let conversion = function_named(&program, "convert_implicitly");
+    let [source] = conversion.parameters() else {
+        panic!("the selected conversion should retain its Int32 receiver")
     };
-
-    assert_eq!(
-        diagnostic.message(),
-        "kernel intrinsic `widen_int32_to_int` cannot execute in monomorphic LIR"
-    );
-    assert_eq!(
-        diagnostic.primary().message(),
-        "this reachable call requires runtime `Int`, which is outside the sealed monomorphic subset"
-    );
-    assert_eq!(
-        diagnostic.primary().span().source_id(),
-        user_source,
-        "the diagnostic should identify the user conversion site, not embedded prelude source"
-    );
+    assert_eq!(source.type_(), MonomorphicLIRType::Int32);
+    assert_eq!(conversion.return_type(), MonomorphicLIRType::Int);
+    let widening = conversion
+        .blocks()
+        .iter()
+        .flat_map(|block| block.instructions())
+        .find(|instruction| {
+            matches!(
+                instruction.kind(),
+                MonomorphicLIRInstructionKind::Call {
+                    callable: MonomorphicLIRCallable::KernelIntrinsic(
+                        MonomorphicLIRKernelIntrinsic::WidenInt32ToInt
+                    ),
+                    ..
+                }
+            )
+        })
+        .expect("the conversion should retain its exact widening identity");
+    assert_eq!(widening.result_type(), MonomorphicLIRType::Int);
 }
 
 #[test]
@@ -525,6 +519,7 @@ fn assert_runtime_type(type_: MonomorphicLIRType) {
     match type_ {
         MonomorphicLIRType::Bool => {}
         MonomorphicLIRType::Unit => {}
+        MonomorphicLIRType::Int => {}
         MonomorphicLIRType::Int32 => {}
         MonomorphicLIRType::TargetInteger(_) => {}
         MonomorphicLIRType::TargetPointer(_) => {}

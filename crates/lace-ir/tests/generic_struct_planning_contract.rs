@@ -287,31 +287,35 @@ fn direct_mutual_and_expanding_cycles_are_deterministic_and_field_anchored() {
 }
 
 #[test]
-fn tuple_nested_unsupported_runtime_types_keep_the_source_field_annotation() {
+fn tuple_nested_int_fields_cross_planning_and_monomorphic_publication() {
     let source = "struct Cell<Value> { let payload: Tuple<Unit, Value> }\n\
                   func consume(value: Cell<Int>) -> Unit { return () }\n";
     let lir = lower(source);
-    let error = plan_monomorphic_specializations(&lir)
-        .expect_err("the reachable closed field contains unsupported runtime Int");
-    let [diagnostic] = error.diagnostics() else {
-        panic!(
-            "one unsupported field should produce one diagnostic: {:#?}",
-            error.diagnostics()
-        );
+    let plan = plan(&lir);
+    let cell = struct_named(&lir, "Cell");
+    let instances = instances_for(&plan, cell.id());
+    let [instance] = instances.as_slice() else {
+        panic!("Cell<Int> should reserve one exact reachable instance")
     };
+    assert!(instance.requires_runtime_layout());
 
+    let program = monomorphize_lir(&lir)
+        .expect("a tuple containing ordinary Int should cross monomorphic publication");
+    let [cell] = program.struct_definitions() else {
+        panic!("the reachable Cell<Int> should publish one nominal definition")
+    };
+    let [payload] = cell.fields() else {
+        panic!("Cell<Int> should retain its one tuple-valued field")
+    };
+    let MonomorphicLIRType::Tuple(tuple) = payload.type_() else {
+        panic!("the closed generic field should remain a structural tuple")
+    };
+    let tuple = program
+        .tuple_type(tuple)
+        .expect("the published tuple identity should resolve");
     assert_eq!(
-        diagnostic.message(),
-        "native specialization cannot represent a reachable struct field type",
-    );
-    assert_eq!(
-        diagnostic.primary().message(),
-        "this field closes to a runtime type outside the current native subset",
-    );
-    let span = diagnostic.primary().span();
-    assert_eq!(
-        &source[span.start().offset()..span.end().offset()],
-        ": Tuple<Unit, Value>",
+        tuple.elements(),
+        &[MonomorphicLIRType::Unit, MonomorphicLIRType::Int],
     );
 }
 

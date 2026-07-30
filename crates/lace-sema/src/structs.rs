@@ -2043,6 +2043,9 @@ mod tests {
         let leaf_declaration = test_declaration_reference(program, 1);
         let root_type = types.intern_test_struct_type(root, root_declaration, "Root");
         let leaf_type = types.intern_test_struct_type(leaf, leaf_declaration, "Leaf");
+        let unsupported_type = types
+            .rigid_parameter_type(test_declaration_reference(program, 6), "T")
+            .expect("the symbolic test type belongs to this semantic program");
         let signatures = [
             StructSignature::new(
                 &structures,
@@ -2058,19 +2061,25 @@ mod tests {
                 structures.definition(leaf).unwrap(),
                 leaf_declaration,
                 leaf_type,
-                [types.int()],
+                [unsupported_type],
             ),
         ];
         let path = [FieldID::new(root, 0), FieldID::new(leaf, 0)];
-        let runtime_gap =
-            StructRuntimeGap::new(&structures, &types, &signatures, root, path, types.int());
+        let runtime_gap = StructRuntimeGap::new(
+            &structures,
+            &types,
+            &signatures,
+            root,
+            path,
+            unsupported_type,
+        );
         let copyable_gap = StructCopyableClosureGap::new(
             &structures,
             &types,
             &signatures,
             root,
             path,
-            types.int(),
+            unsupported_type,
         );
         let runtime = StructRuntimeClosure::new(
             &structures,
@@ -2093,7 +2102,7 @@ mod tests {
         };
         assert_eq!(runtime_gap.root(), root);
         assert_eq!(runtime_gap.field_path(), path);
-        assert_eq!(runtime_gap.unsupported_type(), types.int());
+        assert_eq!(runtime_gap.unsupported_type(), unsupported_type);
         let StructCopyableClosureMembership::Outside(copyable_gap) =
             copyable.membership(root).unwrap()
         else {
@@ -2101,7 +2110,7 @@ mod tests {
         };
         assert_eq!(copyable_gap.root(), root);
         assert_eq!(copyable_gap.field_path(), path);
-        assert_eq!(copyable_gap.outside_type(), types.int());
+        assert_eq!(copyable_gap.outside_type(), unsupported_type);
         assert_eq!(
             runtime.iter().map(|(id, _)| id).collect::<Vec<_>>(),
             vec![root, leaf]

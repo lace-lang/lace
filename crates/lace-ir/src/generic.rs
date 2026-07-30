@@ -1455,10 +1455,54 @@ impl GenericLIRProgram {
 
         match term.kind() {
             GenericLIRCompileTimeTermKind::Concrete(value) => match value {
-                GenericLIRConcreteValue::SignedInteger { type_, .. } => {
-                    self.term(type_.term()).expect(
+                GenericLIRConcreteValue::SignedInteger {
+                    type_,
+                    bit_width,
+                    value,
+                } => {
+                    let integer_type = self.term(type_.term()).expect(
                         "concrete signed-integer types belong to their generic LIR program",
                     );
+                    assert_eq!(
+                        term.type_descriptor(),
+                        GenericLIRCompileTimeTermType::Known(*type_),
+                        "a concrete signed integer's logical type and type descriptor agree",
+                    );
+                    match integer_type.kind() {
+                        GenericLIRCompileTimeTermKind::Concrete(
+                            GenericLIRConcreteValue::BuiltinType(GenericLIRBuiltinType::Int32),
+                        ) => {
+                            assert_eq!(
+                                *bit_width, 32,
+                                "an Int32 compile-time value has exactly 32 signed bits",
+                            );
+                            assert!(
+                                i32::try_from(*value).is_ok(),
+                                "an Int32 compile-time value fits its signed logical type",
+                            );
+                        }
+                        GenericLIRCompileTimeTermKind::Concrete(
+                            GenericLIRConcreteValue::BuiltinType(GenericLIRBuiltinType::Int),
+                        ) => {
+                            let int_layout = self
+                                .target_description
+                                .lace_data_layout()
+                                .expect("generic LIR for Lace Int has selected-target data layout")
+                                .int();
+                            assert_eq!(
+                                *bit_width,
+                                int_layout.bit_width(),
+                                "an Int compile-time value has the selected target's exact width",
+                            );
+                            assert!(
+                                int_layout.contains_i128(*value),
+                                "an Int compile-time value fits the selected target's signed range",
+                            );
+                        }
+                        _ => panic!(
+                            "a concrete signed integer has exactly the Int or Int32 logical type"
+                        ),
+                    }
                 }
                 GenericLIRConcreteValue::ProtocolConstructor(constructor) => {
                     self.protocol_constructor(*constructor).expect(
@@ -2336,12 +2380,12 @@ pub enum GenericLIRDeclarationKind {
 ///
 /// Each identity owns its callable contract and stable presentation through
 /// methods defined in the kernel-intrinsic boundary module. An identity may be
-/// truthful here even when one of its types is not yet admitted by monomorphic
-/// LIR.
+/// truthful here even while its executable lowering remains deliberately
+/// narrower than its semantic contract.
 ///
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum GenericLIRKernelIntrinsic {
-    /// Converts an `Int32` value to the currently unsealed runtime `Int` type.
+    /// Converts an `Int32` value to the target-resolved runtime `Int` type.
     ///
     WidenInt32ToInt,
     /// Adds two `Int32` values and traps if their mathematical sum is out of range.
@@ -4107,5 +4151,204 @@ mod foreign_declaration_publication_tests {
             first.replace_test_foreign_function_declaration(malformed);
         }))
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod signed_integer_publication_tests {
+    use super::*;
+
+    /// Publishes both signed integer families with one concrete value each.
+    ///
+    /// The source values are intentionally ordinary specialization arguments:
+    /// they exercise the same canonical term records consumed by runtime
+    /// materialization instead of constructing a test-only IR graph.
+    fn signed_integer_program() -> GenericLIRProgram {
+        let fixture = crate::semantic_test_support::StandardKernelModule::parse(
+            "signed-integer-publication-invariants.lace",
+            "func int_value<N: Int>() -> Int { return N }\n\
+             func use_int() -> Int { return int_value<-7>() }\n\
+             func int32_value<N: Int32>() -> Int32 { return N }\n\
+             func use_int32() -> Int32 { return int32_value<7>() }\n",
+        );
+        let checked = lace_sema::check_module(fixture.kernel_input(), fixture.module())
+            .expect("the signed-integer publication fixture should pass semantic checking");
+        crate::lower_checked_program(&checked)
+            .expect("the signed-integer publication fixture should enter generic LIR")
+    }
+
+    fn signed_term(
+        program: &GenericLIRProgram,
+        expected_type: GenericLIRBuiltinType,
+    ) -> GenericLIRCompileTimeTerm {
+        program
+            .terms
+            .iter()
+            .find(|term| {
+                let GenericLIRCompileTimeTermKind::Concrete(
+                    GenericLIRConcreteValue::SignedInteger { type_, .. },
+                ) = term.kind()
+                else {
+                    return false;
+                };
+                matches!(
+                    program
+                        .term(type_.term())
+                        .expect("a signed term's logical type should resolve")
+                        .kind(),
+                    GenericLIRCompileTimeTermKind::Concrete(
+                        GenericLIRConcreteValue::BuiltinType(actual)
+                    ) if *actual == expected_type
+                )
+            })
+            .expect("the fixture should retain the requested signed term")
+            .clone()
+    }
+
+    fn builtin_type(
+        program: &GenericLIRProgram,
+        expected: GenericLIRBuiltinType,
+    ) -> GenericLIRType {
+        GenericLIRType(
+            program
+                .terms
+                .iter()
+                .find(|term| {
+                    matches!(
+                        term.kind(),
+                        GenericLIRCompileTimeTermKind::Concrete(
+                            GenericLIRConcreteValue::BuiltinType(actual)
+                        ) if *actual == expected
+                    )
+                })
+                .expect("the fixture should retain the requested built-in type")
+                .id(),
+        )
+    }
+
+    #[test]
+    #[should_panic(expected = "a concrete signed integer's logical type and type descriptor agree")]
+    fn publication_rejects_a_signed_terms_disagreeing_type_descriptor() {
+        let mut program = signed_integer_program();
+        let mut malformed = signed_term(&program, GenericLIRBuiltinType::Int);
+        malformed.type_descriptor = GenericLIRCompileTimeTermType::Known(builtin_type(
+            &program,
+            GenericLIRBuiltinType::Int32,
+        ));
+        program.replace_test_term(malformed);
+
+        program.assert_structural_invariants();
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a concrete signed integer has exactly the Int or Int32 logical type"
+    )]
+    fn publication_rejects_a_signed_term_with_a_non_integer_logical_type() {
+        let mut program = signed_integer_program();
+        let mut malformed = signed_term(&program, GenericLIRBuiltinType::Int);
+        let non_integer_type = builtin_type(&program, GenericLIRBuiltinType::Type);
+        malformed.type_descriptor = GenericLIRCompileTimeTermType::Known(non_integer_type);
+        let GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::SignedInteger {
+            type_,
+            ..
+        }) = &mut malformed.kind
+        else {
+            unreachable!("the helper selected a concrete signed term")
+        };
+        *type_ = non_integer_type;
+        program.replace_test_term(malformed);
+
+        program.assert_structural_invariants();
+    }
+
+    #[test]
+    #[should_panic(expected = "an Int compile-time value has the selected target's exact width")]
+    fn publication_rejects_an_int_value_with_a_stale_width() {
+        let mut program = signed_integer_program();
+        let mut malformed = signed_term(&program, GenericLIRBuiltinType::Int);
+        let selected_width = program
+            .target_description()
+            .lace_data_layout()
+            .expect("the host test target has Lace data layout")
+            .int()
+            .bit_width();
+        let GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::SignedInteger {
+            bit_width,
+            ..
+        }) = &mut malformed.kind
+        else {
+            unreachable!("the helper selected a concrete signed term")
+        };
+        *bit_width = selected_width
+            .checked_add(1)
+            .expect("the audited host width leaves room for a stale-width probe");
+        program.replace_test_term(malformed);
+
+        program.assert_structural_invariants();
+    }
+
+    #[test]
+    #[should_panic(expected = "an Int compile-time value fits the selected target's signed range")]
+    fn publication_rejects_an_int_value_outside_the_target_range() {
+        let mut program = signed_integer_program();
+        let mut malformed = signed_term(&program, GenericLIRBuiltinType::Int);
+        let GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::SignedInteger {
+            value,
+            ..
+        }) = &mut malformed.kind
+        else {
+            unreachable!("the helper selected a concrete signed term")
+        };
+        let width = program
+            .target_description()
+            .lace_data_layout()
+            .expect("the host test target has Lace data layout")
+            .int()
+            .bit_width();
+        assert!(
+            width < 128,
+            "the fixture needs one representable i128 overflow probe"
+        );
+        *value = 1_i128 << (width - 1);
+        program.replace_test_term(malformed);
+
+        program.assert_structural_invariants();
+    }
+
+    #[test]
+    #[should_panic(expected = "an Int32 compile-time value has exactly 32 signed bits")]
+    fn publication_rejects_an_int32_value_with_a_stale_width() {
+        let mut program = signed_integer_program();
+        let mut malformed = signed_term(&program, GenericLIRBuiltinType::Int32);
+        let GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::SignedInteger {
+            bit_width,
+            ..
+        }) = &mut malformed.kind
+        else {
+            unreachable!("the helper selected a concrete signed term")
+        };
+        *bit_width = 64;
+        program.replace_test_term(malformed);
+
+        program.assert_structural_invariants();
+    }
+
+    #[test]
+    #[should_panic(expected = "an Int32 compile-time value fits its signed logical type")]
+    fn publication_rejects_an_int32_value_outside_its_fixed_range() {
+        let mut program = signed_integer_program();
+        let mut malformed = signed_term(&program, GenericLIRBuiltinType::Int32);
+        let GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::SignedInteger {
+            value,
+            ..
+        }) = &mut malformed.kind
+        else {
+            unreachable!("the helper selected a concrete signed term")
+        };
+        *value = i128::from(i32::MAX) + 1;
+        program.replace_test_term(malformed);
+
+        program.assert_structural_invariants();
     }
 }

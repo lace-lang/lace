@@ -859,7 +859,12 @@ enum RuntimeTypeReadiness {
     Poisoned,
 }
 
-/// Classifies one type recursively without crossing pointer pointees.
+/// Classifies one logical type recursively without crossing pointer pointees.
+///
+/// Readiness here means that the language defines the type as ordinary runtime
+/// data; it does not promise that a selected native target publishes every
+/// optional physical layout. Native specialization owns that later capability
+/// gate, so `Int` remains semantically ready even on an unaudited target.
 ///
 fn classify_runtime_type(
     checked_type: CheckedTypeTerm,
@@ -875,6 +880,7 @@ fn classify_runtime_type(
     }
     if types.is_builtin(checked_type, BuiltinType::Unit)
         || types.is_builtin(checked_type, BuiltinType::Bool)
+        || types.is_builtin(checked_type, BuiltinType::Int)
         || types.is_builtin(checked_type, BuiltinType::Int32)
     {
         return RuntimeTypeReadiness::Ready;
@@ -1046,11 +1052,13 @@ enum CopyableTypeMembership {
     Poisoned,
 }
 
-/// Classifies one type under the initial recursive copyable closure.
+/// Classifies one logical type under the initial recursive copyable closure.
 ///
 /// This remains separate from runtime readiness even though the present leaf
 /// sets coincide. A later runtime-supported move-only carrier can then change
-/// copyability without altering representation readiness.
+/// copyability without altering representation readiness. Copyability is also
+/// target-independent: it describes language value semantics, while native
+/// specialization separately proves that an optional physical carrier exists.
 ///
 fn classify_copyable_type(
     checked_type: CheckedTypeTerm,
@@ -1066,6 +1074,7 @@ fn classify_copyable_type(
     }
     if types.is_builtin(checked_type, BuiltinType::Unit)
         || types.is_builtin(checked_type, BuiltinType::Bool)
+        || types.is_builtin(checked_type, BuiltinType::Int)
         || types.is_builtin(checked_type, BuiltinType::Int32)
     {
         return CopyableTypeMembership::Member;

@@ -1384,6 +1384,12 @@ pub enum MonomorphicLIRType {
     Bool,
     /// The singleton value of the built-in Unit type.
     Unit,
+    /// The selected target's ordinary Lace signed integer.
+    ///
+    /// Its logical identity is distinct from every foreign ABI carrier. The
+    /// program's Lace data layout is the sole authority for physical width and
+    /// alignment at native lowering.
+    Int,
     /// A signed, two's-complement 32-bit integer.
     Int32,
     /// A target-owned C or POSIX integer with layout facts in the program.
@@ -1784,7 +1790,7 @@ pub enum MonomorphicLIRCallable {
 /// Compiler-known callable identities retained by sealed monomorphic LIR.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MonomorphicLIRKernelIntrinsic {
-    /// Converts Int32 to Int; executable use awaits a sealed Int representation.
+    /// Sign-extends Int32 into the selected target's ordinary Lace Int.
     WidenInt32ToInt,
     /// Adds two Int32 values and traps if their mathematical sum is out of range.
     CheckedAddInt32,
@@ -3154,10 +3160,15 @@ fn seal_origin(
 ///
 /// A generic template may validly use a symbolic runtime type. This boundary
 /// turns the supported target carriers and recursive pointer applications into
-/// closed logical types without choosing their physical layout. Semantic
-/// checking has already restricted `C.Ptr<T>` to the inductive foreign-object
-/// subset, so publication can flatten that closed chain as a structural
-/// invariant rather than performing another user-language validity check.
+/// closed logical types without choosing their physical layout. `Int` is the
+/// exception for which specialization planning has already proved that the
+/// selected target publishes its optional Lace data-layout capability:
+/// semantic runtime readiness is logical and target-independent, while a
+/// sealed native program promises every admitted carrier has target evidence.
+/// Semantic checking has already restricted
+/// `C.Ptr<T>` to the inductive foreign-object subset, so publication can
+/// flatten that closed chain as a structural invariant rather than performing
+/// another user-language validity check.
 ///
 fn seal_type(
     draft: &TypeSpecializationDraft<'_>,
@@ -3185,6 +3196,15 @@ fn seal_type(
         CanonicalSpecializationTermKind::Concrete(CanonicalSpecializationValue::BuiltinType(
             GenericLIRBuiltinType::Bool,
         )) => Ok(MonomorphicLIRType::Bool),
+        CanonicalSpecializationTermKind::Concrete(CanonicalSpecializationValue::BuiltinType(
+            GenericLIRBuiltinType::Int,
+        )) => {
+            assert!(
+                draft.target_description.lace_data_layout().is_some(),
+                "planned runtime Int has target-authenticated Lace data-layout evidence",
+            );
+            Ok(MonomorphicLIRType::Int)
+        }
         CanonicalSpecializationTermKind::Concrete(CanonicalSpecializationValue::BuiltinType(
             GenericLIRBuiltinType::Int32,
         )) => Ok(MonomorphicLIRType::Int32),

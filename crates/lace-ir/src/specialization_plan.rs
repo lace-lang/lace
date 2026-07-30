@@ -67,7 +67,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use lace_diagnostics::{Diagnostic, Label, Severity};
 use lace_source::Span;
-use lace_target::TargetDescription;
+use lace_target::{LaceIntegerLayout, TargetDescription};
 
 use crate::{
     GenericLIRBinderID, GenericLIRBlockID, GenericLIRBuiltinType, GenericLIRCallableReference,
@@ -814,6 +814,12 @@ impl PlannedStructInstance {
 /// accidentally preserve an arbitrary compile-time term as executable work.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PlannedRuntimeMaterialization {
+    /// One target-selected ordinary Lace integer.
+    Int {
+        source_term: CanonicalSpecializationTermID,
+        value: i128,
+    },
+    /// One target-independent signed 32-bit integer.
     Int32 {
         source_term: CanonicalSpecializationTermID,
         value: i32,
@@ -1858,13 +1864,39 @@ impl<'program> Planner<'program> {
     /// Canonical closure is also used for compile-time specialization facts,
     /// where a tuple-shaped term must not make runtime definitions reachable.
     /// This separate traversal applies only at runtime type sites and follows
-    /// structural tuple elements until it reaches nominal leaves.
+    /// structural tuple elements until it reaches nominal leaves. It is also
+    /// the source-anchored capability gate for target-resolved Lace `Int`, so
+    /// no tuple or aggregate can defer a missing-layout failure to sealing.
     fn close_runtime_type_reachability(
         &mut self,
         closed: CanonicalSpecializationTermID,
         span: Option<Span>,
         lineage: &mut Vec<AggregateTemplate>,
     ) -> Result<(), MonomorphizationPlanningError> {
+        let lace_int_layout = self.selected_lace_int_layout();
+        self.close_runtime_type_reachability_with_lace_int_layout(
+            closed,
+            span,
+            lineage,
+            lace_int_layout,
+        )
+    }
+
+    /// Applies runtime reachability under one retained Lace `Int` capability.
+    ///
+    /// The ordinary entry point supplies the selected target's immutable
+    /// evidence. Keeping the option explicit through structural recursion lets
+    /// the absent-capability contract exercise a nested runtime type without
+    /// manufacturing a [`TargetDescription`] that `lace-target` did not
+    /// authenticate.
+    fn close_runtime_type_reachability_with_lace_int_layout(
+        &mut self,
+        closed: CanonicalSpecializationTermID,
+        span: Option<Span>,
+        lineage: &mut Vec<AggregateTemplate>,
+        lace_int_layout: Option<LaceIntegerLayout>,
+    ) -> Result<(), MonomorphizationPlanningError> {
+        self.require_runtime_type_target_capability(closed, lace_int_layout, span)?;
         if let Some(enumeration) = self.enum_source_for_closed_type(closed) {
             let instance = self.reserve_enum_instance(enumeration, closed);
             return self.close_enum_instance(instance, span, lineage);
@@ -1879,7 +1911,12 @@ impl<'program> Planner<'program> {
         let kind = self.terms[closed.index].kind.clone();
         if let CanonicalSpecializationTermKind::TupleType { elements } = kind {
             for element in elements {
-                self.close_runtime_type_reachability(element, span, lineage)?;
+                self.close_runtime_type_reachability_with_lace_int_layout(
+                    element,
+                    span,
+                    lineage,
+                    lace_int_layout,
+                )?;
             }
             if self.runtime_tuple_type_set.insert(closed) {
                 self.runtime_tuple_types.push(closed);
@@ -2072,6 +2109,8 @@ impl<'program> Planner<'program> {
         span: Option<Span>,
         lineage: &mut Vec<(AggregateTemplate, MetadataAggregateInstance)>,
     ) -> Result<(), MonomorphizationPlanningError> {
+        let lace_int_layout = self.selected_lace_int_layout();
+        self.require_runtime_type_target_capability(closed, lace_int_layout, span)?;
         if let Some(enumeration) = self.enum_source_for_closed_type(closed) {
             let instance = self.reserve_enum_instance(enumeration, closed);
             if self.enums[instance.index].metadata_identity_closure_complete {
@@ -2381,6 +2420,8 @@ impl<'program> Planner<'program> {
         span: Option<Span>,
         lineage: &mut Vec<AggregateTemplate>,
     ) -> Result<(), MonomorphizationPlanningError> {
+        let lace_int_layout = self.selected_lace_int_layout();
+        self.require_runtime_type_target_capability(closed, lace_int_layout, span)?;
         if let Some(source) = self.enum_source_for_closed_type(closed) {
             let instance = self.reserve_enum_instance(source, closed);
             return self.close_enum_instance(instance, span, lineage);
@@ -2409,6 +2450,7 @@ impl<'program> Planner<'program> {
                 CanonicalSpecializationValue::BuiltinType(
                     GenericLIRBuiltinType::Unit
                     | GenericLIRBuiltinType::Bool
+                    | GenericLIRBuiltinType::Int
                     | GenericLIRBuiltinType::Int32,
                 )
                 | CanonicalSpecializationValue::TargetCarrierType(_),
@@ -2524,6 +2566,39 @@ impl<'program> Planner<'program> {
             span,
             "this runtime-possible aggregate path re-enters an active nominal template by value",
         )
+    }
+
+    /// Proves that one closed `Int` type has selected native layout evidence.
+    ///
+    /// The term check remains beside runtime reachability rather than semantic
+    /// type classification: `Int` is always logical data, but it enters no
+    /// native plan unless the retained target has independently published its
+    /// physical carrier. Payload metadata is checked too because sealing keeps
+    /// every complete payload type even when its case is runtime-impossible.
+    fn require_runtime_type_target_capability(
+        &self,
+        closed: CanonicalSpecializationTermID,
+        lace_int_layout: Option<LaceIntegerLayout>,
+        span: Option<Span>,
+    ) -> Result<(), MonomorphizationPlanningError> {
+        let is_lace_int = matches!(
+            self.terms[closed.index].kind,
+            CanonicalSpecializationTermKind::Concrete(CanonicalSpecializationValue::BuiltinType(
+                GenericLIRBuiltinType::Int
+            ))
+        );
+        if is_lace_int {
+            require_lace_int_runtime_layout(lace_int_layout, span)?;
+        }
+        Ok(())
+    }
+
+    /// Projects the sole retained target authority to its optional `Int` fact.
+    fn selected_lace_int_layout(&self) -> Option<LaceIntegerLayout> {
+        self.program
+            .target_description()
+            .lace_data_layout()
+            .map(|layout| layout.int())
     }
 
     fn recursive_aggregate_metadata_diagnostic(
@@ -3551,10 +3626,15 @@ impl<'program> Planner<'program> {
 
     /// Proves that a closed compile-time term has an ordinary runtime encoding.
     ///
-    /// The current native slice deliberately recognizes only `Int32`. Keeping
-    /// this test beside canonical closure means an intrinsic such as integer
-    /// addition is folded before representability is decided, while residual
-    /// symbolic structure is rejected before a partial runtime draft exists.
+    /// Both signed integer types retain their distinct logical identity here:
+    /// `Int32` has a target-independent width, while `Int` requires the
+    /// selected target's audited Lace data layout. Semantic checking can admit
+    /// `Int` as a logical data type without that optional physical capability;
+    /// this native boundary must therefore report its absence instead of
+    /// treating semantic readiness as target evidence. Keeping the test beside
+    /// canonical closure means an intrinsic such as integer addition is folded
+    /// before representability is decided, while residual symbolic structure
+    /// is rejected before a partial runtime draft exists.
     fn plan_runtime_materialization(
         &self,
         source_term: CanonicalSpecializationTermID,
@@ -3566,16 +3646,18 @@ impl<'program> Planner<'program> {
             .get(source_term.index)
             .filter(|_| source_term.owner == self.id)
             .expect("a runtime materialization term belongs to its plan");
-        let result_is_int32 = matches!(
-            self.terms
-                .get(result_type.index)
-                .filter(|_| result_type.owner == self.id)
-                .expect("a runtime materialization result type belongs to its plan")
-                .kind(),
-            CanonicalSpecializationTermKind::Concrete(CanonicalSpecializationValue::BuiltinType(
-                GenericLIRBuiltinType::Int32
-            ))
-        );
+        let result_builtin = match self
+            .terms
+            .get(result_type.index)
+            .filter(|_| result_type.owner == self.id)
+            .expect("a runtime materialization result type belongs to its plan")
+            .kind()
+        {
+            CanonicalSpecializationTermKind::Concrete(
+                CanonicalSpecializationValue::BuiltinType(builtin),
+            ) => Some(*builtin),
+            _ => None,
+        };
         let classifier_matches_result =
             term.type_descriptor() == CanonicalSpecializationTermType::Known(result_type);
         let materialization = match term.kind() {
@@ -3585,10 +3667,31 @@ impl<'program> Planner<'program> {
                     bit_width: 32,
                     value,
                 },
-            ) if result_is_int32 && classifier_matches_result && *type_ == result_type => {
+            ) if result_builtin == Some(GenericLIRBuiltinType::Int32)
+                && classifier_matches_result
+                && *type_ == result_type =>
+            {
                 i32::try_from(*value)
                     .ok()
                     .map(|value| PlannedRuntimeMaterialization::Int32 { source_term, value })
+            }
+            CanonicalSpecializationTermKind::Concrete(
+                CanonicalSpecializationValue::SignedInteger {
+                    type_,
+                    bit_width,
+                    value,
+                },
+            ) if result_builtin == Some(GenericLIRBuiltinType::Int)
+                && classifier_matches_result
+                && *type_ == result_type =>
+            {
+                plan_lace_int_materialization(
+                    self.selected_lace_int_layout(),
+                    source_term,
+                    *bit_width,
+                    *value,
+                    span,
+                )?
             }
             _ => None,
         };
@@ -3771,14 +3874,7 @@ impl<'program> Planner<'program> {
         span: Option<Span>,
         label: &str,
     ) -> MonomorphizationPlanningError {
-        let span = span.expect("reachable source generic LIR has a diagnostic anchor");
-        MonomorphizationPlanningError {
-            diagnostics: vec![Diagnostic::new(
-                Severity::Error,
-                message,
-                Label::new(span, label),
-            )],
-        }
+        planning_readiness_error(message, label, span)
     }
 }
 
@@ -3998,8 +4094,15 @@ impl MonomorphizationPlan {
                         }
                         (_, None) => {}
                     }
-                    if let Some(PlannedRuntimeMaterialization::Int32 { source_term, .. }) =
-                        closed.materialization
+                    if let Some(source_term) =
+                        closed
+                            .materialization
+                            .map(|materialization| match materialization {
+                                PlannedRuntimeMaterialization::Int { source_term, .. }
+                                | PlannedRuntimeMaterialization::Int32 { source_term, .. } => {
+                                    source_term
+                                }
+                            })
                     {
                         self.term(source_term)
                             .expect("a planned runtime value retains a plan-owned source term");
@@ -4728,6 +4831,73 @@ impl MonomorphizationPlan {
     }
 }
 
+/// Plans one concrete Lace `Int` only from target-authenticated layout evidence.
+///
+/// Taking the optional layout rather than a [`TargetDescription`] makes the
+/// capability boundary independently testable without adding a way for
+/// downstream crates to manufacture target authority. Absence is an ordinary
+/// native-readiness failure: semantic checking deliberately owns only the
+/// target-independent fact that `Int` is a logical data type.
+///
+fn plan_lace_int_materialization(
+    layout: Option<LaceIntegerLayout>,
+    source_term: CanonicalSpecializationTermID,
+    bit_width: u16,
+    value: i128,
+    span: Option<Span>,
+) -> Result<Option<PlannedRuntimeMaterialization>, MonomorphizationPlanningError> {
+    let Some(layout) = layout else {
+        return Err(planning_readiness_error(
+            "native specialization cannot materialize Lace `Int` for the selected target",
+            "this value requires an audited target layout for Lace `Int`",
+            span,
+        ));
+    };
+
+    Ok(
+        (bit_width == layout.bit_width() && layout.contains_i128(value))
+            .then_some(PlannedRuntimeMaterialization::Int { source_term, value }),
+    )
+}
+
+/// Requires the optional physical capability for one reachable Lace `Int`.
+///
+/// This option-consuming boundary is intentionally narrower than
+/// [`TargetDescription`]. Production traversal derives the option from the
+/// retained target authority, while tests can exercise its absence without
+/// teaching any downstream phase how to forge an unaudited target.
+fn require_lace_int_runtime_layout(
+    layout: Option<LaceIntegerLayout>,
+    span: Option<Span>,
+) -> Result<(), MonomorphizationPlanningError> {
+    layout.map(|_| ()).ok_or_else(|| {
+        planning_readiness_error(
+            "native specialization cannot represent Lace `Int` for the selected target",
+            "this reachable runtime type requires an audited target layout for Lace `Int`",
+            span,
+        )
+    })
+}
+
+/// Builds one source-anchored failure at the native-planning boundary.
+///
+fn planning_readiness_error(
+    message: impl Into<String>,
+    label: impl Into<String>,
+    span: Option<Span>,
+) -> MonomorphizationPlanningError {
+    MonomorphizationPlanningError {
+        diagnostics: vec![Diagnostic::new(
+            Severity::Error,
+            message,
+            Label::new(
+                span.expect("reachable source generic LIR has a diagnostic anchor"),
+                label,
+            ),
+        )],
+    }
+}
+
 fn signed_value_fits(value: i128, bit_width: u16) -> bool {
     if bit_width == 0 {
         return false;
@@ -4755,7 +4925,7 @@ mod tests {
         ParsedScrapSyntaxInput, SemanticProgramInput, EMBEDDED_KERNEL_SOURCE,
         EMBEDDED_KERNEL_SOURCE_NAME,
     };
-    use lace_source::SourceManager;
+    use lace_source::{BytePosition, SourceManager};
     use lace_target::{resolve_target, ForeignCallingConvention, Target};
 
     use super::*;
@@ -4785,6 +4955,69 @@ mod tests {
                                         func use(value: Select<Impossible, Int32>) -> Int32 {\n\
                                             return classify<Impossible, Int32>(value)\n\
                                         }\n";
+
+    #[test]
+    fn absent_lace_int_layout_is_a_structured_materialization_readiness_error() {
+        let span = test_span("42");
+        let source_term = CanonicalSpecializationTermID::new(MonomorphizationPlanID(0), 0);
+        let error = plan_lace_int_materialization(None, source_term, 64, 42, Some(span))
+            .expect_err("a target without audited Lace data layout cannot materialize Int");
+        let [diagnostic] = error.diagnostics() else {
+            panic!("missing Lace Int layout should produce one focused diagnostic")
+        };
+
+        assert_eq!(
+            diagnostic.message(),
+            "native specialization cannot materialize Lace `Int` for the selected target"
+        );
+        assert_eq!(
+            diagnostic.primary().message(),
+            "this value requires an audited target layout for Lace `Int`"
+        );
+        assert_eq!(diagnostic.primary().span(), span);
+    }
+
+    #[test]
+    fn nested_tuple_int_without_layout_fails_during_runtime_reachability() {
+        let program = lower(
+            "func relay(value: Tuple<Int, Bool>) -> Tuple<Int, Bool> {\n\
+                 return value\n\
+             }\n",
+        );
+        let (_, function) = direct_function_named(&program, "relay");
+        let span = function
+            .source_span()
+            .expect("the runtime tuple fixture has a declaration span");
+        let mut planner = Planner::new(&program);
+        let closed = planner
+            .close_term(
+                function.parameters()[0].type_().term(),
+                &ClosingContext::default(),
+                Some(span),
+            )
+            .expect("the nested tuple is a closed compile-time type");
+        let error = planner
+            .close_runtime_type_reachability_with_lace_int_layout(
+                closed,
+                Some(span),
+                &mut Vec::new(),
+                None,
+            )
+            .expect_err("a nested runtime Int requires selected target layout evidence");
+        let [diagnostic] = error.diagnostics() else {
+            panic!("missing nested Lace Int layout should produce one focused diagnostic")
+        };
+
+        assert_eq!(
+            diagnostic.message(),
+            "native specialization cannot represent Lace `Int` for the selected target"
+        );
+        assert_eq!(
+            diagnostic.primary().message(),
+            "this reachable runtime type requires an audited target layout for Lace `Int`"
+        );
+        assert_eq!(diagnostic.primary().span(), span);
+    }
 
     #[test]
     fn an_unreached_generic_bodyless_call_does_not_enter_the_plan() {
@@ -5388,6 +5621,17 @@ mod tests {
             .expect("the specialization-planning fixture should pass semantic checking");
         crate::lower_checked_program(&checked)
             .expect("the struct-free planning fixture should lower to generic LIR")
+    }
+
+    fn test_span(text: &str) -> Span {
+        let mut sources = SourceManager::new();
+        let source_id = sources.add_source("specialization-plan-readiness.lace", text);
+        let source = sources
+            .source(source_id)
+            .expect("the readiness fixture source should exist");
+        source
+            .span(BytePosition::new(0), source.text().end_position())
+            .expect("the complete readiness fixture should form one span")
     }
 
     /// Lowers a primary module against the authenticated hosted C component.

@@ -1,0 +1,13 @@
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit llvm-ir | %{filecheck} %s
+
+func caller(value: Int32) -> Int32
+{
+    let _ = value as Int
+    return 0
+}
+
+// CHECK-LABEL: define i32 @lace_fn_
+// CHECK: call i64 @lace_fn_
+// CHECK-LABEL: define i64 @lace_fn_
+// CHECK: sext i32 %{{.*}} to i64
+// PROFILE: minimal-host-test

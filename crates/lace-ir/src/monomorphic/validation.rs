@@ -448,6 +448,7 @@ impl MonomorphicLIRProgram {
                     .expect("a foreign target pointer has selected C ABI facts"),
             )),
             MonomorphicLIRType::Bool
+            | MonomorphicLIRType::Int
             | MonomorphicLIRType::Int32
             | MonomorphicLIRType::Tuple(_)
             | MonomorphicLIRType::Enum(_)
@@ -479,6 +480,11 @@ impl MonomorphicLIRProgram {
             MonomorphicLIRType::Tuple(tuple) => {
                 self.tuple_type(tuple)
                     .expect("a sealed structural tuple belongs to its monomorphic program");
+            }
+            MonomorphicLIRType::Int => {
+                self.target_description
+                    .lace_data_layout()
+                    .expect("a sealed Lace Int has selected-target data layout");
             }
             MonomorphicLIRType::Bool | MonomorphicLIRType::Unit | MonomorphicLIRType::Int32 => {}
         }
@@ -647,6 +653,7 @@ fn visit_contained_type(
         }
         MonomorphicLIRType::Bool
         | MonomorphicLIRType::Unit
+        | MonomorphicLIRType::Int
         | MonomorphicLIRType::Int32
         | MonomorphicLIRType::TargetInteger(_)
         | MonomorphicLIRType::TargetPointer(_) => {}
@@ -1077,6 +1084,15 @@ impl<'program> FunctionValidator<'program> {
             ),
             MonomorphicLIRInstructionKind::IntegerConstant(value) => {
                 match instruction.result_type {
+                    MonomorphicLIRType::Int => assert!(
+                        self.program
+                            .target_description()
+                            .lace_data_layout()
+                            .expect("a sealed Lace Int has selected-target data layout")
+                            .int()
+                            .contains_i128(*value),
+                        "a sealed Int constant fits the selected target's Lace data layout"
+                    ),
                     MonomorphicLIRType::Int32 => assert!(
                         i32::try_from(*value).is_ok(),
                         "a sealed Int32 constant fits the signed Int32 range"

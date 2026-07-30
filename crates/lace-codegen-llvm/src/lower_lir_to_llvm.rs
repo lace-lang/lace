@@ -50,6 +50,12 @@
 //! this generated module. That backend representation is not a promise about a
 //! stable Lace ABI, C `_Bool`, argument extension attributes, or storage layout.
 //!
+//! Ordinary Lace `Int` retains its own monomorphic identity and maps through
+//! the selected target's [`lace_target::LaceDataLayout`]. Equal physical facts
+//! never grant it the identity or invocation contract of a C/POSIX ABI integer.
+//! Constants, signatures, aggregate members, and compiler-kernel widening all
+//! use that same target-language mapping.
+//!
 //! Raw and recursively typed target pointers retain distinct logical identities
 //! through monomorphic LIR, then share LLVM 18's opaque default-address-space
 //! `ptr` carrier here. The mapping is transport only: this increment introduces
@@ -537,6 +543,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         match type_ {
             MonomorphicLIRType::Unit => None,
             MonomorphicLIRType::Bool => Some(self.context.bool_type().into()),
+            MonomorphicLIRType::Int => Some(self.backend_target.lace_int_type().into()),
             MonomorphicLIRType::Int32 => Some(self.context.i32_type().into()),
             MonomorphicLIRType::TargetInteger(type_) => {
                 Some(self.backend_target.integer_type(type_).into())
@@ -652,6 +659,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             }
             MonomorphicLIRInstructionKind::IntegerConstant(value) => {
                 let constant = match instruction.result_type() {
+                    MonomorphicLIRType::Int => self.backend_target.lace_int_constant(*value),
                     MonomorphicLIRType::Int32 => {
                         // Inkwell accepts raw bits plus a signed interpretation
                         // flag. Casting through `u64` preserves the
@@ -753,6 +761,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 (MonomorphicLIRType::Unit, LoweredRuntimeValue::ErasedUnit) => {}
                 (
                     MonomorphicLIRType::Bool
+                    | MonomorphicLIRType::Int
                     | MonomorphicLIRType::Int32
                     | MonomorphicLIRType::TargetInteger(_)
                     | MonomorphicLIRType::TargetPointer(_)
@@ -846,6 +855,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             ) => materialized_base,
             (
                 MonomorphicLIRType::Bool
+                | MonomorphicLIRType::Int
                 | MonomorphicLIRType::Int32
                 | MonomorphicLIRType::TargetInteger(_)
                 | MonomorphicLIRType::TargetPointer(_)
@@ -905,6 +915,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 (MonomorphicLIRType::Unit, LoweredRuntimeValue::ErasedUnit) => {}
                 (
                     MonomorphicLIRType::Bool
+                    | MonomorphicLIRType::Int
                     | MonomorphicLIRType::Int32
                     | MonomorphicLIRType::TargetInteger(_)
                     | MonomorphicLIRType::TargetPointer(_)
@@ -988,6 +999,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     (MonomorphicLIRType::Unit, LoweredRuntimeValue::ErasedUnit) => {}
                     (
                         MonomorphicLIRType::Bool
+                        | MonomorphicLIRType::Int
                         | MonomorphicLIRType::Int32
                         | MonomorphicLIRType::TargetInteger(_)
                         | MonomorphicLIRType::TargetPointer(_)
@@ -1105,6 +1117,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             ) => materialized_base,
             (
                 MonomorphicLIRType::Bool
+                | MonomorphicLIRType::Int
                 | MonomorphicLIRType::Int32
                 | MonomorphicLIRType::TargetInteger(_)
                 | MonomorphicLIRType::TargetPointer(_)
@@ -1164,6 +1177,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         let result_name = match instruction.result_type() {
             MonomorphicLIRType::Unit => String::new(),
             MonomorphicLIRType::Bool
+            | MonomorphicLIRType::Int
             | MonomorphicLIRType::Int32
             | MonomorphicLIRType::TargetInteger(_)
             | MonomorphicLIRType::TargetPointer(_)
@@ -1187,6 +1201,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 LoweredRuntimeValue::ErasedUnit
             }
             MonomorphicLIRType::Bool
+            | MonomorphicLIRType::Int
             | MonomorphicLIRType::Int32
             | MonomorphicLIRType::TargetInteger(_)
             | MonomorphicLIRType::TargetPointer(_)
@@ -1230,6 +1245,10 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         arguments: &[MonomorphicLIRValueID],
         values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
     ) -> LoweredRuntimeValue<'ctx> {
+        if intrinsic == MonomorphicLIRKernelIntrinsic::WidenInt32ToInt {
+            return self.lower_int32_to_int_widening(instruction, arguments, values_by_id);
+        }
+
         let [left, right] = arguments else {
             panic!("a sealed binary Int32 kernel call has exactly two operands")
         };
@@ -1249,7 +1268,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         let right = operand(right);
         match intrinsic {
             MonomorphicLIRKernelIntrinsic::WidenInt32ToInt => {
-                unreachable!("unrepresentable widening cannot enter sealed LLVM lowering")
+                unreachable!("widening takes the unary lowering path above")
             }
             MonomorphicLIRKernelIntrinsic::CheckedAddInt32 => self.lower_checked_int32_arithmetic(
                 llvm_function,
@@ -1299,6 +1318,53 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 LoweredRuntimeValue::Materialized(value.as_basic_value_enum())
             }
         }
+    }
+
+    /// Sign-extends one fixed-width source into target-selected Lace `Int`.
+    ///
+    /// The kernel contract controls the logical conversion. LLVM width comes
+    /// exclusively from the backend target's Lace data layout; no foreign ABI
+    /// carrier participates. A future target may select a 32-bit `Int`, in
+    /// which case the already-compatible LLVM value is forwarded unchanged.
+    fn lower_int32_to_int_widening(
+        &self,
+        instruction: &MonomorphicLIRInstruction,
+        arguments: &[MonomorphicLIRValueID],
+        values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
+    ) -> LoweredRuntimeValue<'ctx> {
+        assert_eq!(
+            instruction.result_type(),
+            MonomorphicLIRType::Int,
+            "the widening kernel produces ordinary Lace Int",
+        );
+        let [source] = arguments else {
+            panic!("a sealed Int32-to-Int widening has exactly one operand")
+        };
+        let LoweredRuntimeValue::Materialized(source) = values_by_id
+            .get(source)
+            .copied()
+            .expect("a widening operand is already defined")
+        else {
+            panic!("a sealed Int32 widening operand is materialized")
+        };
+        let source = source.into_int_value();
+        assert_eq!(source.get_type().get_bit_width(), 32);
+
+        let result_type = self.backend_target.lace_int_type();
+        assert!(
+            result_type.get_bit_width() >= source.get_type().get_bit_width(),
+            "the selected Lace Int range contains every Int32 value",
+        );
+        let result = if result_type == source.get_type() {
+            source
+        } else {
+            let name = format!("lace.value.{}", instruction.result().index());
+            expect_llvm_builder_result(
+                "signed Int32-to-Int widening",
+                self.builder.build_int_s_extend(source, result_type, &name),
+            )
+        };
+        LoweredRuntimeValue::Materialized(result.as_basic_value_enum())
     }
 
     /// Expands one checked division-family operation after guarding partial LLVM semantics.

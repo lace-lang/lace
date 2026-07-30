@@ -4815,36 +4815,21 @@ mod tests {
     }
 
     #[test]
-    fn compile_llvm_ir_reports_monomorphization_before_backend_emission() {
+    fn compile_llvm_ir_emits_target_resolved_int_signatures() {
         let path = temporary_path("lace");
         fs::write(&path, "func keep(value: Int) -> Int { return value }\n").unwrap();
 
-        let error =
-            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::LLVMIR).unwrap_err();
+        let compiled = compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::LLVMIR)
+            .expect("ordinary Int should cross monomorphization and backend emission");
 
         fs::remove_file(&path).unwrap();
 
-        assert_eq!(error.class(), CompileFailureClass::Unsupported);
-        assert_eq!(error.domain(), CompileFailureDomain::Monomorphization);
-
-        let CompileError::MonomorphizeLIR {
-            source_name,
-            source,
-        } = error.error()
-        else {
-            panic!("unsupported runtime types should stop during monomorphization")
-        };
-        assert_eq!(source_name, &path.display().to_string());
-        let [diagnostic] = source.diagnostics() else {
-            panic!("the runtime-type boundary should produce one focused diagnostic")
-        };
-        assert_eq!(
-            diagnostic.message(),
-            "monomorphic LIR cannot represent this logical runtime type"
-        );
-        assert_eq!(
-            diagnostic.primary().message(),
-            "this runtime type is outside the sealed logical runtime subset"
+        let llvm = compiled
+            .llvm_ir()
+            .expect("LLVM IR emission should retain the target-resolved Int function");
+        assert!(
+            llvm.contains("define i64 ") && llvm.contains("(i64 %value)"),
+            "the audited host should lower ordinary Int parameters and results as i64:\n{llvm}",
         );
     }
 
@@ -5388,7 +5373,7 @@ mod tests {
     }
 
     #[test]
-    fn compiler_owned_generic_lir_capability_failure_is_internal() {
+    fn compiler_owned_monomorphization_capability_failure_is_internal() {
         let mut source_manager = SourceManager::new();
         let kernel_source_id =
             source_manager.add_source(EMBEDDED_KERNEL_SOURCE_NAME, EMBEDDED_KERNEL_SOURCE);
@@ -5396,7 +5381,8 @@ mod tests {
             .expect("the embedded kernel should parse for the lowering fixture");
         let source_id = source_manager.add_source(
             EMBEDDED_PRELUDE_SOURCE_NAME,
-            "struct CompilerValue { let payload: Int }\n",
+            "func value<N: Type>() -> Type { return N }\n\
+             func compiler_value() -> Type { return value<Int32>() }\n",
         );
         let source = source_manager.source(source_id).unwrap();
         let span = source
@@ -5414,11 +5400,13 @@ mod tests {
         let checked =
             lace_sema::check_module(KernelSyntaxInput::new(&embedded_kernel.module), &module)
                 .unwrap();
-        let lowering_error = lace_ir::lower_checked_program(&checked)
-            .expect_err("generic LIR does not yet represent an Int field runtime type");
-        let error = CompileError::LowerGenericLIR {
+        let generic = lace_ir::lower_checked_program(&checked)
+            .expect("the compiler-owned capability fixture should enter generic LIR");
+        let monomorphization_error = lace_ir::monomorphize_lir(&generic)
+            .expect_err("native specialization cannot materialize a type as runtime data");
+        let error = CompileError::MonomorphizeLIR {
             source_name: EMBEDDED_PRELUDE_SOURCE_NAME.to_owned(),
-            source: lowering_error,
+            source: monomorphization_error,
         };
         let failure = CompileFailure::new(
             Target::Host,
@@ -5429,7 +5417,7 @@ mod tests {
         );
 
         assert_eq!(failure.class(), CompileFailureClass::Internal);
-        assert_eq!(failure.domain(), CompileFailureDomain::GenericLIRLowering);
+        assert_eq!(failure.domain(), CompileFailureDomain::Monomorphization);
         assert_eq!(failure.diagnostics().len(), 1);
     }
 
@@ -5703,30 +5691,20 @@ mod tests {
     }
 
     #[test]
-    fn compile_lir_reports_unsupported_struct_fields_at_the_lowering_boundary() {
+    fn compile_lir_emits_struct_fields_of_ordinary_int_type() {
         let path = temporary_path("lace");
         fs::write(&path, "struct Payload { let value: Int }\n").unwrap();
 
-        let failure = compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::LIR)
-            .expect_err("an unsupported field runtime type must not publish generic LIR");
+        let compiled = compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::LIR)
+            .expect("ordinary Int fields should publish generic LIR");
 
         fs::remove_file(&path).unwrap();
 
-        assert_eq!(failure.class(), CompileFailureClass::Unsupported);
-        assert_eq!(failure.domain(), CompileFailureDomain::GenericLIRLowering);
-        let CompileError::LowerGenericLIR { source, .. } = failure.error() else {
-            panic!("an unsupported field runtime type should stop checked-to-LIR lowering");
-        };
-        let [diagnostic] = source.diagnostics() else {
-            panic!("one unsupported terminal field should produce one focused diagnostic");
-        };
         assert_eq!(
-            diagnostic.message(),
-            "generic LIR cannot represent a runtime type contained by a struct field"
-        );
-        assert_eq!(
-            diagnostic.primary().message(),
-            "this field contains runtime type `Int`, which is outside the current generic-LIR runtime vocabulary"
+            compiled
+                .lir_dump()
+                .expect("LIR emit should retain the nominal Int definition"),
+            "module\n  struct Payload\n    let value: Int\n",
         );
     }
 

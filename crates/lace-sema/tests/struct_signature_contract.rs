@@ -6,9 +6,9 @@
 //! constructor, and feed whole-program analyses for the initial runtime and
 //! copyable closures. Those analyses recurse through tuple structure while
 //! retaining only nominal fields in public gap evidence. Invalid annotations
-//! and containment cycles remain source diagnostics; a valid type outside
-//! either prototype closure remains checked semantic meaning and is classified
-//! by the corresponding closure fact.
+//! and containment cycles remain source diagnostics; a valid unsupported type
+//! remains checked semantic meaning and is classified by the corresponding
+//! closure fact.
 //!
 
 #[path = "support/kernel_environment.rs"]
@@ -262,81 +262,54 @@ fn tuple_fields_recursively_admit_ready_nominal_and_zero_sized_elements() {
 }
 
 #[test]
-fn a_valid_int_field_remains_semantic_meaning_outside_both_prototype_closures() {
+fn int_fields_are_runtime_ready_and_copyable_through_nominal_containment() {
     let checked = check(
         "struct Root { let leaf: Leaf }\n\
          struct Leaf { let value: Int }\n",
     );
     let (_, root) = unique_struct_named(&checked, "Root");
     let (_, leaf) = unique_struct_named(&checked, "Leaf");
-    let root_definition = checked
-        .structs()
-        .definition(root)
-        .expect("Root should retain its indexed field");
     let leaf_definition = checked
-        .structs()
-        .definition(leaf)
-        .expect("Leaf should retain its indexed field");
-    let expected_path = [
-        root_definition.fields()[0].id(),
-        leaf_definition.fields()[0].id(),
-    ];
-
-    let Some(StructRuntimeReadiness::Unsupported(runtime_gap)) =
-        checked.struct_runtime_readiness(root)
-    else {
-        panic!("Root should be valid source but unsupported by the current runtime closure");
-    };
-    assert_eq!(runtime_gap.root(), root);
-    assert_eq!(runtime_gap.field_path(), &expected_path);
-    assert_eq!(runtime_gap.unsupported_type(), checked.types().int());
-
-    let Some(StructCopyableClosureMembership::Outside(copyable_gap)) =
-        checked.struct_copyable_closure_membership(root)
-    else {
-        panic!("Root should remain outside the initial copyable closure through Leaf.Int");
-    };
-    assert_eq!(copyable_gap.root(), root);
-    assert_eq!(copyable_gap.field_path(), &expected_path);
-    assert_eq!(copyable_gap.outside_type(), checked.types().int());
+        .struct_signature(leaf)
+        .expect("Leaf should retain its checked signature");
+    assert_eq!(
+        leaf_definition.fields()[0].checked_type(),
+        checked.types().int(),
+    );
+    assert_eq!(
+        checked.struct_runtime_readiness(root),
+        Some(&StructRuntimeReadiness::Ready),
+    );
+    assert_eq!(
+        checked.struct_copyable_closure_membership(root),
+        Some(&StructCopyableClosureMembership::Member),
+    );
 }
 
 #[test]
-fn tuple_elements_preserve_the_first_unsupported_leaf_and_nominal_field_path() {
+fn tuples_recursively_admit_int_as_a_runtime_ready_copyable_leaf() {
     let checked = check(
         "struct Root { let payload: Tuple<Unit, Leaf> }\n\
          struct Leaf { let values: Tuple<Bool, Int, Int32> }\n",
     );
     let (_, root) = unique_struct_named(&checked, "Root");
     let (_, leaf) = unique_struct_named(&checked, "Leaf");
-    let root_definition = checked
-        .structs()
-        .definition(root)
-        .expect("Root should retain its tuple-valued field");
-    let leaf_definition = checked
-        .structs()
-        .definition(leaf)
-        .expect("Leaf should retain its tuple-valued field");
-    let expected_path = [
-        root_definition.fields()[0].id(),
-        leaf_definition.fields()[0].id(),
-    ];
-
-    let Some(StructRuntimeReadiness::Unsupported(runtime_gap)) =
-        checked.struct_runtime_readiness(root)
-    else {
-        panic!("Root should retain the first unsupported tuple element through Leaf");
-    };
-    assert_eq!(runtime_gap.field_path(), &expected_path);
-    assert_eq!(runtime_gap.unsupported_type(), checked.types().int());
-
-    let Some(StructCopyableClosureMembership::Outside(copyable_gap)) =
-        checked.struct_copyable_closure_membership(root)
-    else {
-        panic!("Root should retain the first outside-copyable tuple element through Leaf");
-    };
-    assert_eq!(copyable_gap.field_path(), &expected_path);
-    assert_eq!(copyable_gap.outside_type(), checked.types().int());
+    assert_eq!(
+        checked.struct_runtime_readiness(leaf),
+        Some(&StructRuntimeReadiness::Ready),
+    );
+    assert_eq!(
+        checked.struct_runtime_readiness(root),
+        Some(&StructRuntimeReadiness::Ready),
+    );
+    assert_eq!(
+        checked.struct_copyable_closure_membership(leaf),
+        Some(&StructCopyableClosureMembership::Member),
+    );
+    assert_eq!(
+        checked.struct_copyable_closure_membership(root),
+        Some(&StructCopyableClosureMembership::Member),
+    );
 }
 
 #[test]
@@ -382,7 +355,7 @@ fn invalid_field_annotations_produce_focused_type_diagnostics_without_closure_no
 fn an_unrelated_invalid_field_dominates_later_gaps_in_both_prototype_closures() {
     let source = "struct Mixed {\n\
                       let invalid: Missing\n\
-                      let validButUnsupported: Int\n\
+                      let valid_integer: Int\n\
                   }\n";
     let module = parse_module(source);
     let error = check_module(module.kernel_input(), module.module())
@@ -471,9 +444,9 @@ fn tuple_mediated_cycles_choose_the_owning_field_annotations() {
 }
 
 #[test]
-fn tuple_mediated_cycle_poison_dominates_an_earlier_runtime_gap() {
+fn tuple_mediated_cycle_poison_dominates_an_earlier_ready_field() {
     let source = "struct Loop {\n\
-                      let unsupported: Int\n\
+                      let value: Int\n\
                       let next: Tuple<Loop>\n\
                   }\n";
     let module = parse_module(source);

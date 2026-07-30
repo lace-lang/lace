@@ -378,6 +378,28 @@ fn int32_constants_reject_values_outside_the_language_defined_range() {
 }
 
 #[test]
+#[should_panic(expected = "a sealed Int constant fits the selected target's Lace data layout")]
+fn int_constants_reject_values_outside_the_selected_target_range() {
+    let mut program = monomorphize_source(
+        "func value<N: Int>() -> Int { return N }\n\
+         func zero() -> Int { return value<0>() }\n",
+    );
+    let width = program
+        .target_description()
+        .lace_data_layout()
+        .expect("the host test target has Lace data layout")
+        .int()
+        .bit_width();
+    assert!(
+        width < 128,
+        "the fixture needs one representable i128 overflow probe",
+    );
+    function_mut(&mut program, "zero", MonomorphicLIRType::Int).blocks[0].instructions[0].kind =
+        MonomorphicLIRInstructionKind::IntegerConstant(1_i128 << (width - 1));
+    program.assert_structural_invariants();
+}
+
+#[test]
 #[should_panic(expected = "a sealed direct-call authorization matches its target function effects")]
 fn sealed_calls_reject_authorization_that_disagrees_with_the_target_effects() {
     let mut program = monomorphize_source(
@@ -398,8 +420,10 @@ fn sealed_calls_reject_authorization_that_disagrees_with_the_target_effects() {
 }
 
 #[test]
-#[should_panic(expected = "a sealed kernel call has an executable native-runtime contract")]
-fn unrepresentable_kernel_calls_cannot_enter_sealed_runtime_code() {
+#[should_panic(
+    expected = "a sealed kernel call supplies exactly one operand per intrinsic parameter"
+)]
+fn executable_widening_still_requires_its_exact_unary_arity() {
     let mut program = unit_call_program();
     let instruction = call_mut(function_mut(
         &mut program,
