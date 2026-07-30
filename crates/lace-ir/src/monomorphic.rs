@@ -19,13 +19,16 @@
 //! payload. Logical fields include `Unit`; physical layout and zero-sized
 //! erasure remain backend-lowering decisions.
 //!
-//! Structural tuples cross the same boundary without acquiring nominal
-//! declarations. The program interns each retained nonempty ordered shape under
-//! a compact `Copy` identity, with nested tuple descriptors ordered child-first,
-//! and separately records whether reachable runtime use requires its carrier.
-//! Construction and projection retain only ordered operands and a logical
-//! ordinal. This representation gives backends complete checked type structure
-//! while leaving physical aggregation and zero-sized layout open.
+//! Structural tuples and fixed Arrays cross the same boundary without acquiring
+//! nominal declarations. The program interns every retained logical shape under
+//! a compact `Copy` identity. An Array descriptor preserves its concrete
+//! nonnegative count and exact element type even when its count is zero.
+//! Separate runtime-layout evidence records whether a carrier is needed; a
+//! zero-count Array has no physical containment edge to its element. One
+//! child-first structural ledger orders mixed tuple/Array dependencies, while
+//! construction, projection, and count retain only their checked logical
+//! operands. This representation gives backends complete type structure while
+//! leaving physical aggregation and zero-sized layout open.
 //!
 //! Reachable enums cross as complete nominal definitions with owner-qualified
 //! case and payload-slot identities. The complete source inventory remains
@@ -255,6 +258,40 @@ impl MonomorphicLIRTupleID {
     pub const fn index(self) -> usize {
         self.index
     }
+}
+
+/// Identifies one canonical compact fixed-array shape.
+///
+/// Equal closed `(N, T)` pairs share one program-owned identity. The handle
+/// denotes logical structure only; its descriptor separately records whether
+/// this occurrence requires a physical runtime carrier.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct MonomorphicLIRArrayID {
+    owner: MonomorphicLIRProgramID,
+    index: usize,
+}
+
+impl MonomorphicLIRArrayID {
+    const fn new(owner: MonomorphicLIRProgramID, index: usize) -> Self {
+        Self { owner, index }
+    }
+
+    /// Returns the stable Array-arena position within the owning program.
+    pub const fn index(self) -> usize {
+        self.index
+    }
+}
+
+/// One tuple or Array identity in logical child-before-parent order.
+///
+/// Kind-local arenas preserve focused descriptor APIs. This combined ledger is
+/// the authoritative descriptor order for mixed structural nesting. A
+/// zero-count Array may retain an element descriptor without making that child
+/// a physical-layout dependency.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum MonomorphicLIRStructuralType {
+    Tuple(MonomorphicLIRTupleID),
+    Array(MonomorphicLIRArrayID),
 }
 
 /// The memberwise constructor associated with one exact nominal struct.
@@ -715,6 +752,8 @@ pub struct MonomorphicLIRProgram {
     target_description: TargetDescription,
     roots: Vec<MonomorphicLIRFunctionID>,
     tuple_types: Vec<MonomorphicLIRTupleType>,
+    array_types: Vec<MonomorphicLIRArrayType>,
+    structural_types: Vec<MonomorphicLIRStructuralType>,
     enum_definitions: Vec<MonomorphicLIREnumDefinition>,
     struct_definitions: Vec<MonomorphicLIRStructDefinition>,
     pub(crate) foreign_symbol_contracts: Vec<MonomorphicLIRForeignSymbolContract>,
@@ -844,6 +883,24 @@ impl MonomorphicLIRProgram {
             .then(|| self.tuple_types.get(id.index))
             .flatten()
             .filter(|tuple| tuple.id == id)
+    }
+
+    /// Returns canonical compact Array shapes in kind-local identity order.
+    pub fn array_types(&self) -> &[MonomorphicLIRArrayType] {
+        &self.array_types
+    }
+
+    /// Resolves a structural Array identity only in its exact owning program.
+    pub fn array_type(&self, id: MonomorphicLIRArrayID) -> Option<&MonomorphicLIRArrayType> {
+        (id.owner == self.id)
+            .then(|| self.array_types.get(id.index))
+            .flatten()
+            .filter(|array| array.id == id)
+    }
+
+    /// Returns tuple and Array identities in child-before-parent order.
+    pub fn structural_types(&self) -> &[MonomorphicLIRStructuralType] {
+        &self.structural_types
     }
 
     /// Returns reachable enums in deterministic specialization-plan order.
@@ -1019,6 +1076,55 @@ impl MonomorphicLIRTupleType {
     /// without forcing physical layout of its transitive elements.
     pub const fn requires_runtime_layout(&self) -> bool {
         self.requires_runtime_layout
+    }
+}
+
+/// One canonical compact fixed-array shape.
+///
+/// `count` retains the closed target-`Int` value without making host `usize`
+/// part of language identity. `element` occurs once even when the count is
+/// large. Physical array layout and backend cardinality limits remain later
+/// concerns.
+#[derive(Debug)]
+pub struct MonomorphicLIRArrayType {
+    id: MonomorphicLIRArrayID,
+    count: i128,
+    element: MonomorphicLIRType,
+    requires_runtime_layout: bool,
+}
+
+impl MonomorphicLIRArrayType {
+    /// Returns this shape's canonical program-owned identity.
+    pub const fn id(&self) -> MonomorphicLIRArrayID {
+        self.id
+    }
+
+    /// Returns the closed structural type denoted by this descriptor.
+    pub const fn type_(&self) -> MonomorphicLIRType {
+        MonomorphicLIRType::Array(self.id)
+    }
+
+    /// Returns the exact nonnegative compile-time cardinality.
+    pub const fn count(&self) -> i128 {
+        self.count
+    }
+
+    /// Returns the one logical element type retained independent of count.
+    pub const fn element(&self) -> MonomorphicLIRType {
+        self.element
+    }
+
+    /// Returns whether executable storage requires a carrier for this Array.
+    pub const fn requires_runtime_layout(&self) -> bool {
+        self.requires_runtime_layout
+    }
+
+    /// Returns whether physical layout must recurse through the element type.
+    ///
+    /// A zero-count Array retains `T` as logical metadata without a storage
+    /// dependency. A metadata-only Array likewise requests no carrier.
+    pub const fn requires_element_runtime_layout(&self) -> bool {
+        self.requires_runtime_layout && self.count > 0
     }
 }
 
@@ -1399,6 +1505,8 @@ pub enum MonomorphicLIRType {
     TargetPointer(MonomorphicLIRTargetPointerType),
     /// One canonical nonempty structural tuple shape.
     Tuple(MonomorphicLIRTupleID),
+    /// One canonical compact fixed-array shape.
+    Array(MonomorphicLIRArrayID),
     /// One exact program-owned nominal enum instance.
     Enum(MonomorphicLIREnumID),
     /// One exact program-owned nominal product instance.
@@ -1667,6 +1775,15 @@ pub enum MonomorphicLIRInstructionKind {
     /// Produces one complete structural tuple from ordered logical elements.
     ConstructTuple {
         elements: Vec<MonomorphicLIRValueID>,
+    },
+    /// Produces one complete fixed-array value from ordered elements.
+    ConstructArray {
+        elements: Vec<MonomorphicLIRValueID>,
+    },
+    /// Produces one Array descriptor's cardinality as runtime `Int`.
+    ArrayCount {
+        array: MonomorphicLIRArrayID,
+        evaluated_base: Option<MonomorphicLIRValueID>,
     },
     /// Selects one logical tuple element by zero-based position.
     ProjectTupleElement {
@@ -1946,6 +2063,8 @@ fn seal_monomorphic_lir(
     let program_id = MonomorphicLIRProgramID(raw);
     let type_identities = MonomorphicTypeIdentityMap::predeclare(draft, program_id);
     let tuple_types = type_identities.seal_tuple_types(draft)?;
+    let array_types = type_identities.seal_array_types(draft)?;
+    let structural_types = type_identities.structural_types.clone();
     let function_ids = draft
         .functions
         .iter()
@@ -2060,6 +2179,8 @@ fn seal_monomorphic_lir(
         target_description: draft.target_description,
         roots,
         tuple_types,
+        array_types,
+        structural_types,
         enum_definitions,
         struct_definitions,
         foreign_symbol_contracts,
@@ -2282,7 +2403,7 @@ fn seal_enum_definition(
                         external_label: slot.external_label.clone(),
                         declaration_evidence_span: slot.declaration_evidence_span,
                         type_expression_span: slot.type_expression_span,
-                        declared_type: seal_type(
+                        declared_type: seal_logical_type(
                             draft,
                             identities,
                             slot.declared_type,
@@ -2356,7 +2477,7 @@ fn seal_struct_definition(
                 id: identities.get_field(draft, field.id),
                 name: field.name.clone(),
                 source_span: source_field.source_span(),
-                type_: seal_type(
+                type_: seal_logical_type(
                     draft,
                     identities,
                     field.declared_type,
@@ -2576,6 +2697,21 @@ fn seal_instruction(
                     .collect(),
             }
         }
+        TypeSpecializedInstructionKind::ConstructArray { elements } => {
+            MonomorphicLIRInstructionKind::ConstructArray {
+                elements: elements
+                    .iter()
+                    .map(|element| identities.get_value(*element))
+                    .collect(),
+            }
+        }
+        TypeSpecializedInstructionKind::ArrayCount {
+            array_type,
+            evaluated_base,
+        } => MonomorphicLIRInstructionKind::ArrayCount {
+            array: body_sealing.type_identities.get_array(array_type.term()),
+            evaluated_base: evaluated_base.map(|base| identities.get_value(base)),
+        },
         TypeSpecializedInstructionKind::ProjectTupleElement { base, ordinal } => {
             MonomorphicLIRInstructionKind::ProjectTupleElement {
                 base: identities.get_value(*base),
@@ -2772,13 +2908,63 @@ fn seal_terminator(
 // Aggregate type identities must exist as one complete program-owned layer
 // before a definition closes its children or a function closes its signature.
 // Nominal references resolve through the draft's plan-backed definition index;
-// structural tuples resolve through their canonical closed term. Neither path
-// reconstructs identity from an equal-looking field or element sequence.
+// structural tuples and Arrays resolve through their canonical closed terms.
+// The combined structural ledger proves mixed child-before-parent ordering,
+// while each kind retains its own compact arena. No path reconstructs identity
+// from an equal-looking field or element sequence.
 struct MonomorphicTypeIdentityMap {
     enums: HashMap<TypeSpecializedEnumID, MonomorphicLIREnumID>,
     structs: HashMap<TypeSpecializedStructID, MonomorphicLIRStructID>,
     tuples: HashMap<CanonicalSpecializationTermID, MonomorphicLIRTupleID>,
     tuple_terms: Vec<CanonicalSpecializationTermID>,
+    arrays: HashMap<CanonicalSpecializationTermID, MonomorphicLIRArrayID>,
+    array_terms: Vec<CanonicalSpecializationTermID>,
+    structural_types: Vec<MonomorphicLIRStructuralType>,
+}
+
+/// Proves the planner's cross-kind structural topological order.
+fn assert_structural_child_predeclared(
+    draft: &TypeSpecializationDraft<'_>,
+    child: CanonicalSpecializationTermID,
+    tuples: &HashMap<CanonicalSpecializationTermID, MonomorphicLIRTupleID>,
+    arrays: &HashMap<CanonicalSpecializationTermID, MonomorphicLIRArrayID>,
+) {
+    match draft
+        .plan
+        .term(child)
+        .expect("a structural child term belongs to its plan")
+        .kind()
+    {
+        CanonicalSpecializationTermKind::TupleType { .. } => assert!(
+            tuples.contains_key(&child),
+            "a canonical tuple child precedes its parent shape"
+        ),
+        CanonicalSpecializationTermKind::ArrayType { .. } => assert!(
+            arrays.contains_key(&child),
+            "a canonical Array child precedes its parent shape"
+        ),
+        _ => {}
+    }
+}
+
+/// Extracts the planner-proven nonnegative count without host-size narrowing.
+fn closed_array_count(
+    draft: &TypeSpecializationDraft<'_>,
+    count: CanonicalSpecializationTermID,
+) -> i128 {
+    let term = draft
+        .plan
+        .term(count)
+        .expect("a closed Array count belongs to its specialization plan");
+    let CanonicalSpecializationTermKind::Concrete(CanonicalSpecializationValue::SignedInteger {
+        value,
+        ..
+    }) = term.kind()
+    else {
+        panic!("the specialization planner closes every runtime Array count")
+    };
+    assert!(*value >= 0, "a sealed Array count is nonnegative");
+    *value
 }
 
 impl MonomorphicTypeIdentityMap {
@@ -2813,47 +2999,54 @@ impl MonomorphicTypeIdentityMap {
                 "a type-specialized nominal identity is declared once"
             );
         }
-        // The planner records runtime tuple shapes in child-before-parent
-        // order. Assigning IDs in that order preserves its deterministic
-        // topological registry without turning source presentation into type
-        // identity.
+        // The planner records tuple and Array shapes in one child-before-parent
+        // order. Kind-local IDs keep focused APIs, while the combined ledger
+        // remains the authority for mixed structural layout dependencies.
         let mut tuples = HashMap::new();
         let mut tuple_terms = Vec::new();
-        for term_id in draft.plan.runtime_tuple_types() {
+        let mut arrays = HashMap::new();
+        let mut array_terms = Vec::new();
+        let mut structural_types = Vec::new();
+        for term_id in draft.plan.structural_types() {
             let term = draft
                 .plan
                 .term(*term_id)
-                .expect("a runtime tuple registry entry belongs to its plan");
-            let CanonicalSpecializationTermKind::TupleType { elements } = term.kind() else {
-                panic!("the runtime tuple registry contains only structural tuple types")
-            };
-            for element in elements {
-                if matches!(
-                    draft
-                        .plan
-                        .term(*element)
-                        .expect("a tuple element term belongs to its plan")
-                        .kind(),
-                    CanonicalSpecializationTermKind::TupleType { .. }
-                ) {
+                .expect("a structural registry entry belongs to its plan");
+            let structural = match term.kind() {
+                CanonicalSpecializationTermKind::TupleType { elements } => {
+                    for element in elements {
+                        assert_structural_child_predeclared(draft, *element, &tuples, &arrays);
+                    }
+                    let output = MonomorphicLIRTupleID::new(output_program, tuple_terms.len());
                     assert!(
-                        tuples.contains_key(element),
-                        "canonical tuple children precede their parent shape"
+                        tuples.insert(term.id(), output).is_none(),
+                        "one canonical tuple term receives one monomorphic identity"
                     );
+                    tuple_terms.push(term.id());
+                    MonomorphicLIRStructuralType::Tuple(output)
                 }
-            }
-            let output = MonomorphicLIRTupleID::new(output_program, tuple_terms.len());
-            assert!(
-                tuples.insert(term.id(), output).is_none(),
-                "one canonical tuple term receives one monomorphic identity"
-            );
-            tuple_terms.push(term.id());
+                CanonicalSpecializationTermKind::ArrayType { element, .. } => {
+                    assert_structural_child_predeclared(draft, *element, &tuples, &arrays);
+                    let output = MonomorphicLIRArrayID::new(output_program, array_terms.len());
+                    assert!(
+                        arrays.insert(term.id(), output).is_none(),
+                        "one canonical Array term receives one monomorphic identity"
+                    );
+                    array_terms.push(term.id());
+                    MonomorphicLIRStructuralType::Array(output)
+                }
+                _ => panic!("the structural registry contains only tuple and Array types"),
+            };
+            structural_types.push(structural);
         }
         Self {
             enums,
             structs,
             tuples,
             tuple_terms,
+            arrays,
+            array_terms,
+            structural_types,
         }
     }
 
@@ -2875,12 +3068,50 @@ impl MonomorphicTypeIdentityMap {
                 assert!(!elements.is_empty());
                 let elements = elements
                     .iter()
-                    .map(|element| seal_type(draft, self, TypeSpecializedType::new(*element), None))
+                    .map(|element| {
+                        seal_logical_type(draft, self, TypeSpecializedType::new(*element), None)
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(MonomorphicLIRTupleType {
                     id: self.get_tuple(*term_id),
                     elements,
-                    requires_runtime_layout: draft.plan.tuple_requires_runtime_layout(*term_id),
+                    requires_runtime_layout: draft
+                        .plan
+                        .structural_type_requires_runtime_layout(*term_id),
+                })
+            })
+            .collect()
+    }
+
+    /// Seals compact Array descriptors after every logical child ID exists.
+    fn seal_array_types(
+        &self,
+        draft: &TypeSpecializationDraft<'_>,
+    ) -> Result<Vec<MonomorphicLIRArrayType>, MonomorphizationError> {
+        self.array_terms
+            .iter()
+            .map(|term_id| {
+                let term = draft
+                    .plan
+                    .term(*term_id)
+                    .expect("an Array registry term belongs to its specialization plan");
+                let CanonicalSpecializationTermKind::ArrayType { count, element } = term.kind()
+                else {
+                    unreachable!("the Array registry contains only Array terms")
+                };
+                let count = closed_array_count(draft, *count);
+                Ok(MonomorphicLIRArrayType {
+                    id: self.get_array(*term_id),
+                    count,
+                    element: seal_logical_type(
+                        draft,
+                        self,
+                        TypeSpecializedType::new(*element),
+                        None,
+                    )?,
+                    requires_runtime_layout: draft
+                        .plan
+                        .structural_type_requires_runtime_layout(*term_id),
                 })
             })
             .collect()
@@ -2956,6 +3187,14 @@ impl MonomorphicTypeIdentityMap {
             .tuples
             .get(&source)
             .expect("every closed runtime tuple type has a predeclared identity")
+    }
+
+    /// Resolves one canonical structural term to its predeclared Array identity.
+    fn get_array(&self, source: CanonicalSpecializationTermID) -> MonomorphicLIRArrayID {
+        *self
+            .arrays
+            .get(&source)
+            .expect("every closed Array type has a predeclared identity")
     }
 
     /// Resolves a constructor only after proving its source definition exists.
@@ -3180,6 +3419,33 @@ fn seal_type(
     type_: TypeSpecializedType,
     span: Option<Span>,
 ) -> Result<MonomorphicLIRType, MonomorphizationError> {
+    seal_type_with_runtime_capability(draft, type_identities, type_, span, true)
+}
+
+/// Seals type metadata without claiming that its physical carrier is needed.
+///
+/// Complete enum payloads and structural descriptors retain logical child
+/// types even when no runtime path can store them. Most notably,
+/// `Array<0, T>` names `T` while introducing no physical dependency on its
+/// layout. Keeping this entry point separate from [`seal_type`] prevents
+/// metadata publication from accidentally strengthening target requirements.
+fn seal_logical_type(
+    draft: &TypeSpecializationDraft<'_>,
+    type_identities: &MonomorphicTypeIdentityMap,
+    type_: TypeSpecializedType,
+    span: Option<Span>,
+) -> Result<MonomorphicLIRType, MonomorphizationError> {
+    seal_type_with_runtime_capability(draft, type_identities, type_, span, false)
+}
+
+/// Implements logical sealing with an explicit physical-capability contract.
+fn seal_type_with_runtime_capability(
+    draft: &TypeSpecializationDraft<'_>,
+    type_identities: &MonomorphicTypeIdentityMap,
+    type_: TypeSpecializedType,
+    span: Option<Span>,
+    requires_runtime_capability: bool,
+) -> Result<MonomorphicLIRType, MonomorphizationError> {
     let term = draft
         .plan
         .term(type_.term())
@@ -3203,10 +3469,12 @@ fn seal_type(
         CanonicalSpecializationTermKind::Concrete(CanonicalSpecializationValue::BuiltinType(
             GenericLIRBuiltinType::Int,
         )) => {
-            assert!(
-                draft.target_description.lace_data_layout().is_some(),
-                "planned runtime Int has target-authenticated Lace data-layout evidence",
-            );
+            if requires_runtime_capability {
+                assert!(
+                    draft.target_description.lace_data_layout().is_some(),
+                    "planned runtime Int has target-authenticated Lace data-layout evidence",
+                );
+            }
             Ok(MonomorphicLIRType::Int)
         }
         CanonicalSpecializationTermKind::Concrete(CanonicalSpecializationValue::BuiltinType(
@@ -3252,6 +3520,9 @@ fn seal_type(
                 type_identities.get_tuple(type_.term()),
             ))
         }
+        CanonicalSpecializationTermKind::ArrayType { .. } => Ok(MonomorphicLIRType::Array(
+            type_identities.get_array(type_.term()),
+        )),
         CanonicalSpecializationTermKind::Concrete(
             CanonicalSpecializationValue::NominalStructType(_),
         ) => panic!("a reachable direct nominal type has one exact planned instance"),

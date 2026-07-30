@@ -75,14 +75,15 @@
 use std::collections::{HashMap, HashSet};
 
 use lace_sema::{
-    CheckedTypeTerm, DeclContentKind, DeclRef, HIRAssignmentStatement, HIRBindingPattern,
-    HIRBindingStatement, HIRBlock, HIRBooleanLiteralExpression, HIRCallAuthorization,
-    HIRCoercionExpression, HIRConditionalStatement, HIRControlTransferTargetID, HIRExpression,
-    HIRFunctionCompletion, HIRIntegerLiteralExpression, HIRLocalBinding, HIRMatchDecisionPlan,
-    HIRMatchExpression, HIRMatchPattern, HIRMatchStatement, HIRParameterReferenceExpression,
-    HIRPlace, HIRPlaceProjection, HIRPlaceReadExpression, HIRStatement,
-    HIRTupleElementProjectionExpression, HIRTupleExpression, HIRUnitExpression, LocalBindingID,
-    NormalizationEnvironment, TypeConvertibilityWitness,
+    CheckedTypeTerm, DeclContentKind, DeclRef, HIRArrayCountBase, HIRArrayCountExpression,
+    HIRArrayExpression, HIRAssignmentStatement, HIRBindingPattern, HIRBindingStatement, HIRBlock,
+    HIRBooleanLiteralExpression, HIRCallAuthorization, HIRCoercionExpression,
+    HIRConditionalStatement, HIRControlTransferTargetID, HIRExpression, HIRFunctionCompletion,
+    HIRIntegerLiteralExpression, HIRLocalBinding, HIRMatchDecisionPlan, HIRMatchExpression,
+    HIRMatchPattern, HIRMatchStatement, HIRParameterReferenceExpression, HIRPlace,
+    HIRPlaceProjection, HIRPlaceReadExpression, HIRStatement, HIRTupleElementProjectionExpression,
+    HIRTupleExpression, HIRUnitExpression, LocalBindingID, NormalizationEnvironment,
+    TypeConvertibilityWitness,
 };
 use lace_source::Span;
 
@@ -1353,11 +1354,8 @@ impl CheckedFunctionCFGLowerer {
                 self.lower_tuple_element_projection(projection, lowerer)
             }
             HIRExpression::Tuple(tuple) => self.lower_tuple(tuple, lowerer),
-            HIRExpression::Array(_) | HIRExpression::ArrayCount(_) => {
-                unreachable!(
-                    "Array HIR is rejected by checked-program readiness before CFG lowering"
-                )
-            }
+            HIRExpression::Array(array) => self.lower_array(array, lowerer),
+            HIRExpression::ArrayCount(count) => self.lower_array_count(count, lowerer),
         };
 
         let semantic_flow = lowerer.program.expression_control_flow_summary(expression);
@@ -1401,6 +1399,61 @@ impl CheckedFunctionCFGLowerer {
             result_type,
             Some(tuple.span()),
             GenericLIRInstructionKind::ConstructTuple { elements },
+        ))
+    }
+
+    /// Lowers every Array initializer before publishing its compact value.
+    ///
+    /// This is intentionally parallel to tuple construction only at the value
+    /// level. The result type remains `(N, T)` structure and is never rewritten
+    /// as an N-element type or field list.
+    fn lower_array(
+        &mut self,
+        array: &HIRArrayExpression,
+        lowerer: &mut Lowerer<'_>,
+    ) -> LoweredExpression {
+        let mut elements = Vec::with_capacity(array.elements().len());
+        for element in array.elements() {
+            let LoweredExpression::Continues(element) = self.lower_expression(element, lowerer)
+            else {
+                return LoweredExpression::DoesNotContinue;
+            };
+            elements.push(element);
+        }
+        let result_type = lowerer.lower_checked_type(array.checked_type(), &self.normalization);
+        LoweredExpression::Continues(self.emit_instruction(
+            result_type,
+            Some(array.span()),
+            GenericLIRInstructionKind::ConstructArray { elements },
+        ))
+    }
+
+    /// Preserves value-base evaluation while avoiding any read of a place base.
+    fn lower_array_count(
+        &mut self,
+        count: &HIRArrayCountExpression,
+        lowerer: &mut Lowerer<'_>,
+    ) -> LoweredExpression {
+        let evaluated_base = match count.base() {
+            HIRArrayCountBase::Value(base) => {
+                let LoweredExpression::Continues(base) = self.lower_expression(base, lowerer)
+                else {
+                    return LoweredExpression::DoesNotContinue;
+                };
+                Some(base)
+            }
+            HIRArrayCountBase::Place(_) => None,
+        };
+        let array_type =
+            lowerer.lower_checked_type(count.base().checked_type(), &self.normalization);
+        let result_type = lowerer.lower_checked_type(count.checked_type(), &self.normalization);
+        LoweredExpression::Continues(self.emit_instruction(
+            result_type,
+            Some(count.span()),
+            GenericLIRInstructionKind::ArrayCount {
+                array_type,
+                evaluated_base,
+            },
         ))
     }
 

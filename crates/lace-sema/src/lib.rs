@@ -635,30 +635,6 @@ impl CheckedTypeExpressionOccurrence {
     }
 }
 
-/// One successfully checked Array value with exact source provenance.
-///
-/// Inferred literals have no source expression interpreted as a type, so they
-/// cannot appear in [`CheckedTypeExpressionOccurrence`]. This separate fact
-/// gives downstream representation gates an honest exhaustive seam until
-/// generic LIR can represent Array values directly.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CheckedArrayValueOccurrence {
-    span: Span,
-    checked_type: CheckedTypeTerm,
-}
-
-impl CheckedArrayValueOccurrence {
-    /// Returns the exact value expression that produced the Array.
-    pub fn span(self) -> Span {
-        self.span
-    }
-
-    /// Returns the canonical Array type of the checked value.
-    pub fn checked_type(self) -> CheckedTypeTerm {
-        self.checked_type
-    }
-}
-
 /// Successful semantic output and the identity tables that give its HIR meaning.
 ///
 /// The current driver creates one checked program for each explicit compile
@@ -679,7 +655,6 @@ pub struct CheckedProgram {
     target_description: TargetDescription,
     types: TypeStore,
     checked_type_expressions: Vec<CheckedTypeExpressionOccurrence>,
-    checked_array_values: Vec<CheckedArrayValueOccurrence>,
     /// Canonical nominal naming retained for selected post-check materialization.
     ///
     /// Production semantic checking currently materializes every demanded type
@@ -770,14 +745,6 @@ impl CheckedProgram {
         &self,
     ) -> impl Iterator<Item = CheckedTypeExpressionOccurrence> + '_ {
         self.checked_type_expressions.iter().copied()
-    }
-
-    /// Iterates checked Array value expressions in semantic publication order.
-    ///
-    /// This inventory complements written type occurrences: a context-free
-    /// literal can infer Array meaning without any `Array<...>` source syntax.
-    pub fn checked_array_values(&self) -> impl Iterator<Item = CheckedArrayValueOccurrence> + '_ {
-        self.checked_array_values.iter().copied()
     }
 
     /// Returns the program-owned declaration inventory.
@@ -4489,7 +4456,6 @@ struct SemanticChecker<'syntax> {
     /// each consumer chooses the semantic diagnostic unit appropriate to its
     /// boundary rather than changing this lossless source inventory.
     checked_type_expressions: Vec<CheckedTypeExpressionOccurrence>,
-    checked_array_values: Vec<CheckedArrayValueOccurrence>,
     solver: solver::Solver,
     declarations: DeclarationIndex,
     enums: EnumStore,
@@ -4810,7 +4776,6 @@ impl<'syntax> SemanticChecker<'syntax> {
             type_presentation,
             types,
             checked_type_expressions: Vec::new(),
-            checked_array_values: Vec::new(),
             solver,
             declarations,
             enums,
@@ -11366,7 +11331,6 @@ impl<'syntax> SemanticChecker<'syntax> {
                 target_description: self.target_description,
                 types: self.types,
                 checked_type_expressions: self.checked_type_expressions,
-                checked_array_values: self.checked_array_values,
                 type_presentation: self.type_presentation,
                 declarations: self.declarations,
                 enums: self.enums,

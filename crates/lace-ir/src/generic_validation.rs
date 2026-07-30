@@ -506,6 +506,18 @@ impl<'program> FunctionValidator<'program> {
             GenericLIRInstructionKind::ConstructTuple { elements } => {
                 self.validate_tuple_construction(instruction.result_type(), elements, use_location)
             }
+            GenericLIRInstructionKind::ConstructArray { elements } => {
+                self.validate_array_construction(instruction.result_type(), elements, use_location)
+            }
+            GenericLIRInstructionKind::ArrayCount {
+                array_type,
+                evaluated_base,
+            } => self.validate_array_count(
+                instruction.result_type(),
+                *array_type,
+                *evaluated_base,
+                use_location,
+            ),
             GenericLIRInstructionKind::ProjectTupleElement { base, ordinal } => self
                 .validate_tuple_element_projection(
                     instruction.result_type(),
@@ -600,6 +612,65 @@ impl<'program> FunctionValidator<'program> {
                 self.type_shape(actual_type).0,
                 expected_type,
                 "a tuple construction element has its ordinal's exact structural type",
+            );
+        }
+    }
+
+    /// Proves exact cardinality and homogeneous element initialization.
+    fn validate_array_construction(
+        &self,
+        result_type: GenericLIRType,
+        elements: &[GenericLIRValueID],
+        use_location: ValueUseLocation,
+    ) {
+        let RuntimeType(TermShape::ArrayType {
+            count,
+            element: element_type,
+        }) = self.type_shape(result_type)
+        else {
+            panic!("an Array construction result has a structural Array type")
+        };
+        let TermShape::Concrete(ConcreteShape::SignedInteger { value: count, .. }) = *count else {
+            panic!("a source Array construction has one concrete cardinality")
+        };
+        assert_eq!(
+            usize::try_from(count).ok(),
+            Some(elements.len()),
+            "an Array construction supplies exactly its structural count",
+        );
+        for element in elements {
+            let actual_type = self.require_available_value(*element, use_location);
+            assert_eq!(
+                self.type_shape(actual_type).0,
+                *element_type,
+                "every Array construction element has the exact structural element type",
+            );
+        }
+    }
+
+    /// Proves type-derived count and optional value-base provenance.
+    fn validate_array_count(
+        &self,
+        result_type: GenericLIRType,
+        array_type: GenericLIRType,
+        evaluated_base: Option<GenericLIRValueID>,
+        use_location: ValueUseLocation,
+    ) {
+        assert_eq!(
+            self.type_shape(result_type),
+            RuntimeType::builtin(GenericLIRBuiltinType::Int),
+            "an Array count has the canonical Lace Int result type",
+        );
+        assert!(
+            matches!(self.type_shape(array_type).0, TermShape::ArrayType { .. }),
+            "an Array count retains one structural Array type",
+        );
+        if let Some(base) = evaluated_base {
+            let base_type = self.require_available_value(base, use_location);
+            self.assert_same_type(
+                base_type,
+                array_type,
+                "an evaluated Array count base has its retained structural type",
             );
         }
     }
@@ -1586,6 +1657,10 @@ enum TermShape {
     TupleType {
         elements: Vec<TermShape>,
     },
+    ArrayType {
+        count: Box<TermShape>,
+        element: Box<TermShape>,
+    },
     TargetPointerType {
         constructor: crate::GenericLIRTargetPointerConstructorDeclarationID,
         pointee: Box<TermShape>,
@@ -1770,6 +1845,15 @@ impl<'program> GenericLIRInhabitationAnalysis<'program> {
             TermShape::TupleType { elements } => {
                 GenericLIRInhabitationRule::Product(elements.clone())
             }
+            TermShape::ArrayType { count, element } => match count.as_ref() {
+                TermShape::Concrete(ConcreteShape::SignedInteger { value: 0, .. }) => {
+                    GenericLIRInhabitationRule::Product(Vec::new())
+                }
+                TermShape::Concrete(ConcreteShape::SignedInteger { .. }) => {
+                    GenericLIRInhabitationRule::Product(vec![element.as_ref().clone()])
+                }
+                _ => GenericLIRInhabitationRule::ConservativePossibility,
+            },
             TermShape::Concrete(ConcreteShape::NominalStructType(structure)) => {
                 let Some(definition) = self.program.struct_definition(*structure) else {
                     return GenericLIRInhabitationRule::ConservativePossibility;
@@ -1942,6 +2026,10 @@ fn substitute_term_shape(
                     .map(|element| substitute(element, substitutions, resolving))
                     .collect(),
             },
+            TermShape::ArrayType { count, element } => TermShape::ArrayType {
+                count: Box::new(substitute(count, substitutions, resolving)),
+                element: Box::new(substitute(element, substitutions, resolving)),
+            },
             TermShape::TargetPointerType {
                 constructor,
                 pointee,
@@ -2103,6 +2191,10 @@ impl<'program, 'substitutions> TermInstantiator<'program, 'substitutions> {
                     .iter()
                     .map(|element| self.instantiate(element.term()))
                     .collect(),
+            },
+            GenericLIRCompileTimeTermKind::ArrayType { count, element } => TermShape::ArrayType {
+                count: Box::new(self.instantiate(*count)),
+                element: Box::new(self.instantiate(element.term())),
             },
             GenericLIRCompileTimeTermKind::TargetPointerType {
                 constructor,
@@ -2314,6 +2406,93 @@ mod tests {
             function_named(&program, "integer").return_type();
 
         assert_function_is_well_formed(&program, &truth);
+    }
+
+    #[test]
+    #[should_panic(expected = "an Array construction result has a structural Array type")]
+    fn array_construction_rejects_a_non_array_result_type() {
+        let program = lower_with_core(array_validation_fixture());
+        let mut make = function_named(&program, "make").clone();
+        array_instruction_mut(&mut make, ArrayCase::Construct).result_type =
+            function_named(&program, "count").return_type();
+
+        assert_function_is_well_formed(&program, &make);
+    }
+
+    #[test]
+    #[should_panic(expected = "an Array construction supplies exactly its structural count")]
+    fn array_construction_rejects_the_wrong_arity() {
+        let program = lower_with_core(array_validation_fixture());
+        let mut make = function_named(&program, "make").clone();
+        let GenericLIRInstructionKind::ConstructArray { elements } =
+            &mut array_instruction_mut(&mut make, ArrayCase::Construct).kind
+        else {
+            unreachable!("the helper selected an Array construction")
+        };
+        elements.pop();
+
+        assert_function_is_well_formed(&program, &make);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "every Array construction element has the exact structural element type"
+    )]
+    fn array_construction_rejects_a_wrong_typed_element() {
+        let program = lower_with_core(array_validation_fixture());
+        let mut make = function_named(&program, "make").clone();
+        let marker = make.parameters[2].value;
+        let GenericLIRInstructionKind::ConstructArray { elements } =
+            &mut array_instruction_mut(&mut make, ArrayCase::Construct).kind
+        else {
+            unreachable!("the helper selected an Array construction")
+        };
+        elements[0] = marker;
+
+        assert_function_is_well_formed(&program, &make);
+    }
+
+    #[test]
+    #[should_panic(expected = "an Array count has the canonical Lace Int result type")]
+    fn array_count_rejects_a_non_int_result_type() {
+        let program = lower_with_core(array_validation_fixture());
+        let mut count = function_named(&program, "count").clone();
+        array_instruction_mut(&mut count, ArrayCase::Count).result_type =
+            function_named(&program, "make").parameters[0].type_;
+
+        assert_function_is_well_formed(&program, &count);
+    }
+
+    #[test]
+    #[should_panic(expected = "an Array count retains one structural Array type")]
+    fn array_count_rejects_a_non_array_descriptor() {
+        let program = lower_with_core(array_validation_fixture());
+        let mut count = function_named(&program, "count").clone();
+        let scalar_type = count.parameters[0].type_;
+        let GenericLIRInstructionKind::ArrayCount { array_type, .. } =
+            &mut array_instruction_mut(&mut count, ArrayCase::Count).kind
+        else {
+            unreachable!("the helper selected an Array count")
+        };
+        *array_type = scalar_type;
+
+        assert_function_is_well_formed(&program, &count);
+    }
+
+    #[test]
+    #[should_panic(expected = "an evaluated Array count base has its retained structural type")]
+    fn array_count_rejects_a_wrong_typed_evaluated_base() {
+        let program = lower_with_core(array_validation_fixture());
+        let mut count = function_named(&program, "count").clone();
+        let scalar = count.parameters[0].value;
+        let GenericLIRInstructionKind::ArrayCount { evaluated_base, .. } =
+            &mut array_instruction_mut(&mut count, ArrayCase::Count).kind
+        else {
+            unreachable!("the helper selected an Array count")
+        };
+        *evaluated_base = Some(scalar);
+
+        assert_function_is_well_formed(&program, &count);
     }
 
     #[test]
@@ -3384,6 +3563,44 @@ mod tests {
          func unit(value: Unit) -> Unit { return value }\n"
     }
 
+    fn array_validation_fixture() -> &'static str {
+        "func make(first: Int32, second: Int32, marker: Unit) -> Array<2, Int32> {\n\
+             return [first, second]\n\
+         }\n\
+         func count(first: Int32, second: Int32) -> Int {\n\
+             return make(first, second, ()).count\n\
+         }\n"
+    }
+
+    #[derive(Clone, Copy)]
+    enum ArrayCase {
+        Construct,
+        Count,
+    }
+
+    fn array_instruction_mut(
+        function: &mut GenericLIRFunction,
+        expected: ArrayCase,
+    ) -> &mut GenericLIRInstruction {
+        function
+            .blocks
+            .iter_mut()
+            .flat_map(|block| &mut block.instructions)
+            .find(|instruction| {
+                matches!(
+                    (&instruction.kind, expected),
+                    (
+                        GenericLIRInstructionKind::ConstructArray { .. },
+                        ArrayCase::Construct
+                    ) | (
+                        GenericLIRInstructionKind::ArrayCount { .. },
+                        ArrayCase::Count
+                    )
+                )
+            })
+            .expect("the fixture should contain the requested Array operation")
+    }
+
     fn lower(text: &str) -> GenericLIRProgram {
         let fixture = crate::semantic_test_support::StandardKernelModule::parse(
             "generic-validation-unit.lace",
@@ -3393,5 +3610,17 @@ mod tests {
             .expect("the generic validation fixture should pass semantic checking");
         crate::lower_checked_program(&checked)
             .expect("the struct-free validation fixture should lower to generic LIR")
+    }
+
+    fn lower_with_core(text: &str) -> GenericLIRProgram {
+        let fixture = crate::semantic_test_support::StandardCoreModule::parse(
+            "generic-array-validation-unit.lace",
+            text,
+        );
+        let checked = fixture
+            .check()
+            .expect("the generic Array validation fixture should pass semantic checking");
+        crate::lower_checked_program(&checked)
+            .expect("the generic Array validation fixture should lower to generic LIR")
     }
 }

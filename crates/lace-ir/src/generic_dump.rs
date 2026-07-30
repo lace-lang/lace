@@ -651,6 +651,20 @@ impl<'program> GenericLIRTreeDumper<'program> {
                     .join(", ");
                 self.line(format_args!("{result} = tuple({elements}) : {result_type}"));
             }
+            GenericLIRInstructionKind::ConstructArray { elements } => {
+                let elements = elements
+                    .iter()
+                    .map(|element| value_name(*element))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.line(format_args!("{result} = array({elements}) : {result_type}"));
+            }
+            GenericLIRInstructionKind::ArrayCount { array_type, .. } => {
+                let array_type = self.render_type(*array_type);
+                self.line(format_args!(
+                    "{result} = array count {array_type} : {result_type}"
+                ));
+            }
             GenericLIRInstructionKind::ProjectTupleElement { base, ordinal } => {
                 self.line(format_args!(
                     "{result} = project tuple[{ordinal}] from {} : {result_type}",
@@ -926,6 +940,13 @@ impl<'program> GenericLIRTreeDumper<'program> {
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!("Tuple<{elements}>")
+            }
+            GenericLIRCompileTimeTermKind::ArrayType { count, element } => {
+                format!(
+                    "Array<{}, {}>",
+                    self.render_term(*count),
+                    self.render_type(*element),
+                )
             }
             GenericLIRCompileTimeTermKind::TargetPointerType {
                 constructor,

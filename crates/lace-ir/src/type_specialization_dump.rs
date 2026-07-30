@@ -271,6 +271,20 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                         writeln!(output, "    %{result} = tuple({elements}) : {type_}")
                             .expect("writing to a string cannot fail");
                     }
+                    TypeSpecializedInstructionKind::ConstructArray { elements } => {
+                        let elements = elements
+                            .iter()
+                            .map(|element| format!("%{}", element.index()))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        writeln!(output, "    %{result} = array({elements}) : {type_}")
+                            .expect("writing to a string cannot fail");
+                    }
+                    TypeSpecializedInstructionKind::ArrayCount { array_type, .. } => {
+                        let array_type = format_term(draft.source, draft.plan, array_type.term());
+                        writeln!(output, "    %{result} = array count {array_type} : {type_}")
+                            .expect("writing to a string cannot fail");
+                    }
                     TypeSpecializedInstructionKind::ProjectTupleElement { base, ordinal } => {
                         writeln!(
                             output,

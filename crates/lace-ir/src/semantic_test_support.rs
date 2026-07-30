@@ -8,6 +8,13 @@
 //! checker operation that grants authority.
 
 use lace_literate::TokenRange;
+#[cfg(test)]
+use lace_sema::{
+    check_semantic_program, CheckedProgram, EnvironmentModuleRole, EnvironmentModuleSyntaxInput,
+    KnownEnvironmentModule, LogicalModuleSyntaxInput, ModuleSyntaxInput, ParsedScrapSyntaxInput,
+    PreludeSyntaxInput, SemanticProgramCheckError, SemanticProgramInput, EMBEDDED_PRELUDE_SOURCE,
+    EMBEDDED_PRELUDE_SOURCE_NAME,
+};
 use lace_sema::{KernelSyntaxInput, EMBEDDED_KERNEL_SOURCE, EMBEDDED_KERNEL_SOURCE_NAME};
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::ModuleSyntax;
@@ -45,6 +52,79 @@ impl StandardKernelModule {
     /// Returns the ordinary module paired with the kernel.
     pub(crate) fn module(&self) -> &ModuleSyntax {
         &self.module
+    }
+}
+
+/// One ordinary module checked with the standard kernel, prelude, and Core.
+///
+/// Structural compiler vocabulary is authority-bearing environment input, not
+/// ordinary test source. White-box LIR fixtures that use `Array` therefore need
+/// the same layered construction as the driver rather than copying the
+/// declaration or relying on spelling. This owner keeps every parsed component
+/// alive and exposes one operation that assembles their borrowed syntax views.
+#[cfg(test)]
+pub(crate) struct StandardCoreModule {
+    _sources: SourceManager,
+    kernel: ModuleSyntax,
+    prelude: ModuleSyntax,
+    core: ModuleSyntax,
+    module: ModuleSyntax,
+}
+
+#[cfg(test)]
+impl StandardCoreModule {
+    const CORE_SOURCE: &'static str = include_str!("../../../stdlib/core.lace");
+
+    /// Parses dependencies in authority order and the ordinary module last.
+    pub(crate) fn parse(source_name: &str, text: &str) -> Self {
+        let mut sources = SourceManager::new();
+        let kernel = parse_plain_module(
+            &mut sources,
+            EMBEDDED_KERNEL_SOURCE_NAME,
+            EMBEDDED_KERNEL_SOURCE,
+        );
+        let prelude = parse_plain_module(
+            &mut sources,
+            EMBEDDED_PRELUDE_SOURCE_NAME,
+            EMBEDDED_PRELUDE_SOURCE,
+        );
+        let core = parse_plain_module(&mut sources, "<lace-core>", Self::CORE_SOURCE);
+        let module = parse_plain_module(&mut sources, source_name, text);
+
+        Self {
+            _sources: sources,
+            kernel,
+            prelude,
+            core,
+            module,
+        }
+    }
+
+    /// Checks the module with authenticated Core automatically in scope.
+    pub(crate) fn check(&self) -> Result<CheckedProgram, SemanticProgramCheckError> {
+        let core_chunks = [ModuleSyntaxInput::new(0, &self.core)];
+        let primary_chunks = [ModuleSyntaxInput::new(0, &self.module)];
+        let environment_modules = [EnvironmentModuleSyntaxInput::new(
+            EnvironmentModuleRole::Core,
+            LogicalModuleSyntaxInput::new("Core", &core_chunks),
+        )];
+        let known = [KnownEnvironmentModule::new(
+            EnvironmentModuleRole::Core,
+            "Core",
+        )];
+        let available = [EnvironmentModuleRole::Core];
+        check_semantic_program(
+            KernelSyntaxInput::new(&self.kernel),
+            SemanticProgramInput::new(
+                Some(PreludeSyntaxInput::new(&self.prelude)),
+                &environment_modules,
+                LogicalModuleSyntaxInput::new("application", &primary_chunks),
+                ParsedScrapSyntaxInput::empty(),
+            )
+            .with_known_environment_modules(&known)
+            .with_available_environment_modules(&available)
+            .with_automatic_environment_imports(&available),
+        )
     }
 }
 

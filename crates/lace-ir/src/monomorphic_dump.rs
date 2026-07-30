@@ -267,6 +267,20 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
                         writeln!(output, "    %{result} = tuple({elements}) : {type_}")
                             .expect("writing to a string cannot fail");
                     }
+                    MonomorphicLIRInstructionKind::ConstructArray { elements } => {
+                        let elements = elements
+                            .iter()
+                            .map(|element| format!("%{}", element.index()))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        writeln!(output, "    %{result} = array({elements}) : {type_}")
+                            .expect("writing to a string cannot fail");
+                    }
+                    MonomorphicLIRInstructionKind::ArrayCount { array, .. } => {
+                        let array_type = format_type(program, MonomorphicLIRType::Array(*array));
+                        writeln!(output, "    %{result} = array count {array_type} : {type_}")
+                            .expect("writing to a string cannot fail");
+                    }
                     MonomorphicLIRInstructionKind::ProjectTupleElement { base, ordinal } => {
                         writeln!(
                             output,
@@ -518,6 +532,16 @@ fn format_type(program: &MonomorphicLIRProgram, type_: MonomorphicLIRType) -> St
                     .map(|element| format_type(program, *element))
                     .collect::<Vec<_>>()
                     .join(", ")
+            )
+        }
+        MonomorphicLIRType::Array(array) => {
+            let array = program
+                .array_type(array)
+                .expect("a rendered Array type belongs to its monomorphic program");
+            format!(
+                "Array<{}, {}>",
+                array.count(),
+                format_type(program, array.element()),
             )
         }
         MonomorphicLIRType::Struct(structure) => {

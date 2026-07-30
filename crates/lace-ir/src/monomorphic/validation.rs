@@ -23,8 +23,9 @@ use super::{
     MonomorphicLIRForeignFunctionID, MonomorphicLIRForeignSymbolContractID, MonomorphicLIRFunction,
     MonomorphicLIRFunctionID, MonomorphicLIRIncomingOperand, MonomorphicLIRInstruction,
     MonomorphicLIRInstructionKind, MonomorphicLIRProgram, MonomorphicLIRStructID,
-    MonomorphicLIRTargetIntegerType, MonomorphicLIRTargetOperationKind,
-    MonomorphicLIRTerminatorKind, MonomorphicLIRType, MonomorphicLIRValueID,
+    MonomorphicLIRStructuralType, MonomorphicLIRTargetIntegerType,
+    MonomorphicLIRTargetOperationKind, MonomorphicLIRTerminatorKind, MonomorphicLIRType,
+    MonomorphicLIRValueID,
 };
 use crate::{LIRForeignABIResult, LIRForeignABIValueType};
 
@@ -74,9 +75,9 @@ impl MonomorphicLIRProgram {
     pub(super) fn assert_structural_invariants(&self) {
         self.assert_external_callable_invariants();
 
-        // Structural tuple identities are canonical by shape and ordered
-        // child-first. Validate that arena before any signature or instruction
-        // is allowed to rely on a compact tuple handle.
+        // Kind-local arenas prove canonical shape identity. The combined
+        // structural ledger below, rather than either arena's local ordinal,
+        // proves child-first ordering across mixed tuple/Array nesting.
         let mut tuple_shapes = HashMap::new();
         for (index, tuple) in self.tuple_types.iter().enumerate() {
             assert_eq!(
@@ -95,15 +96,69 @@ impl MonomorphicLIRProgram {
                 "equal structural tuple shapes share one canonical identity"
             );
             for element in &tuple.elements {
-                self.assert_type_belongs(*element);
-                if let MonomorphicLIRType::Tuple(child) = element {
+                self.assert_logical_type_belongs(*element);
+            }
+        }
+        let mut array_shapes = HashMap::new();
+        for (index, array) in self.array_types.iter().enumerate() {
+            assert_eq!(
+                array.id,
+                super::MonomorphicLIRArrayID::new(self.id, index),
+                "a sealed Array occupies its program-owned arena position"
+            );
+            assert!(array.count >= 0, "a sealed Array count is nonnegative");
+            self.assert_logical_type_belongs(array.element);
+            assert!(
+                array_shapes
+                    .insert((array.count, array.element), array.id)
+                    .is_none(),
+                "equal fixed-array shapes share one canonical identity"
+            );
+        }
+
+        let mut structural_positions = HashMap::new();
+        for (position, structural) in self.structural_types.iter().enumerate() {
+            assert!(
+                structural_positions.insert(*structural, position).is_none(),
+                "each structural identity appears once in dependency order"
+            );
+            let children: &[MonomorphicLIRType] = match structural {
+                MonomorphicLIRStructuralType::Tuple(tuple) => self
+                    .tuple_type(*tuple)
+                    .expect("a structural tuple ledger entry belongs to this program")
+                    .elements(),
+                MonomorphicLIRStructuralType::Array(array) => std::slice::from_ref(
+                    &self
+                        .array_type(*array)
+                        .expect("a structural Array ledger entry belongs to this program")
+                        .element,
+                ),
+            };
+            for child in children {
+                let child = match child {
+                    MonomorphicLIRType::Tuple(tuple) => {
+                        Some(MonomorphicLIRStructuralType::Tuple(*tuple))
+                    }
+                    MonomorphicLIRType::Array(array) => {
+                        Some(MonomorphicLIRStructuralType::Array(*array))
+                    }
+                    _ => None,
+                };
+                if let Some(child) = child {
                     assert!(
-                        child.index() < index,
-                        "a nested tuple descriptor precedes its parent shape"
+                        structural_positions
+                            .get(&child)
+                            .is_some_and(|child_position| *child_position < position),
+                        "a structural child descriptor precedes its parent"
                     );
                 }
             }
         }
+        assert_eq!(
+            structural_positions.len(),
+            self.tuple_types.len() + self.array_types.len(),
+            "the combined ledger contains every retained tuple and Array exactly once",
+        );
 
         for (index, definition) in self.enum_definitions.iter().enumerate() {
             assert_eq!(
@@ -166,7 +221,7 @@ impl MonomorphicLIRProgram {
                         slot.type_expression_span,
                         "a sealed case span contains each written payload type",
                     );
-                    self.assert_type_belongs(slot.declared_type);
+                    self.assert_logical_type_belongs(slot.declared_type);
                     assert_eq!(
                         self.enum_payload_slot(slot.id).map(|stored| stored.id),
                         Some(slot.id),
@@ -235,7 +290,7 @@ impl MonomorphicLIRProgram {
                     names.insert(field.name.as_str()),
                     "a sealed nominal definition has unique field names"
                 );
-                self.assert_type_belongs(field.type_);
+                self.assert_logical_type_belongs(field.type_);
             }
         }
         for (index, function) in self.functions.iter().enumerate() {
@@ -451,6 +506,7 @@ impl MonomorphicLIRProgram {
             | MonomorphicLIRType::Int
             | MonomorphicLIRType::Int32
             | MonomorphicLIRType::Tuple(_)
+            | MonomorphicLIRType::Array(_)
             | MonomorphicLIRType::Enum(_)
             | MonomorphicLIRType::Struct(_) => {
                 panic!("a sealed foreign signature contains only admitted ABI carriers and Unit")
@@ -458,17 +514,26 @@ impl MonomorphicLIRProgram {
         }
     }
 
-    /// Proves that any nominal type resolves in this exact sealed program.
+    /// Proves ownership and any physical capability promised by a runtime type.
     fn assert_type_belongs(&self, type_: MonomorphicLIRType) {
+        self.assert_logical_type_belongs(type_);
+        self.assert_runtime_leaf_capability(type_);
+    }
+
+    /// Proves that one logical type resolves in this exact sealed program.
+    ///
+    /// Complete nominal payloads and structural descriptors may retain a child
+    /// that no executable path stores. Ownership remains mandatory there, but
+    /// optional target-layout capabilities do not. Runtime roots separately
+    /// traverse their reachable children and re-establish those capabilities.
+    fn assert_logical_type_belongs(&self, type_: MonomorphicLIRType) {
         match type_ {
-            MonomorphicLIRType::TargetInteger(type_) => {
-                self.target_integer_layout(type_)
-                    .expect("a sealed target integer has ABI facts in its selected target");
-            }
-            MonomorphicLIRType::TargetPointer(type_) => {
-                self.target_pointer_layout(type_)
-                    .expect("a sealed target pointer has ABI facts in its selected target");
-            }
+            MonomorphicLIRType::TargetInteger(_)
+            | MonomorphicLIRType::TargetPointer(_)
+            | MonomorphicLIRType::Int
+            | MonomorphicLIRType::Bool
+            | MonomorphicLIRType::Unit
+            | MonomorphicLIRType::Int32 => {}
             MonomorphicLIRType::Struct(structure) => {
                 self.struct_definition(structure)
                     .expect("a sealed nominal type belongs to its monomorphic program");
@@ -481,12 +546,36 @@ impl MonomorphicLIRProgram {
                 self.tuple_type(tuple)
                     .expect("a sealed structural tuple belongs to its monomorphic program");
             }
+            MonomorphicLIRType::Array(array) => {
+                self.array_type(array)
+                    .expect("a sealed structural Array belongs to its monomorphic program");
+            }
+        }
+    }
+
+    /// Proves target evidence for a scalar or pointer used at runtime.
+    fn assert_runtime_leaf_capability(&self, type_: MonomorphicLIRType) {
+        match type_ {
+            MonomorphicLIRType::TargetInteger(type_) => {
+                self.target_integer_layout(type_)
+                    .expect("a sealed target integer has ABI facts in its selected target");
+            }
+            MonomorphicLIRType::TargetPointer(type_) => {
+                self.target_pointer_layout(type_)
+                    .expect("a sealed target pointer has ABI facts in its selected target");
+            }
             MonomorphicLIRType::Int => {
                 self.target_description
                     .lace_data_layout()
                     .expect("a sealed Lace Int has selected-target data layout");
             }
-            MonomorphicLIRType::Bool | MonomorphicLIRType::Unit | MonomorphicLIRType::Int32 => {}
+            MonomorphicLIRType::Bool
+            | MonomorphicLIRType::Unit
+            | MonomorphicLIRType::Int32
+            | MonomorphicLIRType::Struct(_)
+            | MonomorphicLIRType::Enum(_)
+            | MonomorphicLIRType::Tuple(_)
+            | MonomorphicLIRType::Array(_) => {}
         }
     }
 
@@ -632,6 +721,7 @@ fn visit_contained_type(
     enum_states: &mut [NominalTraversalState],
     struct_states: &mut [NominalTraversalState],
 ) {
+    program.assert_runtime_leaf_capability(type_);
     match type_ {
         MonomorphicLIRType::Struct(contained) => {
             visit_struct_definition(program, contained, enum_states, struct_states);
@@ -649,6 +739,18 @@ fn visit_contained_type(
             );
             for element in tuple.elements() {
                 visit_contained_type(program, *element, enum_states, struct_states);
+            }
+        }
+        MonomorphicLIRType::Array(array) => {
+            let array = program
+                .array_type(array)
+                .expect("nominal containment traverses program-owned Array shapes");
+            assert!(
+                array.requires_runtime_layout,
+                "every Array reached from a runtime-layout root carries physical-layout evidence",
+            );
+            if array.requires_element_runtime_layout() {
+                visit_contained_type(program, array.element(), enum_states, struct_states);
             }
         }
         MonomorphicLIRType::Bool
@@ -1108,6 +1210,7 @@ impl<'program> FunctionValidator<'program> {
                     | MonomorphicLIRType::Unit
                     | MonomorphicLIRType::TargetPointer(_)
                     | MonomorphicLIRType::Tuple(_)
+                    | MonomorphicLIRType::Array(_)
                     | MonomorphicLIRType::Enum(_)
                     | MonomorphicLIRType::Struct(_) => {
                         panic!("a sealed integer constant has an integer result type")
@@ -1132,6 +1235,47 @@ impl<'program> FunctionValidator<'program> {
                         self.require_available_value(*element, use_location),
                         *expected_type,
                         "a tuple construction operand has its structural element type"
+                    );
+                }
+            }
+            MonomorphicLIRInstructionKind::ConstructArray { elements } => {
+                let MonomorphicLIRType::Array(array) = instruction.result_type else {
+                    panic!("a sealed Array construction has a structural Array result type")
+                };
+                let array = self
+                    .program
+                    .array_type(array)
+                    .expect("an Array construction result belongs to its sealed program");
+                assert_eq!(
+                    usize::try_from(array.count).ok(),
+                    Some(elements.len()),
+                    "an Array construction supplies exactly its closed cardinality",
+                );
+                for element in elements {
+                    assert_eq!(
+                        self.require_available_value(*element, use_location),
+                        array.element,
+                        "an Array construction operand has its structural element type",
+                    );
+                }
+            }
+            MonomorphicLIRInstructionKind::ArrayCount {
+                array,
+                evaluated_base,
+            } => {
+                assert_eq!(
+                    instruction.result_type,
+                    MonomorphicLIRType::Int,
+                    "a sealed Array count has the canonical Lace Int result type",
+                );
+                self.program
+                    .array_type(*array)
+                    .expect("an Array count type belongs to its sealed program");
+                if let Some(base) = evaluated_base {
+                    assert_eq!(
+                        self.require_available_value(*base, use_location),
+                        MonomorphicLIRType::Array(*array),
+                        "an evaluated Array count base has its retained structural type",
                     );
                 }
             }
@@ -1644,6 +1788,8 @@ fn visit_branch_destinations(
     }
 }
 
+#[cfg(test)]
+mod array_contract;
 #[cfg(test)]
 mod cfg_contract;
 #[cfg(test)]

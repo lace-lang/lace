@@ -863,15 +863,13 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
     }
 
-    /// Publishes one checked value and its honest runtime-readiness occurrence.
+    /// Publishes one checked value after cardinality and element validation.
     fn publish_array_expression(
         &mut self,
         span: Span,
         elements: Vec<HIRExpression>,
         checked_type: CheckedTypeTerm,
     ) -> HIRExpression {
-        self.checked_array_values
-            .push(super::CheckedArrayValueOccurrence { span, checked_type });
         HIRExpression::Array(Box::new(HIRArrayExpression::new(
             &self.types,
             span,

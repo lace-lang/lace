@@ -18,10 +18,14 @@
 //! preserves their ordered, label-sensitive identity through specialization
 //! without claiming that executable function values, indirect calls, or a
 //! native function-value ABI are available.
-//! Structural tuple types use the same recursive term model without acquiring a
-//! declaration identity. Their executable operations retain ordered logical
-//! elements and ordinals, while physical product layout remains outside generic
-//! LIR.
+//! Structural product types use the same recursive term model without
+//! acquiring declaration identities. Tuples retain their ordered logical
+//! elements, while fixed Arrays retain one count term and one element type
+//! rather than expanding `N` copies of that type. Their executable operations
+//! retain logical operands, ordinals, and the distinction between evaluating a
+//! count base and merely designating a place. Generic LIR selects no physical
+//! product layout: a symbolic Array count remains available for specialization,
+//! and later phases decide whether a closed shape needs storage at all.
 //! Target-owned type identities follow the same metadata/runtime split.
 //! Generic LIR preserves carriers and recursive `C.Ptr<T>` applications as
 //! structural compile-time terms, while the authenticated declarations that
@@ -1547,6 +1551,25 @@ impl GenericLIRProgram {
                         .expect("tuple element types belong to their generic LIR program");
                 }
             }
+            GenericLIRCompileTimeTermKind::ArrayType { count, element } => {
+                let count = self
+                    .term(*count)
+                    .expect("Array counts belong to their generic LIR program");
+                let GenericLIRCompileTimeTermType::Known(count_type) = count.type_descriptor()
+                else {
+                    panic!("an Array count has a known runtime Int type")
+                };
+                assert!(matches!(
+                    self.term(count_type.term())
+                        .expect("an Array count type belongs to its generic LIR program")
+                        .kind(),
+                    GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::BuiltinType(
+                        GenericLIRBuiltinType::Int
+                    ))
+                ));
+                self.term(element.term())
+                    .expect("Array element types belong to their generic LIR program");
+            }
             GenericLIRCompileTimeTermKind::TargetPointerType {
                 constructor,
                 pointee,
@@ -1626,6 +1649,10 @@ impl GenericLIRProgram {
                 for element in elements {
                     self.assert_term_is_acyclic(element.term(), states);
                 }
+            }
+            GenericLIRCompileTimeTermKind::ArrayType { count, element } => {
+                self.assert_term_is_acyclic(*count, states);
+                self.assert_term_is_acyclic(element.term(), states);
             }
             GenericLIRCompileTimeTermKind::IntrinsicApplication { arguments, .. }
             | GenericLIRCompileTimeTermKind::Specialization { arguments, .. } => {
@@ -2206,6 +2233,9 @@ fn foreign_abi_value_type_for_logical_type(
         GenericLIRCompileTimeTermKind::TupleType { .. } => {
             panic!("checked foreign signatures exclude structural tuple types")
         }
+        GenericLIRCompileTimeTermKind::ArrayType { .. } => {
+            panic!("checked foreign signatures exclude fixed-array types")
+        }
         _ => panic!("checked foreign signatures contain only Unit or target-owned object types"),
     }
 }
@@ -2605,6 +2635,17 @@ pub enum GenericLIRCompileTimeTermKind {
     TupleType {
         /// Ordered logical element types.
         elements: Vec<GenericLIRType>,
+    },
+    /// One compact fixed-array type with a compile-time count and element type.
+    ///
+    /// The `Int` count may retain a rigid binder until specialization. The
+    /// element type occurs exactly once independent of that value; no lowering
+    /// phase may expand this form into synthesized fields or repeated children.
+    ArrayType {
+        /// The normalized compile-time cardinality term.
+        count: GenericLIRCompileTimeTermID,
+        /// The one logical element type shared by every index.
+        element: GenericLIRType,
     },
     /// A structural application of an authenticated target-pointer constructor.
     ///
@@ -3832,6 +3873,26 @@ pub enum GenericLIRInstructionKind {
     ConstructTuple {
         /// Ordered logical element values.
         elements: Vec<GenericLIRValueID>,
+    },
+    /// Produces one complete fixed-array value from source-ordered elements.
+    ///
+    /// The compact result type is the sole authority for cardinality and
+    /// element type. This operation never invents fields or an address-backed
+    /// representation.
+    ConstructArray {
+        /// Ordered logical element values.
+        elements: Vec<GenericLIRValueID>,
+    },
+    /// Produces an Array type's compile-time cardinality as runtime `Int`.
+    ///
+    /// A value base is evaluated exactly once and retained to prove that
+    /// ordering. A place base contributes no value because designating storage
+    /// for `.count` must not load, copy, or move the aggregate.
+    ArrayCount {
+        /// The exact structural Array type whose cardinality is observed.
+        array_type: GenericLIRType,
+        /// The evaluated value base, or `None` for a place designation.
+        evaluated_base: Option<GenericLIRValueID>,
     },
     /// Selects one logical element from an already-evaluated tuple value.
     ProjectTupleElement {

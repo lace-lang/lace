@@ -52,6 +52,11 @@ pub fn generate_target_artifact_with_llvm(
     lir_program: &MonomorphicLIRProgram,
     target_artifact_format: TargetArtifactFormat,
 ) -> Result<TargetArtifact, LLVMCodeGenerationError> {
+    // Reject a valid but not-yet-lowered structural family before allocating
+    // LLVM state or entering layout code whose exhaustive Array arms are
+    // guarded by this capability proof.
+    array_readiness::validate_array_readiness(lir_program)?;
+
     // First join the separately sealed Lace and foreign inventories under
     // LLVM's one global namespace. Failure here is a structured unsupported
     // request, never an assertion inside private declaration lowering.
@@ -84,6 +89,7 @@ pub fn generate_target_artifact_with_llvm(
 // The three responsibilities are implemented as separate submodules so their
 // contracts remain explicit at the orchestration boundary:
 
+mod array_readiness;
 mod backend_target;
 mod llvm_global_namespace;
 mod lower_lir_to_llvm;

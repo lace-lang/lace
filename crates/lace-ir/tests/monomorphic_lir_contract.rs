@@ -63,6 +63,14 @@ fn sealed_program_exposes_only_runtime_operations_after_type_value_and_evidence_
                             .iter()
                             .all(|element| element.function() == function.id()));
                     }
+                    MonomorphicLIRInstructionKind::ConstructArray { elements } => {
+                        assert!(elements
+                            .iter()
+                            .all(|element| element.function() == function.id()));
+                    }
+                    MonomorphicLIRInstructionKind::ArrayCount { evaluated_base, .. } => {
+                        assert!(evaluated_base.is_none_or(|base| base.function() == function.id()));
+                    }
                     MonomorphicLIRInstructionKind::ProjectTupleElement { base, .. } => {
                         assert_eq!(base.function(), function.id());
                     }
@@ -524,6 +532,7 @@ fn assert_runtime_type(type_: MonomorphicLIRType) {
         MonomorphicLIRType::TargetInteger(_) => {}
         MonomorphicLIRType::TargetPointer(_) => {}
         MonomorphicLIRType::Tuple(_) => {}
+        MonomorphicLIRType::Array(_) => {}
         MonomorphicLIRType::Enum(_) => {}
         MonomorphicLIRType::Struct(_) => {}
     }

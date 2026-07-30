@@ -32,11 +32,15 @@
 //! available without asking the later native backend to realize its potentially
 //! recursive storage.
 //!
-//! Structural tuples need no parallel definition arena in this private draft.
-//! Their closed canonical term already identifies the result or base type,
-//! while construction operands and projection ordinals are runtime facts.
-//! Materialization therefore copies tuple operations directly and leaves
-//! structural identity to the sealing boundary.
+//! Structural tuples and fixed Arrays need no parallel definition arena in
+//! this private draft. Their closed canonical terms already identify each
+//! result or base type; an Array term retains one concrete nonnegative count
+//! and one logical element term. The plan has independently proven which
+//! shapes require runtime layout, including the rule that a zero-count Array
+//! does not create a physical edge to its element. Materialization copies
+//! aggregate operations and the combined child-first structural ledger
+//! mechanically, leaving fresh program-owned identities to the sealing
+//! boundary.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -703,6 +707,15 @@ pub(crate) enum TypeSpecializedInstructionKind {
     /// Produces one complete structural tuple from ordered element values.
     ConstructTuple {
         elements: Vec<TypeSpecializedValueID>,
+    },
+    /// Produces one complete fixed-array value from ordered elements.
+    ConstructArray {
+        elements: Vec<TypeSpecializedValueID>,
+    },
+    /// Produces one closed Array type's cardinality as runtime `Int`.
+    ArrayCount {
+        array_type: TypeSpecializedType,
+        evaluated_base: Option<TypeSpecializedValueID>,
     },
     /// Selects one logical element by its structural position.
     ProjectTupleElement {
@@ -1493,6 +1506,29 @@ fn materialize_instruction(
                     .iter()
                     .map(|element| identities.get_value(*element))
                     .collect(),
+            }
+        }
+        GenericLIRInstructionKind::ConstructArray { elements } => {
+            assert!(closed.materialization.is_none());
+            assert!(closed.aggregate.is_none());
+            assert!(closed.array_count_type.is_none());
+            TypeSpecializedInstructionKind::ConstructArray {
+                elements: elements
+                    .iter()
+                    .map(|element| identities.get_value(*element))
+                    .collect(),
+            }
+        }
+        GenericLIRInstructionKind::ArrayCount { evaluated_base, .. } => {
+            assert!(closed.materialization.is_none());
+            assert!(closed.aggregate.is_none());
+            TypeSpecializedInstructionKind::ArrayCount {
+                array_type: TypeSpecializedType::new(
+                    closed
+                        .array_count_type
+                        .expect("a planned Array count retains its closed structural type"),
+                ),
+                evaluated_base: evaluated_base.map(|base| identities.get_value(base)),
             }
         }
         GenericLIRInstructionKind::ProjectTupleElement { base, ordinal } => {
@@ -2651,6 +2687,74 @@ impl TypeSpecializationDraft<'_> {
                             };
                             assert_eq!(elements.len(), element_types.len());
                         }
+                        TypeSpecializedInstructionKind::ConstructArray { elements } => {
+                            let GenericLIRInstructionKind::ConstructArray {
+                                elements: source_elements,
+                            } = source_instruction.kind()
+                            else {
+                                panic!(
+                                    "a specialized Array construction retains its source operation"
+                                )
+                            };
+                            assert!(closed_instruction.aggregate.is_none());
+                            assert_eq!(elements.len(), source_elements.len());
+                            assert!(
+                                elements
+                                    .iter()
+                                    .zip(source_elements)
+                                    .all(|(element, source)| *element
+                                        == identities.get_value(*source))
+                            );
+                            let Some(CanonicalSpecializationTermKind::ArrayType { count, .. }) =
+                                self.plan
+                                    .term(instruction.result_type.term())
+                                    .map(|term| term.kind())
+                            else {
+                                panic!(
+                                    "a specialized Array construction has a structural Array type"
+                                )
+                            };
+                            let count = self
+                                .plan
+                                .term(*count)
+                                .expect("a specialized Array count belongs to its plan");
+                            let CanonicalSpecializationTermKind::Concrete(
+                                CanonicalSpecializationValue::SignedInteger { value, .. },
+                            ) = count.kind()
+                            else {
+                                panic!("a reachable Array construction has a concrete count")
+                            };
+                            assert_eq!(usize::try_from(*value).ok(), Some(elements.len()));
+                        }
+                        TypeSpecializedInstructionKind::ArrayCount {
+                            array_type,
+                            evaluated_base,
+                        } => {
+                            let GenericLIRInstructionKind::ArrayCount {
+                                evaluated_base: source_base,
+                                ..
+                            } = source_instruction.kind()
+                            else {
+                                panic!("a specialized Array count retains its source operation")
+                            };
+                            assert_eq!(
+                                evaluated_base.map(TypeSpecializedValueID::index),
+                                source_base
+                                    .map(|base| identities.get_value(base))
+                                    .map(TypeSpecializedValueID::index),
+                            );
+                            assert_eq!(
+                                Some(array_type.term()),
+                                closed_instruction.array_count_type,
+                            );
+                            assert!(matches!(
+                                self.plan
+                                    .term(array_type.term())
+                                    .expect("an Array count type belongs to its plan")
+                                    .kind(),
+                                CanonicalSpecializationTermKind::ArrayType { .. }
+                            ));
+                        }
                         TypeSpecializedInstructionKind::ProjectTupleElement { base, ordinal } => {
                             let GenericLIRInstructionKind::ProjectTupleElement {
                                 base: source_base,
@@ -3189,6 +3293,9 @@ impl LinkageEncoder<'_> {
                 "tuple_type",
                 [sequence(elements.iter().map(|element| self.term(*element)))],
             ),
+            CanonicalSpecializationTermKind::ArrayType { count, element } => {
+                fields("array_type", [self.term(*count), self.term(*element)])
+            }
             CanonicalSpecializationTermKind::IntrinsicApplication {
                 intrinsic: GenericLIRCompileTimeIntrinsic::AddInteger,
                 arguments,

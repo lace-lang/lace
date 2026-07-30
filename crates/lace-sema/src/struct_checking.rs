@@ -951,6 +951,33 @@ fn classify_runtime_type(
                 first_gap.unwrap_or(RuntimeTypeReadiness::Ready)
             }
         }
+        Some(TypeData::Array(array)) => {
+            let array = types
+                .array_type(array)
+                .expect("runtime classification follows a program-owned Array");
+            let concrete_count = match array.count() {
+                CompileTimeNormalForm::Concrete(value) => {
+                    value.as_signed_integer().map(|(_, _, count)| count)
+                }
+                CompileTimeNormalForm::Neutral(_) | CompileTimeNormalForm::Poisoned { .. } => None,
+            };
+            match concrete_count {
+                Some(0) => RuntimeTypeReadiness::Ready,
+                Some(_) => classify_runtime_type(
+                    array.element(),
+                    graph,
+                    cyclic,
+                    types,
+                    structures,
+                    memo,
+                    active,
+                ),
+                None => RuntimeTypeReadiness::Unsupported {
+                    field_path: Vec::new(),
+                    unsupported_type: checked_type,
+                },
+            }
+        }
         _ if types.is_data_type(checked_type) => RuntimeTypeReadiness::Unsupported {
             field_path: Vec::new(),
             unsupported_type: checked_type,

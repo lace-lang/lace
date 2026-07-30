@@ -552,6 +552,9 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 Some(self.backend_target.pointer_type(type_).into())
             }
             MonomorphicLIRType::Tuple(tuple) => Some(self.aggregates.tuple_type(tuple).into()),
+            MonomorphicLIRType::Array(_) => {
+                unreachable!("Array readiness is rejected before LLVM type lowering")
+            }
             MonomorphicLIRType::Enum(enumeration) => {
                 Some(self.aggregates.enum_type(enumeration).into())
             }
@@ -673,6 +676,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     | MonomorphicLIRType::Bool
                     | MonomorphicLIRType::TargetPointer(_)
                     | MonomorphicLIRType::Tuple(_)
+                    | MonomorphicLIRType::Array(_)
                     | MonomorphicLIRType::Enum(_)
                     | MonomorphicLIRType::Struct(_) => {
                         panic!("a sealed integer constant has an integer result type")
@@ -682,6 +686,10 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             }
             MonomorphicLIRInstructionKind::ConstructTuple { elements } => {
                 self.lower_tuple_construction(instruction, elements, values_by_id)
+            }
+            MonomorphicLIRInstructionKind::ConstructArray { .. }
+            | MonomorphicLIRInstructionKind::ArrayCount { .. } => {
+                unreachable!("Array readiness is rejected before LLVM instruction lowering")
             }
             MonomorphicLIRInstructionKind::ProjectTupleElement { base, ordinal } => {
                 self.lower_tuple_projection(instruction, *base, *ordinal, values_by_id)
@@ -1182,6 +1190,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             | MonomorphicLIRType::TargetInteger(_)
             | MonomorphicLIRType::TargetPointer(_)
             | MonomorphicLIRType::Tuple(_)
+            | MonomorphicLIRType::Array(_)
             | MonomorphicLIRType::Enum(_)
             | MonomorphicLIRType::Struct(_) => {
                 format!("lace.value.{}", instruction.result().index())
@@ -1206,6 +1215,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             | MonomorphicLIRType::TargetInteger(_)
             | MonomorphicLIRType::TargetPointer(_)
             | MonomorphicLIRType::Tuple(_)
+            | MonomorphicLIRType::Array(_)
             | MonomorphicLIRType::Enum(_)
             | MonomorphicLIRType::Struct(_) => LoweredRuntimeValue::Materialized(
                 call.try_as_basic_value()

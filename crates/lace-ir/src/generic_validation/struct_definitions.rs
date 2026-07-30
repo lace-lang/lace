@@ -392,6 +392,8 @@ enum TemplateTypeCarrier {
     AppliedNominal(NominalTemplateSource),
     /// A structural product whose elements require recursive validation.
     Tuple,
+    /// A compact fixed product whose one element type requires validation.
+    Array,
 }
 
 /// The source-owned nominal definition wrapped by one Generic declaration.
@@ -472,6 +474,7 @@ fn template_type_carrier(
             )
         }
         GenericLIRCompileTimeTermKind::TupleType { .. } => TemplateTypeCarrier::Tuple,
+        GenericLIRCompileTimeTermKind::ArrayType { .. } => TemplateTypeCarrier::Array,
         GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::TargetCarrierType(_))
         | GenericLIRCompileTimeTermKind::TargetPointerType { .. } => {
             TemplateTypeCarrier::TargetOwned
@@ -483,7 +486,7 @@ fn template_type_carrier(
             // first-class function values gain a storage representation.
             //
             panic!(
-                "aggregate data types are terms over built-ins, binders, authenticated target carriers or pointers, nominal data types, and structural tuples"
+                "aggregate data types are terms over built-ins, binders, authenticated target carriers or pointers, nominal data types, tuples, and Arrays"
             )
         }
     }
@@ -578,6 +581,15 @@ pub(super) fn assert_aggregate_data_type_is_well_formed(
                 assert_aggregate_data_type_is_well_formed(program, *element, boundary);
             }
         }
+        TemplateTypeCarrier::Array => {
+            let term = program
+                .term(type_.term())
+                .expect("an Array-valued aggregate type belongs to its generic LIR program");
+            let GenericLIRCompileTimeTermKind::ArrayType { element, .. } = term.kind() else {
+                unreachable!("runtime carrier classification identified Array structure")
+            };
+            assert_aggregate_data_type_is_well_formed(program, *element, boundary);
+        }
         TemplateTypeCarrier::Binder => assert!(
             matches!(
                 boundary,
@@ -611,6 +623,9 @@ fn term_shape_contains_binder(shape: &TermShape) -> bool {
             arguments: elements,
             ..
         } => elements.iter().any(term_shape_contains_binder),
+        TermShape::ArrayType { count, element } => {
+            term_shape_contains_binder(count) || term_shape_contains_binder(element)
+        }
         TermShape::TargetPointerType { pointee, .. } => term_shape_contains_binder(pointee),
         TermShape::FunctionType {
             parameters,
@@ -777,6 +792,18 @@ fn assert_acyclic_type(
                 assert_acyclic_type(program, *element, states);
             }
         }
+        TemplateTypeCarrier::Array => {
+            let term = program
+                .term(type_.term())
+                .expect("layout traversal follows program-owned Array structure");
+            let GenericLIRCompileTimeTermKind::ArrayType { element, .. } = term.kind() else {
+                unreachable!("runtime carrier classification identified Array structure")
+            };
+            // This is the conservative source-containment graph, not physical
+            // layout reachability. It intentionally follows T even when N is
+            // zero so source validity does not depend on refined layout facts.
+            assert_acyclic_type(program, *element, states);
+        }
         TemplateTypeCarrier::Unit
         | TemplateTypeCarrier::Bool
         | TemplateTypeCarrier::Int32
@@ -893,7 +920,7 @@ mod tests {
 
     #[test]
     #[should_panic(
-        expected = "aggregate data types are terms over built-ins, binders, authenticated target carriers or pointers, nominal data types, and structural tuples"
+        expected = "aggregate data types are terms over built-ins, binders, authenticated target carriers or pointers, nominal data types, tuples, and Arrays"
     )]
     fn publication_rejects_an_unsupported_tuple_element() {
         let mut program = lower(
@@ -921,7 +948,7 @@ mod tests {
 
     #[test]
     #[should_panic(
-        expected = "aggregate data types are terms over built-ins, binders, authenticated target carriers or pointers, nominal data types, and structural tuples"
+        expected = "aggregate data types are terms over built-ins, binders, authenticated target carriers or pointers, nominal data types, tuples, and Arrays"
     )]
     fn publication_rejects_an_unsupported_field_that_bypasses_semantic_preflight() {
         let mut program = lower(

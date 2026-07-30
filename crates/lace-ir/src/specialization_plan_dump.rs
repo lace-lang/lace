@@ -413,6 +413,11 @@ pub(crate) fn format_term(
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        CanonicalSpecializationTermKind::ArrayType { count, element } => format!(
+            "Array<{}, {}>",
+            format_term(program, plan, *count),
+            format_term(program, plan, *element),
+        ),
         CanonicalSpecializationTermKind::IntrinsicApplication {
             intrinsic,
             arguments,

@@ -53,14 +53,21 @@
 //! to the reserved enum instance. In both cases the destination parameter
 //! records the required closed type independently.
 //!
-//! Structural tuple types remain recursive canonical terms. Closing a term is
-//! independent from runtime reachability because the same tuple shape can
+//! Structural tuples and fixed Arrays remain recursive canonical terms. Closing
+//! a term is independent from runtime reachability because the same shape can
 //! appear only as generic specialization data or payload metadata for an
-//! impossible case. Runtime type closure separately follows tuple elements,
-//! reserves nominal leaves, and marks nonempty tuple shapes as requiring
-//! physical layout. The sealed IR can therefore retain the complete structural
-//! inventory while giving the backend explicit evidence for only the shapes
-//! whose reachable runtime uses require physical carriers.
+//! impossible case. Array closure preserves the compact `(N, T)` identity and
+//! requires `N` to become one concrete nonnegative target-`Int` value before
+//! native publication. Logical closure always retains `T`; runtime-layout
+//! closure follows it only when `N` is positive, so `Array<0, T>` can name its
+//! exact element type without demanding a carrier for `T`.
+//!
+//! Runtime structural shapes share one child-first dependency ledger across
+//! tuples and Arrays. Runtime type closure separately follows physical
+//! containment edges, reserves nominal leaves, and records which structural
+//! identities need carriers. The sealed IR can therefore retain the complete
+//! logical inventory while giving the backend explicit evidence only for
+//! shapes whose reachable runtime uses require physical layout.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -502,6 +509,8 @@ pub(crate) struct PlannedInstructionClosure {
     pub(crate) materialization: Option<PlannedRuntimeMaterialization>,
     pub(crate) aggregate: Option<PlannedAggregateOperation>,
     pub(crate) enum_case_construction: Option<PlannedEnumCaseConstruction>,
+    /// Closed Array identity retained by one structural `.count` operation.
+    pub(crate) array_count_type: Option<CanonicalSpecializationTermID>,
 }
 
 /// Resolves the planned closed type aligned with one exact source SSA value.
@@ -910,6 +919,15 @@ pub enum CanonicalSpecializationTermKind {
     TupleType {
         elements: Vec<CanonicalSpecializationTermID>,
     },
+    /// One closed compact fixed-array type.
+    ///
+    /// `count` remains a canonical term so specialization identity preserves
+    /// the exact target-`Int` value. Runtime reachability separately proves it
+    /// is concrete and nonnegative before monomorphic publication.
+    ArrayType {
+        count: CanonicalSpecializationTermID,
+        element: CanonicalSpecializationTermID,
+    },
     /// A closed recursive target-pointer type retaining authenticated source identity.
     TargetPointerType {
         constructor: crate::GenericLIRTargetPointerConstructorDeclarationID,
@@ -1106,8 +1124,8 @@ pub struct MonomorphizationPlan {
     external_callables: Vec<PlannedExternalCallable>,
     enums: Vec<PlannedEnumInstance>,
     structs: Vec<PlannedStructInstance>,
-    runtime_tuple_types: Vec<CanonicalSpecializationTermID>,
-    runtime_layout_tuple_types: HashSet<CanonicalSpecializationTermID>,
+    structural_types: Vec<CanonicalSpecializationTermID>,
+    runtime_layout_structural_types: HashSet<CanonicalSpecializationTermID>,
     terms: Vec<CanonicalSpecializationTerm>,
     environments: Vec<CanonicalSpecializationEnvironment>,
     witnesses: Vec<CanonicalSpecializationWitness>,
@@ -1220,17 +1238,17 @@ impl MonomorphizationPlan {
         &self.structs
     }
 
-    /// Returns runtime-reachable tuple shapes in deterministic child-first order.
-    pub(crate) fn runtime_tuple_types(&self) -> &[CanonicalSpecializationTermID] {
-        &self.runtime_tuple_types
+    /// Returns tuple and Array shapes in deterministic child-first order.
+    pub(crate) fn structural_types(&self) -> &[CanonicalSpecializationTermID] {
+        &self.structural_types
     }
 
-    /// Returns whether one retained tuple shape occurs in executable storage.
-    pub(crate) fn tuple_requires_runtime_layout(
+    /// Returns whether one retained structural shape occurs in executable storage.
+    pub(crate) fn structural_type_requires_runtime_layout(
         &self,
         type_: CanonicalSpecializationTermID,
     ) -> bool {
-        self.runtime_layout_tuple_types.contains(&type_)
+        self.runtime_layout_structural_types.contains(&type_)
     }
 
     /// Resolves an instance only when its identity belongs to this exact plan.
@@ -1516,6 +1534,21 @@ fn inhabitation_rule_for_planned_type(
         CanonicalSpecializationTermKind::TupleType { elements } => {
             PlannedTypeInhabitationRule::Product(elements.clone())
         }
+        CanonicalSpecializationTermKind::ArrayType { count, element } => {
+            let count = terms
+                .get(count.index)
+                .filter(|term| term.id() == *count)
+                .expect("a planned Array count belongs to its plan");
+            match count.kind() {
+                CanonicalSpecializationTermKind::Concrete(
+                    CanonicalSpecializationValue::SignedInteger { value: 0, .. },
+                ) => PlannedTypeInhabitationRule::Product(Vec::new()),
+                CanonicalSpecializationTermKind::Concrete(
+                    CanonicalSpecializationValue::SignedInteger { .. },
+                ) => PlannedTypeInhabitationRule::Product(vec![*element]),
+                _ => PlannedTypeInhabitationRule::ImmediatePossibility,
+            }
+        }
         _ => PlannedTypeInhabitationRule::ImmediatePossibility,
     }
 }
@@ -1541,9 +1574,9 @@ struct Planner<'program> {
     enum_keys: HashMap<PlannedEnumSpecializationKey, PlannedEnumInstanceID>,
     structs: Vec<PlannedStructInstance>,
     struct_keys: HashMap<PlannedStructSpecializationKey, PlannedStructInstanceID>,
-    runtime_tuple_types: Vec<CanonicalSpecializationTermID>,
-    runtime_tuple_type_set: HashSet<CanonicalSpecializationTermID>,
-    runtime_layout_tuple_types: HashSet<CanonicalSpecializationTermID>,
+    structural_types: Vec<CanonicalSpecializationTermID>,
+    structural_type_set: HashSet<CanonicalSpecializationTermID>,
+    runtime_layout_structural_types: HashSet<CanonicalSpecializationTermID>,
     terms: Vec<CanonicalSpecializationTerm>,
     term_interning: HashMap<
         (
@@ -1594,9 +1627,9 @@ impl<'program> Planner<'program> {
             enum_keys: HashMap::new(),
             structs: Vec::new(),
             struct_keys: HashMap::new(),
-            runtime_tuple_types: Vec::new(),
-            runtime_tuple_type_set: HashSet::new(),
-            runtime_layout_tuple_types: HashSet::new(),
+            structural_types: Vec::new(),
+            structural_type_set: HashSet::new(),
+            runtime_layout_structural_types: HashSet::new(),
             terms: Vec::new(),
             term_interning: HashMap::new(),
             environments: vec![CanonicalSpecializationEnvironment {
@@ -1642,8 +1675,8 @@ impl<'program> Planner<'program> {
             external_callables: self.external_callables,
             enums: self.enums,
             structs: self.structs,
-            runtime_tuple_types: self.runtime_tuple_types,
-            runtime_layout_tuple_types: self.runtime_layout_tuple_types,
+            structural_types: self.structural_types,
+            runtime_layout_structural_types: self.runtime_layout_structural_types,
             terms: self.terms,
             environments: self.environments,
             witnesses: self.witnesses,
@@ -1909,21 +1942,84 @@ impl<'program> Planner<'program> {
             return self.close_struct_instance(instance, lineage);
         }
         let kind = self.terms[closed.index].kind.clone();
-        if let CanonicalSpecializationTermKind::TupleType { elements } = kind {
-            for element in elements {
-                self.close_runtime_type_reachability_with_lace_int_layout(
-                    element,
-                    span,
-                    lineage,
-                    lace_int_layout,
-                )?;
+        match kind {
+            CanonicalSpecializationTermKind::TupleType { elements } => {
+                for element in elements {
+                    self.close_runtime_type_reachability_with_lace_int_layout(
+                        element,
+                        span,
+                        lineage,
+                        lace_int_layout,
+                    )?;
+                }
+                self.register_structural_type(closed, true);
             }
-            if self.runtime_tuple_type_set.insert(closed) {
-                self.runtime_tuple_types.push(closed);
+            CanonicalSpecializationTermKind::ArrayType { count, element } => {
+                let count = self.require_nonnegative_array_count(count, span)?;
+                // Logical T is retained even for an empty product. Metadata
+                // closure names it without claiming a physical dependency.
+                self.reserve_payload_type_identities(element, span)?;
+                if count > 0 {
+                    self.close_runtime_type_reachability_with_lace_int_layout(
+                        element,
+                        span,
+                        lineage,
+                        lace_int_layout,
+                    )?;
+                }
+                self.register_structural_type(closed, true);
             }
-            self.runtime_layout_tuple_types.insert(closed);
+            _ => {}
         }
         Ok(())
+    }
+
+    /// Registers one tuple/Array after all structural descriptor children.
+    fn register_structural_type(
+        &mut self,
+        closed: CanonicalSpecializationTermID,
+        requires_runtime_layout: bool,
+    ) {
+        if self.structural_type_set.insert(closed) {
+            self.structural_types.push(closed);
+        }
+        if requires_runtime_layout {
+            self.runtime_layout_structural_types.insert(closed);
+        }
+    }
+
+    /// Extracts one specialization-closed nonnegative target-`Int` count.
+    fn require_nonnegative_array_count(
+        &self,
+        count: CanonicalSpecializationTermID,
+        span: Option<Span>,
+    ) -> Result<i128, MonomorphizationPlanningError> {
+        let Some(CanonicalSpecializationTerm {
+            kind:
+                CanonicalSpecializationTermKind::Concrete(CanonicalSpecializationValue::SignedInteger {
+                    value,
+                    ..
+                }),
+            ..
+        }) = self
+            .terms
+            .get(count.index)
+            .filter(|term| term.id() == count)
+        else {
+            return Err(self.diagnostic(
+                "native specialization requires a concrete fixed-array count",
+                span,
+                "this reachable Array count did not reduce to one concrete Int value",
+            ));
+        };
+        if value < &0 {
+            return Err(self.diagnostic(
+                "fixed-array count must be nonnegative",
+                span,
+                "this reachable Array specialization has a negative element count",
+            ));
+        }
+        Ok(*value)
     }
 
     fn reserve_enum_instance(
@@ -2109,8 +2205,6 @@ impl<'program> Planner<'program> {
         span: Option<Span>,
         lineage: &mut Vec<(AggregateTemplate, MetadataAggregateInstance)>,
     ) -> Result<(), MonomorphizationPlanningError> {
-        let lace_int_layout = self.selected_lace_int_layout();
-        self.require_runtime_type_target_capability(closed, lace_int_layout, span)?;
         if let Some(enumeration) = self.enum_source_for_closed_type(closed) {
             let instance = self.reserve_enum_instance(enumeration, closed);
             if self.enums[instance.index].metadata_identity_closure_complete {
@@ -2200,13 +2294,19 @@ impl<'program> Planner<'program> {
             return Ok(());
         }
         let kind = self.terms[closed.index].kind.clone();
-        if let CanonicalSpecializationTermKind::TupleType { elements } = kind {
-            for element in elements {
+        match kind {
+            CanonicalSpecializationTermKind::TupleType { elements } => {
+                for element in elements {
+                    self.reserve_payload_type_identities_with_lineage(element, span, lineage)?;
+                }
+                self.register_structural_type(closed, false);
+            }
+            CanonicalSpecializationTermKind::ArrayType { count, element } => {
+                self.require_nonnegative_array_count(count, span)?;
                 self.reserve_payload_type_identities_with_lineage(element, span, lineage)?;
+                self.register_structural_type(closed, false);
             }
-            if self.runtime_tuple_type_set.insert(closed) {
-                self.runtime_tuple_types.push(closed);
-            }
+            _ => {}
         }
         Ok(())
     }
@@ -2440,10 +2540,16 @@ impl<'program> Planner<'program> {
                 for element in elements {
                     self.close_struct_field_reachability(element, span, lineage)?;
                 }
-                if self.runtime_tuple_type_set.insert(closed) {
-                    self.runtime_tuple_types.push(closed);
+                self.register_structural_type(closed, true);
+                Ok(())
+            }
+            CanonicalSpecializationTermKind::ArrayType { count, element } => {
+                let count = self.require_nonnegative_array_count(count, span)?;
+                self.reserve_payload_type_identities(element, span)?;
+                if count > 0 {
+                    self.close_struct_field_reachability(element, span, lineage)?;
                 }
-                self.runtime_layout_tuple_types.insert(closed);
+                self.register_structural_type(closed, true);
                 Ok(())
             }
             CanonicalSpecializationTermKind::Concrete(
@@ -2573,8 +2679,9 @@ impl<'program> Planner<'program> {
     /// The term check remains beside runtime reachability rather than semantic
     /// type classification: `Int` is always logical data, but it enters no
     /// native plan unless the retained target has independently published its
-    /// physical carrier. Payload metadata is checked too because sealing keeps
-    /// every complete payload type even when its case is runtime-impossible.
+    /// physical carrier. Metadata-only types deliberately bypass this check:
+    /// their logical identities remain useful even when no native carrier is
+    /// required.
     fn require_runtime_type_target_capability(
         &self,
         closed: CanonicalSpecializationTermID,
@@ -2982,14 +3089,23 @@ impl<'program> Planner<'program> {
                 let mut materialization = None;
                 let mut aggregate = None;
                 let mut enum_case_construction = None;
+                let mut array_count_type = None;
                 match instruction.kind() {
                     GenericLIRInstructionKind::UnitConstant
                     | GenericLIRInstructionKind::BooleanConstant(_)
                     | GenericLIRInstructionKind::IntegerConstant(_)
                     | GenericLIRInstructionKind::Call { .. }
                     | GenericLIRInstructionKind::ConstructTuple { .. }
+                    | GenericLIRInstructionKind::ConstructArray { .. }
                     | GenericLIRInstructionKind::ProjectTupleElement { .. }
                     | GenericLIRInstructionKind::UpdateTupleElement { .. } => {}
+                    GenericLIRInstructionKind::ArrayCount { array_type, .. } => {
+                        array_count_type = Some(self.close_runtime_type(
+                            array_type.term(),
+                            &context,
+                            instruction.source_span().or(declaration_span),
+                        )?);
+                    }
                     GenericLIRInstructionKind::ConstructStruct {
                         structure,
                         initializers,
@@ -3051,6 +3167,7 @@ impl<'program> Planner<'program> {
                     materialization,
                     aggregate,
                     enum_case_construction,
+                    array_count_type,
                 });
             }
             let terminator = reachable_terminators
@@ -3536,6 +3653,12 @@ impl<'program> Planner<'program> {
                         "generic LIR canonicalizes the empty structural product to Unit"
                     );
                     CanonicalSpecializationTermKind::TupleType { elements }
+                }
+                GenericLIRCompileTimeTermKind::ArrayType { count, element } => {
+                    CanonicalSpecializationTermKind::ArrayType {
+                        count: self.close_term(*count, context, span)?,
+                        element: self.close_term(element.term(), context, span)?,
+                    }
                 }
                 GenericLIRCompileTimeTermKind::TargetPointerType {
                     constructor,
@@ -4417,40 +4540,56 @@ impl MonomorphizationPlan {
                     .expect("a planned stored-field type belongs to the same plan");
             }
         }
-        let mut runtime_tuple_positions = HashMap::new();
-        for (index, tuple) in self.runtime_tuple_types.iter().enumerate() {
+        let mut structural_positions = HashMap::new();
+        for (index, structural) in self.structural_types.iter().enumerate() {
             assert!(
-                runtime_tuple_positions.insert(*tuple, index).is_none(),
-                "each runtime-reachable tuple shape appears once"
+                structural_positions.insert(*structural, index).is_none(),
+                "each retained structural shape appears once"
             );
             let term = self
-                .term(*tuple)
-                .expect("a runtime tuple shape belongs to its specialization plan");
-            let CanonicalSpecializationTermKind::TupleType { elements } = term.kind() else {
-                panic!("the runtime tuple registry contains only tuple types")
+                .term(*structural)
+                .expect("a structural shape belongs to its specialization plan");
+            let children = match term.kind() {
+                CanonicalSpecializationTermKind::TupleType { elements } => {
+                    assert!(!elements.is_empty());
+                    elements.as_slice()
+                }
+                CanonicalSpecializationTermKind::ArrayType { count, element } => {
+                    let count = self
+                        .term(*count)
+                        .expect("a retained Array count belongs to its plan");
+                    assert!(matches!(
+                        count.kind(),
+                        CanonicalSpecializationTermKind::Concrete(
+                            CanonicalSpecializationValue::SignedInteger { value, .. }
+                        ) if *value >= 0
+                    ));
+                    std::slice::from_ref(element)
+                }
+                _ => panic!("the structural registry contains only tuple and Array types"),
             };
-            assert!(!elements.is_empty());
-            for element in elements {
+            for child in children {
                 if matches!(
-                    self.term(*element)
-                        .expect("a runtime tuple element belongs to its plan")
+                    self.term(*child)
+                        .expect("a structural child belongs to its plan")
                         .kind(),
                     CanonicalSpecializationTermKind::TupleType { .. }
+                        | CanonicalSpecializationTermKind::ArrayType { .. }
                 ) {
                     assert!(
-                        runtime_tuple_positions
-                            .get(element)
+                        structural_positions
+                            .get(child)
                             .is_some_and(|position| *position < index),
-                        "a nested runtime tuple precedes its parent shape"
+                        "a nested tuple or Array descriptor precedes its parent shape"
                     );
                 }
             }
         }
         assert!(
-            self.runtime_layout_tuple_types
+            self.runtime_layout_structural_types
                 .iter()
-                .all(|type_| runtime_tuple_positions.contains_key(type_)),
-            "every runtime-layout tuple is retained in the complete tuple registry",
+                .all(|type_| structural_positions.contains_key(type_)),
+            "every runtime-layout shape is retained in the structural registry",
         );
         for root in &self.roots {
             self.instance(*root)

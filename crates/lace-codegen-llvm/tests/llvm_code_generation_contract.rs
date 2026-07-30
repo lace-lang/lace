@@ -817,6 +817,8 @@ fn only_called_function<'program>(
             | MonomorphicLIRInstructionKind::IntegerConstant(_)
             | MonomorphicLIRInstructionKind::UnitConstant
             | MonomorphicLIRInstructionKind::ConstructTuple { .. }
+            | MonomorphicLIRInstructionKind::ConstructArray { .. }
+            | MonomorphicLIRInstructionKind::ArrayCount { .. }
             | MonomorphicLIRInstructionKind::ProjectTupleElement { .. }
             | MonomorphicLIRInstructionKind::UpdateTupleElement { .. }
             | MonomorphicLIRInstructionKind::ConstructStruct { .. }
