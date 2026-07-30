@@ -2537,6 +2537,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 let signature = selected
                     .signature
                     .materialize(
+                        &self.type_presentation,
                         &mut self.types,
                         &mut self.declarations,
                         &mut self.compile_time_terms,
@@ -2580,6 +2581,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .expect("selected conformance evidence proves the prepared requirements");
                 let (declaration, materialized_signature) = specialization
                     .commit(
+                        &self.type_presentation,
                         &mut self.types,
                         &mut self.declarations,
                         &mut self.compile_time_terms,

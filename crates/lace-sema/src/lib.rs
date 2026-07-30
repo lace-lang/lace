@@ -135,6 +135,7 @@ mod struct_construction;
 mod structs;
 mod target_facilities;
 mod tuples;
+mod type_presentation;
 mod types;
 mod while_checking;
 
@@ -298,6 +299,7 @@ use overload::{
 use solver::{
     ActiveInferenceRoot, InferenceRootBoundary, InferenceRootClosureReason, SolvedInferenceRoot,
 };
+use type_presentation::NominalTypePresentation;
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -614,6 +616,13 @@ pub fn check_semantic_program(
 pub struct CheckedProgram {
     target_description: TargetDescription,
     types: TypeStore,
+    /// Canonical nominal naming retained for selected post-check materialization.
+    ///
+    /// Production semantic checking currently materializes every demanded type
+    /// before publication. Keeping the owner beside the type and declaration
+    /// stores nevertheless preserves one coherent commit seam for tests and
+    /// future incremental semantic queries.
+    type_presentation: NominalTypePresentation,
     declarations: DeclarationIndex,
     enums: EnumStore,
     structs: StructStore,
@@ -4179,6 +4188,8 @@ struct SemanticChecker<'syntax> {
     module_provider_closures: ModuleProviderClosureStore,
     /// Canonical direct imports resolved before provider closures are sealed.
     module_imports: CheckedModuleImportGraph,
+    /// Sole owner of canonical source-facing nominal type names.
+    type_presentation: NominalTypePresentation,
     types: TypeStore,
     solver: solver::Solver,
     declarations: DeclarationIndex,
@@ -4481,6 +4492,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             SemanticModuleLayout::new(program, has_prelude, environment_roles.iter().copied());
         let module_provider_closures = ModuleProviderClosureStore::from_layout(&module_layout);
         let module_imports = CheckedModuleImportGraph::empty(program);
+        let type_presentation =
+            NominalTypePresentation::new(program, module_layout.primary, module_layout.prelude);
         let types = TypeStore::new(program);
         let solver = solver::Solver::new(&types);
         let declarations = DeclarationIndex::new_with_module_layout(program, &module_layout);
@@ -4493,6 +4506,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             module_layout,
             module_provider_closures,
             module_imports,
+            type_presentation,
             types,
             solver,
             declarations,
@@ -5761,6 +5775,29 @@ impl<'syntax> SemanticChecker<'syntax> {
             self.module_layout.environment.len(),
             "checker construction and supplied environment inventory must agree",
         );
+        // Type presentation needs the same canonical logical names that final
+        // module assembly will publish, but nominal types are interned during
+        // declaration indexing, before that final inventory exists. Register
+        // the complete identity/name relation once at this boundary so every
+        // later interning path consumes module facts rather than a use-site
+        // qualifier or import alias.
+        self.type_presentation
+            .register_module(self.module_layout.kernel, ModuleName::new("<kernel>"));
+        if let Some(prelude) = self.module_layout.prelude {
+            self.type_presentation
+                .register_module(prelude, ModuleName::new("Lace"));
+        }
+        for environment in environment_modules {
+            let module = self
+                .module_layout
+                .environment_id(environment.role())
+                .expect("every environment input retains one preallocated module identity");
+            self.type_presentation
+                .register_module(module, environment.module().name().clone());
+        }
+        self.type_presentation
+            .register_module(self.module_layout.primary, primary.name().clone());
+
         let structurally_validated_target_facilities =
             match target_facilities::validate_target_facility_claims(
                 environment_modules,
@@ -6540,8 +6577,10 @@ impl<'syntax> SemanticChecker<'syntax> {
             .declarations
             .select_enum_type(enumeration, declaration)
             .expect("a direct indexed enum has one empty-environment selection");
-        self.types
-            .intern_enum_type(selection, syntax.name().text(), syntax.name().text());
+        let canonical_name =
+            self.type_presentation
+                .enum_name(&self.types, &self.declarations, selection);
+        self.types.intern_enum_type(selection, canonical_name);
         self.record_direct_implementation_member(context.implementation_content, indexed.binding());
 
         let module = self
@@ -6743,12 +6782,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .declarations
                 .select_struct_type(structure, declaration)
                 .expect("a direct indexed struct has one empty-environment selection");
-            self.types.intern_struct_type(
-                selection,
-                syntax.name().text(),
-                syntax.name().text(),
-                &mut self.compile_time_terms,
-            );
+            let canonical_name =
+                self.type_presentation
+                    .struct_name(&self.types, &self.declarations, &selection);
+            self.types
+                .intern_struct_type(selection, canonical_name, &mut self.compile_time_terms);
         }
         self.record_direct_implementation_member(
             context.implementation_content,
@@ -9564,26 +9602,11 @@ impl<'syntax> SemanticChecker<'syntax> {
             return existing;
         }
 
-        let display_name = format!(
-            "{generic_name}<{}>",
-            checked_arguments
-                .iter()
-                .map(|argument| format_diagnostic_display(&self.types.display(*argument)))
-                .collect::<Vec<_>>()
-                .join(", "),
-        );
-        let source_name = self
-            .declarations
-            .binding_for_reference(generic)
-            .and_then(|binding| binding.name().text())
-            .expect("a source generic struct retains its declaration name")
-            .to_owned();
-        self.types.intern_struct_type(
-            selection,
-            &source_name,
-            display_name,
-            &mut self.compile_time_terms,
-        )
+        let canonical_name =
+            self.type_presentation
+                .struct_name(&self.types, &self.declarations, &selection);
+        self.types
+            .intern_struct_type(selection, canonical_name, &mut self.compile_time_terms)
     }
 
     /// Returns the source identity wrapped by one generic declaration, if any.
@@ -10195,6 +10218,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             Ok(CheckedProgram {
                 target_description: self.target_description,
                 types: self.types,
+                type_presentation: self.type_presentation,
                 declarations: self.declarations,
                 enums: self.enums,
                 structs: self.structs,
@@ -12561,12 +12585,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                                         ),
                                     ));
                                 }
-                                let spelling =
-                                    format_diagnostic_display(&self.types.display(structure_type));
                                 return self.precheck_memberwise_struct_construction(
                                     inference_root,
                                     expression,
-                                    StructConstructionCallee::new(&spelling, application.span()),
+                                    StructConstructionCallee::new(base.name().text(), base.span()),
                                     structure_type,
                                     &written_arguments,
                                     environment,
@@ -12658,12 +12680,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                                 HIRErrorExpression::new(expression.span(), self.types.error()),
                             ));
                         }
-                        let spelling =
-                            format_diagnostic_display(&self.types.display(structure_type));
                         return self.precheck_memberwise_struct_construction(
                             inference_root,
                             expression,
-                            StructConstructionCallee::new(&spelling, application.span()),
+                            StructConstructionCallee::new(&generic_name, member.span()),
                             structure_type,
                             &written_arguments,
                             environment,

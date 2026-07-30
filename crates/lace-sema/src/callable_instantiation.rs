@@ -24,6 +24,7 @@ use crate::compile_time::CheckedTypeNormalizationError;
 use crate::specialization::{
     GenericSpecializationError, PreparedGenericSpecialization, SpecializationContext,
 };
+use crate::type_presentation::NominalTypePresentation;
 use crate::{
     CallableEffects, CallableParameterSignature, CallableSignature, CheckedTypeTerm,
     CompileTimeNormalForm, CompileTimeNormalizationError, CompileTimeTerm, CompileTimeTermStore,
@@ -118,6 +119,7 @@ impl PreparedCallableSignature {
     /// Publishes every pending type and returns one concrete callable signature.
     pub(crate) fn materialize(
         self,
+        presentation: &NominalTypePresentation,
         types: &mut TypeStore,
         declarations: &mut DeclarationIndex,
         terms: &mut CompileTimeTermStore,
@@ -131,11 +133,13 @@ impl PreparedCallableSignature {
                     parameter.external_label,
                     parameter
                         .checked_type
-                        .materialize(types, declarations, terms)?,
+                        .materialize(presentation, types, declarations, terms)?,
                 ))
             })
             .collect::<Result<Vec<_>, CallableMaterializationError>>()?;
-        let return_type = self.return_type.materialize(types, declarations, terms)?;
+        let return_type = self
+            .return_type
+            .materialize(presentation, types, declarations, terms)?;
         Ok(CallableSignature {
             parameters,
             effects: self.effects,
@@ -255,6 +259,7 @@ impl PreparedCallableSpecialization {
     /// first point where the pending callable may extend semantic stores.
     pub(crate) fn commit(
         self,
+        presentation: &NominalTypePresentation,
         types: &mut TypeStore,
         declarations: &mut DeclarationIndex,
         terms: &mut CompileTimeTermStore,
@@ -263,9 +268,9 @@ impl PreparedCallableSpecialization {
             .specialization
             .commit(declarations)
             .map_err(|source| CallableMaterializationError::Specialization(Box::new(source)))?;
-        let signature = self
-            .callable_signature
-            .materialize(types, declarations, terms)?;
+        let signature =
+            self.callable_signature
+                .materialize(presentation, types, declarations, terms)?;
         Ok((declaration, signature))
     }
 }
@@ -343,8 +348,6 @@ pub(crate) struct PreparedAppliedNominalType {
     specialization: PreparedGenericSpecialization,
     normal: CompileTimeNormalForm,
     dependencies: Box<[PreparedAppliedNominalType]>,
-    source_name: String,
-    display_name: String,
 }
 
 impl PreparedCheckedType {
@@ -387,6 +390,7 @@ impl PreparedCheckedType {
     /// Publishes one selected type after recursively committing its dependencies.
     fn materialize(
         self,
+        presentation: &NominalTypePresentation,
         types: &mut TypeStore,
         declarations: &mut DeclarationIndex,
         terms: &mut CompileTimeTermStore,
@@ -407,13 +411,17 @@ impl PreparedCheckedType {
                     .map(|parameter| {
                         Ok(CallableParameterSignature::new(
                             parameter.external_label,
-                            parameter
-                                .checked_type
-                                .materialize(types, declarations, terms)?,
+                            parameter.checked_type.materialize(
+                                presentation,
+                                types,
+                                declarations,
+                                terms,
+                            )?,
                         ))
                     })
                     .collect::<Result<Vec<_>, CallableMaterializationError>>()?;
-                let result_type = result_type.materialize(types, declarations, terms)?;
+                let result_type =
+                    result_type.materialize(presentation, types, declarations, terms)?;
                 types
                     .intern_function_type(parameters, effects, result_type)
                     .map_err(CallableMaterializationError::TypeConstruction)
@@ -422,14 +430,14 @@ impl PreparedCheckedType {
                 let elements = elements
                     .into_vec()
                     .into_iter()
-                    .map(|element| element.materialize(types, declarations, terms))
+                    .map(|element| element.materialize(presentation, types, declarations, terms))
                     .collect::<Result<Vec<_>, _>>()?;
                 types
                     .intern_tuple_type(elements)
                     .map_err(CallableMaterializationError::TypeConstruction)
             }
             Self::AppliedNominal(application) => {
-                application.materialize(types, declarations, terms)
+                application.materialize(presentation, types, declarations, terms)
             }
         }
     }
@@ -439,6 +447,7 @@ impl PreparedAppliedNominalType {
     /// Commits nested applications before publishing this nominal type.
     fn materialize(
         self: Box<Self>,
+        presentation: &NominalTypePresentation,
         types: &mut TypeStore,
         declarations: &mut DeclarationIndex,
         terms: &mut CompileTimeTermStore,
@@ -448,11 +457,9 @@ impl PreparedAppliedNominalType {
             specialization,
             normal,
             dependencies,
-            source_name,
-            display_name,
         } = *self;
         for dependency in dependencies.into_vec() {
-            Box::new(dependency).materialize(types, declarations, terms)?;
+            Box::new(dependency).materialize(presentation, types, declarations, terms)?;
         }
         if let Some(existing) = types.project_type_normal_form(&normal) {
             return Ok(existing);
@@ -470,7 +477,8 @@ impl PreparedAppliedNominalType {
                     source,
                 },
             )?;
-        let checked_type = types.intern_struct_type(selection, &source_name, display_name, terms);
+        let canonical_name = presentation.struct_name(types, declarations, &selection);
+        let checked_type = types.intern_struct_type(selection, canonical_name, terms);
         assert_eq!(
             types.project_type_normal_form(&normal),
             Some(checked_type),
@@ -623,13 +631,6 @@ fn prepare_applied_nominal_type(
         .iter()
         .flat_map(|argument| prepared_nominal_dependencies(context, argument))
         .collect::<Result<Vec<_>, _>>()?;
-    let source_name = context
-        .declarations()
-        .binding_for_reference(*generic)
-        .and_then(|binding| binding.name().text())
-        .expect("a checked generic struct retains a source name")
-        .to_owned();
-    let display_name = prepared_normal_form_display(context, &normal);
     Ok(PreparedAppliedNominalType {
         structure: expected_structure,
         specialization: PreparedGenericSpecialization::from_validated_nominal_application(
@@ -640,8 +641,6 @@ fn prepare_applied_nominal_type(
         ),
         normal,
         dependencies: dependencies.into_boxed_slice(),
-        source_name,
-        display_name,
     })
 }
 
@@ -694,69 +693,6 @@ fn prepared_nominal_dependencies(
         }
     }
     dependencies
-}
-
-/// Produces the existing provisional spelling needed by type materialization.
-///
-/// This deliberately preserves today's unqualified binding-name behavior. A
-/// canonical cross-module display policy and separate source-site provenance
-/// are a distinct concern; preparation must not smuggle either policy into
-/// nominal identity.
-fn prepared_normal_form_display(
-    context: SpecializationContext<'_>,
-    normal: &CompileTimeNormalForm,
-) -> String {
-    match normal {
-        CompileTimeNormalForm::Concrete(value) => {
-            if let Some(type_id) = value.as_type_value() {
-                return context
-                    .types()
-                    .display(CheckedTypeTerm::new(
-                        CompileTimeTerm::Concrete(*value),
-                        type_id,
-                    ))
-                    .to_string();
-            }
-            format!("{value:?}")
-        }
-        CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(parameter)) => {
-            context
-                .types()
-                .project_type_term(CompileTimeTerm::RigidParameter(*parameter))
-                .map(|type_| context.types().display(type_).to_string())
-                .unwrap_or_else(|_| "<rigid>".to_owned())
-        }
-        CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::IntrinsicApplication {
-            intrinsic,
-            arguments,
-        }) => format!(
-            "{intrinsic:?}({})",
-            arguments
-                .iter()
-                .map(|argument| prepared_normal_form_display(context, argument))
-                .collect::<Vec<_>>()
-                .join(", "),
-        ),
-        CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
-            declaration,
-            arguments,
-        }) => {
-            let name = context
-                .declarations()
-                .binding_for_reference(*declaration)
-                .and_then(|binding| binding.name().text())
-                .unwrap_or("<generic>");
-            format!(
-                "{name}<{}>",
-                arguments
-                    .iter()
-                    .map(|argument| prepared_normal_form_display(context, argument))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            )
-        }
-        CompileTimeNormalForm::Poisoned { .. } => "<error>".to_owned(),
-    }
 }
 
 #[cfg(test)]
@@ -885,6 +821,7 @@ mod tests {
     ) -> (DeclRef, CallableSignature) {
         prepared
             .commit(
+                &checked.type_presentation,
                 &mut checked.types,
                 &mut checked.declarations,
                 &mut checked.compile_time_terms,

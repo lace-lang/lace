@@ -84,9 +84,6 @@ pub(super) enum StructSignatureInstantiationInvariant {
         generic: DeclRef,
         source: DeclarationSelectionError,
     },
-    MissingSourceName {
-        generic: DeclRef,
-    },
     MaterializationDidNotPublish {
         normal: CompileTimeNormalForm,
     },
@@ -137,12 +134,6 @@ impl std::fmt::Display for StructSignatureInstantiationInvariant {
                 formatter,
                 "normalized frame for {generic:?} did not select its struct: {source}"
             ),
-            Self::MissingSourceName { generic } => {
-                write!(
-                    formatter,
-                    "generic struct {generic:?} has no declaration spelling"
-                )
-            }
             Self::MaterializationDidNotPublish { normal } => write!(
                 formatter,
                 "materializing {normal:?} did not publish a projectable nominal type"
@@ -507,78 +498,67 @@ impl<'syntax> SemanticChecker<'syntax> {
             panic!("an indexed struct retains nominal struct content");
         };
         debug_assert_eq!(struct_content.struct_id(), structure);
-        let (declaration, structure_type, generic_parameters) =
-            if let Some(generic_content) = indexed.generic_content {
-                let generic = self.declarations.reference_to_content(generic_content);
-                let generic_signature = self.query_generic_signature(Some(inference_root), generic);
-                if generic_signature.contains_error() {
-                    (
-                        generic_signature.inner_declaration(),
-                        self.types.error(),
-                        generic_signature.parameters().to_vec(),
-                    )
-                } else {
-                    let arguments = generic_signature
-                        .parameters()
-                        .iter()
-                        .map(|parameter| SpecializationArgument::CompileTime(parameter.term()))
-                        .collect::<Vec<_>>();
-                    let evidence = generic_signature
-                        .requirements()
-                        .iter()
-                        .map(|requirement| ConformanceEvidence::Abstract(requirement.reference()))
-                        .collect::<Vec<_>>()
-                        .into_boxed_slice();
-                    let prepared = specialization::prepare_generic_specialization_with_signature(
-                        self.specialization_context(),
-                        generic,
-                        &generic_signature,
-                        arguments,
-                    )
-                    .expect("a generic's own rigid parameters satisfy its telescope")
-                    .with_evidence(self.specialization_context(), evidence)
-                    .expect("a generic's abstract requirements prove its own rigid application");
-                    let declaration = prepared
-                        .commit(&mut self.declarations)
-                        .expect("a rigid generic struct application remains committable");
-                    let selection = self
-                        .declarations
-                        .select_struct_type(structure, declaration)
-                        .expect("the generic frame selects this struct's exact inner content");
-                    let name = format!(
-                        "{}<{}>",
-                        indexed.syntax.name().text(),
-                        generic_signature
-                            .parameters()
-                            .iter()
-                            .map(|parameter| {
-                                format_diagnostic_display(&self.types.display(
-                                    parameter.type_term().unwrap_or(parameter.declared_type()),
-                                ))
-                            })
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                    );
-                    let structure_type = self.types.intern_struct_type(
-                        selection,
-                        indexed.syntax.name().text(),
-                        name,
-                        &mut self.compile_time_terms,
-                    );
-                    (
-                        declaration,
-                        structure_type,
-                        generic_signature.parameters().to_vec(),
-                    )
-                }
+        let (declaration, structure_type, generic_parameters) = if let Some(generic_content) =
+            indexed.generic_content
+        {
+            let generic = self.declarations.reference_to_content(generic_content);
+            let generic_signature = self.query_generic_signature(Some(inference_root), generic);
+            if generic_signature.contains_error() {
+                (
+                    generic_signature.inner_declaration(),
+                    self.types.error(),
+                    generic_signature.parameters().to_vec(),
+                )
             } else {
-                let declaration = self.declarations.reference_to_content(indexed.content);
-                let structure_type = self
-                    .types
-                    .struct_type_for_declaration(structure, declaration)
-                    .expect("an indexed non-generic struct has one registered nominal type");
-                (declaration, structure_type, Vec::new())
-            };
+                let arguments = generic_signature
+                    .parameters()
+                    .iter()
+                    .map(|parameter| SpecializationArgument::CompileTime(parameter.term()))
+                    .collect::<Vec<_>>();
+                let evidence = generic_signature
+                    .requirements()
+                    .iter()
+                    .map(|requirement| ConformanceEvidence::Abstract(requirement.reference()))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice();
+                let prepared = specialization::prepare_generic_specialization_with_signature(
+                    self.specialization_context(),
+                    generic,
+                    &generic_signature,
+                    arguments,
+                )
+                .expect("a generic's own rigid parameters satisfy its telescope")
+                .with_evidence(self.specialization_context(), evidence)
+                .expect("a generic's abstract requirements prove its own rigid application");
+                let declaration = prepared
+                    .commit(&mut self.declarations)
+                    .expect("a rigid generic struct application remains committable");
+                let selection = self
+                    .declarations
+                    .select_struct_type(structure, declaration)
+                    .expect("the generic frame selects this struct's exact inner content");
+                let canonical_name =
+                    self.type_presentation
+                        .struct_name(&self.types, &self.declarations, &selection);
+                let structure_type = self.types.intern_struct_type(
+                    selection,
+                    canonical_name,
+                    &mut self.compile_time_terms,
+                );
+                (
+                    declaration,
+                    structure_type,
+                    generic_signature.parameters().to_vec(),
+                )
+            }
+        } else {
+            let declaration = self.declarations.reference_to_content(indexed.content);
+            let structure_type = self
+                .types
+                .struct_type_for_declaration(structure, declaration)
+                .expect("an indexed non-generic struct has one registered nominal type");
+            (declaration, structure_type, Vec::new())
+        };
         let annotation_scope = indexed.signature_scope;
 
         // Resolve all fields even after one failure so independent annotation
@@ -826,30 +806,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                     },
                 )
             })?;
-        let source_name = self
-            .declarations
-            .binding_for_reference(*generic)
-            .and_then(|binding| binding.name().text())
-            .ok_or({
-                StructSignatureInstantiationError::invariant(
-                    StructSignatureInstantiationInvariant::MissingSourceName { generic: *generic },
-                )
-            })?
-            .to_owned();
-        let display_name = format!(
-            "{source_name}<{}>",
-            arguments
-                .iter()
-                .map(|argument| self.display_struct_argument(argument))
-                .collect::<Vec<_>>()
-                .join(", "),
-        );
-        self.types.intern_struct_type(
-            selection,
-            &source_name,
-            display_name,
-            &mut self.compile_time_terms,
-        );
+        let canonical_name =
+            self.type_presentation
+                .struct_name(&self.types, &self.declarations, &selection);
+        self.types
+            .intern_struct_type(selection, canonical_name, &mut self.compile_time_terms);
         if self.types.project_type_normal_form(normal).is_none() {
             return Err(StructSignatureInstantiationError::invariant(
                 StructSignatureInstantiationInvariant::MaterializationDidNotPublish {
@@ -858,53 +819,6 @@ impl<'syntax> SemanticChecker<'syntax> {
             ));
         }
         Ok(())
-    }
-
-    /// Formats a canonical generic argument without retaining alias spelling.
-    fn display_struct_argument(&self, normal: &CompileTimeNormalForm) -> String {
-        match normal {
-            CompileTimeNormalForm::Concrete(value) if value.as_type_value().is_some() => {
-                let type_id = value
-                    .as_type_value()
-                    .expect("the guarded concrete value is a type");
-                format_diagnostic_display(&self.types.display(CheckedTypeTerm::new(
-                    CompileTimeTerm::Concrete(*value),
-                    type_id,
-                )))
-            }
-            CompileTimeNormalForm::Concrete(value) => value
-                .as_signed_integer()
-                .map_or_else(|| "<value>".to_owned(), |(_, _, value)| value.to_string()),
-            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(parameter)) => {
-                self.declarations
-                    .binding_for_reference(*parameter)
-                    .and_then(|binding| binding.name().text())
-                    .unwrap_or("<parameter>")
-                    .to_owned()
-            }
-            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
-                declaration,
-                arguments,
-            }) => {
-                let name = self
-                    .declarations
-                    .binding_for_reference(*declaration)
-                    .and_then(|binding| binding.name().text())
-                    .unwrap_or("<specialization>");
-                format!(
-                    "{name}<{}>",
-                    arguments
-                        .iter()
-                        .map(|argument| self.display_struct_argument(argument))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            }
-            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::IntrinsicApplication {
-                ..
-            }) => "<computed>".to_owned(),
-            CompileTimeNormalForm::Poisoned { .. } => "<error>".to_owned(),
-        }
     }
 
     /// Demands runtime-materialization knowledge for the complete struct graph.

@@ -33,6 +33,7 @@ use crate::identity::{
     TypeAddress, TypeID,
 };
 use crate::target_facilities::{TargetCarrier, TargetPointerConstructorID};
+use crate::type_presentation::CanonicalTypeName;
 
 /// One compiler-known type in the bootstrap declaration graph.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -605,14 +606,12 @@ pub struct TypeStore {
     program: SemanticProgramID,
     interner: RefCell<TypeInterner>,
     rigid_parameter_names: HashMap<DeclRef, String>,
-    struct_names: HashMap<StructID, String>,
     struct_type_terms: HashMap<StructTypeData, CompileTimeTerm>,
     struct_types_by_term: HashMap<CompileTimeTerm, StructTypeData>,
     struct_types_by_normal_form: HashMap<CompileTimeNormalForm, StructTypeData>,
-    struct_type_names: HashMap<StructTypeData, String>,
-    enum_names: HashMap<EnumID, String>,
+    struct_type_names: HashMap<StructTypeData, CanonicalTypeName>,
     enum_type_terms: HashMap<EnumTypeData, CompileTimeTerm>,
-    enum_type_names: HashMap<EnumTypeData, String>,
+    enum_type_names: HashMap<EnumTypeData, CanonicalTypeName>,
 }
 
 /// Mutually indexed storage for canonical type identities and descriptors.
@@ -638,12 +637,10 @@ impl TypeStore {
             program,
             interner: RefCell::new(TypeInterner::default()),
             rigid_parameter_names: HashMap::new(),
-            struct_names: HashMap::new(),
             struct_type_terms: HashMap::new(),
             struct_types_by_term: HashMap::new(),
             struct_types_by_normal_form: HashMap::new(),
             struct_type_names: HashMap::new(),
-            enum_names: HashMap::new(),
             enum_type_terms: HashMap::new(),
             enum_type_names: HashMap::new(),
         }
@@ -912,14 +909,18 @@ impl TypeStore {
     /// selection also carries the exact canonical generic application, from
     /// which this operation constructs the symbolic compile-time term. A
     /// non-generic struct instead receives the ordinary concrete type-value
-    /// term. Repeating one semantic application returns the first canonical
-    /// term and diagnostic spelling registered for it.
+    /// term.
+    ///
+    /// Presentation is deliberately opaque at this boundary. The semantic
+    /// nominal presenter derives `canonical_name` from declaration/module
+    /// identity and canonical arguments before interning begins. Repeating one
+    /// application must provide that same name; a mismatch is a compiler
+    /// invariant violation rather than a first-demand tie breaker.
     ///
     pub(crate) fn intern_struct_type(
         &mut self,
         selection: StructTypeSelection,
-        source_name: &str,
-        display_name: impl Into<String>,
+        canonical_name: CanonicalTypeName,
         terms: &mut CompileTimeTermStore,
     ) -> CheckedTypeTerm {
         let structure = selection.structure();
@@ -930,16 +931,6 @@ impl TypeStore {
         );
         self.validate_declaration(declaration)
             .expect("a nominal struct application requires a same-program declaration reference");
-        match self.struct_names.entry(structure) {
-            Entry::Occupied(previous) => assert_eq!(
-                previous.get(),
-                source_name,
-                "one nominal struct identity cannot acquire a different source name"
-            ),
-            Entry::Vacant(entry) => {
-                entry.insert(source_name.to_owned());
-            }
-        }
 
         let data = StructTypeData::new(structure, declaration);
         let type_id = self.intern(TypeData::Struct(data));
@@ -980,9 +971,16 @@ impl TypeStore {
                 }
             }
         }
-        self.struct_type_names
-            .entry(data)
-            .or_insert_with(|| display_name.into());
+        match self.struct_type_names.entry(data) {
+            Entry::Occupied(existing) => assert_eq!(
+                existing.get(),
+                &canonical_name,
+                "one nominal struct application cannot acquire two canonical names",
+            ),
+            Entry::Vacant(entry) => {
+                entry.insert(canonical_name);
+            }
+        }
         CheckedTypeTerm::new(canonical_term, type_id)
     }
 
@@ -1012,8 +1010,7 @@ impl TypeStore {
     pub(crate) fn intern_enum_type(
         &mut self,
         selection: EnumTypeSelection,
-        source_name: &str,
-        display_name: impl Into<String>,
+        canonical_name: CanonicalTypeName,
     ) -> CheckedTypeTerm {
         let enumeration = selection.enum_id();
         let declaration = selection.declaration();
@@ -1023,24 +1020,21 @@ impl TypeStore {
         );
         self.validate_declaration(declaration)
             .expect("a nominal enum requires a same-program declaration reference");
-        match self.enum_names.entry(enumeration) {
-            Entry::Occupied(previous) => assert_eq!(
-                previous.get(),
-                source_name,
-                "one nominal enum identity cannot acquire a different source name"
-            ),
-            Entry::Vacant(entry) => {
-                entry.insert(source_name.to_owned());
-            }
-        }
 
         let data = EnumTypeData::new(enumeration, declaration);
         let type_id = self.intern(TypeData::Enum(data));
         let term = CompileTimeTerm::Concrete(ConcreteValue::type_value(type_id));
         let canonical_term = *self.enum_type_terms.entry(data).or_insert(term);
-        self.enum_type_names
-            .entry(data)
-            .or_insert_with(|| display_name.into());
+        match self.enum_type_names.entry(data) {
+            Entry::Occupied(existing) => assert_eq!(
+                existing.get(),
+                &canonical_name,
+                "one nominal enum type cannot acquire two canonical names",
+            ),
+            Entry::Vacant(entry) => {
+                entry.insert(canonical_name);
+            }
+        }
         CheckedTypeTerm::new(canonical_term, type_id)
     }
 
@@ -1097,8 +1091,7 @@ impl TypeStore {
         let mut terms = CompileTimeTermStore::new();
         self.intern_struct_type(
             StructTypeSelection::for_test(structure, declaration),
-            source_name,
-            source_name,
+            CanonicalTypeName::for_test(source_name),
             &mut terms,
         )
     }
@@ -1687,14 +1680,14 @@ impl DiagnosticDisplay for TypeDisplay<'_> {
                 self.store
                     .struct_type_names
                     .get(&structure)
-                    .map(String::as_str)
+                    .map(CanonicalTypeName::as_str)
                     .unwrap_or("<struct>"),
             ),
             Some(TypeData::Enum(enumeration)) => formatter.write_str(
                 self.store
                     .enum_type_names
                     .get(&enumeration)
-                    .map(String::as_str)
+                    .map(CanonicalTypeName::as_str)
                     .unwrap_or("<enum>"),
             ),
             Some(TypeData::TargetCarrier(carrier)) => formatter.write_str(carrier.qualified_name()),
@@ -1732,14 +1725,14 @@ impl fmt::Display for TypeDisplay<'_> {
                 self.store
                     .struct_type_names
                     .get(&structure)
-                    .map(String::as_str)
+                    .map(CanonicalTypeName::as_str)
                     .unwrap_or("<struct>"),
             ),
             Some(TypeData::Enum(enumeration)) => formatter.write_str(
                 self.store
                     .enum_type_names
                     .get(&enumeration)
-                    .map(String::as_str)
+                    .map(CanonicalTypeName::as_str)
                     .unwrap_or("<enum>"),
             ),
             Some(TypeData::TargetCarrier(carrier)) => formatter.write_str(carrier.qualified_name()),
@@ -1820,6 +1813,18 @@ mod tests {
             store.type_classifier()
         );
         assert_eq!(format!("{}", store.display(first)), "Point");
+    }
+
+    #[test]
+    #[should_panic(expected = "one nominal struct application cannot acquire two canonical names")]
+    fn nominal_struct_reinterning_rejects_competing_presentations() {
+        let program = SemanticProgramID::fresh();
+        let mut store = TypeStore::new(program);
+        let structure = StructID::new(program, 0);
+        let declaration = declaration_reference(program, 0);
+
+        store.intern_test_struct_type(structure, declaration, "Point");
+        store.intern_test_struct_type(structure, declaration, "geometry.Point");
     }
 
     #[test]

@@ -45,7 +45,7 @@ pub(super) struct StructConstructionCallee<'source> {
 }
 
 impl<'source> StructConstructionCallee<'source> {
-    /// Joins the diagnostic spelling and complete written type-name extent.
+    /// Joins the exact written constructor head and its source extent.
     pub(super) fn new(spelling: &'source str, span: Span) -> Self {
         Self { spelling, span }
     }
@@ -180,13 +180,18 @@ impl HIRStructConstructionExpression {
         self.span
     }
 
-    /// Returns the type-name spelling written at the construction site.
+    /// Returns the constructor-head spelling written at the construction site.
+    ///
+    /// Generic arguments remain represented by the construction's checked
+    /// type. Keeping only the source head here preserves whether the author
+    /// selected `Box` or `geometry.Box` without conflating provenance with the
+    /// canonical spelling used to present semantic type identity.
     ///
     pub fn callee_spelling(&self) -> &str {
         &self.callee_spelling
     }
 
-    /// Returns the exact source extent of the written nominal type name.
+    /// Returns the exact source extent of the written constructor head.
     ///
     pub fn callee_span(&self) -> Span {
         self.callee_span

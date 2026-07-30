@@ -5101,7 +5101,11 @@ mod tests {
             .select_struct_type(structure, declaration)
             .expect("the direct test struct should select its exact inner content");
         let mut terms = CompileTimeTermStore::new();
-        let checked_type = types.intern_struct_type(selection, "Point", "Point", &mut terms);
+        let checked_type = types.intern_struct_type(
+            selection,
+            crate::type_presentation::CanonicalTypeName::for_test("Point"),
+            &mut terms,
+        );
         let binding_count_before_fields = declarations.bindings.len();
         let content_count_before_fields = declarations.contents.len();
         let fields = syntax
