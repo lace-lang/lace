@@ -16,7 +16,7 @@ use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_source::Span;
 use lace_syntax::{ExpressionSyntax, MemberAccessExpressionSyntax};
 
-use super::struct_checking::StructSignatureInstantiationError;
+use super::nominal_instantiation::AppliedNominalInstantiationError;
 use super::{
     declaration_visibility::IndexedDeclarationAvailability, elaboration::PrecheckedExpression,
     solver::ActiveInferenceRoot, CheckedTypeTerm, FieldID, FunctionBodyEnvironment,
@@ -295,7 +295,7 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         let signature = match self.instantiate_struct_signature(Some(inference_root), base_type) {
             Ok(signature) => signature,
-            Err(StructSignatureInstantiationError::Capability(reason)) => {
+            Err(AppliedNominalInstantiationError::Capability(reason)) => {
                 self.emit_inference_diagnostic(
                     inference_root,
                     Diagnostic::new(
@@ -306,7 +306,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 );
                 return None;
             }
-            Err(StructSignatureInstantiationError::Invariant(reason)) => {
+            Err(AppliedNominalInstantiationError::Invariant(reason)) => {
                 panic!(
                     "stored-field projection violated checked struct instantiation invariants: {reason}"
                 )

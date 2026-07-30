@@ -124,10 +124,11 @@ pub enum TypeData {
     /// stages rather than this type identity.
     ///
     Struct(StructTypeData),
-    /// One non-generic nominal enum in this semantic program.
+    /// One nominal enum template or application in this semantic program.
     ///
-    /// Case identities and source order remain in the enum store; this compact
-    /// descriptor joins the nominal owner with its exact declaration content.
+    /// Case identities and source order remain in the enum store. This compact
+    /// descriptor joins their source owner with the exact selected declaration
+    /// environment without creating application-local case identities.
     Enum(EnumTypeData),
     /// One target-owned carrier authenticated from a compiler environment module.
     ///
@@ -168,7 +169,11 @@ pub struct StructTypeData {
     declaration: DeclRef,
 }
 
-/// Canonical semantic identity of one non-generic nominal enum.
+/// Canonical semantic identity of one nominal enum template or application.
+///
+/// `enumeration` identifies the source template and therefore owns all case and
+/// payload-slot identities. `declaration` selects the inner enum content under
+/// one canonical substitution environment.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct EnumTypeData {
     enumeration: EnumID,
@@ -188,7 +193,7 @@ impl EnumTypeData {
         self.enumeration
     }
 
-    /// Returns the exact selected enum declaration and empty environment.
+    /// Returns the selected inner enum content and specialization environment.
     pub fn declaration(self) -> DeclRef {
         self.declaration
     }
@@ -611,6 +616,8 @@ pub struct TypeStore {
     struct_types_by_normal_form: HashMap<CompileTimeNormalForm, StructTypeData>,
     struct_type_names: HashMap<StructTypeData, CanonicalTypeName>,
     enum_type_terms: HashMap<EnumTypeData, CompileTimeTerm>,
+    enum_types_by_term: HashMap<CompileTimeTerm, EnumTypeData>,
+    enum_types_by_normal_form: HashMap<CompileTimeNormalForm, EnumTypeData>,
     enum_type_names: HashMap<EnumTypeData, CanonicalTypeName>,
 }
 
@@ -642,6 +649,8 @@ impl TypeStore {
             struct_types_by_normal_form: HashMap::new(),
             struct_type_names: HashMap::new(),
             enum_type_terms: HashMap::new(),
+            enum_types_by_term: HashMap::new(),
+            enum_types_by_normal_form: HashMap::new(),
             enum_type_names: HashMap::new(),
         }
     }
@@ -1006,11 +1015,16 @@ impl TypeStore {
         Some(CheckedTypeTerm::new(term, type_id))
     }
 
-    /// Canonicalizes the type denoted by one exact non-generic enum selection.
+    /// Canonicalizes one selected type of a nominal enum declaration.
+    ///
+    /// Generic selections receive the symbolic specialization term proven by
+    /// their declaration environment. Direct enums retain the ordinary
+    /// concrete type-value term. Both forms reuse the source enum's cases.
     pub(crate) fn intern_enum_type(
         &mut self,
         selection: EnumTypeSelection,
         canonical_name: CanonicalTypeName,
+        terms: &mut CompileTimeTermStore,
     ) -> CheckedTypeTerm {
         let enumeration = selection.enum_id();
         let declaration = selection.declaration();
@@ -1023,8 +1037,43 @@ impl TypeStore {
 
         let data = EnumTypeData::new(enumeration, declaration);
         let type_id = self.intern(TypeData::Enum(data));
-        let term = CompileTimeTerm::Concrete(ConcreteValue::type_value(type_id));
+        let application_normal_form = selection.application().map(|application| {
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
+                declaration: application.generic(),
+                arguments: application.arguments().into(),
+            })
+        });
+        let term = application_normal_form
+            .as_ref()
+            .map(|normal| {
+                terms
+                    .intern_normal_form(normal)
+                    .expect("a declaration-sealed enum application forms a valid term DAG")
+            })
+            .unwrap_or_else(|| CompileTimeTerm::Concrete(ConcreteValue::type_value(type_id)));
         let canonical_term = *self.enum_type_terms.entry(data).or_insert(term);
+        match self.enum_types_by_term.entry(canonical_term) {
+            Entry::Occupied(existing) => assert_eq!(
+                *existing.get(),
+                data,
+                "one canonical applied-type term cannot denote two enum applications",
+            ),
+            Entry::Vacant(entry) => {
+                entry.insert(data);
+            }
+        }
+        if let Some(normal) = application_normal_form {
+            match self.enum_types_by_normal_form.entry(normal) {
+                Entry::Occupied(existing) => assert_eq!(
+                    *existing.get(),
+                    data,
+                    "one canonical normal form cannot denote two enum applications",
+                ),
+                Entry::Vacant(entry) => {
+                    entry.insert(data);
+                }
+            }
+        }
         match self.enum_type_names.entry(data) {
             Entry::Occupied(existing) => assert_eq!(
                 existing.get(),
@@ -1067,13 +1116,25 @@ impl TypeStore {
         &self,
         normal: &CompileTimeNormalForm,
     ) -> Option<CheckedTypeTerm> {
-        let data = *self.struct_types_by_normal_form.get(normal)?;
+        if let Some(data) = self.struct_types_by_normal_form.get(normal).copied() {
+            let index = *self
+                .interner
+                .borrow()
+                .addresses
+                .get(&TypeData::Struct(data))?;
+            let term = *self.struct_type_terms.get(&data)?;
+            return Some(CheckedTypeTerm::new(
+                term,
+                self.type_id(TypeAddress::Interned(index)),
+            ));
+        }
+        let data = *self.enum_types_by_normal_form.get(normal)?;
         let index = *self
             .interner
             .borrow()
             .addresses
-            .get(&TypeData::Struct(data))?;
-        let term = *self.struct_type_terms.get(&data)?;
+            .get(&TypeData::Enum(data))?;
+        let term = *self.enum_type_terms.get(&data)?;
         Some(CheckedTypeTerm::new(
             term,
             self.type_id(TypeAddress::Interned(index)),
@@ -1302,14 +1363,29 @@ impl TypeStore {
                 ))
             }
             CompileTimeTerm::Compound(_) => {
-                let Some(application) = self.struct_types_by_term.get(&term).copied() else {
+                if let Some(application) = self.struct_types_by_term.get(&term).copied() {
+                    let Some(index) = self
+                        .interner
+                        .borrow()
+                        .addresses
+                        .get(&TypeData::Struct(application))
+                        .copied()
+                    else {
+                        return Err(TypeProjectionError::NotAType);
+                    };
+                    return Ok(CheckedTypeTerm::new(
+                        term,
+                        self.type_id(TypeAddress::Interned(index)),
+                    ));
+                }
+                let Some(application) = self.enum_types_by_term.get(&term).copied() else {
                     return Err(TypeProjectionError::NotAType);
                 };
                 let Some(index) = self
                     .interner
                     .borrow()
                     .addresses
-                    .get(&TypeData::Struct(application))
+                    .get(&TypeData::Enum(application))
                     .copied()
                 else {
                     return Err(TypeProjectionError::NotAType);
@@ -1536,18 +1612,21 @@ impl TypeStore {
                     "a checked rigid type term must denote its own parameter"
                 );
             }
-            CompileTimeTerm::Compound(_) => {
-                let Some(TypeData::Struct(application)) = self.data(type_term.type_id()) else {
-                    unreachable!(
-                        "only canonical applied nominal types may currently retain compound type terms"
-                    )
-                };
-                assert_eq!(
+            CompileTimeTerm::Compound(_) => match self.data(type_term.type_id()) {
+                Some(TypeData::Struct(application)) => assert_eq!(
                     self.struct_type_terms.get(&application),
                     Some(&type_term.as_compile_time_term()),
-                    "an applied nominal checked type carries its canonical specialization term",
-                );
-            }
+                    "an applied struct checked type carries its canonical specialization term",
+                ),
+                Some(TypeData::Enum(application)) => assert_eq!(
+                    self.enum_type_terms.get(&application),
+                    Some(&type_term.as_compile_time_term()),
+                    "an applied enum checked type carries its canonical specialization term",
+                ),
+                _ => unreachable!(
+                    "only canonical applied nominal types may retain compound type terms"
+                ),
+            },
             CompileTimeTerm::Error { type_id } => self.validate_type_id(type_id)?,
         }
 

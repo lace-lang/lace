@@ -1106,6 +1106,25 @@ impl SemanticChecker<'_> {
             );
             return None;
         };
+        if !self
+            .declarations
+            .substitution_environment(data.declaration().substitutions())
+            .expect("a checked enum type retains its selected environment")
+            .is_empty()
+        {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "matching applied generic enums is not implemented yet",
+                    Label::new(
+                        expression_span,
+                        "construction is available, but applied case patterns are not implemented yet",
+                    ),
+                ),
+            );
+            return None;
+        }
         Some((checked, data.enum_id()))
     }
 

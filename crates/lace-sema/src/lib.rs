@@ -115,6 +115,7 @@ mod kernel;
 mod local_scope;
 mod locals;
 mod modules;
+mod nominal_instantiation;
 mod operator_association;
 mod operator_metadata;
 mod overload;
@@ -719,6 +720,7 @@ impl CheckedProgram {
             &self.types,
             &self.enums,
             &self.structs,
+            &self.declarations,
             &self.semantic_database,
             expression,
         )
@@ -728,11 +730,16 @@ impl CheckedProgram {
     ///
     /// `Some(false)` is a static proof that the complete payload product is
     /// uninhabited. `Some(true)` includes both a concrete finite construction
-    /// witness and conservative uncertainty. `None` means the case is foreign
-    /// or unknown. The complete payload contract remains compiler-owned; this
-    /// query never publishes hidden slot names or source evidence.
+    /// witness and conservative uncertainty. `None` means the case is foreign,
+    /// unknown, or belongs to a generic source template whose applications
+    /// have not entered inhabitation analysis yet. The complete payload
+    /// contract remains compiler-owned; this query never publishes hidden slot
+    /// names or source evidence.
     pub fn enum_case_may_be_inhabited(&self, case: EnumCaseID) -> Option<bool> {
         self.enums.case(case).ok()?;
+        if self.enum_is_generic_template(case.owner()) {
+            return None;
+        }
         Some(
             inhabitation::InhabitationAnalysis::new(
                 &self.types,
@@ -746,6 +753,12 @@ impl CheckedProgram {
 
     /// Reports whether semantic checking can prove that a type has no values.
     pub fn type_is_statically_uninhabited(&self, checked_type: CheckedTypeTerm) -> bool {
+        if matches!(
+            self.types.data(checked_type.type_id()),
+            Some(TypeData::Enum(data)) if self.enum_is_generic_template(data.enum_id())
+        ) {
+            return false;
+        }
         !inhabitation::InhabitationAnalysis::new(
             &self.types,
             &self.enums,
@@ -760,12 +773,15 @@ impl CheckedProgram {
     /// The returned sequence includes conservative unknowns. Hidden cases that
     /// may be inhabited collapse to one opaque remainder bit. Proven
     /// uninhabited cases contribute nothing, and neither path publishes hidden
-    /// identities, payload shapes, counts, or source locations.
+    /// identities, payload shapes, counts, or source locations. Generic source
+    /// templates retain every case conservatively because this source-keyed
+    /// query cannot select an application.
     pub fn enum_case_use_site_inventory<V: DeclarationVisibility + ?Sized>(
         &self,
         enumeration: EnumID,
         visibility: &V,
     ) -> Result<EnumCaseUseSiteInventory, EnumStoreError> {
+        let generic_template = self.enum_is_generic_template(enumeration);
         let inhabitation = inhabitation::InhabitationAnalysis::new(
             &self.types,
             &self.enums,
@@ -774,7 +790,7 @@ impl CheckedProgram {
         );
         self.enums
             .potentially_inhabited_case_use_site_inventory(enumeration, visibility, |case| {
-                inhabitation.enum_case_may_be_inhabited(case)
+                generic_template || inhabitation.enum_case_may_be_inhabited(case)
             })
     }
 
@@ -792,6 +808,16 @@ impl CheckedProgram {
         };
 
         (!signature.contains_error()).then_some(signature)
+    }
+
+    /// Identifies a source enum whose checked signature is one rigid template.
+    ///
+    /// Source case identities alone do not identify a closed application.
+    /// Queries keyed only by [`EnumID`] or [`EnumCaseID`] must therefore remain
+    /// conservative until the applied-enum checkpoints provide an
+    /// application-indexed analysis.
+    fn enum_is_generic_template(&self, enumeration: EnumID) -> bool {
+        enum_source_is_generic_template(&self.declarations, &self.semantic_database, enumeration)
     }
 
     /// Returns nominal struct definitions and their owner-qualified fields.
@@ -2129,15 +2155,17 @@ impl HIRExpression {
 
 /// Replays the checked expression-flow algebra from immutable semantic facts.
 ///
-/// Semantic checking and later CFG lowering share this one implementation so
-/// a statically uninhabited enum result cannot regain a continuation merely
-/// because the two stages walk different representation code. The result
-/// boundary intentionally excludes uninhabited product types until executable
-/// LIR can carry that broader proof.
+/// Semantic checking and later CFG lowering share this one implementation so a
+/// lowerable statically uninhabited enum result cannot regain a continuation
+/// merely because the two stages walk different representation code. The
+/// result boundary intentionally excludes generic enum applications and
+/// uninhabited product types until executable LIR can carry those broader
+/// proofs.
 fn summarize_hir_expression_control_flow(
     types: &TypeStore,
     enums: &EnumStore,
     structs: &StructStore,
+    declarations: &DeclarationIndex,
     semantic_database: &SemanticDatabase,
     expression: &HIRExpression,
 ) -> HIRControlFlowSummary {
@@ -2146,6 +2174,7 @@ fn summarize_hir_expression_control_flow(
             types,
             enums,
             structs,
+            declarations,
             semantic_database,
             type_,
         )
@@ -2156,6 +2185,7 @@ fn summarize_hir_expression_control_flow(
             types,
             enums,
             structs,
+            declarations,
             semantic_database,
             expression.operand(),
         )
@@ -2168,6 +2198,7 @@ fn summarize_hir_expression_control_flow(
                     types,
                     enums,
                     structs,
+                    declarations,
                     semantic_database,
                     argument,
                 ))
@@ -2177,6 +2208,7 @@ fn summarize_hir_expression_control_flow(
             types,
             enums,
             structs,
+            declarations,
             semantic_database,
             expression.base(),
         )
@@ -2185,6 +2217,7 @@ fn summarize_hir_expression_control_flow(
             types,
             enums,
             structs,
+            declarations,
             semantic_database,
             expression.base(),
         )
@@ -2197,6 +2230,7 @@ fn summarize_hir_expression_control_flow(
                     types,
                     enums,
                     structs,
+                    declarations,
                     semantic_database,
                     initializer.value(),
                 ))
@@ -2210,6 +2244,7 @@ fn summarize_hir_expression_control_flow(
                     types,
                     enums,
                     structs,
+                    declarations,
                     semantic_database,
                     initializer.value(),
                 ))
@@ -2223,6 +2258,7 @@ fn summarize_hir_expression_control_flow(
                     types,
                     enums,
                     structs,
+                    declarations,
                     semantic_database,
                     element,
                 ))
@@ -2237,6 +2273,7 @@ fn summarize_hir_expression_control_flow(
                         types,
                         enums,
                         structs,
+                        declarations,
                         semantic_database,
                         arm.expression(),
                     )
@@ -2246,6 +2283,7 @@ fn summarize_hir_expression_control_flow(
                 types,
                 enums,
                 structs,
+                declarations,
                 semantic_database,
                 expression.scrutinee(),
             )
@@ -2264,6 +2302,7 @@ fn summarize_hir_expression_result_control_flow(
     types: &TypeStore,
     enums: &EnumStore,
     structs: &StructStore,
+    declarations: &DeclarationIndex,
     semantic_database: &SemanticDatabase,
     source_type: CheckedTypeTerm,
 ) -> HIRControlFlowSummary {
@@ -2271,6 +2310,7 @@ fn summarize_hir_expression_result_control_flow(
         types,
         enums,
         structs,
+        declarations,
         semantic_database,
         source_type,
     ) {
@@ -2286,21 +2326,53 @@ fn summarize_hir_expression_result_control_flow(
 /// also have no values. Generic LIR's evidence-bearing `unreachable`, however,
 /// currently authenticates a nominal enum source. Keeping this boundary
 /// explicit prevents semantic precision from silently producing an invalid
-/// downstream graph. Payload-bearing enums cannot reach Generic LIR yet, so the
-/// recursive enum result is safe here; match coverage and public queries still
-/// use the complete product-and-sum analysis.
+/// downstream graph. Direct non-generic enum results have source-authenticated
+/// evidence here. Generic enum applications instead stay conservative because
+/// source-owned case identities cannot select application-indexed evidence;
+/// match coverage and public queries observe the same boundary.
 fn checked_type_has_lowerable_uninhabited_evidence(
     types: &TypeStore,
     enums: &EnumStore,
     structs: &StructStore,
+    declarations: &DeclarationIndex,
     semantic_database: &SemanticDatabase,
     source_type: CheckedTypeTerm,
 ) -> bool {
-    if !matches!(types.data(source_type.type_id()), Some(TypeData::Enum(_))) {
+    let Some(TypeData::Enum(enumeration)) = types.data(source_type.type_id()) else {
+        return false;
+    };
+    if enum_source_is_generic_template(declarations, semantic_database, enumeration.enum_id()) {
         return false;
     }
     !inhabitation::InhabitationAnalysis::new(types, enums, structs, semantic_database)
         .type_may_be_inhabited(source_type)
+}
+
+/// Recognizes a source enum whose checked declaration is one generic template.
+///
+/// Case and payload identities are source-owned, so an [`EnumID`] cannot name
+/// one particular application. Every source-keyed inhabitation consumer must
+/// use this guard until the applied-enum checkpoint introduces
+/// application-indexed evidence.
+fn enum_source_is_generic_template(
+    declarations: &DeclarationIndex,
+    semantic_database: &SemanticDatabase,
+    enumeration: EnumID,
+) -> bool {
+    let Some(record) = semantic_database.record(SemanticQuery::EnumSignature(enumeration)) else {
+        return false;
+    };
+    let SemanticFact::EnumSignature(signature) = record.fact() else {
+        unreachable!("an enum-signature query stores its matching fact")
+    };
+    if signature.contains_error() {
+        return false;
+    }
+    declarations
+        .content(signature.declaration().content())
+        .and_then(DeclContent::outer_content)
+        .and_then(|outer| declarations.content(outer))
+        .is_some_and(|outer| matches!(outer.kind(), DeclContentKind::Generic(_)))
 }
 
 /// HIR for the unique value of Lace's `Unit` type.
@@ -2756,6 +2828,7 @@ struct IndexedAlias<'syntax> {
 struct IndexedEnum<'syntax> {
     enumeration: EnumID,
     content: DeclContentID,
+    generic_content: Option<DeclContentID>,
     signature_scope: ScopeID,
     cases: Vec<IndexedEnumCase>,
     has_structural_error: bool,
@@ -3480,6 +3553,18 @@ enum TypeExpressionResolutionEnvironment<'signature> {
         match_pattern_bindings: Option<&'signature MatchPatternBindingScope<'signature>>,
     },
     Telescope(GenericTelescopeTypeEnvironment<'signature>),
+}
+
+/// Source nominal identity selected before generic application checking.
+///
+/// Struct and enum applications share one telescope, specialization,
+/// declaration-selection, presentation, and interning protocol. Retaining the
+/// kind-local source identity here prevents those paths from drifting while
+/// still requiring the final declaration selection to prove the exact kind.
+#[derive(Clone, Copy)]
+enum NominalTypeApplicationSource {
+    Struct(StructID),
+    Enum(EnumID),
 }
 
 impl<'signature> TypeExpressionResolutionEnvironment<'signature> {
@@ -6543,7 +6628,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         ));
     }
 
-    /// Indexes one non-generic nominal enum and its flattened case sequence.
+    /// Indexes one nominal enum template and its flattened case sequence.
     fn index_enum(
         &mut self,
         context: DeclarationIndexingContext,
@@ -6552,18 +6637,6 @@ impl<'syntax> SemanticChecker<'syntax> {
         if !self.claim_declaration_span(context.declaration_scope, syntax.span()) {
             return;
         }
-        if syntax.generic_parameters().is_some() {
-            self.emit_diagnostic(Diagnostic::new(
-                Severity::Error,
-                "generic enum declarations are not implemented yet",
-                Label::new(
-                    syntax.enum_token().span(),
-                    "the parser preserves this telescope for its later semantic milestone",
-                ),
-            ));
-            return;
-        }
-
         let enumeration = self.enums.reserve_enum();
         let indexed = self.declarations.index_enum_in_domain(
             context.domain,
@@ -6572,15 +6645,18 @@ impl<'syntax> SemanticChecker<'syntax> {
             enumeration,
             syntax,
         );
-        let declaration = self.declarations.reference_to_content(indexed.content());
-        let selection = self
-            .declarations
-            .select_enum_type(enumeration, declaration)
-            .expect("a direct indexed enum has one empty-environment selection");
-        let canonical_name =
-            self.type_presentation
-                .enum_name(&self.types, &self.declarations, selection);
-        self.types.intern_enum_type(selection, canonical_name);
+        if indexed.generic_content().is_none() {
+            let declaration = self.declarations.reference_to_content(indexed.content());
+            let selection = self
+                .declarations
+                .select_enum_type(enumeration, declaration)
+                .expect("a direct indexed enum has one empty-environment selection");
+            let canonical_name =
+                self.type_presentation
+                    .enum_name(&self.types, &self.declarations, &selection);
+            self.types
+                .intern_enum_type(selection, canonical_name, &mut self.compile_time_terms);
+        }
         self.record_direct_implementation_member(context.implementation_content, indexed.binding());
 
         let module = self
@@ -6613,7 +6689,8 @@ impl<'syntax> SemanticChecker<'syntax> {
         self.indexed_enums.push(IndexedEnum {
             enumeration,
             content: indexed.content(),
-            signature_scope: context.declaration_scope,
+            generic_content: indexed.generic_content(),
+            signature_scope: indexed.signature_scope(),
             cases: indexed_cases,
             has_structural_error,
             placement: match context.implementation_content {
@@ -7925,6 +8002,25 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
 
         if let Some(indexed) = self
+            .indexed_enums
+            .iter()
+            .find(|enumeration| enumeration.generic_content == Some(generic_content))
+        {
+            return IndexedGenericSignatureSource {
+                written_parameters: indexed
+                    .syntax
+                    .generic_parameters()
+                    .expect("indexed generic enum content retains written parameters")
+                    .parameters(),
+                opaque_parameters: Vec::new(),
+                where_clause: None,
+                parameter_scope: indexed.signature_scope,
+                owning_implementation: None,
+                supports_requirements: true,
+            };
+        }
+
+        if let Some(indexed) = self
             .indexed_functions
             .iter()
             .copied()
@@ -7957,7 +8053,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .copied()
             .find(|implementation| implementation.generic_content == Some(generic_content))
             .expect(
-                "generic-signature queries target indexed structs, functions, or implementations",
+                "generic-signature queries target indexed nominal types, functions, or implementations",
             );
         IndexedGenericSignatureSource {
             written_parameters: indexed
@@ -9309,6 +9405,22 @@ impl<'syntax> SemanticChecker<'syntax> {
             );
             return self.types.error();
         }
+        if self.generic_enum_source(selection.declaration).is_some() {
+            let qualified_name =
+                format!("{}.{}", selection.module_spelling, member.member().text());
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    format!("generic enum `{qualified_name}` requires type arguments"),
+                    Label::new(
+                        member.span(),
+                        format!("write `{qualified_name}<...>` to select an applied type"),
+                    ),
+                ),
+            );
+            return self.types.error();
+        }
 
         if let Some(checked_type) =
             self.type_term_from_declaration(inference_root, selection.declaration)
@@ -9369,12 +9481,22 @@ impl<'syntax> SemanticChecker<'syntax> {
                     );
                 }
                 if let Some(structure) = self.generic_struct_source(candidate.declaration()) {
-                    return self.resolve_nominal_struct_type_application(
+                    return self.resolve_nominal_type_application(
                         inference_root,
                         application,
                         base.name().text(),
                         candidate.declaration(),
-                        structure,
+                        NominalTypeApplicationSource::Struct(structure),
+                        environment,
+                    );
+                }
+                if let Some(enumeration) = self.generic_enum_source(candidate.declaration()) {
+                    return self.resolve_nominal_type_application(
+                        inference_root,
+                        application,
+                        base.name().text(),
+                        candidate.declaration(),
+                        NominalTypeApplicationSource::Enum(enumeration),
                         environment,
                     );
                 }
@@ -9408,12 +9530,23 @@ impl<'syntax> SemanticChecker<'syntax> {
         };
         if let Some(structure) = self.generic_struct_source(selection.declaration) {
             let spelling = format!("{}.{}", selection.module_spelling, member.member().text());
-            return self.resolve_nominal_struct_type_application(
+            return self.resolve_nominal_type_application(
                 inference_root,
                 application,
                 &spelling,
                 selection.declaration,
-                structure,
+                NominalTypeApplicationSource::Struct(structure),
+                environment,
+            );
+        }
+        if let Some(enumeration) = self.generic_enum_source(selection.declaration) {
+            let spelling = format!("{}.{}", selection.module_spelling, member.member().text());
+            return self.resolve_nominal_type_application(
+                inference_root,
+                application,
+                &spelling,
+                selection.declaration,
+                NominalTypeApplicationSource::Enum(enumeration),
                 environment,
             );
         }
@@ -9512,14 +9645,20 @@ impl<'syntax> SemanticChecker<'syntax> {
             .expect("authenticated constructor and pointee evidence share one semantic owner")
     }
 
-    /// Applies one source generic whose wrapped content is a nominal struct.
-    fn resolve_nominal_struct_type_application(
+    /// Applies one source generic whose wrapped content is a nominal type.
+    ///
+    /// Argument checking and specialization are kind-independent. Only the
+    /// declaration selection, presentation, and final interner differ, and all
+    /// three consume the same kind-local source identity. This common path
+    /// keeps enum and struct applications aligned on arity, diagnostics,
+    /// telescope checking, and canonicalization.
+    fn resolve_nominal_type_application(
         &mut self,
         inference_root: &ActiveInferenceRoot,
         application: &GenericApplicationExpressionSyntax,
         generic_name: &str,
         generic: DeclRef,
-        structure: StructID,
+        source: NominalTypeApplicationSource,
         environment: TypeExpressionResolutionEnvironment<'_>,
     ) -> CheckedTypeTerm {
         let signature = self.query_generic_signature(Some(inference_root), generic);
@@ -9536,16 +9675,22 @@ impl<'syntax> SemanticChecker<'syntax> {
             return self.types.error();
         }
         if !signature.requirements().is_empty() {
+            let nominal_kind = match source {
+                NominalTypeApplicationSource::Struct(_) => "struct",
+                NominalTypeApplicationSource::Enum(_) => "enum",
+            };
             self.emit_inference_diagnostic(
                 inference_root,
                 Diagnostic::new(
                     Severity::Error,
                     format!(
-                        "constrained generic struct `{generic_name}` cannot be applied in this prototype yet"
+                        "constrained generic {nominal_kind} `{generic_name}` cannot be applied in this prototype yet"
                     ),
                     Label::new(
                         application.span(),
-                        "generic struct conformance evidence is not resolved here yet",
+                        format!(
+                            "generic {nominal_kind} conformance evidence is not resolved here yet"
+                        ),
                     ),
                 ),
             );
@@ -9590,23 +9735,46 @@ impl<'syntax> SemanticChecker<'syntax> {
         };
         let declaration = prepared
             .commit(&mut self.declarations)
-            .expect("a checked unconstrained struct specialization remains committable");
-        let selection = self
-            .declarations
-            .select_struct_type(structure, declaration)
-            .expect("specialization selected the generic's exact inner struct");
-        if let Some(existing) = self
-            .types
-            .struct_type_for_declaration(structure, declaration)
-        {
-            return existing;
+            .expect("a checked unconstrained nominal specialization remains committable");
+        match source {
+            NominalTypeApplicationSource::Struct(structure) => {
+                if let Some(existing) = self
+                    .types
+                    .struct_type_for_declaration(structure, declaration)
+                {
+                    return existing;
+                }
+                let selection = self
+                    .declarations
+                    .select_struct_type(structure, declaration)
+                    .expect("specialization selected the generic's exact inner struct");
+                let canonical_name =
+                    self.type_presentation
+                        .struct_name(&self.types, &self.declarations, &selection);
+                self.types.intern_struct_type(
+                    selection,
+                    canonical_name,
+                    &mut self.compile_time_terms,
+                )
+            }
+            NominalTypeApplicationSource::Enum(enumeration) => {
+                if let Some(existing) = self
+                    .types
+                    .enum_type_for_declaration(enumeration, declaration)
+                {
+                    return existing;
+                }
+                let selection = self
+                    .declarations
+                    .select_enum_type(enumeration, declaration)
+                    .expect("specialization selected the generic's exact inner enum");
+                let canonical_name =
+                    self.type_presentation
+                        .enum_name(&self.types, &self.declarations, &selection);
+                self.types
+                    .intern_enum_type(selection, canonical_name, &mut self.compile_time_terms)
+            }
         }
-
-        let canonical_name =
-            self.type_presentation
-                .struct_name(&self.types, &self.declarations, &selection);
-        self.types
-            .intern_struct_type(selection, canonical_name, &mut self.compile_time_terms)
     }
 
     /// Returns the source identity wrapped by one generic declaration, if any.
@@ -9622,6 +9790,21 @@ impl<'syntax> SemanticChecker<'syntax> {
             return None;
         };
         Some(structure.struct_id())
+    }
+
+    /// Returns the source enum wrapped by one generic declaration, if any.
+    fn generic_enum_source(&self, declaration: DeclRef) -> Option<EnumID> {
+        let DeclContentKind::Generic(generic) =
+            self.declarations.content(declaration.content())?.kind()
+        else {
+            return None;
+        };
+        let DeclContentKind::Enum(enumeration) =
+            self.declarations.content(generic.inner_content())?.kind()
+        else {
+            return None;
+        };
+        Some(enumeration.enum_id())
     }
 
     /// Projects type meaning from one already-selected declaration.
@@ -10687,24 +10870,40 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
 
         if let DeclContentKind::Generic(generic) = &content_kind {
-            if matches!(
-                self.declarations
-                    .content(generic.inner_content())
-                    .map(DeclContent::kind),
-                Some(DeclContentKind::Struct(_))
-            ) {
-                self.emit_inference_diagnostic(
-                    inference_root,
-                    Diagnostic::new(
-                        Severity::Error,
-                        format!("generic struct `{type_name}` requires type arguments"),
-                        Label::new(
-                            identifier.span(),
-                            format!("write `{type_name}<...>` to select an applied type"),
+            match self
+                .declarations
+                .content(generic.inner_content())
+                .map(DeclContent::kind)
+            {
+                Some(DeclContentKind::Struct(_)) => {
+                    self.emit_inference_diagnostic(
+                        inference_root,
+                        Diagnostic::new(
+                            Severity::Error,
+                            format!("generic struct `{type_name}` requires type arguments"),
+                            Label::new(
+                                identifier.span(),
+                                format!("write `{type_name}<...>` to select an applied type"),
+                            ),
                         ),
-                    ),
-                );
-                return self.types.error();
+                    );
+                    return self.types.error();
+                }
+                Some(DeclContentKind::Enum(_)) => {
+                    self.emit_inference_diagnostic(
+                        inference_root,
+                        Diagnostic::new(
+                            Severity::Error,
+                            format!("generic enum `{type_name}` requires type arguments"),
+                            Label::new(
+                                identifier.span(),
+                                format!("write `{type_name}<...>` to select an applied type"),
+                            ),
+                        ),
+                    );
+                    return self.types.error();
+                }
+                _ => {}
             }
         }
 
@@ -11619,10 +11818,10 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// still deferred remains the inference root's responsibility, while an
     /// earlier error type suppresses a redundant value-handling diagnostic.
     /// The source-type decision delegates noncontinuation to the expression-flow
-    /// summary. Its result-type predicate already admits enum types with no
-    /// finite value. It remains the seam through which later implementation can add
-    /// `Never`, and through which later LIR work can admit uninhabited product
-    /// types, without converting either to Unit or restoring continuation.
+    /// summary. Its result-type predicate already admits supported non-generic
+    /// enum types with no finite value. It remains the seam through which
+    /// `Never` and later LIR work can admit broader uninhabited types without
+    /// converting them to Unit or restoring continuation.
     fn check_expression_statement(
         &mut self,
         statement_root: &ActiveInferenceRoot,
@@ -11668,10 +11867,11 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// Classifies source types that may complete an ordinary expression statement.
     ///
     /// Error recovery is already diagnosed and Unit resumes normally without a
-    /// value to discard. An enum with no finite value ends the current
-    /// continuation and therefore needs no discard. Non-enum product types may
-    /// also be statically uninhabited, but remain inadmissible here until
-    /// executable LIR can authenticate their noncontinuation.
+    /// value to discard. A supported non-generic enum with no finite value ends
+    /// the current continuation and therefore needs no discard. Generic enum
+    /// applications and non-enum product types may also be statically
+    /// uninhabited, but remain inadmissible until executable LIR can authenticate
+    /// their exact noncontinuation evidence.
     fn expression_statement_source_is_admissible(&self, expression: &HIRExpression) -> bool {
         let source_type = expression.checked_type();
         self.types.is_error(source_type)
@@ -11686,9 +11886,10 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// Calls evaluate arguments from left to right, and coercions cannot
     /// restore continuation lost while evaluating their operand. Invalid HIR
     /// deliberately continues normally so error recovery cannot manufacture
-    /// an unreachable suffix. The result-type predicate recognizes every
-    /// statically uninhabited enum, while deliberately withholding equivalent
-    /// product-type evidence from the current executable pipeline.
+    /// an unreachable suffix. The result-type predicate recognizes lowerable
+    /// non-generic uninhabited enums while deliberately withholding
+    /// generic-application and product-type evidence from today's executable
+    /// pipeline.
     fn summarize_expression_control_flow(
         &self,
         expression: &HIRExpression,
@@ -11697,6 +11898,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             &self.types,
             &self.enums,
             &self.structs,
+            &self.declarations,
             &self.semantic_database,
             expression,
         )
@@ -12644,12 +12846,12 @@ impl<'syntax> SemanticChecker<'syntax> {
                     if let Some(structure) = self.generic_struct_source(selection.declaration) {
                         let generic_name =
                             format!("{}.{}", selection.module_spelling, member.member().text());
-                        let structure_type = self.resolve_nominal_struct_type_application(
+                        let structure_type = self.resolve_nominal_type_application(
                             inference_root,
                             application,
                             &generic_name,
                             selection.declaration,
-                            structure,
+                            NominalTypeApplicationSource::Struct(structure),
                             type_environment,
                         );
                         if structure_type.contains_error() {

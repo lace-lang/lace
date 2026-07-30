@@ -5595,11 +5595,35 @@ mod tests {
         assert!(lir.contains("case Direction.South"));
         assert!(lir.contains("case Direction.East"));
 
+        let generic_path = temporary_path("lace");
+        fs::write(&generic_path, "enum Generic<T> { case Empty }\n").unwrap();
+        compile_source_files_for_hosted_test(vec![generic_path.clone()], EmitKind::HIR)
+            .expect("generic enum templates are valid checked HIR");
+        let generic_lir_failure =
+            compile_source_files_for_hosted_test(vec![generic_path.clone()], EmitKind::LIR)
+                .expect_err("generic enum templates remain outside Generic LIR");
+        fs::remove_file(&generic_path).unwrap();
+
+        assert_eq!(
+            generic_lir_failure.class(),
+            CompileFailureClass::Unsupported
+        );
+        assert_eq!(
+            generic_lir_failure.domain(),
+            CompileFailureDomain::GenericLIRLowering,
+        );
+        let CompileError::LowerGenericLIR { source, .. } = generic_lir_failure.error() else {
+            panic!("generic enum templates should stop at the checked-to-LIR boundary");
+        };
+        let [diagnostic] = source.diagnostics() else {
+            panic!("one generic enum template should produce one focused LIR diagnostic");
+        };
+        assert_eq!(
+            diagnostic.message(),
+            "generic LIR cannot represent a generic enum template",
+        );
+
         let cases = [
-            (
-                "enum Generic<T> { case Empty }\n",
-                "generic enum declarations are not implemented yet",
-            ),
             (
                 "func classify(value: Int32) -> Int32 {\n\
                      match value { default: return 1 }\n\
@@ -5625,7 +5649,7 @@ mod tests {
             fs::remove_file(&path).unwrap();
 
             let CompileError::CheckSource { source, .. } = error.error() else {
-                panic!("generic enum and match syntax should reach their semantic capability boundaries")
+                panic!("non-enum match syntax should reach its semantic capability boundary")
             };
             let [diagnostic] = source.diagnostics() else {
                 panic!("each unsupported construct should produce one focused diagnostic")

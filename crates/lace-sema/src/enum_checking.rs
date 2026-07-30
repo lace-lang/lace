@@ -8,10 +8,12 @@
 //! type interning, or construction shape.
 //!
 //! The signature is a memoized semantic fact rather than data embedded in an
-//! [`crate::EnumDefinition`]. A future generic enum can therefore keep one
-//! source template signature and derive applied views under substitutions,
-//! following the existing struct-signature model, without redefining nominal
-//! case storage or asking lowering to scan declaration content.
+//! [`crate::EnumDefinition`]. A generic enum therefore keeps one rigid source
+//! template and derives applied payload views under exact substitutions,
+//! following the struct-signature model without redefining nominal case
+//! storage or asking consumers to recheck source annotations. Matching,
+//! inhabitation, and runtime lowering of those applications remain explicit
+//! later boundaries.
 
 use std::collections::{hash_map::Entry, HashMap};
 
@@ -19,9 +21,15 @@ use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_source::Span;
 
 use crate::{
-    semantic_database, solver::ActiveInferenceRoot, CheckedTypeTerm, DeclContentKind, DeclRef,
-    EnumCaseID, EnumCasePayloadSlotID, EnumDefinition, EnumID, EnumStore, InferenceRootBoundary,
-    SemanticChecker, SemanticFact, SemanticQuery, TypeData, TypeStore,
+    nominal_instantiation::{
+        AppliedNominalInstantiationError, AppliedNominalInstantiationInvariant,
+    },
+    semantic_database,
+    solver::ActiveInferenceRoot,
+    specialization, CheckedTypeTerm, CompileTimeNormalizer, ConformanceEvidence, DeclContentKind,
+    DeclRef, EnumCaseID, EnumCasePayloadSlotID, EnumDefinition, EnumID, EnumStore,
+    InferenceRootBoundary, SemanticChecker, SemanticFact, SemanticQuery, SpecializationArgument,
+    TypeData, TypeStore,
 };
 
 /// Checked meaning of one ordered enum-case payload slot.
@@ -271,7 +279,6 @@ impl SemanticChecker<'_> {
             .definition(enumeration)
             .expect("signature checking requires a structurally complete enum definition")
             .clone();
-        let declaration = self.declarations.reference_to_content(indexed.content);
         let content = self
             .declarations
             .content(indexed.content)
@@ -284,10 +291,67 @@ impl SemanticChecker<'_> {
             enumeration,
             "an enum signature query retains its indexed nominal owner"
         );
-        let checked_type = self
-            .types
-            .enum_type_for_declaration(enumeration, declaration)
-            .expect("an indexed enum retains its canonical non-generic type");
+        let (declaration, checked_type, generic_parameters) = if let Some(generic_content) =
+            indexed.generic_content
+        {
+            let generic = self.declarations.reference_to_content(generic_content);
+            let generic_signature = self.query_generic_signature(Some(inference_root), generic);
+            if generic_signature.contains_error() {
+                (
+                    generic_signature.inner_declaration(),
+                    self.types.error(),
+                    generic_signature.parameters().to_vec(),
+                )
+            } else {
+                let arguments = generic_signature
+                    .parameters()
+                    .iter()
+                    .map(|parameter| SpecializationArgument::CompileTime(parameter.term()))
+                    .collect::<Vec<_>>();
+                let evidence = generic_signature
+                    .requirements()
+                    .iter()
+                    .map(|requirement| ConformanceEvidence::Abstract(requirement.reference()))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice();
+                let prepared = specialization::prepare_generic_specialization_with_signature(
+                    self.specialization_context(),
+                    generic,
+                    &generic_signature,
+                    arguments,
+                )
+                .expect("a generic enum's rigid parameters satisfy its telescope")
+                .with_evidence(self.specialization_context(), evidence)
+                .expect("abstract requirements prove the enum's rigid application");
+                let declaration = prepared
+                    .commit(&mut self.declarations)
+                    .expect("a rigid generic enum application remains committable");
+                let selection = self
+                    .declarations
+                    .select_enum_type(enumeration, declaration)
+                    .expect("the rigid frame selects this enum's exact inner content");
+                let canonical_name =
+                    self.type_presentation
+                        .enum_name(&self.types, &self.declarations, &selection);
+                let checked_type = self.types.intern_enum_type(
+                    selection,
+                    canonical_name,
+                    &mut self.compile_time_terms,
+                );
+                (
+                    declaration,
+                    checked_type,
+                    generic_signature.parameters().to_vec(),
+                )
+            }
+        } else {
+            let declaration = self.declarations.reference_to_content(indexed.content);
+            let checked_type = self
+                .types
+                .enum_type_for_declaration(enumeration, declaration)
+                .expect("an indexed non-generic enum retains its canonical type");
+            (declaration, checked_type, Vec::new())
+        };
 
         let mut cases = Vec::with_capacity(indexed.cases.len());
         for (case_ordinal, indexed_case) in indexed.cases.iter().enumerate() {
@@ -332,7 +396,7 @@ impl SemanticChecker<'_> {
                     inference_root,
                     expression,
                     indexed.signature_scope,
-                    &[],
+                    &generic_parameters,
                 );
                 if !checked_slot_type.contains_error()
                     && !self.types.is_data_type(checked_slot_type)
@@ -379,5 +443,70 @@ impl SemanticChecker<'_> {
             checked_type,
             cases,
         )
+    }
+
+    /// Derives one applied payload view from the rigid source signature.
+    ///
+    /// The semantic database owns only the template. This operation substitutes
+    /// the selected declaration environment through payload types while
+    /// preserving every source case and slot identity, label, and span.
+    pub(super) fn instantiate_enum_signature(
+        &mut self,
+        parent_root: Option<&ActiveInferenceRoot>,
+        checked_type: CheckedTypeTerm,
+    ) -> Result<EnumSignature, AppliedNominalInstantiationError> {
+        let Some(TypeData::Enum(application)) = self.types.data(checked_type.type_id()) else {
+            return Err(AppliedNominalInstantiationError::invariant(
+                AppliedNominalInstantiationInvariant::ExpectedEnumType { checked_type },
+            ));
+        };
+        let template = self.query_enum_signature(parent_root, application.enum_id());
+        if template.checked_type() == checked_type {
+            return Ok(template);
+        }
+
+        let environment = CompileTimeNormalizer::new(
+            &self.types,
+            &self.declarations,
+            &self.protocols,
+            &self.semantic_database,
+            &self.compile_time_terms,
+        )
+        .environment_for(application.declaration().substitutions())
+        .map_err(|source| {
+            AppliedNominalInstantiationError::invariant(
+                AppliedNominalInstantiationInvariant::NormalizationEnvironment { source },
+            )
+        })?;
+        let mut cases = Vec::with_capacity(template.cases().len());
+        for case in template.cases() {
+            let mut payload = Vec::with_capacity(case.payload().len());
+            for slot in case.payload() {
+                payload.push(EnumCasePayloadSlot::new(
+                    slot.id(),
+                    slot.external_label().map(str::to_owned),
+                    slot.declaration_evidence_span(),
+                    slot.type_expression_span(),
+                    self.instantiate_checked_type(parent_root, slot.checked_type(), &environment)?,
+                ));
+            }
+            cases.push(EnumCaseSignature {
+                case: case.case(),
+                payload: payload.into_boxed_slice(),
+            });
+        }
+        let definition = self
+            .enums
+            .definition(application.enum_id())
+            .expect("an applied enum retains its source definition")
+            .clone();
+        Ok(EnumSignature::new(
+            &self.enums,
+            &self.types,
+            &definition,
+            application.declaration(),
+            checked_type,
+            cases,
+        ))
     }
 }

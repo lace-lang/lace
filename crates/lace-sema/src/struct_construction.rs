@@ -18,7 +18,7 @@ use lace_diagnostics::{Diagnostic, Label, Severity};
 use lace_source::Span;
 use lace_syntax::CallExpressionSyntax;
 
-use super::struct_checking::StructSignatureInstantiationError;
+use super::nominal_instantiation::AppliedNominalInstantiationError;
 use super::{
     argument_matching::{
         match_arguments, ArgumentMatchFailure, ArgumentNotation, MatchableParameter,
@@ -244,7 +244,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .instantiate_struct_signature(Some(inference_root), structure_type)
         {
             Ok(signature) => signature,
-            Err(StructSignatureInstantiationError::Capability(reason)) => {
+            Err(AppliedNominalInstantiationError::Capability(reason)) => {
                 self.emit_inference_diagnostic(
                     inference_root,
                     Diagnostic::new(
@@ -257,7 +257,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     HIRErrorExpression::new(expression.span(), self.types.error()),
                 ));
             }
-            Err(StructSignatureInstantiationError::Invariant(reason)) => {
+            Err(AppliedNominalInstantiationError::Invariant(reason)) => {
                 panic!(
                         "memberwise construction violated checked struct instantiation invariants: {reason}"
                     )

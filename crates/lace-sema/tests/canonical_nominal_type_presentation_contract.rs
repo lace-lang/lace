@@ -34,6 +34,7 @@ const C_CARRIERS: &str = "target(c_int) type Int;\n\
 const POSIX_CARRIERS: &str = "target(posix_ssize) type SSize;\n";
 
 const C_SOURCE: &str = "struct Box<T> { let value: T }\n\
+    enum Result<Value, Error> { case Success(Value); case Failure(Error) }\n\
     func make_box<T>(value: T) -> Box<T> { return Box<T>(value: value) }\n\
     func local_construct<T>(value: T) -> Box<T> {\n\
         return Box<T>(value: value)\n\
@@ -56,6 +57,9 @@ const INFERRED_THEN_EXPLICIT: &str = "import C\n\
     }\n\
     func qualified_construct(value: Bool) -> C.Box<Bool> {\n\
         return C.Box<Bool>(value: value)\n\
+    }\n\
+    func qualified_enum_construct(value: Bool) -> C.Result<Bool, Int32> {\n\
+        return C.Result<Bool, Int32>.Success(value)\n\
     }\n";
 
 const EXPLICIT_THEN_INFERRED: &str = "import C\n\
@@ -130,6 +134,8 @@ fn construction_hir_separates_written_heads_from_canonical_type_display() {
     let primary = primary_hir(&checked);
     let local = returned_construction(inner_function(generic_named(c, "local_construct")));
     let qualified = returned_construction(function_named(primary, "qualified_construct"));
+    let qualified_enum =
+        returned_enum_construction(function_named(primary, "qualified_enum_construct"));
 
     assert_eq!(local.callee_spelling(), "Box");
     assert_eq!(qualified.callee_spelling(), "C.Box");
@@ -143,6 +149,39 @@ fn construction_hir_separates_written_heads_from_canonical_type_display() {
             .display(qualified.checked_type())
             .to_string(),
         "C.Box<Bool>",
+    );
+    assert_eq!(
+        checked
+            .types()
+            .display(qualified_enum.checked_type())
+            .to_string(),
+        "C.Result<Bool, Int32>",
+        "qualified generic enum construction uses provider-canonical presentation",
+    );
+}
+
+#[test]
+fn qualified_case_construction_requires_the_complete_explicit_application() {
+    let failure = check_fixture(
+        "import C\n\
+         func bad() -> C.Result<Bool, Int32> {\n\
+             return C.Result.Success(true)\n\
+         }\n",
+    )
+    .expect_err("a qualified generic enum owner without arguments should be rejected");
+    let SemanticProgramCheckError::Semantic(error) = failure else {
+        panic!("the fixture is valid program input and should fail during semantic checking");
+    };
+    let [diagnostic] = error.diagnostics() else {
+        panic!(
+            "one omitted generic application should produce one focused diagnostic: {:#?}",
+            error.diagnostics(),
+        );
+    };
+
+    assert_eq!(
+        diagnostic.message(),
+        "generic enum `C.Result` requires type arguments for case construction",
     );
 }
 
@@ -259,6 +298,20 @@ fn returned_construction(function: &HIRFunction) -> &lace_sema::HIRStructConstru
         strip_identity_coercions(returned.expression())
     else {
         panic!("the fixture function should return a struct construction");
+    };
+    construction
+}
+
+fn returned_enum_construction(
+    function: &HIRFunction,
+) -> &lace_sema::HIREnumCaseConstructionExpression {
+    let Some(HIRStatement::Return(returned)) = function.body().statements().last() else {
+        panic!("the fixture function should end in a return statement");
+    };
+    let HIRExpression::EnumCaseConstruction(construction) =
+        strip_identity_coercions(returned.expression())
+    else {
+        panic!("the fixture function should return an enum construction");
     };
     construction
 }

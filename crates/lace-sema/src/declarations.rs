@@ -14,11 +14,11 @@
 //! function body.
 //!
 //! Nominal structs and enums each contribute one ordinary type name and an
-//! inner type-denoting content layer. Structs use the same generic wrapper as
-//! other parameterized declarations when a telescope is present; this enum
-//! checkpoint is non-generic. Stored fields and enum cases retain indexed
-//! syntax provenance, but stay out of lexical declaration scopes because their
-//! owning nominal stores give them owner-qualified identities and preserve
+//! inner type-denoting content layer. Both use the same generic wrapper as
+//! other parameterized declarations when a telescope is present. Their
+//! declaration-owned members retain indexed syntax provenance, but stay out of
+//! lexical declaration scopes: nominal stores give struct fields, enum cases,
+//! and enum payload slots owner-qualified identities while preserving their
 //! flattened source order.
 //!
 //! The inventory is intentionally not a semantic query engine.  It is frozen
@@ -485,10 +485,12 @@ impl StructDeclContent {
     }
 }
 
-/// Type-denoting content for one non-generic nominal enum declaration.
+/// Type-denoting inner content for one nominal enum declaration.
 ///
-/// Cases are owner-qualified members in [`crate::EnumStore`], not declaration
-/// content or lexical bindings.
+/// The selected [`DeclRef`] supplies an applied generic environment when this
+/// content is wrapped by [`GenericDeclContent`]. Cases are owner-qualified
+/// members in [`crate::EnumStore`], not declaration content or lexical
+/// bindings, and remain shared by every application.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EnumDeclContent {
     enumeration: EnumID,
@@ -967,13 +969,17 @@ impl IndexedStructDeclaration {
 
 /// Stable declaration-graph identities allocated for one nominal enum.
 ///
-/// This checkpoint admits only non-generic enums, so the named binding selects
-/// its type-denoting content directly. Cases remain solely in the enum store.
+/// A generic enum has the same `Generic -> Enum` declaration shape as a generic
+/// struct. The outer layer owns the telescope while the inner layer owns the
+/// one source nominal identity and case inventory. Cases remain solely in the
+/// enum store and are never declarations in either layer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct IndexedEnumDeclaration {
     syntax: SyntaxID,
     binding: DeclBindingID,
     content: DeclContentID,
+    generic_content: Option<DeclContentID>,
+    signature_scope: ScopeID,
 }
 
 impl IndexedEnumDeclaration {
@@ -987,6 +993,14 @@ impl IndexedEnumDeclaration {
 
     pub(crate) fn content(self) -> DeclContentID {
         self.content
+    }
+
+    pub(crate) fn generic_content(self) -> Option<DeclContentID> {
+        self.generic_content
+    }
+
+    pub(crate) fn signature_scope(self) -> ScopeID {
+        self.signature_scope
     }
 }
 
@@ -1228,24 +1242,29 @@ pub(crate) struct StructTypeSelection {
     application: Option<StructTypeApplicationSelection>,
 }
 
-/// Declaration-graph proof for one non-generic nominal enum type.
+/// Declaration-graph proof for one nominal enum template or application.
 ///
-/// Only [`DeclarationIndex::select_enum_type`] constructs this evidence,
-/// proving that the exact declaration reference selects the requested enum
-/// content under the canonical empty substitution environment.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+/// The selected inner content always owns the requested source enum. A direct
+/// declaration carries the canonical empty environment, while a generic inner
+/// layer carries the exact application of its own enclosing generic.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct EnumTypeSelection {
     enumeration: EnumID,
     declaration: DeclRef,
+    application: Option<EnumTypeApplicationSelection>,
 }
 
 impl EnumTypeSelection {
-    pub(crate) fn enum_id(self) -> EnumID {
+    pub(crate) fn enum_id(&self) -> EnumID {
         self.enumeration
     }
 
-    pub(crate) fn declaration(self) -> DeclRef {
+    pub(crate) fn declaration(&self) -> DeclRef {
         self.declaration
+    }
+
+    pub(crate) fn application(&self) -> Option<&EnumTypeApplicationSelection> {
+        self.application.as_ref()
     }
 }
 
@@ -1258,6 +1277,23 @@ impl EnumTypeSelection {
 pub(crate) struct StructTypeApplicationSelection {
     generic: DeclRef,
     arguments: Box<[CompileTimeNormalForm]>,
+}
+
+/// Canonical application data proven for one selected generic enum.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct EnumTypeApplicationSelection {
+    generic: DeclRef,
+    arguments: Box<[CompileTimeNormalForm]>,
+}
+
+impl EnumTypeApplicationSelection {
+    pub(crate) fn generic(&self) -> DeclRef {
+        self.generic
+    }
+
+    pub(crate) fn arguments(&self) -> &[CompileTimeNormalForm] {
+        &self.arguments
+    }
 }
 
 impl StructTypeSelection {
@@ -1559,6 +1595,8 @@ pub enum DeclarationSelectionError {
     UnexpectedStructSpecialization { declaration: DeclRef },
     /// A generic struct was not selected under its exact application frame.
     MissingStructSpecialization { declaration: DeclRef },
+    /// A generic enum was not selected under its exact application frame.
+    MissingEnumSpecialization { declaration: DeclRef },
 }
 
 impl fmt::Display for DeclarationSelectionError {
@@ -1597,6 +1635,10 @@ impl fmt::Display for DeclarationSelectionError {
             Self::MissingStructSpecialization { declaration } => write!(
                 formatter,
                 "generic struct declaration {declaration:?} must use its enclosing generic application frame"
+            ),
+            Self::MissingEnumSpecialization { declaration } => write!(
+                formatter,
+                "generic enum declaration {declaration:?} must use its enclosing generic application frame"
             ),
         }
     }
@@ -2129,7 +2171,7 @@ impl DeclarationIndex {
         })
     }
 
-    /// Validates one exact non-generic enum selection for type interning.
+    /// Validates one exact inner-enum selection for canonical type interning.
     pub(crate) fn select_enum_type(
         &self,
         enumeration: EnumID,
@@ -2157,13 +2199,44 @@ impl DeclarationIndex {
                 declaration,
             });
         }
-        if content.outer_content().is_some() || !environment.is_empty() {
-            return Err(DeclarationSelectionError::UnexpectedEnumSpecialization { declaration });
-        }
+        let application = match content.outer_content() {
+            None if environment.is_empty() => None,
+            None => {
+                return Err(DeclarationSelectionError::UnexpectedEnumSpecialization {
+                    declaration,
+                });
+            }
+            Some(generic_content) => {
+                let Some(DeclContentKind::Generic(generic)) =
+                    self.content(generic_content).map(DeclContent::kind)
+                else {
+                    return Err(DeclarationSelectionError::MissingEnumSpecialization {
+                        declaration,
+                    });
+                };
+                let expected_generic = environment.parent().map(|parent| {
+                    debug_assert_eq!(generic.inner_content(), declaration.content());
+                    DeclRef::new(generic_content, parent)
+                });
+                if generic.inner_content() != declaration.content()
+                    || environment.generic() != expected_generic
+                {
+                    return Err(DeclarationSelectionError::MissingEnumSpecialization {
+                        declaration,
+                    });
+                }
+                Some(EnumTypeApplicationSelection {
+                    generic: expected_generic
+                        .expect("a generic enum environment always retains its parent"),
+                    arguments: environment.arguments().into(),
+                })
+            }
+        };
 
         Ok(EnumTypeSelection {
             enumeration,
             declaration,
+            application,
         })
     }
 
@@ -2440,7 +2513,7 @@ impl DeclarationIndex {
         matches!(content.kind(), DeclContentKind::KernelIntrinsic(_))
     }
 
-    /// Indexes one non-generic enum name into an explicit containing scope.
+    /// Indexes one enum name and optional telescope into an explicit scope.
     ///
     /// Cases remain owner-qualified enum members and never become lexical
     /// declaration bindings.
@@ -2452,10 +2525,6 @@ impl DeclarationIndex {
         enumeration: EnumID,
         syntax: &EnumDeclarationSyntax,
     ) -> IndexedEnumDeclaration {
-        assert!(
-            syntax.generic_parameters().is_none(),
-            "generic enums are rejected before declaration indexing"
-        );
         assert!(
             self.scope(declaration_scope).is_some(),
             "an enum requires an indexed same-program containing scope"
@@ -2480,25 +2549,99 @@ impl DeclarationIndex {
         });
 
         let binding = DeclBindingID::new(self.program, self.bindings.len());
-        let content = DeclContentID::new(self.program, self.contents.len());
+        let parameter_syntax = syntax
+            .generic_parameters()
+            .map(GenericParameterClauseSyntax::parameters)
+            .unwrap_or_default();
+        let parameter_binding_start = self.bindings.len() + 1;
+        let parameter_bindings = (0..parameter_syntax.len())
+            .map(|ordinal| DeclBindingID::new(self.program, parameter_binding_start + ordinal))
+            .collect::<Vec<_>>();
+        let generic_content = syntax
+            .generic_parameters()
+            .map(|_| DeclContentID::new(self.program, self.contents.len()));
+        let parameter_content_start = self.contents.len() + usize::from(generic_content.is_some());
+        let parameter_contents = (0..parameter_syntax.len())
+            .map(|ordinal| DeclContentID::new(self.program, parameter_content_start + ordinal))
+            .collect::<Vec<_>>();
+        let content = DeclContentID::new(
+            self.program,
+            parameter_content_start + parameter_syntax.len(),
+        );
+
+        // Each annotation sees only the preceding telescope prefix. The final
+        // scope is retained for checking every case payload under all binders.
+        let mut annotation_scope = declaration_scope;
+        let mut indexed_parameter_bindings = Vec::with_capacity(parameter_syntax.len());
+        let mut indexed_parameter_contents = Vec::with_capacity(parameter_syntax.len());
+        for (ordinal, parameter) in parameter_syntax.iter().enumerate() {
+            let parameter_syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+            let visible_scope = self.allocate_scope(Some(annotation_scope));
+            self.syntaxes.push(IndexedSyntax {
+                origin: SourceSyntaxOrigin {
+                    code_block_index,
+                    span: parameter.span(),
+                },
+                kind: IndexedSyntaxKind::GenericParameter,
+            });
+            indexed_parameter_bindings.push(DeclBinding {
+                origin: site.origin(parameter_syntax_id),
+                module,
+                name: DeclName::named(parameter.name().text(), Some(parameter.name().span())),
+                containing_scope: visible_scope,
+                outermost_content: parameter_contents[ordinal],
+            });
+            indexed_parameter_contents.push(DeclContent {
+                binding: parameter_bindings[ordinal],
+                outer_content: None,
+                kind: DeclContentKind::GenericParameter(GenericParameterDeclContent {
+                    generic_content: generic_content
+                        .expect("an enum parameter requires generic wrapper content"),
+                    ordinal,
+                    annotation_scope,
+                }),
+            });
+            annotation_scope = visible_scope;
+        }
+        let signature_scope = annotation_scope;
+        let exposed_content = generic_content.unwrap_or(content);
         self.bindings.push(DeclBinding {
             origin: site.origin(syntax_id),
             module,
             name: DeclName::named(syntax.name().text(), Some(syntax.name().span())),
             containing_scope: declaration_scope,
-            outermost_content: content,
+            outermost_content: exposed_content,
         });
+        self.bindings.extend(indexed_parameter_bindings);
+        if let Some(generic_content) = generic_content {
+            self.contents.push(DeclContent {
+                binding,
+                outer_content: None,
+                kind: DeclContentKind::Generic(GenericDeclContent {
+                    parameters: parameter_bindings.clone(),
+                    parameter_scope: signature_scope,
+                    inner_content: content,
+                }),
+            });
+            debug_assert_eq!(self.contents.len() - 1, generic_content.index());
+        }
+        self.contents.extend(indexed_parameter_contents);
         self.contents.push(DeclContent {
             binding,
-            outer_content: None,
+            outer_content: generic_content,
             kind: DeclContentKind::Enum(EnumDeclContent { enumeration }),
         });
         self.insert_binding_into_scope(binding);
+        for parameter in &parameter_bindings {
+            self.insert_binding_into_scope(*parameter);
+        }
 
         IndexedEnumDeclaration {
             syntax: syntax_id,
             binding,
             content,
+            generic_content,
+            signature_scope,
         }
     }
 

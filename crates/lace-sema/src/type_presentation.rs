@@ -23,8 +23,8 @@
 //! This owner deliberately knows nothing about source aliases or the spelling
 //! at a particular use. HIR keeps that provenance separately. It also treats
 //! type-valued and value-valued generic arguments through one normal-form
-//! vocabulary, leaving generic enums and typed integer arguments able to reuse
-//! the same constructor path.
+//! vocabulary. Generic structs and enums, including nested applications and
+//! typed integer arguments, therefore share one constructor path.
 
 use std::collections::HashMap;
 
@@ -59,9 +59,9 @@ impl CanonicalTypeName {
 ///
 /// A constructor is distinct from an applied type. The declaration points to
 /// the source binding that owns the constructor name; the kind-local identity
-/// proves which nominal family that binding creates. Generic struct
-/// applications therefore retain the outer generic declaration, while direct
-/// structs and enums retain their own declaration.
+/// proves which nominal family that binding creates. Generic applications
+/// retain the outer generic declaration, while direct structs and enums retain
+/// their own declaration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum NominalTypeConstructorIdentity {
     Struct {
@@ -84,10 +84,12 @@ impl NominalTypeConstructorIdentity {
         }
     }
 
-    fn for_enum(selection: EnumTypeSelection) -> Self {
+    fn for_enum(selection: &EnumTypeSelection) -> Self {
         Self::Enum {
             enumeration: selection.enum_id(),
-            declaration: selection.declaration(),
+            declaration: selection
+                .application()
+                .map_or(selection.declaration(), |application| application.generic()),
         }
     }
 
@@ -174,21 +176,20 @@ impl NominalTypePresentation {
     }
 
     /// Presents one exact enum selection through the shared nominal policy.
-    ///
-    /// Enums are non-generic today. Retaining them on this path prevents the
-    /// first generic-enum increment from inventing a second presentation
-    /// authority or accepting a use-site string at its interning seam.
     pub(crate) fn enum_name(
         &self,
         types: &TypeStore,
         declarations: &DeclarationIndex,
-        selection: EnumTypeSelection,
+        selection: &EnumTypeSelection,
     ) -> CanonicalTypeName {
+        let arguments = selection
+            .application()
+            .map_or(&[][..], |application| application.arguments());
         self.nominal_name(
             types,
             declarations,
             NominalTypeConstructorIdentity::for_enum(selection),
-            &[],
+            arguments,
         )
     }
 

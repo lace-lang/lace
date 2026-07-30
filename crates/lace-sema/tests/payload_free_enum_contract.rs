@@ -283,25 +283,6 @@ fn duplicate_cases_point_back_to_the_first_owner_local_spelling() {
 }
 
 #[test]
-fn generic_enum_rejection_belongs_to_enum_semantic_indexing() {
-    let source = "enum Optional<T> { case None }\n";
-    let error = check_error(source);
-    let [diagnostic] = error.diagnostics() else {
-        panic!("one generic enum should produce one capability diagnostic");
-    };
-
-    assert_eq!(
-        diagnostic.message(),
-        "generic enum declarations are not implemented yet"
-    );
-    assert_eq!(
-        diagnostic.primary().message(),
-        "the parser preserves this telescope for its later semantic milestone"
-    );
-    assert_source_extent(diagnostic.primary().span(), 0, "enum");
-}
-
-#[test]
 fn case_operations_require_direct_payload_free_invocation() {
     let cases = [
         (

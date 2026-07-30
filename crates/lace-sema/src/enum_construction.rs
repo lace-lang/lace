@@ -1,17 +1,20 @@
 //! Semantic elaboration of direct enum-case construction.
 //!
 //! A case operation is neither a lexical declaration nor a first-class
-//! function. `Direction.North()` resolves the visible owner-local case and
-//! produces the owning nominal enum directly. Payload construction first proves
-//! an exact monotonic correspondence between declared slots and written labels;
-//! only then are operands checked once from left to right. Checked HIR retains
-//! the stable case and payload-slot identities, source extent, ordered values,
-//! and result type. It never turns payload labels into fields.
+//! function. `Direction.North()` resolves a direct owner, while
+//! `Result<Int32, Bool>.Success(1)` first selects an explicit complete generic
+//! application. Both forms produce the owning nominal enum directly. Payload
+//! construction proves an exact monotonic correspondence between declared
+//! slots and written labels before checking operands once from left to right.
+//! Checked HIR retains source-owned case and payload-slot identities together
+//! with the exact applied result type. It never turns payload labels into
+//! fields or manufactures per-application case identities.
 
 use lace_diagnostics::{Diagnostic, Label, Severity};
 use lace_source::Span;
 use lace_syntax::{CallExpressionSyntax, ExpressionSyntax, MemberAccessExpressionSyntax};
 
+use super::nominal_instantiation::AppliedNominalInstantiationError;
 use super::{
     argument_matching::{
         match_arguments, ArgumentMatchFailure, ArgumentNotation, MatchableParameter,
@@ -126,6 +129,7 @@ impl HIREnumCaseConstructionExpression {
 struct ResolvedEnumMember {
     enumeration: EnumID,
     declaration: DeclRef,
+    checked_type: CheckedTypeTerm,
 }
 
 impl SemanticChecker<'_> {
@@ -139,12 +143,32 @@ impl SemanticChecker<'_> {
         written_arguments: &ValidatedWrittenArguments,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> Option<PrecheckedExpression> {
-        let selected = self.resolve_direct_enum_member(member, environment)?;
+        let selected = match self.resolve_enum_member(inference_root, member, environment)? {
+            Ok(selected) => selected,
+            Err(()) => return Some(self.error_expression(expression.span())),
+        };
         let Some(case) = self.visible_enum_case(inference_root, member, selected.enumeration)
         else {
             return Some(self.error_expression(expression.span()));
         };
-        let signature = self.query_enum_signature(Some(inference_root), selected.enumeration);
+        let signature =
+            match self.instantiate_enum_signature(Some(inference_root), selected.checked_type) {
+                Ok(signature) => signature,
+                Err(AppliedNominalInstantiationError::Capability(reason)) => {
+                    self.emit_inference_diagnostic(
+                        inference_root,
+                        Diagnostic::new(
+                            Severity::Error,
+                            "generic enum application cannot be instantiated here yet",
+                            Label::new(member.base().span(), reason.to_string()),
+                        ),
+                    );
+                    return Some(self.error_expression(expression.span()));
+                }
+                Err(AppliedNominalInstantiationError::Invariant(reason)) => {
+                    panic!("enum construction violated applied-signature invariants: {reason}")
+                }
+            };
         assert_eq!(
             signature.declaration(),
             selected.declaration,
@@ -336,12 +360,32 @@ impl SemanticChecker<'_> {
         member: &MemberAccessExpressionSyntax,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> Option<PrecheckedExpression> {
-        let selected = self.resolve_direct_enum_member(member, environment)?;
+        let selected = match self.resolve_enum_member(inference_root, member, environment)? {
+            Ok(selected) => selected,
+            Err(()) => return Some(self.error_expression(member.span())),
+        };
         let Some(case) = self.visible_enum_case(inference_root, member, selected.enumeration)
         else {
             return Some(self.error_expression(member.span()));
         };
-        let signature = self.query_enum_signature(Some(inference_root), selected.enumeration);
+        let signature =
+            match self.instantiate_enum_signature(Some(inference_root), selected.checked_type) {
+                Ok(signature) => signature,
+                Err(AppliedNominalInstantiationError::Capability(reason)) => {
+                    self.emit_inference_diagnostic(
+                        inference_root,
+                        Diagnostic::new(
+                            Severity::Error,
+                            "generic enum application cannot be instantiated here yet",
+                            Label::new(member.base().span(), reason.to_string()),
+                        ),
+                    );
+                    return Some(self.error_expression(member.span()));
+                }
+                Err(AppliedNominalInstantiationError::Invariant(reason)) => {
+                    panic!("enum case access violated applied-signature invariants: {reason}")
+                }
+            };
         assert_eq!(
             signature.declaration(),
             selected.declaration,
@@ -372,40 +416,212 @@ impl SemanticChecker<'_> {
         Some(self.error_expression(member.span()))
     }
 
-    fn resolve_direct_enum_member(
-        &self,
+    /// Resolves an enum owner without interpreting unrelated dot-call bases.
+    ///
+    /// The generic path is deliberately syntax-gated before type resolution:
+    /// only an explicit application whose constructor lookup proves a generic
+    /// enum may emit type-application diagnostics here. Other member calls
+    /// remain available to the ordinary qualified-call classifier.
+    fn resolve_enum_member(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
         member: &MemberAccessExpressionSyntax,
         environment: &FunctionBodyEnvironment<'_>,
-    ) -> Option<ResolvedEnumMember> {
-        let ExpressionSyntax::Identifier(base) = member.base().unparenthesized() else {
-            return None;
-        };
-        if environment
-            .resolve_active_local(base.name().text(), base.span())
-            .is_some()
-            || self
-                .visible_module_namespace(environment.body_scope, base.name().text())
-                .is_some()
-        {
-            return None;
+    ) -> Option<Result<ResolvedEnumMember, ()>> {
+        match member.base().unparenthesized() {
+            ExpressionSyntax::Identifier(base) => {
+                if environment
+                    .resolve_active_local(base.name().text(), base.span())
+                    .is_some()
+                    || self
+                        .visible_module_namespace(environment.body_scope, base.name().text())
+                        .is_some()
+                {
+                    return None;
+                }
+                let NameLookup::Unique(candidate) = self
+                    .declarations
+                    .lookup(environment.body_scope, base.name().text())
+                else {
+                    return None;
+                };
+                self.classify_enum_owner_declaration(
+                    inference_root,
+                    candidate.declaration(),
+                    base.name().text(),
+                    base.span(),
+                    member.member().text(),
+                )
+            }
+            ExpressionSyntax::MemberAccess(owner) => {
+                let ExpressionSyntax::Identifier(module_name) = owner.base().unparenthesized()
+                else {
+                    return None;
+                };
+                if environment
+                    .resolve_active_local(module_name.name().text(), module_name.span())
+                    .is_some()
+                {
+                    return None;
+                }
+                let module = self
+                    .visible_module_namespace(environment.body_scope, module_name.name().text())?;
+                let NameLookup::Unique(candidate) =
+                    self.lookup_direct_module_member(module, owner.member().text())
+                else {
+                    return None;
+                };
+                let written_owner =
+                    format!("{}.{}", module_name.name().text(), owner.member().text());
+                self.classify_enum_owner_declaration(
+                    inference_root,
+                    candidate.declaration(),
+                    &written_owner,
+                    owner.span(),
+                    member.member().text(),
+                )
+            }
+            ExpressionSyntax::GenericApplication(application)
+                if self.generic_application_names_enum(application, environment) =>
+            {
+                let checked_type =
+                    self.resolve_body_type_expression(inference_root, member.base(), environment);
+                if checked_type.contains_error() {
+                    return Some(Err(()));
+                }
+                let Some(TypeData::Enum(enumeration)) = self.types.data(checked_type.type_id())
+                else {
+                    unreachable!("a proven generic enum application resolves as an enum type");
+                };
+                Some(Ok(ResolvedEnumMember {
+                    enumeration: enumeration.enum_id(),
+                    declaration: enumeration.declaration(),
+                    checked_type,
+                }))
+            }
+            _ => None,
         }
-        let NameLookup::Unique(candidate) = self
-            .declarations
-            .lookup(environment.body_scope, base.name().text())
-        else {
-            return None;
+    }
+
+    /// Classifies one exact declaration as a direct or unapplied enum owner.
+    ///
+    /// Lexical and qualified lookup differ only in how they find a declaration
+    /// and spell its source owner. Keeping the semantic classification here
+    /// guarantees both routes construct direct enums identically and diagnose
+    /// an omitted generic application at the same boundary.
+    fn classify_enum_owner_declaration(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        declaration: DeclRef,
+        written_owner: &str,
+        owner_span: Span,
+        case_name: &str,
+    ) -> Option<Result<ResolvedEnumMember, ()>> {
+        let content = self.declarations.content(declaration.content())?;
+        match content.kind() {
+            DeclContentKind::Enum(enumeration) => {
+                let enumeration = enumeration.enum_id();
+                let checked_type = self
+                    .types
+                    .enum_type_for_declaration(enumeration, declaration)
+                    .expect("a direct enum retains its canonical type");
+                Some(Ok(ResolvedEnumMember {
+                    enumeration,
+                    declaration,
+                    checked_type,
+                }))
+            }
+            DeclContentKind::Generic(generic)
+                if matches!(
+                    self.declarations
+                        .content(generic.inner_content())
+                        .map(|content| content.kind()),
+                    Some(DeclContentKind::Enum(_))
+                ) =>
+            {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!(
+                            "generic enum `{written_owner}` requires type arguments for case construction"
+                        ),
+                        Label::new(
+                            owner_span,
+                            format!(
+                                "write `{written_owner}<...>.{case_name}` with the complete explicit application"
+                            ),
+                        ),
+                    ),
+                );
+                Some(Err(()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Recognizes only explicit applications of generic enum constructors.
+    fn generic_application_names_enum(
+        &self,
+        application: &lace_syntax::GenericApplicationExpressionSyntax,
+        environment: &FunctionBodyEnvironment<'_>,
+    ) -> bool {
+        let declaration = match application.base().unparenthesized() {
+            ExpressionSyntax::Identifier(base) => {
+                if environment
+                    .resolve_active_local(base.name().text(), base.span())
+                    .is_some()
+                    || self
+                        .visible_module_namespace(environment.body_scope, base.name().text())
+                        .is_some()
+                {
+                    return false;
+                }
+                let NameLookup::Unique(candidate) = self
+                    .declarations
+                    .lookup(environment.body_scope, base.name().text())
+                else {
+                    return false;
+                };
+                candidate.declaration()
+            }
+            ExpressionSyntax::MemberAccess(member) => {
+                let ExpressionSyntax::Identifier(base) = member.base().unparenthesized() else {
+                    return false;
+                };
+                if environment
+                    .resolve_active_local(base.name().text(), base.span())
+                    .is_some()
+                {
+                    return false;
+                }
+                let Some(module) =
+                    self.visible_module_namespace(environment.body_scope, base.name().text())
+                else {
+                    return false;
+                };
+                let NameLookup::Unique(candidate) =
+                    self.lookup_direct_module_member(module, member.member().text())
+                else {
+                    return false;
+                };
+                candidate.declaration()
+            }
+            _ => return false,
         };
-        let DeclContentKind::Enum(enumeration) = self
+        let Some(DeclContentKind::Generic(generic)) = self
             .declarations
-            .content(candidate.declaration().content())?
-            .kind()
+            .content(declaration.content())
+            .map(|content| content.kind())
         else {
-            return None;
+            return false;
         };
-        Some(ResolvedEnumMember {
-            enumeration: enumeration.enum_id(),
-            declaration: candidate.declaration(),
-        })
+        matches!(
+            self.declarations
+                .content(generic.inner_content())
+                .map(|content| content.kind()),
+            Some(DeclContentKind::Enum(_))
+        )
     }
 
     fn visible_enum_case(

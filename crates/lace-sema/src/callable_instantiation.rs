@@ -29,8 +29,8 @@ use crate::{
     CallableEffects, CallableParameterSignature, CallableSignature, CheckedTypeTerm,
     CompileTimeNormalForm, CompileTimeNormalizationError, CompileTimeTerm, CompileTimeTermStore,
     ConformanceEvidence, DeclContentID, DeclContentKind, DeclRef, DeclarationIndex,
-    DeclarationSelectionError, NeutralCompileTimeTerm, NormalizationEnvironment, SemanticFact,
-    SemanticQuery, StructID, TypeData, TypeStore, TypeStoreError,
+    DeclarationSelectionError, EnumID, NeutralCompileTimeTerm, NormalizationEnvironment,
+    SemanticFact, SemanticQuery, StructID, TypeData, TypeStore, TypeStoreError,
 };
 
 /// One checked type instantiated without publishing canonical type identity.
@@ -310,7 +310,7 @@ pub(crate) enum CallableMaterializationError {
     Specialization(Box<GenericSpecializationError>),
     /// A prepared function or tuple combined types from incompatible owners.
     TypeConstruction(TypeStoreError),
-    /// The declaration graph rejected a validated nominal struct selection.
+    /// The declaration graph rejected a validated nominal type selection.
     InvalidAppliedNominalSelection {
         generic: DeclRef,
         source: DeclarationSelectionError,
@@ -344,10 +344,17 @@ impl Error for CallableMaterializationError {
 /// A validated nominal application retained until candidate selection.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PreparedAppliedNominalType {
-    structure: StructID,
+    source: PreparedNominalSource,
     specialization: PreparedGenericSpecialization,
     normal: CompileTimeNormalForm,
     dependencies: Box<[PreparedAppliedNominalType]>,
+}
+
+/// Source nominal identity retained by one pending applied type.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PreparedNominalSource {
+    Struct(StructID),
+    Enum(EnumID),
 }
 
 impl PreparedCheckedType {
@@ -453,7 +460,7 @@ impl PreparedAppliedNominalType {
         terms: &mut CompileTimeTermStore,
     ) -> Result<CheckedTypeTerm, CallableMaterializationError> {
         let Self {
-            structure,
+            source,
             specialization,
             normal,
             dependencies,
@@ -469,16 +476,32 @@ impl PreparedAppliedNominalType {
         let declaration = specialization
             .commit(declarations)
             .map_err(|source| CallableMaterializationError::Specialization(Box::new(source)))?;
-        let selection = declarations
-            .select_struct_type(structure, declaration)
-            .map_err(
-                |source| CallableMaterializationError::InvalidAppliedNominalSelection {
-                    generic,
-                    source,
-                },
-            )?;
-        let canonical_name = presentation.struct_name(types, declarations, &selection);
-        let checked_type = types.intern_struct_type(selection, canonical_name, terms);
+        let checked_type = match source {
+            PreparedNominalSource::Struct(structure) => {
+                let selection = declarations
+                    .select_struct_type(structure, declaration)
+                    .map_err(|source| {
+                        CallableMaterializationError::InvalidAppliedNominalSelection {
+                            generic,
+                            source,
+                        }
+                    })?;
+                let canonical_name = presentation.struct_name(types, declarations, &selection);
+                types.intern_struct_type(selection, canonical_name, terms)
+            }
+            PreparedNominalSource::Enum(enumeration) => {
+                let selection = declarations
+                    .select_enum_type(enumeration, declaration)
+                    .map_err(|source| {
+                        CallableMaterializationError::InvalidAppliedNominalSelection {
+                            generic,
+                            source,
+                        }
+                    })?;
+                let canonical_name = presentation.enum_name(types, declarations, &selection);
+                types.intern_enum_type(selection, canonical_name, terms)
+            }
+        };
         assert_eq!(
             types.project_type_normal_form(&normal),
             Some(checked_type),
@@ -530,7 +553,20 @@ fn prepare_checked_type(
     }
     if let Some(TypeData::Struct(struct_type)) = context.types().data(checked_type.type_id()) {
         return Ok(PreparedCheckedType::AppliedNominal(Box::new(
-            prepare_applied_nominal_type(context, struct_type.structure(), normal)?,
+            prepare_applied_nominal_type(
+                context,
+                PreparedNominalSource::Struct(struct_type.structure()),
+                normal,
+            )?,
+        )));
+    }
+    if let Some(TypeData::Enum(enum_type)) = context.types().data(checked_type.type_id()) {
+        return Ok(PreparedCheckedType::AppliedNominal(Box::new(
+            prepare_applied_nominal_type(
+                context,
+                PreparedNominalSource::Enum(enum_type.enum_id()),
+                normal,
+            )?,
         )));
     }
 
@@ -567,7 +603,7 @@ fn prepare_checked_type(
 /// Validates one normalized application against its source nominal template.
 fn prepare_applied_nominal_type(
     context: SpecializationContext<'_>,
-    expected_structure: StructID,
+    expected_source: PreparedNominalSource,
     normal: CompileTimeNormalForm,
 ) -> Result<PreparedAppliedNominalType, CheckedTypeNormalizationError> {
     let CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
@@ -584,14 +620,22 @@ fn prepare_applied_nominal_type(
     else {
         return Err(CheckedTypeNormalizationError::UnsupportedNormalForm { normal });
     };
-    let Some(DeclContentKind::Struct(struct_content)) = context
-        .declarations()
-        .content(generic_content.inner_content())
-        .map(|content| content.kind())
-    else {
-        return Err(CheckedTypeNormalizationError::UnsupportedNormalForm { normal });
+    let source_matches = match (
+        expected_source,
+        context
+            .declarations()
+            .content(generic_content.inner_content())
+            .map(|content| content.kind()),
+    ) {
+        (PreparedNominalSource::Struct(expected), Some(DeclContentKind::Struct(actual))) => {
+            expected == actual.struct_id()
+        }
+        (PreparedNominalSource::Enum(expected), Some(DeclContentKind::Enum(actual))) => {
+            expected == actual.enum_id()
+        }
+        _ => false,
     };
-    if struct_content.struct_id() != expected_structure {
+    if !source_matches {
         return Err(CheckedTypeNormalizationError::UnsupportedNormalForm { normal });
     }
     let Some(record) = context
@@ -604,9 +648,9 @@ fn prepare_applied_nominal_type(
         unreachable!("a generic-signature query stores its matching fact")
     };
     // Requirements need a selected conformance proof tuple before their
-    // specialized nominal frame is meaningful. Constrained generic structs
-    // remain outside this increment instead of acquiring an evidence-free
-    // identity here.
+    // specialized nominal frame is meaningful. Constrained generic nominal
+    // applications remain outside this increment instead of acquiring an
+    // evidence-free identity here.
     if signature.parameters().len() != arguments.len() || !signature.requirements().is_empty() {
         return Err(CheckedTypeNormalizationError::UnsupportedNormalForm { normal });
     }
@@ -632,7 +676,7 @@ fn prepare_applied_nominal_type(
         .flat_map(|argument| prepared_nominal_dependencies(context, argument))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(PreparedAppliedNominalType {
-        structure: expected_structure,
+        source: expected_source,
         specialization: PreparedGenericSpecialization::from_validated_nominal_application(
             *generic,
             generic_content.inner_content(),
@@ -665,7 +709,7 @@ fn prepared_nominal_dependencies(
             arguments,
         } => {
             if context.types().project_type_normal_form(normal).is_none() {
-                let structure = context
+                let source = context
                     .declarations()
                     .content(declaration.content())
                     .and_then(|content| match content.kind() {
@@ -675,13 +719,18 @@ fn prepared_nominal_dependencies(
                         _ => None,
                     })
                     .and_then(|content| match content.kind() {
-                        DeclContentKind::Struct(structure) => Some(structure.struct_id()),
+                        DeclContentKind::Struct(structure) => {
+                            Some(PreparedNominalSource::Struct(structure.struct_id()))
+                        }
+                        DeclContentKind::Enum(enumeration) => {
+                            Some(PreparedNominalSource::Enum(enumeration.enum_id()))
+                        }
                         _ => None,
                     });
-                if let Some(structure) = structure {
+                if let Some(source) = source {
                     dependencies.push(prepare_applied_nominal_type(
                         context,
-                        structure,
+                        source,
                         normal.clone(),
                     ));
                     return dependencies;

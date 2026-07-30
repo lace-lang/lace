@@ -23,141 +23,9 @@
 //!
 
 use super::*;
-use crate::compile_time::CheckedTypeNormalizationError;
-
-/// A deliberate prototype boundary reached while instantiating a struct view.
-///
-/// These cases describe healthy checked type structure that this increment
-/// cannot yet materialize. Construction and projection may translate them into
-/// source-facing capability diagnostics.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) enum StructSignatureInstantiationCapability {
-    /// A normalized type form is valid but is not a nominal struct application.
-    UnsupportedNormalForm { normal: CompileTimeNormalForm },
-    /// Materializing this application requires conformance evidence.
-    ConstrainedNominalApplication { generic: DeclRef },
-}
-
-impl std::fmt::Display for StructSignatureInstantiationCapability {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::UnsupportedNormalForm { .. } => formatter.write_str(
-                "this normalized field type is outside the current applied-nominal capability",
-            ),
-            Self::ConstrainedNominalApplication { .. } => formatter.write_str(
-                "conformance evidence for this nested generic struct application is not materialized yet",
-            ),
-        }
-    }
-}
-
-/// A violated checked-program invariant during struct-view instantiation.
-///
-/// Unlike [`StructSignatureInstantiationCapability`], these variants are not
-/// source limitations and must never be softened into a diagnostic that lets
-/// checking continue with different meaning.
-#[derive(Debug)]
-pub(super) enum StructSignatureInstantiationInvariant {
-    ExpectedStructType {
-        checked_type: CheckedTypeTerm,
-    },
-    NormalizationEnvironment {
-        source: CompileTimeNormalizationError,
-    },
-    CheckedTypeNormalization {
-        source: CheckedTypeNormalizationError,
-    },
-    UnknownGenericContent {
-        generic: DeclRef,
-    },
-    MissingStructContent {
-        generic: DeclRef,
-    },
-    PoisonedGenericSignature {
-        generic: DeclRef,
-    },
-    SpecializationEnvironment {
-        generic: DeclRef,
-        source: SubstitutionEnvironmentError,
-    },
-    StructSelection {
-        generic: DeclRef,
-        source: DeclarationSelectionError,
-    },
-    MaterializationDidNotPublish {
-        normal: CompileTimeNormalForm,
-    },
-}
-
-impl std::fmt::Display for StructSignatureInstantiationInvariant {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ExpectedStructType { checked_type } => write!(
-                formatter,
-                "struct-signature instantiation received non-struct type {checked_type:?}"
-            ),
-            Self::NormalizationEnvironment { source } => {
-                write!(
-                    formatter,
-                    "could not recover the selected environment: {source}"
-                )
-            }
-            Self::CheckedTypeNormalization { source } => {
-                write!(
-                    formatter,
-                    "canonical checked-type normalization failed: {source}"
-                )
-            }
-            Self::UnknownGenericContent { generic } => {
-                write!(
-                    formatter,
-                    "normalization selected unknown generic content {generic:?}"
-                )
-            }
-            Self::MissingStructContent { generic } => {
-                write!(
-                    formatter,
-                    "generic declaration {generic:?} does not wrap struct content"
-                )
-            }
-            Self::PoisonedGenericSignature { generic } => {
-                write!(
-                    formatter,
-                    "generic declaration {generic:?} has a poisoned signature"
-                )
-            }
-            Self::SpecializationEnvironment { generic, source } => write!(
-                formatter,
-                "could not publish the normalized frame for {generic:?}: {source}"
-            ),
-            Self::StructSelection { generic, source } => write!(
-                formatter,
-                "normalized frame for {generic:?} did not select its struct: {source}"
-            ),
-            Self::MaterializationDidNotPublish { normal } => write!(
-                formatter,
-                "materializing {normal:?} did not publish a projectable nominal type"
-            ),
-        }
-    }
-}
-
-/// Typed outcome of deriving one applied struct signature.
-#[derive(Debug)]
-pub(super) enum StructSignatureInstantiationError {
-    Capability(Box<StructSignatureInstantiationCapability>),
-    Invariant(Box<StructSignatureInstantiationInvariant>),
-}
-
-impl StructSignatureInstantiationError {
-    fn capability(capability: StructSignatureInstantiationCapability) -> Self {
-        Self::Capability(Box::new(capability))
-    }
-
-    fn invariant(invariant: StructSignatureInstantiationInvariant) -> Self {
-        Self::Invariant(Box::new(invariant))
-    }
-}
+use crate::nominal_instantiation::{
+    AppliedNominalInstantiationError, AppliedNominalInstantiationInvariant,
+};
 
 /// One owner-qualified by-value edge in the checked containment graph.
 ///
@@ -617,10 +485,10 @@ impl<'syntax> SemanticChecker<'syntax> {
         &mut self,
         parent_root: Option<&ActiveInferenceRoot>,
         checked_type: CheckedTypeTerm,
-    ) -> Result<StructSignature, StructSignatureInstantiationError> {
+    ) -> Result<StructSignature, AppliedNominalInstantiationError> {
         let Some(TypeData::Struct(application)) = self.types.data(checked_type.type_id()) else {
-            return Err(StructSignatureInstantiationError::invariant(
-                StructSignatureInstantiationInvariant::ExpectedStructType { checked_type },
+            return Err(AppliedNominalInstantiationError::invariant(
+                AppliedNominalInstantiationInvariant::ExpectedStructType { checked_type },
             ));
         };
         let template = self.query_struct_signature(parent_root, application.structure());
@@ -637,8 +505,8 @@ impl<'syntax> SemanticChecker<'syntax> {
         )
         .environment_for(application.declaration().substitutions())
         .map_err(|source| {
-            StructSignatureInstantiationError::invariant(
-                StructSignatureInstantiationInvariant::NormalizationEnvironment { source },
+            AppliedNominalInstantiationError::invariant(
+                AppliedNominalInstantiationInvariant::NormalizationEnvironment { source },
             )
         })?;
         let mut fields = Vec::with_capacity(template.fields().len());
@@ -662,163 +530,6 @@ impl<'syntax> SemanticChecker<'syntax> {
             checked_type,
             fields,
         ))
-    }
-
-    /// Substitutes one checked type through the canonical normalization kernel.
-    ///
-    /// The kernel remains the sole authority for traversing function, tuple,
-    /// and atomic type structure. When it reaches one valid nominal normal form
-    /// with no canonical type yet, this loop materializes exactly that
-    /// declaration-sealed application and retries. Every retry therefore makes
-    /// one monotonic type-store advance; no parallel structural normalizer can
-    /// drift from the kernel's rules.
-    fn instantiate_checked_type(
-        &mut self,
-        parent_root: Option<&ActiveInferenceRoot>,
-        checked_type: CheckedTypeTerm,
-        environment: &NormalizationEnvironment,
-    ) -> Result<CheckedTypeTerm, StructSignatureInstantiationError> {
-        loop {
-            let normalized = CompileTimeNormalizer::new(
-                &self.types,
-                &self.declarations,
-                &self.protocols,
-                &self.semantic_database,
-                &self.compile_time_terms,
-            )
-            .normalize_checked_type(checked_type, environment);
-            match normalized {
-                Ok(normalized) => return Ok(normalized),
-                Err(CheckedTypeNormalizationError::UnsupportedNormalForm { normal }) => {
-                    self.materialize_normalized_struct_type(parent_root, &normal)?;
-                }
-                Err(source) => {
-                    return Err(StructSignatureInstantiationError::invariant(
-                        StructSignatureInstantiationInvariant::CheckedTypeNormalization { source },
-                    ));
-                }
-            }
-        }
-    }
-
-    /// Publishes one declaration-sealed nominal type requested by normalization.
-    ///
-    /// This is the only mutation outside the canonical checked-type normalizer.
-    /// It accepts only an unconstrained source generic whose normalized
-    /// arguments already form canonical knowledge. The resulting reverse map
-    /// must immediately project the same normal form, which proves that the
-    /// retry in [`Self::instantiate_checked_type`] will advance.
-    fn materialize_normalized_struct_type(
-        &mut self,
-        parent_root: Option<&ActiveInferenceRoot>,
-        normal: &CompileTimeNormalForm,
-    ) -> Result<(), StructSignatureInstantiationError> {
-        let CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
-            declaration: generic,
-            arguments,
-        }) = normal
-        else {
-            return Err(StructSignatureInstantiationError::capability(
-                StructSignatureInstantiationCapability::UnsupportedNormalForm {
-                    normal: normal.clone(),
-                },
-            ));
-        };
-        let generic_content = self.declarations.content(generic.content()).ok_or({
-            StructSignatureInstantiationError::invariant(
-                StructSignatureInstantiationInvariant::UnknownGenericContent { generic: *generic },
-            )
-        })?;
-        let DeclContentKind::Generic(generic_data) = generic_content.kind() else {
-            return Err(StructSignatureInstantiationError::capability(
-                StructSignatureInstantiationCapability::UnsupportedNormalForm {
-                    normal: normal.clone(),
-                },
-            ));
-        };
-        let inner_content = generic_data.inner_content();
-        let DeclContentKind::Struct(struct_data) = self
-            .declarations
-            .content(inner_content)
-            .ok_or({
-                StructSignatureInstantiationError::invariant(
-                    StructSignatureInstantiationInvariant::MissingStructContent {
-                        generic: *generic,
-                    },
-                )
-            })?
-            .kind()
-        else {
-            return Err(StructSignatureInstantiationError::capability(
-                StructSignatureInstantiationCapability::UnsupportedNormalForm {
-                    normal: normal.clone(),
-                },
-            ));
-        };
-        let structure = struct_data.struct_id();
-        let generic_signature = self.query_generic_signature(parent_root, *generic);
-        if generic_signature.contains_error() {
-            return Err(StructSignatureInstantiationError::invariant(
-                StructSignatureInstantiationInvariant::PoisonedGenericSignature {
-                    generic: *generic,
-                },
-            ));
-        }
-        if !generic_signature.requirements().is_empty() {
-            return Err(StructSignatureInstantiationError::capability(
-                StructSignatureInstantiationCapability::ConstrainedNominalApplication {
-                    generic: *generic,
-                },
-            ));
-        }
-
-        let substitutions = self
-            .declarations
-            .intern_substitution_environment(*generic, arguments.clone(), Box::new([]))
-            .map_err(|source| {
-                StructSignatureInstantiationError::invariant(
-                    StructSignatureInstantiationInvariant::SpecializationEnvironment {
-                        generic: *generic,
-                        source,
-                    },
-                )
-            })?;
-        let declaration = DeclRef::new(inner_content, substitutions);
-        if let Some(existing) = self
-            .types
-            .struct_type_for_declaration(structure, declaration)
-        {
-            debug_assert_eq!(
-                self.types.project_type_normal_form(normal),
-                Some(existing),
-                "an existing nominal application retains its normal-form reverse map",
-            );
-            return Ok(());
-        }
-        let selection = self
-            .declarations
-            .select_struct_type(structure, declaration)
-            .map_err(|source| {
-                StructSignatureInstantiationError::invariant(
-                    StructSignatureInstantiationInvariant::StructSelection {
-                        generic: *generic,
-                        source,
-                    },
-                )
-            })?;
-        let canonical_name =
-            self.type_presentation
-                .struct_name(&self.types, &self.declarations, &selection);
-        self.types
-            .intern_struct_type(selection, canonical_name, &mut self.compile_time_terms);
-        if self.types.project_type_normal_form(normal).is_none() {
-            return Err(StructSignatureInstantiationError::invariant(
-                StructSignatureInstantiationInvariant::MaterializationDidNotPublish {
-                    normal: normal.clone(),
-                },
-            ));
-        }
-        Ok(())
     }
 
     /// Demands runtime-materialization knowledge for the complete struct graph.
