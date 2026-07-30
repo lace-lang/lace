@@ -1,0 +1,52 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input}
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 0 -- %{artifact}
+// STDOUT: ""
+// STDERR: ""
+
+// Array construction consumes each initializer exactly once in written order.
+// The explicit sidecar observes both materialized and Unit-producing calls;
+// structural count keeps the resulting Arrays alive without relying on
+// indexing, which belongs to the next fixed-Array checkpoint.
+
+import C
+
+foreign("C", symbol: "lace_fixture_observe_array_value")
+unsafe func observe_array_value(
+    position expected_position: C.Int,
+    value result: C.Int
+) -> C.Int;
+
+foreign("C", symbol: "lace_fixture_observe_array_unit")
+unsafe func observe_array_unit(position expected_position: C.Int);
+
+foreign("C", symbol: "lace_fixture_array_initializer_status")
+unsafe func array_initializer_status() -> C.Int;
+
+func main() -> Int32
+{
+    let values = [
+        unsafe observe_array_value(position: 0, value: 11),
+        unsafe observe_array_value(position: 1, value: 13)
+    ]
+    let units = [
+        unsafe observe_array_unit(position: 2),
+        unsafe observe_array_unit(position: 3),
+        unsafe observe_array_unit(position: 4)
+    ]
+
+    if values.count < 3 {} else { return 1 }
+    if values.count < 2 { return 2 }
+    if units.count < 4 {} else { return 3 }
+    if units.count < 3 { return 4 }
+    if C.equal(left: unsafe array_initializer_status(), right: 0) { return 0 }
+    return 5
+}

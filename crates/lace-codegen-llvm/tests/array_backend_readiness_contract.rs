@@ -1,52 +1,68 @@
-//! Structured LLVM boundary for fixed arrays awaiting physical lowering.
+//! Structured LLVM cardinality boundary for fixed-array physical lowering.
 //!
-//! Compact Array meaning is complete in monomorphic LIR, but this checkpoint
-//! intentionally stops before choosing LLVM layout and operations. Executable
-//! Array storage must therefore produce one stable `UnsupportedLIR` result
-//! before LLVM state is allocated. A descriptor retained only as metadata for
-//! an impossible enum case is inert and must not block an otherwise scalar
-//! program.
+//! Compact Array counts use target `Int`, whose language range can exceed the
+//! unsigned 32-bit count admitted by this adapter's current Inkwell API. Such
+//! executable shapes must produce one stable `UnsupportedLIR` result before
+//! LLVM state is allocated. A descriptor retained only as metadata remains
+//! inert and must not block an otherwise scalar program.
 
-#[path = "../../lace-ir/tests/support/kernel_environment.rs"]
+#[path = "support/array_program.rs"]
+mod array_program;
+#[path = "support/kernel_environment.rs"]
 mod kernel_environment;
 
-use kernel_environment::parse_standard_kernel;
+use array_program::monomorphic_array_program;
 use lace_codegen_llvm::{
     generate_target_artifact_with_llvm, LLVMCodeGenerationErrorKind, TargetArtifactFormat,
 };
-use lace_frontend_test_support::parse_plain_module;
-use lace_ir::{lower_checked_program, monomorphize_lir, MonomorphicLIRProgram};
-use lace_sema::{
-    check_semantic_program, EnvironmentModuleRole, EnvironmentModuleSyntaxInput,
-    KnownEnvironmentModule, LogicalModuleSyntaxInput, ModuleSyntaxInput, ParsedScrapSyntaxInput,
-    PreludeSyntaxInput, SemanticProgramInput, EMBEDDED_PRELUDE_SOURCE,
-    EMBEDDED_PRELUDE_SOURCE_NAME,
-};
-use lace_source::SourceManager;
-
-const CORE_SOURCE: &str = include_str!("../../../stdlib/core.lace");
 
 #[test]
-fn executable_arrays_fail_at_one_structured_backend_preflight() {
-    let program = monomorphize(
-        "func count(values: Array<2, Int32>) -> Int { return values.count }\n\
-         func main() -> Int32 {\n\
-             let _ = count([1, 2])\n\
-             return 0\n\
+fn counts_beyond_the_current_adapter_capacity_fail_at_one_structured_preflight() {
+    let program = monomorphic_array_program(
+        "oversized-array-backend-readiness.lace",
+        "func relay(value: Array<4294967296, Unit>) -> Array<4294967296, Unit> {\n\
+             return value\n\
          }\n",
     );
     let error = generate_target_artifact_with_llvm(&program, TargetArtifactFormat::TextualLLVMIR)
-        .expect_err("the following checkpoint owns complete LLVM Array lowering");
+        .expect_err("the adapter's u32 array-count boundary should be checked structurally");
     assert_eq!(error.kind(), LLVMCodeGenerationErrorKind::UnsupportedLIR);
     assert_eq!(
         error.to_string(),
-        "LLVM code generation does not yet support fixed-array runtime layout and operations",
+        "fixed Array count 4294967296 exceeds the current LLVM adapter capacity 4294967295",
     );
 }
 
 #[test]
+fn a_zero_array_does_not_realize_an_oversized_array_element() {
+    let program = monomorphic_array_program(
+        "zero-outer-array-backend-readiness.lace",
+        "func empty() -> Array<0, Array<4294967296, Unit>> { return [] }\n",
+    );
+    let outer = program
+        .array_types()
+        .iter()
+        .find(|array| array.count() == 0)
+        .expect("the runtime zero Array should be sealed");
+    let inner = program
+        .array_types()
+        .iter()
+        .find(|array| array.count() == 4_294_967_296)
+        .expect("the oversized logical element identity should be retained");
+    assert!(outer.requires_runtime_layout());
+    assert!(!outer.requires_element_runtime_layout());
+    assert!(
+        !inner.requires_runtime_layout(),
+        "the oversized inner Array is metadata, not a physical dependency",
+    );
+    generate_target_artifact_with_llvm(&program, TargetArtifactFormat::TextualLLVMIR)
+        .expect("a zero Array must not ask the adapter to realize its element layout");
+}
+
+#[test]
 fn metadata_only_array_descriptors_do_not_claim_runtime_layout() {
-    let program = monomorphize(
+    let program = monomorphic_array_program(
+        "metadata-only-array-backend-readiness.lace",
         "enum Never {}\n\
          enum Choice { case None; case Impossible(Array<2, Never>) }\n\
          func ignore(value: Choice) -> Int32 { return 0 }\n\
@@ -58,51 +74,4 @@ fn metadata_only_array_descriptors_do_not_claim_runtime_layout() {
         .all(|array| !array.requires_runtime_layout()));
     generate_target_artifact_with_llvm(&program, TargetArtifactFormat::TextualLLVMIR)
         .expect("metadata-only Array identity requires no LLVM carrier");
-}
-
-fn monomorphize(source: &str) -> MonomorphicLIRProgram {
-    let mut sources = SourceManager::new();
-    let kernel = parse_standard_kernel(&mut sources);
-    let prelude = parse_plain_module(
-        &mut sources,
-        EMBEDDED_PRELUDE_SOURCE_NAME,
-        EMBEDDED_PRELUDE_SOURCE,
-    )
-    .expect("the standard prelude should parse");
-    let core = parse_plain_module(&mut sources, "<lace-core>", CORE_SOURCE)
-        .expect("the compiler-distributed Core source should parse");
-    let primary = parse_plain_module(&mut sources, "array-backend-readiness.lace", source)
-        .expect("the Array readiness source should parse");
-    let core_chunks = [ModuleSyntaxInput::new(0, core.module())];
-    let primary_chunks = [ModuleSyntaxInput::new(0, primary.module())];
-    let environment_modules = [EnvironmentModuleSyntaxInput::new(
-        EnvironmentModuleRole::Core,
-        LogicalModuleSyntaxInput::new("Core", &core_chunks),
-    )];
-    let known = [KnownEnvironmentModule::new(
-        EnvironmentModuleRole::Core,
-        "Core",
-    )];
-    let roles = [EnvironmentModuleRole::Core];
-    let checked = check_semantic_program(
-        lace_sema::KernelSyntaxInput::new(kernel.module()),
-        SemanticProgramInput::new(
-            Some(PreludeSyntaxInput::new(prelude.module())),
-            &environment_modules,
-            LogicalModuleSyntaxInput::new("application", &primary_chunks),
-            ParsedScrapSyntaxInput::empty(),
-        )
-        .with_known_environment_modules(&known)
-        .with_available_environment_modules(&roles)
-        .with_automatic_environment_imports(&roles),
-    )
-    .expect("the backend readiness contract should pass semantic analysis");
-    let generic = lower_checked_program(&checked)
-        .expect("fixed arrays should reach generic LIR before backend readiness");
-    monomorphize_lir(&generic).unwrap_or_else(|error| {
-        panic!(
-            "fixed arrays should seal before backend readiness: {:?}",
-            error.diagnostics()
-        )
-    })
 }

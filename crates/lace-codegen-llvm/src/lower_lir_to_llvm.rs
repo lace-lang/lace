@@ -25,15 +25,19 @@
 //! producing LLVM SSA values. That value-level convention does not decide how
 //! future addressable Unit storage or pointers to Unit are represented.
 //!
-//! Structural tuples cross this boundary as literal LLVM structs, while nominal
-//! structs use identified LLVM struct types. Every nominal identity is
-//! predeclared before structural tuple layouts and nominal bodies are formed,
-//! so forward acyclic containment does not depend on definition order.
-//! Aggregate operations remain SSA value operations: construction and
-//! functional update produce fresh aggregate values, while projection reads an
-//! exact ordinal. Unit elements use zero-sized storage even though direct Unit
-//! values erase. A nonempty tuple is always materialized, including singleton
-//! and all-Unit shapes whose target store size is zero.
+//! Structural tuples cross this boundary as literal LLVM structs. Positive
+//! fixed Arrays use literal LLVM arrays; zero-count Arrays use an
+//! element-independent empty struct so their logical `T` does not acquire a
+//! physical containment edge. Nominal structs use identified LLVM struct
+//! types. Every nominal identity is predeclared before structural layouts and
+//! nominal bodies are formed, and the sealed cross-kind ledger orders nested
+//! tuples and Arrays child-first. Aggregate operations remain SSA value
+//! operations: construction and functional update produce fresh aggregate
+//! values, projection reads an exact ordinal, and Array count becomes a target
+//! `Int` constant after any value base has already been evaluated. Unit
+//! elements use zero-sized storage even though direct Unit values erase.
+//! Nonempty structural values are always materialized, including all-Unit
+//! shapes whose target store size is zero.
 //!
 //! Enums cross as distinct identified LLVM structs whose backend-private
 //! sum-of-products layouts retain one packed tag and typed products for
@@ -81,7 +85,7 @@ use inkwell::values::{
     BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, IntValue, PhiValue,
 };
 use lace_ir::{
-    LIRKernelValueType, MonomorphicLIRBlock, MonomorphicLIRBlockID,
+    LIRKernelValueType, MonomorphicLIRArrayID, MonomorphicLIRBlock, MonomorphicLIRBlockID,
     MonomorphicLIRBranchDestination, MonomorphicLIRCallable, MonomorphicLIREnumCaseID,
     MonomorphicLIREnumPayloadInitializer, MonomorphicLIREnumPayloadSlotID, MonomorphicLIRFieldID,
     MonomorphicLIRFunction, MonomorphicLIRFunctionID, MonomorphicLIRIncomingOperand,
@@ -552,9 +556,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 Some(self.backend_target.pointer_type(type_).into())
             }
             MonomorphicLIRType::Tuple(tuple) => Some(self.aggregates.tuple_type(tuple).into()),
-            MonomorphicLIRType::Array(_) => {
-                unreachable!("Array readiness is rejected before LLVM type lowering")
-            }
+            MonomorphicLIRType::Array(array) => Some(self.aggregates.array_type(array)),
             MonomorphicLIRType::Enum(enumeration) => {
                 Some(self.aggregates.enum_type(enumeration).into())
             }
@@ -687,10 +689,13 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             MonomorphicLIRInstructionKind::ConstructTuple { elements } => {
                 self.lower_tuple_construction(instruction, elements, values_by_id)
             }
-            MonomorphicLIRInstructionKind::ConstructArray { .. }
-            | MonomorphicLIRInstructionKind::ArrayCount { .. } => {
-                unreachable!("Array readiness is rejected before LLVM instruction lowering")
+            MonomorphicLIRInstructionKind::ConstructArray { elements } => {
+                self.lower_array_construction(instruction, elements, values_by_id)
             }
+            MonomorphicLIRInstructionKind::ArrayCount {
+                array,
+                evaluated_base,
+            } => self.lower_array_count(instruction, *array, *evaluated_base, values_by_id),
             MonomorphicLIRInstructionKind::ProjectTupleElement { base, ordinal } => {
                 self.lower_tuple_projection(instruction, *base, *ordinal, values_by_id)
             }
@@ -774,6 +779,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     | MonomorphicLIRType::TargetInteger(_)
                     | MonomorphicLIRType::TargetPointer(_)
                     | MonomorphicLIRType::Tuple(_)
+                    | MonomorphicLIRType::Array(_)
                     | MonomorphicLIRType::Enum(_)
                     | MonomorphicLIRType::Struct(_),
                     LoweredRuntimeValue::Materialized(value),
@@ -796,6 +802,111 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         }
 
         LoweredRuntimeValue::Materialized(aggregate.as_basic_value_enum())
+    }
+
+    /// Builds one complete fixed Array in source element order.
+    ///
+    /// Positive Arrays use an LLVM array value whose exact ordinal is also the
+    /// logical Array index. Unit elements need no insertion because the zero
+    /// initializer already contains every zero-sized stored placeholder. A
+    /// zero-count Array has no operands and materializes the empty structural
+    /// carrier without ever asking for an LLVM type for its logical element.
+    fn lower_array_construction(
+        &self,
+        instruction: &MonomorphicLIRInstruction,
+        elements: &[MonomorphicLIRValueID],
+        values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
+    ) -> LoweredRuntimeValue<'ctx> {
+        let MonomorphicLIRType::Array(array) = instruction.result_type() else {
+            panic!("a sealed Array construction has a structural Array result")
+        };
+        let (count, element_type) = self.aggregates.array_layout_shape(array);
+        assert_eq!(
+            elements.len(),
+            usize::try_from(count).expect("this host can index Inkwell's u32 Array capacity"),
+            "a sealed Array construction supplies its exact logical count"
+        );
+        let llvm_type = self.aggregates.array_type(array);
+        if count == 0 {
+            return LoweredRuntimeValue::Materialized(llvm_type.const_zero());
+        }
+        let mut aggregate = llvm_type.into_array_type().const_zero();
+
+        for (ordinal, element) in elements.iter().enumerate() {
+            let value = *values_by_id
+                .get(element)
+                .expect("a sealed Array operand is already defined");
+            match (element_type, value) {
+                (MonomorphicLIRType::Unit, LoweredRuntimeValue::ErasedUnit) => {}
+                (
+                    MonomorphicLIRType::Bool
+                    | MonomorphicLIRType::Int
+                    | MonomorphicLIRType::Int32
+                    | MonomorphicLIRType::TargetInteger(_)
+                    | MonomorphicLIRType::TargetPointer(_)
+                    | MonomorphicLIRType::Tuple(_)
+                    | MonomorphicLIRType::Array(_)
+                    | MonomorphicLIRType::Enum(_)
+                    | MonomorphicLIRType::Struct(_),
+                    LoweredRuntimeValue::Materialized(value),
+                ) => {
+                    let physical_ordinal = u32::try_from(ordinal)
+                        .expect("an Array element ordinal fits its checked LLVM count");
+                    let name = format!(
+                        "lace.value.{}.element.{physical_ordinal}",
+                        instruction.result().index()
+                    );
+                    aggregate = expect_llvm_builder_result(
+                        "Array element insertion",
+                        self.builder
+                            .build_insert_value(aggregate, value, physical_ordinal, &name),
+                    )
+                    .into_array_value();
+                }
+                _ => {
+                    panic!("sealed Array typing and LLVM Unit erasure classify each element alike")
+                }
+            }
+        }
+
+        LoweredRuntimeValue::Materialized(aggregate.as_basic_value_enum())
+    }
+
+    /// Produces structural Array count after preserving value-base evaluation.
+    ///
+    /// Generic and monomorphic LIR retain an optional base solely to make its
+    /// exactly-once source evaluation explicit. By the time this instruction is
+    /// lowered, that definition is already in the value ledger; count itself
+    /// neither reads nor extracts the aggregate.
+    fn lower_array_count(
+        &self,
+        instruction: &MonomorphicLIRInstruction,
+        array: MonomorphicLIRArrayID,
+        evaluated_base: Option<MonomorphicLIRValueID>,
+        values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
+    ) -> LoweredRuntimeValue<'ctx> {
+        assert_eq!(
+            instruction.result_type(),
+            MonomorphicLIRType::Int,
+            "a sealed Array count has the target-language Int result"
+        );
+        if let Some(base) = evaluated_base {
+            assert!(
+                matches!(
+                    values_by_id
+                        .get(&base)
+                        .expect("a sealed Array count base is already defined"),
+                    LoweredRuntimeValue::Materialized(_)
+                ),
+                "every Array value, including a zero-count one, is materialized"
+            );
+        }
+        let (count, _) = self.aggregates.array_layout_shape(array);
+        LoweredRuntimeValue::Materialized(
+            self.backend_target
+                .lace_int_constant(i128::from(count))
+                .as_basic_value_enum(),
+        )
     }
 
     /// Extracts one materialized tuple element or recreates erased Unit.
@@ -868,6 +979,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 | MonomorphicLIRType::TargetInteger(_)
                 | MonomorphicLIRType::TargetPointer(_)
                 | MonomorphicLIRType::Tuple(_)
+                | MonomorphicLIRType::Array(_)
                 | MonomorphicLIRType::Enum(_)
                 | MonomorphicLIRType::Struct(_),
                 LoweredRuntimeValue::Materialized(base),
@@ -928,6 +1040,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     | MonomorphicLIRType::TargetInteger(_)
                     | MonomorphicLIRType::TargetPointer(_)
                     | MonomorphicLIRType::Tuple(_)
+                    | MonomorphicLIRType::Array(_)
                     | MonomorphicLIRType::Enum(_)
                     | MonomorphicLIRType::Struct(_),
                     LoweredRuntimeValue::Materialized(value),
@@ -1012,6 +1125,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                         | MonomorphicLIRType::TargetInteger(_)
                         | MonomorphicLIRType::TargetPointer(_)
                         | MonomorphicLIRType::Tuple(_)
+                        | MonomorphicLIRType::Array(_)
                         | MonomorphicLIRType::Enum(_)
                         | MonomorphicLIRType::Struct(_),
                         LoweredRuntimeValue::Materialized(value),
@@ -1130,6 +1244,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 | MonomorphicLIRType::TargetInteger(_)
                 | MonomorphicLIRType::TargetPointer(_)
                 | MonomorphicLIRType::Tuple(_)
+                | MonomorphicLIRType::Array(_)
                 | MonomorphicLIRType::Enum(_)
                 | MonomorphicLIRType::Struct(_),
                 LoweredRuntimeValue::Materialized(base),
@@ -1726,6 +1841,11 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                         LoweredRuntimeValue::Materialized(incoming),
                     )
                     | (
+                        MonomorphicLIRType::Int,
+                        LoweredRuntimeValue::Materialized(_),
+                        LoweredRuntimeValue::Materialized(incoming),
+                    )
+                    | (
                         MonomorphicLIRType::Int32,
                         LoweredRuntimeValue::Materialized(_),
                         LoweredRuntimeValue::Materialized(incoming),
@@ -1742,6 +1862,11 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     )
                     | (
                         MonomorphicLIRType::Tuple(_),
+                        LoweredRuntimeValue::Materialized(_),
+                        LoweredRuntimeValue::Materialized(incoming),
+                    )
+                    | (
+                        MonomorphicLIRType::Array(_),
                         LoweredRuntimeValue::Materialized(_),
                         LoweredRuntimeValue::Materialized(incoming),
                     )

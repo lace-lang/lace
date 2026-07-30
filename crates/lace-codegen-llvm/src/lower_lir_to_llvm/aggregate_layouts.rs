@@ -1,15 +1,15 @@
 //! Physical LLVM layouts for sealed structural and nominal values.
 //!
-//! Monomorphic LIR has already established canonical tuple shapes, nominal enum
-//! and struct ownership, complete ordered cases and fields, and acyclic
-//! by-value containment. This module consumes those facts without rediscovering
-//! source meaning. It creates opaque identified LLVM types only for definitions
-//! carrying explicit runtime-layout evidence, forms child-before-parent tuple
-//! types, and then fills enum and struct bodies. Metadata retained solely to
-//! type an impossible payload receives no physical carrier. Forward acyclic
-//! containment therefore works independently of definition order, equal-shaped
-//! nominal definitions remain distinct, and equal structural tuple shapes
-//! share one physical type.
+//! Monomorphic LIR has already established canonical tuple and Array shapes,
+//! nominal enum and struct ownership, complete ordered cases and fields, and
+//! acyclic by-value containment. This module consumes those facts without
+//! rediscovering source meaning. It creates opaque identified LLVM types only
+//! for definitions carrying explicit runtime-layout evidence, forms tuples and
+//! Arrays in the seal's combined child-before-parent order, and then fills enum
+//! and struct bodies. Metadata retained solely to type an impossible payload
+//! receives no physical carrier. Forward acyclic containment therefore works
+//! independently of definition order, equal-shaped nominal definitions remain
+//! distinct, and equal structural shapes share one physical type.
 //!
 //! A **physical enum tag** is the private integer assigned to one sealed enum
 //! case. Tags are packed densely over the source-ordered runtime-possible case
@@ -28,12 +28,19 @@
 //! a legal element type, even though direct Unit values erase at this backend
 //! boundary. A shared literal empty struct supplies zero-sized storage for each
 //! Unit element. Keeping that placeholder in every physical sequence preserves
-//! exact logical ordinals, including for nonempty all-Unit tuples.
+//! exact logical ordinals, including for nonempty all-Unit tuples and Arrays.
 //! Construction, projection, and update can then omit all meaningful value
 //! work for the slot without erasing the surrounding aggregate shape. Target
 //! pointers instead use the same opaque carrier as direct values; their pointee
 //! relationships do not create by-value containment edges or alter aggregate
 //! layout completion.
+//!
+//! A positive-count `Array<N, T>` uses LLVM's literal `[N x stored(T)]`
+//! carrier. A zero-count Array instead uses an element-independent empty struct:
+//! asking LLVM for `[0 x T]` would still require an LLVM type for `T`, contrary
+//! to the sealed rule that `Array<0, T>` has no physical containment edge to
+//! its element. Distinct zero-count logical identities may consequently share
+//! this one backend-private carrier without becoming interchangeable in LIR.
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -42,8 +49,9 @@ use inkwell::context::Context;
 use inkwell::types::{BasicType, BasicTypeEnum, IntType, StructType};
 use inkwell::values::IntValue;
 use lace_ir::{
-    MonomorphicLIREnumCaseID, MonomorphicLIREnumID, MonomorphicLIREnumPayloadSlotID,
-    MonomorphicLIRFieldID, MonomorphicLIRProgram, MonomorphicLIRStructID, MonomorphicLIRTupleID,
+    MonomorphicLIRArrayID, MonomorphicLIREnumCaseID, MonomorphicLIREnumID,
+    MonomorphicLIREnumPayloadSlotID, MonomorphicLIRFieldID, MonomorphicLIRProgram,
+    MonomorphicLIRStructID, MonomorphicLIRStructuralType, MonomorphicLIRTupleID,
     MonomorphicLIRType,
 };
 
@@ -54,6 +62,7 @@ pub(super) struct LLVMAggregateLayouts<'ctx> {
     unit_storage_type: StructType<'ctx>,
     enums: HashMap<MonomorphicLIREnumID, LLVMEnumLayout<'ctx>>,
     tuples: HashMap<MonomorphicLIRTupleID, LLVMTupleLayout<'ctx>>,
+    arrays: HashMap<MonomorphicLIRArrayID, LLVMArrayLayout<'ctx>>,
     structs: HashMap<MonomorphicLIRStructID, LLVMNominalStructLayout<'ctx>>,
 }
 
@@ -117,6 +126,13 @@ struct LLVMTupleLayout<'ctx> {
     elements: Vec<MonomorphicLIRType>,
 }
 
+/// One literal LLVM carrier and its compact logical Array description.
+struct LLVMArrayLayout<'ctx> {
+    llvm_type: BasicTypeEnum<'ctx>,
+    count: u32,
+    element: MonomorphicLIRType,
+}
+
 /// One identified LLVM struct and its exact logical-to-physical field map.
 struct LLVMNominalStructLayout<'ctx> {
     llvm_type: StructType<'ctx>,
@@ -144,7 +160,7 @@ impl LLVMStoredFieldLayout {
 }
 
 impl<'ctx> LLVMAggregateLayouts<'ctx> {
-    /// Predeclares nominal identities, forms tuples, then defines nominal bodies.
+    /// Predeclares nominal identities, forms structural types, then defines bodies.
     pub(super) fn lower(
         context: &'ctx Context,
         program: &MonomorphicLIRProgram,
@@ -203,9 +219,10 @@ impl<'ctx> LLVMAggregateLayouts<'ctx> {
             unit_storage_type,
             enums,
             tuples: HashMap::with_capacity(program.tuple_types().len()),
+            arrays: HashMap::with_capacity(program.array_types().len()),
             structs,
         };
-        layouts.define_tuples(context, program, backend_target);
+        layouts.define_structural_types(context, program, backend_target);
         layouts.define_enum_bodies(context, program, backend_target);
         layouts.define_struct_bodies(context, program, backend_target);
         layouts.validate_completed_layouts(program);
@@ -280,6 +297,20 @@ impl<'ctx> LLVMAggregateLayouts<'ctx> {
         let physical_ordinal =
             u32::try_from(ordinal).expect("a sealed tuple ordinal fits LLVM's aggregate width");
         (logical_type, physical_ordinal)
+    }
+
+    /// Returns the private LLVM carrier for one exact fixed-array identity.
+    pub(super) fn array_type(&self, id: MonomorphicLIRArrayID) -> BasicTypeEnum<'ctx> {
+        self.array(id).llvm_type
+    }
+
+    /// Returns one Array's backend-representable count and logical element type.
+    pub(super) fn array_layout_shape(
+        &self,
+        id: MonomorphicLIRArrayID,
+    ) -> (u32, MonomorphicLIRType) {
+        let layout = self.array(id);
+        (layout.count, layout.element)
     }
 
     /// Returns the identified LLVM value type for one exact nominal identity.
@@ -397,34 +428,67 @@ impl<'ctx> LLVMAggregateLayouts<'ctx> {
 
     /// Forms canonical structural aggregates in child-before-parent order.
     ///
-    /// Nominal identities are already opaque LLVM types, so a tuple may name a
-    /// struct before that struct's body is complete. Tuple children, however,
-    /// must already be concrete literal types; monomorphic sealing supplies the
-    /// required topological order.
-    fn define_tuples(
+    /// Nominal identities are already opaque LLVM types, so a structural shape
+    /// may name a struct before that struct's body is complete. Tuple and
+    /// positive-Array children, however, must already be concrete literal
+    /// types; the combined monomorphic ledger supplies that cross-kind order.
+    /// A zero Array deliberately does not ask for its element type.
+    fn define_structural_types(
         &mut self,
         context: &'ctx Context,
         program: &MonomorphicLIRProgram,
         backend_target: &LLVMBackendTarget<'ctx>,
     ) {
-        for tuple in program
-            .tuple_types()
-            .iter()
-            .filter(|tuple| tuple.requires_runtime_layout())
-        {
-            let physical_types = tuple
-                .elements()
-                .iter()
-                .map(|element| self.stored_value_type(context, backend_target, *element))
-                .collect::<Vec<_>>();
-            let layout = LLVMTupleLayout {
-                llvm_type: context.struct_type(&physical_types, false),
-                elements: tuple.elements().to_vec(),
-            };
-            assert!(
-                self.tuples.insert(tuple.id(), layout).is_none(),
-                "sealed tuple descriptors have unique program-owned identities"
-            );
+        for structural in program.structural_types() {
+            match *structural {
+                MonomorphicLIRStructuralType::Tuple(id) => {
+                    let tuple = program
+                        .tuple_type(id)
+                        .expect("a structural tuple ledger entry resolves in its program");
+                    if !tuple.requires_runtime_layout() {
+                        continue;
+                    }
+                    let physical_types = tuple
+                        .elements()
+                        .iter()
+                        .map(|element| self.stored_value_type(context, backend_target, *element))
+                        .collect::<Vec<_>>();
+                    let layout = LLVMTupleLayout {
+                        llvm_type: context.struct_type(&physical_types, false),
+                        elements: tuple.elements().to_vec(),
+                    };
+                    assert!(
+                        self.tuples.insert(tuple.id(), layout).is_none(),
+                        "sealed tuple descriptors have unique program-owned identities"
+                    );
+                }
+                MonomorphicLIRStructuralType::Array(id) => {
+                    let array = program
+                        .array_type(id)
+                        .expect("a structural Array ledger entry resolves in its program");
+                    if !array.requires_runtime_layout() {
+                        continue;
+                    }
+                    let count = u32::try_from(array.count())
+                        .expect("Array readiness proves every physical count fits LLVM");
+                    let llvm_type = if count == 0 {
+                        self.unit_storage_type.into()
+                    } else {
+                        self.stored_value_type(context, backend_target, array.element())
+                            .array_type(count)
+                            .into()
+                    };
+                    let layout = LLVMArrayLayout {
+                        llvm_type,
+                        count,
+                        element: array.element(),
+                    };
+                    assert!(
+                        self.arrays.insert(array.id(), layout).is_none(),
+                        "sealed Array descriptors have unique program-owned identities"
+                    );
+                }
+            }
         }
     }
 
@@ -504,6 +568,25 @@ impl<'ctx> LLVMAggregateLayouts<'ctx> {
                 "sealed acyclic tuple containment has a sized LLVM layout"
             );
         }
+        for layout in self.arrays.values() {
+            if layout.count == 0 {
+                assert!(
+                    layout.llvm_type.is_struct_type()
+                        && layout.llvm_type.into_struct_type().count_fields() == 0,
+                    "a zero-count Array uses the element-independent empty carrier",
+                );
+            } else {
+                assert!(
+                    layout.llvm_type.is_array_type()
+                        && layout.llvm_type.into_array_type().len() == layout.count,
+                    "a positive Array carrier preserves its exact logical count",
+                );
+            }
+            assert!(
+                layout.llvm_type.is_sized(),
+                "every runtime-required Array has a sized private LLVM layout"
+            );
+        }
         assert_eq!(
             self.enums.len(),
             program
@@ -531,6 +614,15 @@ impl<'ctx> LLVMAggregateLayouts<'ctx> {
                 .count(),
             "only runtime-required tuple shapes receive LLVM carriers",
         );
+        assert_eq!(
+            self.arrays.len(),
+            program
+                .array_types()
+                .iter()
+                .filter(|array| array.requires_runtime_layout())
+                .count(),
+            "only runtime-required Array shapes receive LLVM carriers",
+        );
     }
 
     /// Maps a logical stored value to a legal LLVM aggregate-element type.
@@ -551,12 +643,17 @@ impl<'ctx> LLVMAggregateLayouts<'ctx> {
             MonomorphicLIRType::TargetInteger(type_) => backend_target.integer_type(type_).into(),
             MonomorphicLIRType::TargetPointer(type_) => backend_target.pointer_type(type_).into(),
             MonomorphicLIRType::Tuple(tuple) => self.tuple_type(tuple).into(),
-            MonomorphicLIRType::Array(_) => {
-                unreachable!("Array readiness is rejected before LLVM aggregate lowering")
-            }
+            MonomorphicLIRType::Array(array) => self.array_type(array),
             MonomorphicLIRType::Enum(enumeration) => self.enum_type(enumeration).into(),
             MonomorphicLIRType::Struct(structure) => self.struct_type(structure).into(),
         }
+    }
+
+    /// Resolves one structural Array through its exact program-owned identity.
+    fn array(&self, id: MonomorphicLIRArrayID) -> &LLVMArrayLayout<'ctx> {
+        self.arrays
+            .get(&id)
+            .expect("every sealed runtime Array has a physical layout")
     }
 
     /// Resolves one case through its exact owner and source ordinal.

@@ -1,0 +1,60 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: exit 0 -- %{artifact}
+
+// Fixed Arrays cross construction, calls, returns, immutable and mutable local
+// bindings, and structural count without exposing the backend's private
+// aggregate layout. Zero-count and all-Unit Arrays remain first-class values
+// even though their payloads require no target storage.
+
+func make_values(first: Int32, second: Int32) -> Array<2, Int32>
+{
+    return [first, second]
+}
+
+func relay_values(values: Array [2] Int32) -> Array<2, Int32>
+{
+    return values
+}
+
+func make_units() -> Array<3, Unit>
+{
+    return [(), (), ()]
+}
+
+func relay_units(values: Array<3, Unit>) -> Array<3, Unit>
+{
+    return values
+}
+
+func make_empty() -> Array<0, Int32>
+{
+    return []
+}
+
+func relay_empty(values: Array<0, Int32>) -> Array<0, Int32>
+{
+    return values
+}
+
+func main() -> Int32
+{
+    let original = relay_values(make_values(20, 3))
+    var copy = original
+    copy = make_values(1, 2)
+
+    // Count is a structural property. These checks exercise both bindings
+    // without claiming to inspect either Array's element payloads.
+    if original.count < 3 {} else { return 1 }
+    if original.count < 2 { return 2 }
+    if copy.count < 3 {} else { return 3 }
+    if copy.count < 2 { return 4 }
+
+    let units = relay_units(make_units())
+    if units.count < 4 {} else { return 5 }
+    if units.count < 3 { return 6 }
+
+    let empty = relay_empty(make_empty())
+    if empty.count < 1 {} else { return 7 }
+    return 0
+}

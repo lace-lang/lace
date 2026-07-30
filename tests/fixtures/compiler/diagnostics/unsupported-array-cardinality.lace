@@ -1,0 +1,18 @@
+// PROFILE: hosted-native-test
+// RUN: compiler-failure -- %{lace} compile %s --environment-profile %{profile} --emit llvm-ir --diagnostic-format json | %{filecheck-json-stderr} %s
+
+// The language-level target Int admits this count on the hosted target, but
+// the current LLVM adapter does not. The failure must remain structured rather
+// than reaching an Inkwell conversion panic.
+
+func relay(
+    value: Array<4294967296, Unit>
+) -> Array<4294967296, Unit>
+{
+    return value
+}
+
+// CHECK: "failure_class":"unsupported"
+// CHECK: "domain":"codegen"
+// CHECK: fixed Array count 4294967296 exceeds the current LLVM adapter capacity 4294967295
+// CHECK: "diagnostics":[]

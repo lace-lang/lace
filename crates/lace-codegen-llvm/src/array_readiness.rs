@@ -1,33 +1,34 @@
-//! Honest capability boundary for fixed arrays not lowered by LLVM.
+//! LLVM cardinality readiness for fixed-array physical layout.
 //!
-//! Monomorphic LIR can already describe compact `Array<N, T>` identities,
-//! construction, and structural count without choosing physical layout. The
-//! LLVM adapter must not learn a partial or accidental representation by
-//! falling through tuple or nominal-product code. This preflight rejects
-//! exactly Arrays reached by executable storage unless the backend provides
-//! their complete zero-size and positive-count layouts together with operation
-//! lowering.
+//! Monomorphic LIR retains the exact nonnegative target-`Int` count, whereas
+//! the Inkwell array-type API used by this adapter accepts an unsigned 32-bit
+//! element count. Native lowering must reject a runtime-required shape outside
+//! that current adapter capacity before allocating LLVM state; converting
+//! through host `usize`, truncating, or panicking in layout formation would all
+//! violate the backend boundary.
 //!
-//! Metadata-only descriptors remain inert. They can be needed to name an
-//! impossible enum payload or the element of a zero-count parent without
-//! requiring any LLVM carrier of their own.
+//! Metadata-only descriptors remain inert because LLVM never forms their
+//! carriers. Zero-count Arrays also bypass element layout, but their own count
+//! is representable and their first-class empty carrier remains valid.
 
 use lace_ir::MonomorphicLIRProgram;
 
 use crate::LLVMCodeGenerationError;
 
-/// Rejects the executable Array surface before any LLVM object is allocated.
+/// Rejects Array counts that LLVM cannot represent before allocating LLVM state.
 pub(super) fn validate_array_readiness(
     program: &MonomorphicLIRProgram,
 ) -> Result<(), LLVMCodeGenerationError> {
-    if program
+    if let Some(array) = program
         .array_types()
         .iter()
-        .any(|array| array.requires_runtime_layout())
+        .find(|array| array.requires_runtime_layout() && u32::try_from(array.count()).is_err())
     {
-        return Err(LLVMCodeGenerationError::unsupported_lir(
-            "LLVM code generation does not yet support fixed-array runtime layout and operations",
-        ));
+        return Err(LLVMCodeGenerationError::unsupported_lir(format!(
+            "fixed Array count {} exceeds the current LLVM adapter capacity {}",
+            array.count(),
+            u32::MAX,
+        )));
     }
     Ok(())
 }
