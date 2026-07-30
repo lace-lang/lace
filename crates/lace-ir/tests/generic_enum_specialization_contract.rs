@@ -16,7 +16,8 @@ use lace_ir::{
     dump_monomorphization_plan, lower_checked_program, monomorphize_lir,
     plan_monomorphic_specializations, CanonicalSpecializationTermID,
     CanonicalSpecializationTermKind, CanonicalSpecializationValue, GenericLIRBuiltinType,
-    GenericLIREnumDefinition, GenericLIRProgram, MonomorphicLIRType, MonomorphizationPlan,
+    GenericLIREnumDefinition, GenericLIRProgram, MonomorphicLIRTerminatorKind, MonomorphicLIRType,
+    MonomorphizationPlan,
 };
 use lace_sema::{check_module, CheckedProgram};
 
@@ -72,6 +73,44 @@ const EXPANDING_RECURSION_SOURCE: &str = "enum Expand<Value> {\n\
                                          func identity(value: Expand<Int32>) -> Expand<Int32> {\n\
                                              return value\n\
                                          }\n";
+
+const SPECIALIZATION_PRUNING_SOURCE: &str = "enum Result<Value, Error> {\n\
+                                                 case Success(Value)\n\
+                                                 case Failure(Error)\n\
+                                             }\n\
+                                             enum Impossible {}\n\
+                                             struct Dead<Value> { let value: Value }\n\
+                                             func dead<Value>(value: Value) -> Int32 {\n\
+                                                 return 91\n\
+                                             }\n\
+                                             func classify<Error>(value: Result<Int32, Error>) -> Int32 {\n\
+                                                 match value {\n\
+                                                 case .Success(let result): return result\n\
+                                                 case .Failure(let error):\n\
+                                                     let wrapped = Dead<Error>(value: error)\n\
+                                                     return dead<Dead<Error>>(wrapped)\n\
+                                                 }\n\
+                                             }\n\
+                                             func use(value: Result<Int32, Impossible>) -> Int32 {\n\
+                                                 return classify<Impossible>(value)\n\
+                                             }\n";
+
+const LATER_SURVIVOR_SOURCE: &str = "enum Select<Maybe, Value> {\n\
+                                         case Never(Maybe)\n\
+                                         case Later(Value)\n\
+                                         case Last(Value)\n\
+                                     }\n\
+                                     enum Impossible {}\n\
+                                     func classify<Maybe, Value>(value: Select<Maybe, Value>) -> Int32 {\n\
+                                         return match value {\n\
+                                         case .Never(_): 0\n\
+                                         case .Later(_): 1\n\
+                                         case .Last(_): 2\n\
+                                         }\n\
+                                     }\n\
+                                     func use(value: Select<Impossible, Int32>) -> Int32 {\n\
+                                         return classify<Impossible, Int32>(value)\n\
+                                     }\n";
 
 #[test]
 fn planning_deduplicates_equal_applications_and_substitutes_each_payload_slot() {
@@ -281,6 +320,147 @@ fn independently_planned_programs_do_not_share_enum_or_term_identities() {
     );
 }
 
+#[test]
+fn specialization_prunes_dead_arm_blocks_calls_and_types_before_root_discovery() {
+    let lir = lower(SPECIALIZATION_PRUNING_SOURCE);
+    let plan = plan_monomorphic_specializations(&lir)
+        .expect("the impossible Failure arm should disappear before dependency discovery");
+    let classify = function_named(&lir, "classify");
+    let classify_instance = plan
+        .instances()
+        .iter()
+        .find(|instance| instance.key().template() == classify.id())
+        .expect("use should reach classify<Impossible>");
+
+    assert!(
+        classify_instance.calls().is_empty(),
+        "the call in the impossible Failure arm must not enter the specialization graph",
+    );
+    assert!(
+        plan.struct_instances().iter().all(|instance| {
+            declaration_name(
+                &lir,
+                lir.struct_definition(instance.key().source())
+                    .expect("a planned struct retains its source")
+                    .declaration(),
+            ) != "Dead"
+        }),
+        "a struct used only by the unreachable helper must not become a runtime type",
+    );
+    assert!(
+        plan.instances()
+            .iter()
+            .all(|instance| { function_name(&lir, instance.key().template()) != "dead" }),
+        "the unreachable generic helper must not receive a function instance",
+    );
+
+    let monomorphic = monomorphize_lir(&lir)
+        .expect("the pruned source CFG should seal without reconstructing dead identities");
+    let classify = monomorphic
+        .functions()
+        .iter()
+        .find(|function| function.display_name() == "classify")
+        .expect("the specialized classify function should be published");
+    assert!(
+        classify.blocks().len() < function_named(&lir, "classify").blocks().len(),
+        "the impossible arm and every block reachable only through it are absent",
+    );
+}
+
+#[test]
+fn a_specialized_switch_with_no_possible_groups_becomes_unreachable() {
+    let lir = lower(
+        "enum Only<Value> { case Value(Value) }\n\
+         enum Impossible {}\n\
+         func classify<Value>(value: Only<Value>) -> Int32 {\n\
+             return match value { case .Value(_): 1 }\n\
+         }\n\
+         func use(value: Only<Impossible>) -> Int32 {\n\
+             return classify<Impossible>(value)\n\
+         }\n",
+    );
+    let monomorphic = monomorphize_lir(&lir)
+        .expect("an empty exact switch should seal as explicit unreachable control flow");
+    let classify = monomorphic
+        .functions()
+        .iter()
+        .find(|function| function.display_name() == "classify")
+        .expect("use should reach classify<Impossible>");
+    let entry = classify
+        .blocks()
+        .iter()
+        .find(|block| block.id() == classify.entry_block_id())
+        .expect("the specialized function should retain its entry");
+
+    assert!(matches!(
+        entry.terminator().kind(),
+        MonomorphicLIRTerminatorKind::Unreachable { .. }
+    ));
+    assert_eq!(
+        classify.blocks().len(),
+        1,
+        "all source arm and join blocks become transitively unreachable",
+    );
+}
+
+#[test]
+fn distinct_applications_keep_independent_pruned_cfgs_and_replan_deterministically() {
+    let source = format!(
+        "{SPECIALIZATION_PRUNING_SOURCE}\n\
+         func use_complete(value: Result<Int32, Bool>) -> Int32 {{\n\
+             return classify<Bool>(value)\n\
+         }}\n"
+    );
+    let lir = lower(&source);
+    let first = plan_monomorphic_specializations(&lir)
+        .expect("both Result applications should close independently");
+    let classify = function_named(&lir, "classify");
+    let instances = first
+        .instances()
+        .iter()
+        .filter(|instance| instance.key().template() == classify.id())
+        .collect::<Vec<_>>();
+
+    assert_eq!(instances.len(), 2);
+    assert_eq!(
+        instances
+            .iter()
+            .map(|instance| instance.calls().len())
+            .collect::<std::collections::HashSet<_>>(),
+        std::collections::HashSet::from([0, 1]),
+        "the impossible and inhabited Error applications retain distinct call graphs",
+    );
+    let second = plan_monomorphic_specializations(&lir)
+        .expect("replanning the same source should repeat the exact closed graph");
+    assert_eq!(
+        dump_monomorphization_plan(&lir, &first),
+        dump_monomorphization_plan(&lir, &second),
+    );
+}
+
+#[test]
+fn later_surviving_source_ordinal_becomes_the_first_normalized_group() {
+    let lir = lower(LATER_SURVIVOR_SOURCE);
+    let plan = plan_monomorphic_specializations(&lir)
+        .expect("the leading impossible case should leave a normalized switch");
+    let dump = dump_monomorphization_plan(&lir, &plan);
+    let later = dump
+        .find("    case Later")
+        .expect("the source-ordinal-one group should survive");
+    let last = dump
+        .find("    case Last")
+        .expect("the source-ordinal-two group should survive");
+
+    assert!(
+        !dump.contains("    case Never"),
+        "the impossible source-ordinal-zero group should be absent",
+    );
+    assert!(
+        later < last,
+        "surviving groups are normalized by their first surviving source-case ordinal",
+    );
+}
+
 fn lower(text: &str) -> GenericLIRProgram {
     let checked = checked_program(text);
     lower_checked_program(&checked)
@@ -302,6 +482,27 @@ fn enum_named<'program>(
         .iter()
         .find(|definition| declaration_name(program, definition.declaration()) == name)
         .unwrap_or_else(|| panic!("expected enum `{name}`"))
+}
+
+fn function_named<'program>(
+    program: &'program GenericLIRProgram,
+    name: &str,
+) -> &'program lace_ir::GenericLIRFunction {
+    program
+        .functions()
+        .iter()
+        .find(|function| function_name(program, function.id()) == name)
+        .unwrap_or_else(|| panic!("expected function `{name}`"))
+}
+
+fn function_name(program: &GenericLIRProgram, function: lace_ir::GenericLIRFunctionID) -> &str {
+    declaration_name(
+        program,
+        program
+            .function(function)
+            .expect("a named function should belong to its program")
+            .declaration(),
+    )
 }
 
 fn declaration_name(

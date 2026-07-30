@@ -3,9 +3,10 @@
 //! Planning answers which template instances exist and closes every type under
 //! each instance's substitutions. Materialization performs the deliberately
 //! mechanical next step: it gives every planned nominal definition, function,
-//! basic block, and runtime value a fresh output-owned identity, retains the
-//! concrete evidence supplied by closed frames, copies source bodies once, and
-//! replaces each source identity with the exact edge chosen by the plan.
+//! surviving basic block, and runtime value a fresh output-owned identity,
+//! retains the concrete evidence supplied by closed frames, copies each
+//! specialization-specific source-body subset once, and replaces each source
+//! identity with the exact edge chosen by the plan.
 //!
 //! This representation remains private until the monomorphic boundary is
 //! sealed. Reachability planning has already proven runtime materializations
@@ -17,15 +18,15 @@
 //! predeclares every planned enum and struct identity, then fills complete case
 //! inventories and ordered fields. The same rule applies recursively inside
 //! functions. Control-flow translation cannot define identities as it
-//! encounters blocks:
-//! a forward edge names a block that appears later, while a backedge may carry
-//! a value defined in a later-presented block. Materialization therefore
-//! predeclares the complete block and value identity map for each function
-//! before translating any body. Every subsequent operand and destination is an
-//! exact lookup, so presentation order never contributes semantic meaning.
-//! Logical enum switches additionally consume the planner's selected closed
-//! enum instance and rehome every owner-qualified source case under that one
-//! specialized identity while preserving case grouping and incoming provenance.
+//! encounters blocks: a forward edge names a block that appears later, while a
+//! backedge may carry a value defined in a later-presented block.
+//! Materialization therefore predeclares the complete surviving block and value
+//! identity map for each function before translating any body. Every subsequent
+//! operand and destination is an exact lookup, so presentation order never
+//! contributes semantic meaning and a pruned source identity cannot leak into
+//! output. Logical enum switches additionally consume the planner's selected
+//! closed enum instance and stable source-group coordinates, rehoming every
+//! surviving owner-qualified source case under that one specialized identity.
 //! Nominal definitions also retain the planner's explicit runtime-layout
 //! evidence. Complete metadata behind an impossible case therefore remains
 //! available without asking the later native backend to realize its potentially
@@ -58,9 +59,10 @@ use crate::{
     LIRForeignSymbolContract, MonomorphizationPlan, PlannedAggregateOperation, PlannedBlockClosure,
     PlannedCallable, PlannedEnumInstanceID, PlannedEnumSwitchCaseGroup, PlannedExternalCallable,
     PlannedExternalCallableOrigin, PlannedForeignFunctionID, PlannedForeignSymbolContractID,
-    PlannedFunctionInstance, PlannedFunctionInstanceID, PlannedFunctionOrigin,
-    PlannedIncomingOperand, PlannedInstructionClosure, PlannedRuntimeMaterialization,
-    PlannedStructInstanceID, PlannedTargetOperationID, PlannedTerminatorClosure,
+    PlannedFunctionClosure, PlannedFunctionInstance, PlannedFunctionInstanceID,
+    PlannedFunctionOrigin, PlannedIncomingOperand, PlannedInstructionClosure,
+    PlannedRuntimeMaterialization, PlannedStructInstanceID, PlannedTargetOperationID,
+    PlannedTerminatorClosure,
 };
 
 #[cfg(test)]
@@ -1313,8 +1315,8 @@ fn materialize_struct_definition(
 /// Materializes one planned function without deriving meaning from body order.
 ///
 /// The plan and generic-LIR publication seals have already established type and
-/// CFG validity. This operation first declares the complete identity relation,
-/// then copies the signature and body through exact lookups in that relation.
+/// CFG validity. This operation first declares the complete surviving identity
+/// relation, then copies the signature and body through exact lookups in it.
 fn materialize_function_instance(
     source: &GenericLIRProgram,
     instance: &PlannedFunctionInstance,
@@ -1327,10 +1329,9 @@ fn materialize_function_instance(
         .expect("planned templates belong to the materialized generic LIR program");
     let closure = instance.closure();
     assert_eq!(closure.parameter_types.len(), function.parameters().len());
-    assert_eq!(closure.blocks.len(), function.blocks().len());
 
-    let identities = InstanceIdentityMap::predeclare(function_id, function);
-    let planned_calls = get_planned_calls_by_instruction(instance, function);
+    let identities = InstanceIdentityMap::predeclare(function_id, function, closure);
+    let planned_calls = get_planned_calls_by_instruction(instance, function, closure);
     let parameters = function
         .parameters()
         .iter()
@@ -1341,11 +1342,13 @@ fn materialize_function_instance(
             type_: TypeSpecializedType(*type_),
         })
         .collect();
-    let blocks = function
-        .blocks()
+    let blocks = closure
+        .blocks
         .iter()
-        .zip(&closure.blocks)
-        .map(|(block, closed_block)| {
+        .map(|closed_block| {
+            let block = function
+                .find_block(closed_block.source_block)
+                .expect("a planned reachable block belongs to its source function");
             materialize_block(
                 block,
                 closed_block,
@@ -1715,7 +1718,6 @@ fn materialize_terminator(
             PlannedTerminatorClosure::SwitchEnum(planned),
         ) => {
             assert_eq!(planned.source_scrutinee, *scrutinee);
-            assert_eq!(planned.case_groups.len(), case_groups.len());
             let enumeration = materialization.enum_ids[planned.enumeration.index()];
             let source_enumeration = planned
                 .case_groups
@@ -1732,11 +1734,18 @@ fn materialize_terminator(
                     .source(),
                 source_enumeration,
             );
-            let case_groups = case_groups
+            let case_groups = planned
+                .case_groups
                 .iter()
-                .zip(&planned.case_groups)
-                .map(|(group, planned_group)| {
-                    assert_eq!(group.cases(), planned_group.cases);
+                .map(|planned_group| {
+                    let group = case_groups
+                        .iter()
+                        .find(|group| group.destination().target() == planned_group.source_target)
+                        .expect("a planned switch group retains its stable source destination");
+                    assert!(planned_group
+                        .cases
+                        .iter()
+                        .all(|case| group.cases().contains(case)));
                     let group_enumeration = planned_group
                         .cases
                         .first()
@@ -1768,10 +1777,24 @@ fn materialize_terminator(
         }
         (
             GenericLIRTerminatorKind::Unreachable { source },
-            PlannedTerminatorClosure::Unreachable,
+            PlannedTerminatorClosure::Unreachable {
+                source: planned_source,
+            },
         ) => TypeSpecializedTerminatorKind::Unreachable {
-            source: identities.get_value(*source),
+            source: {
+                assert_eq!(source, planned_source);
+                identities.get_value(*source)
+            },
         },
+        (
+            GenericLIRTerminatorKind::SwitchEnum { scrutinee, .. },
+            PlannedTerminatorClosure::Unreachable { source },
+        ) => {
+            assert_eq!(scrutinee, source);
+            TypeSpecializedTerminatorKind::Unreachable {
+                source: identities.get_value(*source),
+            }
+        }
         _ => panic!("a planned terminator closure matches its generic-LIR source kind"),
     }
 }
@@ -1848,6 +1871,7 @@ fn materialize_enum_switch_destination(
 fn get_planned_calls_by_instruction(
     instance: &PlannedFunctionInstance,
     function: &GenericLIRFunction,
+    closure: &PlannedFunctionClosure,
 ) -> HashMap<GenericLIRValueID, PlannedCallable> {
     let mut calls = HashMap::with_capacity(instance.calls().len());
     for call in instance.calls() {
@@ -1856,10 +1880,15 @@ fn get_planned_calls_by_instruction(
             "one source call instruction has exactly one planned target"
         );
     }
-    let source_call_count = function
-        .blocks()
+    let source_call_count = closure
+        .blocks
         .iter()
-        .flat_map(|block| block.instructions())
+        .map(|closed| {
+            function
+                .find_block(closed.source_block)
+                .expect("a planned reachable block belongs to its source function")
+        })
+        .flat_map(GenericLIRBlock::instructions)
         .filter(|instruction| matches!(instruction.kind(), GenericLIRInstructionKind::Call { .. }))
         .count();
     assert_eq!(
@@ -1870,13 +1899,14 @@ fn get_planned_calls_by_instruction(
     calls
 }
 
-/// The complete source-to-specialized identity relation for one function.
+/// The surviving source-to-specialized identity relation for one function.
 ///
 /// Values share one source index space across function parameters, block
 /// parameters, and instruction results. Blocks retain their separate stable
-/// index space. Predeclaring both spaces before body translation makes every
-/// operand and edge a total exact lookup, including forward edges and
-/// backedges.
+/// index space. Predeclaring the complete surviving subset before body
+/// translation makes every retained operand and edge a total exact lookup,
+/// including forward edges and backedges, while omitted blocks cannot leak
+/// through an accidentally reconstructed identity.
 struct InstanceIdentityMap {
     output_function: TypeSpecializedFunctionID,
     source_function: GenericLIRFunctionID,
@@ -1885,10 +1915,11 @@ struct InstanceIdentityMap {
 }
 
 impl InstanceIdentityMap {
-    /// Inventories every source block and SSA definition before translation.
+    /// Inventories every surviving source block and SSA definition.
     fn predeclare(
         output_function: TypeSpecializedFunctionID,
         source_function: &GenericLIRFunction,
+        closure: &PlannedFunctionClosure,
     ) -> Self {
         let mut identities = Self {
             output_function,
@@ -1899,7 +1930,10 @@ impl InstanceIdentityMap {
         for parameter in source_function.parameters() {
             identities.predeclare_value(parameter.value());
         }
-        for block in source_function.blocks() {
+        for closed_block in &closure.blocks {
+            let block = source_function
+                .find_block(closed_block.source_block)
+                .expect("a planned reachable block belongs to its source function");
             identities.predeclare_block(block.id());
             for parameter in block.parameters() {
                 identities.predeclare_value(parameter.value());
@@ -2043,8 +2077,10 @@ impl TypeSpecializationDraft<'_> {
                 .plan
                 .instance(function.planned_instance)
                 .expect("a type-specialized function retains its planned instance");
-            let planned_calls = get_planned_calls_by_instruction(instance, source_function);
-            let identities = InstanceIdentityMap::predeclare(function.id, source_function);
+            let closure = instance.closure();
+            let planned_calls =
+                get_planned_calls_by_instruction(instance, source_function, closure);
+            let identities = InstanceIdentityMap::predeclare(function.id, source_function, closure);
 
             let mut value_types = HashMap::new();
             for parameter in &function.parameters {
@@ -2065,7 +2101,15 @@ impl TypeSpecializationDraft<'_> {
                 }
             }
 
-            for (block, source_block) in function.blocks.iter().zip(source_function.blocks()) {
+            for block in &function.blocks {
+                let closed_block = closure
+                    .blocks
+                    .iter()
+                    .find(|closed| identities.get_block(closed.source_block) == block.id)
+                    .expect("a specialized reachable block retains planned source identity");
+                let source_block = source_function
+                    .find_block(closed_block.source_block)
+                    .expect("a specialized reachable block retains its source identity");
                 for (instruction, source_instruction) in
                     block.instructions.iter().zip(source_block.instructions())
                 {
@@ -2465,7 +2509,7 @@ impl TypeSpecializationDraft<'_> {
                 .instance(function.planned_instance)
                 .expect("a draft function retains its planned instance");
             let closure = planned.closure();
-            let identities = InstanceIdentityMap::predeclare(function.id, source_function);
+            let identities = InstanceIdentityMap::predeclare(function.id, source_function, closure);
             assert_eq!(function.origin, planned.origin());
             assert_eq!(function.source_span, source_function.source_span());
             assert_eq!(function.evidence.len(), planned.evidence().len());
@@ -2519,17 +2563,16 @@ impl TypeSpecializationDraft<'_> {
                 .find_block(function.entry_block_id)
                 .expect("a draft function resolves its exact entry block");
 
-            // Blocks preserve presentation only for deterministic observation.
-            // Every semantic reference is checked against stable source IDs,
-            // including parameters, instruction results, and terminator edges.
+            // Surviving blocks preserve source presentation only for
+            // deterministic observation. Every semantic reference is checked
+            // against stable source IDs, including parameters, instruction
+            // results, and terminator edges.
             //
-            assert_eq!(function.blocks.len(), source_function.blocks().len());
-            for ((block, source_block), closed_block) in function
-                .blocks
-                .iter()
-                .zip(source_function.blocks())
-                .zip(&closure.blocks)
-            {
+            assert_eq!(function.blocks.len(), closure.blocks.len());
+            for (block, closed_block) in function.blocks.iter().zip(&closure.blocks) {
+                let source_block = source_function
+                    .find_block(closed_block.source_block)
+                    .expect("a specialized reachable block belongs to its source function");
                 assert_eq!(closed_block.source_block, source_block.id());
                 assert_eq!(block.id, identities.get_block(source_block.id()));
                 assert_eq!(block.id.function(), function.id);
@@ -2875,14 +2918,17 @@ impl TypeSpecializationDraft<'_> {
                     .expect("a planned enum switch retains one nonempty case group")
                     .enumeration();
                 assert_eq!(enumeration.source, source_enumeration);
-                assert_eq!(actual_groups.len(), source_groups.len());
                 assert_eq!(actual_groups.len(), planned.case_groups.len());
-                for ((actual_group, source_group), planned_group) in actual_groups
-                    .iter()
-                    .zip(source_groups)
-                    .zip(&planned.case_groups)
+                for (actual_group, planned_group) in actual_groups.iter().zip(&planned.case_groups)
                 {
-                    assert_eq!(source_group.cases(), planned_group.cases);
+                    let source_group = source_groups
+                        .iter()
+                        .find(|group| group.destination().target() == planned_group.source_target)
+                        .expect("a specialized group retains its stable source destination");
+                    assert!(planned_group
+                        .cases
+                        .iter()
+                        .all(|case| source_group.cases().contains(case)));
                     assert_eq!(actual_group.cases.len(), planned_group.cases.len());
                     for (actual_case, source_case) in
                         actual_group.cases.iter().zip(&planned_group.cases)
@@ -2910,8 +2956,28 @@ impl TypeSpecializationDraft<'_> {
                 GenericLIRTerminatorKind::Unreachable {
                     source: source_value,
                 },
-                PlannedTerminatorClosure::Unreachable,
-            ) => assert_eq!(*actual_source, identities.get_value(*source_value)),
+                PlannedTerminatorClosure::Unreachable {
+                    source: planned_source,
+                },
+            ) => {
+                assert_eq!(source_value, planned_source);
+                assert_eq!(*actual_source, identities.get_value(*source_value));
+            }
+            (
+                TypeSpecializedTerminatorKind::Unreachable {
+                    source: actual_source,
+                },
+                GenericLIRTerminatorKind::SwitchEnum {
+                    scrutinee: source_value,
+                    ..
+                },
+                PlannedTerminatorClosure::Unreachable {
+                    source: planned_source,
+                },
+            ) => {
+                assert_eq!(source_value, planned_source);
+                assert_eq!(*actual_source, identities.get_value(*source_value));
+            }
             _ => panic!("a type-specialized terminator retains its planned source kind"),
         }
     }

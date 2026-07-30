@@ -438,6 +438,28 @@ impl GenericLIRProgram {
         self.assert_structural_invariants();
     }
 
+    /// Replaces one function without repeating the Generic-LIR publication seal.
+    ///
+    /// Phase-boundary white-box tests use this narrower escape hatch to
+    /// permute representation presentation that the current publisher
+    /// canonicalizes, then prove a downstream phase still resolves stable
+    /// identities rather than vector positions. The replacement must preserve
+    /// every identity and semantic edge; malformed-IR contracts use the
+    /// ordinary validating hook above.
+    #[cfg(test)]
+    pub(crate) fn replace_test_function_presentation(&mut self, function: GenericLIRFunction) {
+        let index = function.id().index();
+        assert_eq!(
+            self.functions
+                .get(index)
+                .expect("a presentation replacement belongs to this program")
+                .id(),
+            function.id(),
+            "a presentation replacement preserves its exact program-owned identity",
+        );
+        self.functions[index] = function;
+    }
+
     /// Replaces one selected witness target and repeats the publication seal.
     ///
     /// The requirement identity, position, proposition, and conformance

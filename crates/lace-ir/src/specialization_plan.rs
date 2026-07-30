@@ -25,8 +25,17 @@
 //! as well as the source definition, so equal applications share one instance
 //! while distinct applications of the same template remain separate.
 //!
-//! The plan closes the type of every runtime definition, including block
-//! parameters, while retaining the source block and value identities that
+//! Each function specialization first closes only the facts needed to decide
+//! its control-flow reachability. An exact enum switch intersects its source
+//! case partition with the cases possible for the closed scrutinee application;
+//! empty groups disappear, surviving groups are normalized by source-case
+//! identity, and newly untargeted blocks disappear transitively. Only then does
+//! planning discover calls and close the runtime definitions in the surviving
+//! blocks. A branch which cannot execute therefore cannot make a callable,
+//! symbol, aggregate, or block part of the native program.
+//!
+//! The plan closes the type of every surviving runtime definition, including
+//! block parameters, while retaining the source block and value identities that
 //! align those facts with generic LIR. The resulting graph lets materialization
 //! copy nominal definitions and control flow mechanically without depending on
 //! presentation order or repeating substitution closure.
@@ -448,10 +457,13 @@ impl PlannedFunctionInstance {
     }
 }
 
-/// Planner-closed facts aligned with one source template body.
+/// Planner-closed facts for the surviving subset of one source template body.
 ///
 /// Materialization consumes these answers instead of rebuilding a substitution
-/// context and risking a second, divergent notion of normalization.
+/// context and risking a second, divergent notion of normalization. `blocks`
+/// contains exactly the specialization-specific CFG reachable from the source
+/// entry; absence is therefore a semantic pruning decision rather than omitted
+/// presentation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PlannedFunctionClosure {
     pub(crate) parameter_types: Vec<CanonicalSpecializationTermID>,
@@ -459,7 +471,7 @@ pub(crate) struct PlannedFunctionClosure {
     pub(crate) blocks: Vec<PlannedBlockClosure>,
 }
 
-/// Planner-closed facts aligned with one exact source basic block.
+/// Planner-closed facts aligned with one exact reachable source basic block.
 ///
 /// The source ID anchors the facts independently of block presentation. Its
 /// parameter and instruction vectors retain the source block's internal order.
@@ -511,7 +523,10 @@ fn planned_value_type(
     {
         return *type_;
     }
-    for (block, closed_block) in function.blocks().iter().zip(&closure.blocks) {
+    for closed_block in &closure.blocks {
+        let block = function
+            .find_block(closed_block.source_block)
+            .expect("a planned block belongs to its source function");
         if let Some((_, closed)) = block
             .parameters()
             .iter()
@@ -540,19 +555,20 @@ pub(crate) struct PlannedEnumCaseConstruction {
     pub(crate) slots: Vec<crate::GenericLIREnumPayloadSlotID>,
 }
 
-/// Planner-closed meaning aligned with one exact generic-LIR terminator.
+/// Planner-closed meaning derived from one exact generic-LIR terminator.
 ///
 /// Ordinary transfers need no type-level evidence after their function values
-/// are closed. A logical enum switch additionally retains the planned nominal
-/// instance and its runtime-possible source cases so specialization cannot
-/// re-home case ordinals under an unrelated equal-shaped enum.
+/// are closed. A surviving logical enum switch additionally retains the planned
+/// nominal instance and its runtime-possible source cases. A switch with no
+/// possible group becomes explicit uninhabited termination over the original
+/// scrutinee.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum PlannedTerminatorClosure {
     Return,
     Branch,
     ConditionalBranch,
     SwitchEnum(PlannedEnumSwitchClosure),
-    Unreachable,
+    Unreachable { source: GenericLIRValueID },
 }
 
 /// Exact nominal meaning retained for one complete runtime enum switch.
@@ -563,14 +579,16 @@ pub(crate) struct PlannedEnumSwitchClosure {
     pub(crate) case_groups: Vec<PlannedEnumSwitchCaseGroup>,
 }
 
-/// One source case partition and its exact edge-value provenance.
+/// One surviving source case partition and its exact edge-value provenance.
 ///
-/// Planning retains the source identities rather than rehoming them. The
-/// specialized draft consumes this closed contract alongside the reserved
-/// nominal enum instance, which prevents payload ordinals from being
-/// interpreted under an unrelated equal-shaped enum.
+/// `source_target` is the group's stable coordinate in the source CFG. Planning
+/// retains that target and the source case identities rather than relying on a
+/// vector position. The specialized draft consumes this closed contract
+/// alongside the reserved nominal enum instance, which prevents payload
+/// ordinals from being interpreted under an unrelated equal-shaped enum.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PlannedEnumSwitchCaseGroup {
+    pub(crate) source_target: GenericLIRBlockID,
     pub(crate) cases: Vec<GenericLIREnumCaseID>,
     pub(crate) incoming: Vec<PlannedIncomingOperand>,
 }
@@ -1588,18 +1606,16 @@ impl<'program> Planner<'program> {
     fn run(mut self) -> Result<MonomorphizationPlan, MonomorphizationPlanningError> {
         self.reserve_roots();
 
-        // Discover the complete callable graph before closing function bodies.
-        // Bodyless callables receive their own plan-owned identities and
-        // closed signatures; they do not masquerade as function instances or
-        // contribute recursive executable edges.
+        // Specialize control flow before letting a body contribute any graph
+        // edges. Each newly reserved callable repeats that ordering for its
+        // own closed environment, so a dead arm cannot reserve another
+        // function, external symbol, or runtime definition.
         let mut next = 0;
         while next < self.instances.len() {
-            self.discover_instance_reachability(PlannedFunctionInstanceID::new(self.id, next))?;
+            let instance = PlannedFunctionInstanceID::new(self.id, next);
+            self.close_instance_runtime(instance)?;
+            self.discover_instance_reachability(instance)?;
             next += 1;
-        }
-
-        for index in 0..self.instances.len() {
-            self.close_instance_runtime(PlannedFunctionInstanceID::new(self.id, index))?;
         }
 
         // Runtime closure descends eagerly from each callable type through
@@ -2535,13 +2551,14 @@ impl<'program> Planner<'program> {
         self.reserve_struct_instance(source, type_)
     }
 
-    /// Follows callable and evidence edges before closing function bodies.
+    /// Follows callable and evidence edges in the specialized reachable CFG.
     ///
     /// Defined functions contribute executable graph edges. Bodyless callables
     /// instead enter their typed inventories at the first direct call or
-    /// evidence position that reaches them. Repeated generic specializations
-    /// reuse the same declaration identity without losing their per-instance
-    /// call records.
+    /// evidence position that reaches them. Control-flow closure has already
+    /// removed blocks selected only by impossible enum cases. Repeated generic
+    /// specializations reuse the same declaration identity without losing
+    /// their per-instance call records.
     fn discover_instance_reachability(
         &mut self,
         instance_id: PlannedFunctionInstanceID,
@@ -2566,8 +2583,17 @@ impl<'program> Planner<'program> {
             ));
         }
 
+        let reachable_blocks = self.instances[instance_id.index]
+            .closure()
+            .blocks
+            .iter()
+            .map(|block| block.source_block)
+            .collect::<Vec<_>>();
         let mut calls = Vec::new();
-        for block in function.blocks() {
+        for block_id in reachable_blocks {
+            let block = function
+                .find_block(block_id)
+                .expect("a planned reachable block belongs to its source function");
             for instruction in block.instructions() {
                 let GenericLIRInstructionKind::Call { callable, .. } = instruction.kind() else {
                     continue;
@@ -2662,12 +2688,165 @@ impl<'program> Planner<'program> {
         }
     }
 
-    /// Closes runtime definition types after reachable callable discovery.
+    /// Computes the exact source blocks retained by one closed specialization.
     ///
-    /// Reachability has already assigned identities to every selected callable,
-    /// so this phase mechanically closes the executable body representation.
-    /// External signatures are closed when their bodyless identities are first
-    /// reserved and therefore do not participate in function-body traversal.
+    /// The walk is deliberately separate from ordinary body closure. It may
+    /// close a switch scrutinee type because that exact nominal application is
+    /// the fact which decides the outgoing edges, but it does not inspect
+    /// instructions or target-block definitions. Scanning newly reachable
+    /// blocks in source presentation order also makes type reservation
+    /// deterministic without making that order part of CFG meaning.
+    fn close_reachable_control_flow(
+        &mut self,
+        function: &GenericLIRFunction,
+        context: &ClosingContext,
+        declaration_span: Option<Span>,
+    ) -> Result<HashMap<GenericLIRBlockID, PlannedTerminatorClosure>, MonomorphizationPlanningError>
+    {
+        let mut reachable = HashSet::from([function.entry_block_id()]);
+        let mut planned = HashMap::new();
+        while let Some(block) = function
+            .blocks()
+            .iter()
+            .find(|block| reachable.contains(&block.id()) && !planned.contains_key(&block.id()))
+        {
+            let terminator =
+                self.close_reachable_terminator(function, block, context, declaration_span)?;
+            match (&terminator, block.terminator().kind()) {
+                (PlannedTerminatorClosure::Branch, GenericLIRTerminatorKind::Branch(edge)) => {
+                    reachable.insert(edge.target());
+                }
+                (
+                    PlannedTerminatorClosure::ConditionalBranch,
+                    GenericLIRTerminatorKind::ConditionalBranch {
+                        true_destination,
+                        false_destination,
+                        ..
+                    },
+                ) => {
+                    reachable.insert(true_destination.target());
+                    reachable.insert(false_destination.target());
+                }
+                (PlannedTerminatorClosure::SwitchEnum(switch), _) => {
+                    reachable.extend(switch.case_groups.iter().map(|group| group.source_target));
+                }
+                (
+                    PlannedTerminatorClosure::Return | PlannedTerminatorClosure::Unreachable { .. },
+                    _,
+                ) => {}
+                _ => panic!("a planned reachable terminator retains its source control-flow kind"),
+            }
+            assert!(
+                planned.insert(block.id(), terminator).is_none(),
+                "one reachable source block receives one planned terminator"
+            );
+        }
+        Ok(planned)
+    }
+
+    /// Closes and normalizes one reachable source terminator.
+    ///
+    /// Source case identity is the join point between Generic LIR and the
+    /// application-specific enum inventory. A group survives if that
+    /// intersection is nonempty. The destination block ID is its stable source
+    /// coordinate, so neither source vector position nor arm presentation is
+    /// allowed to select the planned edge.
+    fn close_reachable_terminator(
+        &mut self,
+        function: &GenericLIRFunction,
+        block: &crate::GenericLIRBlock,
+        context: &ClosingContext,
+        declaration_span: Option<Span>,
+    ) -> Result<PlannedTerminatorClosure, MonomorphizationPlanningError> {
+        let source_span = block.terminator().source_span().or(declaration_span);
+        Ok(match block.terminator().kind() {
+            GenericLIRTerminatorKind::Return(_) => PlannedTerminatorClosure::Return,
+            GenericLIRTerminatorKind::Branch(_) => PlannedTerminatorClosure::Branch,
+            GenericLIRTerminatorKind::ConditionalBranch { .. } => {
+                PlannedTerminatorClosure::ConditionalBranch
+            }
+            GenericLIRTerminatorKind::SwitchEnum {
+                scrutinee,
+                case_groups,
+            } => {
+                let scrutinee_type = self.close_runtime_type(
+                    Self::source_value_type(function, *scrutinee).term(),
+                    context,
+                    source_span,
+                )?;
+                let source = case_groups
+                    .first()
+                    .and_then(|group| group.cases().first())
+                    .expect("a validated enum switch retains one logical case")
+                    .enumeration();
+                let enumeration = self.reserve_enum_instance(source, scrutinee_type);
+                let possible = self.enums[enumeration.index]
+                    .runtime_possible_cases()
+                    .iter()
+                    .copied()
+                    .collect::<HashSet<_>>();
+                let mut surviving_groups = case_groups
+                    .iter()
+                    .filter_map(|group| {
+                        let cases = group
+                            .cases()
+                            .iter()
+                            .filter(|case| possible.contains(case))
+                            .copied()
+                            .collect::<Vec<_>>();
+                        (!cases.is_empty()).then(|| PlannedEnumSwitchCaseGroup {
+                            source_target: group.destination().target(),
+                            cases,
+                            incoming: group
+                                .destination()
+                                .incoming()
+                                .iter()
+                                .map(|incoming| match incoming {
+                                    GenericLIRIncomingOperand::Value(value) => {
+                                        PlannedIncomingOperand::Value(*value)
+                                    }
+                                    GenericLIRIncomingOperand::Payload(slot) => {
+                                        PlannedIncomingOperand::Payload(*slot)
+                                    }
+                                })
+                                .collect(),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                surviving_groups.sort_by_key(|group| {
+                    group
+                        .cases
+                        .first()
+                        .expect("a surviving switch group is nonempty")
+                        .ordinal()
+                });
+                if surviving_groups.is_empty() {
+                    PlannedTerminatorClosure::Unreachable { source: *scrutinee }
+                } else {
+                    PlannedTerminatorClosure::SwitchEnum(PlannedEnumSwitchClosure {
+                        source_scrutinee: *scrutinee,
+                        enumeration,
+                        case_groups: surviving_groups,
+                    })
+                }
+            }
+            GenericLIRTerminatorKind::Unreachable { source } => {
+                self.close_runtime_type(
+                    Self::source_value_type(function, *source).term(),
+                    context,
+                    source_span,
+                )?;
+                PlannedTerminatorClosure::Unreachable { source: *source }
+            }
+        })
+    }
+
+    /// Closes runtime definitions only after exact CFG reachability is known.
+    ///
+    /// Parameters and return types belong to the callable contract and are
+    /// always closed. Within the body, however, only blocks selected by the
+    /// application-specific control-flow walk may reserve instruction result
+    /// types, nominal operations, or later callable edges.
     fn close_instance_runtime(
         &mut self,
         instance_id: PlannedFunctionInstanceID,
@@ -2688,13 +2867,21 @@ impl<'program> Planner<'program> {
             .collect::<Result<Vec<_>, _>>()?;
         let return_type =
             self.close_runtime_type(function.return_type().term(), &context, declaration_span)?;
+        let mut reachable_terminators =
+            self.close_reachable_control_flow(function, &context, declaration_span)?;
 
-        // Body closure records every runtime definition's type alongside its
-        // exact source identity. Blocks retain presentation for deterministic
-        // materialization, while the IDs make that alignment explicit rather
-        // than positional by convention.
-        let mut closed_blocks = Vec::with_capacity(function.blocks().len());
-        for block in function.blocks() {
+        // Surviving blocks retain source presentation for deterministic dumps,
+        // while exact IDs carry every semantic relation.
+        let mut closed_blocks = Vec::with_capacity(reachable_terminators.len());
+        let reachable_block_ids = reachable_terminators
+            .keys()
+            .copied()
+            .collect::<HashSet<_>>();
+        for block in function
+            .blocks()
+            .iter()
+            .filter(|block| reachable_block_ids.contains(&block.id()))
+        {
             let closed_parameters = block
                 .parameters()
                 .iter()
@@ -2791,60 +2978,9 @@ impl<'program> Planner<'program> {
                     enum_case_construction,
                 });
             }
-            let terminator = match block.terminator().kind() {
-                GenericLIRTerminatorKind::Return(_) => PlannedTerminatorClosure::Return,
-                GenericLIRTerminatorKind::Branch(_) => PlannedTerminatorClosure::Branch,
-                GenericLIRTerminatorKind::ConditionalBranch { .. } => {
-                    PlannedTerminatorClosure::ConditionalBranch
-                }
-                GenericLIRTerminatorKind::SwitchEnum {
-                    scrutinee,
-                    case_groups,
-                } => {
-                    let scrutinee_type = self.close_runtime_type(
-                        Self::source_value_type(function, *scrutinee).term(),
-                        &context,
-                        block.terminator().source_span().or(declaration_span),
-                    )?;
-                    let source = case_groups
-                        .first()
-                        .and_then(|group| group.cases().first())
-                        .expect("a validated enum switch retains one logical case")
-                        .enumeration();
-                    let enumeration = self.reserve_enum_instance(source, scrutinee_type);
-                    PlannedTerminatorClosure::SwitchEnum(PlannedEnumSwitchClosure {
-                        source_scrutinee: *scrutinee,
-                        enumeration,
-                        case_groups: case_groups
-                            .iter()
-                            .map(|group| PlannedEnumSwitchCaseGroup {
-                                cases: group.cases().to_vec(),
-                                incoming: group
-                                    .destination()
-                                    .incoming()
-                                    .iter()
-                                    .map(|incoming| match incoming {
-                                        GenericLIRIncomingOperand::Value(value) => {
-                                            PlannedIncomingOperand::Value(*value)
-                                        }
-                                        GenericLIRIncomingOperand::Payload(slot) => {
-                                            PlannedIncomingOperand::Payload(*slot)
-                                        }
-                                    })
-                                    .collect(),
-                            })
-                            .collect(),
-                    })
-                }
-                GenericLIRTerminatorKind::Unreachable { source } => {
-                    self.close_runtime_type(
-                        Self::source_value_type(function, *source).term(),
-                        &context,
-                        block.terminator().source_span().or(declaration_span),
-                    )?;
-                    PlannedTerminatorClosure::Unreachable
-                }
-            };
+            let terminator = reachable_terminators
+                .remove(&block.id())
+                .expect("each surviving block has one precomputed terminator");
             closed_blocks.push(PlannedBlockClosure {
                 source_block: block.id(),
                 parameters: closed_parameters,
@@ -2857,6 +2993,10 @@ impl<'program> Planner<'program> {
             return_type,
             blocks: closed_blocks,
         });
+        assert!(
+            reachable_terminators.is_empty(),
+            "every planned reachable block was closed in source presentation order"
+        );
         Ok(())
     }
 
@@ -3707,6 +3847,13 @@ impl MonomorphizationPlan {
                 let source_instruction = function
                     .blocks()
                     .iter()
+                    .filter(|block| {
+                        instance
+                            .closure()
+                            .blocks
+                            .iter()
+                            .any(|closed| closed.source_block == block.id())
+                    })
                     .flat_map(|block| block.instructions())
                     .find(|instruction| instruction.result() == call.instruction)
                     .expect("a planned call retains its exact source instruction");
@@ -3721,9 +3868,26 @@ impl MonomorphizationPlan {
                 .as_ref()
                 .expect("every planned instance was traversed before publication");
             assert_eq!(closure.parameter_types.len(), function.parameters().len());
-            assert_eq!(closure.blocks.len(), function.blocks().len());
-            for (closed, source) in closure.blocks.iter().zip(function.blocks()) {
-                assert_eq!(closed.source_block, source.id());
+            assert!(
+                closure
+                    .blocks
+                    .iter()
+                    .any(|block| block.source_block == function.entry_block_id()),
+                "a planned function retains its exact entry block",
+            );
+            let mut previous_source_position = None;
+            for closed in &closure.blocks {
+                let source_position = function
+                    .blocks()
+                    .iter()
+                    .position(|block| block.id() == closed.source_block)
+                    .expect("a planned reachable block belongs to its source function");
+                assert!(
+                    previous_source_position.is_none_or(|previous| previous < source_position),
+                    "planned reachable blocks retain deterministic source presentation",
+                );
+                previous_source_position = Some(source_position);
+                let source = &function.blocks()[source_position];
                 assert_eq!(closed.parameters.len(), source.parameters().len());
                 for (closed, source) in closed.parameters.iter().zip(source.parameters()) {
                     assert_eq!(closed.source_value, source.value());
@@ -3850,7 +4014,7 @@ impl MonomorphizationPlan {
                     )
                     | (
                         GenericLIRTerminatorKind::Unreachable { .. },
-                        PlannedTerminatorClosure::Unreachable,
+                        PlannedTerminatorClosure::Unreachable { .. },
                     ) => {}
                     (
                         GenericLIRTerminatorKind::SwitchEnum {
@@ -3860,29 +4024,6 @@ impl MonomorphizationPlan {
                         PlannedTerminatorClosure::SwitchEnum(planned),
                     ) => {
                         assert_eq!(planned.source_scrutinee, *scrutinee);
-                        assert_eq!(
-                            planned.case_groups,
-                            case_groups
-                                .iter()
-                                .map(|group| PlannedEnumSwitchCaseGroup {
-                                    cases: group.cases().to_vec(),
-                                    incoming: group
-                                        .destination()
-                                        .incoming()
-                                        .iter()
-                                        .map(|incoming| match incoming {
-                                            GenericLIRIncomingOperand::Value(value) => {
-                                                PlannedIncomingOperand::Value(*value)
-                                            }
-                                            GenericLIRIncomingOperand::Payload(slot) => {
-                                                PlannedIncomingOperand::Payload(*slot)
-                                            }
-                                        })
-                                        .collect(),
-                                })
-                                .collect::<Vec<_>>(),
-                            "a planned enum switch retains its exact case partition and incoming provenance",
-                        );
                         let enumeration = self
                             .enum_instance(planned.enumeration)
                             .expect("a planned switch names one enum instance");
@@ -3897,12 +4038,183 @@ impl MonomorphizationPlan {
                             planned_value_type(function, closure, *scrutinee),
                             "a planned switch enum closes its exact scrutinee type",
                         );
+                        assert!(
+                            !enumeration.runtime_possible_cases().is_empty(),
+                            "a switch remains only when its exact enum application is inhabited",
+                        );
+                        assert!(
+                            !planned.case_groups.is_empty(),
+                            "an inhabited planned switch retains at least one case group",
+                        );
+                        let planned_case_count = planned
+                            .case_groups
+                            .iter()
+                            .map(|group| group.cases.len())
+                            .sum::<usize>();
+                        let planned_cases = planned
+                            .case_groups
+                            .iter()
+                            .flat_map(|group| group.cases.iter())
+                            .copied()
+                            .collect::<HashSet<_>>();
+                        assert_eq!(
+                            planned_cases.len(),
+                            enumeration.runtime_possible_cases().len(),
+                            "a planned switch retains each possible case once",
+                        );
+                        assert_eq!(
+                            planned_case_count,
+                            planned_cases.len(),
+                            "a planned switch does not duplicate a possible source case",
+                        );
+                        assert!(
+                            enumeration
+                                .runtime_possible_cases()
+                                .iter()
+                                .all(|case| planned_cases.contains(case)),
+                            "a planned switch covers exactly the cases possible for its application",
+                        );
+                        let mut previous_ordinal = None;
+                        for group in &planned.case_groups {
+                            let source_group = case_groups
+                                .iter()
+                                .find(|source| source.destination().target() == group.source_target)
+                                .expect(
+                                    "a planned switch group retains its stable source destination",
+                                );
+                            let expected_cases = source_group
+                                .cases()
+                                .iter()
+                                .filter(|case| enumeration.runtime_possible_cases().contains(case))
+                                .copied()
+                                .collect::<Vec<_>>();
+                            assert_eq!(
+                                group.cases, expected_cases,
+                                "a surviving group retains its exact possible source-case subset",
+                            );
+                            assert_eq!(
+                                group.incoming,
+                                source_group
+                                    .destination()
+                                    .incoming()
+                                    .iter()
+                                    .map(|incoming| match incoming {
+                                        GenericLIRIncomingOperand::Value(value) => {
+                                            PlannedIncomingOperand::Value(*value)
+                                        }
+                                        GenericLIRIncomingOperand::Payload(slot) => {
+                                            PlannedIncomingOperand::Payload(*slot)
+                                        }
+                                    })
+                                    .collect::<Vec<_>>(),
+                                "a surviving group retains its exact incoming provenance",
+                            );
+                            let ordinal = group
+                                .cases
+                                .first()
+                                .expect("a surviving group is nonempty")
+                                .ordinal();
+                            assert!(
+                                previous_ordinal.is_none_or(|previous| previous < ordinal),
+                                "surviving groups are ordered by first source-case ordinal",
+                            );
+                            previous_ordinal = Some(ordinal);
+                        }
+                    }
+                    (
+                        GenericLIRTerminatorKind::SwitchEnum {
+                            scrutinee,
+                            case_groups,
+                        },
+                        PlannedTerminatorClosure::Unreachable { source },
+                    ) => {
+                        assert_eq!(
+                            scrutinee, source,
+                            "an empty specialized switch terminates on its exact scrutinee",
+                        );
+                        let source_enum = case_groups
+                            .first()
+                            .and_then(|group| group.cases().first())
+                            .expect("a source switch retains one case")
+                            .enumeration();
+                        let enumeration = self
+                            .enum_instance_for_type(planned_value_type(
+                                function, closure, *scrutinee,
+                            ))
+                            .expect("an empty planned switch retains its exact enum instance");
+                        assert_eq!(enumeration.key().source(), source_enum);
+                        assert!(
+                            enumeration.runtime_possible_cases().is_empty(),
+                            "only an uninhabited enum application erases every switch group",
+                        );
                     }
                     _ => panic!(
                         "each planned terminator closure matches its exact generic-LIR source kind"
                     ),
                 }
             }
+
+            // Recompute reachability from the retained entry and planned edge
+            // set. This catches both missing targets and surplus source blocks;
+            // neither presentation order nor the original unpruned CFG may
+            // serve as an accidental authority after specialization.
+            let planned_block_ids = closure
+                .blocks
+                .iter()
+                .map(|block| block.source_block)
+                .collect::<HashSet<_>>();
+            assert_eq!(
+                planned_block_ids.len(),
+                closure.blocks.len(),
+                "a planned specialization retains each reachable source block once",
+            );
+            let mut expected_reachable = HashSet::new();
+            let mut pending = vec![function.entry_block_id()];
+            while let Some(block_id) = pending.pop() {
+                if !expected_reachable.insert(block_id) {
+                    continue;
+                }
+                let closed = closure
+                    .blocks
+                    .iter()
+                    .find(|block| block.source_block == block_id)
+                    .expect("every planned control-flow target has a retained block");
+                let source = function
+                    .find_block(block_id)
+                    .expect("a planned block belongs to its source function");
+                match (&closed.terminator, source.terminator().kind()) {
+                    (
+                        PlannedTerminatorClosure::Branch,
+                        GenericLIRTerminatorKind::Branch(destination),
+                    ) => pending.push(destination.target()),
+                    (
+                        PlannedTerminatorClosure::ConditionalBranch,
+                        GenericLIRTerminatorKind::ConditionalBranch {
+                            true_destination,
+                            false_destination,
+                            ..
+                        },
+                    ) => {
+                        pending.push(true_destination.target());
+                        pending.push(false_destination.target());
+                    }
+                    (PlannedTerminatorClosure::SwitchEnum(switch), _) => {
+                        pending.extend(switch.case_groups.iter().map(|group| group.source_target))
+                    }
+                    (
+                        PlannedTerminatorClosure::Return
+                        | PlannedTerminatorClosure::Unreachable { .. },
+                        _,
+                    ) => {}
+                    _ => {
+                        panic!("a planned reachability edge retains its source terminator category")
+                    }
+                }
+            }
+            assert_eq!(
+                planned_block_ids, expected_reachable,
+                "the planned block set is exactly the specialization-specific reachable CFG",
+            );
         }
         let expected_runtime_possible_cases =
             expected_runtime_possible_enum_cases(program, &self.terms, &self.enums, &self.structs);
@@ -4434,6 +4746,7 @@ mod external_callable_contract;
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
 
     use lace_frontend_test_support::parse_plain_module;
     use lace_sema::{
@@ -4455,6 +4768,23 @@ mod tests {
                             target(c_raw_pointer) type RawPtr;\n\
                             target(c_pointer) type Ptr<T>;\n\
                             target(c_equal) func equal(left lhs: Int, right rhs: Int) -> Bool;\n";
+
+    const PRUNED_SWITCH_SOURCE: &str = "enum Select<Maybe, Value> {\n\
+                                            case Never(Maybe)\n\
+                                            case Later(Value)\n\
+                                            case Last(Value)\n\
+                                        }\n\
+                                        enum Impossible {}\n\
+                                        func classify<Maybe, Value>(value: Select<Maybe, Value>) -> Int32 {\n\
+                                            return match value {\n\
+                                            case .Never(_): 0\n\
+                                            case .Later(_): 1\n\
+                                            case .Last(_): 2\n\
+                                            }\n\
+                                        }\n\
+                                        func use(value: Select<Impossible, Int32>) -> Int32 {\n\
+                                            return classify<Impossible, Int32>(value)\n\
+                                        }\n";
 
     #[test]
     fn an_unreached_generic_bodyless_call_does_not_enter_the_plan() {
@@ -4488,6 +4818,194 @@ mod tests {
                 .and_then(|binding| binding.name().text())
                 != Some("dormant")
         }));
+    }
+
+    #[test]
+    fn an_external_call_in_a_specialization_dead_arm_does_not_enter_any_inventory() {
+        let Some(program) = lower_with_c(
+            "import C\n\
+             foreign(\"C\", symbol: \"dead_arm_symbol\") unsafe func dead_call(value: C.Int) -> C.Int;\n\
+             enum Result<Value, Error> {\n\
+                 case Success(Value)\n\
+                 case Failure(Error)\n\
+             }\n\
+             enum Impossible {}\n\
+             func classify<Error>(value: Result<Int32, Error>, number: C.Int) -> C.Int {\n\
+                 return match value {\n\
+                 case .Success(_): number\n\
+                 case .Failure(_): unsafe dead_call(number)\n\
+                 }\n\
+             }\n\
+             func use(value: Result<Int32, Impossible>, number: C.Int) -> C.Int {\n\
+                 return classify<Impossible>(value, number)\n\
+             }\n",
+        ) else {
+            return;
+        };
+
+        let plan = plan_monomorphic_specializations(&program)
+            .expect("an impossible generic arm should disappear before external discovery");
+        assert!(plan.foreign_functions().is_empty());
+        assert!(plan.foreign_symbol_contracts().is_empty());
+        assert!(plan.external_callables().is_empty());
+    }
+
+    #[test]
+    fn reordered_source_groups_resolve_through_stable_destination_identity() {
+        let baseline_program = lower(PRUNED_SWITCH_SOURCE);
+        let baseline = plan_monomorphic_specializations(&baseline_program)
+            .expect("the canonical switch presentation should plan");
+        let baseline_dump = crate::dump_monomorphization_plan(&baseline_program, &baseline);
+
+        let mut reordered_program = lower(PRUNED_SWITCH_SOURCE);
+        let (_, source_function) = generic_function_named(&reordered_program, "classify");
+        let mut reordered_function = source_function.clone();
+        let switch = reordered_function
+            .blocks
+            .iter_mut()
+            .find_map(|block| match &mut block.terminator.kind {
+                GenericLIRTerminatorKind::SwitchEnum { case_groups, .. } => Some(case_groups),
+                _ => None,
+            })
+            .expect("classify retains one generic enum switch");
+        switch.reverse();
+        reordered_program.replace_test_function_presentation(reordered_function);
+
+        let reordered = plan_monomorphic_specializations(&reordered_program)
+            .expect("planning should resolve groups by identity, not source vector position");
+        assert_eq!(
+            crate::dump_monomorphization_plan(&reordered_program, &reordered),
+            baseline_dump,
+            "source-group presentation does not change the normalized planned switch",
+        );
+    }
+
+    #[test]
+    fn publication_rejects_deleted_widened_or_surplus_pruned_cfg_facts() {
+        let program = lower(&format!(
+            "{PRUNED_SWITCH_SOURCE}\n\
+             func use_complete(value: Select<Bool, Int32>) -> Int32 {{\n\
+                 return classify<Bool, Int32>(value)\n\
+             }}\n"
+        ));
+        let (_, classify) = generic_function_named(&program, "classify");
+        let plan = plan_monomorphic_specializations(&program)
+            .expect("both exact classify applications should plan");
+        let classify_instances = plan
+            .instances
+            .iter()
+            .enumerate()
+            .filter(|(_, instance)| instance.key.template == classify.id())
+            .collect::<Vec<_>>();
+        let pruned_index = classify_instances
+            .iter()
+            .min_by_key(|(_, instance)| instance.closure().blocks.len())
+            .map(|(index, _)| *index)
+            .expect("the impossible application should be planned");
+        let complete_index = classify_instances
+            .iter()
+            .max_by_key(|(_, instance)| instance.closure().blocks.len())
+            .map(|(index, _)| *index)
+            .expect("the complete application should be planned");
+        assert_ne!(pruned_index, complete_index);
+
+        let mut deleted = plan_monomorphic_specializations(&program)
+            .expect("the deleted-block corruption starts from a valid plan");
+        let deleted_closure = deleted.instances[pruned_index]
+            .closure
+            .as_mut()
+            .expect("the pruned function retains its closed CFG");
+        deleted_closure.blocks.pop();
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            deleted.assert_structural_invariants(&program)
+        }))
+        .is_err());
+
+        let mut widened_group = plan_monomorphic_specializations(&program)
+            .expect("the widened-group corruption starts from a valid plan");
+        let switch = widened_group.instances[pruned_index]
+            .closure
+            .as_mut()
+            .expect("the pruned function retains its closed CFG")
+            .blocks
+            .iter_mut()
+            .find_map(|block| match &mut block.terminator {
+                PlannedTerminatorClosure::SwitchEnum(switch) => Some(switch),
+                _ => None,
+            })
+            .expect("the pruned function retains its surviving switch");
+        let enumeration = widened_group.enums[switch.enumeration.index].clone();
+        let impossible_case = enumeration
+            .cases()
+            .iter()
+            .find(|case| {
+                !enumeration
+                    .runtime_possible_cases()
+                    .contains(&case.source())
+            })
+            .expect("the exact application has one impossible source case")
+            .source();
+        switch.case_groups[0].cases.push(impossible_case);
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            widened_group.assert_structural_invariants(&program)
+        }))
+        .is_err());
+
+        let mut erased_groups = plan_monomorphic_specializations(&program)
+            .expect("the erased-groups corruption starts from a valid plan");
+        let terminator = erased_groups.instances[pruned_index]
+            .closure
+            .as_mut()
+            .expect("the pruned function retains its closed CFG")
+            .blocks
+            .iter_mut()
+            .find_map(|block| {
+                matches!(block.terminator, PlannedTerminatorClosure::SwitchEnum(_))
+                    .then_some(&mut block.terminator)
+            })
+            .expect("the inhabited pruned application retains one switch");
+        let source = match terminator {
+            PlannedTerminatorClosure::SwitchEnum(switch) => switch.source_scrutinee,
+            _ => unreachable!("the selected terminator is the retained switch"),
+        };
+        *terminator = PlannedTerminatorClosure::Unreachable { source };
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            erased_groups.assert_structural_invariants(&program)
+        }))
+        .is_err());
+
+        let mut surplus = plan_monomorphic_specializations(&program)
+            .expect("the surplus-block corruption starts from a valid plan");
+        let surplus_block = surplus.instances[complete_index]
+            .closure()
+            .blocks
+            .iter()
+            .find(|candidate| {
+                !surplus.instances[pruned_index]
+                    .closure()
+                    .blocks
+                    .iter()
+                    .any(|block| block.source_block == candidate.source_block)
+            })
+            .expect("the complete application retains a block absent from the pruned CFG")
+            .clone();
+        let corrupted_blocks = &mut surplus.instances[pruned_index]
+            .closure
+            .as_mut()
+            .expect("the pruned function retains its closed CFG")
+            .blocks;
+        corrupted_blocks.push(surplus_block);
+        corrupted_blocks.sort_by_key(|block| {
+            classify
+                .blocks()
+                .iter()
+                .position(|source| source.id() == block.source_block)
+                .expect("each corrupted closure block still belongs to classify")
+        });
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            surplus.assert_structural_invariants(&program)
+        }))
+        .is_err());
     }
 
     #[test]

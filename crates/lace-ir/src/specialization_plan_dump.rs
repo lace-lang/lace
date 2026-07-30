@@ -1,9 +1,12 @@
 //! Deterministic text rendering for monomorphization plans.
 //!
 //! The dump is deliberately structural rather than backend-oriented.  It lets
-//! tests and developers inspect which generic templates and nominal enum
-//! instances became reachable, and which canonical argument/evidence frames
-//! distinguish function instances before any executable body is cloned.
+//! tests and developers inspect which generic templates, nominal enum
+//! instances, and application-specific source blocks became reachable, and
+//! which canonical argument/evidence frames distinguish function instances
+//! before any executable body is cloned. Switch groups include their stable
+//! source destination so normalized pruning remains observable without
+//! suggesting a physical enum tag or backend layout.
 
 use std::fmt::Write;
 
@@ -126,6 +129,8 @@ pub fn dump_monomorphization_plan(
             }
         }
         for block in &instance.closure().blocks {
+            writeln!(output, "  block @{}", block.source_block.index())
+                .expect("writing to a string cannot fail");
             for instruction in &block.instructions {
                 let Some(construction) = &instruction.enum_case_construction else {
                     continue;
@@ -149,8 +154,16 @@ pub fn dump_monomorphization_plan(
                 )
                 .expect("writing to a string cannot fail");
             }
-            let PlannedTerminatorClosure::SwitchEnum(switch) = &block.terminator else {
-                continue;
+            let switch = match &block.terminator {
+                PlannedTerminatorClosure::SwitchEnum(switch) => switch,
+                PlannedTerminatorClosure::Unreachable { source } => {
+                    writeln!(output, "    unreachable %{}", source.index())
+                        .expect("writing to a string cannot fail");
+                    continue;
+                }
+                PlannedTerminatorClosure::Return
+                | PlannedTerminatorClosure::Branch
+                | PlannedTerminatorClosure::ConditionalBranch => continue,
             };
             let enumeration = plan
                 .enum_instance(switch.enumeration)
@@ -199,8 +212,12 @@ pub fn dump_monomorphization_plan(
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
-                writeln!(output, "    case {cases}({incoming})")
-                    .expect("writing to a string cannot fail");
+                writeln!(
+                    output,
+                    "    case {cases}({incoming}) -> @{}",
+                    group.source_target.index()
+                )
+                .expect("writing to a string cannot fail");
             }
         }
     }
